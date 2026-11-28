@@ -210,7 +210,7 @@ fn run_sim(cfg: SimConfig) -> SimReport {
                     initialized = true;
                 }
                 let delta = base.wrapping_sub(next_play_seq) as i16;
-                if delta > 48 || delta < -32 {
+                if !(-32..=48).contains(&delta) {
                     report.resync_stops += 1;
                     sequencer.reset();
                     next_play_seq = base;

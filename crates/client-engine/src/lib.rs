@@ -427,13 +427,9 @@ impl ClockSetpointAnchor {
                 let mean = (self.win_obs_sum / 200.0) as f32;
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
-                if below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8 {
-                    let target_up = mean.clamp(lower_bound, upper_bound);
-                    if target_up > anchor {
-                        anchor = target_up;
-                        resampler.reset_clock_window();
-                    }
-                } else if mean > anchor + 2.5 && upper_bound > anchor + 1.0 {
+                if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
+                    || (mean > anchor + 2.5 && upper_bound > anchor + 1.0)
+                {
                     let target_up = mean.clamp(lower_bound, upper_bound);
                     if target_up > anchor {
                         anchor = target_up;
@@ -852,7 +848,7 @@ const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = -32;
 #[inline]
 #[cfg(test)]
 fn needs_stream_resync(seq_delta: i16) -> bool {
-    seq_delta > STREAM_RESYNC_AHEAD_SUBFRAMES || seq_delta < STREAM_RESYNC_BEHIND_SUBFRAMES
+    !(STREAM_RESYNC_BEHIND_SUBFRAMES..=STREAM_RESYNC_AHEAD_SUBFRAMES).contains(&seq_delta)
 }
 
 /// Maximum forward re-sync jump, bounded by the sequencer ring.
@@ -1014,7 +1010,7 @@ fn heal_fec_slot(
     seq: u16,
     next_play_seq: u16,
     payload: &[u8],
-    mut slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
+    slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
 ) {
     if (seq.wrapping_sub(next_play_seq) as i16).is_negative() || !sequencer.is_slot_missing(seq) {
         return;
@@ -1022,7 +1018,7 @@ fn heal_fec_slot(
     let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
     if decode_fec_subframe_to_f32(payload, &mut pcm_f32) {
         sequencer.try_heal_with_fec(seq, &pcm_f32);
-        if let Some(modes) = slot_codec_mode.as_deref_mut() {
+        if let Some(modes) = slot_codec_mode {
             let idx = (seq as usize) & (RING_SLOTS - 1);
             if idx < modes.len() {
                 // ADPCM FEC has 0 ms lookahead (same phase as Lossless/VBR).
@@ -1697,13 +1693,11 @@ impl AdbTcpClientBridge {
                     // Drain stale feedback/media commands queued in `udp_base`
                     // only on reconnects; on the initial connect `ClientEngine`
                     // may already have posted its unauthenticated `HELLO`.
-                    if !first_connect {
-                        if udp_base.set_nonblocking(true).is_ok() {
-                            let mut discard = [0u8; MAX_SAFE_UDP_PAYLOAD];
-                            while udp_base.recv(&mut discard).is_ok() {}
-                            let _ = udp_base.set_nonblocking(false);
-                            let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
-                        }
+                    if !first_connect && udp_base.set_nonblocking(true).is_ok() {
+                        let mut discard = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                        while udp_base.recv(&mut discard).is_ok() {}
+                        let _ = udp_base.set_nonblocking(false);
+                        let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
                     }
                     first_connect = false;
                     let _ = tcp_reader.set_nodelay(true);
@@ -1871,6 +1865,15 @@ impl Drop for AdbTcpClientBridge {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+type DesktopStreamHandle = (
+    cpal::Stream,
+    u32,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    Arc<AtomicU32>,
+);
+
 pub struct ClientEngine {
     running: Arc<AtomicBool>,
     pub telemetry: Arc<ClientTelemetry>,
@@ -2027,13 +2030,7 @@ impl ClientEngine {
                 }
 
                 #[cfg(not(target_os = "android"))]
-                let mut _audio_stream: Option<(
-                    cpal::Stream,
-                    u32,
-                    Arc<AtomicBool>,
-                    Arc<AtomicUsize>,
-                    Arc<AtomicU32>,
-                )> = None;
+                let mut _audio_stream: Option<DesktopStreamHandle> = None;
 
                 #[cfg(target_os = "android")]
                 let mut _android_aaudio: Option<android_aaudio::AAudioOutputGuard> = None;
@@ -2152,16 +2149,7 @@ impl ClientEngine {
     #[cfg(not(target_os = "android"))]
     fn spawn_desktop_output_sink(
         burst_fifo: Arc<BurstDecouplerRing>,
-    ) -> Result<
-        (
-            cpal::Stream,
-            u32,
-            Arc<AtomicBool>,
-            Arc<AtomicUsize>,
-            Arc<AtomicU32>,
-        ),
-        String,
-    > {
+    ) -> Result<DesktopStreamHandle, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -2305,19 +2293,13 @@ impl ClientEngine {
         Ok((stream, actual_rate, stream_error, observed_frames, ring_underruns))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn realtime_rx_and_dsp_loop(
         socket: UdpSocket,
         config: ClientConfig,
         effective_server_addr: SocketAddr,
         burst_fifo: Arc<BurstDecouplerRing>,
-        #[cfg(not(target_os = "android"))]
-        desktop_stream: &mut Option<(
-            cpal::Stream,
-            u32,
-            Arc<AtomicBool>,
-            Arc<AtomicUsize>,
-            Arc<AtomicU32>,
-        )>,
+        #[cfg(not(target_os = "android"))] desktop_stream: &mut Option<DesktopStreamHandle>,
         #[cfg(target_os = "android")] aaudio_guard: &mut Option<android_aaudio::AAudioOutputGuard>,
         running: Arc<AtomicBool>,
         telemetry: Arc<ClientTelemetry>,
@@ -3521,7 +3503,7 @@ impl ClientEngine {
                         // Throttle: one line for the first failure and every
                         // 100th after that, so a hostile peer cannot flood the
                         // 128-entry diagnostics ring from the RX loop.
-                        if count == 1 || count % 100 == 0 {
+                        if count == 1 || count.is_multiple_of(100) {
                             audioshare_protocol::diagnostics::warn(
                                 "client-auth",
                                 format!("authentication failed (count={count}, peer={src_addr})"),
@@ -5937,9 +5919,9 @@ mod tests {
 
         let mut decoded = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         assert!(decode_raw_pcm16_payload(&raw, &mut decoded));
-        for i in 0..SUBFRAME_STEREO_SAMPLES {
+        for (i, &sample) in decoded.iter().enumerate() {
             let expected = (((i as i16) - 120) * 200) as f32 / 32768.0;
-            assert!((decoded[i] - expected).abs() < 1e-7);
+            assert!((sample - expected).abs() < 1e-7);
         }
 
         // The lossless encoder's raw fallback carries a 0x00 tag byte.
@@ -5947,9 +5929,9 @@ mod tests {
         tagged[1..].copy_from_slice(&raw);
         decoded.fill(0.0);
         assert!(decode_raw_pcm16_payload(&tagged, &mut decoded));
-        for i in 0..SUBFRAME_STEREO_SAMPLES {
+        for (i, &sample) in decoded.iter().enumerate() {
             let expected = (((i as i16) - 120) * 200) as f32 / 32768.0;
-            assert!((decoded[i] - expected).abs() < 1e-7);
+            assert!((sample - expected).abs() < 1e-7);
         }
 
         // Truncated payloads are rejected rather than producing partial audio.
@@ -6159,8 +6141,8 @@ mod tests {
         );
         assert_eq!(surround71[0], 0.2);
         assert_eq!(surround71[1], 0.4);
-        for extra in 2..8 {
-            assert_eq!(surround71[extra], 0.0);
+        for &ch in &surround71[2..8] {
+            assert_eq!(ch, 0.0);
         }
 
         // I32 conversion test
@@ -7169,10 +7151,7 @@ pub mod android_aaudio {
     #[inline]
     unsafe fn aaudio_builder_symbol(name: &[u8]) -> Option<*mut c_void> {
         let handle = *AAUDIO_LIB_HANDLE.get_or_init(|| {
-            libc::dlopen(
-                b"libaaudio.so\0".as_ptr() as *const libc::c_char,
-                libc::RTLD_NOW,
-            ) as usize
+            libc::dlopen(c"libaaudio.so".as_ptr(), libc::RTLD_NOW) as usize
         });
         if handle == 0 {
             return None;
@@ -7502,6 +7481,7 @@ pub mod android_aaudio {
                 if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now_ts) != 0 {
                     return None;
                 }
+                #[allow(clippy::unnecessary_cast)]
                 let now_ns = (now_ts.tv_sec as i64) * 1_000_000_000 + (now_ts.tv_nsec as i64);
                 let written = AAudioStream_getFramesWritten(self.stream);
                 pending_hardware_delay_ms(
@@ -7839,9 +7819,9 @@ pub mod android_aaudio {
                             audio_data as *const f32,
                             total_frames * channels,
                         );
-                        for i in 0..chunk {
+                        for (i, dst) in mono_buf.iter_mut().enumerate().take(chunk) {
                             let base = (offset + i) * channels;
-                            mono_buf[i] = if channels == 2 {
+                            *dst = if channels == 2 {
                                 0.5 * (src[base] + src[base + 1])
                             } else {
                                 src[base]
@@ -7853,9 +7833,9 @@ pub mod android_aaudio {
                             total_frames * channels,
                         );
                         const INV_I16: f32 = 1.0 / 32768.0;
-                        for i in 0..chunk {
+                        for (i, dst) in mono_buf.iter_mut().enumerate().take(chunk) {
                             let base = (offset + i) * channels;
-                            mono_buf[i] = if channels == 2 {
+                            *dst = if channels == 2 {
                                 0.5 * (f32::from(src[base]) + f32::from(src[base + 1])) * INV_I16
                             } else {
                                 f32::from(src[base]) * INV_I16

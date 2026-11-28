@@ -127,7 +127,9 @@ fn malformed_packets_never_panic() {
             let mut hdr = [0u8; HEADER_LEN];
             hdr.copy_from_slice(&buf[..HEADER_LEN]);
             let mut out = [0u8; HEADER_LEN];
-            WireHeader::decode(&hdr).ok().map(|h| h.encode(&mut out));
+            if let Ok(h) = WireHeader::decode(&hdr) {
+                h.encode(&mut out);
+            }
         }
     }
 }

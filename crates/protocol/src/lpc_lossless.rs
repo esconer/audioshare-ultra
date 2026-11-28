@@ -806,7 +806,7 @@ pub fn encode_lossless_subframe(
     let mut cursor = 1usize;
 
     for channel_zz in [&mid_zz, &side_zz] {
-        for block in channel_zz.chunks_exact(8) {
+        for block in channel_zz.as_chunks::<8>().0 {
             let max_v = block.iter().copied().max().unwrap_or(0);
             let bit_width = if max_v == 0 {
                 0u8
@@ -876,7 +876,7 @@ pub fn decode_lossless_subframe(
     let mut cursor = 1usize;
 
     for channel_zz in [&mut mid_zz, &mut side_zz] {
-        for block in channel_zz.chunks_exact_mut(8) {
+        for block in channel_zz.as_chunks_mut::<8>().0 {
             if cursor >= encoded.len() {
                 return Err("Truncated LPC block header");
             }

@@ -210,14 +210,13 @@ impl LossGovernor {
             self.last_release_at = Some(now);
         }
         // A long, uninterrupted sub-threshold stretch clears any back-off.
-        if self.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
-            if self
+        if self.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            && self
                 .last_release_at
                 .map(|t| now.saturating_duration_since(t) >= SMART_AUTO_HOLD_RESET_AFTER)
                 .unwrap_or(false)
-            {
-                self.hold_secs = SMART_AUTO_LOSS_HOLD.as_secs();
-            }
+        {
+            self.hold_secs = SMART_AUTO_LOSS_HOLD.as_secs();
         }
         self.value
     }
@@ -495,6 +494,7 @@ impl CaptureWakeup {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn notify(&self) {
         self.seq.fetch_add(1, Ordering::Release);
         if let Ok(_g) = self.mu.try_lock() {
@@ -521,6 +521,7 @@ impl CaptureWakeup {
 
 /// Pure profile/framing/bitrate selector shared by `realtime_tx_loop` and unit tests.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn select_tx_profile(
     profile: QualityProfile,
     configured_subframes: u8,
@@ -1305,6 +1306,7 @@ pub fn promote_thread_realtime() {
                 .unwrap_or(1);
             if num_cpus >= 4 {
                 let first_upper = num_cpus / 2;
+                #[allow(clippy::unnecessary_cast)]
                 let last = num_cpus.min(libc::CPU_SETSIZE as usize);
                 if first_upper < last {
                     let mut cpuset: libc::cpu_set_t = core::mem::zeroed();
@@ -1944,6 +1946,7 @@ impl HostTelemetry {
 /// which is the fix for the old blocking `read_exact` loop hanging forever
 /// on a source that never produced a full subframe.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn pump_pcm_fd_nonblocking(
     fd: std::os::fd::RawFd,
     ring: &BurstDecouplerRing,
@@ -2014,10 +2017,11 @@ fn pump_pcm_fd_nonblocking(
             filled += n as usize;
             let mut processed = 0usize;
             while filled - processed >= SUBFRAME_BYTES {
-                for (dst, chunk) in f32_buf
-                    .iter_mut()
-                    .zip(byte_buf[processed..processed + SUBFRAME_BYTES].chunks_exact(4))
-                {
+                for (dst, chunk) in f32_buf.iter_mut().zip(
+                    byte_buf[processed..processed + SUBFRAME_BYTES]
+                        .as_chunks::<4>()
+                        .0,
+                ) {
                     *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
                 ring.push_samples(&f32_buf);
@@ -2363,7 +2367,7 @@ impl HostEngine {
     /// useful entries from the 128-line diagnostics ring.
     fn note_rejected_handshake(telemetry: &HostTelemetry, reason: &str) {
         let count = telemetry.rejected_handshakes.fetch_add(1, Ordering::Relaxed) + 1;
-        if count == 1 || count % 50 == 0 {
+        if count == 1 || count.is_multiple_of(50) {
             audioshare_protocol::diagnostics::warn(
                 "host-handshake",
                 format!("rejected handshake #{count}: {reason}"),
@@ -2757,6 +2761,7 @@ impl HostEngine {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn try_inprocess_pulse_simple_capture(
         monitor_name: &str,
         ring: &Arc<BurstDecouplerRing>,
@@ -2801,18 +2806,15 @@ impl HostEngine {
 
         unsafe {
             let lib_addr = *PULSE_SIMPLE_LIB.get_or_init(|| {
-                libc::dlopen(
-                    b"libpulse-simple.so.0\0".as_ptr() as *const i8,
-                    libc::RTLD_LAZY,
-                ) as usize
+                libc::dlopen(c"libpulse-simple.so.0".as_ptr(), libc::RTLD_LAZY) as usize
             });
             if lib_addr == 0 {
                 return false;
             }
             let lib = lib_addr as *mut core::ffi::c_void;
-            let p_new = libc::dlsym(lib, b"pa_simple_new\0".as_ptr() as *const i8);
-            let p_read = libc::dlsym(lib, b"pa_simple_read\0".as_ptr() as *const i8);
-            let p_free = libc::dlsym(lib, b"pa_simple_free\0".as_ptr() as *const i8);
+            let p_new = libc::dlsym(lib, c"pa_simple_new".as_ptr());
+            let p_read = libc::dlsym(lib, c"pa_simple_read".as_ptr());
+            let p_free = libc::dlsym(lib, c"pa_simple_free".as_ptr());
             if p_new.is_null() || p_read.is_null() || p_free.is_null() {
                 return false;
             }
@@ -2847,10 +2849,10 @@ impl HostEngine {
             let mut err = 0i32;
             let handle = pa_new(
                 core::ptr::null(),
-                b"AudioShare Ultra\0".as_ptr() as *const i8,
+                c"AudioShare Ultra".as_ptr(),
                 2, // PA_STREAM_RECORD = 2
                 dev_ptr,
-                b"2.5ms Lossless Monitor\0".as_ptr() as *const i8,
+                c"2.5ms Lossless Monitor".as_ptr(),
                 &ss,
                 core::ptr::null(),
                 &attr,
@@ -4247,8 +4249,11 @@ impl HostEngine {
             let mut first_active_sub_idx: Option<usize> = None;
             let mut packet_max_vu_pct: u8 = 0;
 
-            for sub_idx in 0..subframes_per_pkt {
-                let f32_subframe = &mut f32_subframes[sub_idx];
+            for (sub_idx, f32_subframe) in f32_subframes
+                .iter_mut()
+                .take(subframes_per_pkt)
+                .enumerate()
+            {
                 let mut dummy_rng = 1u32;
 
                 if use_test_tone {
@@ -4779,14 +4784,9 @@ impl HostEngine {
                         // MTU even with both FEC frames removed. Keep the
                         // audio by sending one subframe per datagram, with the
                         // FEC history re-based to each new packet sequence.
-                        for split_idx in 0..subframes_per_pkt {
-                            // Spread split 24-bit datagrams across 1 ms on Wi-Fi
-                            // so silence->music transitions never blast 20 us
-                            // microbursts into the 802.11 TX queue.
-                            if split_idx > 0 && !cached_all_usb {
-                                std::thread::sleep(Duration::from_micros(1_000));
-                            }
-                            let (start, end) = subframe_ranges[split_idx];
+                        for (split_idx, &(start, end)) in
+                            subframe_ranges.iter().take(subframes_per_pkt).enumerate()
+                        {
                             let mut split_hdr = hdr;
                             split_hdr.subframe_count = 1;
                             split_hdr.sequence = base_seq.wrapping_add(split_idx as u16);
@@ -6563,7 +6563,7 @@ mod tests {
 
             // Chunk frames bounded by ratio_cap must never produce more than 2000 frames
             // into resampled buffer (which has capacity 2048 frames = 4096 samples).
-            let max_chunk_frames = (2048 / 2).min(1024).min(ratio_cap).max(1);
+            let max_chunk_frames = 1024usize.min(ratio_cap).max(1);
             let est_out_frames = (max_chunk_frames as f64) / ratio;
             assert!(
                 est_out_frames <= 2048.0,

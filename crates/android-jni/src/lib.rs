@@ -483,6 +483,7 @@ fn register_party_peer(
 /// a replay (or a new IP arrives at the peer cap), leaving state unchanged.
 /// The replay window is checked and advanced in place here because a plain
 /// `insert` would otherwise reset the watermark on every 500 ms feedback.
+#[allow(clippy::too_many_arguments)]
 fn update_party_peer_feedback(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
     src: SocketAddr,
@@ -1678,6 +1679,7 @@ pub fn android_send_media_command(cmd_code: u8) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn android_configure_dsp(
     bass_db: f32,
     pres_db: f32,
@@ -2934,8 +2936,8 @@ mod tests {
     #[test]
     fn test_interleaved_fec_history_pairs() {
         let mut hist = [[0u8; ADPCM_FEC_BYTES]; 4];
-        for i in 0..4 {
-            hist[i].fill(i as u8 + 1);
+        for (i, slot) in hist.iter_mut().enumerate() {
+            slot.fill(i as u8 + 1);
         }
         let mut p1 = [0u8; ADPCM_FEC_BYTES * 2];
         let mut p2 = [0u8; ADPCM_FEC_BYTES * 2];

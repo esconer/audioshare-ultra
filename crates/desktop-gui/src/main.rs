@@ -4025,7 +4025,7 @@ phone_rx_mode=1
     #[test]
     fn test_window_icon_opaque_pixels_are_never_black() {
         let icon = build_studio_window_icon();
-        for (i, chunk) in icon.rgba.chunks_exact(4).enumerate() {
+        for (i, chunk) in icon.rgba.as_chunks::<4>().0.iter().enumerate() {
             if chunk[3] > 0 {
                 assert!(
                     chunk[0] > 0 || chunk[1] > 0 || chunk[2] > 0,

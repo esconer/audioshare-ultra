@@ -135,6 +135,7 @@ struct SinkReopenState {
     last_attempt: Option<Instant>,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 impl SinkReopenState {
     const BACKOFF: Duration = Duration::from_millis(500);
 
@@ -2488,12 +2489,12 @@ mod tests {
 
         let seq_delta = base_seq.wrapping_sub(next_seq) as i16;
         assert_eq!(seq_delta, 20);
-        let would_rebase_without_dtx = dtx_silent || seq_delta > 48 || seq_delta < -32;
+        let would_rebase_without_dtx = dtx_silent || !(-32..=48).contains(&seq_delta);
         assert!(!would_rebase_without_dtx);
 
         // With dtx_silent set by SilenceHeartbeat, it MUST trigger rebase
         dtx_silent = true;
-        let should_rebase = dtx_silent || seq_delta > 48 || seq_delta < -32;
+        let should_rebase = dtx_silent || !(-32..=48).contains(&seq_delta);
         assert!(should_rebase);
 
         if should_rebase {

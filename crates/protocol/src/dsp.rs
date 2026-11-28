@@ -42,11 +42,11 @@ fn build_sinc_table(fc: f64) -> [[f32; SINC_TAPS]; SINC_PHASES + 1] {
     // creates an 11.8x kernel discontinuity that causes severe mirror imaging
     // on 96/192 kHz DACs and fractional clock-drift sweeps; exact 1:1 unity
     // pass-through is handled explicitly when `ratio == 1.0 && phase == 0.0`.
-    for p in 0..=SINC_PHASES {
+    for (p, row) in table.iter_mut().enumerate().take(SINC_PHASES + 1) {
         let frac = (p as f64) / (SINC_PHASES as f64);
         let mut raw = [0.0f64; SINC_TAPS];
         let mut sum = 0.0f64;
-        for k in 0..SINC_TAPS {
+        for (k, raw_coeff) in raw.iter_mut().enumerate().take(SINC_TAPS) {
             let x = (k as f64) - (SINC_CENTER as f64) - frac;
             let norm_x = x / HALF_WIDTH;
             let win = bessel_i0(BETA * (1.0 - norm_x * norm_x).max(0.0).sqrt()) * inv_i0_beta;
@@ -57,12 +57,12 @@ fn build_sinc_table(fc: f64) -> [[f32; SINC_TAPS]; SINC_PHASES + 1] {
                 arg.sin() / arg
             };
             let coeff = sinc * win;
-            raw[k] = coeff;
+            *raw_coeff = coeff;
             sum += coeff;
         }
         let inv_sum = 1.0 / sum;
-        for k in 0..SINC_TAPS {
-            table[p][k] = (raw[k] * inv_sum) as f32;
+        for (dst, src) in row.iter_mut().zip(raw.iter()) {
+            *dst = (*src * inv_sum) as f32;
         }
     }
     table
@@ -615,6 +615,12 @@ impl ClockDriftResampler {
     }
 }
 
+impl Default for ClockDriftResampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 2. Wait-Free SPSC Sample FIFO (Decouples 120-frame network quantum from Android SoC getFramesPerBurst())
 const FIFO_CAPACITY: usize = 65536; // Power of 2 (32768 stereo frames = 682 ms @ 48 kHz / 341 ms @ 96 kHz)
 const FIFO_MASK: usize = FIFO_CAPACITY - 1;
@@ -773,7 +779,7 @@ impl BurstDecouplerRing {
             let fade_samples = fade_frames * 2;
             let fade_start = safe_avail - fade_samples;
             let buf_ptr = self.buf.as_ptr() as *const f32;
-            for i in 0..safe_avail {
+            for (i, dst) in out.iter_mut().enumerate().take(safe_avail) {
                 let mut s = unsafe { *buf_ptr.add((r.wrapping_add(i)) & FIFO_MASK) };
                 if i >= fade_start {
                     let frame = (i - fade_start) / 2;
@@ -787,7 +793,7 @@ impl BurstDecouplerRing {
                     };
                     s *= gain;
                 }
-                out[i] = s;
+                *dst = s;
             }
             self.read_idx.0
                 .store(r.wrapping_add(safe_avail), Ordering::Release);
@@ -799,6 +805,12 @@ impl BurstDecouplerRing {
             inject_bluetooth_keepalive_dither(out, dither_rng);
             false
         }
+    }
+}
+
+impl Default for BurstDecouplerRing {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -841,7 +853,7 @@ impl TruePeakLimiter {
         const ATTACK: f32 = 0.25;
         const RELEASE: f32 = 0.0005;
 
-        for frame in stereo_samples.chunks_exact_mut(2) {
+        for frame in stereo_samples.as_chunks_mut::<2>().0 {
             let gain_diff = self.target_gain_linear - self.current_gain_linear;
             if gain_diff.abs() <= 1.0e-5 {
                 // Snap past f32 ULP stall (exact 1.0 unity / exact 0.0 mute, no subnormals).
@@ -942,7 +954,8 @@ pub fn inject_bluetooth_keepalive_dither(out: &mut [f32], rng_state: &mut u32) {
 }
 
 /// 5. ITU-R BS.775 Multi-Channel Surround Downmixer (7.1 / 5.1 / Quad / Mono -> 2.0 Stereo)
-/// Handles 5.1/7.1 headsets, planar Linux audio and mono sources
+///
+/// Handles 5.1/7.1 headsets, planar Linux audio and mono sources.
 #[inline]
 pub fn downmix_to_stereo(in_interleaved: &[f32], channels: usize, out_stereo: &mut [f32]) {
     const CENTER_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2; // -3.0 dB (0.7071)
@@ -1348,7 +1361,7 @@ mod tests {
 
         let in_frames = 480usize;
         let mut input = vec![0.0f32; in_frames * 2];
-        for frame in input.chunks_exact_mut(2) {
+        for frame in input.as_chunks_mut::<2>().0 {
             frame[0] = 0.25;
             frame[1] = -0.5;
         }
@@ -1363,7 +1376,9 @@ mod tests {
 
         // The 4-point history has filled long before the tail; DC must survive.
         for frame in output[..out_frames * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .skip(out_frames - 100)
         {
             assert!((frame[0] - 0.25).abs() < 1e-4, "L drift: {}", frame[0]);
@@ -1797,7 +1812,7 @@ mod tests {
         );
         // Mono expands to identical L/R; the same filter/interpolation is
         // applied to both channels, so they must stay equal after resampling.
-        for pair in out.chunks_exact(2) {
+        for pair in out.as_chunks::<2>().0 {
             assert!(
                 (pair[0] - pair[1]).abs() < 1e-6,
                 "L/R drifted apart after mono resampling: {} vs {}",

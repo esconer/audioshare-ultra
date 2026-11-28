@@ -551,6 +551,12 @@ impl ZeroJitterSequencer {
     }
 }
 
+impl Default for ZeroJitterSequencer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

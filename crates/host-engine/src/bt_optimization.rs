@@ -125,7 +125,7 @@ static LAST_MEDIA_CMD: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn media_command_due(last: Option<Instant>, now: Instant) -> bool {
-    last.map_or(true, |prev| now.saturating_duration_since(prev) >= MEDIA_CMD_MIN_INTERVAL)
+    last.is_none_or(|prev| now.saturating_duration_since(prev) >= MEDIA_CMD_MIN_INTERVAL)
 }
 
 /// Apply the offset synchronously. Used by both the async normal path and the
@@ -442,6 +442,10 @@ fn dispatch_mpris_dbus(method: &str) -> bool {
 }
 
 /// Executes Play/Pause/Next/Prev on the PC when the user taps their Bluetooth earbuds on the phone
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows")),
+    allow(clippy::needless_return)
+)]
 pub fn execute_remote_media_command(cmd: RemoteMediaCommand) {
     if cmd == RemoteMediaCommand::None {
         return;

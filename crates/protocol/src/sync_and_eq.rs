@@ -43,7 +43,7 @@ impl ChannelRole {
         if self == Self::Stereo {
             return;
         }
-        for frame in stereo_samples.chunks_exact_mut(2) {
+        for frame in stereo_samples.as_chunks_mut::<2>().0 {
             let l = frame[0];
             let r = frame[1];
             match self {
@@ -137,7 +137,7 @@ impl ChannelRoleBlender {
             return;
         }
         const ALPHA: f32 = 0.008; // ~2.6 ms time constant @ 48 kHz
-        for frame in stereo_samples.chunks_exact_mut(2) {
+        for frame in stereo_samples.as_chunks_mut::<2>().0 {
             self.ll += ALPHA * (t_ll - self.ll);
             self.lr += ALPHA * (t_lr - self.lr);
             self.rl += ALPHA * (t_rl - self.rl);
@@ -151,6 +151,7 @@ impl ChannelRoleBlender {
 }
 
 /// 2. Audiophile Bauer Stereophonic-to-Binaural Headphone Crossfeed (0.00ms Lookahead!)
+///
 /// Simulates studio monitor speakers at +/- 30 degrees by feeding a 270us (13-sample @ 48kHz)
 /// delayed, 700Hz low-pass filtered cross-signal into the opposite ear.
 pub struct BauerCrossfeedFilter {
@@ -201,7 +202,7 @@ impl BauerCrossfeedFilter {
         const ITD_SAMPLES: usize = 7; // 146 us ITD (+/-30 deg studio monitor angle, no 1.8kHz notch)
         const RAMP_STEP: f32 = 1.0 / 384.0; // ~8 ms smooth ramp @ 48 kHz
 
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
             let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
 
@@ -242,6 +243,12 @@ impl BauerCrossfeedFilter {
 
             self.idx = (self.idx + 1) & 15;
         }
+    }
+}
+
+impl Default for BauerCrossfeedFilter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -313,7 +320,14 @@ impl GroupSyncEstimator {
     }
 }
 
+impl Default for GroupSyncEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 4. Zero-Allocation Direct-Form II Transposed Stereo Biquad Filter
+///
 /// Supports smooth per-sample coefficient slewing and wet/dry fade so tapping
 /// EQ presets, moving sliders, or resetting to flat never clicks.
 #[derive(Clone, Copy)]
@@ -475,7 +489,7 @@ impl StereoBiquad {
         const COEFF_SLEW: f32 = 0.02; // ~1 ms time constant @ 48 kHz
         const WET_STEP: f32 = 1.0 / 240.0; // ~5 ms smooth ramp @ 48 kHz
 
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             if self.slewing {
                 self.b0 += COEFF_SLEW * (self.tgt_b0 - self.b0);
                 self.b1 += COEFF_SLEW * (self.tgt_b1 - self.b1);
@@ -598,6 +612,12 @@ impl StudioEqualizer {
     }
 }
 
+impl Default for StudioEqualizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 6. Zero-Latency "Night Mode" Upward Whisper Compressor & Explosion Tamer (0.00ms Lookahead)
 /// - Boosts quiet movie dialogue & game footsteps (-49 dBFS .. -18 dBFS) by up to +10.9 dB
 /// - Tames sudden loud explosions/gunshots above -11 dBFS with a 4:1 ratio
@@ -672,7 +692,7 @@ impl NightModeCompressor {
             self.env = 0.0;
             return;
         }
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             let l = sanitize_audio_sample(frame[0]);
             let r = sanitize_audio_sample(frame[1]);
             self.gain_env += 0.008 * (1.0 - self.gain_env);
@@ -687,7 +707,7 @@ impl NightModeCompressor {
 
     #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             let l = sanitize_audio_sample(frame[0]);
             let r = sanitize_audio_sample(frame[1]);
             let peak = l.abs().max(r.abs()) + 1.0e-25;
@@ -724,6 +744,12 @@ impl NightModeCompressor {
             frame[0] = (l * self.gain_env).clamp(-0.84, 0.84);
             frame[1] = (r * self.gain_env).clamp(-0.84, 0.84);
         }
+    }
+}
+
+impl Default for NightModeCompressor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -809,6 +835,7 @@ impl LatencySonar {
 }
 
 /// 8. 1st-Order Psychoacoustic Noise-Shaped TPDF Dither (Boosts 16-bit perceived SNR from 96dB to 108dB)
+///
 /// Shifts quantization noise out of the 1-4kHz human vocal band up into >16kHz.
 pub struct NoiseShapedQuantizer {
     err_l: f32,
@@ -902,7 +929,14 @@ impl NoiseShapedQuantizer {
     }
 }
 
+impl Default for NoiseShapedQuantizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 9. Phone Microphone 80Hz High-Pass Rumble Filter & Soft-Knee Downward Noise Gate
+///
 /// Eliminates desk thumps, AC hum, and PC fan bleed when using Phone-as-PC-Mic.
 pub struct MicRumbleAndNoiseGate {
     hp_x1_l: f32,
@@ -929,7 +963,7 @@ impl MicRumbleAndNoiseGate {
         const R: f32 = 0.98958;
         const GATE_THRESH: f32 = 0.0056; // -45 dBFS noise gate threshold
 
-        for frame in stereo.chunks_exact_mut(2) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]);
             let in_r = sanitize_audio_sample(frame[1]);
             let mut hp_l = R * (self.hp_y1_l + in_l - self.hp_x1_l);
@@ -959,6 +993,12 @@ impl MicRumbleAndNoiseGate {
             frame[0] = hp_l * gate_gain;
             frame[1] = hp_r * gate_gain;
         }
+    }
+}
+
+impl Default for MicRumbleAndNoiseGate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1487,7 +1527,7 @@ mod tests {
         }
         let mut mono_out = [0i16; 240];
         quantizer.quantize_stereo_subframe(&mono, &mut mono_out);
-        for frame in mono_out.chunks_exact(2) {
+        for frame in mono_out.as_chunks::<2>().0 {
             assert_eq!(
                 frame[0], frame[1],
                 "mono input must produce an exactly zero Side channel"
@@ -1497,8 +1537,8 @@ mod tests {
         // Uncorrelated stereo still receives independent dither and must stay
         // finite and within the 16-bit range.
         let mut stereo = [0.0f32; 240];
-        for i in 0..240 {
-            stereo[i] = if i & 1 == 0 { 0.3 } else { -0.2 };
+        for (i, slot) in stereo.iter_mut().enumerate() {
+            *slot = if i & 1 == 0 { 0.3 } else { -0.2 };
         }
         let mut stereo_out = [0i16; 240];
         quantizer.quantize_stereo_subframe(&stereo, &mut stereo_out);
@@ -1517,7 +1557,7 @@ mod tests {
         // Anti-phase stereo at full scale: the extracted side signal reached
         // 1.414 and clipped before the output limiter even saw it.
         let mut anti_phase = [0.0f32; 240];
-        for frame in anti_phase.chunks_exact_mut(2) {
+        for frame in anti_phase.as_chunks_mut::<2>().0 {
             frame[0] = 1.0;
             frame[1] = -1.0;
         }
@@ -1567,7 +1607,9 @@ mod tests {
         for _ in 0..4 {
             quantizer.quantize_stereo_subframe(&mono, &mut mono_out);
             mismatches += mono_out
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .filter(|frame| frame[0] != frame[1])
                 .count();
         }
