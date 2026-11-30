@@ -866,11 +866,14 @@ fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
 
 /// Emergency PLC watermark for the output decoupler, in samples.
 ///
-/// During healthy playback the burst floor is capped at two subframes so a
-/// large Dolby/BT callback never trips PLC on every drain. Once a real stall is
-/// underway (`consecutive_empty_ticks > 0`) the floor lifts to one full HAL
-/// burst so those callbacks receive continuous, smooth PLC fade-out instead of
-/// chopped underruns. The result stays below one subframe of FIFO headroom.
+/// During steady playback (`consecutive_empty_ticks == 0 && !link_jittering`)
+/// the burst floor is capped at two subframes so a large Dolby/BT callback
+/// never trips PLC on every normal drain. Once a stall begins
+/// (`consecutive_empty_ticks >= 1`) or the adaptive Wi-Fi cushion is actively
+/// elevated above its baseline floor (`link_jittering`), the floor lifts to
+/// one full HAL burst so those callbacks receive continuous, smooth PLC
+/// fade-out instead of partial-callback underruns. The result stays below one
+/// subframe of FIFO headroom.
 #[inline]
 fn plc_emergency_watermark_samples(
     base_plc_samples: usize,
@@ -878,10 +881,9 @@ fn plc_emergency_watermark_samples(
     one_subframe_samples: usize,
     fifo_watermark: usize,
     consecutive_empty_ticks: u16,
+    link_jittering: bool,
 ) -> usize {
-    // Only lift the PLC floor to a full 20-27 ms BT/Dolby burst after a real
-    // >=10 ms stall (`>= 4` ticks), not on a single momentary dip.
-    let plc_burst_floor = if consecutive_empty_ticks >= 4 {
+    let plc_burst_floor = if link_jittering || consecutive_empty_ticks >= 1 {
         hal_burst_samples
     } else {
         hal_burst_samples.min(one_subframe_samples * 2)
@@ -889,6 +891,16 @@ fn plc_emergency_watermark_samples(
     base_plc_samples
         .max(plc_burst_floor)
         .min(fifo_watermark.saturating_sub(one_subframe_samples).max(2))
+}
+
+#[inline]
+fn is_link_jittering(
+    adaptive_wifi_subframes: f32,
+    initial_wifi_floor: f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+) -> bool {
+    adaptive_wifi_subframes > initial_wifi_floor.max(hal_burst_sf + hal_margin_sf) + 1.0
 }
 
 /// Dynamic backward resync threshold, bounded by the sequencer ring.
@@ -944,6 +956,53 @@ fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMP
 #[inline]
 fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
     mode == CodecMode::OpusRld || primary_payload.get(2) == Some(&TAG_OPUS_RLD)
+}
+
+#[derive(Clone)]
+struct OpusPacketSlot {
+    seq: Option<u16>,
+    len: u16,
+    data: [u8; MAX_OPUS_SUBFRAME_BYTES],
+    /// True when this subframe was recovered from an Opus RED blob in a
+    /// neighbour's FEC field instead of arriving as primary audio.
+    /// Pop-time accounting uses it to count recovery as FEC, never as
+    /// a played primary frame (mirrors the ADPCM FEC path).
+    from_red: bool,
+}
+
+/// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
+/// sequencer, Opus ring, and per-slot codec-mode table, and reset the stateful
+/// Opus/CELT decoder when a jump skips more than 4 subframes (>10 ms) so
+/// stale CELT bit-reservoir/LPC state cannot corrupt the new playhead position.
+#[inline]
+fn clear_skipped_playhead_slots(
+    old_play_seq: u16,
+    new_play_seq: u16,
+    sequencer: &ZeroJitterSequencer,
+    opus_ring: &mut [OpusPacketSlot],
+    slot_codec_mode: &mut [Option<(u16, CodecMode)>],
+    opus_decoder: &mut Option<OpusStreamDecoder>,
+) {
+    let skipped = new_play_seq.wrapping_sub(old_play_seq) as i16;
+    if skipped <= 0 {
+        return;
+    }
+    let mut s = old_play_seq;
+    while s != new_play_seq {
+        sequencer.clear_slot(s);
+        let idx = (s as usize) & (RING_SLOTS - 1);
+        if opus_ring[idx].seq == Some(s) {
+            opus_ring[idx].seq = None;
+            opus_ring[idx].from_red = false;
+        }
+        if matches!(slot_codec_mode[idx], Some((seq_tag, _)) if seq_tag == s) {
+            slot_codec_mode[idx] = None;
+        }
+        s = s.wrapping_add(1);
+    }
+    if skipped > 4 {
+        *opus_decoder = None;
+    }
 }
 
 /// Decode a compressed-mode primary payload by its self-identifying tag.
@@ -2326,17 +2385,6 @@ impl ClientEngine {
         // time, so a single reordered Wi-Fi packet (<15 ms before playback)
         // is decoded in strict stream order instead of being permanently
         // discarded by the stateful CELT decoder.
-        #[derive(Clone)]
-        struct OpusPacketSlot {
-            seq: Option<u16>,
-            len: u16,
-            data: [u8; MAX_OPUS_SUBFRAME_BYTES],
-            /// True when this subframe was recovered from an Opus RED blob in a
-            /// neighbour's FEC field instead of arriving as primary audio.
-            /// Pop-time accounting uses it to count recovery as FEC, never as
-            /// a played primary frame (mirrors the ADPCM FEC path).
-            from_red: bool,
-        }
         let mut opus_ring = vec![
             OpusPacketSlot {
                 seq: None,
@@ -3590,19 +3638,14 @@ impl ClientEngine {
                         probe = probe.wrapping_add(1);
                     }
                     if (target.wrapping_sub(next_play_seq) as i16) > 0 {
-                        let mut s = next_play_seq;
-                        while s != target {
-                            sequencer.clear_slot(s);
-                            let idx = (s as usize) & (RING_SLOTS - 1);
-                            if opus_ring[idx].seq == Some(s) {
-                                opus_ring[idx].seq = None;
-                                opus_ring[idx].from_red = false;
-                            }
-                            if matches!(slot_codec_mode[idx], Some((seq_tag, _)) if seq_tag == s) {
-                                slot_codec_mode[idx] = None;
-                            }
-                            s = s.wrapping_add(1);
-                        }
+                        clear_skipped_playhead_slots(
+                            next_play_seq,
+                            target,
+                            &sequencer,
+                            &mut opus_ring,
+                            &mut slot_codec_mode,
+                            &mut opus_decoder,
+                        );
                         next_play_seq = target;
                         sequencer.arm_declick();
                         consecutive_empty_ticks = 0;
@@ -3646,9 +3689,9 @@ impl ClientEngine {
             // Detect silent `BurstDecouplerRing` partial/empty underruns from
             // the audio callback (invisible to HAL XRun counts because the
             // callback returns CONTINUE with faded/zero-filled samples). When
-            // one happens during active playback, arm a fade-in so recovery
-            // does not click from 0 -> full-scale, and expand the adaptive
-            // cushion so the decoupler rises out of the underrun zone.
+            // one happens during active playback, expand the adaptive cushion
+            // so the decoupler rises out of the underrun zone (`BurstDecouplerRing`
+            // handles the consumer-side recovery fade via `needs_recovery_fade`).
             let cur_ring_underruns = current_ring_underruns!();
             let dtx_or_unready = !stream_initialized
                 || !prebuffer_ready
@@ -3675,7 +3718,6 @@ impl ClientEngine {
                 } else {
                     adaptive_ceiling
                 };
-                sequencer.arm_fade_in();
                 let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
                 adaptive_wifi_subframes = (growth_base + 2.0).min(underrun_ceiling);
                 cushion_hold_until = Instant::now() + adaptive_hold_duration(usb_link, 6_000);
@@ -3845,6 +3887,12 @@ impl ClientEngine {
                 one_subframe_samples,
                 fifo_watermark,
                 consecutive_empty_ticks,
+                is_link_jittering(
+                    adaptive_wifi_subframes,
+                    initial_wifi_floor,
+                    hal_burst_sf,
+                    hal_margin_sf,
+                ),
             );
             last_fifo_watermark = fifo_watermark;
             last_plc_watermark = plc_emergency_watermark;
@@ -3871,19 +3919,14 @@ impl ClientEngine {
                     hal_burst_sf,
                 ) {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
-                    let mut s = old_play_seq;
-                    while s != next_play_seq {
-                        sequencer.clear_slot(s);
-                        let idx = (s as usize) & (RING_SLOTS - 1);
-                        if opus_ring[idx].seq == Some(s) {
-                            opus_ring[idx].seq = None;
-                            opus_ring[idx].from_red = false;
-                        }
-                        if matches!(slot_codec_mode[idx], Some((seq_tag, _)) if seq_tag == s) {
-                            slot_codec_mode[idx] = None;
-                        }
-                        s = s.wrapping_add(1);
-                    }
+                    clear_skipped_playhead_slots(
+                        old_play_seq,
+                        next_play_seq,
+                        &sequencer,
+                        &mut opus_ring,
+                        &mut slot_codec_mode,
+                        &mut opus_decoder,
+                    );
                     sequencer.arm_declick();
                 }
             }
@@ -4279,22 +4322,16 @@ impl ClientEngine {
                     hal_burst_sf,
                 ) {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
-                    // Invalidate every skipped slot in both `sequencer` and
-                    // `opus_ring` so a 16-bit sequence wraparound (~2.73 min
-                    // later) can never replay or collide with a skipped frame.
-                    let mut s = old_play_seq;
-                    while s != next_play_seq {
-                        sequencer.clear_slot(s);
-                        let idx = (s as usize) & (RING_SLOTS - 1);
-                        if opus_ring[idx].seq == Some(s) {
-                            opus_ring[idx].seq = None;
-                            opus_ring[idx].from_red = false;
-                        }
-                        if matches!(slot_codec_mode[idx], Some((seq_tag, _)) if seq_tag == s) {
-                            slot_codec_mode[idx] = None;
-                        }
-                        s = s.wrapping_add(1);
-                    }
+                    // Invalidate every skipped slot in `sequencer`, `opus_ring`,
+                    // and `slot_codec_mode`, and reset `opus_decoder` on >4-frame skips.
+                    clear_skipped_playhead_slots(
+                        old_play_seq,
+                        next_play_seq,
+                        &sequencer,
+                        &mut opus_ring,
+                        &mut slot_codec_mode,
+                        &mut opus_decoder,
+                    );
                     // Fast-forward skipped real audio; splice the next frame
                     // from the last played sample instead of clicking.
                     sequencer.arm_declick();
@@ -6627,35 +6664,149 @@ mod tests {
     }
 
     #[test]
-    fn test_plc_emergency_watermark_lifts_only_during_active_stall() {
+    fn test_plc_emergency_watermark_lifts_on_stall_or_jitter() {
         let one_sf = 240usize; // 120 stereo frames @ 48 kHz
         let bt_burst = 1764usize; // 882 stereo frames
         let fifo_wm = bt_burst + one_sf * 5;
 
-        let steady = plc_emergency_watermark_samples(one_sf, bt_burst, one_sf, fifo_wm, 0);
+        // Steady playback with no jitter keeps the watermark at 2 subframes.
+        let steady = plc_emergency_watermark_samples(one_sf, bt_burst, one_sf, fifo_wm, 0, false);
         assert_eq!(steady, one_sf * 2);
 
-        let stall = plc_emergency_watermark_samples(one_sf, bt_burst, one_sf, fifo_wm, 4);
-        assert_eq!(stall, bt_burst);
+        // Lifting immediately on the first empty tick (ticks >= 1) or active link
+        // jitter avoids partial-callback underruns on large BT/Dolby bursts.
+        let stall_tick1 =
+            plc_emergency_watermark_samples(one_sf, bt_burst, one_sf, fifo_wm, 1, false);
+        assert_eq!(stall_tick1, bt_burst);
+
+        let stall_tick4 =
+            plc_emergency_watermark_samples(one_sf, bt_burst, one_sf, fifo_wm, 4, false);
+        assert_eq!(stall_tick4, bt_burst);
     }
 
     #[test]
-    fn test_plc_emergency_watermark_stays_bounded_on_isolated_dip() {
-        let one_sf = 240usize;
-        let dolby_burst = 2560usize; // 1280 stereo frames (26.7 ms)
+    fn test_plc_emergency_watermark_dolby_1280_jitter_gated() {
+        let one_sf = 240usize; // 120 stereo frames @ 48 kHz
+        let dolby_burst = 2560usize; // 1280 stereo frames (26.67 ms)
+        let hal_burst_sf = dolby_burst as f32 / one_sf as f32; // 10.67 sf
+        let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, false);
+        let initial_wifi_floor = 3.5f32;
         let fifo_wm = dolby_burst + one_sf * 5;
 
-        for ticks in 1..=3u16 {
-            assert_eq!(
-                plc_emergency_watermark_samples(one_sf, dolby_burst, one_sf, fifo_wm, ticks),
-                one_sf * 2,
-                "isolated dip at tick {ticks} must stay capped at 2 subframes"
-            );
-        }
+        // Baseline (steady, non-jittering) Dolby playback must stay capped at 2 sf
+        // so normal 1280-frame HAL drains never trip emergency PLC.
+        let steady_jitter =
+            is_link_jittering(initial_wifi_floor, initial_wifi_floor, hal_burst_sf, hal_margin_sf);
+        assert!(!steady_jitter);
         assert_eq!(
-            plc_emergency_watermark_samples(one_sf, dolby_burst, one_sf, fifo_wm, 4),
+            plc_emergency_watermark_samples(
+                one_sf,
+                dolby_burst,
+                one_sf,
+                fifo_wm,
+                0,
+                steady_jitter,
+            ),
+            one_sf * 2
+        );
+
+        // When adaptive_wifi_subframes exceeds baseline + 1.0 sf (link jittering),
+        // the floor lifts to the full 1280-frame Dolby burst even before ticks >= 1.
+        let baseline = initial_wifi_floor.max(hal_burst_sf + hal_margin_sf);
+        assert!(!is_link_jittering(
+            baseline + 1.0,
+            initial_wifi_floor,
+            hal_burst_sf,
+            hal_margin_sf,
+        ));
+        let jittering = is_link_jittering(
+            baseline + 1.1,
+            initial_wifi_floor,
+            hal_burst_sf,
+            hal_margin_sf,
+        );
+        assert!(jittering);
+        assert_eq!(
+            plc_emergency_watermark_samples(one_sf, dolby_burst, one_sf, fifo_wm, 0, jittering),
             dolby_burst
         );
+
+        // And on the first empty tick (ticks >= 1), the floor also lifts to the full burst.
+        for ticks in 1..=4u16 {
+            assert_eq!(
+                plc_emergency_watermark_samples(one_sf, dolby_burst, one_sf, fifo_wm, ticks, false),
+                dolby_burst,
+                "active stall tick {ticks} must lift Dolby watermark to full burst"
+            );
+        }
+    }
+
+    #[test]
+    fn test_skip_over_four_subframes_resets_opus_decoder_and_clears_slots() {
+        let sequencer = ZeroJitterSequencer::new();
+        let frame = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        let mut opus_ring = vec![
+            OpusPacketSlot {
+                seq: None,
+                len: 0,
+                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+                from_red: false,
+            };
+            RING_SLOTS
+        ];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+
+        // Skipping <= 4 subframes preserves the stateful Opus decoder while clearing
+        // skipped slots.
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        for s in 10u16..14u16 {
+            assert!(sequencer.push_primary(s, &frame));
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            opus_ring[idx].seq = Some(s);
+            opus_ring[idx].from_red = true;
+            slot_codec_mode[idx] = Some((s, CodecMode::OpusRld));
+        }
+        clear_skipped_playhead_slots(
+            10,
+            14,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+        assert!(opus_decoder.is_some(), "skip of 4 subframes must keep opus_decoder");
+        for s in 10u16..14u16 {
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            assert!(sequencer.is_slot_missing(s));
+            assert_eq!(opus_ring[idx].seq, None);
+            assert!(!opus_ring[idx].from_red);
+            assert_eq!(slot_codec_mode[idx], None);
+        }
+
+        // Skipping > 4 subframes (including u16 wraparound) resets opus_decoder = None.
+        for offset in 0u16..5u16 {
+            let s = 65_534u16.wrapping_add(offset);
+            assert!(sequencer.push_primary(s, &frame));
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            opus_ring[idx].seq = Some(s);
+            slot_codec_mode[idx] = Some((s, CodecMode::OpusRld));
+        }
+        clear_skipped_playhead_slots(
+            65_534,
+            3,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+        assert!(opus_decoder.is_none(), "skip of 5 subframes must reset opus_decoder");
+        for offset in 0u16..5u16 {
+            let s = 65_534u16.wrapping_add(offset);
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            assert!(sequencer.is_slot_missing(s));
+            assert_eq!(opus_ring[idx].seq, None);
+            assert_eq!(slot_codec_mode[idx], None);
+        }
     }
 
     #[test]

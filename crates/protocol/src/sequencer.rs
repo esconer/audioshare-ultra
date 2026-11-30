@@ -14,9 +14,9 @@ const STATUS_BUSY: u32 = 3;
 const HISTORY_FRAMES: usize = 720; // 15.0ms pitch search window (down to 80Hz fundamental)
 const HISTORY_STEREO_SAMPLES: usize = HISTORY_FRAMES * 2;
 const CROSSFADE_FRAMES: usize = 32; // 0.66ms raised-cosine overlap-add crossfade
-/// Tick-1 WSOLA onset splice length (0.17 ms): continues seamlessly from the
-/// last played sample without smearing a 32-frame static-DC flatline.
-const PLC_ONSET_SPLICE_FRAMES: usize = 8;
+/// Tick-1 WSOLA onset splice length (0.08 ms): slope-predicted continuation
+/// from the last played sample without smearing a 32-frame static-DC flatline.
+const PLC_ONSET_SPLICE_FRAMES: usize = 4;
 /// Linear correction applied when a lossy FEC reconstruction is followed by a
 /// bit-exact primary frame. 8 frames = 0.17 ms at 48 kHz: long enough to hide
 /// the accumulated ADPCM error, short enough to leave the transient intact.
@@ -126,17 +126,37 @@ impl ZeroJitterSequencer {
             self.pending_fade_in = false;
             self.pending_declick = false;
         } else if self.pending_declick {
-            let [last_l, last_r] = self.last_played;
-            // 48 frames = 1.0 ms C1-continuous convex raised-cosine crossfade:
-            // hides both DC steps and lookahead/phase jumps across codec
-            // transitions (e.g. Lossless 0 ms <-> Opus 2.5 ms) or post-stall
-            // skips without ever overshooting ±1.0 and slamming the limiter.
-            const SPLICE_FRAMES: usize = 48;
-            for i in 0..SPLICE_FRAMES {
-                let alpha = (i as f32) / (SPLICE_FRAMES as f32);
-                let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
-                out[i * 2] = last_l * w + out[i * 2] * (1.0 - w);
-                out[i * 2 + 1] = last_r * w + out[i * 2 + 1] * (1.0 - w);
+            let recent_peak = self.history[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]
+                .iter()
+                .fold(0.0f32, |m, s| m.max(s.abs()));
+            let mut ac_diff = 0.0f32;
+            let hist_tail = &self.history[(HISTORY_FRAMES - 32) * 2..];
+            for k in 1..32 {
+                ac_diff += (hist_tail[k * 2] - hist_tail[(k - 1) * 2]).abs()
+                    + (hist_tail[k * 2 + 1] - hist_tail[(k - 1) * 2 + 1]).abs();
+            }
+            if recent_peak >= 0.0015 && ac_diff > 1e-3 {
+                // Active AC waveform: pitch-matched WSOLA continuation crossfade
+                // avoids smearing high-frequency tones across a 48-frame DC hold.
+                let (lag, frac) = self.find_best_pitch_period();
+                for i in 0..CROSSFADE_FRAMES {
+                    let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
+                    let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+                    let (hl, hr) = self.sample_wsola_at(lag, frac, i);
+                    out[i * 2] = hl * w + out[i * 2] * (1.0 - w);
+                    out[i * 2 + 1] = hr * w + out[i * 2 + 1] * (1.0 - w);
+                }
+            } else {
+                let [last_l, last_r] = self.last_played;
+                // 48 frames = 1.0 ms C1-continuous convex raised-cosine crossfade:
+                // hides DC steps without ever overshooting ±1.0 and slamming the limiter.
+                const SPLICE_FRAMES: usize = 48;
+                for i in 0..SPLICE_FRAMES {
+                    let alpha = (i as f32) / (SPLICE_FRAMES as f32);
+                    let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+                    out[i * 2] = last_l * w + out[i * 2] * (1.0 - w);
+                    out[i * 2 + 1] = last_r * w + out[i * 2 + 1] * (1.0 - w);
+                }
             }
             self.pending_declick = false;
         }
@@ -317,10 +337,11 @@ impl ZeroJitterSequencer {
         self.history[keep..].copy_from_slice(frame);
     }
 
-    /// Find best pitch period P in [48..=600] frames (80 Hz .. 1000 Hz) via
-    /// energy-normalized joint-stereo autocorrelation with ±1 lag refinement.
+    /// Find best pitch period P in [16..=600] frames (80 Hz .. 3000 Hz) via
+    /// energy-normalized joint-stereo autocorrelation, dense search in [16..=96],
+    /// ±1 lag refinement, and parabolic sub-sample interpolation.
     #[inline]
-    fn find_best_pitch_period(&self) -> usize {
+    fn find_best_pitch_period(&self) -> (usize, f32) {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         let eval_lag = |lag: usize| -> f32 {
             let cand_start = template_start - lag;
@@ -340,10 +361,23 @@ impl ZeroJitterSequencer {
 
         let mut coarse_lag = SUBFRAME_FRAMES;
         let mut best_score = f32::MIN;
-        for lag in (48..=600).step_by(2) {
+        // Dense search for short high-frequency periods [16..=96] (up to 3 kHz)
+        // plus step-2 search for [98..=600] with 0.2% anti-harmonic margin so
+        // integer multiples (2x, 3x period) do not steal the lock from the fundamental.
+        for lag in 16..=96 {
             let score = eval_lag(lag);
-            // Require a 0.2% margin over the running peak so integer multiples
-            // (2x, 3x period) do not steal the lock from the true fundamental.
+            let threshold = if best_score == f32::MIN {
+                f32::MIN
+            } else {
+                best_score + best_score.abs() * 0.002
+            };
+            if score > threshold {
+                best_score = score;
+                coarse_lag = lag;
+            }
+        }
+        for lag in (98..=600).step_by(2) {
+            let score = eval_lag(lag);
             let threshold = if best_score == f32::MIN {
                 f32::MIN
             } else {
@@ -358,7 +392,7 @@ impl ZeroJitterSequencer {
         // Refine ±1 frame around coarse peak so odd pitch periods (e.g. 440 Hz = 109)
         // lock cleanly without frame-to-frame phase drift.
         let mut best_lag = coarse_lag;
-        let lo = coarse_lag.saturating_sub(1).max(48);
+        let lo = coarse_lag.saturating_sub(1).max(16);
         let hi = (coarse_lag + 1).min(600);
         for lag in lo..=hi {
             if lag == coarse_lag {
@@ -370,7 +404,55 @@ impl ZeroJitterSequencer {
                 best_lag = lag;
             }
         }
-        best_lag
+
+        // Parabolic sub-sample refinement [-0.5, 0.5] to avoid 15-60 deg HF phase error.
+        let mut frac = 0.0f32;
+        if best_lag > 16 && best_lag < 600 {
+            let s_m = eval_lag(best_lag - 1);
+            let s_p = eval_lag(best_lag + 1);
+            let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
+            if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
+                frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        (best_lag, frac)
+    }
+
+    #[inline]
+    fn sample_history_interp(&self, pos_f: f32) -> (f32, f32) {
+        let clamped = pos_f.clamp(0.0, (HISTORY_FRAMES - 1) as f32);
+        let idx = clamped.floor() as usize;
+        if idx >= HISTORY_FRAMES - 1 {
+            return (
+                self.history[(HISTORY_FRAMES - 1) * 2],
+                self.history[(HISTORY_FRAMES - 1) * 2 + 1],
+            );
+        }
+        let a = clamped - (idx as f32);
+        let l0 = self.history[idx * 2];
+        let r0 = self.history[idx * 2 + 1];
+        let l1 = self.history[(idx + 1) * 2];
+        let r1 = self.history[(idx + 1) * 2 + 1];
+        (l0 + (l1 - l0) * a, r0 + (r1 - r0) * a)
+    }
+
+    #[inline]
+    fn sample_wsola_at(&self, pitch_lag: usize, frac: f32, i: usize) -> (f32, f32) {
+        let cycle_off = i % pitch_lag;
+        let base_pos = (HISTORY_FRAMES - pitch_lag + cycle_off) as f32 + frac;
+        let (l0, r0) = self.sample_history_interp(base_pos);
+        if pitch_lag < SUBFRAME_FRAMES {
+            let xfade = (pitch_lag / 3).clamp(4, 16);
+            if cycle_off >= pitch_lag - xfade && HISTORY_FRAMES >= 2 * pitch_lag {
+                let k = cycle_off - (pitch_lag - xfade);
+                let alpha = (k as f32 + 0.5) / (xfade as f32);
+                let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+                let next_pos = (HISTORY_FRAMES - 2 * pitch_lag + cycle_off) as f32 + frac;
+                let (l1, r1) = self.sample_history_interp(next_pos);
+                return (l0 * (1.0 - w_in) + l1 * w_in, r0 * (1.0 - w_in) + r1 * w_in);
+            }
+        }
+        (l0, r0)
     }
 
     /// Consumer (Real-Time Audio Thread): Pop next 2.5ms subframe with WSOLA Pitch-Period PLC
@@ -451,11 +533,11 @@ impl ZeroJitterSequencer {
 
         // WSOLA Pitch-Period Waveform Extrapolation
         self.consecutive_plc_count += 1;
-        // Quiet fade-outs / between-song silence (<-48 dBFS): ramp cleanly to digital silence.
+        // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
         let recent_peak = self.history[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]
             .iter()
             .fold(0.0f32, |m, s| m.max(s.abs()));
-        if recent_peak < 0.004 {
+        if recent_peak < 0.0015 {
             let [last_l, last_r] = self.last_played;
             for i in 0..SUBFRAME_FRAMES {
                 let w = if i < CROSSFADE_FRAMES {
@@ -490,19 +572,20 @@ impl ZeroJitterSequencer {
         } else {
             (0.0f32, 0.0f32)
         };
-        let pitch_lag = self.find_best_pitch_period();
+        let (pitch_lag, pitch_frac) = self.find_best_pitch_period();
         let [last_l, last_r] = self.last_played;
+        let prev_l = self.history[(HISTORY_FRAMES - 2) * 2];
+        let prev_r = self.history[(HISTORY_FRAMES - 2) * 2 + 1];
+        let slope_l = last_l - prev_l;
+        let slope_r = last_r - prev_r;
 
         // Keep an unattenuated copy of the extrapolated waveform so `self.history`
         // does not compound `0.85^k` volume collapse across consecutive PLC ticks.
         let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        let copy_start = HISTORY_FRAMES - pitch_lag;
         for i in 0..SUBFRAME_FRAMES {
             let frac = (i as f32) / ((SUBFRAME_FRAMES - 1) as f32);
             let attenuation = start_attenuation + (target_attenuation - start_attenuation) * frac;
-            let src_frame = copy_start + (i % pitch_lag);
-            let raw_l = self.history[src_frame * 2];
-            let raw_r = self.history[src_frame * 2 + 1];
+            let (raw_l, raw_r) = self.sample_wsola_at(pitch_lag, pitch_frac, i);
             raw_plc[i * 2] = raw_l;
             raw_plc[i * 2 + 1] = raw_r;
 
@@ -511,10 +594,12 @@ impl ZeroJitterSequencer {
 
             if self.consecutive_plc_count == 1 {
                 if i < PLC_ONSET_SPLICE_FRAMES {
-                    let alpha = (i as f32) / ((PLC_ONSET_SPLICE_FRAMES - 1) as f32);
+                    let alpha = (i as f32) / (PLC_ONSET_SPLICE_FRAMES as f32);
                     let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
-                    l = last_l * (1.0 - w_in) + l * w_in;
-                    r = last_r * (1.0 - w_in) + r * w_in;
+                    let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
+                    let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
+                    l = pred_l * (1.0 - w_in) + l * w_in;
+                    r = pred_r * (1.0 - w_in) + r * w_in;
                 }
             } else if i < CROSSFADE_FRAMES {
                 let alpha = (i as f32) / ((CROSSFADE_FRAMES - 1) as f32);
@@ -530,10 +615,9 @@ impl ZeroJitterSequencer {
         // Prepare continuation tail at the current output attenuation for the next
         // PLC frame or real packet recovery.
         for i in 0..CROSSFADE_FRAMES {
-            let src_frame = copy_start + ((SUBFRAME_FRAMES + i) % pitch_lag);
-            self.plc_recovery_tail[i * 2] = self.history[src_frame * 2] * target_attenuation;
-            self.plc_recovery_tail[i * 2 + 1] =
-                self.history[src_frame * 2 + 1] * target_attenuation;
+            let (rl, rr) = self.sample_wsola_at(pitch_lag, pitch_frac, SUBFRAME_FRAMES + i);
+            self.plc_recovery_tail[i * 2] = rl * target_attenuation;
+            self.plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
         }
 
         self.last_pop_was_fec = false;
@@ -701,7 +785,7 @@ mod tests {
             seq.history[n * 2 + 1] = -v;
         }
 
-        let lag = seq.find_best_pitch_period();
+        let (lag, _frac) = seq.find_best_pitch_period();
         println!("anti-phase pitch lag: {}", lag);
         assert!(
             (lag as i32 - 200).abs() <= 2,
@@ -1114,5 +1198,142 @@ mod tests {
         seq.finalize_external_frame(&mut rec, false);
         assert!(rec[0].abs() < 0.05, "expected recovery declick splice from 0.0, got {}", rec[0]);
         assert!((rec[SUBFRAME_STEREO_SAMPLES - 1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_wsola_plc_high_melody_continuity_above_1khz() {
+        // 1500 Hz -> exact 32-frame period (< SUBFRAME_FRAMES=120) tests dense HF
+        // search [16..=96] + raised-cosine overlap-add crossfading; 1750 Hz (~27.43
+        // frames) exercises parabolic sub-sample interpolation across non-integer lag.
+        for (freq, expected_lag) in [(1500.0f32, Some(32i32)), (1750.0f32, None)] {
+            let mut seq = ZeroJitterSequencer::new();
+            let mut prev_sample = 0.0f32;
+            for s in 0..6u16 {
+                let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    let n = s as usize * SUBFRAME_FRAMES + i;
+                    let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                    frame[i * 2] = v;
+                    frame[i * 2 + 1] = v;
+                }
+                assert!(seq.push_primary(s, &frame));
+                let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+                prev_sample = out[SUBFRAME_STEREO_SAMPLES - 2];
+            }
+
+            let (lag, frac) = seq.find_best_pitch_period();
+            assert!(
+                lag < SUBFRAME_FRAMES,
+                "freq={freq}: expected pitch_lag < SUBFRAME_FRAMES, got lag={lag} frac={frac}"
+            );
+            if let Some(exp) = expected_lag {
+                assert!(
+                    (lag as i32 - exp).abs() <= 1,
+                    "freq={freq}: expected lag near {exp}, got lag={lag} frac={frac}"
+                );
+            }
+
+            let mut plc_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(6, &mut plc_out), STATUS_EMPTY);
+            let energy: f32 = plc_out.iter().map(|x| x * x).sum();
+            assert!(energy > 1.0, "freq={freq}: HF WSOLA PLC lost harmonic energy: {energy}");
+
+            let max_theoretical_step = 0.5 * (std::f32::consts::TAU * freq / 48_000.0);
+            let mut max_step = 0.0f32;
+            for i in 0..SUBFRAME_FRAMES {
+                max_step = max_step.max((plc_out[i * 2] - prev_sample).abs());
+                prev_sample = plc_out[i * 2];
+            }
+            assert!(
+                max_step < max_theoretical_step * 1.8,
+                "freq={freq}: HF WSOLA PLC clicked with step {max_step} (ref slope step {max_theoretical_step})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wsola_plc_preserves_minus_52_dbfs_soft_melody() {
+        // -52 dBFS = 10^(-52/20) ~= 0.002512, which is above the 0.0015 mute floor
+        // and must NOT be hard-muted to zero during short PLC gaps.
+        let mut seq = ZeroJitterSequencer::new();
+        let amp = 10.0f32.powf(-52.0 / 20.0);
+        for s in 0..4u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = s as usize * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * 400.0 / 48_000.0).sin() * amp;
+                frame[i * 2] = v;
+                frame[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(s, &frame));
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        let mut plc_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(4, &mut plc_out), STATUS_EMPTY);
+        let tail_peak = plc_out[CROSSFADE_FRAMES * 2..]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            tail_peak > 0.0015,
+            "-52 dBFS soft melody was muted during PLC (tail_peak={tail_peak})"
+        );
+    }
+
+    #[test]
+    fn test_sample_history_interp_handles_upper_edge_without_backward_clamp() {
+        let mut seq = ZeroJitterSequencer::new();
+        seq.history[(HISTORY_FRAMES - 2) * 2] = 0.0;
+        seq.history[(HISTORY_FRAMES - 2) * 2 + 1] = 0.0;
+        seq.history[(HISTORY_FRAMES - 1) * 2] = 1.0;
+        seq.history[(HISTORY_FRAMES - 1) * 2 + 1] = -1.0;
+
+        let (l_mid, r_mid) = seq.sample_history_interp((HISTORY_FRAMES - 2) as f32 + 0.4);
+        assert!((l_mid - 0.4).abs() < 1e-4, "got l_mid={l_mid}");
+        assert!((r_mid + 0.4).abs() < 1e-4, "got r_mid={r_mid}");
+
+        let (l_end, r_end) = seq.sample_history_interp((HISTORY_FRAMES - 1) as f32 + 0.5);
+        assert!((l_end - 1.0).abs() < 1e-5, "got l_end={l_end}");
+        assert!((r_end + 1.0).abs() < 1e-5, "got r_end={r_end}");
+    }
+
+    #[test]
+    fn test_arm_declick_uses_wsola_continuation_for_active_ac() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let freq = 400.0f32;
+        for s in 0..4u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = s as usize * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                frame[i * 2] = v;
+                frame[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(s, &frame));
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        // Arm declick before an inverted-phase jump on an active AC waveform:
+        // sample 0..CROSSFADE_FRAMES crossfades from the predicted WSOLA continuation
+        // rather than holding a flat DC sample for 48 frames.
+        seq.arm_declick();
+        let mut jumped = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let n = 4 * SUBFRAME_FRAMES + i;
+            let v = -((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+            jumped[i * 2] = v;
+            jumped[i * 2 + 1] = v;
+        }
+        assert!(seq.push_primary(4, &jumped));
+        assert_eq!(seq.pop_next(4, &mut out), STATUS_PRIMARY_LOSSLESS);
+        // Frame 4 must follow the 400 Hz slope rather than staying pinned at last_played.
+        assert!(
+            (out[4 * 2] - out[0]).abs() > 0.05,
+            "AC declick held DC instead of WSOLA continuation"
+        );
+        assert_eq!(out[CROSSFADE_FRAMES * 2], jumped[CROSSFADE_FRAMES * 2]);
     }
 }
