@@ -95,15 +95,27 @@ const OPUS_ENCODER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Grace window during which a newcomer joining an already-active multi-peer
 /// session cannot override the host's quality profile or target bitrate.
 const JOIN_PROFILE_OVERRIDE_GRACE: Duration = Duration::from_secs(2);
-/// Sustained spotless lossless operation required before SmartAuto promotes
-/// from 16-bit Lossless (~1.5 Mbps) up to full-capacity 24-bit Studio Master
-/// (~2.8-4.5+ Mbps) on Wi-Fi links.
-const SMART_AUTO_MASTER_PROMOTE_SECS: u64 = 30;
-/// Spotless loss threshold (0.2%) required to arm/hold 24-bit Master promotion.
-const SMART_AUTO_MASTER_PROMOTE_MAX_LOSS_PERMILLE: u16 = 2;
 /// Any loss above 0.5% immediately steps back from 24-bit Master to 16-bit
 /// Lossless (zero-click, identical CodecMode::StudioLosslessLpc & 0 ms lookahead).
 const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
+/// Clean dwell required in Opus `<= 120‰` (`224k/320k sf=2`) before Smart Auto
+/// may probe back into 16-bit `StudioLosslessLpc`.
+const SMART_AUTO_PROBE_DWELL: Duration = Duration::from_secs(15);
+/// Collapse out of Lossless back into Opus faster than this indicates the
+/// Wi-Fi link cannot sustain lossless airtime.
+const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(2);
+/// Consecutive fast (`< 2 s`) collapses before engaging the Lossless lockout.
+const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = 2;
+/// Duration Smart Auto stays pinned to Opus (`release_floor = 46‰`) after
+/// repeated fast collapses out of Lossless.
+const SMART_AUTO_LOSSLESS_LOCKOUT: Duration = Duration::from_secs(300);
+/// Clean Lossless hold required to clear the fast-collapse counter and re-enable
+/// opportunistic `pair_fec`.
+const SMART_AUTO_COLLAPSE_RESET_AFTER: Duration = Duration::from_secs(15);
+/// Floor passed to [`LossGovernor::update_with_floor`] while the probe dwell or
+/// Lossless lockout is active so the governor holds at `Opus 256k/320k sf=2`
+/// without stamping `last_release_at`.
+const SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE: u16 = SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE + 1;
 /// Keep compressed mode for this long after the last high-loss report. A 12 s
 /// base hold (backing off 12 -> 36 -> 90 s on repeat dips) prevents SmartAuto
 /// from flapping back into Lossless every time Wi-Fi regains a bar for a few
@@ -165,7 +177,18 @@ impl LossGovernor {
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, raw: u16, now: Instant) -> u16 {
+        self.update_with_floor(raw, 0, now)
+    }
+
+    /// Update the paced loss estimate with an optional `release_floor`.
+    ///
+    /// When `release_floor > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE` (46‰), the
+    /// governor still steps down through compressed rungs (`160k sf4` ->
+    /// `224k sf2` -> `256k/320k sf2`) without crossing into lossless or
+    /// prematurely stamping `last_release_at`.
+    fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: Instant) -> u16 {
         if raw > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
             // Loss returned shortly after a release: that is the flapping
             // pattern the plain 5 s hold could not damp. Back the hold window
@@ -191,17 +214,18 @@ impl LossGovernor {
         // Below the compression threshold the exact value no longer changes
         // the tier, so snap to the fresh report instead of stretching a
         // harmless 4% blip across the release interval.
+        let effective_raw = raw.max(release_floor);
         let was_compressed = self.value > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE;
         if self.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
-            self.value = raw;
+            self.value = effective_raw;
         } else if now.saturating_duration_since(self.last_step) >= SMART_AUTO_RELEASE_INTERVAL {
             self.value = self
                 .value
                 .saturating_sub(SMART_AUTO_RELEASE_STEP_PERMILLE)
-                .max(raw);
+                .max(effective_raw);
             self.last_step = now;
         } else {
-            self.value = self.value.max(raw);
+            self.value = self.value.max(effective_raw);
         }
 
         // Record the release the instant the estimate falls back into the
@@ -220,6 +244,179 @@ impl LossGovernor {
         }
         self.value
     }
+}
+
+/// Probes back from Opus into 16-bit `StudioLosslessLpc` in `SmartAuto` on Wi-Fi.
+///
+/// Requires 15 s of clean dwell in `<= 120‰` (`Opus 224k/320k sf=2`) before
+/// permitting `LossGovernor` to release below `46‰`, suppresses 2-sf
+/// opportunistic `pair_fec` after a `< 2 s` collapse out of Lossless, and
+/// engages a 300 s Lossless lockout after 2 consecutive `< 2 s` collapses.
+#[derive(Debug)]
+struct SmartAutoProbeGate {
+    dwell_since: Option<Instant>,
+    last_entered_lossless: Option<Instant>,
+    was_lossless: bool,
+    fast_collapses: u8,
+    lockout_until: Option<Instant>,
+    suppress_pair_fec: bool,
+}
+
+impl SmartAutoProbeGate {
+    fn new() -> Self {
+        Self {
+            dwell_since: None,
+            last_entered_lossless: None,
+            was_lossless: false,
+            fast_collapses: 0,
+            lockout_until: None,
+            suppress_pair_fec: false,
+        }
+    }
+
+    /// Clear all probe-gate state. Returns `true` if a Lossless lockout was
+    /// active and has just been cleared.
+    fn reset(&mut self) -> bool {
+        let cleared_lockout = self.lockout_until.take().is_some();
+        self.dwell_since = None;
+        self.last_entered_lossless = None;
+        self.was_lossless = false;
+        self.fast_collapses = 0;
+        self.suppress_pair_fec = false;
+        cleared_lockout
+    }
+
+    /// Compute `release_floor` for [`LossGovernor::update_with_floor`] and
+    /// return `(release_floor, lockout_expired)`.
+    fn release_floor(
+        &mut self,
+        raw_loss_permille: u16,
+        governor: &LossGovernor,
+        now: Instant,
+    ) -> (u16, bool) {
+        let mut lockout_expired = false;
+        if let Some(until) = self.lockout_until {
+            if now >= until {
+                self.lockout_until = None;
+                lockout_expired = true;
+            }
+        }
+        self.sync_dwell(raw_loss_permille, governor, now);
+        if self.lockout_until.is_some() {
+            return (SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE, lockout_expired);
+        }
+        if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+            return (0, lockout_expired);
+        }
+        let dwell_met = self
+            .dwell_since
+            .map(|since| now.saturating_duration_since(since) >= SMART_AUTO_PROBE_DWELL)
+            .unwrap_or(false);
+        let floor = if dwell_met {
+            0
+        } else {
+            SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE
+        };
+        (floor, lockout_expired)
+    }
+
+    /// Arm or clear `dwell_since` based on current governor state.
+    fn sync_dwell(&mut self, raw_loss_permille: u16, governor: &LossGovernor, now: Instant) {
+        if governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            || raw_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            || governor.value > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            || now < governor.hold_until
+        {
+            self.dwell_since = None;
+        } else {
+            self.dwell_since.get_or_insert(now);
+        }
+    }
+
+    /// Observe the final transmitted codec mode for `SmartAuto` Wi-Fi packets.
+    /// Returns `true` when 2 consecutive `< 2 s` collapses engage the 300 s
+    /// Lossless lockout.
+    fn observe_tx_mode(
+        &mut self,
+        codec_mode: CodecMode,
+        worst_loss_permille: u16,
+        now: Instant,
+    ) -> bool {
+        if codec_mode == CodecMode::StudioLosslessLpc {
+            if !self.was_lossless {
+                self.was_lossless = true;
+                self.last_entered_lossless = Some(now);
+            } else if let Some(entered_at) = self.last_entered_lossless {
+                if now.saturating_duration_since(entered_at) >= SMART_AUTO_COLLAPSE_RESET_AFTER {
+                    self.fast_collapses = 0;
+                    self.suppress_pair_fec = false;
+                }
+            }
+            return false;
+        }
+        if matches!(codec_mode, CodecMode::OpusRld | CodecMode::CompressedLowDelay)
+            && self.was_lossless
+        {
+            self.was_lossless = false;
+            let entered_at = self.last_entered_lossless.take();
+            // Guard against normal BT-earbud switching where loss stays <= 45‰.
+            if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
+                let is_fast = entered_at
+                    .map(|t| now.saturating_duration_since(t) < SMART_AUTO_FAST_COLLAPSE_WINDOW)
+                    .unwrap_or(false);
+                if is_fast {
+                    self.fast_collapses = self.fast_collapses.saturating_add(1);
+                    self.suppress_pair_fec = true;
+                    if self.fast_collapses >= SMART_AUTO_LOCKOUT_COLLAPSE_COUNT {
+                        self.lockout_until = Some(now + SMART_AUTO_LOSSLESS_LOCKOUT);
+                        return true;
+                    }
+                } else {
+                    self.fast_collapses = 0;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn should_suppress_pair_fec(&self) -> bool {
+        self.suppress_pair_fec
+    }
+}
+
+#[inline]
+fn reset_probe_gate(probe_gate: &mut SmartAutoProbeGate, reason: &str) {
+    if probe_gate.reset() {
+        audioshare_protocol::diagnostics::info(
+            "host-tx",
+            format!("lossless_lockout=cleared reason={}", reason),
+        );
+    }
+}
+
+fn update_smart_auto_governor(
+    raw_worst: u16,
+    profile: QualityProfile,
+    all_usb: bool,
+    loss_governor: &mut LossGovernor,
+    probe_gate: &mut SmartAutoProbeGate,
+    now: Instant,
+) {
+    if profile != QualityProfile::SmartAuto || all_usb {
+        reset_probe_gate(
+            probe_gate,
+            if all_usb { "all_usb" } else { "profile_change" },
+        );
+        loss_governor.update_with_floor(raw_worst, 0, now);
+        return;
+    }
+    let (release_floor, lockout_expired) = probe_gate.release_floor(raw_worst, loss_governor, now);
+    if lockout_expired {
+        audioshare_protocol::diagnostics::info("host-tx", "lossless_lockout=cleared reason=expired");
+    }
+    loss_governor.update_with_floor(raw_worst, release_floor, now);
+    probe_gate.sync_dwell(raw_worst, loss_governor, now);
 }
 
 /// Consecutive-high-loss-window gate for Smart Auto's 2 sf -> 4 sf escalation.
@@ -380,23 +577,18 @@ fn warm_opus_lookahead(
 }
 
 /// Promotes SmartAuto from 16-bit Lossless (~1.5 Mbps) to full-capacity
-/// 24-bit Studio Master (~2.8-4.5+ Mbps) once the link proves spotless capacity
-/// (or immediately on pure USB), and steps down cleanly to 16-bit before loss
-/// ever reaches the Opus compression threshold. Because 16-bit and 24-bit share
-/// `CodecMode::StudioLosslessLpc` and 0 ms lookahead, transitions are
-/// sample-accurate with zero glitches.
+/// 24-bit Studio Master (~2.8-4.5+ Mbps) on pure wired USB links, and steps
+/// down cleanly to 16-bit whenever a Wi-Fi peer is present, Bluetooth is
+/// active, or loss rises. Explicit `QualityProfile::StudioLossless24Bit`
+/// remains untouched.
 struct CleanLinkPromoter {
-    clean_since: Option<Instant>,
     master_24bit: bool,
-    was_all_usb: bool,
 }
 
 impl CleanLinkPromoter {
     fn new() -> Self {
         Self {
-            clean_since: None,
             master_24bit: false,
-            was_all_usb: false,
         }
     }
 
@@ -407,44 +599,19 @@ impl CleanLinkPromoter {
         bt_active: bool,
         all_usb: bool,
         has_clients: bool,
-        now: Instant,
+        _now: Instant,
     ) -> bool {
-        let usb_to_wifi_transition = self.was_all_usb && !all_usb;
-        self.was_all_usb = has_clients && all_usb;
-        if !has_clients || bt_active || governed_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+        if !has_clients
+            || bt_active
+            || !all_usb
+            || governed_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE
+            || raw_loss_permille > SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE
         {
-            self.clean_since = None;
             self.master_24bit = false;
             return false;
         }
-        if usb_to_wifi_transition {
-            // A Wi-Fi client joined a USB-only session: require a fresh 30 s
-            // spotless Wi-Fi window before promoting to 24-bit Master.
-            self.clean_since = None;
-            self.master_24bit = false;
-        }
-        if all_usb && raw_loss_permille <= SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE {
-            self.master_24bit = true;
-            return true;
-        }
-        if self.master_24bit {
-            if raw_loss_permille > SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE {
-                self.master_24bit = false;
-                self.clean_since = None;
-            }
-            return self.master_24bit;
-        }
-        if raw_loss_permille <= SMART_AUTO_MASTER_PROMOTE_MAX_LOSS_PERMILLE {
-            let since = *self.clean_since.get_or_insert(now);
-            if now.saturating_duration_since(since)
-                >= Duration::from_secs(SMART_AUTO_MASTER_PROMOTE_SECS)
-            {
-                self.master_24bit = true;
-            }
-        } else {
-            self.clean_since = None;
-        }
-        self.master_24bit
+        self.master_24bit = true;
+        true
     }
 
     #[inline]
@@ -1629,6 +1796,7 @@ fn reconcile_peer_send_outcomes(
     cached_all_usb: &mut bool,
     loss_governor: &mut LossGovernor,
     high_loss_gate: &mut HighLossWindowGate,
+    probe_gate: &mut SmartAutoProbeGate,
     any_peer_has_send_errors: &mut bool,
 ) {
     if outcomes.is_empty() {
@@ -1654,6 +1822,9 @@ fn reconcile_peer_send_outcomes(
         if map.is_empty() {
             *loss_governor = LossGovernor::new(Instant::now());
             *high_loss_gate = HighLossWindowGate::new();
+            reset_probe_gate(probe_gate, "no_clients");
+        } else if *cached_all_usb {
+            reset_probe_gate(probe_gate, "all_usb");
         }
         drop(map);
         for addr in evicted {
@@ -3389,6 +3560,7 @@ impl HostEngine {
         // Two consecutive high-loss windows gate Smart Auto's 2 sf -> 4 sf
         // escalation. Session-local (single TX thread), so no atomic needed.
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut probe_gate = SmartAutoProbeGate::new();
         let mut opus_retry = OpusEncoderRetry::new(loop_started_at);
         let mut clean_link_promoter = CleanLinkPromoter::new();
         let mut noise_shaper = audioshare_protocol::sync_and_eq::NoiseShapedQuantizer::new();
@@ -3442,6 +3614,9 @@ impl HostEngine {
         // Edge-triggered TX logs: only write when the framing actually moves.
         let mut last_logged_codec_mode = telemetry.active_codec_mode.load(Ordering::Relaxed);
         let mut last_logged_subframes = telemetry.tx_subframes_per_packet.load(Ordering::Relaxed);
+        let mut last_logged_bitrate_kbps = telemetry.effective_bitrate_kbps.load(Ordering::Relaxed);
+        let mut last_profile =
+            QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
 
         while running.load(Ordering::Relaxed) {
             let use_test_tone = telemetry.use_test_tone.load(Ordering::Relaxed);
@@ -3465,6 +3640,9 @@ impl HostEngine {
                     if map.is_empty() {
                         loss_governor = LossGovernor::new(Instant::now());
                         high_loss_gate = HighLossWindowGate::new();
+                        reset_probe_gate(&mut probe_gate, "no_clients");
+                    } else if cached_all_usb {
+                        reset_probe_gate(&mut probe_gate, "all_usb");
                     }
                 }
                 clients_version_seen = current_clients_version;
@@ -3868,11 +4046,6 @@ impl HostEngine {
                             .map(|c| c.fec_rate_permille)
                             .max()
                             .unwrap_or(0);
-                        let now_fb = Instant::now();
-                        loss_governor.update(raw_worst, now_fb);
-                        // Raw report drives the consecutive-window counter;
-                        // the paced estimate keeps it armed through the hold.
-                        high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
                         Self::refresh_client_delay_telemetry(&map, &telemetry);
                         Self::refresh_gaming_lock_telemetry(&map, &telemetry);
 
@@ -3883,6 +4056,21 @@ impl HostEngine {
                             }
                         }
                         cached_all_usb = Self::all_active_targets_are_usb(&map);
+                        let now_fb = Instant::now();
+                        let fb_profile = QualityProfile::from_u8(
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                        );
+                        update_smart_auto_governor(
+                            raw_worst,
+                            fb_profile,
+                            cached_all_usb,
+                            &mut loss_governor,
+                            &mut probe_gate,
+                            now_fb,
+                        );
+                        // Raw report drives the consecutive-window counter;
+                        // the paced estimate keeps it armed through the hold.
+                        high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
                         clean_link_promoter.update(
                             raw_worst,
                             loss_governor.value,
@@ -3972,6 +4160,9 @@ impl HostEngine {
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
+                            reset_probe_gate(&mut probe_gate, "no_clients");
+                        } else if cached_all_usb {
+                            reset_probe_gate(&mut probe_gate, "all_usb");
                         }
                     }
                 } else if len >= 8 && &ctrl_buf[..8] == b"ASULCTRL" {
@@ -4002,12 +4193,23 @@ impl HostEngine {
                             ),
                         );
                     }
+                    Self::refresh_client_delay_telemetry(&map, &telemetry);
+                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
+                    cached_targets.clear();
+                    for c in map.values() {
+                        if !c.muted {
+                            cached_targets.push(c.addr);
+                        }
+                    }
+                    cached_all_usb = Self::all_active_targets_are_usb(&map);
                     let now_sweep = Instant::now();
-                    if map.is_empty() {
+                    let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
                         loss_governor = LossGovernor::new(now_sweep);
                         high_loss_gate = HighLossWindowGate::new();
+                        reset_probe_gate(&mut probe_gate, "no_clients");
+                        0
                     } else {
                         // Only include clients with fresh feedback (< 3 s) so a
                         // crashed/disconnecting lossy peer cannot re-arm a 90 s
@@ -4020,24 +4222,20 @@ impl HostEngine {
                             .map(|c| c.fec_rate_permille)
                             .max()
                             .unwrap_or(0);
-                        loss_governor.update(raw_worst, now_sweep);
+                        let sweep_profile = QualityProfile::from_u8(
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                        );
+                        update_smart_auto_governor(
+                            raw_worst,
+                            sweep_profile,
+                            cached_all_usb,
+                            &mut loss_governor,
+                            &mut probe_gate,
+                            now_sweep,
+                        );
                         high_loss_gate.sync_governor(loss_governor.value);
-                    }
-                    let raw_worst_for_promo = map
-                        .values()
-                        .filter(|c| !c.muted && c.last_seen.elapsed() < Duration::from_secs(3))
-                        .map(|c| c.fec_rate_permille)
-                        .max()
-                        .unwrap_or(0);
-                    Self::refresh_client_delay_telemetry(&map, &telemetry);
-                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                    cached_targets.clear();
-                    for c in map.values() {
-                        if !c.muted {
-                            cached_targets.push(c.addr);
-                        }
-                    }
-                    cached_all_usb = Self::all_active_targets_are_usb(&map);
+                        raw_worst
+                    };
                     clean_link_promoter.update(
                         raw_worst_for_promo,
                         loss_governor.value,
@@ -4054,6 +4252,18 @@ impl HostEngine {
             // Smart Auto governor can adapt framing without restarting TX).
             let profile =
                 QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
+            if profile != last_profile
+                || profile != QualityProfile::SmartAuto
+                || cached_all_usb
+            {
+                let reason = if cached_all_usb {
+                    "all_usb"
+                } else {
+                    "profile_change"
+                };
+                reset_probe_gate(&mut probe_gate, reason);
+                last_profile = profile;
+            }
             let selected_kbps = telemetry
                 .target_bitrate_kbps
                 .load(Ordering::Relaxed)
@@ -4140,11 +4350,18 @@ impl HostEngine {
             telemetry
                 .tx_packet_interval_us
                 .store((2500 * subframes_per_pkt) as u32, Ordering::Relaxed);
-            // Codec/framing changes are rare and interesting; the 200 Hz
-            // steady state must never touch the diagnostics ring.
+            // Codec/framing/intra-Opus-bitrate changes are rare and interesting;
+            // the 200 Hz steady state must never touch the diagnostics ring.
             let codec_mode_byte = dynamic_codec_mode as u8;
             let subframes_byte = subframes_per_pkt as u8;
-            if codec_mode_byte != last_logged_codec_mode || subframes_byte != last_logged_subframes {
+            let is_compressed_mode = matches!(
+                dynamic_codec_mode,
+                CodecMode::OpusRld | CodecMode::CompressedLowDelay
+            );
+            if codec_mode_byte != last_logged_codec_mode
+                || subframes_byte != last_logged_subframes
+                || (is_compressed_mode && tx_bitrate_kbps != last_logged_bitrate_kbps)
+            {
                 audioshare_protocol::diagnostics::info(
                     "host-tx",
                     format!(
@@ -4158,6 +4375,7 @@ impl HostEngine {
                 );
                 last_logged_codec_mode = codec_mode_byte;
                 last_logged_subframes = subframes_byte;
+                last_logged_bitrate_kbps = tx_bitrate_kbps;
             }
 
             // Wait until soundcard pushes a full packet of samples into `ring`,
@@ -4584,6 +4802,22 @@ impl HostEngine {
             telemetry
                 .active_codec_mode
                 .store(dynamic_codec_mode as u8, Ordering::Relaxed);
+            if profile == QualityProfile::SmartAuto
+                && has_targets
+                && !is_dtx_active
+                && !cached_all_usb
+                && probe_gate.observe_tx_mode(dynamic_codec_mode, worst_loss_permille, tick_now)
+            {
+                audioshare_protocol::diagnostics::info(
+                    "host-tx",
+                    format!(
+                        "lossless_lockout=engaged duration_s={} fast_collapses={} worst_loss_permille={}",
+                        SMART_AUTO_LOSSLESS_LOCKOUT.as_secs(),
+                        probe_gate.fast_collapses,
+                        worst_loss_permille,
+                    ),
+                );
+            }
 
             // Opus RED [P-1]/[P-2] is attached only while the *effective wire*
             // mode is OpusRld and at least one unmuted client is on Wi-Fi.
@@ -4672,6 +4906,7 @@ impl HostEngine {
                         &mut cached_all_usb,
                         &mut loss_governor,
                         &mut high_loss_gate,
+                        &mut probe_gate,
                         &mut any_peer_has_send_errors,
                     );
                 }
@@ -4714,11 +4949,13 @@ impl HostEngine {
                 // Pack paired 4-subframe ADPCM FEC ([N-1,N-3] + [N-2,N-4]) on
                 // 4-sf framing AND opportunistically on 2-sf framing whenever
                 // the full 496-byte pair fits inside the safe UDP MTU (e.g.
-                // LPC-compressed 16-bit Lossless and Adaptive VBR). Disable
-                // 4-frame pair_fec for 24-bit PCM so bundles stay under 1380 B
-                // whenever possible.
+                // LPC-compressed 16-bit Lossless and Adaptive VBR), unless a
+                // fast Lossless->Opus collapse suppressed opportunistic pair_fec.
+                // Disable 4-frame pair_fec for 24-bit PCM so bundles stay under
+                // 1380 B whenever possible.
                 let pair_fec = dynamic_codec_mode != CodecMode::OpusRld
                     && !use_pcm24
+                    && !probe_gate.should_suppress_pair_fec()
                     && (subframes_per_pkt == 4
                         || (subframes_per_pkt >= 2
                             && datagram_fits(
@@ -4776,6 +5013,7 @@ impl HostEngine {
                             &mut cached_all_usb,
                             &mut loss_governor,
                             &mut high_loss_gate,
+                            &mut probe_gate,
                             &mut any_peer_has_send_errors,
                         );
                     }
@@ -4840,6 +5078,7 @@ impl HostEngine {
                                 &mut cached_all_usb,
                                 &mut loss_governor,
                                 &mut high_loss_gate,
+                                &mut probe_gate,
                                 &mut any_peer_has_send_errors,
                             );
                             if cached_targets.is_empty() {
@@ -6980,21 +7219,22 @@ mod tests {
         let mut promoter = CleanLinkPromoter::new();
         let t0 = Instant::now();
 
-        // Wi-Fi link stays 16-bit before 30 s of spotless reception.
+        // Wi-Fi links never auto-promote to 24-bit Master in SmartAuto (stays 16-bit).
         assert!(!promoter.update(0, 0, false, false, true, t0));
-        assert!(!promoter.update(2, 2, false, false, true, t0 + Duration::from_secs(29)));
-        // At 30 s spotless, promotes to 24-bit Studio Master (~2.8-4.5+ Mbps).
-        assert!(promoter.update(1, 1, false, false, true, t0 + Duration::from_secs(30)));
+        assert!(!promoter.update(1, 1, false, false, true, t0 + Duration::from_secs(30)));
+        assert!(!promoter.update(0, 0, false, false, true, t0 + Duration::from_secs(60)));
+        assert!(!promoter.is_master_24bit());
+
+        // Pure USB promotes immediately with zero wait when link is clean.
+        assert!(promoter.update(0, 0, false, true, true, t0 + Duration::from_secs(61)));
         assert!(promoter.is_master_24bit());
 
-        // Minor 4‰ blip holds 24-bit (hysteresis <= 5‰), >5‰ steps cleanly back to 16-bit.
-        assert!(promoter.update(4, 4, false, false, true, t0 + Duration::from_secs(31)));
-        assert!(!promoter.update(6, 6, false, false, true, t0 + Duration::from_secs(32)));
+        // Minor 4‰ blip holds 24-bit on USB (<= 5‰), >5‰ steps cleanly back to 16-bit.
+        assert!(promoter.update(4, 4, false, true, true, t0 + Duration::from_secs(62)));
+        assert!(!promoter.update(6, 6, false, true, true, t0 + Duration::from_secs(63)));
 
-        // Pure USB promotes immediately with zero wait.
-        assert!(promoter.update(0, 0, false, true, true, t0 + Duration::from_secs(33)));
-        // Active Bluetooth never promotes to 24-bit Master.
-        assert!(!promoter.update(0, 0, true, true, true, t0 + Duration::from_secs(34)));
+        // Active Bluetooth never promotes to 24-bit Master even on USB.
+        assert!(!promoter.update(0, 0, true, true, true, t0 + Duration::from_secs(64)));
     }
 
     #[test]
@@ -7316,11 +7556,15 @@ mod tests {
         assert!(promoter.is_master_24bit());
 
         // When a Wi-Fi client joins (all_usb: true -> false), 24-bit Master must
-        // immediately reset and require a full 30 s spotless Wi-Fi window.
+        // immediately reset and remain 16-bit while any Wi-Fi client is present.
         assert!(!promoter.update(0, 0, false, false, true, t0 + Duration::from_secs(1)));
         assert!(!promoter.is_master_24bit());
-        assert!(!promoter.update(0, 0, false, false, true, t0 + Duration::from_secs(29)));
-        assert!(promoter.update(0, 0, false, false, true, t0 + Duration::from_secs(32)));
+        assert!(!promoter.update(0, 0, false, false, true, t0 + Duration::from_secs(32)));
+        assert!(!promoter.is_master_24bit());
+
+        // Once the Wi-Fi client leaves and only USB remains, 24-bit Master returns.
+        assert!(promoter.update(0, 0, false, true, true, t0 + Duration::from_secs(33)));
+        assert!(promoter.is_master_24bit());
     }
 
     #[test]
@@ -7443,6 +7687,7 @@ mod tests {
         let mut cached_all_usb = false;
         let mut loss_governor = LossGovernor::new(Instant::now());
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut probe_gate = SmartAutoProbeGate::new();
         let mut any_peer_has_send_errors = false;
 
         for i in 1..=ROUTE_ERROR_EVICT_THRESHOLD {
@@ -7458,6 +7703,7 @@ mod tests {
                 &mut cached_all_usb,
                 &mut loss_governor,
                 &mut high_loss_gate,
+                &mut probe_gate,
                 &mut any_peer_has_send_errors,
             );
             if i < ROUTE_ERROR_EVICT_THRESHOLD {
@@ -7488,5 +7734,344 @@ mod tests {
         // Below -100 dBFS (<= 1.0e-5): silent in both modes.
         assert!(!is_subframe_audio_active(5.0e-6, false));
         assert!(!is_subframe_audio_active(5.0e-6, true));
+    }
+
+    #[test]
+    fn test_smart_auto_probe_gate_15s_dwell_and_loss_governor_floor() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        // High-loss congestion arms the 12 s hold at 130‰ (160k sf=4).
+        update_smart_auto_governor(
+            130,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            base,
+        );
+        assert_eq!(governor.value, 130);
+        assert!(gate.dwell_since.is_none());
+
+        // Hold expires at +12 s: steps 130 -> 105 (<= 120‰, Opus 224k sf=2),
+        // which immediately arms the 15 s clean dwell without stamping release.
+        let t_dwell_start = base + Duration::from_secs(12);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_dwell_start,
+        );
+        assert_eq!(governor.value, 105);
+        assert_eq!(gate.dwell_since, Some(t_dwell_start));
+        assert!(governor.last_release_at.is_none());
+
+        // Steps down to 80 -> 55 -> 46 (Opus 256k/320k sf=2) and stays pinned at 46
+        // through 14.5 s of dwell without touching `last_release_at`.
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_dwell_start + Duration::from_millis(500),
+        );
+        assert_eq!(governor.value, 80);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_dwell_start + Duration::from_millis(1000),
+        );
+        assert_eq!(governor.value, 55);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_dwell_start + Duration::from_millis(1500),
+        );
+        assert_eq!(governor.value, 46);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_dwell_start + Duration::from_secs(14),
+        );
+        assert_eq!(governor.value, 46);
+        assert!(governor.last_release_at.is_none());
+        assert_eq!(governor.hold_secs, 12);
+
+        // Once 15 s clean dwell completes, the floor releases to 0 and governor
+        // steps 46 -> 21, stamping `last_release_at`.
+        let t_release = t_dwell_start + Duration::from_secs(15);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_release,
+        );
+        assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert_eq!(governor.last_release_at, Some(t_release));
+        assert!(gate.dwell_since.is_none());
+    }
+
+    #[test]
+    fn test_smart_auto_probe_gate_fast_collapse_suppresses_pair_fec_and_bt_guard() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Enter Lossless cleanly.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.should_suppress_pair_fec());
+
+        // BT earbuds switching within < 2 s has worst_loss_permille <= 45 and
+        // MUST NOT trigger fast-collapse pair_fec suppression or lockout.
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            10,
+            base + Duration::from_millis(500),
+        ));
+        assert!(!gate.should_suppress_pair_fec());
+        assert_eq!(gate.fast_collapses, 0);
+
+        // Re-enter Lossless and collapse within < 2 s due to real loss (> 45‰):
+        // suppresses opportunistic `pair_fec` without yet engaging 300 s lockout.
+        let t1 = base + Duration::from_secs(20);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t1));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            60,
+            t1 + Duration::from_millis(1200),
+        ));
+        assert!(gate.should_suppress_pair_fec());
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.lockout_until.is_none());
+
+        // Holding Lossless cleanly >= 15 s resets `fast_collapses` and restores `pair_fec`.
+        let t2 = base + Duration::from_secs(60);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
+        assert!(gate.should_suppress_pair_fec());
+        assert!(!gate.observe_tx_mode(
+            CodecMode::StudioLosslessLpc,
+            0,
+            t2 + Duration::from_secs(15),
+        ));
+        assert_eq!(gate.fast_collapses, 0);
+        assert!(!gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn test_smart_auto_probe_gate_two_fast_collapses_engage_300s_lockout() {
+        let base = Instant::now();
+        let mut governor = LossGovernor::new(base);
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Collapse #1 (< 2 s).
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        let t_c1 = base + Duration::from_secs(1);
+        update_smart_auto_governor(
+            80,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_c1,
+        );
+        assert!(!gate.observe_tx_mode(CodecMode::OpusRld, governor.value, t_c1));
+        assert_eq!(gate.fast_collapses, 1);
+        assert!(gate.lockout_until.is_none());
+
+        // Wait 12 s hold + 15 s dwell -> re-enter Lossless.
+        let t_reenter = t_c1 + Duration::from_secs(28);
+        for step in 1..=28 {
+            update_smart_auto_governor(
+                0,
+                QualityProfile::SmartAuto,
+                false,
+                &mut governor,
+                &mut gate,
+                t_c1 + Duration::from_secs(step),
+            );
+        }
+        assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t_reenter));
+
+        // Collapse #2 (< 2 s): engages 300 s Lossless lockout!
+        let t_c2 = t_reenter + Duration::from_millis(1500);
+        update_smart_auto_governor(
+            75,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_c2,
+        );
+        assert!(gate.observe_tx_mode(CodecMode::OpusRld, governor.value, t_c2));
+        assert_eq!(gate.fast_collapses, 2);
+        assert_eq!(gate.lockout_until, Some(t_c2 + Duration::from_secs(300)));
+
+        // Even after 299 s of 0‰ loss (well past hold + 15 s dwell), governor
+        // remains pinned at 46‰ (`Opus 256k/320k sf=2`).
+        for secs in [30u64, 60, 120, 299] {
+            update_smart_auto_governor(
+                0,
+                QualityProfile::SmartAuto,
+                false,
+                &mut governor,
+                &mut gate,
+                t_c2 + Duration::from_secs(secs),
+            );
+            assert!(
+                governor.value >= SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE,
+                "expected governor pinned >= 46‰ during 300 s lockout at +{secs}s, got {}",
+                governor.value
+            );
+        }
+
+        // At +300 s lockout expires and (since dwell >= 15 s was met) releases to Lossless.
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            false,
+            &mut governor,
+            &mut gate,
+            t_c2 + Duration::from_secs(300),
+        );
+        assert!(gate.lockout_until.is_none());
+        assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+    }
+
+    #[test]
+    fn test_smart_auto_probe_gate_resets_on_usb_profile_switch_and_disconnect() {
+        let arm_lockout = |now: Instant| {
+            let mut governor = LossGovernor::new(now);
+            let mut gate = SmartAutoProbeGate::new();
+            gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, now);
+            gate.observe_tx_mode(CodecMode::OpusRld, 70, now + Duration::from_millis(500));
+            gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, now + Duration::from_secs(30));
+            let t_c2 = now + Duration::from_secs(31);
+            update_smart_auto_governor(
+                70,
+                QualityProfile::SmartAuto,
+                false,
+                &mut governor,
+                &mut gate,
+                t_c2,
+            );
+            assert!(gate.observe_tx_mode(CodecMode::OpusRld, governor.value, t_c2));
+            assert!(gate.lockout_until.is_some());
+            assert!(gate.should_suppress_pair_fec());
+            (governor, gate, t_c2)
+        };
+
+        // 1. Immediate reset when all clients are USB.
+        let t0 = Instant::now();
+        let (mut gov_usb, mut gate_usb, t_c2) = arm_lockout(t0);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::SmartAuto,
+            true,
+            &mut gov_usb,
+            &mut gate_usb,
+            t_c2 + Duration::from_secs(1),
+        );
+        assert!(gate_usb.lockout_until.is_none());
+        assert_eq!(gate_usb.fast_collapses, 0);
+        assert!(gate_usb.dwell_since.is_none());
+        assert!(!gate_usb.should_suppress_pair_fec());
+
+        // 2. Immediate reset when user switches away from SmartAuto.
+        let (mut gov_prof, mut gate_prof, t_c2) = arm_lockout(t0);
+        update_smart_auto_governor(
+            0,
+            QualityProfile::StudioLossless,
+            false,
+            &mut gov_prof,
+            &mut gate_prof,
+            t_c2 + Duration::from_secs(1),
+        );
+        assert!(gate_prof.lockout_until.is_none());
+        assert_eq!(gate_prof.fast_collapses, 0);
+        assert!(gate_prof.dwell_since.is_none());
+        assert!(!gate_prof.should_suppress_pair_fec());
+
+        // 3. Immediate reset when connected clients drop to 0 via eviction.
+        let (mut gov_disc, mut gate_disc, _) = arm_lockout(t0);
+        let peer = SocketAddr::from(([192, 168, 1, 55], 4444));
+        let mut map = HashMap::new();
+        map.insert(
+            peer,
+            ConnectedClient {
+                addr: peer,
+                last_seen: Instant::now(),
+                is_usb: false,
+                muted: false,
+                fec_rate_permille: 0,
+                bluetooth_delay_ms: 0,
+                hardware_delay_ms: 0,
+                client_volume: 100,
+                gaming_lock: false,
+                feedback_window: FeedbackReplayWindow::default(),
+                consecutive_send_errors: ROUTE_ERROR_EVICT_THRESHOLD - 1,
+            },
+        );
+        let clients = Mutex::new(map);
+        let telemetry = HostTelemetry::new();
+        let mut cached_targets = vec![peer];
+        let mut cached_all_usb = false;
+        let mut high_loss_gate = HighLossWindowGate::new();
+        let mut any_err = true;
+        reconcile_peer_send_outcomes(
+            &[(peer, PeerSendOutcome::FatalRouteError)],
+            &clients,
+            &telemetry,
+            &mut cached_targets,
+            &mut cached_all_usb,
+            &mut gov_disc,
+            &mut high_loss_gate,
+            &mut gate_disc,
+            &mut any_err,
+        );
+        assert!(gate_disc.lockout_until.is_none());
+        assert_eq!(gate_disc.fast_collapses, 0);
+        assert!(gate_disc.dwell_since.is_none());
+        assert!(!gate_disc.should_suppress_pair_fec());
+        assert_eq!(gov_disc.value, 0);
+    }
+
+    #[test]
+    fn test_clean_link_promoter_blocks_wifi_but_allows_usb_and_manual_24bit() {
+        let mut promoter = CleanLinkPromoter::new();
+        let t0 = Instant::now();
+
+        // Wi-Fi never auto-promotes to 24-bit in SmartAuto, whereas USB promotes immediately.
+        assert!(!promoter.update(0, 0, false, false, true, t0));
+        assert!(promoter.update(0, 0, false, true, true, t0 + Duration::from_secs(1)));
+
+        // Explicit manual StudioLossless24Bit remains intact even on Wi-Fi.
+        assert_eq!(
+            select_tx_profile(
+                QualityProfile::StudioLossless24Bit,
+                2,
+                510,
+                0,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (CodecMode::StudioLosslessLpc, 2, 510)
+        );
     }
 }

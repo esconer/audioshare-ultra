@@ -864,6 +864,26 @@ fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
         .min((RING_SLOTS as i16) - 4)
 }
 
+/// Whether an arriving packet with `seq_delta > resync_ahead` is a contiguous
+/// continuation of an AP-flushed recovery clump already being drained in the
+/// current `recv_from` batch.
+///
+/// Letting contiguous clumps (`<= RING_SLOTS - 4` = 252 subframes) finish
+/// draining before `trim_post_stall_backlog_with_hal` runs avoids spurious
+/// mid-batch `seq_delta = 184` stream resyncs while guaranteeing newer
+/// subframes never exceed the `RING_SLOTS` (256) ring capacity.
+#[inline]
+fn is_contiguous_clump_continuation(
+    batch_packets: usize,
+    batch_max_end_seq: u16,
+    base_seq: u16,
+    seq_delta: i16,
+) -> bool {
+    batch_packets > 0
+        && (base_seq.wrapping_sub(batch_max_end_seq) as i16) <= 16
+        && seq_delta <= (RING_SLOTS as i16) - 4
+}
+
 /// Emergency PLC watermark for the output decoupler, in samples.
 ///
 /// During steady playback (`consecutive_empty_ticks == 0 && !link_jittering`)
@@ -1002,6 +1022,40 @@ fn clear_skipped_playhead_slots(
     }
     if skipped > 4 {
         *opus_decoder = None;
+    }
+}
+
+/// Reset client RX stream state when 400 consecutive live-edge empty ticks
+/// (1000 ms) trigger a PLC burst resync.
+///
+/// Uses `BurstDecouplerRing::request_clear()` so any buffered silence/audio is
+/// invalidated immediately for `available_samples()` and discarded atomically
+/// on the consumer thread without racing `read_idx`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn reset_on_plc_burst_resync(
+    telemetry: &ClientTelemetry,
+    sequencer: &mut ZeroJitterSequencer,
+    burst_fifo: &BurstDecouplerRing,
+    resampler: &mut ClockDriftResampler,
+    clock_anchor: &mut ClockSetpointAnchor,
+    opus_decoder: &mut Option<OpusStreamDecoder>,
+    opus_ring: &mut [OpusPacketSlot],
+    slot_codec_mode: &mut [Option<(u16, CodecMode)>],
+) {
+    telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
+    telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+    telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
+    telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
+    sequencer.reset();
+    burst_fifo.request_clear();
+    *opus_decoder = None;
+    resampler.reset_clock_controller();
+    clock_anchor.reset();
+    slot_codec_mode.fill(None);
+    for slot in opus_ring {
+        slot.seq = None;
+        slot.from_red = false;
     }
 }
 
@@ -1362,6 +1416,7 @@ fn should_reopen_aaudio_soft(
     (bt_route_reopen, exclusive_reclaim)
 }
 
+#[derive(Default)]
 pub struct ClientTelemetry {
     pub packets_received: AtomicU64,
     pub primary_frames_played: AtomicU64,
@@ -3163,7 +3218,16 @@ impl ClientEngine {
                         } else {
                             backwards_resync_candidate = None;
                         }
-                        if was_dtx || seq_delta > resync_ahead || trigger_backwards_resync {
+                        let is_contiguous_clump = is_contiguous_clump_continuation(
+                            batch_packets,
+                            batch_max_end_seq,
+                            base_seq,
+                            seq_delta,
+                        );
+                        if was_dtx
+                            || (seq_delta > resync_ahead && !is_contiguous_clump)
+                            || trigger_backwards_resync
+                        {
                             if !was_dtx {
                                 // A DTX wake-up legitimately re-anchors the
                                 // playhead; only count/log genuine stream
@@ -4191,7 +4255,6 @@ impl ClientEngine {
                         // second absorbs stock-OS Wi-Fi scans and brief slow-network
                         // stalls without wiping the buffer into a resync glitch.
                         if consecutive_empty_ticks >= 400 {
-                            telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
@@ -4203,27 +4266,21 @@ impl ClientEngine {
                             );
                             prebuffer_ready = false;
                             stream_initialized = false;
-                            telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                            telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
-                            telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
                             last_plc_emit = None;
-                            sequencer.reset();
-                            // A restarted host re-anchors at a low base_seq, so
-                            // needs_stream_resync never runs and a stale Opus
-                            // decoder would reject every frame (delta <= 0)
-                            // until the 16-bit sequence wraps (~82 s silence).
-                            opus_decoder = None;
                             prev_rx_us = None;
                             last_audio_rx_instant = None;
                             last_played_codec_mode = None;
-                            resampler.reset_clock_controller();
-                            clock_anchor.reset();
-                            slot_codec_mode.fill(None);
-                            for slot in &mut opus_ring {
-                                slot.seq = None;
-                                slot.from_red = false;
-                            }
                             consecutive_empty_ticks = 0;
+                            reset_on_plc_burst_resync(
+                                &telemetry,
+                                &mut sequencer,
+                                &burst_fifo,
+                                &mut resampler,
+                                &mut clock_anchor,
+                                &mut opus_decoder,
+                                &mut opus_ring,
+                                &mut slot_codec_mode,
+                            );
                         }
                     }
                     _ => {
@@ -6807,6 +6864,85 @@ mod tests {
             assert_eq!(opus_ring[idx].seq, None);
             assert_eq!(slot_codec_mode[idx], None);
         }
+    }
+
+    #[test]
+    fn test_contiguous_ap_clump_continuation_guard() {
+        // Empty batch (fresh jump / first packet) must NOT be treated as a clump.
+        assert!(!is_contiguous_clump_continuation(0, 180, 184, 184));
+
+        // Contiguous clump packets at seq_delta 184..=252 stay allowed so recv_from
+        // finishes draining before trim_post_stall_backlog_with_hal runs.
+        assert!(is_contiguous_clump_continuation(40, 183, 184, 184));
+        assert!(is_contiguous_clump_continuation(42, 240, 252, 252));
+
+        // Small reordering/gap <= 16 sf inside the clump (including u16 wraparound)
+        // stays contiguous.
+        assert!(is_contiguous_clump_continuation(10, 65_530, 5, 190));
+
+        // Beyond RING_SLOTS - 4 (252) would drop newer subframes in the ring, so
+        // it MUST trigger stream resync.
+        assert!(!is_contiguous_clump_continuation(50, 252, 253, 253));
+
+        // Disjoint forward jump (> 16 sf gap from batch_max_end_seq) must resync.
+        assert!(!is_contiguous_clump_continuation(10, 100, 184, 184));
+    }
+
+    #[test]
+    fn test_plc_burst_resync_clears_burst_fifo_via_request_clear() {
+        let telemetry = ClientTelemetry::default();
+        telemetry.prebuffer_ready.store(true, Ordering::Relaxed);
+        telemetry.buffered_audio_us.store(25_000, Ordering::Relaxed);
+        telemetry.client_vu_peak_pct.store(50, Ordering::Relaxed);
+
+        let mut sequencer = ZeroJitterSequencer::new();
+        assert!(sequencer.push_primary(12, &[0.5f32; SUBFRAME_STEREO_SAMPLES]));
+
+        let burst_fifo = BurstDecouplerRing::new();
+        assert_eq!(burst_fifo.push_samples(&[0.4f32; 480]), 480);
+        assert_eq!(burst_fifo.available_samples(), 480);
+
+        let mut resampler = ClockDriftResampler::new();
+        let mut clock_anchor = ClockSetpointAnchor::default();
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        let mut opus_ring = vec![
+            OpusPacketSlot {
+                seq: Some(12),
+                len: 4,
+                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+                from_red: false,
+            };
+            RING_SLOTS
+        ];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![Some((12, CodecMode::OpusRld)); RING_SLOTS];
+
+        reset_on_plc_burst_resync(
+            &telemetry,
+            &mut sequencer,
+            &burst_fifo,
+            &mut resampler,
+            &mut clock_anchor,
+            &mut opus_decoder,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+        );
+
+        assert_eq!(telemetry.stream_resyncs.load(Ordering::Relaxed), 1);
+        assert!(!telemetry.prebuffer_ready.load(Ordering::Relaxed));
+        assert_eq!(telemetry.buffered_audio_us.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.client_vu_peak_pct.load(Ordering::Relaxed), 0);
+        assert!(sequencer.is_slot_missing(12));
+        assert!(opus_decoder.is_none());
+        assert_eq!(opus_ring[12].seq, None);
+        assert_eq!(slot_codec_mode[12], None);
+
+        // SPSC-safe clear immediately reports 0 available samples to RX and
+        // consumer pops comfort dither instead of stale 0.4 audio.
+        assert_eq!(burst_fifo.available_samples(), 0);
+        let mut out = [0.0f32; 64];
+        let mut rng = 123u32;
+        assert!(!burst_fifo.pop_exact_or_dither(&mut out, &mut rng));
+        assert!(out.iter().all(|s| s.abs() < 1e-3));
     }
 
     #[test]

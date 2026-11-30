@@ -632,6 +632,8 @@ pub struct BurstDecouplerRing {
     write_idx: CachePadded<AtomicUsize>,
     read_idx: CachePadded<AtomicUsize>,
     needs_recovery_fade: CachePadded<AtomicBool>,
+    discard_until: CachePadded<AtomicUsize>,
+    discard_pending: CachePadded<AtomicBool>,
     // Heap-boxed to avoid a 256 KB stack frame during `new()` on Android threads.
     buf: Box<[UnsafeCell<f32>]>,
 }
@@ -648,6 +650,8 @@ impl BurstDecouplerRing {
             write_idx: CachePadded(AtomicUsize::new(0)),
             read_idx: CachePadded(AtomicUsize::new(0)),
             needs_recovery_fade: CachePadded(AtomicBool::new(false)),
+            discard_until: CachePadded(AtomicUsize::new(0)),
+            discard_pending: CachePadded(AtomicBool::new(false)),
             buf,
         }
     }
@@ -657,8 +661,14 @@ impl BurstDecouplerRing {
         // Load `read_idx` before `write_idx` so a concurrent consumer advancing
         // `read_idx` cannot make `w.wrapping_sub(r)` underflow for a 3rd-thread
         // observer; still cap to `FIFO_CAPACITY` if both cursors raced.
-        let r = self.read_idx.0.load(Ordering::Acquire);
+        let mut r = self.read_idx.0.load(Ordering::Acquire);
         let w = self.write_idx.0.load(Ordering::Acquire);
+        if self.discard_pending.0.load(Ordering::Acquire) {
+            let target = self.discard_until.0.load(Ordering::Acquire);
+            if target.wrapping_sub(r) <= w.wrapping_sub(r) {
+                r = target;
+            }
+        }
         let diff = w.wrapping_sub(r);
         diff.min(FIFO_CAPACITY)
     }
@@ -681,6 +691,21 @@ impl BurstDecouplerRing {
         let w = self.write_idx.0.load(Ordering::Acquire);
         self.read_idx.0.store(w, Ordering::Release);
         self.needs_recovery_fade.0.store(false, Ordering::Relaxed);
+        self.discard_pending.0.store(false, Ordering::Relaxed);
+    }
+
+    /// SPSC-safe clear request from the producer thread while an active audio
+    /// consumer may still be running.
+    ///
+    /// Records the producer's current `write_idx` so `available_samples()` sees
+    /// `0` immediately and the consumer thread atomically advances `read_idx`
+    /// with `needs_recovery_fade = true` on its next `pop_exact_or_dither`
+    /// call without a cross-thread `read_idx` write race.
+    #[inline]
+    pub fn request_clear(&self) {
+        let w = self.write_idx.0.load(Ordering::Relaxed);
+        self.discard_until.0.store(w, Ordering::Relaxed);
+        self.discard_pending.0.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -717,8 +742,19 @@ impl BurstDecouplerRing {
     /// Pull exact `out.len()` samples required by Android AAudio hardware burst (e.g., 96, 128, or 192 stereo frames)
     #[inline]
     pub fn pop_exact_or_dither(&self, out: &mut [f32], dither_rng: &mut u32) -> bool {
-        let r = self.read_idx.0.load(Ordering::Relaxed);
-        let w = self.write_idx.0.load(Ordering::Acquire);
+        let mut r = self.read_idx.0.load(Ordering::Relaxed);
+        let w = if self.discard_pending.0.swap(false, Ordering::AcqRel) {
+            let target = self.discard_until.0.load(Ordering::Acquire);
+            let w_now = self.write_idx.0.load(Ordering::Acquire);
+            if target.wrapping_sub(r) <= w_now.wrapping_sub(r) {
+                r = target;
+                self.read_idx.0.store(r, Ordering::Release);
+                self.needs_recovery_fade.0.store(true, Ordering::Relaxed);
+            }
+            w_now
+        } else {
+            self.write_idx.0.load(Ordering::Acquire)
+        };
         let avail = w.wrapping_sub(r);
         // The ring is stereo-interleaved. Advancing by an odd sample count
         // would make every later pull start on a Right sample, permanently
@@ -2230,5 +2266,77 @@ mod tests {
             clamped.ratio,
             extreme.ratio
         );
+    }
+
+    #[test]
+    fn test_burst_decoupler_request_clear_is_spsc_safe_and_fades_recovery() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let ring = BurstDecouplerRing::new();
+        let mut rng = 42u32;
+
+        // 1. Producer pushes stale audio, requests clear, and checks available_samples() == 0.
+        assert_eq!(ring.push_samples(&[0.75f32; 240]), 240);
+        assert_eq!(ring.available_samples(), 240);
+        ring.request_clear();
+        assert_eq!(ring.available_samples(), 0);
+
+        // 2. Pushing new audio before the consumer pops leaves only the post-clear
+        // audio visible and applies the recovery fade-in on the next pop.
+        assert_eq!(ring.push_samples(&[0.25f32; 64]), 64);
+        assert_eq!(ring.available_samples(), 64);
+
+        let mut out = [0.0f32; 64];
+        assert!(ring.pop_exact_or_dither(&mut out, &mut rng));
+        assert!(
+            out[0].abs() < 1e-6,
+            "post-clear recovery must fade in from 0.0, got {}",
+            out[0]
+        );
+        assert!(
+            (out[32] - 0.25).abs() < 1e-6,
+            "post-clear pop must read new 0.25 audio, got {}",
+            out[32]
+        );
+        assert_eq!(ring.available_samples(), 0);
+
+        // 3. Concurrent SPSC stress test with repeated request_clear() calls:
+        // stereo L/R parity (L == -R) and finite bounds must never break.
+        let shared = Arc::new(BurstDecouplerRing::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let prod_ring = Arc::clone(&shared);
+        let prod_done = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let mut pkt = [0.0f32; 120];
+            for i in 0..60 {
+                pkt[i * 2] = 0.5;
+                pkt[i * 2 + 1] = -0.5;
+            }
+            for step in 0..5_000 {
+                let _ = prod_ring.push_samples(&pkt);
+                if step % 37 == 0 {
+                    prod_ring.request_clear();
+                    assert!(prod_ring.available_samples() <= FIFO_CAPACITY);
+                }
+            }
+            prod_done.store(true, Ordering::Release);
+        });
+
+        let mut cons_rng = 7u32;
+        let mut cons_out = [0.0f32; 128];
+        while !done.load(Ordering::Acquire) || shared.available_samples() >= 128 {
+            if shared.pop_exact_or_dither(&mut cons_out, &mut cons_rng) {
+                for frame in 0..64 {
+                    let l = cons_out[frame * 2];
+                    let r = cons_out[frame * 2 + 1];
+                    assert!(
+                        (l + r).abs() < 1e-5,
+                        "stereo L/R parity corrupted across request_clear: l={l} r={r}"
+                    );
+                }
+            }
+        }
+        producer.join().expect("producer thread finished cleanly");
     }
 }
