@@ -3,6 +3,9 @@ name = "audioshare-client-engine"
 version.workspace = true
 edition.workspace = true
 
+[features]
+sim-internals = []
+
 [dependencies]
 audioshare-protocol = { path = "../protocol" }
 audioshare-host-engine = { path = "../host-engine" }

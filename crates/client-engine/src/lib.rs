@@ -335,123 +335,195 @@ fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
     net_subframes.max(0.0) + fifo_subframes.max(0.0)
 }
 
-/// Phase-calibrated setpoint tracker for `ClockDriftResampler`.
-///
-/// After prebuffer settles (24 ticks = 60 ms), measures the first clean
-/// 200-tick (500 ms) `obs` mean (clamped below at `base_half`) so lockstep
-/// packet/HAL phase differences do not bias `0 ppm` streams away from unity
-/// and deep post-resync watermarks do not pull the anchor above actual fill.
-/// Afterward, tracks downward cushion decay (`raw_setpoint < prev_raw - 0.1`),
-/// upward queue growth (`mean > anchor + 2.5` up to `wm_sf + max_backlog`),
-/// transient inflated anchors above `raw_setpoint`, and under-anchored expanded
-/// scan-shield cushions (`raw_setpoint > base_setpoint + 16.0`).
-#[derive(Clone, Copy)]
-struct ClockAnchorSample {
-    obs: f32,
-    raw_setpoint: f32,
-    base_setpoint: f32,
-    wm_sf: f32,
-    hal_burst_sf: f32,
-    pkt_subframes: u8,
-}
+mod rx_state {
+    use super::{max_backlog_over_target_subframes, ClockDriftResampler, MAX_OPUS_SUBFRAME_BYTES};
 
-#[derive(Default)]
-struct ClockSetpointAnchor {
-    warmup_skip: u8,
-    obs_sum: f64,
-    obs_count: u16,
-    anchored: Option<f32>,
-    prev_raw: Option<f32>,
-    win_obs_sum: f64,
-    win_obs_count: u16,
-}
-
-impl ClockSetpointAnchor {
-    fn reset(&mut self) {
-        self.warmup_skip = 0;
-        self.obs_sum = 0.0;
-        self.obs_count = 0;
-        self.anchored = None;
-        self.prev_raw = None;
-        self.win_obs_sum = 0.0;
-        self.win_obs_count = 0;
+    /// Phase-calibrated setpoint tracker for `ClockDriftResampler`.
+    ///
+    /// After prebuffer settles (24 ticks = 60 ms), measures the first clean
+    /// 200-tick (500 ms) `obs` mean (clamped below at `base_half`) so lockstep
+    /// packet/HAL phase differences do not bias `0 ppm` streams away from unity
+    /// and deep post-resync watermarks do not pull the anchor above actual fill.
+    /// Afterward, tracks downward cushion decay (`raw_setpoint < prev_raw - 0.1`),
+    /// upward queue growth (`mean > anchor + 2.5` up to `wm_sf + max_backlog`),
+    /// transient inflated anchors above `raw_setpoint`, and under-anchored expanded
+    /// scan-shield cushions (`raw_setpoint > base_setpoint + 16.0`).
+    #[derive(Clone, Copy)]
+    pub struct ClockAnchorSample {
+        pub obs: f32,
+        pub raw_setpoint: f32,
+        pub base_setpoint: f32,
+        pub wm_sf: f32,
+        pub hal_burst_sf: f32,
+        pub pkt_subframes: u8,
     }
 
-    fn update(
-        &mut self,
-        sample: ClockAnchorSample,
-        resampler: &mut ClockDriftResampler,
-    ) -> Option<f32> {
-        let lower_bound = (sample.base_setpoint - 0.5 * sample.hal_burst_sf - 1.0).max(1.0);
-        let max_over = max_backlog_over_target_subframes(sample.pkt_subframes)
-            .max(sample.hal_burst_sf + (sample.pkt_subframes.max(1) as f32) + 1.0);
-        let upper_bound = sample.wm_sf + max_over;
-        if self.anchored.is_none() {
-            resampler.reset_clock_window();
-            if let Some(prev_raw) = self.prev_raw {
-                if (sample.raw_setpoint - prev_raw).abs() > 1.5 {
-                    self.obs_sum = 0.0;
-                    self.obs_count = 0;
-                }
-            }
-            self.prev_raw = Some(sample.raw_setpoint);
-            if self.warmup_skip < 24 {
-                self.warmup_skip += 1;
-                return None;
-            }
-            self.obs_sum += sample.obs as f64;
-            self.obs_count += 1;
-            if self.obs_count < 200 {
-                return None;
-            }
-            let mean0 = (self.obs_sum / 200.0) as f32;
-            let capped = mean0.clamp(lower_bound, upper_bound);
-            self.anchored = Some(capped);
-            self.prev_raw = Some(sample.raw_setpoint);
-        }
-        let mut anchor = self.anchored?;
-        let prev_raw = self.prev_raw.unwrap_or(sample.raw_setpoint);
-        let inflated_above_raw =
-            anchor > sample.raw_setpoint + (sample.pkt_subframes.max(1) as f32) + 1.0;
-        let below_raw =
-            sample.raw_setpoint > sample.base_setpoint + 16.0 && anchor + 0.5 < sample.raw_setpoint;
-        if sample.raw_setpoint < prev_raw - 0.1 {
-            let delta = prev_raw - sample.raw_setpoint;
-            anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
+    #[derive(Default)]
+    pub struct ClockSetpointAnchor {
+        warmup_skip: u8,
+        obs_sum: f64,
+        obs_count: u16,
+        anchored: Option<f32>,
+        prev_raw: Option<f32>,
+        win_obs_sum: f64,
+        win_obs_count: u16,
+    }
+
+    impl ClockSetpointAnchor {
+        pub fn reset(&mut self) {
+            self.warmup_skip = 0;
+            self.obs_sum = 0.0;
+            self.obs_count = 0;
+            self.anchored = None;
+            self.prev_raw = None;
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
-        } else if upper_bound > anchor + 1.0 || inflated_above_raw || below_raw {
-            self.win_obs_sum += sample.obs as f64;
-            self.win_obs_count += 1;
-            if self.win_obs_count >= 200 {
-                let mean = (self.win_obs_sum / 200.0) as f32;
+        }
+
+        pub fn update(
+            &mut self,
+            sample: ClockAnchorSample,
+            resampler: &mut ClockDriftResampler,
+        ) -> Option<f32> {
+            let lower_bound = (sample.base_setpoint - 0.5 * sample.hal_burst_sf - 1.0).max(1.0);
+            let max_over = max_backlog_over_target_subframes(sample.pkt_subframes)
+                .max(sample.hal_burst_sf + (sample.pkt_subframes.max(1) as f32) + 1.0);
+            let upper_bound = sample.wm_sf + max_over;
+            if self.anchored.is_none() {
+                resampler.reset_clock_window();
+                if let Some(prev_raw) = self.prev_raw {
+                    if (sample.raw_setpoint - prev_raw).abs() > 1.5 {
+                        self.obs_sum = 0.0;
+                        self.obs_count = 0;
+                    }
+                }
+                self.prev_raw = Some(sample.raw_setpoint);
+                if self.warmup_skip < 24 {
+                    self.warmup_skip += 1;
+                    return None;
+                }
+                self.obs_sum += sample.obs as f64;
+                self.obs_count += 1;
+                if self.obs_count < 200 {
+                    return None;
+                }
+                let mean0 = (self.obs_sum / 200.0) as f32;
+                let capped = mean0.clamp(lower_bound, upper_bound);
+                self.anchored = Some(capped);
+                self.prev_raw = Some(sample.raw_setpoint);
+            }
+            let mut anchor = self.anchored?;
+            let prev_raw = self.prev_raw.unwrap_or(sample.raw_setpoint);
+            let inflated_above_raw =
+                anchor > sample.raw_setpoint + (sample.pkt_subframes.max(1) as f32) + 1.0;
+            let below_raw =
+                sample.raw_setpoint > sample.base_setpoint + 16.0 && anchor + 0.5 < sample.raw_setpoint;
+            if sample.raw_setpoint < prev_raw - 0.1 {
+                let delta = prev_raw - sample.raw_setpoint;
+                anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
-                if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
-                    || (mean > anchor + 2.5 && upper_bound > anchor + 1.0)
-                {
-                    let target_up = mean.clamp(lower_bound, upper_bound);
-                    if target_up > anchor {
-                        anchor = target_up;
-                        resampler.reset_clock_window();
-                    }
-                } else if inflated_above_raw && mean < anchor - 0.6 {
-                    let target_down = mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
-                    if target_down < anchor {
-                        anchor = target_down;
-                        resampler.reset_clock_window();
+            } else if upper_bound > anchor + 1.0 || inflated_above_raw || below_raw {
+                self.win_obs_sum += sample.obs as f64;
+                self.win_obs_count += 1;
+                if self.win_obs_count >= 200 {
+                    let mean = (self.win_obs_sum / 200.0) as f32;
+                    self.win_obs_sum = 0.0;
+                    self.win_obs_count = 0;
+                    if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
+                        || (mean > anchor + 2.5 && upper_bound > anchor + 1.0)
+                    {
+                        let target_up = mean.clamp(lower_bound, upper_bound);
+                        if target_up > anchor {
+                            anchor = target_up;
+                            resampler.reset_clock_window();
+                        }
+                    } else if inflated_above_raw && mean < anchor - 0.6 {
+                        let target_down =
+                            mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
+                        if target_down < anchor {
+                            anchor = target_down;
+                            resampler.reset_clock_window();
+                        }
                     }
                 }
+            } else {
+                self.win_obs_sum = 0.0;
+                self.win_obs_count = 0;
             }
-        } else {
-            self.win_obs_sum = 0.0;
-            self.win_obs_count = 0;
+            self.anchored = Some(anchor);
+            self.prev_raw = Some(sample.raw_setpoint);
+            Some(anchor)
         }
-        self.anchored = Some(anchor);
-        self.prev_raw = Some(sample.raw_setpoint);
-        Some(anchor)
+    }
+
+    /// Accounting for one 500 ms FEC/loss feedback window.
+    ///
+    /// The window is deliberately closed only by the periodic timer. Control
+    /// commands used to share the send condition and reset the counters, so a
+    /// chip tap 1 ms after a heal reported a 50-100% loss rate and tripped the
+    /// host's Smart Auto governor for three seconds.
+    #[derive(Default)]
+    pub struct LossWindow {
+        primary: u32,
+        fec: u32,
+        last_permille: u16,
+    }
+
+    impl LossWindow {
+        #[inline]
+        pub fn record_primary(&mut self) {
+            self.primary += 1;
+        }
+
+        #[inline]
+        pub fn record_fec(&mut self) {
+            self.fec += 1;
+        }
+
+        /// Close the window and return the FEC recovery rate in permille.
+        #[inline]
+        pub fn close(&mut self) -> u16 {
+            let total = (self.primary + self.fec).max(1);
+            self.last_permille = ((self.fec * 1000) / total) as u16;
+            self.primary = 0;
+            self.fec = 0;
+            self.last_permille
+        }
+
+        /// Rate from the most recently closed window. Command-only feedback
+        /// packets reuse this instead of sampling a partial window.
+        #[inline]
+        pub fn last_permille(&self) -> u16 {
+            self.last_permille
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct OpusPacketSlot {
+        pub seq: Option<u16>,
+        pub len: u16,
+        pub data: [u8; MAX_OPUS_SUBFRAME_BYTES],
+        /// True when this subframe was recovered from an Opus RED blob in a
+        /// neighbour's FEC field instead of arriving as primary audio.
+        /// Pop-time accounting uses it to count recovery as FEC, never as
+        /// a played primary frame (mirrors the ADPCM FEC path).
+        pub from_red: bool,
+    }
+
+    impl Default for OpusPacketSlot {
+        fn default() -> Self {
+            Self {
+                seq: None,
+                len: 0,
+                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+                from_red: false,
+            }
+        }
     }
 }
+
+use rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusPacketSlot};
 
 /// Update `last_played` at the playhead and return `true` if and only if
 /// `cur_slot_mode` is a real decoded frame whose codec differs from the
@@ -698,48 +770,6 @@ fn take_pending_command(
     gaming.swap(0, Ordering::Relaxed)
 }
 
-/// Accounting for one 500 ms FEC/loss feedback window.
-///
-/// The window is deliberately closed only by the periodic timer. Control
-/// commands used to share the send condition and reset the counters, so a
-/// chip tap 1 ms after a heal reported a 50-100% loss rate and tripped the
-/// host's Smart Auto governor for three seconds.
-#[derive(Default)]
-struct LossWindow {
-    primary: u32,
-    fec: u32,
-    last_permille: u16,
-}
-
-impl LossWindow {
-    #[inline]
-    fn record_primary(&mut self) {
-        self.primary += 1;
-    }
-
-    #[inline]
-    fn record_fec(&mut self) {
-        self.fec += 1;
-    }
-
-    /// Close the window and return the FEC recovery rate in permille.
-    #[inline]
-    fn close(&mut self) -> u16 {
-        let total = (self.primary + self.fec).max(1);
-        self.last_permille = ((self.fec * 1000) / total) as u16;
-        self.primary = 0;
-        self.fec = 0;
-        self.last_permille
-    }
-
-    /// Rate from the most recently closed window. Command-only feedback
-    /// packets reuse this instead of sampling a partial window.
-    #[inline]
-    fn last_permille(&self) -> u16 {
-        self.last_permille
-    }
-}
-
 /// Allow up to 450 ms (180 subframes, safely inside RING_SLOTS = 256) so
 /// 225-394 ms stock-OS Wi-Fi background scans never trigger hard resync storms.
 const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = 180;
@@ -846,7 +876,7 @@ fn effective_link_ceiling(
 const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = -32;
 
 #[inline]
-#[cfg(test)]
+#[cfg(any(test, feature = "sim-internals"))]
 fn needs_stream_resync(seq_delta: i16) -> bool {
     !(STREAM_RESYNC_BEHIND_SUBFRAMES..=STREAM_RESYNC_AHEAD_SUBFRAMES).contains(&seq_delta)
 }
@@ -978,18 +1008,6 @@ fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
     mode == CodecMode::OpusRld || primary_payload.get(2) == Some(&TAG_OPUS_RLD)
 }
 
-#[derive(Clone)]
-struct OpusPacketSlot {
-    seq: Option<u16>,
-    len: u16,
-    data: [u8; MAX_OPUS_SUBFRAME_BYTES],
-    /// True when this subframe was recovered from an Opus RED blob in a
-    /// neighbour's FEC field instead of arriving as primary audio.
-    /// Pop-time accounting uses it to count recovery as FEC, never as
-    /// a played primary frame (mirrors the ADPCM FEC path).
-    from_red: bool,
-}
-
 /// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
 /// sequencer, Opus ring, and per-slot codec-mode table, and reset the stateful
 /// Opus/CELT decoder when a jump skips more than 4 subframes (>10 ms) so
@@ -1056,6 +1074,412 @@ fn reset_on_plc_burst_resync(
     for slot in opus_ring {
         slot.seq = None;
         slot.from_red = false;
+    }
+}
+
+/// Production RX state-machine primitives exposed behind `--features sim-internals`
+/// so deterministic integration tests and debug tools in `audioshare-sim-tests`
+/// exercise the exact production logic with zero duplication.
+#[cfg(feature = "sim-internals")]
+pub mod sim_internals {
+    use std::time::{Duration, Instant};
+
+    use audioshare_protocol::dsp::{BurstDecouplerRing, ClockDriftResampler};
+    use audioshare_protocol::sequencer::ZeroJitterSequencer;
+    use audioshare_protocol::SUBFRAME_STEREO_SAMPLES;
+
+    pub use audioshare_protocol::opus_codec::OpusStreamDecoder;
+    pub use audioshare_protocol::wire::CodecMode;
+
+    pub use super::rx_state::OpusPacketSlot as OpusRingSlot;
+    pub use super::rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow};
+    pub use super::ClientTelemetry;
+
+    pub const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize =
+        super::PLC_EMERGENCY_WATERMARK_SUBFRAMES;
+    pub const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 =
+        super::MIN_BACKLOG_OVER_TARGET_SUBFRAMES;
+    pub const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 =
+        super::ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
+    pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = super::USB_ADAPTIVE_MAX_SUBFRAMES;
+    pub const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = super::STREAM_RESYNC_AHEAD_SUBFRAMES;
+    pub const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = super::STREAM_RESYNC_BEHIND_SUBFRAMES;
+    pub const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 =
+        super::SCAN_SHIELD_TRIGGER_EMPTY_TICKS;
+    pub const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 =
+        super::SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS;
+    pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = super::SCAN_SHIELD_MAX_SUBFRAMES;
+    pub const SCAN_SHIELD_HOLD: Duration = super::SCAN_SHIELD_HOLD;
+
+    #[inline]
+    pub fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
+        super::max_backlog_over_target_subframes(pkt_subframes)
+    }
+
+    #[inline]
+    pub fn is_usb_link(target_buffer_subframes: f32) -> bool {
+        super::is_usb_link(target_buffer_subframes)
+    }
+
+    #[inline]
+    pub fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
+        super::configured_wifi_floor(target_buffer_subframes)
+    }
+
+    #[inline]
+    pub fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
+        super::bt_coex_floor_for_link(configured_floor, bt_coex_active)
+    }
+
+    #[inline]
+    pub fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
+        super::wifi_floor_for_packet(configured_floor, subframe_count)
+    }
+
+    #[inline]
+    pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
+        super::hal_burst_margin_for_link(hal_burst_sf, usb_link)
+    }
+
+    #[inline]
+    pub fn spike_cushion_subframes(
+        initial_floor: f32,
+        raw_transit_delta_us: f32,
+        ceiling: f32,
+    ) -> f32 {
+        super::spike_cushion_subframes(initial_floor, raw_transit_delta_us, ceiling)
+    }
+
+    #[inline]
+    pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
+        super::in_flight_wait_subframes(pkt_subframes)
+    }
+
+    #[inline]
+    pub fn in_flight_wait_for_cushion(
+        pkt_subframes: u8,
+        adaptive_wifi_subframes: f32,
+    ) -> i16 {
+        super::in_flight_wait_for_cushion(pkt_subframes, adaptive_wifi_subframes)
+    }
+
+    #[inline]
+    pub fn should_hold_missing_slot(
+        slot_lacks_primary: bool,
+        fifo_samples: usize,
+        plc_emergency_watermark: usize,
+        missing_delta: i16,
+        in_flight_wait: i16,
+    ) -> bool {
+        super::should_hold_missing_slot(
+            slot_lacks_primary,
+            fifo_samples,
+            plc_emergency_watermark,
+            missing_delta,
+            in_flight_wait,
+        )
+    }
+
+    #[inline]
+    pub fn should_advance_client_playhead(
+        status: u32,
+        latest_rx_seq: u16,
+        next_play_seq: u16,
+    ) -> bool {
+        super::should_advance_client_playhead(status, latest_rx_seq, next_play_seq)
+    }
+
+    #[inline]
+    pub fn decay_adaptive_cushion_for_link(
+        adaptive: f32,
+        floor: f32,
+        fec_permille: u16,
+        usb_link: bool,
+    ) -> f32 {
+        super::decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, usb_link)
+    }
+
+    #[inline]
+    pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
+        super::adaptive_hold_duration(usb_link, wifi_ms)
+    }
+
+    #[inline]
+    pub fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
+        super::clock_loop_observation(net_subframes, fifo_subframes)
+    }
+
+    #[inline]
+    pub fn fifo_target_subframes(target_buf: f32) -> usize {
+        super::fifo_target_subframes(target_buf)
+    }
+
+    #[inline]
+    pub fn trim_post_stall_backlog_with_hal(
+        latest_rx_seq: u16,
+        next_play_seq: &mut u16,
+        net_subframes: &mut f32,
+        fifo_subframes: f32,
+        target_buf: f32,
+        pkt_subframes: u8,
+        hal_burst_sf: f32,
+    ) -> bool {
+        super::trim_post_stall_backlog_with_hal(
+            latest_rx_seq,
+            next_play_seq,
+            net_subframes,
+            fifo_subframes,
+            target_buf,
+            pkt_subframes,
+            hal_burst_sf,
+        )
+    }
+
+    #[inline]
+    pub fn update_scan_shield(
+        bt_active: bool,
+        pkt_subframes: u8,
+        consecutive_empty_ticks: u16,
+        now: Instant,
+        shield_until: &mut Option<Instant>,
+        shield_subframes: &mut f32,
+    ) -> bool {
+        super::update_scan_shield(
+            bt_active,
+            pkt_subframes,
+            consecutive_empty_ticks,
+            now,
+            shield_until,
+            shield_subframes,
+        )
+    }
+
+    #[inline]
+    pub fn should_jump_live_edge_blackout(
+        consecutive_empty_ticks: u16,
+        latest_rx_delta: i16,
+        seq_delta: i16,
+        target_fifo_subframes: i16,
+        resync_ahead: i16,
+        scan_shield_active: bool,
+    ) -> bool {
+        super::should_jump_live_edge_blackout(
+            consecutive_empty_ticks,
+            latest_rx_delta,
+            seq_delta,
+            target_fifo_subframes,
+            resync_ahead,
+            scan_shield_active,
+        )
+    }
+
+    #[inline]
+    pub fn effective_wifi_ceiling(
+        bt_active: bool,
+        pkt_subframes: u8,
+        now: Instant,
+        shield_until: &mut Option<Instant>,
+        shield_subframes: &mut f32,
+    ) -> f32 {
+        super::effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn effective_link_ceiling(
+        usb_link: bool,
+        bt_active: bool,
+        pkt_subframes: u8,
+        now: Instant,
+        shield_until: &mut Option<Instant>,
+        shield_subframes: &mut f32,
+        hal_burst_sf: f32,
+        hal_margin_sf: f32,
+    ) -> f32 {
+        super::effective_link_ceiling(
+            usb_link,
+            bt_active,
+            pkt_subframes,
+            now,
+            shield_until,
+            shield_subframes,
+            hal_burst_sf,
+            hal_margin_sf,
+        )
+    }
+
+    #[inline]
+    pub fn needs_stream_resync(seq_delta: i16) -> bool {
+        super::needs_stream_resync(seq_delta)
+    }
+
+    #[inline]
+    pub fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
+        super::resync_ahead_subframes(fifo_now_subframes)
+    }
+
+    #[inline]
+    pub fn resync_behind_subframes(
+        adaptive_wifi_subframes: f32,
+        consecutive_empty_ticks: u16,
+    ) -> i16 {
+        super::resync_behind_subframes(adaptive_wifi_subframes, consecutive_empty_ticks)
+    }
+
+    #[inline]
+    pub fn is_contiguous_clump_continuation(
+        batch_packets: usize,
+        batch_max_end_seq: u16,
+        base_seq: u16,
+        seq_delta: i16,
+    ) -> bool {
+        super::is_contiguous_clump_continuation(
+            batch_packets,
+            batch_max_end_seq,
+            base_seq,
+            seq_delta,
+        )
+    }
+
+    #[inline]
+    pub fn plc_emergency_watermark_samples(
+        base_plc_samples: usize,
+        hal_burst_samples: usize,
+        one_subframe_samples: usize,
+        fifo_watermark: usize,
+        consecutive_empty_ticks: u16,
+        link_jittering: bool,
+    ) -> usize {
+        super::plc_emergency_watermark_samples(
+            base_plc_samples,
+            hal_burst_samples,
+            one_subframe_samples,
+            fifo_watermark,
+            consecutive_empty_ticks,
+            link_jittering,
+        )
+    }
+
+    #[inline]
+    pub fn is_link_jittering(
+        adaptive_wifi_subframes: f32,
+        initial_wifi_floor: f32,
+        hal_burst_sf: f32,
+        hal_margin_sf: f32,
+    ) -> bool {
+        super::is_link_jittering(
+            adaptive_wifi_subframes,
+            initial_wifi_floor,
+            hal_burst_sf,
+            hal_margin_sf,
+        )
+    }
+
+    #[inline]
+    pub fn detect_playhead_codec_switch(
+        last_played: &mut Option<CodecMode>,
+        cur_slot_mode: Option<CodecMode>,
+    ) -> bool {
+        super::detect_playhead_codec_switch(last_played, cur_slot_mode)
+    }
+
+    #[inline]
+    pub fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u8) {
+        super::update_pkt_subframe_count(current, smaller_run, incoming);
+    }
+
+    #[inline]
+    pub fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
+        super::primary_is_opus(mode, primary_payload)
+    }
+
+    #[inline]
+    pub fn decode_compressed_payload(
+        payload: &[u8],
+        seq: u16,
+        opus_decoder: &mut Option<OpusStreamDecoder>,
+        sequencer: &ZeroJitterSequencer,
+        next_play_seq: u16,
+        out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    ) -> bool {
+        super::decode_compressed_payload(
+            payload,
+            seq,
+            opus_decoder,
+            sequencer,
+            next_play_seq,
+            out,
+        )
+    }
+
+    #[inline]
+    pub fn decode_raw_pcm16_payload(
+        payload: &[u8],
+        out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    ) -> bool {
+        super::decode_raw_pcm16_payload(payload, out)
+    }
+
+    #[inline]
+    pub fn heal_packet_fec_with_modes(
+        base_seq: u16,
+        next_play_seq: u16,
+        fec_n1: &[u8],
+        fec_n2: &[u8],
+        sequencer: &ZeroJitterSequencer,
+        slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
+    ) {
+        super::heal_packet_fec_with_modes(
+            base_seq,
+            next_play_seq,
+            fec_n1,
+            fec_n2,
+            sequencer,
+            slot_codec_mode,
+        );
+    }
+
+    #[inline]
+    pub fn clear_skipped_playhead_slots(
+        old_play_seq: u16,
+        new_play_seq: u16,
+        sequencer: &ZeroJitterSequencer,
+        opus_ring: &mut [OpusRingSlot],
+        slot_codec_mode: &mut [Option<(u16, CodecMode)>],
+        opus_decoder: &mut Option<OpusStreamDecoder>,
+    ) {
+        super::clear_skipped_playhead_slots(
+            old_play_seq,
+            new_play_seq,
+            sequencer,
+            opus_ring,
+            slot_codec_mode,
+            opus_decoder,
+        );
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_on_plc_burst_resync(
+        telemetry: &ClientTelemetry,
+        sequencer: &mut ZeroJitterSequencer,
+        burst_fifo: &BurstDecouplerRing,
+        resampler: &mut ClockDriftResampler,
+        clock_anchor: &mut ClockSetpointAnchor,
+        opus_decoder: &mut Option<OpusStreamDecoder>,
+        opus_ring: &mut [OpusRingSlot],
+        slot_codec_mode: &mut [Option<(u16, CodecMode)>],
+    ) {
+        super::reset_on_plc_burst_resync(
+            telemetry,
+            sequencer,
+            burst_fifo,
+            resampler,
+            clock_anchor,
+            opus_decoder,
+            opus_ring,
+            slot_codec_mode,
+        );
     }
 }
 

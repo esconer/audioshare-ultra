@@ -7,7 +7,8 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+audioshare-protocol = { path = "../protocol" }
+audioshare-host-engine = { path = "../host-engine", features = ["sim-internals"] }
+audioshare-client-engine = { path = "../client-engine", features = ["sim-internals"] }
 
 [dev-dependencies]
-audioshare-protocol = { path = "../protocol" }
-audioshare-host-engine = { path = "../host-engine" }

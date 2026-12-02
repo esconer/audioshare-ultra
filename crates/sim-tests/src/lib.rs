@@ -1,3 +1,7 @@
-//! Container crate for deterministic simulation and adversarial regression
-//! tests. All test logic lives in `tests/`; this crate intentionally exports
-//! nothing so it cannot accidentally affect production builds.
+//! Container crate for deterministic simulation, trace replay, and
+//! adversarial regression tests.
+
+pub mod engine_sim;
+pub mod metrics;
+pub mod signals;
+pub mod trace_replay;

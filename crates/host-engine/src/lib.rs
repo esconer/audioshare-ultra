@@ -155,6 +155,7 @@ const SMART_AUTO_MAX_HOLD_SECS: u64 = 90;
 /// the codec churn instead of recreating Opus at a fixed 5 s cadence. A long,
 /// uninterrupted sub-threshold stretch (`SMART_AUTO_HOLD_RESET_AFTER`) clears
 /// the back-off back to the base 5 s hold.
+#[derive(Debug)]
 struct LossGovernor {
     value: u16,
     hold_until: Instant,
@@ -177,7 +178,7 @@ impl LossGovernor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim-internals"))]
     fn update(&mut self, raw: u16, now: Instant) -> u16 {
         self.update_with_floor(raw, 0, now)
     }
@@ -581,6 +582,7 @@ fn warm_opus_lookahead(
 /// down cleanly to 16-bit whenever a Wi-Fi peer is present, Bluetooth is
 /// active, or loss rises. Explicit `QualityProfile::StudioLossless24Bit`
 /// remains untouched.
+#[derive(Debug)]
 struct CleanLinkPromoter {
     master_24bit: bool,
 }
@@ -5212,6 +5214,394 @@ fn i32_capture_to_f32(sample: i32) -> f32 {
 impl Drop for HostEngine {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Public re-exports and thin wrappers over production TX state machines for
+/// deterministic simulation and regression testing in `audioshare-sim-tests`.
+#[cfg(feature = "sim-internals")]
+pub mod sim_internals {
+    use std::time::{Duration, Instant};
+
+    pub use audioshare_protocol::lpc_lossless::{
+        encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
+        encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES,
+        MAX_LOSSLESS_SUBFRAME_BYTES,
+    };
+    pub use audioshare_protocol::opus_codec::{
+        pack_opus_red_blob, unpack_opus_red_blob, OpusRedHistory, OpusStreamEncoder,
+        OpusStreamEncoder as OpusRldEncoder, MAX_OPUS_PACKET_BYTES, MAX_OPUS_RED_BYTES,
+        MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
+    };
+    pub use audioshare_protocol::sync_and_eq::NoiseShapedQuantizer;
+    pub use audioshare_protocol::wire::CodecMode;
+
+    /// Smart Auto enters compressed Opus above this governed loss permille.
+    pub const SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE: u16 =
+        super::SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE;
+    /// Smart Auto escalates from 2 sf to 4 sf stability framing above this loss.
+    pub const SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE: u16 =
+        super::SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE;
+    /// Floor bitrate (kbps) for Smart Auto Opus framing.
+    pub const SMART_AUTO_OPUS_FLOOR_KBPS: u16 = super::SMART_AUTO_OPUS_FLOOR_KBPS;
+    /// Loss threshold (permille) above which 24-bit Master steps down to 16-bit.
+    pub const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 =
+        super::SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE;
+    /// Historical Wi-Fi 24-bit promote window (seconds). In production Wi-Fi
+    /// auto-promotion is blocked (`SMART_AUTO_24B_BLOCK_DEFAULT == true`), while
+    /// pure USB links (`all_usb == true`) promote immediately (`0 s`).
+    pub const SMART_AUTO_MASTER_PROMOTE_SECS: u64 = 0;
+    /// Wi-Fi automatic 24-bit Master promotion is blocked by default in SmartAuto.
+    pub const SMART_AUTO_24B_BLOCK_DEFAULT: bool = true;
+    /// Clean dwell (seconds) in `<= 120‰` Opus before probing back to Lossless.
+    pub const SMART_AUTO_LOSSLESS_DWELL_SECS: u64 = super::SMART_AUTO_PROBE_DWELL.as_secs();
+    /// Fast collapse threshold (seconds) out of Lossless into Opus.
+    pub const SMART_AUTO_FAST_COLLAPSE_WINDOW_SECS: u64 =
+        super::SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs();
+    /// Consecutive `< 2 s` collapses required to engage Lossless lockout.
+    pub const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = super::SMART_AUTO_LOCKOUT_COLLAPSE_COUNT;
+    /// Duration (seconds) of the Lossless lockout after repeated fast collapses.
+    pub const SMART_AUTO_LOSSLESS_LOCKOUT_SECS: u64 = super::SMART_AUTO_LOSSLESS_LOCKOUT.as_secs();
+    /// Clean Lossless duration (seconds) required to clear collapse suppression.
+    pub const SMART_AUTO_COLLAPSE_RESET_AFTER_SECS: u64 =
+        super::SMART_AUTO_COLLAPSE_RESET_AFTER.as_secs();
+    /// Release floor (permille) held while SmartAuto dwell or lockout is active.
+    pub const SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE: u16 =
+        super::SMART_AUTO_PROBE_HOLD_FLOOR_PERMILLE;
+    /// Base loss hold duration (seconds).
+    pub const SMART_AUTO_LOSS_HOLD_SECS: u64 = super::SMART_AUTO_LOSS_HOLD.as_secs();
+    /// Maximum escalated loss hold duration (seconds).
+    pub const SMART_AUTO_MAX_HOLD_SECS: u64 = super::SMART_AUTO_MAX_HOLD_SECS;
+    /// Silent subframe count before Smart DTX activates.
+    pub const SMART_DTX_SILENT_SUBFRAMES: u32 = super::SMART_DTX_SILENT_SUBFRAMES;
+    /// Interval between DTX SilenceHeartbeat packets.
+    pub const DTX_HEARTBEAT_INTERVAL: Duration = super::DTX_HEARTBEAT_INTERVAL;
+    /// Cooldown for keeping the Tier-0 Opus lookahead encoder warm.
+    pub const OPUS_WARM_IDLE_COOLDOWN: Duration = super::OPUS_WARM_IDLE_COOLDOWN;
+
+    /// Fast-attack / paced-release loss governor for Smart Auto.
+    #[derive(Debug)]
+    pub struct LossGovernor(super::LossGovernor);
+
+    impl LossGovernor {
+        pub fn new(now: Instant) -> Self {
+            Self(super::LossGovernor::new(now))
+        }
+
+        pub fn update(&mut self, raw: u16, now: Instant) -> u16 {
+            self.0.update(raw, now)
+        }
+
+        pub fn update_with_floor(&mut self, raw: u16, release_floor: u16, now: Instant) -> u16 {
+            self.0.update_with_floor(raw, release_floor, now)
+        }
+
+        #[inline]
+        pub fn value(&self) -> u16 {
+            self.0.value
+        }
+
+        #[inline]
+        pub fn hold_until(&self) -> Instant {
+            self.0.hold_until
+        }
+
+        #[inline]
+        pub fn last_release_at(&self) -> Option<Instant> {
+            self.0.last_release_at
+        }
+
+        #[inline]
+        pub fn hold_secs(&self) -> u64 {
+            self.0.hold_secs
+        }
+    }
+
+    /// Probes back from Opus into 16-bit `StudioLosslessLpc` in Smart Auto on Wi-Fi.
+    #[derive(Debug)]
+    pub struct SmartAutoProbeGate(super::SmartAutoProbeGate);
+
+    impl Default for SmartAutoProbeGate {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SmartAutoProbeGate {
+        pub fn new() -> Self {
+            Self(super::SmartAutoProbeGate::new())
+        }
+
+        pub fn reset(&mut self) -> bool {
+            self.0.reset()
+        }
+
+        pub fn release_floor(
+            &mut self,
+            raw_loss_permille: u16,
+            governor: &LossGovernor,
+            now: Instant,
+        ) -> (u16, bool) {
+            self.0.release_floor(raw_loss_permille, &governor.0, now)
+        }
+
+        pub fn sync_dwell(&mut self, raw_loss_permille: u16, governor: &LossGovernor, now: Instant) {
+            self.0.sync_dwell(raw_loss_permille, &governor.0, now);
+        }
+
+        pub fn observe_tx_mode(
+            &mut self,
+            codec_mode: CodecMode,
+            worst_loss_permille: u16,
+            now: Instant,
+        ) -> bool {
+            self.0.observe_tx_mode(codec_mode, worst_loss_permille, now)
+        }
+
+        #[inline]
+        pub fn should_suppress_pair_fec(&self) -> bool {
+            self.0.should_suppress_pair_fec()
+        }
+
+        #[inline]
+        pub fn fast_collapses(&self) -> u8 {
+            self.0.fast_collapses
+        }
+
+        #[inline]
+        pub fn lockout_until(&self) -> Option<Instant> {
+            self.0.lockout_until
+        }
+
+        #[inline]
+        pub fn dwell_since(&self) -> Option<Instant> {
+            self.0.dwell_since
+        }
+
+        #[inline]
+        pub fn was_lossless(&self) -> bool {
+            self.0.was_lossless
+        }
+    }
+
+    /// Controls automatic 24-bit Master promotion (pure USB only; blocked on Wi-Fi).
+    #[derive(Debug)]
+    pub struct CleanLinkPromoter(super::CleanLinkPromoter);
+
+    impl Default for CleanLinkPromoter {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl CleanLinkPromoter {
+        pub fn new() -> Self {
+            Self(super::CleanLinkPromoter::new())
+        }
+
+        pub fn update(
+            &mut self,
+            raw_loss_permille: u16,
+            governed_loss_permille: u16,
+            bt_active: bool,
+            all_usb: bool,
+            has_clients: bool,
+            now: Instant,
+        ) -> bool {
+            self.0.update(
+                raw_loss_permille,
+                governed_loss_permille,
+                bt_active,
+                all_usb,
+                has_clients,
+                now,
+            )
+        }
+
+        #[inline]
+        pub fn is_master_24bit(&self) -> bool {
+            self.0.is_master_24bit()
+        }
+    }
+
+    /// Consecutive-high-loss-window gate for Smart Auto's `2 sf -> 4 sf` escalation.
+    #[derive(Debug)]
+    pub struct HighLossWindowGate(super::HighLossWindowGate);
+
+    impl Default for HighLossWindowGate {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl HighLossWindowGate {
+        pub fn new() -> Self {
+            Self(super::HighLossWindowGate::new())
+        }
+
+        pub fn observe(
+            &mut self,
+            raw_loss_permille: u16,
+            governed_loss_permille: u16,
+            now: Instant,
+        ) -> bool {
+            self.0.observe(raw_loss_permille, governed_loss_permille, now)
+        }
+
+        pub fn sync_governor(&mut self, governed_loss_permille: u16) {
+            self.0.sync_governor(governed_loss_permille);
+        }
+
+        #[inline]
+        pub fn allows_four_subframes(&self) -> bool {
+            self.0.allows_four_subframes()
+        }
+    }
+
+    /// Datagram layout decision for one encoded packet.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DatagramPlan {
+        Single { n1: bool, n2: bool },
+        SplitPerSubframe,
+    }
+
+    impl From<super::DatagramPlan> for DatagramPlan {
+        fn from(plan: super::DatagramPlan) -> Self {
+            match plan {
+                super::DatagramPlan::Single { n1, n2 } => Self::Single { n1, n2 },
+                super::DatagramPlan::SplitPerSubframe => Self::SplitPerSubframe,
+            }
+        }
+    }
+
+    /// FEC slices for one datagram of a split primary bundle.
+    #[derive(Debug, Clone, Copy)]
+    pub struct SplitFec<'a> {
+        pub want_n1: bool,
+        pub n1: &'a [u8],
+        pub want_n2: bool,
+        pub n2: &'a [u8],
+    }
+
+    /// Update `LossGovernor` and `SmartAutoProbeGate` together using production rules.
+    pub fn update_smart_auto_governor(
+        raw_worst: u16,
+        profile: QualityProfile,
+        all_usb: bool,
+        loss_governor: &mut LossGovernor,
+        probe_gate: &mut SmartAutoProbeGate,
+        now: Instant,
+    ) {
+        super::update_smart_auto_governor(
+            raw_worst,
+            profile,
+            all_usb,
+            &mut loss_governor.0,
+            &mut probe_gate.0,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn select_tx_profile(
+        profile: QualityProfile,
+        configured_subframes: u8,
+        selected_kbps: u16,
+        worst_loss_permille: u16,
+        raw_gaming_lock: bool,
+        bt_active: bool,
+        any_wifi_client: bool,
+        all_clients_usb: bool,
+    ) -> (CodecMode, usize, u16) {
+        super::select_tx_profile(
+            profile,
+            configured_subframes,
+            selected_kbps,
+            worst_loss_permille,
+            raw_gaming_lock,
+            bt_active,
+            any_wifi_client,
+            all_clients_usb,
+        )
+    }
+
+    #[inline]
+    pub fn stability_bitrate_kbps(selected_kbps: u16, worst_loss_permille: u16) -> u16 {
+        super::stability_bitrate_kbps(selected_kbps, worst_loss_permille)
+    }
+
+    #[inline]
+    pub fn datagram_fits(primary_len: usize, encrypted: bool, fec_bytes: usize) -> bool {
+        super::datagram_fits(primary_len, encrypted, fec_bytes)
+    }
+
+    #[inline]
+    pub fn plan_datagram_with_fec(
+        primary_len: usize,
+        encrypted: bool,
+        n1_len: usize,
+        n2_len: usize,
+    ) -> DatagramPlan {
+        super::plan_datagram_with_fec(primary_len, encrypted, n1_len, n2_len).into()
+    }
+
+    #[inline]
+    pub fn plan_datagram(
+        primary_len: usize,
+        encrypted: bool,
+        want_n1: bool,
+        want_n2: bool,
+    ) -> DatagramPlan {
+        super::plan_datagram(primary_len, encrypted, want_n1, want_n2).into()
+    }
+
+    #[inline]
+    pub fn pack_fec_history(
+        pair_fec: bool,
+        hist: &[[u8; ADPCM_FEC_BYTES]; 4],
+        hist_len: usize,
+        pair_1: &mut [u8; ADPCM_FEC_BYTES * 2],
+        pair_2: &mut [u8; ADPCM_FEC_BYTES * 2],
+    ) -> (usize, usize) {
+        super::pack_fec_history(pair_fec, hist, hist_len, pair_1, pair_2)
+    }
+
+    #[inline]
+    pub fn split_packet_fec<'a>(
+        split_idx: usize,
+        send_n1: bool,
+        send_n2: bool,
+        prev_n1: &'a [u8],
+        prev_n2: &'a [u8],
+        packet_fec: &'a [[u8; ADPCM_FEC_BYTES]; 4],
+    ) -> SplitFec<'a> {
+        let fec = super::split_packet_fec(split_idx, send_n1, send_n2, prev_n1, prev_n2, packet_fec);
+        SplitFec {
+            want_n1: fec.want_n1,
+            n1: fec.n1,
+            want_n2: fec.want_n2,
+            n2: fec.n2,
+        }
+    }
+
+    #[inline]
+    pub fn warm_opus_lookahead(
+        encoder: &mut Option<OpusStreamEncoder>,
+        pcm_stereo_f32: &[f32; audioshare_protocol::SUBFRAME_STEREO_SAMPLES],
+        kbps: u16,
+    ) {
+        super::warm_opus_lookahead(encoder, pcm_stereo_f32, kbps);
+    }
+
+    #[inline]
+    pub fn is_subframe_audio_active(peak_f32: f32, use_pcm24: bool) -> bool {
+        super::is_subframe_audio_active(peak_f32, use_pcm24)
+    }
+
+    #[inline]
+    pub fn dtx_heartbeat_due(last: Instant, now: Instant) -> bool {
+        super::dtx_heartbeat_due(last, now)
     }
 }
 

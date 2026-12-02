@@ -1,0 +1,402 @@
+//! Deterministic audio, Wi-Fi/USB network, and packet-trace contributor
+//! debug CLI for `audioshare-sim-tests`.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+
+use audioshare_sim_tests::engine_sim::{
+    build_preset, presets, run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
+};
+use audioshare_sim_tests::metrics::{write_wav, QualityReport, WavFormat};
+use audioshare_sim_tests::signals::SignalKind;
+use audioshare_sim_tests::trace_replay::{parse_trace_file, replay_trace, ReplayConfig};
+
+fn print_help() {
+    println!(
+        "\
+sim_probe - Deterministic audio & network diagnostics probe for audioshare-ultra
+
+USAGE:
+  cargo run -p audioshare-sim-tests --bin sim_probe -- [OPTIONS]
+
+OPTIONS:
+  --list                     List built-in scenarios, transports, codecs, and signals
+  --preset <id>              Load a preset scenario (alias: --scenario <id>)
+  --scenario <id>            Load a preset scenario before applying explicit overrides
+  --codec <name>             smart_auto | lossless_16 | lossless_24 | raw_pcm16 | vbr_<kbps>k | opus_<kbps>k | max_stab_96k
+  --signal <name>            slow_melody | high_melody | slow_high_duo | music_like | melody_then_silence | sine_1k | quiet_sine_1k | sine_sweep | transient | silence
+  --transport <name>         wifi_clean | wifi_moderate | wifi_harsh | wifi_ramp190 | wifi_step180 | wifi_bimodal170 | wifi_dolby_session2 | wifi_ap_clump_184 | ...
+  --hal-ms <ms>              Client output HAL callback period in ms (e.g. 5, 10, 20, 26.67)
+  --rate <hz>                Client output sample rate in Hz (e.g. 44100, 48000, 96000)
+  --cap-rate <hz>            Host capture sample rate in Hz (default 48000)
+  --drift <ppm>              Host capture clock drift in ppm (e.g. -200, 0, +200)
+  --secs <sec>               Simulation duration in seconds
+  --sf <1..4>                Subframes per TX packet
+  --bt-coex                  Simulate BT A2DP coexistence on Wi-Fi
+  --smart-dtx                Enable Smart DTX silence suppression
+  --trace-in <path>          Replay a packet arrival CSV trace instead of live TX+network
+  --events                   Print chronological SimEvent timeline
+  --dump-wav <dir>           Write aligned ref.wav, out.wav, and diff.wav (32-bit float) into <dir>
+  --csv                      Emit machine-readable CSV summary row
+  -h, --help                 Show this help message"
+    );
+}
+
+fn print_list() {
+    println!("Presets (--scenario <id>):");
+    for p in presets() {
+        println!("  {:<30} {}", p.id, p.description);
+    }
+    println!("\nTransports (--transport <name>):");
+    for t in TransportMode::all() {
+        println!("  {}", t.name());
+    }
+    println!("\nCodecs (--codec <name>):");
+    for c in [
+        "smart_auto",
+        "lossless_16",
+        "lossless_24",
+        "raw_pcm16",
+        "vbr_160k",
+        "vbr_256k",
+        "vbr_320k",
+        "opus_160k",
+        "opus_256k",
+        "opus_510k",
+        "max_stab_96k",
+    ] {
+        println!("  {c}");
+    }
+    println!("\nSignals (--signal <name>):");
+    for s in [
+        "slow_melody",
+        "high_melody",
+        "slow_high_duo",
+        "music_like",
+        "melody_then_silence",
+        "sine_1k",
+        "quiet_sine_1k",
+        "sine_sweep",
+        "transient",
+        "silence",
+    ] {
+        println!("  {s}");
+    }
+}
+
+fn format_event(ev: &SimEvent) -> String {
+    match &ev.kind {
+        SimEventKind::CodecSwitch {
+            from,
+            to,
+            subframes,
+            raw_loss_permille,
+            governed_loss_permille,
+        } => format!(
+            "CodecSwitch {from} -> {to} sf={subframes} raw={raw_loss_permille}‰ gov={governed_loss_permille}‰"
+        ),
+        SimEventKind::SmartAutoLockout {
+            fast_collapses,
+            lockout_secs,
+        } => format!("SmartAutoLockout collapses={fast_collapses} lockout={lockout_secs}s"),
+        SimEventKind::DtxEnter => "DtxEnter".to_string(),
+        SimEventKind::DtxWake => "DtxWake".to_string(),
+        SimEventKind::PlcBurstResync { consecutive_plc } => {
+            format!("PlcBurstResync consecutive_plc={consecutive_plc}")
+        }
+        SimEventKind::StreamResync { seq_delta } => {
+            format!("StreamResync seq_delta={seq_delta}")
+        }
+        SimEventKind::LiveJump { skipped_subframes } => {
+            format!("LiveJump skipped_sf={skipped_subframes}")
+        }
+        SimEventKind::ScanShieldArmed { shield_subframes } => {
+            format!("ScanShieldArmed shield_sf={shield_subframes:.1}")
+        }
+        SimEventKind::BacklogTrim {
+            skipped_subframes,
+            fifo_sf,
+        } => format!("BacklogTrim skipped_sf={skipped_subframes} fifo_sf={fifo_sf:.1}"),
+    }
+}
+
+fn print_report(name: &str, r: &QualityReport, csv: bool) {
+    if csv {
+        println!(
+            "scenario,snr_db,tracked_snr_db,seg_min_snr_db,thdn_pct,hf_err_db,spectral_lsd_db,oob_dbfs,rms_flickers,d1_spikes,flux_spikes,click_major,click_micro,silence_gaps,silence_gap_ms,burst_events,cadence_burst_pct,max_skip_ms,dropout_samples,xruns,partial_xruns,plc_frames,fec_healed,late_dropped,resync_stops,backlog_trims,live_jumps,codec_switches,fast_collapses,lat_p50_ms,lat_p95_ms,lat_p99_ms,target_buf_max_ms,locked_ppm"
+        );
+        println!(
+            "{},{:.2},{:.2},{:.2},{:.4},{:.2},{:.3},{:.2},{},{},{},{},{},{},{:.2},{},{:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.1},{}",
+            name,
+            r.snr_db,
+            r.tracked_snr_db,
+            r.seg_min_snr_db,
+            r.thdn_pct,
+            r.hf_err_db,
+            r.spectral_lsd_db,
+            r.out_of_band_noise_dbfs,
+            r.rms_flickers,
+            r.d1_spikes,
+            r.flux_spikes,
+            r.click_count_major,
+            r.click_count_micro,
+            r.silence_gaps,
+            r.silence_gap_ms,
+            r.burst_events,
+            r.cadence_burst_pct,
+            r.max_skip_ms,
+            r.dropout_samples,
+            r.counters.xruns,
+            r.counters.partial_xruns,
+            r.counters.plc_frames,
+            r.counters.fec_healed_frames,
+            r.counters.late_dropped_subframes,
+            r.counters.resync_stops,
+            r.counters.backlog_trims,
+            r.counters.live_jumps,
+            r.counters.codec_switches,
+            r.counters.fast_collapses,
+            r.latency.p50_ms,
+            r.latency.p95_ms,
+            r.latency.p99_ms,
+            r.counters.target_buf_max_ms,
+            r.counters.final_locked_ppm,
+        );
+        return;
+    }
+
+    println!("=== sim_probe: {name} ===");
+    println!(
+        "Audio Quality:   SNR={:.2} dB  TrackedSNR={:.2} dB  SegMinSNR={:.2} dB  THD+N={:.4}% ({:.1} dB)",
+        r.snr_db, r.tracked_snr_db, r.seg_min_snr_db, r.thdn_pct, r.thdn_db
+    );
+    println!(
+        "Spectral/Idle:   LSD={:.3} dB  HF_Err={:.2} dB  OOB={:.1} dBFS  IdleNoise={:.1} dBFS",
+        r.spectral_lsd_db, r.hf_err_db, r.out_of_band_noise_dbfs, r.idle_noise_dbfs
+    );
+    println!(
+        "Smooth/Flicker:  rms_flickers={}  d1_spikes={}  flux_spikes={}  clicks(maj/mic)={}/{}",
+        r.rms_flickers, r.d1_spikes, r.flux_spikes, r.click_count_major, r.click_count_micro
+    );
+    println!(
+        "Burst/Continuity: silence_gaps={} ({:.1} ms)  bursts={}  cadence_burst={:.2}%  max_skip={:.2} ms  dropouts={}",
+        r.silence_gaps, r.silence_gap_ms, r.burst_events, r.cadence_burst_pct, r.max_skip_ms, r.dropout_samples
+    );
+    println!(
+        "RX Counters:     xruns={} partial={} plc={}(live={},gap={}) fec={} late={} resyncs={} trims={} jumps={}",
+        r.counters.xruns,
+        r.counters.partial_xruns,
+        r.counters.plc_frames,
+        r.counters.plc_live_frames,
+        r.counters.plc_gap_frames,
+        r.counters.fec_healed_frames,
+        r.counters.late_dropped_subframes,
+        r.counters.resync_stops,
+        r.counters.backlog_trims,
+        r.counters.live_jumps
+    );
+    println!(
+        "TX/SmartAuto:    switches={} fast_collapses={} pkts(L24={},L16={},Opus={},DTX_HB={}) tx={} lost={}",
+        r.counters.codec_switches,
+        r.counters.fast_collapses,
+        r.counters.lossless24_pkts,
+        r.counters.lossless16_pkts,
+        r.counters.opus_pkts,
+        r.counters.dtx_heartbeats_tx,
+        r.counters.packets_tx,
+        r.counters.packets_lost
+    );
+    println!(
+        "Latency/Clock:   p50={:.2} ms  p95={:.2} ms  p99={:.2} ms  max={:.2} ms  tgt_max={:.1} ms  ppm={}",
+        r.latency.p50_ms,
+        r.latency.p95_ms,
+        r.latency.p99_ms,
+        r.latency.max_ms,
+        r.counters.target_buf_max_ms,
+        r.counters.final_locked_ppm
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "--list") {
+        print_list();
+        return;
+    }
+
+    let mut cfg = SimConfig::default();
+    let mut trace_in: Option<PathBuf> = None;
+    let mut dump_wav: Option<PathBuf> = None;
+    let mut show_events = false;
+    let mut csv = false;
+
+    let mut i = 0usize;
+    let next_val = |idx: &mut usize, flag: &str| -> String {
+        *idx += 1;
+        if *idx >= args.len() {
+            eprintln!("error: missing value for {flag}");
+            process::exit(2);
+        }
+        args[*idx].clone()
+    };
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--preset" | "--scenario" => {
+                let id = next_val(&mut i, arg);
+                let Some(p) = build_preset(&id) else {
+                    eprintln!("error: unknown scenario '{id}' (use --list)");
+                    process::exit(2);
+                };
+                cfg = p.config;
+            }
+            "--codec" => {
+                let v = next_val(&mut i, arg);
+                cfg.codec = CodecChoice::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: invalid codec '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--signal" => {
+                let v = next_val(&mut i, arg);
+                cfg.signal = SignalKind::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: invalid signal '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--transport" => {
+                let v = next_val(&mut i, arg);
+                cfg.transport = TransportMode::parse(&v).unwrap_or_else(|| {
+                    eprintln!("error: invalid transport '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--hal-ms" => {
+                let v = next_val(&mut i, arg);
+                cfg.hal_period_ms = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --hal-ms '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--rate" => {
+                let v = next_val(&mut i, arg);
+                cfg.out_rate_hz = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --rate '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--cap-rate" => {
+                let v = next_val(&mut i, arg);
+                cfg.cap_rate_hz = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --cap-rate '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--drift" => {
+                let v = next_val(&mut i, arg);
+                cfg.drift_ppm = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --drift '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--secs" => {
+                let v = next_val(&mut i, arg);
+                cfg.duration_sec = v.parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --secs '{v}'");
+                    process::exit(2);
+                });
+            }
+            "--sf" => {
+                let v = next_val(&mut i, arg);
+                cfg.subframes_per_pkt = v.parse::<u8>().unwrap_or(2).clamp(1, 4);
+            }
+            "--bt-coex" => cfg.bt_coex = true,
+            "--smart-dtx" => cfg.smart_dtx = true,
+            "--trace-in" => trace_in = Some(PathBuf::from(next_val(&mut i, arg))),
+            "--dump-wav" => {
+                dump_wav = Some(PathBuf::from(next_val(&mut i, arg)));
+                cfg.capture_wavs = true;
+            }
+            "--events" => show_events = true,
+            "--csv" => csv = true,
+            other => {
+                eprintln!("error: unknown option '{other}' (try --help)");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (label, report, events, wavs) = if let Some(path) = trace_in {
+        let recs = parse_trace_file(&path).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+        let outcome = replay_trace(
+            &recs,
+            &ReplayConfig {
+                signal: cfg.signal,
+                out_rate_hz: cfg.out_rate_hz,
+                hal_period_ms: cfg.hal_period_ms,
+                is_usb: cfg.transport.is_usb(),
+                bt_coex: cfg.bt_coex,
+                encrypted: cfg.encrypted,
+                capture_wavs: cfg.capture_wavs,
+            },
+        );
+        (
+            format!("trace:{}", path.display()),
+            outcome.report,
+            outcome.events,
+            outcome.wavs,
+        )
+    } else {
+        if cfg.name == "default" {
+            cfg.name = format!(
+                "{}_{}_{}",
+                cfg.transport.name(),
+                cfg.codec.name(),
+                cfg.signal.name()
+            );
+        }
+        let outcome = run_sim(&cfg);
+        (cfg.name, outcome.report, outcome.events, outcome.wavs)
+    };
+
+    print_report(&label, &report, csv);
+
+    if show_events {
+        println!("\nEvents ({}):", events.len());
+        for ev in &events {
+            println!("  {:8.2} ms  seq={:<5} {}", ev.time_ms, ev.seq, format_event(ev));
+        }
+    }
+
+    if let Some(dir) = dump_wav {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            eprintln!("error creating {}: {e}", dir.display());
+            process::exit(1);
+        }
+        if let Some(bufs) = wavs {
+            for (fname, data) in [
+                ("ref.wav", &bufs.ref_stereo),
+                ("out.wav", &bufs.out_stereo),
+                ("diff.wav", &bufs.diff_stereo),
+            ] {
+                let p = dir.join(fname);
+                if let Err(e) = write_wav(&p, cfg.out_rate_hz, 2, WavFormat::Float32, data) {
+                    eprintln!("error writing {}: {e}", p.display());
+                    process::exit(1);
+                }
+            }
+            println!("\nWrote WAVs to {}", dir.display());
+        }
+    }
+}

@@ -3,6 +3,11 @@ name = "audioshare-host-engine"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Exposes internal TX state machines/helpers for `audioshare-sim-tests`.
+# Disabled by default; zero impact on normal library or binary builds.
+sim-internals = []
+
 [dependencies]
 audioshare-protocol = { path = "../protocol" }
 socket2 = { version = "0.5", features = ["all"] }

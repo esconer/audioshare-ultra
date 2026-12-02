@@ -521,6 +521,7 @@ dependencies = [
 name = "audioshare-sim-tests"
 version = "1.0.0-rc.4"
 dependencies = [
+ "audioshare-client-engine",
  "audioshare-host-engine",
  "audioshare-protocol",
 ]
