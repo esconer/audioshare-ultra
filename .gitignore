@@ -30,7 +30,11 @@ Thumbs.db
 .env
 .env.*
 !.env.example
-
+Content.md
+convert-markdown.sh
+codemd
+.scatch/
+.stitch/
 # Local databases / test artifacts
 *.db
 *.db-journal
@@ -41,3 +45,19 @@ Thumbs.db
 *.p12
 android/app/src/main/jniLibs/
 android/local.properties
+# Swarm orchestrator runtime artifacts
+/.worktrees/
+/.opencode/swarm-runs/
+
+# Gortex generated files
+/.gortex/
+/.gortex.yaml
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/.gemini/settings.json
+/.github/copilot-instructions.md
+/.opencode/skills/gortex-*/
+/.rules
+/opencode.json
+/.agents/
