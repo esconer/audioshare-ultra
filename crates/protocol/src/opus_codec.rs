@@ -135,15 +135,26 @@ where
     true
 }
 
-/// Zero-allocation 2-slot history for `[P-1]` / `[P-2]` Opus REDundancy blobs.
-/// Uses `std::mem::swap` so shifting `prev1 -> prev2` can never panic on
-/// slice-length mismatches when starting from empty state (`len == 0`) or when
-/// consecutive VBR Opus packets differ in byte length.
+/// Number of past Opus packets retained for adaptive stride interleaving
+/// (`[P-1]` through `[P-5]`, enabling up to 5-packet / 50 ms burst survival
+/// with zero extra wire bytes or format changes).
+pub const RED_HISTORY_SLOTS: usize = 5;
+
+/// Zero-allocation 5-slot ring history for Opus REDundancy blobs (`[P-1]`..`[P-5]`).
+/// Supports both default `[P-1]/[P-2]` packing and loss-adaptive wider strides
+/// (`(1, 4)` for 4-packet / 40 ms bursts, `(2, 5)` for 5-packet / 50 ms bursts),
+/// while preserving the split-across-both-slots fallback for >255 B packets.
 pub struct OpusRedHistory {
-    prev1: [u8; MAX_OPUS_RED_BYTES],
-    prev1_len: usize,
-    prev2: [u8; MAX_OPUS_RED_BYTES],
-    prev2_len: usize,
+    slots: [[u8; MAX_OPUS_RED_BYTES]; RED_HISTORY_SLOTS],
+    lens: [usize; RED_HISTORY_SLOTS],
+    /// Index of the most recently pushed packet (`[P-1]`).
+    head: usize,
+    /// When the most recently pushed packet exceeded 255 B and had to be split
+    /// across both FEC slots, `split_active` is true and `split_buf[..split_len]`
+    /// holds the second half of `[P-1]`.
+    split_active: bool,
+    split_buf: [u8; MAX_OPUS_RED_BYTES],
+    split_len: usize,
 }
 
 impl Default for OpusRedHistory {
@@ -155,44 +166,74 @@ impl Default for OpusRedHistory {
 impl OpusRedHistory {
     pub const fn new() -> Self {
         Self {
-            prev1: [0u8; MAX_OPUS_RED_BYTES],
-            prev1_len: 0,
-            prev2: [0u8; MAX_OPUS_RED_BYTES],
-            prev2_len: 0,
+            slots: [[0u8; MAX_OPUS_RED_BYTES]; RED_HISTORY_SLOTS],
+            lens: [0; RED_HISTORY_SLOTS],
+            head: 0,
+            split_active: false,
+            split_buf: [0u8; MAX_OPUS_RED_BYTES],
+            split_len: 0,
         }
     }
 
     #[inline]
+    fn slot_at_offset(&self, offset: usize) -> &[u8] {
+        if offset == 0 || offset > RED_HISTORY_SLOTS {
+            return &[];
+        }
+        let idx = (self.head + RED_HISTORY_SLOTS - (offset - 1)) % RED_HISTORY_SLOTS;
+        &self.slots[idx][..self.lens[idx]]
+    }
+
+    #[inline]
     pub fn fec_slices(&self) -> (&[u8], &[u8]) {
-        (&self.prev1[..self.prev1_len], &self.prev2[..self.prev2_len])
+        self.fec_slices_with_strides(1, 2)
+    }
+
+    /// Return `(fec_n1, fec_n2)` for 1-based packet offsets `(d1, d2)` in `1..=5`.
+    /// When the last packet was split across both slots (>255 B), returns both
+    /// halves of `[P-1]` regardless of requested strides.
+    #[inline]
+    pub fn fec_slices_with_strides(&self, d1: usize, d2: usize) -> (&[u8], &[u8]) {
+        if self.split_active {
+            return (
+                &self.slots[self.head][..self.lens[self.head]],
+                &self.split_buf[..self.split_len],
+            );
+        }
+        (self.slot_at_offset(d1), self.slot_at_offset(d2))
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.prev1_len = 0;
-        self.prev2_len = 0;
+        self.lens.fill(0);
+        self.head = 0;
+        self.split_active = false;
+        self.split_len = 0;
     }
 
-    /// Rotates `prev1 -> prev2` and packs the newly sent packet into `prev1`.
+    /// Pushes the newly sent packet into the 5-slot history ring as `[P-1]`.
     ///
     /// When a high-bitrate multi-subframe packet (e.g., 510 kbps 2-subframe
     /// Opus = ~326 bytes) exceeds the 255-byte single-FEC-slot limit, drops
-    /// `[P-2]` cleanly and splits `[P-1]` across BOTH independent 255-byte FEC
-    /// slots (`fec_n1` and `fec_n2`) so single-packet Wi-Fi drops still heal
-    /// with exact Opus frames instead of silently sending zero redundancy or
-    /// mixing stale `[P-2]` state with partial `[P-1]`.
+    /// older slots cleanly and splits `[P-1]` across BOTH independent 255-byte
+    /// FEC slots (`fec_n1` and `fec_n2`) so single-packet Wi-Fi drops still heal
+    /// with exact Opus frames instead of silently sending zero redundancy.
     #[inline]
     pub fn push_packet(&mut self, base_seq: u16, subframes: &[&[u8]]) {
         let mut packed = [0u8; MAX_OPUS_RED_BYTES];
         if let Some(packed_len) = pack_opus_red_blob(base_seq, subframes, &mut packed) {
-            std::mem::swap(&mut self.prev1, &mut self.prev2);
-            self.prev2_len = self.prev1_len;
-            self.prev1[..packed_len].copy_from_slice(&packed[..packed_len]);
-            self.prev1_len = packed_len;
+            if self.split_active {
+                self.lens.fill(0);
+                self.split_active = false;
+                self.split_len = 0;
+            }
+            self.head = (self.head + 1) % RED_HISTORY_SLOTS;
+            self.slots[self.head][..packed_len].copy_from_slice(&packed[..packed_len]);
+            self.lens[self.head] = packed_len;
         } else if subframes.len() >= 2 {
-            // Try balanced midpoint first, then any split point that packs the
-            // entire `[P-1]` packet across `prev1` + `prev2` without dropping
-            // any subframe.
+            self.lens.fill(0);
+            self.head = 0;
+            self.split_active = true;
             let mid = subframes.len() / 2;
             let mut found_full_split = None;
             let mut tmp1 = [0u8; MAX_OPUS_RED_BYTES];
@@ -212,29 +253,27 @@ impl OpusRedHistory {
             }
 
             if let Some((l1, l2)) = found_full_split {
-                self.prev1[..l1].copy_from_slice(&tmp1[..l1]);
-                self.prev2[..l2].copy_from_slice(&tmp2[..l2]);
-                self.prev1_len = l1;
-                self.prev2_len = l2;
+                self.slots[0][..l1].copy_from_slice(&tmp1[..l1]);
+                self.split_buf[..l2].copy_from_slice(&tmp2[..l2]);
+                self.lens[0] = l1;
+                self.split_len = l2;
                 return;
             }
 
             let mut len1 =
-                pack_opus_red_blob(base_seq, &subframes[..mid], &mut self.prev1).unwrap_or(0);
+                pack_opus_red_blob(base_seq, &subframes[..mid], &mut self.slots[0]).unwrap_or(0);
             let mut len2 = pack_opus_red_blob(
                 base_seq.wrapping_add(mid as u16),
                 &subframes[mid..],
-                &mut self.prev2,
+                &mut self.split_buf,
             )
             .unwrap_or(0);
-            // Apply the trailing-subframe fallback to EACH half independently
-            // while still discarding stale `[P-2]` cleanly.
             if len1 == 0 {
                 let idx = mid - 1;
                 len1 = pack_opus_red_blob(
                     base_seq.wrapping_add(idx as u16),
                     &subframes[idx..idx + 1],
-                    &mut self.prev1,
+                    &mut self.slots[0],
                 )
                 .unwrap_or(0);
             }
@@ -243,17 +282,14 @@ impl OpusRedHistory {
                 len2 = pack_opus_red_blob(
                     base_seq.wrapping_add(idx as u16),
                     &subframes[idx..idx + 1],
-                    &mut self.prev2,
+                    &mut self.split_buf,
                 )
                 .unwrap_or(0);
             }
-            self.prev1_len = len1;
-            self.prev2_len = len2;
+            self.lens[0] = len1;
+            self.split_len = len2;
         } else {
-            // Single oversized subframe (> 255 B): drop `[P-2]` cleanly rather
-            // than leaving a stale `[P-2]` ahead of an empty `[P-1]`.
-            self.prev1_len = 0;
-            self.prev2_len = 0;
+            self.clear();
         }
     }
 }
@@ -383,6 +419,7 @@ impl OpusStreamEncoder {
             return None;
         }
         self.set_bitrate_kbps(kbps);
+        self.inner.set_vbr_constraint(subframe_count >= 4);
         out[0] = TAG_OPUS_RLD;
         // `opus-rs` uses the slice length as `max_data_bytes`. Expose exactly
         // the wire budget, not whatever spare capacity the caller's buffer has
@@ -431,6 +468,7 @@ impl OpusStreamEncoder {
             *dst = if s.is_finite() { s.clamp(-16.0, 16.0) } else { 0.0 };
         }
         self.set_bitrate_kbps(kbps);
+        self.inner.set_vbr_constraint(subframe_count >= 4);
         out[0] = TAG_OPUS_RLD;
         let written = self
             .inner
@@ -1127,6 +1165,30 @@ mod tests {
         zero_len[4] = 0;
         assert!(!unpack_opus_red_blob(&zero_len, |_, _| probes += 1));
         assert_eq!(probes, 0);
+    }
+
+    #[test]
+    fn test_opus_red_history_adaptive_strides_heal_five_packet_burst() {
+        let mut hist = OpusRedHistory::new();
+        for pkt in 0u16..8 {
+            let payload = [0xA0 | (pkt as u8); 12];
+            hist.push_packet(pkt * 4, &[&payload[..]]);
+        }
+        let (n1, n2) = hist.fec_slices_with_strides(1, 4);
+        let mut s1 = None;
+        let mut s2 = None;
+        assert!(unpack_opus_red_blob(n1, |seq, _| s1 = Some(seq)));
+        assert!(unpack_opus_red_blob(n2, |seq, _| s2 = Some(seq)));
+        assert_eq!(s1, Some(7 * 4));
+        assert_eq!(s2, Some(4 * 4));
+
+        let (m1, m2) = hist.fec_slices_with_strides(2, 5);
+        let mut r1 = None;
+        let mut r2 = None;
+        assert!(unpack_opus_red_blob(m1, |seq, _| r1 = Some(seq)));
+        assert!(unpack_opus_red_blob(m2, |seq, _| r2 = Some(seq)));
+        assert_eq!(r1, Some(6 * 4));
+        assert_eq!(r2, Some(3 * 4));
     }
 
     #[test]

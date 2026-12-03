@@ -21,9 +21,9 @@ use audioshare_client_engine::sim_internals::{
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
-    encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active, pack_fec_history,
-    plan_datagram_with_fec, select_tx_profile, split_packet_fec, update_smart_auto_governor,
-    warm_opus_lookahead, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
+    encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active,
+    opus_red_strides_for_loss, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
+    split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
     MAX_OPUS_SUBFRAME_BYTES, OPUS_WARM_IDLE_COOLDOWN, SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE,
@@ -3186,7 +3186,11 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
                     let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                     let (full_n1, full_n2): (&[u8], &[u8]) = if opus_red_active {
-                        host.opus_red.fec_slices()
+                        let (red_d1, red_d2) = opus_red_strides_for_loss(
+                            host.loss_governor.value(),
+                            subframes_per_pkt,
+                        );
+                        host.opus_red.fec_slices_with_strides(red_d1, red_d2)
                     } else if suppress_adpcm {
                         (&[], &[])
                     } else {

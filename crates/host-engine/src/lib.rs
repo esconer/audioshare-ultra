@@ -688,6 +688,31 @@ impl CaptureWakeup {
 }
 
 /// Pure profile/framing/bitrate selector shared by `realtime_tx_loop` and unit tests.
+/// Select loss-adaptive 1-based `(fec_n1, fec_n2)` packet strides for Opus RED.
+///
+/// Only widens beyond `(1, 2)` when 10 ms (`subframes_per_pkt >= 4`) framing is
+/// active so low-latency 2.5/5 ms links remain untouched:
+/// - `<= 12%` loss: `(1, 2)` -> heals 1-2 consecutive drops in 10-20 ms.
+/// - `12%..=20%` loss: `(1, 3)` -> heals single drops in 10 ms and 3-packet (30 ms) bursts.
+/// - `> 20%` loss: `(1, 4)` -> heals single drops in 10 ms and 4-packet (40 ms) bursts
+///   while staying inside typical 45-60 ms BT/Wi-Fi cushions.
+#[inline]
+pub(crate) fn opus_red_strides_for_loss(
+    worst_loss_permille: u16,
+    subframes_per_pkt: usize,
+) -> (usize, usize) {
+    if subframes_per_pkt < 4 {
+        return (1, 2);
+    }
+    if worst_loss_permille > CRITICAL_LOSS_THRESHOLD_PERMILLE {
+        (1, 4)
+    } else if worst_loss_permille > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
+        (1, 3)
+    } else {
+        (1, 2)
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn select_tx_profile(
@@ -5197,7 +5222,9 @@ impl HostEngine {
                 // packets ([P-1] in fec_n1, [P-2] in fec_n2); OpusRld on a pure
                 // USB session leaves both slots empty.
                 let (full_n1, full_n2): (&[u8], &[u8]) = if opus_red_active {
-                    opus_red.fec_slices()
+                    let (red_d1, red_d2) =
+                        opus_red_strides_for_loss(loss_governor.value, subframes_per_pkt);
+                    opus_red.fec_slices_with_strides(red_d1, red_d2)
                 } else if suppress_adpcm_fec {
                     (&[], &[])
                 } else {
@@ -5725,6 +5752,14 @@ pub mod sim_internals {
             &mut probe_gate.0,
             now,
         );
+    }
+
+    #[inline]
+    pub fn opus_red_strides_for_loss(
+        worst_loss_permille: u16,
+        subframes_per_pkt: usize,
+    ) -> (usize, usize) {
+        super::opus_red_strides_for_loss(worst_loss_permille, subframes_per_pkt)
     }
 
     #[allow(clippy::too_many_arguments)]
