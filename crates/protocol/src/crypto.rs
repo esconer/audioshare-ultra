@@ -5,6 +5,33 @@
 //! 4-byte per-session nonce salt, so restarting a host with the same PIN never
 //! reuses a keystream (no two-time pad). Audio uses a 12-byte nonce derived from
 //! that salt; feedback uses a truncated HMAC-SHA256 (nonce-misuse resistant).
+//!
+//! # Memory Zeroization
+//! `SessionKey` implements `Copy` so real-time audio loops can cache it by value
+//! without mutex contention on the per-packet hot path. Because Rust forbids
+//! implementing `Drop` on `Copy` types, `SessionKey::zeroize(&mut self)` wipes
+//! both key and salt bytes with volatile writes + a `SeqCst` compiler fence,
+//! and [`ZeroizingSessionKey`] provides an RAII wrapper that automatically
+//! calls `zeroize()` on `Drop`.
+//!
+//! # Nonce Uniqueness Contract
+//! Audio packets use a 12-byte nonce:
+//! `salt(4) | tx_timestamp_us(4) | sequence(2) | stream_id(1) | 0xA3(1)`.
+//! - `tx_timestamp_us` is a `u32` microsecond counter that wraps every ~71.58
+//!   minutes (`2^32 us`). Senders must call [`SessionKey::rotate_session_salt`]
+//!   at least every [`RECOMMENDED_SALT_ROTATION_SECS`] (30 minutes) and on
+//!   every stream restart or PIN re-apply.
+//! - `sequence` wraps every 65,536 frames (~2.73 minutes at 2.5 ms/frame) and
+//!   is disambiguated by `tx_timestamp_us`.
+//! - Retransmissions must resend the already-encrypted datagram bytes verbatim
+//!   rather than re-encrypting modified plaintext under the same
+//!   `(tx_timestamp_us, sequence, stream_id)`.
+//! - Synthetic/test senders using `tx_timestamp_us == 0` must advance
+//!   `sequence`, vary `stream_id`, or call `rotate_session_salt()` before
+//!   encrypting a distinct payload.
+
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{compiler_fence, Ordering};
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
@@ -23,6 +50,9 @@ pub const NONCE_SALT_LEN: usize = 4;
 /// Tag length: Poly1305 for audio, truncated HMAC-SHA256 for feedback.
 /// The full wire trailer is salt + tag = 20 bytes.
 pub const AEAD_TAG_LEN: usize = 16;
+/// Recommended upper bound between [`SessionKey::rotate_session_salt`] calls
+/// (30 minutes), safely below the ~71.58-minute `u32` microsecond wrap.
+pub const RECOMMENDED_SALT_ROTATION_SECS: u64 = 30 * 60;
 
 /// 256-bit symmetric session key derived from a pairing PIN or QR token.
 #[derive(Clone, Copy)]
@@ -62,6 +92,29 @@ impl SessionKey {
         Self { key, session_salt }
     }
 
+    /// Return the current 4-byte per-session nonce salt.
+    #[inline]
+    pub fn session_salt(&self) -> [u8; NONCE_SALT_LEN] {
+        self.session_salt
+    }
+
+    /// Scrub the 256-bit key and 4-byte session salt from memory using
+    /// volatile writes and a `SeqCst` compiler fence so the optimizer cannot
+    /// elide the wipe on disconnect or PIN change.
+    pub fn zeroize(&mut self) {
+        // SAFETY: Every element reference in `self.key` and `self.session_salt`
+        // points to valid, aligned, exclusively-owned memory for `&mut self`.
+        unsafe {
+            for byte in &mut self.key {
+                core::ptr::write_volatile(byte, 0);
+            }
+            for byte in &mut self.session_salt {
+                core::ptr::write_volatile(byte, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+
     /// Rotate the 4-byte session nonce salt to a fresh value while leaving the
     /// derived key untouched. Draws from the OS CSPRNG; if that fails or the
     /// RNG happens to return the current salt, advance the previous salt by
@@ -77,8 +130,13 @@ impl SessionKey {
         };
     }
 
-    /// 12-byte nonce for an audio packet: salt(4) | timestamp(4) | seq(2) |
-    /// stream_id(1) | domain(1). Nonce uniqueness is per-session.
+    /// 12-byte nonce for an audio packet:
+    /// `salt(4) | tx_timestamp_us(4) | seq(2) | stream_id(1) | domain(1)`.
+    ///
+    /// Wire-compatible with AudioShare Ultra v2. Uniqueness requires callers to
+    /// rotate `session_salt` before `tx_timestamp_us` wraps (~71.58 min; see
+    /// [`RECOMMENDED_SALT_ROTATION_SECS`]) and never re-encrypt distinct
+    /// payloads with the same `(salt, tx_timestamp_us, sequence, stream_id)`.
     #[inline]
     fn audio_nonce(salt: &[u8; NONCE_SALT_LEN], header: &WireHeader) -> [u8; 12] {
         let ts = header.tx_timestamp_us.to_be_bytes();
@@ -101,6 +159,10 @@ impl SessionKey {
 
     /// Encrypt `payload` in place, authenticating the 14-byte wire header and
     /// the 4-byte session salt as AAD. Returns the salt and detached Poly1305 tag.
+    ///
+    /// Callers must never pass two different plaintexts with the same
+    /// `(session_salt, header.tx_timestamp_us, header.sequence, header.stream_id)`;
+    /// retransmits must resend the already-encrypted datagram bytes verbatim.
     #[inline]
     pub fn encrypt_audio_in_place(
         &self,
@@ -121,7 +183,8 @@ impl SessionKey {
         (self.session_salt, tag_out)
     }
 
-    /// Constant-time verify + decrypt. Returns `false` on any tag mismatch.
+    /// Constant-time verify + decrypt. Returns `false` on any tag mismatch
+    /// without decrypting into plaintext.
     #[inline]
     pub fn decrypt_audio_in_place(
         &self,
@@ -175,6 +238,58 @@ impl SessionKey {
     }
 }
 
+/// RAII wrapper around [`SessionKey`] that automatically scrubs all key and
+/// salt bytes from memory via [`SessionKey::zeroize`] when dropped.
+pub struct ZeroizingSessionKey(SessionKey);
+
+impl ZeroizingSessionKey {
+    /// Derive a new [`SessionKey`] from `pin` wrapped in an auto-zeroizing guard.
+    pub fn from_pin(pin: &str) -> Self {
+        Self(SessionKey::from_pin(pin))
+    }
+}
+
+impl From<SessionKey> for ZeroizingSessionKey {
+    fn from(key: SessionKey) -> Self {
+        Self(key)
+    }
+}
+
+impl Deref for ZeroizingSessionKey {
+    type Target = SessionKey;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingSessionKey {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for ZeroizingSessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZeroizingSessionKey(<redacted>)")
+    }
+}
+
+impl PartialEq for ZeroizingSessionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for ZeroizingSessionKey {}
+
+impl Drop for ZeroizingSessionKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +311,14 @@ mod tests {
         }
     }
 
+    fn header_14(hdr: &WireHeader) -> [u8; 14] {
+        let mut hdr_full = [0u8; 16];
+        hdr.encode(&mut hdr_full);
+        let mut hdr_bytes = [0u8; 14];
+        hdr_bytes.copy_from_slice(&hdr_full[..14]);
+        hdr_bytes
+    }
+
     #[test]
     fn test_session_salt_prevents_two_time_pad_and_equality_holds() {
         let a = SessionKey::from_pin("4829");
@@ -204,10 +327,7 @@ mod tests {
         assert_eq!(a, b, "same PIN must compare equal (key bytes only)");
 
         let hdr = header();
-        let mut hdr_full = [0u8; 16];
-        hdr.encode(&mut hdr_full);
-        let mut hdr_bytes = [0u8; 14];
-        hdr_bytes.copy_from_slice(&hdr_full[..14]);
+        let hdr_bytes = header_14(&hdr);
         let plaintext = [0x42u8; 64];
         let mut ca = plaintext.to_vec();
         let mut cb = plaintext.to_vec();
@@ -239,22 +359,158 @@ mod tests {
     fn test_rotate_session_salt_changes_salt_but_preserves_key_identity() {
         let mut key = SessionKey::from_pin("4829");
         let before = key; // SessionKey is Copy
-        let original_salt = key.session_salt;
+        let original_salt = key.session_salt();
 
         key.rotate_session_salt();
 
         assert_ne!(
-            key.session_salt, original_salt,
+            key.session_salt(),
+            original_salt,
             "rotation must always change the session salt"
         );
         assert_eq!(key, before, "rotation must not change the derived key identity");
 
         // Repeated rotations keep changing the salt while equality still holds.
         for _ in 0..8 {
-            let prev = key.session_salt;
+            let prev = key.session_salt();
             key.rotate_session_salt();
-            assert_ne!(key.session_salt, prev);
+            assert_ne!(key.session_salt(), prev);
             assert_eq!(key, before);
         }
+    }
+
+    #[test]
+    fn test_zeroize_scrubs_key_and_salt_in_memory() {
+        let mut key = SessionKey::from_pin("4829");
+        assert_ne!(key.key, [0u8; 32], "derived key must be non-zero");
+
+        key.zeroize();
+
+        assert_eq!(key.key, [0u8; 32], "key bytes must be scrubbed to zero");
+        assert_eq!(
+            key.session_salt, [0u8; NONCE_SALT_LEN],
+            "session salt must be scrubbed to zero"
+        );
+        assert_ne!(
+            key,
+            SessionKey::from_pin("4829"),
+            "zeroized key must no longer match original PIN key"
+        );
+    }
+
+    #[test]
+    fn test_zeroizing_session_key_scrubs_on_drop() {
+        let mut slot = core::mem::ManuallyDrop::new(ZeroizingSessionKey::from_pin("4829"));
+        assert_ne!(slot.0.key, [0u8; 32]);
+
+        // SAFETY: `slot` is valid, properly aligned, and never dropped again
+        // because it is wrapped in `ManuallyDrop`.
+        unsafe {
+            core::ptr::drop_in_place(&mut *slot);
+            for byte in &slot.0.key {
+                assert_eq!(
+                    core::ptr::read_volatile(byte),
+                    0,
+                    "Drop must zeroize every key byte"
+                );
+            }
+            for byte in &slot.0.session_salt {
+                assert_eq!(
+                    core::ptr::read_volatile(byte),
+                    0,
+                    "Drop must zeroize every salt byte"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_debug_output_redacts_key_material() {
+        let key = SessionKey::from_pin("4829");
+        let guard = ZeroizingSessionKey::from_pin("4829");
+
+        assert_eq!(format!("{key:?}"), "SessionKey(<redacted>)");
+        assert_eq!(format!("{guard:?}"), "ZeroizingSessionKey(<redacted>)");
+    }
+
+    #[test]
+    fn test_audio_nonce_uniqueness_across_wrap_stream_and_zero_timestamp() {
+        let salt = [0x11, 0x22, 0x33, 0x44];
+        let mut h_base = header();
+        h_base.tx_timestamp_us = 0;
+        h_base.sequence = 0;
+        h_base.stream_id = 1;
+
+        let n_zero_s0 = SessionKey::audio_nonce(&salt, &h_base);
+
+        // Advancing sequence disambiguates even when tx_timestamp_us == 0.
+        let mut h_zero_s1 = h_base;
+        h_zero_s1.sequence = 1;
+        let n_zero_s1 = SessionKey::audio_nonce(&salt, &h_zero_s1);
+        assert_ne!(n_zero_s0, n_zero_s1);
+
+        // Distinct stream_id disambiguates identical (salt, ts, seq).
+        let mut h_stream2 = h_base;
+        h_stream2.stream_id = 2;
+        let n_stream2 = SessionKey::audio_nonce(&salt, &h_stream2);
+        assert_ne!(n_zero_s0, n_stream2);
+
+        // u32 timestamp wraparound (u32::MAX -> 0) and u16 sequence wrap (u16::MAX -> 0).
+        let mut h_max = h_base;
+        h_max.tx_timestamp_us = u32::MAX;
+        h_max.sequence = u16::MAX;
+        let n_max = SessionKey::audio_nonce(&salt, &h_max);
+        assert_ne!(n_max, n_zero_s0);
+
+        // Rotating session_salt produces a distinct nonce even if (ts, seq, stream_id) repeat.
+        let mut key = SessionKey::from_pin("4829");
+        let n_before = SessionKey::audio_nonce(&key.session_salt(), &h_base);
+        key.rotate_session_salt();
+        let n_after = SessionKey::audio_nonce(&key.session_salt(), &h_base);
+        assert_ne!(n_before, n_after);
+    }
+
+    #[test]
+    fn test_aead_rejects_header_salt_ciphertext_and_tag_tampering() {
+        let key = SessionKey::from_pin("4829");
+        let wrong = SessionKey::from_pin("9999");
+        let hdr = header();
+        let hdr_bytes = header_14(&hdr);
+        let plaintext = [0xABu8; 64];
+        let mut ciphertext = plaintext.to_vec();
+        let (salt, tag) = key.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut ciphertext);
+
+        // Tampered header AAD (single bit flip).
+        let mut bad_hdr = hdr_bytes;
+        bad_hdr[3] ^= 0x01;
+        let mut buf = ciphertext.clone();
+        assert!(!key.decrypt_audio_in_place(&bad_hdr, &hdr, &salt, &mut buf, &tag));
+        assert_eq!(buf, ciphertext, "failed decrypt must not modify payload");
+
+        // Tampered salt (both nonce and AAD).
+        let mut bad_salt = salt;
+        bad_salt[0] ^= 0x80;
+        let mut buf = ciphertext.clone();
+        assert!(!key.decrypt_audio_in_place(&hdr_bytes, &hdr, &bad_salt, &mut buf, &tag));
+
+        // Tampered ciphertext byte.
+        let mut bad_ct = ciphertext.clone();
+        bad_ct[17] ^= 0x04;
+        assert!(!key.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut bad_ct, &tag));
+
+        // Tampered Poly1305 tag.
+        let mut bad_tag = tag;
+        bad_tag[15] ^= 0x01;
+        let mut buf = ciphertext.clone();
+        assert!(!key.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &bad_tag));
+
+        // Wrong PIN.
+        let mut buf = ciphertext.clone();
+        assert!(!wrong.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+
+        // Unmodified packet still decrypts cleanly.
+        let mut buf = ciphertext;
+        assert!(key.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+        assert_eq!(buf, plaintext);
     }
 }

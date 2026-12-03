@@ -156,6 +156,7 @@ pub struct ClockDriftResampler {
     integral_err: f64,
     low_jitter_fast_acq: bool,
     acq_windows: u32,
+    sustained_excess_windows: u8,
     // 4th-order cascaded Butterworth anti-aliasing LPF (2 biquad stages, -24 dB/oct).
     // Active only when the input rate exceeds the output rate by >2% (44.1 kHz A2DP,
     // 96 kHz -> 48 kHz capture); completely bypassed (zero CPU cost) on native 48 kHz streams.
@@ -178,6 +179,7 @@ impl ClockDriftResampler {
             integral_err: 0.0,
             low_jitter_fast_acq: false,
             acq_windows: 0,
+            sustained_excess_windows: 0,
             aa_active: false,
             aa_stage1: AaBiquadStage::identity(),
             aa_stage2: AaBiquadStage::identity(),
@@ -286,6 +288,17 @@ impl ClockDriftResampler {
     pub fn reset_clock_window(&mut self) {
         self.err_sum_window = 0.0;
         self.window_ticks = 0;
+        self.sustained_excess_windows = 0;
+    }
+
+    /// Flush sinc delay line, anti-aliasing biquad state, and phase on DTX wake.
+    #[inline]
+    pub fn reset_filter_state(&mut self) {
+        self.hist_l.fill(0.0);
+        self.hist_r.fill(0.0);
+        self.aa_stage1.reset_state();
+        self.aa_stage2.reset_state();
+        self.phase = 0.0;
     }
 
     /// Reset the entire clock-drift controller (`ratio`, `integral_err`,
@@ -298,6 +311,7 @@ impl ClockDriftResampler {
         self.acq_windows = 0;
         self.err_sum_window = 0.0;
         self.window_ticks = 0;
+        self.sustained_excess_windows = 0;
     }
 
     /// Observe current queue depth every 2.5ms subframe.
@@ -327,12 +341,30 @@ impl ClockDriftResampler {
                 self.integral_err = (self.integral_err + step).clamp(-120.0, 120.0);
             }
 
-            // Symmetric +/- 600 ppm crystal-drift authority with well-damped P/I slewing.
+            // Symmetric +/- 600 ppm crystal-drift authority in steady state, with an
+            // inaudible (+1100 ppm max, ~1.9 cents) proportional excess-cushion drain
+            // when `raw_err > 4.0` (>10 ms above target) so post-spike latency recovers
+            // ~2x faster without winding up `integral_err`.
             const KP: f64 = 0.00012;
             const MAX_DRIFT_RATIO: f64 = 0.0006;
+            const MAX_EXCESS_DRAIN_RATIO: f64 = 0.0011;
             const MAX_FAST_STEP_RATIO: f64 = 0.000025; // <= 25 ppm per 500 ms window
-            let corr = (KP * err + 0.000005 * self.integral_err)
-                .clamp(-MAX_DRIFT_RATIO, MAX_DRIFT_RATIO);
+            if raw_err > 4.0 {
+                self.sustained_excess_windows = self.sustained_excess_windows.saturating_add(1);
+            } else {
+                self.sustained_excess_windows = 0;
+            }
+            // Only unlock proportional excess-cushion drain after >=2 consecutive
+            // 500 ms windows (>=1.0 s) above target so single-window AP clump
+            // dumps remain strictly anti-windup clamped at +/- 600 ppm.
+            let (max_pos_ratio, p_term) = if raw_err > 4.0 && self.sustained_excess_windows >= 2 {
+                let excess_err = raw_err.clamp(4.0, 14.0);
+                (MAX_EXCESS_DRAIN_RATIO, KP * excess_err)
+            } else {
+                (MAX_DRIFT_RATIO, KP * err)
+            };
+            let corr = (p_term + 0.000005 * self.integral_err)
+                .clamp(-MAX_DRIFT_RATIO, max_pos_ratio);
             let target_ratio = self.base_ratio * (1.0 + corr);
 
             let prev_ratio = if self.ratio.is_finite() && self.ratio > 1e-9 {
@@ -368,12 +400,20 @@ impl ClockDriftResampler {
     }
 
     #[inline(always)]
+    fn push_history_pair(&mut self, fl: f32, fr: f32) {
+        self.hist_l.copy_within(1..SINC_TAPS, 0);
+        self.hist_r.copy_within(1..SINC_TAPS, 0);
+        self.hist_l[SINC_TAPS - 1] = fl;
+        self.hist_r[SINC_TAPS - 1] = fr;
+    }
+
+    #[inline(always)]
     fn interpolate_sinc_stereo(
         ratio: f64,
         phase: f64,
         hist_l: &[f32; SINC_TAPS],
         hist_r: &[f32; SINC_TAPS],
-        custom_sinc: Option<&[[f32; SINC_TAPS]; SINC_PHASES + 1]>,
+        table: &[[f32; SINC_TAPS]; SINC_PHASES + 1],
     ) -> (f32, f32) {
         // Preserve bit-exact unity pass-through ONLY when truly locked at 1:1
         // with zero fractional phase; all other ratios (96/192 kHz DACs, 44.1
@@ -383,10 +423,6 @@ impl ClockDriftResampler {
             return (hist_l[SINC_CENTER], hist_r[SINC_CENTER]);
         }
         let frac = (phase as f32).clamp(0.0, 1.0);
-        let table = match custom_sinc {
-            Some(t) => t,
-            None => sinc_table(),
-        };
         let scaled = frac * (SINC_PHASES as f32);
         let idx = (scaled as usize).min(SINC_PHASES - 1);
         let alpha = scaled - (idx as f32);
@@ -448,28 +484,20 @@ impl ClockDriftResampler {
         let max_out_frames = out_stereo.len() / 2;
         let mut in_idx = 0usize;
         let mut out_idx = 0usize;
+        let default_table = sinc_table();
 
         while in_idx < in_frames && out_idx < max_out_frames {
             while self.phase < 1.0 && out_idx < max_out_frames {
-                let (l, r) = Self::interpolate_sinc_stereo(
-                    self.ratio,
-                    self.phase,
-                    &self.hist_l,
-                    &self.hist_r,
-                    self.custom_sinc.as_deref(),
-                );
+                let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
                 out_stereo[out_idx * 2] = l;
                 out_stereo[out_idx * 2 + 1] = r;
                 out_idx += 1;
                 self.phase += self.ratio;
             }
             while self.phase >= 1.0 && in_idx < in_frames {
-                self.hist_l.copy_within(1..SINC_TAPS, 0);
-                self.hist_r.copy_within(1..SINC_TAPS, 0);
                 let (fl, fr) =
                     self.filter_input_pair(in_stereo[in_idx * 2], in_stereo[in_idx * 2 + 1]);
-                self.hist_l[SINC_TAPS - 1] = fl;
-                self.hist_r[SINC_TAPS - 1] = fr;
+                self.push_history_pair(fl, fr);
                 in_idx += 1;
                 self.phase -= 1.0;
             }
@@ -485,14 +513,9 @@ impl ClockDriftResampler {
         self.sanitize_phase_and_ratio();
         let max_out_frames = out_stereo.len() / 2;
         let mut out_idx = self.process(in_stereo, out_stereo);
+        let default_table = sinc_table();
         while self.phase < 1.0 && out_idx < max_out_frames {
-            let (l, r) = Self::interpolate_sinc_stereo(
-                self.ratio,
-                self.phase,
-                &self.hist_l,
-                &self.hist_r,
-                self.custom_sinc.as_deref(),
-            );
+            let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
             out_stereo[out_idx * 2] = l;
             out_stereo[out_idx * 2 + 1] = r;
             out_idx += 1;
@@ -542,11 +565,8 @@ impl ClockDriftResampler {
         let in_l = scratch[*scratch_pos];
         let in_r = scratch[*scratch_pos + 1];
         *scratch_pos += 2;
-        self.hist_l.copy_within(1..SINC_TAPS, 0);
-        self.hist_r.copy_within(1..SINC_TAPS, 0);
         let (fl, fr) = self.filter_input_pair(in_l, in_r);
-        self.hist_l[SINC_TAPS - 1] = fl;
-        self.hist_r[SINC_TAPS - 1] = fr;
+        self.push_history_pair(fl, fr);
     }
 
     /// Pull-mode resampler driven directly by a [`BurstDecouplerRing`].
@@ -565,6 +585,16 @@ impl ClockDriftResampler {
         out_stereo: &mut [f32],
     ) {
         self.sanitize_phase_and_ratio();
+        let out_frames = out_stereo.len() / 2;
+        if out_frames == 0 {
+            return;
+        }
+
+        if self.ratio == 1.0 && self.phase == 0.0 && !self.aa_active {
+            self.process_from_ring_unity(ring, dither_rng, out_stereo, out_frames);
+            return;
+        }
+
         // Stack-only batch scratch: at most 64 stereo frames per ring access,
         // no heap. `needed_input_frames` runs the exact phase recurrence below,
         // so `to_pop` matches the true shift count bit-for-bit and zero popped
@@ -572,8 +602,8 @@ impl ClockDriftResampler {
         let mut scratch = [0.0f32; 128];
         let mut scratch_pos = 0usize;
         let mut scratch_len = 0usize;
-        let out_frames = out_stereo.len() / 2;
         let mut to_pop = self.needed_input_frames(out_frames);
+        let default_table = sinc_table();
 
         for out_idx in 0..out_frames {
             while self.phase >= 1.0 {
@@ -587,13 +617,7 @@ impl ClockDriftResampler {
                 );
                 self.phase -= 1.0;
             }
-            let (l, r) = Self::interpolate_sinc_stereo(
-                self.ratio,
-                self.phase,
-                &self.hist_l,
-                &self.hist_r,
-                self.custom_sinc.as_deref(),
-            );
+            let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
             out_stereo[out_idx * 2] = l;
             out_stereo[out_idx * 2 + 1] = r;
             self.phase += self.ratio;
@@ -612,6 +636,66 @@ impl ClockDriftResampler {
             self.phase -= 1.0;
         }
         debug_assert_eq!(scratch_pos, scratch_len);
+    }
+
+    /// Bit-exact unity fast path (native 48 kHz with zero drift and no AA filter):
+    /// preserves the exact 11-frame (`SINC_TAPS - SINC_CENTER`) delay line and NaN
+    /// sanitization while avoiding per-sample phase math, `needed_input_frames()`,
+    /// and sinc table lookups. Outlined so the drifting loop stays compact.
+    #[inline(never)]
+    fn process_from_ring_unity(
+        &mut self,
+        ring: &BurstDecouplerRing,
+        dither_rng: &mut u32,
+        out_stereo: &mut [f32],
+        out_frames: usize,
+    ) {
+        const DELAY: usize = SINC_TAPS - SINC_CENTER; // 11
+        let mut scratch = [0.0f32; 128];
+        let mut written = 0usize;
+        let mut tail_l = self.hist_l;
+        let mut tail_r = self.hist_r;
+        while written < out_frames {
+            let batch = (out_frames - written).min(64);
+            let read_len = batch * 2;
+            ring.pop_exact_or_dither(&mut scratch[..read_len], dither_rng);
+            for k in 0..batch {
+                let in_l = scratch[k * 2];
+                let in_r = scratch[k * 2 + 1];
+                scratch[k * 2] = if in_l.is_finite() { in_l } else { 0.0 };
+                scratch[k * 2 + 1] = if in_r.is_finite() { in_r } else { 0.0 };
+            }
+            let from_hist = batch.min(DELAY);
+            for k in 0..from_hist {
+                let out_idx = (written + k) * 2;
+                out_stereo[out_idx] = tail_l[SINC_CENTER + k];
+                out_stereo[out_idx + 1] = tail_r[SINC_CENTER + k];
+            }
+            if batch > DELAY {
+                let direct_samples = (batch - DELAY) * 2;
+                let dst_start = (written + DELAY) * 2;
+                out_stereo[dst_start..dst_start + direct_samples]
+                    .copy_from_slice(&scratch[..direct_samples]);
+            }
+            if batch >= SINC_TAPS {
+                let base = batch - SINC_TAPS;
+                for k in 0..SINC_TAPS {
+                    tail_l[k] = scratch[(base + k) * 2];
+                    tail_r[k] = scratch[(base + k) * 2 + 1];
+                }
+            } else {
+                let keep = SINC_TAPS - batch;
+                tail_l.copy_within(batch..SINC_TAPS, 0);
+                tail_r.copy_within(batch..SINC_TAPS, 0);
+                for k in 0..batch {
+                    tail_l[keep + k] = scratch[k * 2];
+                    tail_r[keep + k] = scratch[k * 2 + 1];
+                }
+            }
+            written += batch;
+        }
+        self.hist_l = tail_l;
+        self.hist_r = tail_r;
     }
 }
 
@@ -782,17 +866,19 @@ impl BurstDecouplerRing {
             if req_even < out.len() {
                 out[req_even] = 0.0;
             }
-            if self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
-                let fade_frames = (req_even / 2).min(16);
-                if fade_frames > 1 {
-                    for frame in 0..fade_frames {
-                        let phase =
-                            core::f32::consts::PI * frame as f32 / (fade_frames - 1) as f32;
-                        let gain = 0.5 * (1.0 - phase.cos());
-                        out[frame * 2] *= gain;
-                        out[frame * 2 + 1] *= gain;
-                    }
+            let batch_frames = req_even / 2;
+            if batch_frames >= 2 && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
+                let fade_frames = batch_frames.min(16);
+                for frame in 0..fade_frames {
+                    let phase =
+                        core::f32::consts::PI * frame as f32 / (fade_frames - 1) as f32;
+                    let gain = 0.5 * (1.0 - phase.cos());
+                    out[frame * 2] *= gain;
+                    out[frame * 2 + 1] *= gain;
                 }
+            } else if batch_frames == 1 && self.needs_recovery_fade.0.load(Ordering::Relaxed) {
+                out[0] = 0.0;
+                out[1] = 0.0;
             }
             self.read_idx.0
                 .store(r.wrapping_add(req_even), Ordering::Release);
@@ -888,6 +974,61 @@ impl TruePeakLimiter {
         const UNITY_THRESHOLD: f32 = 0.985;
         const ATTACK: f32 = 0.25;
         const RELEASE: f32 = 0.0005;
+
+        // Steady-state fast path when pre-amp gain is settled (99.9% of subframes):
+        // hoist gain, knee_start, ceiling, headroom, and envelope into registers.
+        if (self.target_gain_linear - self.current_gain_linear).abs() <= 1.0e-5 {
+            self.current_gain_linear = self.target_gain_linear;
+            let gain = self.current_gain_linear;
+            let boost_blend = if gain <= 1.0 + 1.0e-5 {
+                0.0
+            } else {
+                ((gain - 1.0) / 0.05).clamp(0.0, 1.0)
+            };
+            let knee_start = UNITY_THRESHOLD - (UNITY_THRESHOLD - THRESHOLD) * boost_blend;
+            let ceiling = UNITY_CEILING - (UNITY_CEILING - BOOST_CEILING) * boost_blend;
+            let headroom = ceiling - knee_start;
+            let mut env = self.envelope;
+
+            for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                let in_l = if frame[0].is_finite() {
+                    frame[0].clamp(-1.0e6, 1.0e6)
+                } else {
+                    0.0
+                };
+                let in_r = if frame[1].is_finite() {
+                    frame[1].clamp(-1.0e6, 1.0e6)
+                } else {
+                    0.0
+                };
+                let mut l = in_l * gain;
+                let mut r = in_r * gain;
+                let peak = l.abs().max(r.abs());
+
+                if peak > env {
+                    env += ATTACK * (peak - env);
+                } else {
+                    env += RELEASE * (peak - env);
+                    if env < 1.0e-15 {
+                        env = 0.0;
+                    }
+                }
+
+                let det = env.max(peak);
+                if det > knee_start {
+                    let over = det - knee_start;
+                    let compressed = knee_start + headroom * (over / (over + headroom));
+                    let scale = compressed / det;
+                    l *= scale;
+                    r *= scale;
+                }
+
+                frame[0] = l.clamp(-ceiling, ceiling);
+                frame[1] = r.clamp(-ceiling, ceiling);
+            }
+            self.envelope = env;
+            return;
+        }
 
         for frame in stereo_samples.as_chunks_mut::<2>().0 {
             let gain_diff = self.target_gain_linear - self.current_gain_linear;
@@ -2338,5 +2479,39 @@ mod tests {
             }
         }
         producer.join().expect("producer thread finished cleanly");
+    }
+
+    #[test]
+    fn test_clock_loop_sustained_excess_drain_requires_two_windows() {
+        let mut res = ClockDriftResampler::new();
+        res.set_low_jitter_fast_acq(false);
+        // Single window with raw_err = +14.0 (> 4.0) stays bounded to <= +600 ppm.
+        for _ in 0..200 {
+            res.update_clock_loop(24.0, 10.0);
+        }
+        assert_eq!(res.sustained_excess_windows, 1);
+        let first_ppm = ((res.ratio / res.base_ratio) - 1.0) * 1e6;
+        assert!(
+            first_ppm <= 600.0 * 0.25 + 1e-3,
+            "single excess window must remain capped at 600 ppm target: {first_ppm}"
+        );
+
+        // Sustained excess across >= 2 consecutive windows unlocks 1100 ppm drain.
+        for _ in 0..16 {
+            for _ in 0..200 {
+                res.update_clock_loop(24.0, 10.0);
+            }
+        }
+        let sustained_ppm = ((res.ratio / res.base_ratio) - 1.0) * 1e6;
+        assert!(
+            sustained_ppm > 700.0 && sustained_ppm <= 1100.0 + 1e-3,
+            "sustained excess drain must exceed 600 ppm and cap at 1100 ppm: {sustained_ppm}"
+        );
+
+        res.reset_clock_window();
+        assert_eq!(res.sustained_excess_windows, 0);
+        res.sustained_excess_windows = 3;
+        res.reset_clock_controller();
+        assert_eq!(res.sustained_excess_windows, 0);
     }
 }

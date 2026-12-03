@@ -321,6 +321,16 @@ impl OpusStreamEncoder {
         })
     }
 
+    /// Reset CELT MDCT overlap and band-energy predictors across DTX silence gaps.
+    pub fn reset(&mut self) -> bool {
+        if let Some(fresh) = Self::new(self.current_kbps) {
+            *self = fresh;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Encoder lookahead in samples at 48 kHz (verified 120 = 2.5 ms).
     #[inline]
     pub fn lookahead_samples(&self) -> usize {
@@ -459,6 +469,16 @@ impl OpusStreamDecoder {
             })
     }
 
+    /// Reset CELT decoder state and sequence tracking on DTX wake or resync.
+    pub fn reset(&mut self) -> bool {
+        if let Some(fresh) = Self::new() {
+            *self = fresh;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Decode a tagged `[TAG_OPUS_RLD][opus packet...]` subframe.
     ///
     /// The output is 240 interleaved f32 stereo samples in the usual
@@ -540,7 +560,9 @@ impl OpusStreamDecoder {
             if delta <= 0 {
                 return false;
             }
-            if delta > 1 {
+            if delta > 24 {
+                let _ = self.reset();
+            } else if delta > 1 {
                 let missed = ((delta - 1) as usize).min(4);
                 let start_miss_seq = seq.wrapping_sub(missed as u16);
                 let mut concealment = [0.0f32; SUBFRAME_STEREO_SAMPLES];

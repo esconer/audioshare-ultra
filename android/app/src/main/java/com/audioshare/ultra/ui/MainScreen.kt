@@ -40,9 +40,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.properties.ReadWriteProperty
@@ -66,12 +68,12 @@ private fun sendServiceAction(context: Context, intent: Intent) {
 
 /**
  * Telemetry-heavy hero. All 16 Hz snapshot reads are confined to this leaf
- * (and the two other telemetry leaves), keeping them out of the Connect/EQ/
- * Party card bodies. The snapshot is read via a lambda passed from the parent.
+ * (and the other telemetry leaves), keeping them out of the Connect/EQ/
+ * Party card bodies by collecting [telemetryFlow] directly here.
  */
 @Composable
 private fun HeroStageSection(
-    telemetry: () -> TelemetrySnapshot,
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
     isConnected: Boolean,
     isPartyCasting: Boolean,
     sharePhoneMic: Boolean,
@@ -86,7 +88,7 @@ private fun HeroStageSection(
     onNext: () -> Unit,
     onToggleMute: () -> Unit
 ) {
-    val t = telemetry()
+    val t by telemetryFlow.collectAsState()
     val heroGlow = when {
         isPartyCasting && !isConnected -> Color(0xFFA855F7)
         sharePhoneMic && !isConnected -> StudioColors.Accent
@@ -230,7 +232,7 @@ private fun HeroStageSection(
 /** Telemetry drawer: all 16 Hz counter/latency reads live here, not in MainScreen. */
 @Composable
 private fun TelemetryDrawerSection(
-    telemetry: () -> TelemetrySnapshot,
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
     expanded: Boolean,
     latencyDebug: Boolean,
     btDelayOverrideMs: Int,
@@ -242,7 +244,7 @@ private fun TelemetryDrawerSection(
     onBtAuto: () -> Unit,
     diagnosticsActions: @Composable () -> Unit
 ) {
-    val t = telemetry()
+    val t by telemetryFlow.collectAsState()
     ProDrawerHeader(
         title = "Real-Time Telemetry & Latency Breakdown",
         badge = "Drift ${t[4]} ppm • FEC ${t[2]}",
@@ -374,7 +376,7 @@ private fun TelemetryDrawerSection(
 /** Live party-host telemetry (only composed while a party cast is active). */
 @Composable
 private fun PartyTelemetrySection(
-    telemetry: () -> TelemetrySnapshot,
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
     partySilenceWarning: Boolean,
     showPartyQrDialog: Boolean,
     pinCode: String,
@@ -383,7 +385,7 @@ private fun PartyTelemetrySection(
     onDismissQr: () -> Unit,
     onCopied: () -> Unit
 ) {
-    val t = telemetry()
+    val t by telemetryFlow.collectAsState()
     val partyPacked = t.getOrElse(22) { 0L }
     val partyListeners = (partyPacked and 0xFFL).toInt()
     val partyCodec = (partyPacked shr 8) and 0xFFL
@@ -575,6 +577,41 @@ private fun DiagnosticsActionsRow(
     }
 }
 
+/** Live phone-mic VU leaf (only recomposes this block at 16 Hz while mic is active). */
+@Composable
+private fun PhoneMicTelemetrySection(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    hostAddress: String,
+    isMicMuted: Boolean,
+    onToggleMicMute: () -> Unit
+) {
+    val t by telemetryFlow.collectAsState()
+    val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        HorizontalDivider(color = Color(0xFF243047))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Mic Target: $hostAddress -> 65532 • ${if (isMicMuted) "MUTED" else "Level: $micVu%"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isMicMuted) StudioColors.WarnFg else MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(onClick = onToggleMicMute) {
+                Text(if (isMicMuted) "Unmute Mic" else "Mute Mic")
+            }
+        }
+        Text(
+            "On Windows: open 'App Audio Picker & Phone Microphone', click 'Start Phone Receiver', and pick 'CABLE Output (VB-Audio Virtual Cable)' as your mic.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(vm: AudioShareViewModel = viewModel()) {
@@ -725,8 +762,6 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
         { it.sleepRemainingMins },
         { s, v -> s.copy(sleepRemainingMins = v) }
     ) // 0=Off, 15, 30, 60m
-    // 25 immutable telemetry slots (see TelemetrySnapshot in AudioShareViewModel).
-    var telemetry by vmField({ it.telemetry }, { s, v -> s.copy(telemetry = v) })
     var btEarbudsDetected by vmField(
         { it.btEarbudsDetected },
         { s, v -> s.copy(btEarbudsDetected = v) }
@@ -861,18 +896,6 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                     if (!err.isNullOrBlank()) {
                         scope.launch { snackbarHostState.showSnackbar(err) }
                     }
-                } else if (intent?.action == AudioEngineService.ACTION_DEEP_LINK_HOST) {
-                    val linkedHost = intent.getStringExtra("HOST_ADDR").orEmpty().trim()
-                    val linkedPin = intent.getStringExtra("PIN").orEmpty().trim()
-                    if (linkedHost.isNotEmpty()) {
-                        hostAddress = linkedHost
-                        pinCode = linkedPin
-                        awaitingConnectResult = true
-                        connectAttemptId += 1
-                        lastHandledAuthFailures = 0L
-                        telemetry = TelemetrySnapshot()
-                        showPinMismatchDialog = false
-                    }
                 }
             }
         }
@@ -881,7 +904,6 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
             addAction(AudioEngineService.ACTION_PHONE_MIC_STATE)
             addAction(AudioEngineService.ACTION_SLEEP_TIMER_STATE)
             addAction(AudioEngineService.ACTION_STREAM_STATE)
-            addAction(AudioEngineService.ACTION_DEEP_LINK_HOST)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -907,7 +929,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
         awaitingConnectResult = true
         connectAttemptId += 1
         lastHandledAuthFailures = 0L
-        telemetry = TelemetrySnapshot()
+        vm.resetTelemetry()
         showPinMismatchDialog = false
         prefs.edit().putString("last_host_addr", addr).apply()
         HostPinStore.savePin(prefs, addr, cleanPin)
@@ -1036,19 +1058,37 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     // Sleep timer is now owned by AudioEngineService: the countdown survives
     // screen-off and rotation, and publishes ACTION_SLEEP_TIMER_STATE here.
 
+    // Consume cold-start or warm QR deep links once MainScreen is composed.
+    val pendingDeepLink by MainActivity.pendingDeepLink.collectAsState()
+    LaunchedEffect(pendingDeepLink) {
+        val link = pendingDeepLink ?: return@LaunchedEffect
+        val (linkedHost, linkedPin) = link
+        MainActivity.clearPendingDeepLink(link)
+        if (linkedHost.isNotEmpty()) {
+            hostAddress = linkedHost
+            pinCode = linkedPin
+            awaitingConnectResult = true
+            connectAttemptId += 1
+            lastHandledAuthFailures = 0L
+            vm.resetTelemetry()
+            showPinMismatchDialog = false
+        }
+    }
+
     // 1-Tap auto-discovery: the native UDP beacon scanner runs in the Rust JNI layer
     var discoveredHosts by remember { mutableStateOf<List<String>>(emptyList()) }
     LaunchedEffect(Unit) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 isConnected = AudioEngineService.isStreaming
-                castPhoneInternalAudio = AudioEngineService.isPartyCasting
+                castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
                 sharePhoneMic = AudioEngineService.isPhoneMicActive
                 sleepTimerMinutes = AudioEngineService.sleepRemainingMinutes
+                val currentTelemetry = vm.telemetry.value
                 if (!isConnected && !castPhoneInternalAudio && !sharePhoneMic &&
-                    (telemetry.rxPackets != 0L || telemetry.partyPacked != 0L || telemetry.vuPeak != 0L)
+                    (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L || currentTelemetry.vuPeak != 0L)
                 ) {
-                    telemetry = TelemetrySnapshot()
+                    vm.resetTelemetry()
                 }
                 discoveredHosts = withContext(Dispatchers.IO) {
                     runCatching { AudioEngineService.nativeGetDiscoveredHosts() }
@@ -1090,7 +1130,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
         val shouldPromptForPin =
             targetEncryptedOnLan || pinCode.isNotEmpty() ||
                 (isUsbOrManual && anyLanHostEncrypted)
-        if (shouldPromptForPin && telemetry.rxPackets == 0L) {
+        if (shouldPromptForPin && vm.telemetry.value.rxPackets == 0L) {
             promptedSilentRejectAttempt = attempt
             pinMismatchDraft = ""
             showPinMismatchDialog = true
@@ -1218,7 +1258,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
             // ATMOSPHERIC HERO AUDIO STAGE (single calm focal point)
             // =====================================================================
             HeroStageSection(
-                telemetry = { telemetry },
+                telemetryFlow = vm.telemetry,
                 isConnected = isConnected,
                 isPartyCasting = castPhoneInternalAudio,
                 sharePhoneMic = sharePhoneMic,
@@ -1503,7 +1543,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                 // 3. PRO TELEMETRY & STAGE-BY-STAGE LATENCY DRAWER (On-Demand)
                 // =====================================================================
                 TelemetryDrawerSection(
-                    telemetry = { telemetry },
+                    telemetryFlow = vm.telemetry,
                     expanded = showTelemetryDrawer,
                     latencyDebug = latencyDebug,
                     btDelayOverrideMs = btDelayOverrideMs,
@@ -2045,7 +2085,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
 
                         AnimatedVisibility(visible = castPhoneInternalAudio) {
                             PartyTelemetrySection(
-                                telemetry = { telemetry },
+                                telemetryFlow = vm.telemetry,
                                 partySilenceWarning = partySilenceWarning,
                                 showPartyQrDialog = showPartyQrDialog,
                                 pinCode = if (castPhoneInternalAudio) {
@@ -2108,36 +2148,17 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                         }
                     )
                     AnimatedVisibility(visible = sharePhoneMic && !castPhoneInternalAudio) {
-                        val micVu = ((telemetry.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
-                        val micMuted = isMicMuted
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            HorizontalDivider(color = Color(0xFF243047))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "Mic Target: $hostAddress -> 65532 • ${if (micMuted) "MUTED" else "Level: $micVu%"}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (micMuted) StudioColors.WarnFg else MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                FilledTonalButton(onClick = {
-                                    val toggleIntent = Intent(context, AudioEngineService::class.java).apply {
-                                        action = AudioEngineService.ACTION_TOGGLE_MIC_MUTE
-                                    }
-                                    sendServiceAction(context, toggleIntent)
-                                }) {
-                                    Text(if (micMuted) "Unmute Mic" else "Mute Mic")
+                        PhoneMicTelemetrySection(
+                            telemetryFlow = vm.telemetry,
+                            hostAddress = hostAddress,
+                            isMicMuted = isMicMuted,
+                            onToggleMicMute = {
+                                val toggleIntent = Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_TOGGLE_MIC_MUTE
                                 }
+                                sendServiceAction(context, toggleIntent)
                             }
-                            Text(
-                                "On Windows: open 'App Audio Picker & Phone Microphone', click 'Start Phone Receiver', and pick 'CABLE Output (VB-Audio Virtual Cable)' as your mic.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        )
                     }
                 }
             } // End Tab 2

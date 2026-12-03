@@ -6,9 +6,9 @@ import android.content.SharedPreferences
  * Per-host PIN persistence backed by `SharedPreferences`.
  *
  * Switching between multiple PCs (for example Linux <-> Windows) keeps each
- * host's pairing PIN isolated under `host_pin_v1_<host>`, while still
- * migrating a single legacy `pin_code` entry for the previously connected
- * `last_host_addr` so existing single-host users keep their saved PIN.
+ * host's pairing PIN isolated under `host_pin_v1_<host>`, while migrating any
+ * legacy global `pin_code` entry once into `host_pin_v1_<last_host_addr>` so
+ * existing single-host users keep their saved PIN without cross-host leaks.
  */
 internal object HostPinStore {
     private const val PREFIX = "host_pin_v1_"
@@ -19,12 +19,21 @@ internal object HostPinStore {
         val raw = host.trim().lowercase()
         if (raw.isEmpty()) return ""
         if (raw.startsWith("[")) {
-            return if (raw.contains("]:")) raw else "$raw:65530"
+            val closeIdx = raw.indexOf(']')
+            if (closeIdx < 0) return raw
+            val hostPart = raw.substring(0, closeIdx + 1)
+            val afterBracket = raw.substring(closeIdx + 1)
+            val port = if (afterBracket.startsWith(":")) afterBracket.substring(1).trim() else ""
+            return if (port.isNotEmpty()) "$hostPart:$port" else "$hostPart:65530"
         }
         val colonCount = raw.count { it == ':' }
         return when {
             colonCount == 0 -> "$raw:65530"
-            colonCount == 1 -> raw
+            colonCount == 1 -> {
+                val base = raw.substringBefore(':').trim()
+                val port = raw.substringAfter(':').trim()
+                if (base.isEmpty()) "" else if (port.isNotEmpty()) "$base:$port" else "$base:65530"
+            }
             else -> "[$raw]:65530"
         }
     }
@@ -32,48 +41,56 @@ internal object HostPinStore {
     private fun keyFor(host: String): String = PREFIX + normalizeHost(host)
 
     /**
-     * Returns the saved PIN for [host], or `null` if no PIN has ever been
-     * stored for this host. Falls back to the legacy global `pin_code` only
-     * when [host] matches `last_host_addr` (seamless upgrade from single-PIN
-     * versions without leaking one PC's PIN onto a different PC).
+     * Migrates any legacy global `pin_code` once into `host_pin_v1_<last_host_addr>`
+     * and deletes `LEGACY_KEY` so it can never leak onto another host.
      */
-    fun getSavedPinForHost(prefs: SharedPreferences, host: String): String? {
-        val normHost = normalizeHost(host)
-        if (normHost.isEmpty()) return null
-
-        val perHost = prefs.getString(keyFor(normHost), null)
-        if (perHost != null) return perHost
-
+    private fun migrateLegacyPinIfNeeded(prefs: SharedPreferences) {
+        if (!prefs.contains(LEGACY_KEY)) return
+        val legacyPin = (prefs.getString(LEGACY_KEY, "") ?: "").trim()
         val lastHost = normalizeHost(prefs.getString(LAST_HOST_KEY, "") ?: "")
-        if (lastHost.isNotEmpty() && normHost == lastHost && prefs.contains(LEGACY_KEY)) {
-            return prefs.getString(LEGACY_KEY, "") ?: ""
-        }
-        return null
+        if (lastHost.isEmpty()) return
+        prefs.edit().apply {
+            val targetKey = keyFor(lastHost)
+            if (!prefs.contains(targetKey)) {
+                putString(targetKey, legacyPin)
+            }
+            remove(LEGACY_KEY)
+        }.apply()
     }
 
     /**
-     * Returns the saved PIN for [host], or `""` when [host] has no saved PIN.
+     * Returns the saved PIN for [host], or `null` if no PIN has ever been
+     * stored for this host.
+     */
+    fun getSavedPinForHost(prefs: SharedPreferences, host: String): String? {
+        migrateLegacyPinIfNeeded(prefs)
+        val normHost = normalizeHost(host)
+        if (normHost.isEmpty()) return null
+        return prefs.getString(keyFor(normHost), null)
+    }
+
+    /**
+     * Returns the saved PIN for [host], or `""` when [host] is blank or has no
+     * saved PIN.
      */
     fun getPin(prefs: SharedPreferences, host: String): String {
+        migrateLegacyPinIfNeeded(prefs)
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) {
-            return prefs.getString(LEGACY_KEY, "") ?: ""
+            return ""
         }
         return getSavedPinForHost(prefs, cleanHost) ?: ""
     }
 
     /**
-     * Saves [pin] specifically for [host] and updates the legacy `pin_code`
-     * key so background components stay aligned with the active host.
+     * Saves [pin] strictly under the per-host key for [host] without touching
+     * the deprecated global `pin_code` key.
      */
     fun savePin(prefs: SharedPreferences, host: String, pin: String) {
+        migrateLegacyPinIfNeeded(prefs)
         val normHost = normalizeHost(host)
         val cleanPin = pin.trim()
-        prefs.edit().apply {
-            if (normHost.isNotEmpty()) {
-                putString(keyFor(normHost), cleanPin)
-            }
-            putString(LEGACY_KEY, cleanPin)
-        }.apply()
+        if (normHost.isEmpty()) return
+        prefs.edit().putString(keyFor(normHost), cleanPin).apply()
     }
 }

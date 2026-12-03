@@ -175,6 +175,14 @@ impl BauerCrossfeedFilter {
         }
     }
 
+    pub fn reset_state(&mut self) {
+        self.delay_l = [0.0; 16];
+        self.delay_r = [0.0; 16];
+        self.idx = 0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
+    }
+
     #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         self.wet_mix = 1.0;
@@ -201,6 +209,38 @@ impl BauerCrossfeedFilter {
         const CROSS_GAIN: f32 = 0.22; // DIRECT_GAIN + CROSS_GAIN == 1.00 (0.0 dB unity center)
         const ITD_SAMPLES: usize = 7; // 146 us ITD (+/-30 deg studio monitor angle, no 1.8kHz notch)
         const RAMP_STEP: f32 = 1.0 / 384.0; // ~8 ms smooth ramp @ 48 kHz
+
+        // Steady-state fast path: fully wet and enabled (no per-sample ramp/branch).
+        if enabled && self.wet_mix >= 1.0 {
+            let mut lp_l = self.lp_l;
+            let mut lp_r = self.lp_r;
+            let mut idx = self.idx;
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+
+                lp_l += ALPHA_700HZ * (in_l - lp_l);
+                lp_r += ALPHA_700HZ * (in_r - lp_r);
+
+                self.delay_l[idx] = lp_l;
+                self.delay_r[idx] = lp_r;
+
+                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
+                let cross_from_l = self.delay_l[delayed_idx];
+                let cross_from_r = self.delay_r[delayed_idx];
+
+                let hf_l = in_l - lp_l;
+                let hf_r = in_r - lp_r;
+                frame[0] = in_l * DIRECT_GAIN + (hf_l + cross_from_r) * CROSS_GAIN;
+                frame[1] = in_r * DIRECT_GAIN + (hf_r + cross_from_l) * CROSS_GAIN;
+
+                idx = (idx + 1) & 15;
+            }
+            self.lp_l = lp_l;
+            self.lp_r = lp_r;
+            self.idx = idx;
+            return;
+        }
 
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
@@ -374,6 +414,13 @@ impl StereoBiquad {
         }
     }
 
+    pub fn reset_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
     #[inline]
     pub fn is_active(&self) -> bool {
         !self.target_flat || self.wet_mix > 1.0e-5
@@ -489,6 +536,37 @@ impl StereoBiquad {
         const COEFF_SLEW: f32 = 0.02; // ~1 ms time constant @ 48 kHz
         const WET_STEP: f32 = 1.0 / 240.0; // ~5 ms smooth ramp @ 48 kHz
 
+        // Steady-state fast path: settled coefficients and fully wet (99.9% of audio).
+        if !self.slewing && !self.target_flat && self.wet_mix >= 1.0 {
+            let b0 = self.b0;
+            let b1 = self.b1;
+            let b2 = self.b2;
+            let a1 = self.a1;
+            let a2 = self.a2;
+            let mut z1_l = self.z1_l;
+            let mut z2_l = self.z2_l;
+            let mut z1_r = self.z1_r;
+            let mut z2_r = self.z2_r;
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+                let out_l = b0 * in_l + z1_l;
+                z1_l = b1 * in_l - a1 * out_l + z2_l;
+                z2_l = b2 * in_l - a2 * out_l;
+                frame[0] = out_l;
+
+                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+                let out_r = b0 * in_r + z1_r;
+                z1_r = b1 * in_r - a1 * out_r + z2_r;
+                z2_r = b2 * in_r - a2 * out_r;
+                frame[1] = out_r;
+            }
+            self.z1_l = z1_l;
+            self.z2_l = z2_l;
+            self.z1_r = z1_r;
+            self.z2_r = z2_r;
+            return;
+        }
+
         for frame in stereo.as_chunks_mut::<2>().0 {
             if self.slewing {
                 self.b0 += COEFF_SLEW * (self.tgt_b0 - self.b0);
@@ -598,8 +676,105 @@ impl StudioEqualizer {
         }
     }
 
+    pub fn reset_state(&mut self) {
+        self.bass.reset_state();
+        self.presence.reset_state();
+        self.treble.reset_state();
+    }
+
     #[inline]
     pub fn process(&mut self, stereo: &mut [f32]) {
+        // Fused single-pass 3-band fast path when all 3 bands are active and settled:
+        // sanitizes each sample once instead of 3x and overlaps L/R biquad recurrences.
+        if !self.bass.slewing
+            && !self.bass.target_flat
+            && self.bass.wet_mix >= 1.0
+            && !self.presence.slewing
+            && !self.presence.target_flat
+            && self.presence.wet_mix >= 1.0
+            && !self.treble.slewing
+            && !self.treble.target_flat
+            && self.treble.wet_mix >= 1.0
+        {
+            const ANTI_DENORMAL: f32 = 1.0e-25;
+            let (bb0, bb1, bb2, ba1, ba2) = (
+                self.bass.b0,
+                self.bass.b1,
+                self.bass.b2,
+                self.bass.a1,
+                self.bass.a2,
+            );
+            let (pb0, pb1, pb2, pa1, pa2) = (
+                self.presence.b0,
+                self.presence.b1,
+                self.presence.b2,
+                self.presence.a1,
+                self.presence.a2,
+            );
+            let (tb0, tb1, tb2, ta1, ta2) = (
+                self.treble.b0,
+                self.treble.b1,
+                self.treble.b2,
+                self.treble.a1,
+                self.treble.a2,
+            );
+            let (mut bz1_l, mut bz2_l, mut bz1_r, mut bz2_r) = (
+                self.bass.z1_l,
+                self.bass.z2_l,
+                self.bass.z1_r,
+                self.bass.z2_r,
+            );
+            let (mut pz1_l, mut pz2_l, mut pz1_r, mut pz2_r) = (
+                self.presence.z1_l,
+                self.presence.z2_l,
+                self.presence.z1_r,
+                self.presence.z2_r,
+            );
+            let (mut tz1_l, mut tz2_l, mut tz1_r, mut tz2_r) = (
+                self.treble.z1_l,
+                self.treble.z2_l,
+                self.treble.z1_r,
+                self.treble.z2_r,
+            );
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+                let b_l = bb0 * in_l + bz1_l;
+                bz1_l = bb1 * in_l - ba1 * b_l + bz2_l;
+                bz2_l = bb2 * in_l - ba2 * b_l;
+                let p_l = pb0 * b_l + pz1_l;
+                pz1_l = pb1 * b_l - pa1 * p_l + pz2_l;
+                pz2_l = pb2 * b_l - pa2 * p_l;
+                let t_l = tb0 * p_l + tz1_l;
+                tz1_l = tb1 * p_l - ta1 * t_l + tz2_l;
+                tz2_l = tb2 * p_l - ta2 * t_l;
+                frame[0] = t_l;
+
+                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+                let b_r = bb0 * in_r + bz1_r;
+                bz1_r = bb1 * in_r - ba1 * b_r + bz2_r;
+                bz2_r = bb2 * in_r - ba2 * b_r;
+                let p_r = pb0 * b_r + pz1_r;
+                pz1_r = pb1 * b_r - pa1 * p_r + pz2_r;
+                pz2_r = pb2 * b_r - pa2 * p_r;
+                let t_r = tb0 * p_r + tz1_r;
+                tz1_r = tb1 * p_r - ta1 * t_r + tz2_r;
+                tz2_r = tb2 * p_r - ta2 * t_r;
+                frame[1] = t_r;
+            }
+            self.bass.z1_l = bz1_l;
+            self.bass.z2_l = bz2_l;
+            self.bass.z1_r = bz1_r;
+            self.bass.z2_r = bz2_r;
+            self.presence.z1_l = pz1_l;
+            self.presence.z2_l = pz2_l;
+            self.presence.z1_r = pz1_r;
+            self.presence.z2_r = pz2_r;
+            self.treble.z1_l = tz1_l;
+            self.treble.z2_l = tz2_l;
+            self.treble.z1_r = tz1_r;
+            self.treble.z2_r = tz2_r;
+            return;
+        }
         if self.bass.is_active() {
             self.bass.process_stereo_in_place(stereo);
         }
@@ -677,6 +852,11 @@ impl NightModeCompressor {
             env: 0.0,
             gain_env: 1.0,
         }
+    }
+
+    pub fn reset_state(&mut self) {
+        self.env = 0.0;
+        self.gain_env = 1.0;
     }
 
     /// Click-free Night Mode toggle: when disabled, smoothly slews `gain_env`
@@ -779,12 +959,15 @@ impl LatencySonar {
     /// Detects the returning high-frequency sonar chirp in a captured microphone/loopback subframe
     #[inline]
     pub fn detect_chirp_return(stereo_subframe: &[f32; 240]) -> bool {
+        let mut mono = [0.0f32; 120];
+        for (i, slot) in mono.iter_mut().enumerate() {
+            *slot = (stereo_subframe[i * 2] + stereo_subframe[i * 2 + 1]) * 0.5;
+        }
         let mut zero_crossings = 0u32;
-        let mut prev = stereo_subframe[0];
+        let mut prev = mono[0];
         let mut max_peak = prev.abs();
         let mut sig_energy = prev * prev;
-        for i in 1..120 {
-            let cur = stereo_subframe[i * 2];
+        for &cur in &mono[1..] {
             if cur.abs() > max_peak {
                 max_peak = cur.abs();
             }
@@ -816,7 +999,7 @@ impl LatencySonar {
             for i in 0..120i32 {
                 let j = i - shift;
                 if (0..120).contains(&j) {
-                    let s = stereo_subframe[(i as usize) * 2];
+                    let s = mono[i as usize];
                     let t = tmpl[j as usize];
                     dot += s * t;
                     tmpl_e += t * t;
@@ -1018,22 +1201,56 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
+fn percent_encode_host_query_value(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'[' | b']')
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn host_already_has_port(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((_, port_str)) = rest.split_once("]:") {
+            return !port_str.is_empty() && port_str.parse::<u16>().is_ok();
+        }
+        return false;
+    }
+    if host.matches(':').count() == 1 {
+        if let Some((_, port_str)) = host.split_once(':') {
+            return !port_str.is_empty() && port_str.parse::<u16>().is_ok();
+        }
+    }
+    false
+}
+
 pub fn build_qr_connect_uri(host_ip: &str, port: u16, pin: Option<&str>) -> String {
-    let host_part = if host_ip.contains(':') && !host_ip.starts_with('[') {
-        format!("[{}]", host_ip)
+    let trimmed_host = host_ip.trim();
+    let host_with_port = if host_already_has_port(trimmed_host) {
+        trimmed_host.to_string()
+    } else if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
+        format!("[{}]:{}", trimmed_host, port)
     } else {
-        host_ip.to_string()
+        format!("{}:{}", trimmed_host, port)
     };
-    match pin {
-        Some(p) if !p.is_empty() => {
+    let encoded_host = percent_encode_host_query_value(&host_with_port);
+    match pin.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => {
             format!(
-                "asultra://connect?host={}:{}&pin={}",
-                host_part,
-                port,
+                "asultra://connect?host={}&pin={}",
+                encoded_host,
                 percent_encode_query_value(p)
             )
         }
-        _ => format!("asultra://connect?host={}:{}", host_part, port),
+        None => format!("asultra://connect?host={}", encoded_host),
     }
 }
 
@@ -1918,5 +2135,36 @@ mod tests {
             tone[i * 2 + 1] = s;
         }
         assert!(!LatencySonar::detect_chirp_return(&tone));
+    }
+
+    #[test]
+    fn test_latency_sonar_detects_right_channel_only_chirp() {
+        let mut full = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut full);
+        let mut right_only = [0.0f32; 240];
+        for i in 0..120 {
+            right_only[i * 2 + 1] = full[i * 2 + 1];
+        }
+        assert!(LatencySonar::detect_chirp_return(&right_only));
+    }
+
+    #[test]
+    fn test_qr_uri_trims_and_avoids_double_port_and_encodes_host() {
+        assert_eq!(
+            build_qr_connect_uri(" 192.168.1.50 ", 65530, Some("   ")),
+            "asultra://connect?host=192.168.1.50:65530"
+        );
+        assert_eq!(
+            build_qr_connect_uri("192.168.1.50:65530", 65530, Some(" 4829 ")),
+            "asultra://connect?host=192.168.1.50:65530&pin=4829"
+        );
+        assert_eq!(
+            build_qr_connect_uri("[fe80::1]:65530", 65530, None),
+            "asultra://connect?host=[fe80::1]:65530"
+        );
+        assert_eq!(
+            build_qr_connect_uri("192.168.1.50&evil=1", 65530, None),
+            "asultra://connect?host=192.168.1.50%26evil%3D1:65530"
+        );
     }
 }

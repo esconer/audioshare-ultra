@@ -68,6 +68,50 @@ pub fn export_report(live_summary: &str) -> String {
     out
 }
 
+/// Atomically append a panic line and format all buffered diagnostic entries
+/// under a single non-blocking `try_lock()` guard.
+fn record_and_format_panic(panic_msg: &str) -> String {
+    let s = store();
+    let secs = s.epoch.elapsed().as_secs_f64();
+    let line = format!("[+{secs:8.3}s] [ERR ] [panic] {panic_msg}");
+
+    let mut out = format!(
+        "=== AudioShare Ultra Diagnostics ===\n\
+         OS/Arch : {}/{}\n\
+         Version : {}\n\
+         Status  : FATAL PANIC\n\
+         --- Event Log (newest last) ---\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+    );
+
+    // Hold a single `try_lock()` guard across both the ring append and full
+    // 128-entry dump so a concurrent writer cannot race in between two lock
+    // acquisitions and cause historical entries to be silently dropped.
+    let guard_opt = match s.entries.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+
+    if let Some(mut guard) = guard_opt {
+        if guard.len() >= MAX_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+        for entry in guard.iter() {
+            out.push_str(entry);
+            out.push('\n');
+        }
+    } else {
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    out
+}
+
 /// Install a panic hook that writes the last diagnostic buffer + panic location
 /// to `crash_log_path` before `panic = "abort"` terminates a release binary.
 pub fn install_crash_hook(crash_log_path: std::path::PathBuf) {
@@ -76,65 +120,9 @@ pub fn install_crash_hook(crash_log_path: std::path::PathBuf) {
         // Never block on the log mutex here. The panic may have fired while
         // this thread already held it (e.g. inside a formatting call), and a
         // second blocking lock() would deadlock before the crash log is
-        // written. `try_lock` keeps the hook bounded; a poisoned lock is still
-        // recovered so the buffered events survive.
-        let s = store();
-        let secs = s.epoch.elapsed().as_secs_f64();
-        let line = format!("[+{secs:8.3}s] [ERR ] [panic] {panic_info}");
-        let mut pushed_to_store = false;
-        match s.entries.try_lock() {
-            Ok(mut guard) => {
-                if guard.len() >= MAX_LOG_ENTRIES {
-                    guard.pop_front();
-                }
-                guard.push_back(line.clone());
-                pushed_to_store = true;
-            }
-            Err(TryLockError::Poisoned(e)) => {
-                let mut guard = e.into_inner();
-                if guard.len() >= MAX_LOG_ENTRIES {
-                    guard.pop_front();
-                }
-                guard.push_back(line.clone());
-                pushed_to_store = true;
-            }
-            Err(TryLockError::WouldBlock) => {}
-        }
-
-        let mut out = format!(
-            "=== AudioShare Ultra Diagnostics ===\n\
-             OS/Arch : {}/{}\n\
-             Version : {}\n\
-             {}\n\
-             --- Event Log (newest last) ---\n",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            env!("CARGO_PKG_VERSION"),
-            "Status  : FATAL PANIC".trim()
-        );
-        let mut dumped_store = false;
-        match s.entries.try_lock() {
-            Ok(guard) => {
-                for entry in guard.iter() {
-                    out.push_str(entry);
-                    out.push('\n');
-                }
-                dumped_store = true;
-            }
-            Err(TryLockError::Poisoned(e)) => {
-                let guard = e.into_inner();
-                for entry in guard.iter() {
-                    out.push_str(entry);
-                    out.push('\n');
-                }
-                dumped_store = true;
-            }
-            Err(TryLockError::WouldBlock) => {}
-        }
-        if !pushed_to_store || !dumped_store {
-            out.push_str(&line);
-            out.push('\n');
-        }
+        // written. A single `try_lock()` guard keeps the hook bounded while
+        // atomically pushing the panic line and dumping all buffered entries.
+        let out = record_and_format_panic(&panic_info.to_string());
         let _ = std::fs::write(&crash_log_path, out);
         prev(panic_info);
     }));
@@ -164,5 +152,43 @@ mod tests {
         assert!(lines <= MAX_LOG_ENTRIES, "ring overflowed: {lines} entries");
         assert!(!report.contains("entry 31")); // oldest entries evicted
         assert!(report.contains("entry 159")); // newest retained
+    }
+
+    #[test]
+    fn test_crash_hook_captures_history_and_panic_atomically() {
+        let marker = "pre-crash-state-transition-marker";
+        info("crash-test", marker);
+
+        let crash_path = std::env::temp_dir().join(format!(
+            "audioshare_crash_hook_test_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&crash_path);
+
+        // Install crash hook, trigger a caught panic, and verify both
+        // historical ring entries and the panic message were written atomically.
+        install_crash_hook(crash_path.clone());
+        let res = std::panic::catch_unwind(|| {
+            panic!("synthetic panic for crash hook verification");
+        });
+        assert!(res.is_err(), "expected caught panic");
+
+        let written = std::fs::read_to_string(&crash_path)
+            .expect("crash hook must write crash log file");
+        let _ = std::fs::remove_file(&crash_path);
+
+        assert!(
+            written.contains("Status  : FATAL PANIC"),
+            "missing fatal panic header: {written}"
+        );
+        assert!(
+            written.contains(marker),
+            "missing historical diagnostic entry: {written}"
+        );
+        assert!(
+            written.contains("[ERR ] [panic]")
+                && written.contains("synthetic panic for crash hook verification"),
+            "missing panic payload in crash log: {written}"
+        );
     }
 }

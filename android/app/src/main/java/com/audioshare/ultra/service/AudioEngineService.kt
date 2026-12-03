@@ -16,6 +16,10 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -23,6 +27,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PerformanceHintManager
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
@@ -80,6 +85,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @Volatile
         var isPartyCasting: Boolean = false
+            private set
+
+        @Volatile
+        var isPartyCastStarting: Boolean = false
             private set
 
         @Volatile
@@ -204,6 +213,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeGetDiagnostics(): String?
 
         @JvmStatic
+        external fun nativeExportTraceCsv(): String?
+
+        @JvmStatic
         external fun nativeGetAuthFailures(): Long
 
         @JvmStatic
@@ -217,12 +229,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private var wifiLock: WifiManager.WifiLock? = null
+    private var highPerfWifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
         runCatching {
             val crashPath = java.io.File(filesDir, "audioshare-ultra-crash.log").absolutePath
             nativeInstallCrashHook(crashPath)
+        }
+        // Crash-safe local speaker mute recovery: if a previous process crashed
+        // while Party Mode had muted STREAM_MUSIC, restore the persisted volume.
+        runCatching {
+            if (!isPartyCasting && !projectionActive) {
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                val persistedVol = prefs.getInt("party_saved_music_vol", -1)
+                if (persistedVol > 0) {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, persistedVol, 0)
+                    }
+                    prefs.edit().remove("party_saved_music_vol").apply()
+                }
+            }
         }
     }
 
@@ -265,6 +293,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // Internal-audio playback capture is a mediaProjection foreground
     // service, not a microphone one.
     private var projectionActive: Boolean = false
+        set(value) {
+            field = value
+            isPartyCastStarting = value && !isPartyCasting
+        }
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var activeCaster: PhoneAudioCaster? = null
     private var foregroundStarted: Boolean = false
     // Party-only state owned here (not in Compose) so a screen-off / background
@@ -307,14 +340,19 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private val adpfRefreshRunnable = Runnable { refreshAdpfHintSession() }
     private val sleepHandler = Handler(Looper.getMainLooper())
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var sleepDeadlineElapsedMs: Long = 0L
     private val sleepTickRunnable = object : Runnable {
         override fun run() {
-            if (sleepRemainingMinutes <= 1) {
+            if (sleepDeadlineElapsedMs <= 0L) return
+            val remainingMs = sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                sleepDeadlineElapsedMs = 0L
                 broadcastSleepTimer(0)
                 stopStreamAndService()
             } else {
-                broadcastSleepTimer(sleepRemainingMinutes - 1)
-                sleepHandler.postDelayed(this, 60_000L)
+                val remainingMins = ((remainingMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                broadcastSleepTimer(remainingMins)
+                sleepHandler.postDelayed(this, remainingMs.coerceAtMost(60_000L))
             }
         }
     }
@@ -328,8 +366,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private val silenceHandler = Handler(Looper.getMainLooper())
     private val silenceWatchdogRunnable = object : Runnable {
         override fun run() {
-            if (!isStreaming && !isPartyCasting && !isPhoneMicActive) return
-            if (isStreaming && !isPartyCasting && !isPhoneMicActive) {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) return
+            if (isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) {
                 val silenceSec = runCatching { nativeGetTelemetry().getOrElse(6) { 0L } }
                     .getOrDefault(0L)
                 if (silenceSec >= 300L) {
@@ -360,6 +398,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 isLocallyMuted = true
                 nativeSetGainDb(-96.0f)
+                reportBluetoothRoute()
                 startForegroundNotification(currentHostAddr, currentIsUsb)
             }
         }
@@ -370,7 +409,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // is nothing to reconnect, so tearing down here avoids falling through
         // to the auto-connect path with the default host.
         if (intent == null) {
-            if (!isStreaming) {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -382,7 +421,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         serviceStopped = false
         if (intent?.action == ACTION_STOP_CLIENT_ONLY) {
-            val keepAlive = isPartyCasting || micCaptureActive
+            val keepAlive = isPartyCasting || projectionActive || micCaptureActive
             val gen = connectGen.incrementAndGet()
             // Release PC-playback-only OS hooks immediately (MediaSession,
             // AudioFocus, becomingNoisyReceiver, audioDeviceCallback) so an
@@ -392,6 +431,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isStreaming = false
             isLocallyMuted = false
             remoteMediaPlaying = true
+            sleepDeadlineElapsedMs = 0L
             sleepHandler.removeCallbacks(sleepTickRunnable)
             stopSilenceWatchdog()
             broadcastSleepTimer(0)
@@ -402,7 +442,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 mainHandler.post {
                     if (serviceDestroyed || gen != connectGen.get()) return@post
-                    if (!isPartyCasting && !micCaptureActive) {
+                    if (!isPartyCasting && !projectionActive && !micCaptureActive) {
                         stopStreamAndService()
                     } else {
                         startForegroundNotification(currentHostAddr, currentIsUsb)
@@ -463,13 +503,26 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) {
                 broadcastPhoneMicState(false, "Microphone permission is required to share phone mic")
-                if (!isStreaming && !isPartyCasting) {
+                if (!isStreaming && !isPartyCasting && !projectionActive) {
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     return START_NOT_STICKY
                 }
                 return START_STICKY
             }
+            // Symmetrically tear down any active or in-flight Party Cast before
+            // claiming the shared native transmitter for the hardware phone mic.
+            val previousCaster = activeCaster
+            activeCaster = null
+            projectionActive = false
+            activePartyPin = ""
+            isPartyCastMuted = false
+            runCatching { nativeSetPartyCastMuted(false) }
+            partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
+            applyLocalPartySpeakerMute(false)
+            previousCaster?.stopCastingAsync()
+            broadcastPartyCastState(false)
+
             val target = intent.getStringExtra("HOST_ADDR").orEmpty().trim()
             val pin = intent.getStringExtra("PIN").orEmpty().trim()
             if (!isStreaming) {
@@ -484,10 +537,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // never races `ACTION_STOP_PHONE_MIC` or blocks the UI thread.
             val gen = micGen.incrementAndGet()
             micCaptureActive = true
-            startForegroundNotification(currentHostAddr, currentIsUsb, includeMicType = true)
+            startForegroundNotification(
+                currentHostAddr,
+                currentIsUsb,
+                includeMicType = true,
+                includeProjectionType = false
+            )
             acquireRealtimeHardwareLocks()
             runOnEngine {
-                if (gen != micGen.get()) return@runOnEngine
+                previousCaster?.stopCasting()
+                if (serviceDestroyed || gen != micGen.get()) return@runOnEngine
                 val started = runCatching { nativeStartPhoneMic(target, true, pin) }.getOrDefault(false)
                 if (started) {
                     runCatching { nativeSetPartyCastMuted(false) }
@@ -500,7 +559,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                             false,
                             "Unable to start phone mic for '$target' — select a valid PC host IP or USB first"
                         )
-                        if (!isStreaming && !isPartyCasting) {
+                        if (!isStreaming && !isPartyCasting && !projectionActive) {
                             stopStreamAndService()
                         } else {
                             startForegroundNotification(
@@ -522,7 +581,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return if (isStreaming) START_STICKY else START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP_PHONE_MIC) {
-            val keepAlive = isStreaming || isPartyCasting
+            val keepAlive = isStreaming || isPartyCasting || projectionActive
             val gen = micGen.incrementAndGet()
             isMicMuted = false
             runOnEngine {
@@ -533,7 +592,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (serviceDestroyed || gen != micGen.get()) return@post
                     micCaptureActive = false
                     broadcastPhoneMicState(false)
-                    if (!isStreaming && !isPartyCasting) {
+                    if (!isStreaming && !isPartyCasting && !projectionActive) {
                         stopStreamAndService()
                     } else {
                         startForegroundNotification(
@@ -548,7 +607,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         if (intent?.action == ACTION_SET_BT_OFFSET) {
             reportBluetoothRoute()
-            if (!isStreaming && !isPartyCasting && !micCaptureActive) {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -571,7 +630,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
             }
-            if (!isStreaming && !isPartyCasting && !micCaptureActive) {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -580,16 +639,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         if (intent?.action == ACTION_SET_SLEEP_TIMER) {
             val mins = intent.getIntExtra("MINUTES", 0).coerceAtLeast(0)
             sleepHandler.removeCallbacks(sleepTickRunnable)
-            broadcastSleepTimer(mins)
             if (mins > 0) {
+                sleepDeadlineElapsedMs = SystemClock.elapsedRealtime() + mins * 60_000L
+                broadcastSleepTimer(mins)
                 sleepHandler.postDelayed(sleepTickRunnable, 60_000L)
-            } else if (!isStreaming && !isPartyCasting && !micCaptureActive) {
-                stopSelf()
-                return START_NOT_STICKY
+            } else {
+                sleepDeadlineElapsedMs = 0L
+                broadcastSleepTimer(0)
+                if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
             return START_STICKY
         }
         if (intent?.action == "ACTION_TOGGLE_MUTE") {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             val savedGain = prefs.getFloat("gain_db", 0.0f)
             isLocallyMuted = !isLocallyMuted
@@ -607,7 +675,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return START_STICKY
         }
         if (intent?.action == ACTION_REMOTE_PLAY_PAUSE) {
-            if (!isStreaming && !isPartyCasting && !micCaptureActive) {
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 ensureForegroundBeforeStop()
                 stopSelf()
                 return START_NOT_STICKY
@@ -646,12 +714,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         acquireRealtimeHardwareLocks()
         requestAudioFocus(dolbyEffects)
         startBluetoothRouteMonitoring()
+        startNetworkMonitoring()
         if (!noisyReceiverRegistered) {
             try {
-                registerReceiver(
-                    becomingNoisyReceiver,
-                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-                )
+                val noisyFilter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(
+                        becomingNoisyReceiver,
+                        noisyFilter,
+                        Context.RECEIVER_NOT_EXPORTED
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(becomingNoisyReceiver, noisyFilter)
+                }
                 noisyReceiverRegistered = true
             } catch (_: Exception) {}
         }
@@ -708,7 +784,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     nativeStopClient()
                 }
             }
-            if (!isPartyCasting && !micCaptureActive) {
+            if (!isPartyCasting && !projectionActive && !micCaptureActive) {
                 // stopStreamAndService() emits a clean false state; send the
                 // error AFTER teardown so the Snackbar text is not overwritten.
                 stopStreamAndService()
@@ -844,6 +920,64 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         reportBluetoothRoute()
     }
 
+    private fun startNetworkMonitoring() {
+        if (networkCallback != null) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                private var lastNetworkHandle: Long = -1L
+
+                override fun onAvailable(network: Network) {
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        network.networkHandle
+                    } else {
+                        network.hashCode().toLong()
+                    }
+                    if (lastNetworkHandle != -1L && lastNetworkHandle != handle) {
+                        runCatching {
+                            nativeLogEvent(
+                                1,
+                                "net-roam",
+                                "Network changed/roamed (handle=$handle) — refreshing route"
+                            )
+                        }
+                        mainHandler.post {
+                            if (!serviceDestroyed && isStreaming) {
+                                reportBluetoothRoute()
+                                if (!dolbyEffects) {
+                                    runCatching { nativeRequestExclusiveMmapReclaim() }
+                                }
+                            }
+                        }
+                    }
+                    lastNetworkHandle = handle
+                }
+
+                override fun onLost(network: Network) {
+                    runCatching {
+                        nativeLogEvent(1, "net-roam", "Active network lost during stream")
+                    }
+                }
+            }
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun stopNetworkMonitoring() {
+        networkCallback?.let { cb ->
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
+    }
+
     private fun reportBluetoothRoute() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -851,21 +985,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
-            val routedType = am.getAudioDevicesForAttributes(attrs).firstOrNull()?.type
-            when (routedType) {
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER -> 45 to "BLE-Audio"
-                AudioDeviceInfo.TYPE_HEARING_AID -> 65 to "Hearing-Aid"
-                else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    routedType == AudioDeviceInfo.TYPE_BLE_BROADCAST
-                ) {
-                    45 to "BLE-Audio"
-                } else {
-                    0 to "None"
+            var matched: Pair<Int, String> = 0 to "None"
+            for (device in am.getAudioDevicesForAttributes(attrs)) {
+                val candidate = when (device.type) {
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
+                    AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    AudioDeviceInfo.TYPE_BLE_SPEAKER -> 45 to "BLE-Audio"
+                    AudioDeviceInfo.TYPE_HEARING_AID -> 65 to "Hearing-Aid"
+                    else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
+                    ) {
+                        45 to "BLE-Audio"
+                    } else {
+                        null
+                    }
+                }
+                if (candidate != null) {
+                    matched = candidate
+                    break
                 }
             }
+            matched
         } else {
             @Suppress("DEPRECATION")
             val a2dpRouted = am.isBluetoothA2dpOn
@@ -953,8 +1094,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // onStartCommand can run again for a host switch or a cast-guard
         // restart. Reuse the existing locks instead of overwriting the only
         // reference to an acquired lock.
-        if (wifiLock == null) {
-            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiLock == null && wifiMgr != null) {
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 WifiManager.WIFI_MODE_FULL_LOW_LATENCY
             } else {
@@ -966,6 +1107,23 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
         }
         wifiLock?.let { if (!it.isHeld) it.acquire() }
+
+        // On Android 10-12 (API 29-32), WIFI_MODE_FULL_LOW_LATENCY is suspended
+        // once the screen turns off, letting Wi-Fi drop into DTIM power-save.
+        // Holding WIFI_MODE_FULL_HIGH_PERF alongside it preserves screen-off
+        // UDP responsiveness.
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q..Build.VERSION_CODES.S_V2) {
+            if (highPerfWifiLock == null && wifiMgr != null) {
+                @Suppress("DEPRECATION")
+                highPerfWifiLock = wifiMgr.createWifiLock(
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                    "AudioShareUltra::HighPerfWifi"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            highPerfWifiLock?.let { if (!it.isHeld) it.acquire() }
+        }
 
         if (wakeLock == null) {
             val powerMgr = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -986,7 +1144,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private fun refreshAdpfHintSession() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (!isStreaming && !isPartyCasting && !micCaptureActive) return
+        if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) return
         try {
             perfHintSession?.close()
         } catch (_: Exception) {
@@ -1081,12 +1239,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return START_NOT_STICKY
         }
 
-        // A repeated toggle can leave the previous caster alive. Drop it
-        // before installing the new projection.
+        // A repeated toggle can leave the previous caster alive. Signal it to
+        // stop without blocking the main looper; the engine thread joins it
+        // before starting the replacement projection.
         val previous = activeCaster
         activeCaster = null
         projectionActive = false
-        previous?.stopCasting()
+        previous?.stopCastingAsync()
 
         // Empty is a valid Party target list: the transmitter advertises a
         // beacon and peer phones register themselves by HELLO/feedback. The
@@ -1104,27 +1263,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             currentIsUsb = false
         }
 
-        // Playback capture is not microphone capture. A previous video-call
-        // session may still hold the native hardware-mic transmitter; release
-        // it here so the service stays the single owner of phone-mic state.
-        val stopGen = micGen.incrementAndGet()
-        // The generation bump above cancels a START still queued on the single
-        // engine thread (ACTION_START_PHONE_MIC gen guard). This bounded barrier
-        // additionally waits for a START already executing nativeStartPhoneMic,
-        // so the stop cannot be overtaken before caster.startCasting() below.
-        val stoppedOnExecutor = runCatching {
-            engineExecutor.submit {
-                if (stopGen == micGen.get()) {
-                    runCatching { nativeStopPhoneMic() }
-                }
-            }.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
-            true
-        }.getOrDefault(false)
-        // Timeout / rejection fallback: must NOT stop a mic session that began
-        // while this thread was blocked — hence the generation re-check.
-        if (!stoppedOnExecutor && stopGen == micGen.get()) {
-            runCatching { nativeStopPhoneMic() }
-        }
+        // Playback capture is not microphone capture. Bump the shared mic/party
+        // generation so any queued ACTION_START_PHONE_MIC is cancelled, then
+        // serialize previous-caster join, nativeStopPhoneMic, codec config, and
+        // caster.startCasting() on engineExecutor without blocking main.
+        val gen = micGen.incrementAndGet()
         broadcastPhoneMicState(false)
         micCaptureActive = false
         projectionActive = true
@@ -1144,15 +1287,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 ?: return failPartyCastStart("MediaProjection permission was revoked or unavailable")
             projection = acquired
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-            val pin = (intent.getStringExtra("PIN") ?: prefs.getString("pin_code", "") ?: "").trim()
+            val pin = (intent.getStringExtra("PIN")
+                ?: HostPinStore.getPin(prefs, prefs.getString("last_host_addr", "") ?: "")).trim()
             activePartyPin = pin
-            // Apply the user's locked Party codec & bitrate before starting the
-            // transmitter so Party Mode never auto-switches mid-stream.
+            // Snapshot the user's locked Party codec, bitrate, and speaker-mute
+            // preference before handing startCasting() to engineExecutor.
             val partyCodecProfile = prefs.getInt("party_codec_profile", 0).let {
                 if (it in 0..2) it else 0
             }
             val partyBitrateKbps = prefs.getInt("party_bitrate_kbps", 256).coerceIn(96, 320)
-            runCatching { nativeSetPartyCodecConfig(partyCodecProfile, partyBitrateKbps) }
+            val muteLocal = prefs.getBoolean("party_mute_local", true)
 
             var casterRef: PhoneAudioCaster? = null
             val caster = PhoneAudioCaster(acquired, targets, pin) {
@@ -1165,32 +1309,61 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
             }
             casterRef = caster
-            if (!caster.startCasting()) {
-                return failPartyCastStart("Could not start internal audio capture (check Android AudioRecord/mic availability)")
-            }
             activeCaster = caster
-            isPartyCastMuted = false
-            runCatching { nativeSetPartyCastMuted(false) }
-            // Default ON: mute this phone's speaker to avoid the ~60 ms
-            // same-room slapback echo; peers/PCs become the synced speakers.
-            if (prefs.getBoolean("party_mute_local", true)) {
-                applyLocalPartySpeakerMute(true)
+
+            runOnEngine {
+                previous?.stopCasting()
+                if (serviceDestroyed || gen != micGen.get()) {
+                    caster.stopCasting()
+                    runCatching { acquired.stop() }
+                    return@runOnEngine
+                }
+                runCatching { nativeStopPhoneMic() }
+                runCatching { nativeSetPartyCodecConfig(partyCodecProfile, partyBitrateKbps) }
+                val started = runCatching { caster.startCasting() }.getOrDefault(false)
+                if (started) {
+                    runCatching { nativeSetPartyCastMuted(false) }
+                }
+                mainHandler.post {
+                    if (serviceDestroyed || gen != micGen.get() || activeCaster !== caster) {
+                        if (started) {
+                            caster.stopCastingAsync()
+                            runOnEngine {
+                                caster.stopCasting()
+                                if (gen == micGen.get()) runCatching { nativeStopPhoneMic() }
+                            }
+                        } else {
+                            runCatching { acquired.stop() }
+                        }
+                        return@post
+                    }
+                    if (!started) {
+                        failPartyCastStart("Could not start internal audio capture (check Android AudioRecord/mic availability)")
+                        return@post
+                    }
+                    isPartyCastMuted = false
+                    // Default ON: mute this phone's speaker to avoid the ~60 ms
+                    // same-room slapback echo; peers/PCs become the synced speakers.
+                    if (muteLocal) {
+                        applyLocalPartySpeakerMute(true)
+                    }
+                    broadcastPartyCastState(true)
+                    runCatching {
+                        nativeLogEvent(0, "party-cast", "Party cast started (${targets.size} target(s))")
+                    }
+                    // Re-publish the notification now isPartyCasting is true so the
+                    // Party Host actions (Mute Cast / Stop Party) replace Pause PC.
+                    startForegroundNotification(
+                        currentHostAddr,
+                        currentIsUsb,
+                        includeProjectionType = true
+                    )
+                    partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
+                    partyMediaHandler.postDelayed(partyMediaPollRunnable, 250L)
+                    refreshAdpfHintSession()
+                    scheduleAdpfRefresh()
+                }
             }
-            broadcastPartyCastState(true)
-            runCatching {
-                nativeLogEvent(0, "party-cast", "Party cast started (${targets.size} target(s))")
-            }
-            // Re-publish the notification now isPartyCasting is true so the
-            // Party Host actions (Mute Cast / Stop Party) replace Pause PC.
-            startForegroundNotification(
-                currentHostAddr,
-                currentIsUsb,
-                includeProjectionType = true
-            )
-            partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
-            partyMediaHandler.postDelayed(partyMediaPollRunnable, 250L)
-            refreshAdpfHintSession()
-            scheduleAdpfRefresh()
             // A projection token cannot be resumed after process death, so a
             // party-cast-only service must not be sticky. A concurrent PC
             // stream keeps its normal sticky restart behavior.
@@ -1209,7 +1382,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         val caster = activeCaster
         activeCaster = null
-        caster?.stopCasting()
+        caster?.stopCastingAsync()
         projectionActive = false
         activePartyPin = ""
         isPartyCastMuted = false
@@ -1219,6 +1392,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         micCaptureActive = false
         val gen = micGen.incrementAndGet()
         runOnEngine {
+            caster?.stopCasting()
             if (gen == micGen.get()) nativeStopPhoneMic()
         }
         if (isStreaming) {
@@ -1249,9 +1423,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         runCatching { nativeSetPartyCastMuted(false) }
         partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
         applyLocalPartySpeakerMute(false)
-        caster?.stopCasting()
+        caster?.stopCastingAsync()
         val gen = micGen.incrementAndGet()
         runOnEngine {
+            caster?.stopCasting()
             if (gen == micGen.get()) nativeStopPhoneMic()
         }
         broadcastPartyCastState(false)
@@ -1305,23 +1480,38 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private fun applyLocalPartySpeakerMute(mute: Boolean) {
         runCatching {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             if (mute) {
                 val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                if (cur > 0) savedPartyMusicVolume = cur
+                if (cur > 0) {
+                    savedPartyMusicVolume = cur
+                    prefs.edit().putInt("party_saved_music_vol", cur).apply()
+                }
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            } else if (savedPartyMusicVolume > 0) {
-                // Only restore if the speaker is still muted by us. The user or
-                // another app may have raised music volume while we held it at 0.
-                if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, savedPartyMusicVolume, 0)
+            } else {
+                val volToRestore = if (savedPartyMusicVolume > 0) {
+                    savedPartyMusicVolume
+                } else {
+                    prefs.getInt("party_saved_music_vol", -1)
+                }
+                if (volToRestore > 0) {
+                    // Only restore if the speaker is still muted by us. The user or
+                    // another app may have raised music volume while we held it at 0.
+                    if (am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, volToRestore, 0)
+                    }
                 }
                 savedPartyMusicVolume = -1
+                prefs.edit().remove("party_saved_music_vol").apply()
             }
         }
     }
 
     private fun broadcastPartyCastState(active: Boolean, error: String? = null) {
         isPartyCasting = active
+        if (active || !projectionActive) {
+            isPartyCastStarting = false
+        }
         val intent = Intent(ACTION_PARTY_CAST_STATE).apply {
             setPackage(packageName)
             putExtra(EXTRA_PARTY_CAST_ACTIVE, active)
@@ -1635,6 +1825,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         audioDeviceCallback = null
         audioManager = null
+        stopNetworkMonitoring()
         if (noisyReceiverRegistered) {
             try {
                 unregisterReceiver(becomingNoisyReceiver)
@@ -1665,16 +1856,18 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         runCatching { nativeSetPartyCastMuted(false) }
         partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
         applyLocalPartySpeakerMute(false)
-        caster?.stopCasting()
+        caster?.stopCastingAsync()
         releaseClientPlaybackResources()
         // Process-wide single-thread executor + generation guard ensures a
         // rapid Service destroy/recreate can NEVER let Instance #1's async
         // teardown kill Instance #2's freshly started Rust engine.
         runOnEngine {
+            caster?.stopCasting()
             if (mGen == micGen.get()) nativeStopPhoneMic()
             if (cGen == connectGen.get()) nativeStopClient()
         }
         isStreaming = false
+        sleepDeadlineElapsedMs = 0L
         sleepHandler.removeCallbacks(sleepTickRunnable)
         stopSilenceWatchdog()
         broadcastSleepTimer(0)
@@ -1689,6 +1882,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             perfHintSession = null
         }
         wifiLock?.let { if (it.isHeld) it.release() }
+        highPerfWifiLock?.let { if (it.isHeld) it.release() }
         wakeLock?.let { if (it.isHeld) it.release() }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

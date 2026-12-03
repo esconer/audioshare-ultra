@@ -149,8 +149,6 @@ data class AudioShareUiState(
     val showEqDrawer: Boolean = false,
     val showCodecDrawer: Boolean = false,
     val discoveredHosts: List<DiscoveredHostItem> = emptyList(),
-    val telemetry: TelemetrySnapshot = TelemetrySnapshot(),
-    val vuPeakHold: Float = 0f,
     val btEarbudsDetected: Boolean = false,
     // One-shot gesture guards that used to be Compose-local; keeping them in
     // the ViewModel means a permission dialog surviving rotation no longer
@@ -165,6 +163,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _uiState = MutableStateFlow(loadInitial())
     val uiState: StateFlow<AudioShareUiState> = _uiState.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(TelemetrySnapshot())
+    val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
 
     private fun loadInitial(): AudioShareUiState {
         val savedBitrate = prefs.getInt("target_bitrate_kbps", 256).let {
@@ -184,7 +185,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             pinCode = HostPinStore.getPin(prefs, savedHost),
             isConnected = AudioEngineService.isStreaming,
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
-            castPhoneInternalAudio = AudioEngineService.isPartyCasting,
+            castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting,
             sleepRemainingMins = AudioEngineService.sleepRemainingMinutes,
             preampGainDb = prefs.getFloat("gain_db", 0f),
             bassDb = prefs.getFloat("bass_db", 0f),
@@ -225,20 +226,23 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             DiscoveredHostItem(name, addr, isUsb, enc)
         }
 
-    /** Telemetry index 24 carries the client's post-volume VU peak (0..100). */
+    fun resetTelemetry() {
+        _telemetry.value = TelemetrySnapshot()
+    }
+
+    /**
+     * Publishes a 16 Hz telemetry tick on [telemetry] without touching
+     * [uiState] unless [AudioShareUiState.btEarbudsDetected] actually changes,
+     * so leaf composables recompose independently of the full screen.
+     */
     fun updateTelemetry(raw: LongArray) {
-        val vu = raw.getOrElse(24) { 0L }.toInt().coerceIn(0, 100)
-        _uiState.update { st ->
-            val nextHold = if (vu >= st.vuPeakHold) {
-                vu.toFloat()
-            } else {
-                (st.vuPeakHold - 3.0f).coerceAtLeast(0f)
+        val snap = TelemetrySnapshot.fromRaw(raw)
+        _telemetry.value = snap
+        val btDetected = snap.btMs > 0L
+        if (_uiState.value.btEarbudsDetected != btDetected) {
+            _uiState.update { st ->
+                if (st.btEarbudsDetected == btDetected) st else st.copy(btEarbudsDetected = btDetected)
             }
-            st.copy(
-                telemetry = TelemetrySnapshot.fromRaw(raw),
-                vuPeakHold = nextHold,
-                btEarbudsDetected = raw.getOrElse(17) { 0L } > 0L
-            )
         }
     }
 }

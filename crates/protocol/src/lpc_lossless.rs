@@ -120,24 +120,14 @@ fn vbr_profile_index(bitrate_kbps: u16) -> usize {
     }
 }
 
+/// Precomputed exact encoded byte lengths for the 4 VBR ladder profiles
+/// (96 / 160 / 256 / 320 kbps): 2-byte header + side info + ceil(payload_bits / 8).
+const VBR_ENCODED_LENS: [usize; 4] = [36, 53, 83, 98];
+
 /// Exact encoded byte length produced for a given profile index.
 #[inline(always)]
 fn vbr_encoded_len_for_profile(idx: usize) -> usize {
-    let spec = VBR_LADDER[idx];
-    let blocks_per_channel = SUBFRAME_FRAMES.checked_div(spec.block_len).unwrap_or(0);
-    let payload_bits: usize = (0..SUBFRAME_STEREO_SAMPLES)
-        .map(|i| spec.widths[i % spec.widths.len()] as usize)
-        .sum();
-    // Block-uniform widths split each block into equal sub-blocks but keep
-    // the same total bit count as the legacy per-sample alternation
-    // (60x1 + 60x2 == 120x1.5, 60x2 + 60x3 == 120x2.5), so the encoded size
-    // never depends on the layout flag.
-    let side_info_bytes = if blocks_per_channel == 0 {
-        VBR_CVSD_SEED_BYTES
-    } else {
-        VBR_BLOCK_HEADER_BYTES * 2 * blocks_per_channel
-    };
-    2 + side_info_bytes + payload_bits.div_ceil(8)
+    VBR_ENCODED_LENS[idx]
 }
 
 /// Exact encoded byte length produced for a given target bitrate setting.
@@ -153,50 +143,133 @@ pub fn vbr_encoded_len(bitrate_kbps: u16) -> usize {
 #[inline(always)]
 fn vbr_width(spec: &VbrLadderEntry, block: usize, k: usize, block_layout: bool) -> u8 {
     let n = spec.widths.len();
+    if n == 1 {
+        return spec.widths[0];
+    }
     if block_layout && spec.block_len > 0 {
-        // Block-uniform codes: split the block into `n` equal sub-blocks.
-        // For the 160/256 kbps rungs this is 60 samples at the first width
-        // and 60 samples at the second, instead of toggling the quantizer
-        // resolution every sample at fs/2.
+        if n == 2 && spec.block_len == SUBFRAME_FRAMES {
+            return if k < SUBFRAME_FRAMES / 2 {
+                spec.widths[0]
+            } else {
+                spec.widths[1]
+            };
+        }
         let subblock = (k * n) / spec.block_len;
         spec.widths[subblock.min(n - 1)]
     } else {
-        // Legacy layout: per-sample alternation. Kept bit-exact so payloads
-        // produced before the 0x80 flag existed still decode correctly.
         let i = block * spec.block_len + k;
-        spec.widths[i % n]
-    }
-}
-
-#[inline(always)]
-fn write_bits(buf: &mut [u8], bit_pos: &mut usize, value: u32, bits: u8) {
-    for i in 0..bits as usize {
-        let byte = *bit_pos >> 3;
-        if byte >= buf.len() {
-            return;
-        }
-        let mask = 1u8 << (*bit_pos & 7);
-        if (value >> i) & 1 != 0 {
-            buf[byte] |= mask;
+        if n == 2 {
+            spec.widths[i & 1]
         } else {
-            buf[byte] &= !mask;
+            spec.widths[i % n]
         }
-        *bit_pos += 1;
     }
 }
 
-#[inline(always)]
-fn read_bits(buf: &[u8], bit_pos: &mut usize, bits: u8) -> Option<u32> {
-    let mut value = 0u32;
-    for i in 0..bits as usize {
-        let byte = *bit_pos >> 3;
-        if byte >= buf.len() {
-            return None;
+/// Fast LSB-first bit writer backed by a 64-bit register accumulator.
+struct BitWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+impl<'a> BitWriter<'a> {
+    #[inline(always)]
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            acc: 0,
+            bits: 0,
         }
-        value |= (((buf[byte] >> (*bit_pos & 7)) & 1) as u32) << i;
-        *bit_pos += 1;
     }
-    Some(value)
+
+    #[inline(always)]
+    fn write(&mut self, value: u32, width: u8) {
+        self.acc |= (value as u64) << self.bits;
+        self.bits += width as u32;
+        if self.bits >= 32 {
+            let end = self.pos + 4;
+            if end <= self.buf.len() {
+                self.buf[self.pos..end].copy_from_slice(&(self.acc as u32).to_le_bytes());
+                self.pos = end;
+                self.acc >>= 32;
+                self.bits -= 32;
+            } else {
+                while self.bits >= 8 && self.pos < self.buf.len() {
+                    self.buf[self.pos] = self.acc as u8;
+                    self.pos += 1;
+                    self.acc >>= 8;
+                    self.bits -= 8;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn finish(mut self) {
+        while self.bits >= 8 && self.pos < self.buf.len() {
+            self.buf[self.pos] = self.acc as u8;
+            self.pos += 1;
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+        if self.bits > 0 && self.pos < self.buf.len() {
+            self.buf[self.pos] = self.acc as u8;
+        }
+    }
+}
+
+/// Fast LSB-first bit reader backed by a 64-bit register accumulator.
+struct BitReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    #[inline(always)]
+    fn new(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn read(&mut self, width: u8) -> Option<u32> {
+        let w = width as u32;
+        if self.bits < w {
+            if self.pos + 4 <= self.buf.len() && self.bits <= 32 {
+                let chunk = u32::from_le_bytes([
+                    self.buf[self.pos],
+                    self.buf[self.pos + 1],
+                    self.buf[self.pos + 2],
+                    self.buf[self.pos + 3],
+                ]);
+                self.acc |= (chunk as u64) << self.bits;
+                self.pos += 4;
+                self.bits += 32;
+            } else {
+                while self.bits < w {
+                    if self.pos >= self.buf.len() {
+                        return None;
+                    }
+                    self.acc |= (self.buf[self.pos] as u64) << self.bits;
+                    self.pos += 1;
+                    self.bits += 8;
+                }
+            }
+        }
+        let val = (self.acc as u32) & ((1u32 << w) - 1);
+        self.acc >>= w;
+        self.bits -= w;
+        Some(val)
+    }
 }
 
 /// 1-bit continuously variable slope delta (CVSD) state.
@@ -375,8 +448,7 @@ fn encode_vbr_subframe_layout(
         out[4] = seed_r[0];
         out[5] = seed_r[1];
         let payload_start = 2 + VBR_CVSD_SEED_BYTES;
-        out[payload_start..encoded_len].fill(0);
-        let mut bit_pos = payload_start * 8;
+        let mut bw = BitWriter::new(&mut out[payload_start..encoded_len]);
 
         for ch in 0..2 {
             let seed = pcm_stereo[ch] as i32;
@@ -384,23 +456,13 @@ fn encode_vbr_subframe_layout(
             let mut prev2 = seed;
             let mut cvsd = CvsdState::new();
 
-            for i in 0..SUBFRAME_FRAMES {
+            // Sample 0 is carried by the header; still emit 1 bit to keep step history synced.
+            let bit0 = u8::from(seed >= prev1);
+            let _ = cvsd.update_and_get_step(bit0);
+            bw.write(bit0 as u32, 1);
+
+            for i in 1..SUBFRAME_FRAMES {
                 let s = pcm_stereo[i * 2 + ch] as i32;
-
-                if i == 0 {
-                    // Sample 0 is carried by the header. Still consume one
-                    // bit so encoder and decoder advance the step history
-                    // identically, but keep the reconstructed value exact.
-                    let bit = u8::from(s >= prev1);
-                    let _ = cvsd.update_and_get_step(bit);
-                    write_bits(out, &mut bit_pos, bit as u32, 1);
-                    prev2 = prev1;
-                    prev1 = seed;
-                    continue;
-                }
-
-                // 2nd-order integrator predictor, seeded with a flat slope at
-                // sample 0 so the first synthesized sample does not overshoot.
                 let delta = prev1 - prev2;
                 let pred = prev1 + delta - (delta / 64);
                 let bit = u8::from(s >= pred);
@@ -408,11 +470,12 @@ fn encode_vbr_subframe_layout(
                 let dequant = if bit == 1 { step } else { -step };
                 let recon = (pred + dequant).clamp(-32_768, 32_767);
 
-                write_bits(out, &mut bit_pos, bit as u32, 1);
+                bw.write(bit as u32, 1);
                 prev2 = prev1;
                 prev1 = recon;
             }
         }
+        bw.finish();
         return encoded_len;
     }
 
@@ -476,16 +539,17 @@ fn encode_vbr_subframe_layout(
         }
     }
 
-    out[payload_start..encoded_len].fill(0);
-    let mut bit_pos = payload_start * 8;
+    let (hdr_slice, payload_slice) = out[..encoded_len].split_at_mut(payload_start);
+    let mut bw = BitWriter::new(payload_slice);
 
     // Closed-loop adaptive DPCM quantization using reconstructed predictor + Jayant step.
     for ch in 0..2 {
         for block in 0..blocks_per_channel {
             let hdr_off =
                 exponent_start + (ch * blocks_per_channel + block) * VBR_BLOCK_HEADER_BYTES;
-            let mut prev1 = i16::from_le_bytes([out[hdr_off], out[hdr_off + 1]]) as i32;
-            let hdr_byte = out[hdr_off + 2];
+            let mut prev1 =
+                i16::from_le_bytes([hdr_slice[hdr_off], hdr_slice[hdr_off + 1]]) as i32;
+            let hdr_byte = hdr_slice[hdr_off + 2];
             let target_step = VBR_INIT_STEPS[(hdr_byte & 0x07) as usize];
             let onset_k = ((hdr_byte >> 3) as usize) * 4;
             let mut step = if onset_k == 0 {
@@ -493,9 +557,6 @@ fn encode_vbr_subframe_layout(
             } else {
                 VBR_MIN_STEP
             };
-            // Slot 0 is also what legacy encoders wrote. Keep the old adaptive
-            // floor so a new decoder reproduces old payloads exactly; only an
-            // explicit onset slot opts into the transient-seeded step floor.
             let mut min_step = VBR_MIN_STEP;
             let mut prev_bit = 1u8;
 
@@ -509,30 +570,52 @@ fn encode_vbr_subframe_layout(
                 let s = pcm_stereo[i * 2 + ch] as i32;
                 let residual = s - prev1;
 
-                let half = 1i32 << (width - 1);
-                let code = (residual.div_euclid(step) + half).clamp(0, (1i32 << width) - 1) as u32;
+                // Division-free bit-exact equivalent of `(residual.div_euclid(step) + half).clamp(0, (1 << width) - 1)`
+                // for positive `step >= VBR_MIN_STEP` and `width` in {1, 2, 3}.
+                let code = match width {
+                    1 => u32::from(residual >= 0),
+                    2 => {
+                        if residual >= 0 {
+                            2 + u32::from(residual >= step)
+                        } else {
+                            u32::from(residual >= -step)
+                        }
+                    }
+                    3 => {
+                        let s2 = step << 1;
+                        if residual >= 0 {
+                            if residual >= s2 {
+                                6 + u32::from(residual >= s2 + step)
+                            } else {
+                                4 + u32::from(residual >= step)
+                            }
+                        } else if residual >= -s2 {
+                            2 + u32::from(residual >= -step)
+                        } else {
+                            u32::from(residual >= -(s2 + step))
+                        }
+                    }
+                    _ => {
+                        let half = 1i32 << (width - 1);
+                        (residual.div_euclid(step) + half).clamp(0, (1i32 << width) - 1) as u32
+                    }
+                };
                 let dequant = ((2 * code as i32 + 1 - (1i32 << width)) * step) >> 1;
 
-                write_bits(out, &mut bit_pos, code, width);
+                bw.write(code, width);
                 if k == 0 {
-                    // The exact seed is authoritative for the first sample.
-                    // Keep the code (and its step adaptation) on the wire so
-                    // both sides stay synchronized, but do not let the
-                    // mid-riser quantizer's half-step offset move sample 0.
                     prev1 = s;
                 } else {
                     prev1 = (prev1 + dequant).clamp(-32_768, 32_767);
                 }
                 step = adapt_vbr_step(step, code, width, &mut prev_bit, min_step);
                 if onset_k > 0 && k >= onset_k && min_step > VBR_MIN_STEP {
-                    // Decay transient step floor back to VBR_MIN_STEP (~16-sample
-                    // time constant) so quiet tails after a sharp attack do not
-                    // stay noisy for the remainder of the 2.5 ms subframe.
                     min_step = (min_step - (min_step >> 4).max(1)).max(VBR_MIN_STEP);
                 }
             }
         }
     }
+    bw.finish();
 
     encoded_len
 }
@@ -579,7 +662,7 @@ pub fn decode_vbr_subframe_to_f32(
         }
         let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]) as i32;
         let seed_r = i16::from_le_bytes([encoded[4], encoded[5]]) as i32;
-        let mut bit_pos = (2 + VBR_CVSD_SEED_BYTES) * 8;
+        let mut br = BitReader::new(&encoded[2 + VBR_CVSD_SEED_BYTES..]);
 
         for ch in 0..2 {
             let seed = if ch == 0 { seed_l } else { seed_r };
@@ -587,21 +670,16 @@ pub fn decode_vbr_subframe_to_f32(
             let mut prev2 = seed;
             let mut cvsd = CvsdState::new();
 
-            for i in 0..SUBFRAME_FRAMES {
-                let Some(bit) = read_bits(encoded, &mut bit_pos, 1) else {
+            let Some(bit0) = br.read(1) else {
+                return false;
+            };
+            let _ = cvsd.update_and_get_step(bit0 as u8);
+            out_f32[ch] = (seed as f32) * (1.0 / 32_768.0);
+
+            for i in 1..SUBFRAME_FRAMES {
+                let Some(bit) = br.read(1) else {
                     return false;
                 };
-
-                if i == 0 {
-                    // Sample 0 comes from the header. The bit is consumed only
-                    // to keep the step history synchronized with the encoder.
-                    let _ = cvsd.update_and_get_step(bit as u8);
-                    out_f32[ch] = (seed as f32) * (1.0 / 32_768.0);
-                    prev2 = prev1;
-                    prev1 = seed;
-                    continue;
-                }
-
                 let step = cvsd.update_and_get_step(bit as u8);
                 let dequant = if bit == 1 { step } else { -step };
                 let delta = prev1 - prev2;
@@ -618,7 +696,8 @@ pub fn decode_vbr_subframe_to_f32(
 
     let blocks_per_channel = SUBFRAME_FRAMES.checked_div(spec.block_len).unwrap_or(0);
     let exponent_start = 2usize;
-    let mut bit_pos = (exponent_start + VBR_BLOCK_HEADER_BYTES * 2 * blocks_per_channel) * 8;
+    let payload_start = exponent_start + VBR_BLOCK_HEADER_BYTES * 2 * blocks_per_channel;
+    let mut br = BitReader::new(&encoded[payload_start..]);
 
     for ch in 0..2 {
         for block in 0..blocks_per_channel {
@@ -645,7 +724,7 @@ pub fn decode_vbr_subframe_to_f32(
                 }
                 let i = block * spec.block_len + k;
                 let width = vbr_width(&spec, block, k, block_layout);
-                let Some(code) = read_bits(encoded, &mut bit_pos, width) else {
+                let Some(code) = br.read(width) else {
                     return false;
                 };
                 let dequant = ((2 * code as i32 + 1 - (1i32 << width)) * step) >> 1;
@@ -766,30 +845,32 @@ pub fn encode_lossless_subframe(
     let mut mid_zz = [0u32; SUBFRAME_FRAMES];
     let mut side_zz = [0u32; SUBFRAME_FRAMES];
 
-    let mut m_prev1: i32 = 0;
-    let mut m_prev2: i32 = 0;
-    let mut s_prev1: i32 = 0;
-    let mut s_prev2: i32 = 0;
-
     // 1. Reversible Mid-Side Decorrelation + 2nd-Order Causal LPC Prediction
-    for i in 0..SUBFRAME_FRAMES {
+    // Peel i = 0 and i = 1 so the hot loop 2..SUBFRAME_FRAMES is completely branchless.
+    let s0 = (pcm_stereo[0] as i32) - (pcm_stereo[1] as i32);
+    let m0 = (pcm_stereo[1] as i32) + (s0 >> 1);
+    mid_zz[0] = zigzag_encode(m0);
+    side_zz[0] = zigzag_encode(s0);
+
+    let s1 = (pcm_stereo[2] as i32) - (pcm_stereo[3] as i32);
+    let m1 = (pcm_stereo[3] as i32) + (s1 >> 1);
+    mid_zz[1] = zigzag_encode(m1 - m0);
+    side_zz[1] = zigzag_encode(s1 - s0);
+
+    let mut m_prev2: i32 = m0;
+    let mut m_prev1: i32 = m1;
+    let mut s_prev2: i32 = s0;
+    let mut s_prev1: i32 = s1;
+
+    for i in 2..SUBFRAME_FRAMES {
         let l = pcm_stereo[i * 2] as i32;
         let r = pcm_stereo[i * 2 + 1] as i32;
 
-        // Exact integer reversible Mid-Side transform
         let side = l - r;
         let mid = r + (side >> 1);
 
-        let m_pred = match i {
-            0 => 0,
-            1 => m_prev1,
-            _ => (m_prev1 << 1) - m_prev2,
-        };
-        let s_pred = match i {
-            0 => 0,
-            1 => s_prev1,
-            _ => (s_prev1 << 1) - s_prev2,
-        };
+        let m_pred = (m_prev1 << 1) - m_prev2;
+        let s_pred = (s_prev1 << 1) - s_prev2;
 
         mid_zz[i] = zigzag_encode(mid - m_pred);
         side_zz[i] = zigzag_encode(side - s_pred);
@@ -807,12 +888,8 @@ pub fn encode_lossless_subframe(
 
     for channel_zz in [&mid_zz, &side_zz] {
         for block in channel_zz.as_chunks::<8>().0 {
-            let max_v = block.iter().copied().max().unwrap_or(0);
-            let bit_width = if max_v == 0 {
-                0u8
-            } else {
-                (32 - max_v.leading_zeros()) as u8
-            };
+            let or_v = block[0] | block[1] | block[2] | block[3] | block[4] | block[5] | block[6] | block[7];
+            let bit_width = (32 - or_v.leading_zeros()) as u8;
 
             let block_bytes = bit_width as usize; // 8 samples * bit_width bits / 8 = bit_width bytes!
                                                   // The u128 block accumulator holds at most 8 * 16 = 128 bits. Any
@@ -909,26 +986,35 @@ pub fn decode_lossless_subframe(
         return Err("Trailing bytes after LPC subframe");
     }
 
-    // Reconstruct 2nd-Order LPC and inverse Mid-Side transform
-    let mut m_prev1: i32 = 0;
-    let mut m_prev2: i32 = 0;
-    let mut s_prev1: i32 = 0;
-    let mut s_prev2: i32 = 0;
+    // Reconstruct 2nd-Order LPC and inverse Mid-Side transform (peel i = 0, 1).
+    let m0 = zigzag_decode(mid_zz[0]);
+    let s0 = zigzag_decode(side_zz[0]);
+    let r0 = m0 - (s0 >> 1);
+    let l0 = r0 + s0;
+    if ((l0 + 32_768) | (r0 + 32_768)) as u32 > 65_535 {
+        return Err("Corrupt LPC residual out of i16 range");
+    }
+    out_pcm[0] = l0 as i16;
+    out_pcm[1] = r0 as i16;
 
-    for i in 0..SUBFRAME_FRAMES {
-        let m_pred = match i {
-            0 => 0,
-            1 => m_prev1,
-            _ => (m_prev1 << 1) - m_prev2,
-        };
-        let s_pred = match i {
-            0 => 0,
-            1 => s_prev1,
-            _ => (s_prev1 << 1) - s_prev2,
-        };
+    let m1 = m0 + zigzag_decode(mid_zz[1]);
+    let s1 = s0 + zigzag_decode(side_zz[1]);
+    let r1 = m1 - (s1 >> 1);
+    let l1 = r1 + s1;
+    if ((l1 + 32_768) | (r1 + 32_768)) as u32 > 65_535 {
+        return Err("Corrupt LPC residual out of i16 range");
+    }
+    out_pcm[2] = l1 as i16;
+    out_pcm[3] = r1 as i16;
 
-        let mid = m_pred + zigzag_decode(mid_zz[i]);
-        let side = s_pred + zigzag_decode(side_zz[i]);
+    let mut m_prev2: i32 = m0;
+    let mut m_prev1: i32 = m1;
+    let mut s_prev2: i32 = s0;
+    let mut s_prev1: i32 = s1;
+
+    for i in 2..SUBFRAME_FRAMES {
+        let mid = ((m_prev1 << 1) - m_prev2) + zigzag_decode(mid_zz[i]);
+        let side = ((s_prev1 << 1) - s_prev2) + zigzag_decode(side_zz[i]);
 
         m_prev2 = m_prev1;
         m_prev1 = mid;
@@ -938,10 +1024,8 @@ pub fn decode_lossless_subframe(
         let r = mid - (side >> 1);
         let l = r + side;
 
-        // 16-bit residual codes can drive the second-order predictor outside
-        // the i16 domain on a corrupt/truncated payload. Reject instead of
-        // silently wrapping into plausible-looking audio.
-        if !(-32_768..=32_767).contains(&l) || !(-32_768..=32_767).contains(&r) {
+        // Single unsigned range check covers both l and r in [-32768, 32767].
+        if ((l + 32_768) | (r + 32_768)) as u32 > 65_535 {
             return Err("Corrupt LPC residual out of i16 range");
         }
 
@@ -1091,10 +1175,10 @@ pub fn encode_fec_subframe(
     // Scan the whole subframe for a late onset and the largest slope, but keep
     // the first-0.33 ms maximum separate: ordinary frames must stay
     // bit-identical to the nb16 encoder.
-    let mut early_slope_l = 60i32;
-    let mut early_slope_r = 60i32;
-    let mut full_slope_l = 60i32;
-    let mut full_slope_r = 60i32;
+    let mut early_slope_l = 0i32;
+    let mut early_slope_r = 0i32;
+    let mut full_slope_l = 0i32;
+    let mut full_slope_r = 0i32;
     let mut raw_slope_l = 0i32;
     let mut raw_slope_r = 0i32;
     let mut first_active_k: Option<usize> = None;

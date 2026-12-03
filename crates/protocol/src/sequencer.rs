@@ -204,7 +204,9 @@ impl ZeroJitterSequencer {
             }
             self.consecutive_external_plc_count = 0;
         }
-        self.apply_boundary_ramps(out);
+        if !is_plc {
+            self.apply_boundary_ramps(out);
+        }
         self.last_pop_was_fec = false;
         self.last_played = [
             out[SUBFRAME_STEREO_SAMPLES - 2],
@@ -267,33 +269,34 @@ impl ZeroJitterSequencer {
     #[inline]
     pub fn push_primary(&self, seq: u16, pcm_f32: &[f32; SUBFRAME_STEREO_SAMPLES]) -> bool {
         let slot = &self.slots[(seq as usize) & RING_MASK];
-        let cur = slot.state.load(Ordering::Acquire);
-        let cur_seq = (cur >> 16) as u16;
-        let cur_status = cur & 0xFFFF;
-
-        // Ignore if busy or if primary lossless frame already arrived via faster path (e.g. USB)
-        if cur_status == STATUS_BUSY || (cur_seq == seq && cur_status == STATUS_PRIMARY_LOSSLESS) {
-            return false;
-        }
-
-        // Atomically claim exclusive write access to prevent data races with pop_next()
         let busy_state = ((seq as u32) << 16) | STATUS_BUSY;
-        if slot
-            .state
-            .compare_exchange(cur, busy_state, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
+        for _ in 0..POP_BUSY_SPIN_LIMIT {
+            let cur = slot.state.load(Ordering::Acquire);
+            let cur_seq = (cur >> 16) as u16;
+            let cur_status = cur & 0xFFFF;
+            if cur_seq == seq && cur_status == STATUS_PRIMARY_LOSSLESS {
+                return false;
+            }
+            if cur_status == STATUS_BUSY {
+                std::hint::spin_loop();
+                continue;
+            }
+            if slot
+                .state
+                .compare_exchange_weak(cur, busy_state, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                unsafe {
+                    *slot.samples.get() = *pcm_f32;
+                }
+                slot.state.store(
+                    ((seq as u32) << 16) | STATUS_PRIMARY_LOSSLESS,
+                    Ordering::Release,
+                );
+                return true;
+            }
         }
-
-        unsafe {
-            *slot.samples.get() = *pcm_f32;
-        }
-        slot.state.store(
-            ((seq as u32) << 16) | STATUS_PRIMARY_LOSSLESS,
-            Ordering::Release,
-        );
-        true
+        false
     }
 
     #[inline]
@@ -343,18 +346,40 @@ impl ZeroJitterSequencer {
     #[inline]
     fn find_best_pitch_period(&self) -> (usize, f32) {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        // Precompute cumulative stereo frame energy once so every candidate lag
+        // window's energy is an O(1) subtraction instead of 64 extra flops x 333 lags.
+        let mut prefix_e = [0.0f32; HISTORY_FRAMES + 1];
+        let mut running_e = 0.0f32;
+        for (i, frame) in self.history.as_chunks::<2>().0.iter().enumerate() {
+            running_e += frame[0] * frame[0] + frame[1] * frame[1];
+            prefix_e[i + 1] = running_e;
+        }
+        let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
+            [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
+            .try_into()
+            .unwrap();
         let eval_lag = |lag: usize| -> f32 {
             let cand_start = template_start - lag;
-            let mut corr = 0.0f32;
-            let mut energy = 1e-6f32;
-            for k in 0..CROSSFADE_FRAMES {
-                let t_l = self.history[(template_start + k) * 2];
-                let t_r = self.history[(template_start + k) * 2 + 1];
-                let c_l = self.history[(cand_start + k) * 2];
-                let c_r = self.history[(cand_start + k) * 2 + 1];
-                corr += t_l * c_l + t_r * c_r;
-                energy += c_l * c_l + c_r * c_r;
+            let cand: &[f32; CROSSFADE_FRAMES * 2] = self.history
+                [cand_start * 2..(cand_start + CROSSFADE_FRAMES) * 2]
+                .try_into()
+                .unwrap();
+            // 4-way unrolled dot product over contiguous 64-float slices for SIMD auto-vectorization.
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            let mut c3 = 0.0f32;
+            let mut i = 0usize;
+            while i < CROSSFADE_FRAMES * 2 {
+                c0 += tmpl[i] * cand[i];
+                c1 += tmpl[i + 1] * cand[i + 1];
+                c2 += tmpl[i + 2] * cand[i + 2];
+                c3 += tmpl[i + 3] * cand[i + 3];
+                i += 4;
             }
+            let corr = (c0 + c1) + (c2 + c3);
+            let energy = (prefix_e[cand_start + CROSSFADE_FRAMES] - prefix_e[cand_start]).max(0.0)
+                + 1e-6f32;
             // Signed squared correlation normalized by candidate window energy (avoids sqrt!)
             (corr * corr.abs()) / energy
         };
@@ -532,7 +557,15 @@ impl ZeroJitterSequencer {
         }
 
         // WSOLA Pitch-Period Waveform Extrapolation
-        self.consecutive_plc_count += 1;
+        self.consecutive_plc_count = self.consecutive_plc_count.saturating_add(1);
+        if self.consecutive_plc_count > 24 {
+            out.fill(0.0);
+            self.plc_recovery_tail.fill(0.0);
+            self.last_pop_was_fec = false;
+            self.last_played = [0.0; 2];
+            self.append_to_history(out);
+            return STATUS_EMPTY;
+        }
         // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
         let recent_peak = self.history[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]
             .iter()

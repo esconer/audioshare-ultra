@@ -181,6 +181,35 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BtWorkerJob {
+    RemoteMedia(RemoteMediaCommand),
+    #[cfg(target_os = "linux")]
+    VideoLipsyncOffset(u16),
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn bt_worker_tx() -> &'static std::sync::mpsc::SyncSender<BtWorkerJob> {
+    static WORKER_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BtWorkerJob>> =
+        std::sync::OnceLock::new();
+    WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BtWorkerJob>(4);
+        let _ = std::thread::Builder::new()
+            .name("as-ultra-bt-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        BtWorkerJob::RemoteMedia(cmd) => dispatch_remote_media_command_now(cmd),
+                        #[cfg(target_os = "linux")]
+                        BtWorkerJob::VideoLipsyncOffset(ms) => apply_linux_lipsync_now(ms),
+                    }
+                }
+            });
+        tx
+    })
+}
+
 /// Automatically informs Linux PipeWire/PulseAudio of the phone's downstream
 /// Bluetooth earbud delay so web browsers and video players delay video to match.
 pub fn apply_automatic_video_lipsync_offset_ms(bt_delay_ms: u16) {
@@ -190,9 +219,18 @@ pub fn apply_automatic_video_lipsync_offset_ms(bt_delay_ms: u16) {
         if LAST_LIPSYNC_REQUESTED.swap(bt_delay_ms, Ordering::Relaxed) == bt_delay_ms {
             return;
         }
-        let _ = std::thread::Builder::new()
-            .name("as-ultra-bt-lipsync".into())
-            .spawn(move || apply_linux_lipsync_now(bt_delay_ms));
+        if bt_worker_tx()
+            .try_send(BtWorkerJob::VideoLipsyncOffset(bt_delay_ms))
+            .is_err()
+        {
+            // Queue is full; allow a subsequent call with the same delay to retry.
+            let _ = LAST_LIPSYNC_REQUESTED.compare_exchange(
+                bt_delay_ms,
+                u16::MAX,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -441,6 +479,72 @@ fn dispatch_mpris_dbus(method: &str) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
+    let (action, mpris_method, xdotool_key) = match cmd {
+        RemoteMediaCommand::PlayPause => ("play-pause", "PlayPause", "XF86AudioPlay"),
+        RemoteMediaCommand::NextTrack => ("next", "Next", "XF86AudioNext"),
+        RemoteMediaCommand::PrevTrack => ("previous", "Previous", "XF86AudioPrev"),
+        RemoteMediaCommand::None => return,
+    };
+    // 1. Try playerctl first if installed.
+    let playerctl_ok = Command::new("playerctl")
+        .arg(action)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if playerctl_ok {
+        return;
+    }
+    // 2. Pure gdbus / dbus-send MPRIS2 dispatcher (works on Wayland
+    // without playerctl or xdotool).
+    if dispatch_mpris_dbus(mpris_method) {
+        return;
+    }
+    // 3. Restrict xdotool fallback to X11 sessions only.
+    let xdotool_ok = if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland") {
+        Command::new("xdotool")
+            .args(["key", xdotool_key])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !xdotool_ok {
+        audioshare_protocol::diagnostics::warn(
+            "bt-media",
+            format!(
+                "remote media command {:?} failed across all backends",
+                cmd
+            ),
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
+    const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
+    const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
+    const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+    let vk = match cmd {
+        RemoteMediaCommand::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        RemoteMediaCommand::NextTrack => VK_MEDIA_NEXT_TRACK,
+        RemoteMediaCommand::PrevTrack => VK_MEDIA_PREV_TRACK,
+        RemoteMediaCommand::None => return,
+    };
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" {
+            fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+        }
+        keybd_event(vk, 0, 0, 0);
+        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
 /// Executes Play/Pause/Next/Prev on the PC when the user taps their Bluetooth earbuds on the phone
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "windows")),
@@ -451,16 +555,10 @@ pub fn execute_remote_media_command(cmd: RemoteMediaCommand) {
         return;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        let (action, mpris_method, xdotool_key) = match cmd {
-            RemoteMediaCommand::PlayPause => ("play-pause", "PlayPause", "XF86AudioPlay"),
-            RemoteMediaCommand::NextTrack => ("next", "Next", "XF86AudioNext"),
-            RemoteMediaCommand::PrevTrack => ("previous", "Previous", "XF86AudioPrev"),
-            RemoteMediaCommand::None => return,
-        };
-        // Rate-limit BEFORE spawning a thread: the feedback packet carrying a
-        // media command can be replayed hundreds of times per second by a
+        // Rate-limit BEFORE enqueuing: the feedback packet carrying a media
+        // command can be replayed hundreds of times per second by a
         // misbehaving LAN peer.
         {
             let mut last = LAST_MEDIA_CMD.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,80 +569,10 @@ pub fn execute_remote_media_command(cmd: RemoteMediaCommand) {
             *last = Some(now);
         }
         // This function is called from the host's hard real-time TX loop.
-        // D-Bus/MPRIS calls can block for tens of milliseconds, which would
-        // starve every connected client. Run the subprocesses on a detached
-        // helper thread instead.
-        let _ = std::thread::Builder::new()
-            .name("as-ultra-media-key".into())
-            .spawn(move || {
-                // 1. Try playerctl first if installed.
-                let playerctl_ok = Command::new("playerctl")
-                    .arg(action)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if playerctl_ok {
-                    return;
-                }
-                // 2. Pure gdbus / dbus-send MPRIS2 dispatcher (works on Wayland
-                // without playerctl or xdotool).
-                if dispatch_mpris_dbus(mpris_method) {
-                    return;
-                }
-                // 3. Restrict xdotool fallback to X11 sessions only.
-                let xdotool_ok =
-                    if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland") {
-                        Command::new("xdotool")
-                            .args(["key", xdotool_key])
-                            .output()
-                            .map(|o| o.status.success())
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                if !xdotool_ok {
-                    audioshare_protocol::diagnostics::warn(
-                        "bt-media",
-                        format!(
-                            "remote media command {:?} failed across all backends",
-                            cmd
-                        ),
-                    );
-                }
-            });
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        {
-            let mut last = LAST_MEDIA_CMD.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if !media_command_due(*last, now) {
-                return;
-            }
-            *last = Some(now);
-        }
-        const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
-        const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
-        const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
-        const KEYEVENTF_KEYUP: u32 = 0x0002;
-
-        let vk = match cmd {
-            RemoteMediaCommand::PlayPause => VK_MEDIA_PLAY_PAUSE,
-            RemoteMediaCommand::NextTrack => VK_MEDIA_NEXT_TRACK,
-            RemoteMediaCommand::PrevTrack => VK_MEDIA_PREV_TRACK,
-            RemoteMediaCommand::None => return,
-        };
-        let _ = std::thread::Builder::new()
-            .name("as-ultra-media-key".into())
-            .spawn(move || unsafe {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-                }
-                keybd_event(vk, 0, 0, 0);
-                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
-            });
+        // Dispatch to the persistent background worker via non-blocking
+        // `try_send` so D-Bus/MPRIS/Win32 calls and thread creation never
+        // stall audio TX.
+        let _ = bt_worker_tx().try_send(BtWorkerJob::RemoteMedia(cmd));
     }
 }
 

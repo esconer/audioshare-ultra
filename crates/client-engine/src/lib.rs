@@ -205,24 +205,24 @@ fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
 }
 
 /// Effective reordering hold window that scales with the active adaptive
-/// cushion (up to 22 sf = 55 ms) while keeping `in_flight_wait_subframes(pkt)`
+/// cushion (up to 76 sf = 190 ms) while keeping `in_flight_wait_subframes(pkt)`
 /// as the minimum floor.
 #[inline]
 fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -> i16 {
-    (adaptive_wifi_subframes.floor() as i16 - 4).clamp(in_flight_wait_subframes(pkt_subframes), 22)
+    (adaptive_wifi_subframes.floor() as i16 - 4).clamp(in_flight_wait_subframes(pkt_subframes), 76)
 }
 
 /// Decide whether the refill loop must wait instead of consuming a missing or
-/// FEC-only slot at `next_play_seq`.
+/// lossy-FEC-only slot at `next_play_seq`.
 ///
 /// Both at the live edge (`missing_delta < 0`) and inside the reordering/FEC
-/// window (including slots currently backed only by lossy FEC or Opus RED),
-/// hold while the decoupler still holds at least `plc_emergency_watermark` of
-/// real audio so a slightly reordered primary frame can arrive and replace
-/// concealment cleanly. Once the FIFO dips below that watermark, emitting one
-/// PLC subframe refills it above the watermark and paces live-edge concealment
-/// at exact 1.0x DAC speed instead of walking `next_play_seq` ahead at the
-/// 1 ms socket-timeout rate.
+/// window (including slots currently backed only by lossy ADPCM FEC; bit-exact
+/// Opus RED slots already satisfy `has_primary_slot`), hold while the decoupler
+/// still holds at least `plc_emergency_watermark` of real audio so a slightly
+/// reordered primary frame can arrive and replace concealment cleanly. Once the
+/// FIFO dips below that watermark, emitting one PLC subframe refills it above
+/// the watermark and paces live-edge concealment at exact 1.0x DAC speed
+/// instead of walking `next_play_seq` ahead at the 1 ms socket-timeout rate.
 #[inline]
 fn should_hold_missing_slot(
     slot_lacks_primary: bool,
@@ -232,6 +232,49 @@ fn should_hold_missing_slot(
     in_flight_wait: i16,
 ) -> bool {
     slot_lacks_primary && fifo_samples >= plc_emergency_watermark && missing_delta < in_flight_wait
+}
+
+/// Returns `true` when a UDP `send_to` error indicates a broken or roamed
+/// network route (e.g. Wi-Fi roam or sleep/wake leaving an ephemeral socket
+/// bound to a stale interface/source IP).
+fn is_udp_route_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::NetworkDown
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if code == libc::ENETDOWN
+            || code == libc::EHOSTUNREACH
+            || code == libc::ENETUNREACH
+            || code == libc::ECONNREFUSED
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rebinds a non-blocking client UDP socket to an ephemeral wildcard address
+/// matching `server_addr`'s address family (`0.0.0.0:0` or `[::]:0`) with the
+/// same real-time socket options used at startup.
+fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let bind_addr: SocketAddr = if server_addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let sock = UdpSocket::bind(bind_addr)?;
+    let _ = configure_realtime_udp_socket(&sock);
+    sock.set_nonblocking(true)?;
+    let _ = sock.set_read_timeout(Some(Duration::from_micros(1000)));
+    Ok(sock)
 }
 
 /// Client playhead advance rule on `STATUS_EMPTY`:
@@ -279,8 +322,9 @@ const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 = 15;
 
 /// Shrink the adaptive cushion toward the floor after a healthy feedback
 /// window. Proportional decay removes most of a large burst-induced cushion in
-/// a few seconds; USB links decay faster (`50%`, min `1.0 sf`) back to `6.0 sf`
-/// while Wi-Fi uses `22%` (min `0.30 sf`).
+/// a few seconds; USB links decay faster (`50%`, min `1.0 sf`) back to `6.0 sf`,
+/// 100%-clean Wi-Fi (`0‰`) uses `30%` (min `0.50 sf`), and low-FEC Wi-Fi uses
+/// `22%` (min `0.30 sf`).
 #[inline]
 fn decay_adaptive_cushion_for_link(
     adaptive: f32,
@@ -293,6 +337,9 @@ fn decay_adaptive_cushion_for_link(
     }
     let step = if usb_link {
         ((adaptive - floor) * 0.50).max(1.0)
+    } else if fec_permille == 0 {
+        // 100% clean Wi-Fi after hold expiry: recover latency back to baseline faster.
+        ((adaptive - floor) * 0.30).max(0.50)
     } else {
         ((adaptive - floor) * 0.22).max(0.30)
     };
@@ -598,9 +645,13 @@ fn apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target: f32) {
         *smoothed = 1.0;
         return;
     }
-    for sample in samples {
+    for frame in samples.as_chunks_mut::<2>().0 {
         *smoothed += 0.01 * (target - *smoothed);
-        *sample *= *smoothed;
+        if (*smoothed - target).abs() <= 1e-5 {
+            *smoothed = target;
+        }
+        frame[0] *= *smoothed;
+        frame[1] *= *smoothed;
     }
 }
 
@@ -679,7 +730,9 @@ fn plc_jitter_margin_subframes(target_fifo: usize, packet_subframes: usize) -> i
 }
 
 /// Fast-forward a post-stall backlog so `sequencer + decoupler` stays within
-/// `target_buf + max_backlog_over_target_subframes(pkt_subframes)`.
+/// `target_buf + max_backlog_over_target_subframes(pkt_subframes)` (with a
+/// `3 sf = 7.5 ms` overshoot hysteresis before trimming and a `>= 4 sf = 10 ms`
+/// minimum forward skip so minor jitter bumps are absorbed without micro-skips).
 ///
 /// Only the sequencer portion can be shortened (the decoupler is already
 /// feeding the DAC), so `keep` is computed from the space left under the cap.
@@ -698,7 +751,7 @@ fn trim_post_stall_backlog_with_hal(
     let max_over = max_backlog_over_target_subframes(pkt_subframes)
         .max(hal_burst_sf + (pkt_subframes.max(1) as f32) + 1.0);
     let combined = *net_subframes + fifo_subframes;
-    if combined <= target_buf + max_over {
+    if combined <= target_buf + max_over + 3.0 {
         return false;
     }
 
@@ -707,10 +760,7 @@ fn trim_post_stall_backlog_with_hal(
         .min(*net_subframes);
     let keep = max_net.floor() as u16;
     let new_next = latest_rx_seq.wrapping_add(1).wrapping_sub(keep);
-    // Never move the playhead backwards. With the invariants above this is
-    // already guaranteed, but the FIFO estimate is fractional and a defensive
-    // check is cheaper than replaying audio.
-    if (new_next.wrapping_sub(*next_play_seq) as i16) <= 0 {
+    if (new_next.wrapping_sub(*next_play_seq) as i16) < 4 {
         return false;
     }
     *next_play_seq = new_next;
@@ -1813,6 +1863,261 @@ fn aaudio_latency_tuner_growth(
     }
 }
 
+/// Minimum XRun-free cooldown before `AAudioOutputGuard::tune_buffer_on_xrun`
+/// steps a previously grown low-latency buffer back down by one burst.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const AAUDIO_SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Pure decision core for conservative AAudio `LatencyTuner` shrink-back.
+///
+/// When a low-latency stream (`!normal_mixer`) previously grew above
+/// `initial_buf_frames` due to transient XRuns and has stayed XRun-free
+/// (`xruns == last_xrun_count`) for at least 60 seconds, step the buffer down
+/// by one burst, never below `initial_buf_frames`.
+#[inline]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn aaudio_shrink_target_frames(
+    xruns: u32,
+    last_xrun_count: u32,
+    normal_mixer: bool,
+    burst_frames: i32,
+    current_buf_frames: i32,
+    initial_buf_frames: i32,
+    elapsed_since_last_xrun: Duration,
+) -> Option<(i32, i32)> {
+    if xruns != last_xrun_count
+        || normal_mixer
+        || burst_frames <= 0
+        || current_buf_frames <= initial_buf_frames
+        || elapsed_since_last_xrun < AAUDIO_SHRINK_COOLDOWN
+    {
+        return None;
+    }
+    let target = (current_buf_frames - burst_frames).max(initial_buf_frames);
+    if target < current_buf_frames {
+        Some((current_buf_frames, target))
+    } else {
+        None
+    }
+}
+
+/// Default capacity of [`PacketTraceRing`] (~20-30 s of 10-15 ms packets).
+pub const PACKET_TRACE_CAPACITY: usize = 2048;
+
+/// One packet-arrival observation recorded on the RX hot path for offline
+/// replay via `sim_probe --trace-in`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PacketTraceEntry {
+    pub seq: u16,
+    pub send_ms: f64,
+    pub arrival_ms: f64,
+    pub lost: bool,
+    pub subframes: u8,
+    pub codec_mode: CodecMode,
+}
+
+impl Default for PacketTraceEntry {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            send_ms: 0.0,
+            arrival_ms: 0.0,
+            lost: false,
+            subframes: 0,
+            codec_mode: CodecMode::StudioLosslessLpc,
+        }
+    }
+}
+
+#[inline]
+fn trace_codec_mode_str(mode: CodecMode) -> &'static str {
+    match mode {
+        CodecMode::StudioLosslessLpc => "lossless_16",
+        CodecMode::RawPcm16 => "raw_pcm16",
+        CodecMode::CompressedLowDelay | CodecMode::OpusRld => "opus_160k",
+        CodecMode::SilenceHeartbeat => "silence_heartbeat",
+    }
+}
+
+/// Bounded fixed-capacity ring buffer recording packet arrival timings with
+/// zero heap allocations on the real-time packet hot path.
+pub struct PacketTraceRing {
+    entries: Vec<PacketTraceEntry>,
+    write_idx: usize,
+    len: usize,
+}
+
+impl Default for PacketTraceRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PacketTraceRing {
+    /// Allocate a fixed-capacity ring of [`PACKET_TRACE_CAPACITY`] slots.
+    pub fn new() -> Self {
+        Self::with_capacity(PACKET_TRACE_CAPACITY)
+    }
+
+    /// Allocate a fixed-capacity ring with `capacity` slots (clamped to >= 1).
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            entries: vec![PacketTraceEntry::default(); cap],
+            write_idx: 0,
+            len: 0,
+        }
+    }
+
+    /// Push a single packet arrival entry into the ring without allocating.
+    #[inline]
+    pub fn push(&mut self, entry: PacketTraceEntry) {
+        let cap = self.entries.len();
+        self.entries[self.write_idx] = entry;
+        self.write_idx = (self.write_idx + 1) % cap;
+        if self.len < cap {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Iterate recorded entries in chronological (oldest-to-newest) order.
+    pub fn iter(&self) -> impl Iterator<Item = &PacketTraceEntry> {
+        let cap = self.entries.len();
+        let (first, second) = if self.len < cap {
+            (&self.entries[..self.len], &self.entries[0..0])
+        } else {
+            (&self.entries[self.write_idx..], &self.entries[..self.write_idx])
+        };
+        first.iter().chain(second.iter())
+    }
+
+    /// Export all recorded entries in the exact CSV format expected by
+    /// `sim_probe --trace-in`.
+    pub fn export_csv(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(64 + self.len * 48);
+        out.push_str("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n");
+        for e in self.iter() {
+            let _ = writeln!(
+                out,
+                "{},{:.3},{:.3},{},{},{}",
+                e.seq,
+                e.send_ms,
+                e.arrival_ms,
+                u8::from(e.lost),
+                e.subframes,
+                trace_codec_mode_str(e.codec_mode),
+            );
+        }
+        out
+    }
+}
+
+/// Monotonic live RX packet-trace tracker that synthesizes `lost: true` gap
+/// rows without moving the highest-seen sequence backward on out-of-order
+/// arrivals and without stepping gaps by the new packet's subframe count.
+#[derive(Default)]
+struct LivePacketTraceTracker {
+    highest_seq: Option<u16>,
+    highest_subframes: u8,
+    highest_unwrapped: i64,
+}
+
+impl LivePacketTraceTracker {
+    #[inline]
+    fn reset_sequence_epoch(&mut self) {
+        self.highest_seq = None;
+        self.highest_subframes = 0;
+    }
+
+    fn record_packet(
+        &mut self,
+        ring: Option<&mut PacketTraceRing>,
+        base_seq: u16,
+        subframes: u8,
+        codec_mode: CodecMode,
+        arrival_ms: f64,
+    ) {
+        let step_sf = subframes.max(1);
+        let Some(high_seq) = self.highest_seq else {
+            self.highest_seq = Some(base_seq);
+            self.highest_subframes = if codec_mode == CodecMode::SilenceHeartbeat {
+                0
+            } else {
+                step_sf
+            };
+            if let Some(ring) = ring {
+                ring.push(PacketTraceEntry {
+                    seq: base_seq,
+                    send_ms: (self.highest_unwrapped.max(0) as f64) * 2.5,
+                    arrival_ms,
+                    lost: false,
+                    subframes,
+                    codec_mode,
+                });
+            }
+            return;
+        };
+
+        let delta = base_seq.wrapping_sub(high_seq) as i16 as i64;
+        let pkt_unwrapped = self.highest_unwrapped.saturating_add(delta).max(0);
+        let prev_unwrapped = self.highest_unwrapped;
+        let prev_step = self.highest_subframes as i64;
+
+        if let Some(ring) = ring {
+            if codec_mode != CodecMode::SilenceHeartbeat && delta > prev_step && delta <= 64 {
+                let mut off = prev_step;
+                while off < delta {
+                    let chunk_sf = ((delta - off).min(step_sf as i64)).max(1) as u8;
+                    let lost_seq = high_seq.wrapping_add(off as u16);
+                    ring.push(PacketTraceEntry {
+                        seq: lost_seq,
+                        send_ms: ((prev_unwrapped + off).max(0) as f64) * 2.5,
+                        arrival_ms,
+                        lost: true,
+                        subframes: chunk_sf,
+                        codec_mode,
+                    });
+                    off += chunk_sf as i64;
+                }
+            }
+            ring.push(PacketTraceEntry {
+                seq: base_seq,
+                send_ms: (pkt_unwrapped as f64) * 2.5,
+                arrival_ms,
+                lost: false,
+                subframes,
+                codec_mode,
+            });
+        }
+
+        if delta > 0 {
+            self.highest_seq = Some(base_seq);
+            self.highest_subframes = if codec_mode == CodecMode::SilenceHeartbeat {
+                0
+            } else {
+                step_sf
+            };
+            self.highest_unwrapped = pkt_unwrapped;
+        }
+    }
+}
+
 /// Pure decision helper for soft AAudio output reopens (Bluetooth route flips
 /// and one-shot Exclusive MMAP reclaim after `AUDIOFOCUS_GAIN`).
 ///
@@ -2421,6 +2726,7 @@ pub struct ClientEngine {
     session_key: Arc<Mutex<Option<SessionKey>>>,
     /// Bumped on every key swap so the RX loop knows to refresh its cache.
     key_version: Arc<AtomicU64>,
+    packet_trace: Arc<Mutex<PacketTraceRing>>,
     adb_bridge: Option<AdbTcpClientBridge>,
     rx_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -2469,7 +2775,11 @@ impl ClientEngine {
             auth_failures: AtomicU64::new(0),
             clock_drift_ppm: AtomicI32::new(0),
             rt_thread_tid: AtomicI32::new(0),
-            preamp_gain_db_tenths: AtomicI32::new((config.preamp_gain_db * 10.0) as i32),
+            preamp_gain_db_tenths: AtomicI32::new(if config.preamp_gain_db.is_finite() {
+                (config.preamp_gain_db.clamp(-60.0, 24.0) * 10.0).round() as i32
+            } else {
+                0
+            }),
             eq_bass_db_tenths: AtomicI32::new(options.eq_bass_db_tenths),
             eq_presence_db_tenths: AtomicI32::new(options.eq_presence_db_tenths),
             eq_treble_db_tenths: AtomicI32::new(options.eq_treble_db_tenths),
@@ -2555,6 +2865,8 @@ impl ClientEngine {
         let telemetry_clone = Arc::clone(&telemetry);
         let key_clone = Arc::clone(&session_key);
         let key_version_clone = Arc::clone(&key_version);
+        let packet_trace = Arc::new(Mutex::new(PacketTraceRing::new()));
+        let packet_trace_clone = Arc::clone(&packet_trace);
 
         let rx_handle = std::thread::Builder::new()
             .name("as-ultra-client-rx".into())
@@ -2586,6 +2898,7 @@ impl ClientEngine {
                     telemetry_clone,
                     key_clone,
                     key_version_clone,
+                    packet_trace_clone,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -2608,6 +2921,7 @@ impl ClientEngine {
             telemetry,
             session_key,
             key_version,
+            packet_trace,
             adb_bridge,
             rx_handle: Some(rx_handle),
         })
@@ -2622,12 +2936,26 @@ impl ClientEngine {
     /// real-time path. A pre-derived key (e.g. from a QR token) is passed here
     /// so both engines converge on the exact same 32-byte key + salt.
     pub fn set_session_key(&self, key: Option<SessionKey>) {
-        *self
+        let mut guard = self
             .session_key
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = key;
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut old) = *guard {
+            old.zeroize();
+        }
+        *guard = key;
+        drop(guard);
         self.key_version.fetch_add(1, Ordering::Release);
         self.telemetry.auth_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Export the rolling packet-arrival trace ring in `sim_probe --trace-in`
+    /// CSV format (`seq,send_ms,arrival_ms,lost,subframes,codec_mode`).
+    pub fn export_trace_csv(&self) -> String {
+        self.packet_trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .export_csv()
     }
 
     pub fn stop(&mut self) {
@@ -2833,7 +3161,7 @@ impl ClientEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn realtime_rx_and_dsp_loop(
-        socket: UdpSocket,
+        mut socket: UdpSocket,
         config: ClientConfig,
         effective_server_addr: SocketAddr,
         burst_fifo: Arc<BurstDecouplerRing>,
@@ -2843,6 +3171,7 @@ impl ClientEngine {
         telemetry: Arc<ClientTelemetry>,
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
+        packet_trace: Arc<Mutex<PacketTraceRing>>,
     ) {
         let mut sequencer = ZeroJitterSequencer::new();
         let mut resampler = ClockDriftResampler::new();
@@ -2877,6 +3206,8 @@ impl ClientEngine {
         // time so codec-switch declick fires on the EXACT transition frame
         // (not 15-40 ms early at UDP arrival time).
         let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let trace_epoch = Instant::now();
+        let mut trace_tracker = LivePacketTraceTracker::default();
         let mut last_audio_codec_mode: Option<CodecMode> = None;
         let mut last_played_codec_mode: Option<CodecMode> = None;
         let mut last_observed_ring_underruns: u32 = 0;
@@ -2911,6 +3242,8 @@ impl ClientEngine {
         let mut last_feedback = Instant::now();
         let mut last_packet_instant = Instant::now();
         let mut last_audio_rx_instant: Option<Instant> = None;
+        let mut consecutive_send_route_errors: u32 = 0;
+        let mut last_socket_rebind: Option<Instant> = None;
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
@@ -3002,6 +3335,9 @@ impl ClientEngine {
             let current_key_version = key_version.load(Ordering::Acquire);
             if current_key_version != cached_key_version {
                 cached_key_version = current_key_version;
+                if let Some(ref mut old_key) = active_key {
+                    old_key.zeroize();
+                }
                 active_key = *session_key
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -3271,10 +3607,16 @@ impl ClientEngine {
                 last_gaming_feedback = Instant::now();
             }
 
-            // While connecting (0 packets received), retry handshake/feedback
-            // every 150 ms so even slow or lossy networks lock on promptly;
-            // once streaming, keep the steady 500 ms feedback cadence.
-            let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0 {
+            // While connecting (0 packets received) or recovering from a
+            // prolonged non-DTX silence blackout (>= 3 s), retry
+            // handshake/feedback every 150 ms so Wi-Fi roams and host wakes
+            // lock on promptly; once streaming, keep the steady 500 ms cadence.
+            let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
+            let silence_blackout_now =
+                !dtx_silent_now && last_packet_instant.elapsed() >= Duration::from_secs(3);
+            let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
+                || silence_blackout_now
+            {
                 Duration::from_millis(150)
             } else {
                 Duration::from_millis(500)
@@ -3310,9 +3652,11 @@ impl ClientEngine {
                     // keeping up. Holding for 8 s after elevated loss removes
                     // periodic sawtooth underrun crackles on fluctuating Wi-Fi.
                     let now_fb = Instant::now();
+                    let dtx_or_unready =
+                        !prebuffer_ready || telemetry.server_dtx_silent.load(Ordering::Relaxed);
                     if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
                         cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
-                    } else if now_fb >= cushion_hold_until {
+                    } else if !dtx_or_unready && now_fb >= cushion_hold_until {
                         adaptive_wifi_subframes = decay_adaptive_cushion_for_link(
                             adaptive_wifi_subframes,
                             initial_wifi_floor,
@@ -3377,7 +3721,55 @@ impl ClientEngine {
                 let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
-                let _ = socket.send_to(&fb_bytes, config.server_addr);
+                match socket.send_to(&fb_bytes, config.server_addr) {
+                    Ok(_) => {
+                        consecutive_send_route_errors = 0;
+                    }
+                    Err(ref e) if is_udp_route_error(e) => {
+                        consecutive_send_route_errors =
+                            consecutive_send_route_errors.saturating_add(1);
+                    }
+                    Err(_) => {}
+                }
+
+                let route_error_triggered = consecutive_send_route_errors >= 2;
+                let rebind_due = (route_error_triggered || silence_blackout_now)
+                    && !usb_link
+                    && !effective_server_addr.ip().is_loopback()
+                    && last_socket_rebind
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(true);
+                if rebind_due {
+                    last_socket_rebind = Some(Instant::now());
+                    match rebind_client_udp_socket(config.server_addr) {
+                        Ok(new_socket) => {
+                            socket = new_socket;
+                            consecutive_send_route_errors = 0;
+                            if active_key.is_none() {
+                                let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
+                            }
+                            let _ = socket.send_to(&fb_bytes, config.server_addr);
+                            audioshare_protocol::diagnostics::warn(
+                                "client-rx",
+                                format!(
+                                    "rebound UDP socket after {} (dst={})",
+                                    if route_error_triggered {
+                                        "route error"
+                                    } else {
+                                        "3s silence blackout"
+                                    },
+                                    config.server_addr
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            audioshare_protocol::diagnostics::warn(
+                                "client-rx",
+                                format!("UDP socket rebind failed: {}", e),
+                            );
+                        }
+                    }
+                }
             }
 
             // The socket is permanently non-blocking. When the sequencer
@@ -3389,14 +3781,15 @@ impl ClientEngine {
             let min_refill_free_now = resampler.subframes_to_samples(1) + 32;
             let next_idx_now = (next_play_seq as usize) & (RING_SLOTS - 1);
             let opus_ready_now = opus_ring[next_idx_now].seq == Some(next_play_seq);
-            let has_primary_now = sequencer.has_primary(next_play_seq)
-                || (opus_ready_now && !opus_ring[next_idx_now].from_red);
+            let has_primary_now = sequencer.has_primary(next_play_seq) || opus_ready_now;
             // Drive the non-blocking poll from the EXACT same predicate the
             // refill loop uses to decide whether it can make progress. If the
             // loop will immediately `break` (slot lacks a primary with real
             // audio still queued), blocking is correct and spinning is not.
             let slot_missing_now = sequencer.is_slot_missing(next_play_seq) && !opus_ready_now;
             let missing_delta_now = latest_rx_seq.wrapping_sub(next_play_seq) as i16;
+            let in_flight_wait_now =
+                in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
             let plc_pace_ok = last_plc_emit
                 .map(|t| t.elapsed() >= Duration::from_micros(2_500))
@@ -3406,7 +3799,7 @@ impl ClientEngine {
                 fifo_avail_now,
                 last_plc_watermark,
                 missing_delta_now,
-                in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes),
+                in_flight_wait_now,
             ) && (!live_edge_miss_now || plc_pace_ok);
             let refill_poll = stream_initialized
                 && prebuffer_ready
@@ -3421,6 +3814,16 @@ impl ClientEngine {
             // fall back to a 1 ms sleep; the socket stays non-blocking either
             // way, so a spurious wake never stalls the decoupler.
             if !refill_poll {
+                // During DTX silence or pre-stream standby, wait up to 10 ms in
+                // poll() (wakes immediately on POLLIN when the first audio
+                // packet arrives) to cut idle mobile wakeups from 1000 Hz to 100 Hz.
+                let poll_timeout_ms: i32 = if !stream_initialized
+                    || telemetry.server_dtx_silent.load(Ordering::Relaxed)
+                {
+                    10
+                } else {
+                    1
+                };
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     let mut pfd = libc::pollfd {
@@ -3429,11 +3832,12 @@ impl ClientEngine {
                         revents: 0,
                     };
                     unsafe {
-                        let _ = libc::poll(&mut pfd, 1, 1);
+                        let _ = libc::poll(&mut pfd, 1, poll_timeout_ms);
                     }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 {
+                    let _ = poll_timeout_ms;
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -3461,6 +3865,7 @@ impl ClientEngine {
             adaptive_wifi_subframes = adaptive_wifi_subframes.min(adaptive_ceiling);
 
             let mut packets_drained = 0u8;
+            let mut raw_rx_drained = 0u16;
             // Only the first audio packet of a drain pass feeds the RFC 3550
             // jitter estimator. A second packet read from the kernel queue a
             // few microseconds later would compare its ~5 µs receive gap
@@ -3474,7 +3879,11 @@ impl ClientEngine {
             let mut batch_min_seq: u16 = 0;
             let mut batch_max_end_seq: u16 = 0;
 
-            while let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) {
+            while raw_rx_drained < 256 {
+                let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) else {
+                    break;
+                };
+                raw_rx_drained += 1;
                 // Accept audio only from the effective server. In ADB USB mode
                 // that is the bridge's loopback UDP endpoint, not the raw
                 // `config.server_addr`; filtering against the latter would drop
@@ -3494,7 +3903,18 @@ impl ClientEngine {
                 match ParsedPacket::parse_and_decrypt(&mut recv_buf[..len], active_key.as_ref()) {
                     Ok(parsed) => {
                         last_packet_instant = Instant::now();
+                        consecutive_send_route_errors = 0;
                         let base_seq = parsed.header.sequence;
+                        let arrival_ms_now = trace_epoch.elapsed().as_secs_f64() * 1000.0;
+                        let mut trace_guard = packet_trace.try_lock().ok();
+                        trace_tracker.record_packet(
+                            trace_guard.as_deref_mut(),
+                            base_seq,
+                            parsed.header.subframe_count,
+                            parsed.header.mode,
+                            arrival_ms_now,
+                        );
+                        drop(trace_guard);
 
                         telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
                         telemetry
@@ -3525,6 +3945,12 @@ impl ClientEngine {
                         // so a long silence cannot leave `latest_rx_seq`
                         // behind the 16-bit wrap point.
                         if parsed.header.mode == CodecMode::SilenceHeartbeat {
+                            if stream_initialized
+                                && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
+                                && (base_seq.wrapping_sub(latest_rx_seq) as i16) < 0
+                            {
+                                continue;
+                            }
                             telemetry.server_dtx_silent.store(true, Ordering::Relaxed);
                             last_audio_rx_instant = None;
                             batch_was_dtx = true;
@@ -3555,6 +3981,7 @@ impl ClientEngine {
                             consecutive_fec_heals = 0;
                             last_played_codec_mode = None;
                             clock_anchor.reset();
+                            trace_tracker.reset_sequence_epoch();
                             slot_codec_mode.fill(None);
                             for slot in &mut opus_ring {
                                 slot.seq = None;
@@ -3667,6 +4094,9 @@ impl ClientEngine {
                             }
                             batch_packets = 0;
                             sequencer.reset();
+                            if !was_dtx || burst_fifo.available_samples() > 0 {
+                                burst_fifo.request_clear();
+                            }
                             next_play_seq = base_seq;
                             latest_rx_seq = base_seq;
                             prebuffer_ready = false;
@@ -3679,8 +4109,15 @@ impl ClientEngine {
                             last_audio_rx_instant = None;
                             opus_decoder = None;
                             last_played_codec_mode = None;
-                            resampler.reset_clock_controller();
+                            if was_dtx {
+                                resampler.reset_clock_window();
+                                resampler.reset_filter_state();
+                            } else {
+                                resampler.reset_clock_controller();
+                                resampler.reset_filter_state();
+                            }
                             clock_anchor.reset();
+                            trace_tracker.reset_sequence_epoch();
                             slot_codec_mode.fill(None);
                             for slot in &mut opus_ring {
                                 slot.seq = None;
@@ -4429,18 +4866,20 @@ impl ClientEngine {
                     >= one_subframe_samples + 32
             {
                 // If the slot at `next_play_seq` has no primary yet (empty OR
-                // currently only healed by lossy FEC / Opus RED), wait while
-                // the FIFO has at least `plc_emergency_watermark` of real audio
-                // and `missing_delta < in_flight_wait`. At the live edge
+                // currently only healed by lossy ADPCM FEC; bit-exact Opus RED
+                // sets `has_primary_slot`), wait while the FIFO has at least
+                // `plc_emergency_watermark` of real audio and
+                // `missing_delta < in_flight_wait`. At the live edge
                 // (`missing_delta < 0`), hold and pace concealment at 1.0x DAC
                 // speed; for known past gaps (`missing_delta >= 0`), conceal
                 // immediately without wall-clock sleep so real packets behind
                 // the hole refill the decoupler right away.
                 let missing_delta = latest_rx_seq.wrapping_sub(next_play_seq) as i16;
+                let in_flight_wait =
+                    in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
                 let opus_slot_idx = (next_play_seq as usize) & (RING_SLOTS - 1);
                 let has_opus_slot = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
-                let has_primary_slot = sequencer.has_primary(next_play_seq)
-                    || (has_opus_slot && !opus_ring[opus_slot_idx].from_red);
+                let has_primary_slot = sequencer.has_primary(next_play_seq) || has_opus_slot;
                 let slot_missing = sequencer.is_slot_missing(next_play_seq) && !has_opus_slot;
                 let live_edge_miss = slot_missing && missing_delta < 0;
                 // A concealed live-edge subframe buys exactly one 2.5 ms DAC
@@ -4457,7 +4896,7 @@ impl ClientEngine {
                     burst_fifo.available_samples(),
                     plc_emergency_watermark,
                     missing_delta,
-                    in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes),
+                    in_flight_wait,
                 ) {
                     // Wait for the in-flight primary packet before triggering
                     // WSOLA PLC or consuming lossy FEC/RED.
@@ -4548,7 +4987,11 @@ impl ClientEngine {
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
                         consecutive_empty_ticks = 0;
-                        last_plc_emit = None;
+                        last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         if played_from_red {
                             // Exact Opus RED recovery is FEC, not a newly
                             // received primary. Only extend `cushion_hold_until`
@@ -4584,7 +5027,11 @@ impl ClientEngine {
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
                         consecutive_empty_ticks = 0;
-                        last_plc_emit = None;
+                        last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         window.record_fec();
                         consecutive_fec_heals = consecutive_fec_heals.saturating_add(1);
                         let elevated_loss =
@@ -4601,9 +5048,8 @@ impl ClientEngine {
                         telemetry.fec_healed_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     STATUS_EMPTY => {
-                        // Advance past a real packet-loss hole (`latest >= next`),
-                        // and hold at the live edge so arriving packets are not
-                        // discarded as `late_subframes_dropped`.
+                        // Advance past a real packet-loss hole (`latest >= next`)
+                        // and hold at the live edge.
                         if should_advance_client_playhead(
                             STATUS_EMPTY,
                             latest_rx_seq,
@@ -4695,6 +5141,7 @@ impl ClientEngine {
                             last_audio_rx_instant = None;
                             last_played_codec_mode = None;
                             consecutive_empty_ticks = 0;
+                            trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,
                                 &mut sequencer,
@@ -5434,17 +5881,30 @@ mod tests {
         assert_eq!(net_subframes, 4.0);
         assert_eq!(net_subframes + 6.0, 10.0); // <= target_buf + 6
 
-        // Never rewind, even if the FIFO estimate alone exceeds the cap.
+        // Hysteresis: sub-4-sf overshoot (<= target + max_over + 3.0) or < 4 sf skip is absorbed.
+        let mut next_play = 98u16;
+        let mut net_subframes = 9.0f32;
+        assert!(!trim_post_stall_backlog(100, &mut next_play, &mut net_subframes, 6.0, 6.0, 2));
+        assert_eq!(next_play, 98);
+        assert_eq!(net_subframes, 9.0);
+
+        // Never rewind, even if the FIFO estimate alone exceeds the cap (both <4 skip ignored and >=4 skip forward-only).
         let mut next_play = 99u16;
         let mut net_subframes = 2.0f32;
-        trim_post_stall_backlog(100, &mut next_play, &mut net_subframes, 20.0, 6.0, 2);
+        assert!(!trim_post_stall_backlog(100, &mut next_play, &mut net_subframes, 20.0, 6.0, 2));
+        assert_eq!(next_play, 99);
+        assert_eq!(net_subframes, 2.0);
+
+        let mut next_play = 95u16;
+        let mut net_subframes = 6.0f32;
+        assert!(trim_post_stall_backlog(100, &mut next_play, &mut net_subframes, 20.0, 6.0, 2));
         assert_eq!(next_play, 101);
         assert_eq!(net_subframes, 0.0);
 
-        // Sequence wrap-around keeps the same forward-only invariant.
-        let mut next_play = 65533u16;
-        let mut net_subframes = 7.0f32;
-        trim_post_stall_backlog(3, &mut next_play, &mut net_subframes, 6.0, 6.0, 2);
+        // Sequence wrap-around keeps the same forward-only invariant (>= 4 sf skip).
+        let mut next_play = 65530u16;
+        let mut net_subframes = 10.0f32;
+        assert!(trim_post_stall_backlog(3, &mut next_play, &mut net_subframes, 6.0, 6.0, 2));
         assert_eq!(net_subframes, 6.0);
         assert_eq!(next_play, 65534);
     }
@@ -5976,6 +6436,145 @@ mod tests {
             None
         );
         assert_eq!(last, 5);
+    }
+
+    #[test]
+    fn test_aaudio_shrink_target_frames() {
+        // Below 60 s cooldown: must not shrink.
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(59)),
+            None
+        );
+        // At 60 s XRun-free cooldown: step down by 1 burst.
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(60)),
+            Some((768, 576))
+        );
+        // Second step down reaches initial_buf_frames floor.
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 192, 576, 384, Duration::from_secs(60)),
+            Some((576, 384))
+        );
+        // Never shrink below initial_buf_frames.
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 192, 384, 384, Duration::from_secs(120)),
+            None
+        );
+        // Clamps partial burst step cleanly to initial_buf_frames.
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 192, 480, 384, Duration::from_secs(60)),
+            Some((480, 384))
+        );
+        // Fresh XRun (xruns != last_xrun_count) or normal_mixer blocks shrink.
+        assert_eq!(
+            aaudio_shrink_target_frames(3, 2, false, 192, 768, 384, Duration::from_secs(120)),
+            None
+        );
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, true, 192, 768, 384, Duration::from_secs(120)),
+            None
+        );
+        assert_eq!(
+            aaudio_shrink_target_frames(2, 2, false, 0, 768, 384, Duration::from_secs(120)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_packet_trace_ring_wrap_around_and_csv() {
+        let mut ring = PacketTraceRing::with_capacity(4);
+        assert!(ring.is_empty());
+        let ptr_before = ring.entries.as_ptr();
+        let cap_before = ring.entries.capacity();
+
+        let modes = [
+            CodecMode::StudioLosslessLpc,
+            CodecMode::RawPcm16,
+            CodecMode::CompressedLowDelay,
+            CodecMode::OpusRld,
+            CodecMode::SilenceHeartbeat,
+            CodecMode::StudioLosslessLpc,
+        ];
+        for (i, &mode) in modes.iter().enumerate() {
+            ring.push(PacketTraceEntry {
+                seq: 100 + i as u16,
+                send_ms: (i as f64) * 10.0,
+                arrival_ms: (i as f64) * 10.0 + 3.25,
+                lost: i == 4,
+                subframes: if mode == CodecMode::SilenceHeartbeat { 0 } else { 4 },
+                codec_mode: mode,
+            });
+        }
+
+        // Fixed buffer pointer & capacity prove zero reallocations on push.
+        assert_eq!(ring.entries.as_ptr(), ptr_before);
+        assert_eq!(ring.entries.capacity(), cap_before);
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.capacity(), 4);
+
+        let seqs: Vec<u16> = ring.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![102, 103, 104, 105]);
+
+        let csv = ring.export_csv();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "seq,send_ms,arrival_ms,lost,subframes,codec_mode");
+        assert_eq!(lines[1], "102,20.000,23.250,0,4,opus_160k");
+        assert_eq!(lines[2], "103,30.000,33.250,0,4,opus_160k");
+        assert_eq!(lines[3], "104,40.000,43.250,1,0,silence_heartbeat");
+        assert_eq!(lines[4], "105,50.000,53.250,0,4,lossless_16");
+    }
+
+    #[test]
+    fn test_live_packet_trace_tracker_reordering_and_size_switch() {
+        let mut ring = PacketTraceRing::with_capacity(32);
+        let mut tracker = LivePacketTraceTracker::default();
+
+        // In-order 4-sf packet 100, then reordered 108 (missing 104), then delayed 104, then 112.
+        tracker.record_packet(Some(&mut ring), 100, 4, CodecMode::OpusRld, 1.0);
+        tracker.record_packet(Some(&mut ring), 108, 4, CodecMode::OpusRld, 2.0);
+        tracker.record_packet(Some(&mut ring), 104, 4, CodecMode::OpusRld, 3.0);
+        tracker.record_packet(Some(&mut ring), 112, 4, CodecMode::OpusRld, 4.0);
+
+        let entries: Vec<PacketTraceEntry> = ring.iter().copied().collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.seq, e.lost, e.subframes))
+                .collect::<Vec<_>>(),
+            vec![
+                (100, false, 4),
+                (104, true, 4),
+                (108, false, 4),
+                (104, false, 4),
+                (112, false, 4),
+            ],
+            "out-of-order packet 104 must not false-mark 108 as lost when 112 arrives"
+        );
+
+        // Packet-size switch (4 sf -> 2 sf) across a gap: 112 (4 sf) covers 112..=115,
+        // so 118 (2 sf) starts gap synthesis at 116 (NOT 114).
+        let mut ring2 = PacketTraceRing::with_capacity(16);
+        let mut tracker2 = LivePacketTraceTracker::default();
+        tracker2.record_packet(Some(&mut ring2), 112, 4, CodecMode::OpusRld, 10.0);
+        tracker2.record_packet(Some(&mut ring2), 118, 2, CodecMode::OpusRld, 12.0);
+        let entries2: Vec<PacketTraceEntry> = ring2.iter().copied().collect();
+        assert_eq!(
+            entries2
+                .iter()
+                .map(|e| (e.seq, e.lost, e.subframes))
+                .collect::<Vec<_>>(),
+            vec![(112, false, 4), (116, true, 2), (118, false, 2)],
+        );
+    }
+
+    #[test]
+    fn test_decay_adaptive_cushion_clean_wifi_uses_faster_step() {
+        let floor = 6.0f32;
+        let clean = decay_adaptive_cushion_for_link(16.0, floor, 0, false);
+        let low_fec = decay_adaptive_cushion_for_link(16.0, floor, 5, false);
+        assert!((clean - 13.0).abs() < 1e-4, "expected 30% clean step to 13.0, got {clean}");
+        assert!((low_fec - 13.8).abs() < 1e-4, "expected 22% low-FEC step to 13.8, got {low_fec}");
     }
 
     #[test]
@@ -7450,6 +8049,17 @@ mod tests {
     }
 
     #[test]
+    fn test_is_udp_route_error_classifies_roam_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_udp_route_error(&Error::from(ErrorKind::HostUnreachable)));
+        assert!(is_udp_route_error(&Error::from(ErrorKind::NetworkUnreachable)));
+        assert!(is_udp_route_error(&Error::from(ErrorKind::ConnectionRefused)));
+        assert!(is_udp_route_error(&Error::from(ErrorKind::NetworkDown)));
+        assert!(!is_udp_route_error(&Error::from(ErrorKind::WouldBlock)));
+        assert!(!is_udp_route_error(&Error::from(ErrorKind::TimedOut)));
+    }
+
+    #[test]
     fn test_live_edge_plc_holds_playhead_so_resuming_packets_are_not_dropped() {
         // Live-edge hold: `latest_rx_seq < next_play_seq` holds playhead so
         // delayed packets are never discarded as `late_subframes_dropped`.
@@ -7591,11 +8201,12 @@ mod tests {
 
     #[test]
     fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
-        // 1. Reorder wait scales with adaptive cushion up to 22 sf while
+        // 1. Reorder wait scales with adaptive cushion up to 76 sf while
         // respecting pkt-based floor.
         assert_eq!(in_flight_wait_for_cushion(2, 8.0), 4);
         assert_eq!(in_flight_wait_for_cushion(4, 16.0), 12);
-        assert_eq!(in_flight_wait_for_cushion(2, 40.0), 22);
+        assert_eq!(in_flight_wait_for_cushion(2, 40.0), 36);
+        assert_eq!(in_flight_wait_for_cushion(2, 100.0), 76);
         assert_eq!(in_flight_wait_for_cushion(4, 2.0), in_flight_wait_subframes(4));
 
         // 2. ClockSetpointAnchor: 24-tick warmup + 200-tick calibration, ignores
@@ -7742,7 +8353,7 @@ mod tests {
         ));
         assert_eq!(next_play, 100);
 
-        let mut net_excess = 12.0f32;
+        let mut net_excess = 16.0f32;
         assert!(trim_post_stall_backlog_with_hal(
             115,
             &mut next_play,
@@ -8073,7 +8684,13 @@ pub mod android_aaudio {
         /// Last HAL XRun count observed by the tuner. Advanced on every poll so
         /// one counter jump cannot re-trigger growth on subsequent polls.
         last_xrun_count: u32,
-        /// Buffer size AAudio actually granted at open (and after each growth).
+        /// Timestamp of the last observed XRun (or stream open / last shrink)
+        /// enforcing the 60 s XRun-free cooldown before stepping down.
+        last_xrun_at: Instant,
+        /// Initial buffer size AAudio granted at open; shrink-back never goes
+        /// below this floor.
+        initial_buf_frames: i32,
+        /// Buffer size AAudio actually granted at open (and after each growth/shrink).
         current_buf_frames: i32,
         /// HAL burst used to size the initial buffer and to step the tuner.
         burst_frames: i32,
@@ -8146,22 +8763,51 @@ pub mod android_aaudio {
                 return None;
             }
             let xruns = self.xrun_count();
-            let (prev, target) = aaudio_latency_tuner_growth(
+            if xruns > self.last_xrun_count {
+                self.last_xrun_at = Instant::now();
+            }
+            if let Some((prev, target)) = aaudio_latency_tuner_growth(
                 xruns,
                 &mut self.last_xrun_count,
                 self.normal_mixer,
                 self.burst_frames,
                 self.current_buf_frames,
                 self.max_auto_buf_frames,
-            )?;
-            let granted = unsafe { AAudioStream_setBufferSizeInFrames(self.stream, target) };
-            if granted > prev {
-                self.current_buf_frames = granted;
-                audioshare_protocol::diagnostics::info(
-                    "aaudio",
-                    format!("LatencyTuner grew buffer {prev} -> {granted} frames (xruns={xruns})"),
-                );
-                return Some((prev, granted, xruns));
+            ) {
+                let granted = unsafe { AAudioStream_setBufferSizeInFrames(self.stream, target) };
+                if granted > prev {
+                    self.current_buf_frames = granted;
+                    audioshare_protocol::diagnostics::info(
+                        "aaudio",
+                        format!(
+                            "LatencyTuner grew buffer {prev} -> {granted} frames (xruns={xruns})"
+                        ),
+                    );
+                    return Some((prev, granted, xruns));
+                }
+                return None;
+            }
+            if let Some((prev, target)) = aaudio_shrink_target_frames(
+                xruns,
+                self.last_xrun_count,
+                self.normal_mixer,
+                self.burst_frames,
+                self.current_buf_frames,
+                self.initial_buf_frames,
+                self.last_xrun_at.elapsed(),
+            ) {
+                self.last_xrun_at = Instant::now();
+                let granted = unsafe { AAudioStream_setBufferSizeInFrames(self.stream, target) };
+                if granted > 0 && granted < prev {
+                    self.current_buf_frames = granted;
+                    audioshare_protocol::diagnostics::info(
+                        "aaudio",
+                        format!(
+                            "LatencyTuner shrank buffer {prev} -> {granted} frames (xruns={xruns})"
+                        ),
+                    );
+                    return Some((prev, granted, xruns));
+                }
             }
             None
         }
@@ -8451,6 +9097,8 @@ pub mod android_aaudio {
                     actual_sample_rate,
                     frames_per_burst: raw_burst.max(0) as u32,
                     last_xrun_count: initial_xrun_count,
+                    last_xrun_at: Instant::now(),
+                    initial_buf_frames: current_buf_frames,
                     current_buf_frames,
                     burst_frames: raw_burst,
                     max_auto_buf_frames,

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use audioshare_client_engine::{ClientConfig, ClientEngine};
+use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
 use audioshare_host_engine::app_routing::{
     list_active_audio_apps, restore_all_apps_to_default_sink, route_single_app_to_audioshare,
     AudioAppEntry,
@@ -244,6 +244,9 @@ enum BgTaskResult {
         result: Result<String, String>,
     },
     HotspotStop,
+    AudioApps {
+        apps: Vec<AudioAppEntry>,
+    },
 }
 
 struct AudioShareApp {
@@ -269,6 +272,7 @@ struct AudioShareApp {
     bg_task_rx: mpsc::Receiver<BgTaskResult>,
     firewall_task_in_flight: bool,
     hotspot_task_in_flight: bool,
+    audio_apps_task_in_flight: bool,
     #[cfg(target_os = "windows")]
     windows_firewall_ok: bool,
     dark_mode: bool,
@@ -469,6 +473,7 @@ impl AudioShareApp {
             bg_task_rx,
             firewall_task_in_flight: false,
             hotspot_task_in_flight: false,
+            audio_apps_task_in_flight: false,
             #[cfg(target_os = "windows")]
             windows_firewall_ok: true,
             dark_mode: true,
@@ -542,7 +547,14 @@ impl AudioShareApp {
         let mut app = Self::blank();
         app.interfaces = list_valid_host_interfaces();
         app.selected_qr_iface_idx = default_qr_iface_index(&app.interfaces);
-        app.audio_apps = list_active_audio_apps();
+        {
+            app.audio_apps_task_in_flight = true;
+            let tx = app.bg_task_tx.clone();
+            std::thread::spawn(move || {
+                let apps = list_active_audio_apps();
+                let _ = tx.send(BgTaskResult::AudioApps { apps });
+            });
+        }
         app.scanner = Some(DiscoveryScanner::start());
         #[cfg(target_os = "windows")]
         {
@@ -801,6 +813,9 @@ impl AudioShareApp {
                 }
             }
         }
+        if self.pairing_pin.trim().is_empty() {
+            self.enable_pin_encryption = false;
+        }
     }
 
     fn refresh_interfaces_preserving_qr(&mut self) {
@@ -923,24 +938,33 @@ impl AudioShareApp {
         self.drift_history = VecDeque::from(vec![0.0; 120]);
         let cfg = ClientConfig {
             server_addr: addr,
-            target_buffer_subframes: if self.usb_buffer_mode || self.gaming_hard_lock {
-                2.0
-            } else {
-                3.5
-            },
+            target_buffer_subframes: if self.usb_buffer_mode { 2.0 } else { 3.5 },
             preamp_gain_db: self.preamp_gain_db,
             dolby_effects: false,
         };
+        let startup_options = self.build_client_startup_options();
         let pin_opt = effective_client_pin(use_pin, self.enable_pin_encryption, &self.pairing_pin);
-        match ClientEngine::connect_with_pin(cfg, pin_opt) {
+        match ClientEngine::connect_with_options(cfg, pin_opt, 0, startup_options) {
             Ok(engine) => {
-                self.sync_client_dsp_atomics(&engine);
                 self.client_engine = Some(engine);
                 self.client_status_msg = format!("Connected to {} (Zero-Jitter Lock Active)", addr);
             }
             Err(e) => {
                 self.client_status_msg = format!("Connection error: {}", e);
             }
+        }
+    }
+
+    fn build_client_startup_options(&self) -> ClientStartupOptions {
+        ClientStartupOptions {
+            eq_bass_db_tenths: (self.eq_bass_db * 10.0).round() as i32,
+            eq_presence_db_tenths: (self.eq_presence_db * 10.0).round() as i32,
+            eq_treble_db_tenths: (self.eq_treble_db * 10.0).round() as i32,
+            channel_role: self.channel_role as u8,
+            enable_binaural_crossfeed: self.binaural_crossfeed,
+            enable_night_mode: self.night_mode_drc,
+            gaming_mode_hard_lock: self.gaming_hard_lock,
+            ..ClientStartupOptions::default()
         }
     }
 
@@ -1038,6 +1062,20 @@ impl AudioShareApp {
         self.hotspot_status = "Stopping 1-Hop Direct Hotspot…".into();
     }
 
+    fn dispatch_refresh_audio_apps(&mut self, ctx: &egui::Context) {
+        if self.audio_apps_task_in_flight {
+            return;
+        }
+        self.audio_apps_task_in_flight = true;
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let apps = list_active_audio_apps();
+            let _ = tx.send(BgTaskResult::AudioApps { apps });
+            ctx_clone.request_repaint();
+        });
+    }
+
     /// Drain all worker results delivered since the previous frame and turn
     /// them into the same status text / toasts the old synchronous calls set.
     fn drain_bg_tasks(&mut self, ctx: &egui::Context) {
@@ -1082,6 +1120,28 @@ impl AudioShareApp {
                     self.refresh_interfaces_preserving_qr();
                     self.hotspot_status = "Router LAN Mode".into();
                     self.show_toast("1-Hop Direct Hotspot stopped");
+                }
+                BgTaskResult::AudioApps { apps } => {
+                    self.audio_apps_task_in_flight = false;
+                    let prev_selected = self
+                        .selected_app_idx
+                        .and_then(|idx| self.audio_apps.get(idx).map(|a| (a.id, a.pid)));
+                    self.audio_apps = apps;
+                    self.selected_app_idx = prev_selected.and_then(|(id, pid)| {
+                        self.audio_apps
+                            .iter()
+                            .position(|a| a.id == id)
+                            .or_else(|| {
+                                if pid != 0 {
+                                    self.audio_apps.iter().position(|a| a.pid == pid)
+                                } else {
+                                    None
+                                }
+                            })
+                    });
+                    if prev_selected.is_some() && self.selected_app_idx.is_none() {
+                        self.app_route_status = restore_all_apps_to_default_sink();
+                    }
                 }
             }
             // A result may have arrived while the idle Host tab had no
@@ -1193,6 +1253,7 @@ impl eframe::App for AudioShareApp {
         } else if self.toast.is_some()
             || self.firewall_task_in_flight
             || self.hotspot_task_in_flight
+            || self.audio_apps_task_in_flight
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1596,6 +1657,9 @@ impl eframe::App for AudioShareApp {
         if self.pin_dirty {
             self.pairing_pin = self.pairing_pin.trim().to_string();
         }
+        if self.pairing_pin.trim().is_empty() {
+            self.enable_pin_encryption = false;
+        }
         self.save_persistent_config();
         if self.last_applied_bt_delay != 0 {
             // Synchronous reset: a detached thread would be killed by process
@@ -1989,6 +2053,13 @@ impl AudioShareApp {
                             );
                             self.show_toast("Diagnostics copied to clipboard");
                         }
+                        if let Some(ref client) = self.client_engine {
+                            if ui.button("Copy Wi-Fi Trace CSV (sim_probe)").clicked() {
+                                let csv = client.export_trace_csv();
+                                ui.ctx().copy_text(csv);
+                                self.show_toast("Packet trace CSV copied (use with sim_probe --trace-in)");
+                            }
+                        }
                     }
                 });
             });
@@ -2012,10 +2083,11 @@ impl AudioShareApp {
             .map(|h| h.telemetry.host_vu_peak_pct.load(Ordering::Relaxed))
             .unwrap_or(0);
         // Decaying studio peak-hold marker: snap up instantly, fall slowly.
+        let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.25);
         if vu_pct as f32 >= self.vu_peak_hold {
             self.vu_peak_hold = vu_pct as f32;
         } else {
-            self.vu_peak_hold = (self.vu_peak_hold - 1.8).max(0.0);
+            self.vu_peak_hold = (self.vu_peak_hold - 30.0 * dt).max(0.0);
         }
 
         // =========================================================================
@@ -2103,6 +2175,12 @@ impl AudioShareApp {
                 "Routes PC audio exclusively to connected devices and restores speakers on disconnect",
                 &mut self.enable_virtual_speaker,
             ) {
+                #[cfg(target_os = "linux")]
+                if !self.enable_virtual_speaker && self.selected_app_idx.is_some() {
+                    let _ = restore_all_apps_to_default_sink();
+                    self.selected_app_idx = None;
+                    self.app_route_status = "Capturing Full System Audio".into();
+                }
                 if self.host_engine.is_some() {
                     let _ = self.os_guard.take();
                     self.os_guard = Some(VirtualSpeakerAndRadioGuard::acquire(
@@ -2615,26 +2693,19 @@ impl AudioShareApp {
                                 self.selected_app_idx = None;
                                 self.app_route_status = restore_all_apps_to_default_sink();
                             }
-                            if ui.button("Refresh Apps").clicked() {
-                                let prev_selected = self
-                                    .selected_app_idx
-                                    .and_then(|idx| self.audio_apps.get(idx).map(|a| (a.id, a.pid)));
-                                self.audio_apps = list_active_audio_apps();
-                                self.selected_app_idx = prev_selected.and_then(|(id, pid)| {
-                                    self.audio_apps
-                                        .iter()
-                                        .position(|a| a.id == id)
-                                        .or_else(|| {
-                                            if pid != 0 {
-                                                self.audio_apps.iter().position(|a| a.pid == pid)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                });
-                                if prev_selected.is_some() && self.selected_app_idx.is_none() {
-                                    self.app_route_status = restore_all_apps_to_default_sink();
-                                }
+                            let refresh_label = if self.audio_apps_task_in_flight {
+                                "Refreshing…"
+                            } else {
+                                "Refresh Apps"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !self.audio_apps_task_in_flight,
+                                    egui::Button::new(refresh_label),
+                                )
+                                .clicked()
+                            {
+                                self.dispatch_refresh_audio_apps(ui.ctx());
                             }
                         });
                         if !self.audio_apps.is_empty() {
@@ -4020,6 +4091,43 @@ phone_rx_mode=1
             right[1] > 180 && right[2] < 190,
             "right bar must be emerald, got {right:?}"
         );
+    }
+
+    #[test]
+    fn test_parse_config_disables_encryption_when_pin_empty() {
+        let mut app = AudioShareApp::test_instance();
+        app.parse_config_string("enable_pin_encryption=true
+pairing_pin=   
+");
+        assert!(!app.enable_pin_encryption);
+        assert!(app.pairing_pin.is_empty());
+
+        app.parse_config_string("enable_pin_encryption=true
+pairing_pin=482910
+");
+        assert!(app.enable_pin_encryption);
+        assert_eq!(app.pairing_pin, "482910");
+    }
+
+    #[test]
+    fn test_build_client_startup_options_seeds_all_dsp_and_gaming_lock() {
+        let mut app = AudioShareApp::test_instance();
+        app.eq_bass_db = 3.5;
+        app.eq_presence_db = -1.5;
+        app.eq_treble_db = 2.0;
+        app.channel_role = ChannelRole::RightMono;
+        app.binaural_crossfeed = true;
+        app.night_mode_drc = true;
+        app.gaming_hard_lock = true;
+
+        let opts = app.build_client_startup_options();
+        assert_eq!(opts.eq_bass_db_tenths, 35);
+        assert_eq!(opts.eq_presence_db_tenths, -15);
+        assert_eq!(opts.eq_treble_db_tenths, 20);
+        assert_eq!(opts.channel_role, ChannelRole::RightMono as u8);
+        assert!(opts.enable_binaural_crossfeed);
+        assert!(opts.enable_night_mode);
+        assert!(opts.gaming_mode_hard_lock);
     }
 
     #[test]

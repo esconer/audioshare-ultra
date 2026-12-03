@@ -43,10 +43,9 @@ class PhoneAudioCaster(
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             // The system (or the user via the status bar) revoked projection.
-            // Stop the reader and let the owning service drop the
-            // MEDIA_PROJECTION foreground-service type.
-            stopRequested = true
-            stopCasting()
+            // Signal the reader to stop without blocking the main looper and
+            // let the owning service drop the MEDIA_PROJECTION FGS type.
+            stopCastingAsync()
             notifyProjectionStopped()
         }
     }
@@ -161,13 +160,17 @@ class PhoneAudioCaster(
                             )
                             if (read < 0) break
                             if (read == 0) {
-                                // A transient route switch or a momentarily
-                                // empty capture FIFO can return 0 without
-                                // ending the projection. Retry instead of
-                                // silently killing Party Mode while the UI
-                                // switch still says it is casting. Bound the
-                                // retry so a permanently dead route still
-                                // tears down and notifies the service.
+                                // A transient route switch or paused/silent app
+                                // playback can return 0 without ending the
+                                // projection. Never terminate Party Cast while
+                                // AudioRecord is still actively recording; only
+                                // bound retries if recordingState has left
+                                // RECORDSTATE_RECORDING.
+                                if (activeRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                    consecutiveZeroReads = 0
+                                    Thread.sleep(5)
+                                    continue
+                                }
                                 consecutiveZeroReads++
                                 if (consecutiveZeroReads > 2000) break
                                 Thread.sleep(1)
@@ -227,16 +230,25 @@ class PhoneAudioCaster(
         runCatching { mediaProjection.stop() }
     }
 
-    fun stopCasting() {
-        if (!running && audioRecord == null && readerThread == null) return
+    /**
+     * Non-blocking stop safe for main-thread callers (including
+     * `MediaProjection.Callback.onStop`). Unblocks any pending `READ_BLOCKING`
+     * call and lets the reader thread perform final resource teardown.
+     */
+    fun stopCastingAsync() {
         stopRequested = true
+        if (!running && audioRecord == null && readerThread == null) return
         running = false
         // `AudioRecord.stop()` is safe from another thread and unblocks a
         // pending READ_BLOCKING call. Do not release here: the reader thread
         // owns the final teardown so native memory is never freed mid-read.
         runCatching { audioRecord?.stop() }
+    }
+
+    fun stopCasting() {
+        stopCastingAsync()
         val t = readerThread
-        if (t != null && t !== Thread.currentThread()) {
+        if (t != null && t !== Thread.currentThread() && Looper.myLooper() != Looper.getMainLooper()) {
             runCatching { t.join(500L) }
         }
     }

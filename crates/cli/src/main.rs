@@ -142,13 +142,88 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty() && !v.starts_with("--") && *v != "-h")
 }
 
-/// True if `--pin` or `--pin=` was passed on the command line without a valid
+/// True if any `--pin` or `--pin=` occurrence on the command line lacks a valid
 /// non-empty value (prevents a silent security downgrade to unencrypted).
 fn has_missing_pin_value(args: &[String]) -> bool {
-    let mentions_pin = args
-        .iter()
-        .any(|a| a == "--pin" || a.starts_with("--pin="));
-    mentions_pin && flag_value(args, "--pin").is_none()
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix("--pin=") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.starts_with("--") || trimmed == "-h" {
+                return true;
+            }
+        } else if a == "--pin" {
+            match args.get(i + 1).map(|s| s.trim()) {
+                Some(v) if !v.is_empty() && !v.starts_with("--") && v != "-h" => {
+                    i += 1;
+                }
+                _ => return true,
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strictly validate `host` CLI arguments so misspelled flags (e.g. `--pni 4829`)
+/// never silently downgrade a session to unencrypted.
+fn validate_host_args(args: &[String]) -> Result<(), String> {
+    if has_missing_pin_value(args) {
+        return Err(
+            "`--pin` requires a non-empty PIN value (refusing to start unencrypted).".into(),
+        );
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--test-tone" | "--usb" | "--vbr" | "--virtual-speaker" | "--latency-debug"
+            | "--debug" => {}
+            "--pin" => {
+                i += 1;
+            }
+            _ if a.starts_with("--pin=") => {}
+            other => {
+                return Err(format!("Unknown or unexpected host argument: '{}'", other));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Strictly validate `client` CLI arguments so misspelled flags or stray
+/// positional tokens never silently downgrade a session to unencrypted.
+fn validate_client_args(args: &[String]) -> Result<(), String> {
+    if has_missing_pin_value(args) {
+        return Err(
+            "`--pin` requires a non-empty PIN value (refusing to connect unencrypted).".into(),
+        );
+    }
+    let mut positional_count = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--latency-debug" | "--debug" => {}
+            "--pin" => {
+                i += 1;
+            }
+            _ if a.starts_with("--pin=") => {}
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown client flag: '{}'", other));
+            }
+            other => {
+                positional_count += 1;
+                if positional_count > 1 {
+                    return Err(format!("Unexpected extra client argument: '{}'", other));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -211,9 +286,10 @@ fn run_host(args: &[String]) {
         print_usage();
         return;
     }
-    if has_missing_pin_value(args) {
-        eprintln!("Error: `--pin` requires a non-empty PIN value (refusing to start unencrypted).");
-        std::process::exit(1);
+    if let Err(e) = validate_host_args(args) {
+        eprintln!("Error: {}", e);
+        print_usage();
+        std::process::exit(2);
     }
     let use_test_tone = args.iter().any(|a| a == "--test-tone");
     let usb_mode = args.iter().any(|a| a == "--usb");
@@ -388,9 +464,10 @@ fn run_client(args: &[String]) {
         print_usage();
         return;
     }
-    if has_missing_pin_value(args) {
-        eprintln!("Error: `--pin` requires a non-empty PIN value (refusing to connect unencrypted).");
-        std::process::exit(1);
+    if let Err(e) = validate_client_args(args) {
+        eprintln!("Error: {}", e);
+        print_usage();
+        std::process::exit(2);
     }
     let latency_debug = latency_debug_enabled(args);
     let pin = flag_value(args, "--pin");
@@ -607,7 +684,13 @@ fn run_wifi_torture_benchmark() {
         unrecovered_drops
     );
     println!("================================================================");
-    assert_eq!(unrecovered_drops, 0, "Zero audible dropouts SLA violated!");
+    if unrecovered_drops != 0 {
+        eprintln!(
+            "  [FAIL] Zero audible dropouts SLA violated: {} unrecovered dropouts.",
+            unrecovered_drops
+        );
+        std::process::exit(1);
+    }
     println!("  [PASS] All Hard Real-Time & Zero-Jitter SLAs Verified!");
 }
 
@@ -873,27 +956,114 @@ fn execute_network_soak(
     report
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SoakArgs {
+    seconds: u32,
+    drift_ppm: i32,
+    loss_pct: u32,
+    use_opus: bool,
+}
+
+fn parse_soak_args(args: &[String]) -> Result<SoakArgs, String> {
+    let mut parsed = SoakArgs {
+        seconds: 60,
+        drift_ppm: -200,
+        loss_pct: 3,
+        use_opus: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--opus" {
+            parsed.use_opus = true;
+        } else if let Some(v) = a.strip_prefix("--seconds=") {
+            parsed.seconds = v
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
+        } else if a == "--seconds" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --seconds".to_string())?;
+            parsed.seconds = v
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--drift-ppm=") {
+            parsed.drift_ppm = v
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("Invalid value for --drift-ppm: '{}'", v))?;
+        } else if a == "--drift-ppm" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --drift-ppm".to_string())?;
+            parsed.drift_ppm = v
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("Invalid value for --drift-ppm: '{}'", v))?;
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--loss-pct=") {
+            let pct = v
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid value for --loss-pct: '{}'", v))?;
+            if pct > 100 {
+                return Err(format!("--loss-pct must be between 0 and 100, got {}", pct));
+            }
+            parsed.loss_pct = pct;
+        } else if a == "--loss-pct" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --loss-pct".to_string())?;
+            let pct = v
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid value for --loss-pct: '{}'", v))?;
+            if pct > 100 {
+                return Err(format!("--loss-pct must be between 0 and 100, got {}", pct));
+            }
+            parsed.loss_pct = pct;
+            i += 1;
+        } else {
+            return Err(format!("Unknown or unexpected soak argument: '{}'", a));
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
 fn run_soak_cli(args: &[String]) {
     if has_help_flag(args) {
         print_usage();
         return;
     }
-    let secs = flag_value(args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(60);
-    let drift = flag_value(args, "--drift-ppm").and_then(|v| v.parse().ok()).unwrap_or(-200);
-    let loss = flag_value(args, "--loss-pct").and_then(|v| v.parse().ok()).unwrap_or(3);
-    let use_opus = args.iter().any(|a| a == "--opus");
-    let r = execute_network_soak(secs, drift, loss, use_opus);
+    let soak = match parse_soak_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    let r = execute_network_soak(soak.seconds, soak.drift_ppm, soak.loss_pct, soak.use_opus);
     if CLI_STOP.load(Ordering::Acquire) {
         println!("\n[*] Soak test interrupted.");
         return;
     }
     println!(
         "[SOAK {}s | drift {:+}ppm | loss {}% | {}] played={} | PLC={} | resync_stops={} | dac_underruns={} | locked={:+}ppm",
-        secs, drift, loss, if use_opus { "Opus" } else { "LPC+FEC" },
+        soak.seconds, soak.drift_ppm, soak.loss_pct, if soak.use_opus { "Opus" } else { "LPC+FEC" },
         r.played_real, r.plc_frames, r.resync_stops, r.dac_underruns, r.locked_ppm
     );
-    assert_eq!(r.dac_underruns, 0, "DAC underrun SLA failed");
-    assert_eq!(r.resync_stops, 0, "Resync stop SLA failed");
+    if r.dac_underruns != 0 || r.resync_stops != 0 {
+        eprintln!(
+            "[FAIL] Soak SLA violated: dac_underruns={}, resync_stops={}",
+            r.dac_underruns, r.resync_stops
+        );
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -994,6 +1164,74 @@ mod tests {
 
         assert_eq!(flag_value(&args(&["--vbr"]), "--pin"), None);
         assert!(!has_missing_pin_value(&args(&["--vbr"])));
+    }
+
+    #[test]
+    fn test_has_missing_pin_value_checks_every_occurrence() {
+        assert!(has_missing_pin_value(&args(&["--pin", "4829", "--pin"])));
+        assert!(has_missing_pin_value(&args(&["--pin=", "--pin", "4829"])));
+        assert!(has_missing_pin_value(&args(&["--pin", "--test-tone", "--pin", "4829"])));
+        assert!(!has_missing_pin_value(&args(&["--pin", "4829", "--pin=9999"])));
+    }
+
+    #[test]
+    fn test_validate_host_args_rejects_unknown_flags() {
+        assert!(validate_host_args(&args(&[
+            "--test-tone",
+            "--usb",
+            "--vbr",
+            "--virtual-speaker",
+            "--latency-debug",
+            "--pin",
+            "4829"
+        ]))
+        .is_ok());
+        assert!(validate_host_args(&args(&["--pin=4829"])).is_ok());
+        assert!(validate_host_args(&args(&["--pni", "4829"])).is_err());
+        assert!(validate_host_args(&args(&["--pin", "--usb"])).is_err());
+        assert!(validate_host_args(&args(&["extra-positional"])).is_err());
+    }
+
+    #[test]
+    fn test_validate_client_args_rejects_unknown_flags_and_extra_args() {
+        assert!(validate_client_args(&args(&["192.168.1.5", "--pin", "4829"])).is_ok());
+        assert!(validate_client_args(&args(&["--pin=4829", "192.168.1.5", "--debug"])).is_ok());
+        assert!(validate_client_args(&args(&["192.168.1.5", "--pni", "4829"])).is_err());
+        assert!(validate_client_args(&args(&["192.168.1.5", "4829"])).is_err());
+        assert!(validate_client_args(&args(&["192.168.1.5", "--pin"])).is_err());
+    }
+
+    #[test]
+    fn test_parse_soak_args_strict_validation() {
+        assert_eq!(
+            parse_soak_args(&args(&[])),
+            Ok(SoakArgs {
+                seconds: 60,
+                drift_ppm: -200,
+                loss_pct: 3,
+                use_opus: false,
+            })
+        );
+        assert_eq!(
+            parse_soak_args(&args(&[
+                "--seconds",
+                "30",
+                "--drift-ppm=-150",
+                "--loss-pct",
+                "5",
+                "--opus"
+            ])),
+            Ok(SoakArgs {
+                seconds: 30,
+                drift_ppm: -150,
+                loss_pct: 5,
+                use_opus: true,
+            })
+        );
+        assert!(parse_soak_args(&args(&["--unknown"])).is_err());
+        assert!(parse_soak_args(&args(&["--seconds", "abc"])).is_err());
+        assert!(parse_soak_args(&args(&["--seconds"])).is_err());
+        assert!(parse_soak_args(&args(&["--loss-pct", "101"])).is_err());
     }
 
     #[test]

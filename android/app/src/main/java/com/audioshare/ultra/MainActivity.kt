@@ -18,6 +18,9 @@ import androidx.compose.ui.graphics.Color
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.ui.HostPinStore
 import com.audioshare.ultra.ui.MainScreen
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 private val StudioDarkColors = darkColorScheme(
     primary = Color(0xFF4F8BFF),
@@ -38,6 +41,15 @@ private val StudioDarkColors = darkColorScheme(
 )
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private val _pendingDeepLink = MutableStateFlow<Pair<String, String>?>(null)
+        val pendingDeepLink: StateFlow<Pair<String, String>?> = _pendingDeepLink.asStateFlow()
+
+        fun clearPendingDeepLink(consumed: Pair<String, String>) {
+            _pendingDeepLink.compareAndSet(consumed, null)
+        }
+    }
+
     private var multicastLock: WifiManager.MulticastLock? = null
     private val notificationPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -127,13 +139,10 @@ class MainActivity : ComponentActivity() {
                     prefs.edit().putString("last_host_addr", scannedHost).apply()
                     HostPinStore.savePin(prefs, scannedHost, effectivePin)
 
-                    sendBroadcast(
-                        Intent(AudioEngineService.ACTION_DEEP_LINK_HOST).apply {
-                            setPackage(packageName)
-                            putExtra("HOST_ADDR", scannedHost)
-                            putExtra("PIN", effectivePin)
-                        }
-                    )
+                    // Store in a StateFlow so MainScreen consumes it once composed,
+                    // avoiding the cold-start race where an ephemeral broadcast fires
+                    // before setContent { MainScreen() } registers its receiver.
+                    _pendingDeepLink.value = scannedHost to effectivePin
 
                     val svcIntent = Intent(this, AudioEngineService::class.java).apply {
                         putExtra("HOST_ADDR", scannedHost)

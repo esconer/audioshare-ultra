@@ -88,6 +88,14 @@ pub(crate) fn is_virtual_interface_name(name: &str) -> bool {
         || lower.contains("npcap")
         || lower.starts_with("tun")
         || lower.starts_with("tap")
+        || lower.starts_with("utun")
+        || lower.contains("mullvad")
+        || lower.contains("proton")
+        || lower.contains("podman")
+        || lower.starts_with("lxdbr")
+        || lower.starts_with("incusbr")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
 }
 
 #[cfg(target_os = "windows")]
@@ -275,9 +283,14 @@ impl DiscoveryScanner {
                 // on every valid LAN interface (mesh nodes/APs may only forward
                 // multicast on a specific interface).
                 let _ = sock.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED);
+                let mut joined_mcast_ips: HashSet<Ipv4Addr> = HashSet::new();
                 for iface in crate::list_valid_host_interfaces() {
                     if let IpAddr::V4(ip) = iface.ip {
-                        let _ = sock.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &ip);
+                        if !joined_mcast_ips.contains(&ip)
+                            && sock.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &ip).is_ok()
+                        {
+                            joined_mcast_ips.insert(ip);
+                        }
                     }
                 }
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
@@ -297,9 +310,26 @@ impl DiscoveryScanner {
                     }
                     if last_mcast_refresh.elapsed() >= Duration::from_secs(2) {
                         last_mcast_refresh = Instant::now();
-                        for iface in crate::list_valid_host_interfaces() {
-                            if let IpAddr::V4(ip) = iface.ip {
-                                let _ = sock.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &ip);
+                        let current_ips: HashSet<Ipv4Addr> = crate::list_valid_host_interfaces()
+                            .into_iter()
+                            .filter_map(|iface| match iface.ip {
+                                IpAddr::V4(ip) => Some(ip),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        let departed: Vec<Ipv4Addr> = joined_mcast_ips
+                            .difference(&current_ips)
+                            .copied()
+                            .collect();
+                        for ip in departed {
+                            let _ = sock.leave_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &ip);
+                            joined_mcast_ips.remove(&ip);
+                        }
+                        for ip in current_ips {
+                            if !joined_mcast_ips.contains(&ip)
+                                && sock.join_multicast_v4(&DISCOVERY_MULTICAST_GROUP, &ip).is_ok()
+                            {
+                                joined_mcast_ips.insert(ip);
                             }
                         }
                     }
@@ -316,7 +346,7 @@ impl DiscoveryScanner {
                                     let host_addr = SocketAddr::new(src.ip(), port);
                                     let is_usb = crate::is_usb_subnet_ip(src.ip());
 
-                                    let mut hosts = hosts_clone.lock().unwrap();
+                                    let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
                                     // Bound the map against beacon floods /
                                     // stale entries: evict the least recently
                                     // seen host before adding a new one.
@@ -347,7 +377,7 @@ impl DiscoveryScanner {
                     }
                     hosts_clone
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
                 }
             })
@@ -372,12 +402,12 @@ impl DiscoveryScanner {
         let mut list: Vec<DiscoveredHost> = self
             .hosts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|v| v.last_seen.elapsed() < Duration::from_secs(4))
             .cloned()
             .collect();
-        list.sort_by_key(|h| !h.is_usb);
+        list.sort_by_key(|h| (!h.is_usb, h.hostname.to_ascii_lowercase(), h.addr));
         list
     }
 }
@@ -1229,7 +1259,7 @@ impl DirectHotspotController {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(mut child) = windows_hotspot_holder().lock().unwrap().take() {
+            if let Some(mut child) = windows_hotspot_holder().lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -2325,6 +2355,14 @@ mod tests {
             "VirtualBox Host-Only Network",
             "virbr0",
             "br-abc123",
+            "utun0",
+            "mullvad0",
+            "proton0",
+            "podman0",
+            "lxdbr0",
+            "incusbr0",
+            "awdl0",
+            "llw0",
         ] {
             assert!(is_virtual_interface_name(name), "expected virtual: {name}");
         }

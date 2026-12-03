@@ -3,12 +3,11 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::{SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
 #[cfg(not(target_os = "android"))]
 use audioshare_protocol::dsp::downmix_to_stereo;
 use audioshare_protocol::dsp::BurstDecouplerRing;
@@ -1317,15 +1316,109 @@ pub fn list_valid_host_interfaces() -> Vec<NetworkInterfaceInfo> {
     valid
 }
 
+const USB_SUBNET_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct UsbSubnetCache {
+    prefixes: Arc<Mutex<Vec<[u8; 3]>>>,
+    last_refresh_trigger: Mutex<Option<Instant>>,
+    refresh_tx: std::sync::mpsc::SyncSender<()>,
+    generation: Arc<AtomicU64>,
+}
+
+fn collect_usb_subnet_prefixes() -> Vec<[u8; 3]> {
+    list_valid_host_interfaces()
+        .into_iter()
+        .filter(|iface| iface.is_usb_tethering)
+        .filter_map(|iface| match iface.ip {
+            IpAddr::V4(local) => {
+                let l = local.octets();
+                Some([l[0], l[1], l[2]])
+            }
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+impl UsbSubnetCache {
+    fn global() -> &'static Self {
+        static CACHE: OnceLock<UsbSubnetCache> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let prefixes = Arc::new(Mutex::new(collect_usb_subnet_prefixes()));
+            let worker_prefixes = Arc::clone(&prefixes);
+            let generation = Arc::new(AtomicU64::new(1));
+            let worker_generation = Arc::clone(&generation);
+            let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = std::thread::Builder::new()
+                .name("as-ultra-usb-ifcache".into())
+                .spawn(move || {
+                    while refresh_rx.recv().is_ok() {
+                        let fresh = collect_usb_subnet_prefixes();
+                        *worker_prefixes.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                        worker_generation.fetch_add(1, Ordering::Release);
+                    }
+                });
+            Self {
+                prefixes,
+                last_refresh_trigger: Mutex::new(Some(Instant::now())),
+                refresh_tx,
+                generation,
+            }
+        })
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn maybe_trigger_background_refresh(&self) {
+        let should_refresh = {
+            let mut last = self
+                .last_refresh_trigger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let due = last
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= USB_SUBNET_CACHE_TTL);
+            if due {
+                *last = Some(now);
+            }
+            due
+        };
+        if should_refresh {
+            let _ = self.refresh_tx.try_send(());
+        }
+    }
+
+    fn refresh_sync(&self) {
+        let fresh = collect_usb_subnet_prefixes();
+        *self.prefixes.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+        *self
+            .last_refresh_trigger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn contains_prefix(&self, prefix: [u8; 3]) -> bool {
+        self.maybe_trigger_background_refresh();
+        self.prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&prefix)
+    }
+}
+
 /// Returns `true` for loopback, the legacy Android RNDIS subnet (`192.168.42.*`),
-/// or any IPv4 address in the same `/24` as a local USB-tethering interface.
+/// or any IPv4 address in the same `/24` as a cached local USB-tethering interface.
 ///
 /// Android 11+ randomizes the RNDIS subnet for each tethering session, so a
-/// fixed `192.168.42.x` prefix check is not sufficient. The local interface
-/// list is queried on demand because USB tethering can be enabled after the
-/// host engine starts. Windows Wi-Fi Direct SoftAP (`192.168.137.x`) is
-/// deliberately NOT hardcoded here so wireless hotspot clients keep full Wi-Fi
-/// FEC/RED and pacing protections.
+/// fixed `192.168.42.x` prefix check is not sufficient. Interface enumeration
+/// is refreshed off the hot path at most once every 5 seconds on a persistent
+/// background worker so client joins on `realtime_tx_loop` never stall UDP TX
+/// on `if_addrs::get_if_addrs()`. Windows Wi-Fi Direct SoftAP (`192.168.137.x`)
+/// is deliberately NOT hardcoded here so wireless hotspot clients keep full
+/// Wi-Fi FEC/RED and pacing protections.
 pub fn is_usb_subnet_ip(addr_ip: IpAddr) -> bool {
     if addr_ip.is_loopback() {
         return true;
@@ -1338,18 +1431,7 @@ pub fn is_usb_subnet_ip(addr_ip: IpAddr) -> bool {
         return true;
     }
 
-    list_valid_host_interfaces().into_iter().any(|iface| {
-        if !iface.is_usb_tethering {
-            return false;
-        }
-        match iface.ip {
-            IpAddr::V4(local) => {
-                let l = local.octets();
-                t[0] == l[0] && t[1] == l[1] && t[2] == l[2]
-            }
-            IpAddr::V6(_) => false,
-        }
-    })
+    UsbSubnetCache::global().contains_prefix([t[0], t[1], t[2]])
 }
 
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
@@ -1420,13 +1502,24 @@ pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> 
 }
 
 /// RAII wrapper around `promote_thread_realtime()` that pairs the Windows
-/// `timeBeginPeriod(1)` with `timeEndPeriod(1)` when the audio thread exits.
-pub struct RealtimeThreadGuard;
+/// `timeBeginPeriod(1)` with `timeEndPeriod(1)` and reverts the MMCSS
+/// `"Pro Audio"` task registration via `AvRevertMmThreadCharacteristics` when
+/// the audio thread exits.
+pub struct RealtimeThreadGuard {
+    #[cfg(target_os = "windows")]
+    mmcss_handle: usize,
+}
 
 impl RealtimeThreadGuard {
     pub fn enter() -> Self {
+        #[cfg(target_os = "windows")]
+        let mmcss_handle = promote_thread_realtime_windows();
+        #[cfg(not(target_os = "windows"))]
         promote_thread_realtime();
-        Self
+        Self {
+            #[cfg(target_os = "windows")]
+            mmcss_handle,
+        }
     }
 }
 
@@ -1434,12 +1527,50 @@ impl Drop for RealtimeThreadGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         unsafe {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+            if self.mmcss_handle != 0 {
+                AvRevertMmThreadCharacteristics(self.mmcss_handle as HANDLE);
+            }
             #[link(name = "winmm")]
             extern "system" {
                 fn timeEndPeriod(u_period: u32) -> u32;
             }
             timeEndPeriod(1);
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn promote_thread_realtime_windows() -> usize {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+            THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // Force 1.0ms kernel timer resolution on Windows (default is 15.625ms!)
+        timeBeginPeriod(1);
+
+        let mut task_idx = 0u32;
+        let name: [u16; 10] = [
+            b'P' as u16,
+            b'r' as u16,
+            b'o' as u16,
+            b' ' as u16,
+            b'A' as u16,
+            b'u' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            0,
+        ];
+        let handle = AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task_idx);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        handle as usize
     }
 }
 
@@ -1493,33 +1624,8 @@ pub fn promote_thread_realtime() {
     }
 
     #[cfg(target_os = "windows")]
-    unsafe {
-        use windows_sys::Win32::System::Threading::{
-            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
-            THREAD_PRIORITY_TIME_CRITICAL,
-        };
-        #[link(name = "winmm")]
-        extern "system" {
-            fn timeBeginPeriod(u_period: u32) -> u32;
-        }
-        // Force 1.0ms kernel timer resolution on Windows (default is 15.625ms!)
-        timeBeginPeriod(1);
-
-        let mut task_idx = 0u32;
-        let name: [u16; 10] = [
-            b'P' as u16,
-            b'r' as u16,
-            b'o' as u16,
-            b' ' as u16,
-            b'A' as u16,
-            b'u' as u16,
-            b'd' as u16,
-            b'i' as u16,
-            b'o' as u16,
-            0,
-        ];
-        AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task_idx);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    {
+        let _ = promote_thread_realtime_windows();
     }
 }
 
@@ -1986,6 +2092,9 @@ pub struct HostTelemetry {
     /// Count of capture-callback gaps strictly exceeding 20 ms after the
     /// initial 500 ms stream warmup (or post-rebind warmup).
     pub capture_cb_gaps_over_20ms: AtomicU64,
+    /// Count of >60 ms capture-ring overflow trims where excess buffered audio
+    /// was discarded to bound end-to-end latency.
+    pub capture_ring_overflows: AtomicU64,
     /// Failed `send_to` calls on the real-time TX socket. The socket is
     /// non-blocking, so without this counter a saturated link drops silently.
     pub tx_send_errors: AtomicU64,
@@ -2028,6 +2137,7 @@ impl Default for HostTelemetry {
             rejected_handshakes: AtomicU64::new(0),
             capture_cb_max_gap_ms: AtomicU16::new(0),
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
+            capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
@@ -2054,7 +2164,7 @@ impl HostTelemetry {
             "Host: profile={:?} codec={} opus={} bitrate={}kbps \
              pkt_interval={:.2}ms subframes={} dtx={} smart_dtx={} \
              packets_sent={} bytes_sent={} send_err={} \
-             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} rebinds={} rej_hs={}",
+             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}",
             profile,
             codec,
             self.prefer_opus.load(Ordering::Relaxed),
@@ -2071,6 +2181,7 @@ impl HostTelemetry {
             self.capture_buffer_us.load(Ordering::Relaxed) as f32 / 1000.0,
             self.capture_cb_max_gap_ms.load(Ordering::Relaxed),
             self.capture_cb_gaps_over_20ms.load(Ordering::Relaxed),
+            self.capture_ring_overflows.load(Ordering::Relaxed),
             self.hotplug_rebinds.load(Ordering::Relaxed),
             self.rejected_handshakes.load(Ordering::Relaxed),
         )
@@ -2243,6 +2354,61 @@ impl LoopbackCaptureScratch {
     }
 }
 
+/// RAII silent WASAPI render stream that keeps the Windows loopback clock
+/// active between tracks or while audio playback is paused, preventing WASAPI
+/// from suspending loopback callbacks when no other render client is active.
+#[cfg(target_os = "windows")]
+pub struct WasapiSilentKeepalive {
+    _stream: cpal::Stream,
+}
+
+#[cfg(target_os = "windows")]
+impl WasapiSilentKeepalive {
+    fn start(device: &cpal::Device, supported_cfg: &cpal::SupportedStreamConfig) -> Option<Self> {
+        let stream_cfg = cpal::StreamConfig {
+            channels: supported_cfg.channels(),
+            sample_rate: supported_cfg.sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let stream = match supported_cfg.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &stream_cfg,
+                |data: &mut [f32], _| data.fill(0.0),
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &stream_cfg,
+                |data: &mut [i16], _| data.fill(0),
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                &stream_cfg,
+                |data: &mut [u16], _| data.fill(0x8000),
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::I32 => device.build_output_stream(
+                &stream_cfg,
+                |data: &mut [i32], _| data.fill(0),
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::F64 => device.build_output_stream(
+                &stream_cfg,
+                |data: &mut [f64], _| data.fill(0.0),
+                |_| {},
+                None,
+            ),
+            _ => return None,
+        }
+        .ok()?;
+        stream.play().ok()?;
+        Some(Self { _stream: stream })
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 pub enum HostCaptureStream {
     #[cfg(target_os = "linux")]
@@ -2258,7 +2424,11 @@ pub enum HostCaptureStream {
     },
     #[cfg(target_os = "windows")]
     WindowsProcess(app_routing::WindowsProcessLoopbackStream),
-    Cpal(cpal::Stream),
+    Cpal {
+        _stream: cpal::Stream,
+        #[cfg(target_os = "windows")]
+        _silent_keepalive: Option<WasapiSilentKeepalive>,
+    },
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2330,6 +2500,8 @@ impl HostEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(SessionKey::from_pin);
+        // Pre-warm the USB interface prefix cache off the RT TX thread.
+        UsbSubnetCache::global().refresh_sync();
         let running = Arc::new(AtomicBool::new(true));
         let telemetry = Arc::new(HostTelemetry {
             packets_sent: AtomicU64::new(0),
@@ -2366,6 +2538,7 @@ impl HostEngine {
             rejected_handshakes: AtomicU64::new(0),
             capture_cb_max_gap_ms: AtomicU16::new(0),
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
+            capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
@@ -2493,6 +2666,11 @@ impl HostEngine {
     pub fn set_session_key(&self, key: Option<SessionKey>) {
         let mut guard = self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let changed = *guard != key;
+        if changed {
+            if let Some(ref mut old) = *guard {
+                old.zeroize();
+            }
+        }
         *guard = key;
         drop(guard);
         self.key_version.fetch_add(1, Ordering::AcqRel);
@@ -2784,7 +2962,7 @@ impl HostEngine {
                     let _ = std::thread::Builder::new()
                         .name("as-ultra-sink-watch".into())
                         .spawn(move || {
-                            let mut last = watcher_latest.lock().unwrap().clone();
+                            let mut last = watcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             while watcher_running.load(Ordering::Relaxed)
                                 && watcher_active.load(Ordering::Relaxed)
                             {
@@ -2804,7 +2982,7 @@ impl HostEngine {
                                 if let Some(current) = query_default_monitor() {
                                     if current != last {
                                         last = current.clone();
-                                        *watcher_latest.lock().unwrap() = current;
+                                        *watcher_latest.lock().unwrap_or_else(|e| e.into_inner()) = current;
                                         watcher_generation.fetch_add(1, Ordering::Release);
                                     }
                                 }
@@ -2816,7 +2994,7 @@ impl HostEngine {
                     && capture_running.load(Ordering::Relaxed)
                 {
                     let generation = sink_generation.load(Ordering::Acquire);
-                    let current_monitor = latest_monitor.lock().unwrap().clone();
+                    let current_monitor = latest_monitor.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     capture_exited.store(false, Ordering::Release);
 
                     // 1. Preferred: PipeWire/PulseAudio `parec` captured at
@@ -3123,25 +3301,27 @@ impl HostEngine {
             ));
         }
 
-        let stream_cfg = cpal::StreamConfig {
-            channels: channels as u16,
-            sample_rate: cpal::SampleRate(src_rate),
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        // Use our 4-Point Hermite Cubic Fractional Interpolator for alias-free 44.1k/96k -> 48k conversion
-        let mut host_resampler = audioshare_protocol::dsp::ClockDriftResampler::new();
-        // Configure exact input->output rates so the anti-aliasing LPF engages
-        // automatically for 96/192 kHz capture endpoints.
-        host_resampler.set_sample_rates(src_rate, SAMPLE_RATE);
-        // Ensure `chunk_frames` never produces more than 2000 output stereo
-        // frames into the 4096-sample `resampled` buffer when `src_rate < 48kHz`.
-        let ratio_cap = ((2000.0 * host_resampler.ratio).floor() as usize).max(1);
         stream_error.store(false, Ordering::Relaxed);
 
-        // One heap allocation per stream, moved into the callback closure: no
-        // 32 KB of stack scratch is laid down on every audio callback.
-        let stream = match sample_format {
+        let build_for_buf = |buffer_size: cpal::BufferSize| -> Result<cpal::Stream, cpal::BuildStreamError> {
+            let stream_cfg = cpal::StreamConfig {
+                channels: channels as u16,
+                sample_rate: cpal::SampleRate(src_rate),
+                buffer_size,
+            };
+
+            // Use our 4-Point Hermite Cubic Fractional Interpolator for alias-free 44.1k/96k -> 48k conversion
+            let mut host_resampler = audioshare_protocol::dsp::ClockDriftResampler::new();
+            // Configure exact input->output rates so the anti-aliasing LPF engages
+            // automatically for 96/192 kHz capture endpoints.
+            host_resampler.set_sample_rates(src_rate, SAMPLE_RATE);
+            // Ensure `chunk_frames` never produces more than 2000 output stereo
+            // frames into the 4096-sample `resampled` buffer when `src_rate < 48kHz`.
+            let ratio_cap = ((2000.0 * host_resampler.ratio).floor() as usize).max(1);
+
+            // One heap allocation per stream, moved into the callback closure: no
+            // 32 KB of stack scratch is laid down on every audio callback.
+            match sample_format {
             cpal::SampleFormat::I16 => {
                 let heartbeat = Arc::clone(&heartbeat_ms);
                 let ring_buf = Arc::clone(&ring);
@@ -3181,8 +3361,10 @@ impl HostEngine {
                                 );
                                 ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
                             }
-                            wakeup.notify();
                             frame_offset += chunk_frames;
+                        }
+                        if in_frames > 0 {
+                            wakeup.notify();
                         }
                     },
                     move |_| {
@@ -3230,8 +3412,10 @@ impl HostEngine {
                                 );
                                 ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
                             }
-                            wakeup.notify();
                             frame_offset += chunk_frames;
+                        }
+                        if in_frames > 0 {
+                            wakeup.notify();
                         }
                     },
                     move |_| {
@@ -3279,8 +3463,10 @@ impl HostEngine {
                                 );
                                 ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
                             }
-                            wakeup.notify();
                             frame_offset += chunk_frames;
+                        }
+                        if in_frames > 0 {
+                            wakeup.notify();
                         }
                     },
                     move |_| {
@@ -3328,8 +3514,10 @@ impl HostEngine {
                                 );
                                 ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
                             }
-                            wakeup.notify();
                             frame_offset += chunk_frames;
+                        }
+                        if in_frames > 0 {
+                            wakeup.notify();
                         }
                     },
                     move |_| {
@@ -3371,8 +3559,10 @@ impl HostEngine {
                                 );
                                 ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
                             }
-                            wakeup.notify();
                             frame_offset += chunk_frames;
+                        }
+                        if in_frames > 0 {
+                            wakeup.notify();
                         }
                     },
                     move |_| {
@@ -3385,13 +3575,25 @@ impl HostEngine {
                 // Validated above; cpal's enum is non-exhaustive.
                 unreachable!("unsupported loopback capture sample format");
             }
-        }
-        .map_err(|e| format!("Failed to build loopback stream: {}", e))?;
+            }
+        };
+
+        let stream = build_for_buf(cpal::BufferSize::Fixed(120))
+            .or_else(|_| build_for_buf(cpal::BufferSize::Fixed(240)))
+            .or_else(|_| build_for_buf(cpal::BufferSize::Default))
+            .map_err(|e| format!("Failed to build loopback stream: {}", e))?;
+
+        #[cfg(target_os = "windows")]
+        let _silent_keepalive = WasapiSilentKeepalive::start(&device, &supported_cfg);
 
         stream
             .play()
             .map_err(|e| format!("Failed to start loopback stream: {}", e))?;
-        Ok(HostCaptureStream::Cpal(stream))
+        Ok(HostCaptureStream::Cpal {
+            _stream: stream,
+            #[cfg(target_os = "windows")]
+            _silent_keepalive,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3593,9 +3795,10 @@ impl HostEngine {
         // loop only re-locks the key mutex when the version actually changes.
         let mut key_version_seen = key_version.load(Ordering::Acquire);
         let mut clients_version_seen = clients_version.load(Ordering::Acquire);
+        let mut usb_cache_generation = UsbSubnetCache::global().generation();
         let mut active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
         let mut last_salt_rotation = Instant::now();
-        const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 60);
+        const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
         let mut last_client_sweep = Instant::now();
         let mut last_dtx_heartbeat = Instant::now();
         let mut was_dtx_active = false;
@@ -3620,12 +3823,27 @@ impl HostEngine {
         let mut last_profile =
             QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
 
+        // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
+        // every tick avoids ~12 KB of stack zero-initialization.
+        let mut primary_bundle = [0u8; MAX_LOSSLESS_PCM24_BYTES * 4 + 12];
+        let mut packet_fec = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut f32_subframes = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+        let mut i16_subframes = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
+        let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let mut enc_24 = [0u8; MAX_LOSSLESS_PCM24_BYTES];
+        let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
+        let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
+
         while running.load(Ordering::Relaxed) {
             let use_test_tone = telemetry.use_test_tone.load(Ordering::Relaxed);
             let tick_now = Instant::now();
 
             let current_key_version = key_version.load(Ordering::Acquire);
             if current_key_version != key_version_seen {
+                if let Some(ref mut old_key) = active_key_cache {
+                    old_key.zeroize();
+                }
                 active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
                 key_version_seen = current_key_version;
             }
@@ -3853,7 +4071,7 @@ impl HostEngine {
                             continue;
                         }
                     }
-                    let mut map = clients.lock().unwrap();
+                    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                     Self::evict_same_ip_stale_ports(&mut map, src_addr);
                     if !Self::can_admit_client(&map, src_addr) {
                         // At capacity: drop the new join rather than evicting
@@ -3942,6 +4160,10 @@ impl HostEngine {
                         41 => Some(true),
                         _ => None,
                     };
+                    let usb_cache = UsbSubnetCache::global();
+                    usb_cache.maybe_trigger_background_refresh();
+                    let current_usb_gen = usb_cache.generation();
+                    let usb_gen_changed = current_usb_gen != usb_cache_generation;
                     let mut newly_joined = false;
                     let mut newly_joined_usb = false;
                     let allow_remote_commands: bool;
@@ -4033,6 +4255,13 @@ impl HostEngine {
                             );
                         }
 
+                        if usb_gen_changed {
+                            usb_cache_generation = current_usb_gen;
+                            for client in map.values_mut() {
+                                client.is_usb = is_usb_subnet_ip(client.addr.ip());
+                            }
+                        }
+
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
@@ -4062,14 +4291,16 @@ impl HostEngine {
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        update_smart_auto_governor(
-                            raw_worst,
-                            fb_profile,
-                            cached_all_usb,
-                            &mut loss_governor,
-                            &mut probe_gate,
-                            now_fb,
-                        );
+                        if !was_dtx_active {
+                            update_smart_auto_governor(
+                                raw_worst,
+                                fb_profile,
+                                cached_all_usb,
+                                &mut loss_governor,
+                                &mut probe_gate,
+                                now_fb,
+                            );
+                        }
                         // Raw report drives the consecutive-window counter;
                         // the paced estimate keeps it armed through the hold.
                         high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
@@ -4227,14 +4458,16 @@ impl HostEngine {
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
-                        update_smart_auto_governor(
-                            raw_worst,
-                            sweep_profile,
-                            cached_all_usb,
-                            &mut loss_governor,
-                            &mut probe_gate,
-                            now_sweep,
-                        );
+                        if !was_dtx_active {
+                            update_smart_auto_governor(
+                                raw_worst,
+                                sweep_profile,
+                                cached_all_usb,
+                                &mut loss_governor,
+                                &mut probe_gate,
+                                now_sweep,
+                            );
+                        }
                         high_loss_gate.sync_governor(loss_governor.value);
                         raw_worst
                     };
@@ -4393,6 +4626,9 @@ impl HostEngine {
                 // Allow up to 24 subframes (60ms = 5760 samples) so normal 10-22ms OS callbacks
                 // on Windows WASAPI and Linux PipeWire are NEVER discarded mid-callback!
                 if avail > SUBFRAME_STEREO_SAMPLES * 24 {
+                    telemetry
+                        .capture_ring_overflows
+                        .fetch_add(1, Ordering::Relaxed);
                     let mut discard = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                     let mut dummy_rng = 1u32;
                     while ring.available_samples() > needed_samples + SUBFRAME_STEREO_SAMPLES * 4 {
@@ -4447,20 +4683,16 @@ impl HostEngine {
             );
 
             // 3. Collect Subframes
-            let mut primary_bundle = [0u8; MAX_LOSSLESS_PCM24_BYTES * 4 + 12];
             let mut primary_cursor = 0usize;
             // Byte range of each length-prefixed subframe inside
             // `primary_bundle`, used by the MTU split fallback.
             let mut subframe_ranges = [(0usize, 0usize); 4];
             // FEC ADPCM copy of each subframe encoded in this packet. The
             // per-subframe split path uses [i-1] and [i-2] as its N-1/N-2.
-            let mut packet_fec = [[0u8; ADPCM_FEC_BYTES]; 4];
             // Both f32 capture and i16 noise-shaped forms are collected for the
             // whole packet BEFORE the codec is chosen. A mid-packet Opus failure
             // can then rebuild every subframe as VBR instead of emitting a
             // mixed [Opus, VBR] datagram.
-            let mut f32_subframes = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
-            let mut i16_subframes = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
             let base_seq = seq;
             // The FEC snapshot and the Opus encoder allocation are taken after
             // DTX silence is evaluated (below), so a silent packet never builds
@@ -4636,7 +4868,6 @@ impl HostEngine {
                     let mut opus_ok = true;
                     for sub_idx in 0..subframes_per_pkt {
                         let entry_start = primary_cursor;
-                        let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                         let opus_len = opus_encoder.as_mut().and_then(|encoder| {
                             encoder.encode_subframe_f32_for_bundle(
                                 &f32_subframes[sub_idx],
@@ -4706,7 +4937,6 @@ impl HostEngine {
 
                         let entry_start = primary_cursor;
                         if dynamic_codec_mode == CodecMode::CompressedLowDelay {
-                            let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                             let enc_len = encode_vbr_subframe(
                                 &i16_subframes[sub_idx],
                                 tx_bitrate_kbps,
@@ -4736,7 +4966,6 @@ impl HostEngine {
                             // Encode from the original f32 samples (not the i16
                             // noise-shaper output) so the lower 8 bits carry
                             // genuine 24-bit resolution when available.
-                            let mut enc_24 = [0u8; MAX_LOSSLESS_PCM24_BYTES];
                             let enc_len = encode_lossless_pcm24_subframe(
                                 &f32_subframes[sub_idx],
                                 &mut enc_24,
@@ -4761,15 +4990,14 @@ impl HostEngine {
                                     tx_bitrate_kbps,
                                 );
                             }
-                            let mut enc_sub = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                             let enc_len =
-                                encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc_sub);
+                                encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc_primary);
                             let len_be = (enc_len as u16).to_be_bytes();
                             primary_bundle[primary_cursor] = len_be[0];
                             primary_bundle[primary_cursor + 1] = len_be[1];
                             primary_cursor += 2;
                             primary_bundle[primary_cursor..primary_cursor + enc_len]
-                                .copy_from_slice(&enc_sub[..enc_len]);
+                                .copy_from_slice(&enc_primary[..enc_len]);
                             primary_cursor += enc_len;
                         }
                         subframe_ranges[sub_idx] = (entry_start, primary_cursor);
@@ -4834,7 +5062,6 @@ impl HostEngine {
             }
 
             let tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
-            let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
             let active_key = active_key_cache;
 
             // `is_dtx_active` was evaluated right after subframe collection,
@@ -4965,8 +5192,6 @@ impl HostEngine {
                                 active_key.is_some(),
                                 ADPCM_FEC_BYTES * 4,
                             )));
-                let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
-                let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                 // Non-Opus modes keep the existing ADPCM FEC packing exactly
                 // as before. OpusRld on Wi-Fi substitutes the exact prior Opus
                 // packets ([P-1] in fec_n1, [P-2] in fec_n2); OpusRld on a pure
@@ -5711,18 +5936,21 @@ mod tests {
         let baseline = t.diagnostics_summary();
         assert!(baseline.contains("cap_max_gap=0ms"), "{baseline}");
         assert!(baseline.contains("cap_gaps_gt20ms=0"), "{baseline}");
+        assert!(baseline.contains("cap_overflows=0"), "{baseline}");
         assert!(baseline.contains("send_err=0 "), "{baseline}");
         assert!(baseline.contains("profile=SmartAuto"), "{baseline}");
         assert!(baseline.contains("codec=Lossless LPC"), "{baseline}");
 
         t.capture_cb_max_gap_ms.store(37, Ordering::Relaxed);
         t.capture_cb_gaps_over_20ms.store(3, Ordering::Relaxed);
+        t.capture_ring_overflows.store(5, Ordering::Relaxed);
         t.tx_send_errors.store(9, Ordering::Relaxed);
         t.hotplug_rebinds.store(2, Ordering::Relaxed);
         t.rejected_handshakes.store(4, Ordering::Relaxed);
         let summary = t.diagnostics_summary();
         assert!(summary.contains("cap_max_gap=37ms"), "{summary}");
         assert!(summary.contains("cap_gaps_gt20ms=3"), "{summary}");
+        assert!(summary.contains("cap_overflows=5"), "{summary}");
         assert!(summary.contains("send_err=9 "), "{summary}");
         assert!(summary.contains("rebinds=2"), "{summary}");
         assert!(summary.contains("rej_hs=4"), "{summary}");
@@ -6139,6 +6367,28 @@ mod tests {
         // TEST-NET-3 is never a local tethering subnet.
         assert!(!is_usb_subnet_ip("203.0.113.7".parse().unwrap()));
         assert!(!is_usb_subnet_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_usb_subnet_cache_matches_cached_prefix_without_blocking() {
+        let cache = UsbSubnetCache::global();
+        {
+            let mut prefixes = cache.prefixes.lock().unwrap_or_else(|e| e.into_inner());
+            if !prefixes.contains(&[198, 51, 100]) {
+                prefixes.push([198, 51, 100]);
+            }
+            *cache
+                .last_refresh_trigger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+        assert!(is_usb_subnet_ip("198.51.100.42".parse().unwrap()));
+        assert!(!is_usb_subnet_ip("198.51.101.42".parse().unwrap()));
+        cache
+            .prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| *p != [198, 51, 100]);
     }
 
     #[test]

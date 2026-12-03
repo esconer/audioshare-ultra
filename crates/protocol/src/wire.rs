@@ -226,20 +226,34 @@ pub enum WireError {
 }
 
 impl WireHeader {
-    /// Branchless L1-cache nibble lookup table for CRC-16-CCITT (poly 0x1021)
-    const CRC16_LUT: [u16; 16] = [
-        0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7, 0x8108, 0x9129, 0xA14A,
-        0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
-    ];
+    /// Branchless L1-cache 256-entry byte lookup table for CRC-16-CCITT (poly 0x1021).
+    /// Halves the dependent lookup chain from 28 nibble steps to 14 byte steps per header.
+    const CRC16_BYTE_LUT: [u16; 256] = {
+        let mut table = [0u16; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut crc = (i as u16) << 8;
+            let mut bit = 0;
+            while bit < 8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x1021;
+                } else {
+                    crc <<= 1;
+                }
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
 
     #[inline]
     pub fn compute_crc16(bytes_14: &[u8; 14]) -> u16 {
         let mut crc: u16 = 0xFFFF;
         for &b in bytes_14 {
-            let idx_hi = ((crc >> 12) ^ ((b >> 4) as u16)) & 0x0F;
-            crc = (crc << 4) ^ Self::CRC16_LUT[idx_hi as usize];
-            let idx_lo = ((crc >> 12) ^ ((b & 0x0F) as u16)) & 0x0F;
-            crc = (crc << 4) ^ Self::CRC16_LUT[idx_lo as usize];
+            let idx = ((crc >> 8) as u8) ^ b;
+            crc = (crc << 8) ^ Self::CRC16_BYTE_LUT[idx as usize];
         }
         crc
     }

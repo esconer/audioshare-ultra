@@ -43,7 +43,7 @@ use audioshare_protocol::{
 };
 
 use crate::metrics::{
-    analyze_output_with_buffers, percentile, AlignedWavBuffers, AnalyzeConfig, QualityReport,
+    analyze_output_with_events, percentile, AlignedWavBuffers, AnalyzeConfig, QualityReport,
     SimCounters,
 };
 use crate::signals::{sample_at, SignalKind};
@@ -76,6 +76,11 @@ pub enum TransportMode {
     WifiLiveEdgeHeavy60,
     WifiApClumpResync184,
     WifiDolbySession2,
+    WifiTrackSwitchShortGap,
+    WifiDtxReorderedHbResume,
+    WifiSpikeThenCleanRecovery,
+    WifiDupAndReorderStorm,
+    SeqWrapMidClump,
     UsbClean,
     UsbCoalescingStall,
 }
@@ -105,6 +110,11 @@ impl TransportMode {
             Self::WifiLiveEdgeHeavy60,
             Self::WifiApClumpResync184,
             Self::WifiDolbySession2,
+            Self::WifiTrackSwitchShortGap,
+            Self::WifiDtxReorderedHbResume,
+            Self::WifiSpikeThenCleanRecovery,
+            Self::WifiDupAndReorderStorm,
+            Self::SeqWrapMidClump,
             Self::UsbClean,
             Self::UsbCoalescingStall,
         ]
@@ -134,6 +144,11 @@ impl TransportMode {
             Self::WifiLiveEdgeHeavy60 => "wifi_live_edge_60",
             Self::WifiApClumpResync184 => "wifi_ap_clump_184",
             Self::WifiDolbySession2 => "wifi_dolby_session2",
+            Self::WifiTrackSwitchShortGap => "wifi_track_switch_short_gap",
+            Self::WifiDtxReorderedHbResume => "wifi_dtx_reordered_hb_resume",
+            Self::WifiSpikeThenCleanRecovery => "wifi_spike_then_clean_recovery",
+            Self::WifiDupAndReorderStorm => "wifi_dup_and_reorder_storm",
+            Self::SeqWrapMidClump => "seq_wrap_mid_clump",
             Self::UsbClean => "usb_clean",
             Self::UsbCoalescingStall => "usb_coalesce_stall",
         }
@@ -151,7 +166,10 @@ impl TransportMode {
     }
 
     fn uses_smart_dtx(self) -> bool {
-        matches!(self, Self::WifiDtxClean | Self::WifiDtxDropEntry)
+        matches!(
+            self,
+            Self::WifiDtxClean | Self::WifiDtxDropEntry | Self::WifiDtxReorderedHbResume
+        )
     }
 }
 
@@ -580,6 +598,95 @@ pub fn presets() -> Vec<ScenarioPreset> {
                 ..Default::default()
             },
         },
+        ScenarioPreset {
+            id: "wifi_track_switch_short_gap",
+            description: "TrackFadeAndAttack on WifiModerate + SmartAuto with 40/150/800ms sub-DTX host capture pauses",
+            config: SimConfig {
+                name: "wifi_track_switch_short_gap".into(),
+                signal: SignalKind::TrackFadeAndAttack,
+                transport: TransportMode::WifiTrackSwitchShortGap,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 14.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_dtx_reordered_hb_resume",
+            description: "TrackFadeAndAttack with Smart DTX + UDP-reordered SilenceHeartbeat arriving 5ms after Song 2 resume",
+            config: SimConfig {
+                name: "wifi_dtx_reordered_hb_resume".into(),
+                signal: SignalKind::TrackFadeAndAttack,
+                transport: TransportMode::WifiDtxReorderedHbResume,
+                codec: CodecChoice::Lossless16,
+                smart_dtx: true,
+                duration_sec: 14.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_spike_then_clean_recovery",
+            description: "4s clean -> 4s harsh 120ms AP clumps -> 14s clean (verifies tail latency recovery)",
+            config: SimConfig {
+                name: "wifi_spike_then_clean_recovery".into(),
+                signal: SignalKind::SlowHighDuo,
+                transport: TransportMode::WifiSpikeThenCleanRecovery,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 22.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_bt_a2dp_44k1_coex",
+            description: "48kHz capture -> 44.1kHz HAL (20ms / 882-frame burst) + BT A2DP coex on WifiModerate",
+            config: SimConfig {
+                name: "wifi_bt_a2dp_44k1_coex".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiModerate,
+                codec: CodecChoice::SmartAuto,
+                cap_rate_hz: 48_000,
+                out_rate_hz: 44_100,
+                hal_period_ms: 20.0,
+                bt_coex: true,
+                duration_sec: 14.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_dup_and_reorder_storm",
+            description: "WifiModerate + 10% duplicate packets + 12% reordered packets",
+            config: SimConfig {
+                name: "wifi_dup_and_reorder_storm".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiDupAndReorderStorm,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 14.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "seq_wrap_mid_clump",
+            description: "Starts tx.seq=65480 across u16 wraparound under WifiHarsh clumps + FEC/RED",
+            config: SimConfig {
+                name: "seq_wrap_mid_clump".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::SeqWrapMidClump,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 12.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "hard_panned_stereo_clean",
+            description: "HardPannedStereo (L=440Hz, R=0 then L=0, R=1320Hz) on WifiClean",
+            config: SimConfig {
+                name: "hard_panned_stereo_clean".into(),
+                signal: SignalKind::HardPannedStereo,
+                transport: TransportMode::WifiClean,
+                codec: CodecChoice::Lossless16,
+                duration_sec: 10.0,
+                ..Default::default()
+            },
+        },
     ]
 }
 
@@ -637,6 +744,8 @@ struct NetworkChannel {
     next_wifi_stall_ms: f64,
     wifi_airtime_busy_until_ms: f64,
     ge_bad: bool,
+    last_dtx_hb: Option<Vec<u8>>,
+    reordered_hb_injected: bool,
 }
 
 impl NetworkChannel {
@@ -654,6 +763,8 @@ impl NetworkChannel {
             | TransportMode::WifiClean35ToCongested10Airtime => 35_100.0,
             TransportMode::WifiLiveEdgeHeavy60 => 1_800.0,
             TransportMode::WifiDolbySession2 => 1_500.0,
+            TransportMode::WifiSpikeThenCleanRecovery => 4_100.0,
+            TransportMode::SeqWrapMidClump => 120.0,
             _ => 2_000.0,
         };
         Self {
@@ -668,6 +779,8 @@ impl NetworkChannel {
             next_wifi_stall_ms,
             wifi_airtime_busy_until_ms: 0.0,
             ge_bad: false,
+            last_dtx_hb: None,
+            reordered_hb_injected: false,
         }
     }
 
@@ -687,6 +800,9 @@ impl NetworkChannel {
     }
 
     fn transmit_dtx_heartbeat(&mut self, send_ms: f64, bytes: Vec<u8>, counters: &mut SimCounters) {
+        if self.env.transport == TransportMode::WifiDtxReorderedHbResume {
+            self.last_dtx_hb = Some(bytes.clone());
+        }
         let drop_entry = self.env.transport == TransportMode::WifiDtxDropEntry
             && (6_980.0..7_120.0).contains(&send_ms);
         if drop_entry {
@@ -724,7 +840,7 @@ impl NetworkChannel {
                 };
                 self.in_flight.push((send_t + jitter, bytes));
             }
-            TransportMode::WifiModerate => {
+            TransportMode::WifiModerate | TransportMode::WifiTrackSwitchShortGap => {
                 if self.rng.next_f64() < 0.005 {
                     counters.packets_lost += 1;
                     return;
@@ -736,7 +852,7 @@ impl NetworkChannel {
                 }
                 self.in_flight.push((send_t + jitter, bytes));
             }
-            TransportMode::WifiHarsh => {
+            TransportMode::WifiHarsh | TransportMode::SeqWrapMidClump => {
                 if self.ge_loss(0.25, 0.04) {
                     counters.packets_lost += 1;
                     return;
@@ -1101,6 +1217,61 @@ impl NetworkChannel {
                 };
                 self.in_flight.push((arr, bytes));
             }
+            TransportMode::WifiDtxReorderedHbResume => {
+                let delay = 1.0 + self.rng.next_f64() * 1.5;
+                let arr = send_t + delay;
+                self.in_flight.push((arr, bytes));
+                if send_t >= 9_000.0 && !self.reordered_hb_injected {
+                    if let Some(hb) = self.last_dtx_hb.take() {
+                        self.reordered_hb_injected = true;
+                        counters.packets_reordered += 1;
+                        self.in_flight.push((arr + 5.0, hb));
+                    }
+                }
+            }
+            TransportMode::WifiSpikeThenCleanRecovery => {
+                if !(4_000.0..8_000.0).contains(&send_t) {
+                    if self.rng.next_f64() < 0.0005 {
+                        counters.packets_lost += 1;
+                        return;
+                    }
+                    let delay = 1.0 + self.rng.next_f64() * 1.5;
+                    self.in_flight.push((send_t + delay, bytes));
+                } else {
+                    if self.rng.next_f64() < 0.015 {
+                        counters.packets_lost += 1;
+                        return;
+                    }
+                    if send_t >= self.next_wifi_stall_ms {
+                        self.wifi_stall_until_ms = send_t + 115.0 + self.rng.next_f64() * 15.0;
+                        self.next_wifi_stall_ms = send_t + 800.0 + self.rng.next_f64() * 200.0;
+                    }
+                    let jitter = 1.5 + (4.5f64.ln() + 0.8 * self.rng.next_normal()).exp().min(45.0);
+                    let arr = if send_t < self.wifi_stall_until_ms {
+                        self.wifi_stall_until_ms + 0.05 * self.rng.next_f64()
+                    } else {
+                        send_t + jitter
+                    };
+                    self.in_flight.push((arr, bytes));
+                }
+            }
+            TransportMode::WifiDupAndReorderStorm => {
+                if self.rng.next_f64() < 0.005 {
+                    counters.packets_lost += 1;
+                    return;
+                }
+                let mut jitter = 1.0 + (4.0f64.ln() + 0.85 * self.rng.next_normal()).exp();
+                jitter = jitter.min(35.0);
+                if self.rng.next_f64() < 0.02 {
+                    jitter += 18.0 + self.rng.next_f64() * 20.0;
+                }
+                let arr = send_t + jitter;
+                if self.rng.next_f64() < 0.10 {
+                    let dup_delay = 1.0 + self.rng.next_f64() * 8.0;
+                    self.in_flight.push((arr + dup_delay, bytes.clone()));
+                }
+                self.in_flight.push((arr, bytes));
+            }
         }
     }
 
@@ -1152,11 +1323,19 @@ impl NetworkChannel {
             }
         });
         let reorder_pct = match self.env.transport {
-            TransportMode::WifiModerate => 5.0,
+            TransportMode::WifiModerate | TransportMode::WifiTrackSwitchShortGap => 5.0,
             TransportMode::WifiHarsh
+            | TransportMode::SeqWrapMidClump
             | TransportMode::WifiScanBlackout250
             | TransportMode::WifiOutage1200Recovery
             | TransportMode::WifiLatencyRamp190 => 8.0,
+            TransportMode::WifiSpikeThenCleanRecovery => {
+                if (4_000.0..8_000.0).contains(&t_ms) {
+                    8.0
+                } else {
+                    0.0
+                }
+            }
             TransportMode::WifiStepSpike180 | TransportMode::WifiClean32ToCongested170 => 10.0,
             TransportMode::WifiSevere15
             | TransportMode::WifiExtreme28
@@ -1165,7 +1344,8 @@ impl NetworkChannel {
             | TransportMode::WifiMarginalPingPong300
             | TransportMode::WifiLiveEdgeHeavy60
             | TransportMode::WifiApClumpResync184
-            | TransportMode::WifiDolbySession2 => 12.0,
+            | TransportMode::WifiDolbySession2
+            | TransportMode::WifiDupAndReorderStorm => 12.0,
             _ => 0.0,
         };
         if reorder_pct > 0.0 && arrived.len() >= 2 && self.rng.next_f64() * 100.0 < reorder_pct {
@@ -1245,7 +1425,11 @@ impl HostTxState {
             opus_red: OpusRedHistory::new(),
             fec_hist: [[0u8; ADPCM_FEC_BYTES]; 4],
             fec_hist_len: 0,
-            seq: 0,
+            seq: if config.transport == TransportMode::SeqWrapMidClump {
+                65_480
+            } else {
+                0
+            },
             subframe_cap_ts: vec![0.0; 65_536],
             subframe_lookahead_ms: vec![0.0; 65_536],
             last_tx_ms: -100.0,
@@ -1538,6 +1722,12 @@ pub(crate) fn ingest_arrived_packets(
         let is_dtx_hb = parsed.header.mode == CodecMode::SilenceHeartbeat
             || parsed.header.subframe_count == 0;
         if is_dtx_hb {
+            if rx.stream_initialized
+                && !rx.server_dtx_silent
+                && (parsed.header.sequence.wrapping_sub(rx.latest_rx_seq) as i16) < 0
+            {
+                continue;
+            }
             summary.was_dtx = true;
             if !rx.server_dtx_silent {
                 rx.server_dtx_silent = true;
@@ -2070,10 +2260,11 @@ pub(crate) fn refill_rx_fifo(
             >= one_subframe_samples + 32
     {
         let missing_delta = rx.latest_rx_seq.wrapping_sub(rx.next_play_seq) as i16;
+        let in_flight_wait =
+            in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes);
         let opus_slot_idx = (rx.next_play_seq as usize) & (RING_SLOTS - 1);
         let has_opus_slot = rx.opus_ring[opus_slot_idx].seq == Some(rx.next_play_seq);
-        let has_primary_slot = rx.sequencer.has_primary(rx.next_play_seq)
-            || (has_opus_slot && !rx.opus_ring[opus_slot_idx].from_red);
+        let has_primary_slot = rx.sequencer.has_primary(rx.next_play_seq) || has_opus_slot;
         let slot_missing = rx.sequencer.is_slot_missing(rx.next_play_seq) && !has_opus_slot;
         let live_edge_miss = slot_missing && missing_delta < 0;
         let plc_pace_ok = rx
@@ -2083,12 +2274,6 @@ pub(crate) fn refill_rx_fifo(
         if !plc_pace_ok && live_edge_miss {
             break;
         }
-        let in_flight_wait = if !slot_missing && rx.burst_fifo.available_samples() < fifo_watermark / 2
-        {
-            2
-        } else {
-            in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes)
-        };
         if should_hold_missing_slot(
             !has_primary_slot,
             rx.burst_fifo.available_samples(),
@@ -2518,6 +2703,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let end_ms = config.duration_sec * 1000.0;
     let mut t_ms = 0.0f64;
     let mut total_cap_frames_generated: u64 = 0;
+    let mut track_pause_stage: u8 = 0;
 
     while t_ms < end_ms {
         let next_arr_ms = net.next_arr_ms();
@@ -2536,6 +2722,22 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
 
         // 1. Host Capture
         if (t_ms - next_cap_ms).abs() < 1e-9 {
+            if config.transport == TransportMode::WifiTrackSwitchShortGap {
+                let pause_ms = match track_pause_stage {
+                    0 if t_ms >= 2_500.0 => Some(40.0),
+                    1 if t_ms >= 5_000.0 => Some(150.0),
+                    2 if t_ms >= 7_500.0 => Some(800.0),
+                    _ => None,
+                };
+                if let Some(p_ms) = pause_ms {
+                    track_pause_stage += 1;
+                    let skipped_frames =
+                        ((p_ms * config.cap_rate_hz as f64) / 1000.0).round() as u64;
+                    total_cap_frames_generated += skipped_frames;
+                    next_cap_ms += p_ms;
+                    continue;
+                }
+            }
             for i in 0..cap_frames {
                 let sample_t_sec =
                     ((total_cap_frames_generated + i as u64) as f64) / (config.cap_rate_hz as f64);
@@ -3228,7 +3430,11 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
         counters.target_buf_max_ms = *target_buf_samples.last().unwrap_or(&0.0);
     }
 
-    let (report, wavs) = analyze_output_with_buffers(
+    let codec_switch_times_ms: Vec<f64> = events
+        .iter()
+        .filter_map(|ev| matches!(ev.kind, SimEventKind::CodecSwitch { .. }).then_some(ev.time_ms))
+        .collect();
+    let (report, wavs) = analyze_output_with_events(
         AnalyzeConfig {
             signal: config.signal,
             out_rate_hz: config.out_rate_hz,
@@ -3239,6 +3445,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
         &latencies_ms,
         counters,
         config.capture_wavs,
+        &codec_switch_times_ms,
     );
 
     SimOutcome {

@@ -26,7 +26,7 @@ OPTIONS:
   --preset <id>              Load a preset scenario (alias: --scenario <id>)
   --scenario <id>            Load a preset scenario before applying explicit overrides
   --codec <name>             smart_auto | lossless_16 | lossless_24 | raw_pcm16 | vbr_<kbps>k | opus_<kbps>k | max_stab_96k
-  --signal <name>            slow_melody | high_melody | slow_high_duo | music_like | melody_then_silence | sine_1k | quiet_sine_1k | sine_sweep | transient | silence
+  --signal <name>            slow_melody | high_melody | slow_high_duo | music_like | melody_then_silence | track_fade_and_attack | hard_panned_stereo | hot_master_0dbfs | sine_1k | quiet_sine_1k | sine_sweep | transient | silence
   --transport <name>         wifi_clean | wifi_moderate | wifi_harsh | wifi_ramp190 | wifi_step180 | wifi_bimodal170 | wifi_dolby_session2 | wifi_ap_clump_184 | ...
   --hal-ms <ms>              Client output HAL callback period in ms (e.g. 5, 10, 20, 26.67)
   --rate <hz>                Client output sample rate in Hz (e.g. 44100, 48000, 96000)
@@ -76,6 +76,9 @@ fn print_list() {
         "slow_high_duo",
         "music_like",
         "melody_then_silence",
+        "track_fade_and_attack",
+        "hard_panned_stereo",
+        "hot_master_0dbfs",
         "sine_1k",
         "quiet_sine_1k",
         "sine_sweep",
@@ -125,10 +128,10 @@ fn format_event(ev: &SimEvent) -> String {
 fn print_report(name: &str, r: &QualityReport, csv: bool) {
     if csv {
         println!(
-            "scenario,snr_db,tracked_snr_db,seg_min_snr_db,thdn_pct,hf_err_db,spectral_lsd_db,oob_dbfs,rms_flickers,d1_spikes,flux_spikes,click_major,click_micro,silence_gaps,silence_gap_ms,burst_events,cadence_burst_pct,max_skip_ms,dropout_samples,xruns,partial_xruns,plc_frames,fec_healed,late_dropped,resync_stops,backlog_trims,live_jumps,codec_switches,fast_collapses,lat_p50_ms,lat_p95_ms,lat_p99_ms,target_buf_max_ms,locked_ppm"
+            "scenario,snr_db,tracked_snr_db,seg_min_snr_db,thdn_pct,hf_err_db,spectral_lsd_db,oob_dbfs,rms_flickers,d1_spikes,flux_spikes,click_major,click_micro,silence_gaps,silence_gap_ms,burst_events,cadence_burst_pct,max_skip_ms,dropout_samples,xruns,partial_xruns,plc_frames,fec_healed,late_dropped,resync_stops,backlog_trims,live_jumps,codec_switches,fast_collapses,lat_p50_ms,lat_p95_ms,lat_p99_ms,target_buf_max_ms,locked_ppm,lat_tail_p50_ms,lat_jitter_span_ms,true_peak_dbfs,clipped_samples,switch_clicks,stereo_crosstalk_db"
         );
         println!(
-            "{},{:.2},{:.2},{:.2},{:.4},{:.2},{:.3},{:.2},{},{},{},{},{},{},{:.2},{},{:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.1},{}",
+            "{},{:.2},{:.2},{:.2},{:.4},{:.2},{:.3},{:.2},{},{},{},{},{},{},{:.2},{},{:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.1},{},{:.2},{:.2},{:.2},{},{},{:.2}",
             name,
             r.snr_db,
             r.tracked_snr_db,
@@ -163,6 +166,12 @@ fn print_report(name: &str, r: &QualityReport, csv: bool) {
             r.latency.p99_ms,
             r.counters.target_buf_max_ms,
             r.counters.final_locked_ppm,
+            r.lat_tail_p50_ms,
+            r.lat_jitter_span_ms,
+            r.true_peak_dbfs,
+            r.clipped_samples,
+            r.switch_clicks,
+            r.stereo_crosstalk_db,
         );
         return;
     }
@@ -216,6 +225,15 @@ fn print_report(name: &str, r: &QualityReport, csv: bool) {
         r.latency.max_ms,
         r.counters.target_buf_max_ms,
         r.counters.final_locked_ppm
+    );
+    println!(
+        "Edge Metrics:    tail_p50={:.2} ms  jitter_span={:.2} ms  true_peak={:.2} dBFS  clipped={}  sw_clicks={}  xtalk={:.1} dB",
+        r.lat_tail_p50_ms,
+        r.lat_jitter_span_ms,
+        r.true_peak_dbfs,
+        r.clipped_samples,
+        r.switch_clicks,
+        r.stereo_crosstalk_db
     );
 }
 

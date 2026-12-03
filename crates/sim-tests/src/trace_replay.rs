@@ -171,6 +171,11 @@ pub fn parse_trace_str(text: &str) -> Result<Vec<TracePacketRecord>, String> {
     Ok(out)
 }
 
+/// Alias for [`parse_trace_str`] for CSV packet trace text.
+pub fn parse_trace_csv(text: &str) -> Result<Vec<TracePacketRecord>, String> {
+    parse_trace_str(text)
+}
+
 /// Read and parse a trace file from disk.
 pub fn parse_trace_file(path: &Path) -> Result<Vec<TracePacketRecord>, String> {
     let text = fs::read_to_string(path)

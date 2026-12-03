@@ -633,6 +633,8 @@ impl LinuxVirtualMicOutput {
                         if stdin.write_all(&bytes).is_err() {
                             break;
                         }
+                    } else if fifo.available_samples() == 0 {
+                        std::thread::sleep(Duration::from_millis(2));
                     } else {
                         std::thread::sleep(Duration::from_micros(500));
                     }
@@ -877,7 +879,8 @@ impl PhoneMicReceiver {
                     .ok()
                     .and_then(|o| {
                         if o.status.success() {
-                            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                            (!s.is_empty()).then_some(s)
                         } else {
                             None
                         }
@@ -885,23 +888,45 @@ impl PhoneMicReceiver {
 
                 // 2. Create a true non-monitor Virtual Microphone (`module-remap-source`)
                 //    so Zoom, Discord, Google Meet, Teams & Chrome show it as a real Microphone Input!
-                let remap_id = crate::discovery_and_os::pactl_command()
-                    .args([
-                        "load-module",
-                        "module-remap-source",
-                        "master=AudioShare_Phone_Mic_Sink.monitor",
-                        "source_name=AudioShare_Phone_Mic",
-                        "source_properties=device.description=AudioShare_Phone_Microphone",
-                    ])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        } else {
-                            None
-                        }
-                    });
+                let remap_id = if sink_id.is_some() {
+                    crate::discovery_and_os::pactl_command()
+                        .args([
+                            "load-module",
+                            "module-remap-source",
+                            "master=AudioShare_Phone_Mic_Sink.monitor",
+                            "source_name=AudioShare_Phone_Mic",
+                            "source_properties=device.description=AudioShare_Phone_Microphone",
+                        ])
+                        .output()
+                        .ok()
+                        .and_then(|o| {
+                            if o.status.success() {
+                                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                (!s.is_empty()).then_some(s)
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+
+                if sink_id.is_none() || remap_id.is_none() {
+                    if let Some(id) = remap_id.as_deref() {
+                        let _ = crate::discovery_and_os::pactl_command()
+                            .args(["unload-module", id])
+                            .output();
+                    }
+                    if let Some(id) = sink_id.as_deref() {
+                        let _ = crate::discovery_and_os::pactl_command()
+                            .args(["unload-module", id])
+                            .output();
+                    }
+                    return Err(
+                        "Failed to create Linux Virtual Microphone via pactl (ensure PulseAudio or PipeWire-Pulse is running, or switch to 'Play on PC Speakers')."
+                            .into(),
+                    );
+                }
 
                 // Do not overwrite `AudioShare_Ultra.monitor` if Linux per-app
                 // capture is currently isolating an application.
@@ -1059,6 +1084,16 @@ impl PhoneMicReceiver {
                 }
                 #[cfg(not(target_os = "android"))]
                 let mut sink_reopen = SinkReopenState::default();
+                #[cfg(not(target_os = "android"))]
+                {
+                    #[cfg(target_os = "linux")]
+                    let initial_sink_missing = mic_out.is_none() && !linux_output_active;
+                    #[cfg(not(target_os = "linux"))]
+                    let initial_sink_missing = mic_out.is_none();
+                    if initial_sink_missing {
+                        sink_reopen.mark_failed();
+                    }
+                }
 
                 #[cfg(target_os = "linux")]
                 let mut pull_sink_active = mic_out.is_some() || linux_output_active;
@@ -1137,7 +1172,15 @@ impl PhoneMicReceiver {
                     let base_depth = base_target_subframes.ceil() as i16;
                     let cb_subframes = cb_frames as f32 / SUBFRAME_FRAMES as f32;
 
-                    while let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) {
+                    // Cap per-tick UDP drains so a burst or flood cannot starve
+                    // the 2.5 ms playhead tick loop.
+                    const MAX_RX_PACKETS_PER_TICK: usize = 128;
+                    let mut rx_drained = 0usize;
+                    while rx_drained < MAX_RX_PACKETS_PER_TICK {
+                        let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) else {
+                            break;
+                        };
+                        rx_drained += 1;
                         let parsed =
                             match ParsedPacket::parse_and_decrypt(
                                 &mut recv_buf[..len],
@@ -1182,6 +1225,15 @@ impl PhoneMicReceiver {
                             // the next real packet starts a fresh cushion
                             // instead of replaying stale concealment.
                             if parsed.header.mode == CodecMode::SilenceHeartbeat {
+                                // Ignore stale/reordered DTX heartbeats from before
+                                // already-received audio so a late heartbeat never
+                                // wipes active playback (mirrors ClientEngine).
+                                if initialized
+                                    && !dtx_silent
+                                    && (base_seq.wrapping_sub(latest_seq) as i16) < 0
+                                {
+                                    continue;
+                                }
                                 sequencer.reset();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {

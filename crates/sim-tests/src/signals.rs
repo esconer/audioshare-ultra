@@ -17,6 +17,9 @@ pub enum SignalKind {
     HighMelody,
     SlowHighDuo,
     MelodyThenSilence,
+    TrackFadeAndAttack,
+    HardPannedStereo,
+    HotMaster0dbfs,
 }
 
 impl SignalKind {
@@ -33,6 +36,9 @@ impl SignalKind {
             "high_melody" | "high" => Some(Self::HighMelody),
             "slow_high_duo" | "duo" => Some(Self::SlowHighDuo),
             "melody_then_silence" | "dtx" => Some(Self::MelodyThenSilence),
+            "track_fade_and_attack" | "track_fade" => Some(Self::TrackFadeAndAttack),
+            "hard_panned_stereo" | "hard_pan" => Some(Self::HardPannedStereo),
+            "hot_master_0dbfs" | "hot_master" => Some(Self::HotMaster0dbfs),
             _ => None,
         }
     }
@@ -50,6 +56,9 @@ impl SignalKind {
             Self::HighMelody => "high_melody",
             Self::SlowHighDuo => "slow_high_duo",
             Self::MelodyThenSilence => "melody_then_silence",
+            Self::TrackFadeAndAttack => "track_fade_and_attack",
+            Self::HardPannedStereo => "hard_panned_stereo",
+            Self::HotMaster0dbfs => "hot_master_0dbfs",
         }
     }
 
@@ -87,6 +96,21 @@ impl SignalKind {
                     + 0.08 * TAU * 5_350.0 * dt
                     + 0.03 * TAU * 8_810.0 * dt
                     + 0.002
+            }
+            Self::TrackFadeAndAttack => {
+                0.35 * TAU * 440.0 * dt
+                    + 0.15 * TAU * 880.0 * dt
+                    + 0.42 * TAU * 2_400.0 * dt
+                    + 0.30 * TAU * 330.0 * dt
+                    + 0.02
+            }
+            Self::HardPannedStereo => 0.5 * TAU * 1_320.0 * dt + 0.002,
+            Self::HotMaster0dbfs => {
+                0.45 * TAU * 55.0 * dt
+                    + 0.25 * TAU * 220.0 * dt
+                    + 0.18 * TAU * 1_760.0 * dt
+                    + 0.097 * TAU * 7_040.0 * dt
+                    + 0.005
             }
         }
     }
@@ -131,6 +155,20 @@ impl SignalKind {
                 let w2 = TAU * 5_350.0 * dt;
                 let w3 = TAU * 8_810.0 * dt;
                 0.28 * w1 * w1 + 0.08 * w2 * w2 + 0.03 * w3 * w3 + 0.001
+            }
+            Self::TrackFadeAndAttack => {
+                let w_att = TAU * 2_400.0 * dt;
+                let w_hi = TAU * 880.0 * dt;
+                0.42 * w_att * w_att + 0.15 * w_hi * w_hi + 0.005
+            }
+            Self::HardPannedStereo => {
+                let w = TAU * 1_320.0 * dt;
+                0.5 * w * w + 0.001
+            }
+            Self::HotMaster0dbfs => {
+                let w1 = TAU * 1_760.0 * dt;
+                let w2 = TAU * 7_040.0 * dt;
+                0.18 * w1 * w1 + 0.097 * w2 * w2 + 0.002
             }
         }
     }
@@ -249,6 +287,83 @@ pub fn sample_at(kind: SignalKind, t_sec: f64, duration_sec: f64) -> (f32, f32) 
             } else {
                 eval_slow_high_duo(t_sec)
             }
+        }
+        SignalKind::TrackFadeAndAttack => {
+            // Song 1 (440 + 880 Hz) plays [0..2.5s), fades down to -60 dBFS over [2.5..3.5s),
+            // drops to digital silence for [3.5..9.5s) (6.0s gap > 3.0s Smart DTX threshold),
+            // then Song 2 opens at 9.5s with a sharp -3 dBFS (~0.707) transient attack + bass note.
+            if t_sec < 3.5 {
+                let gain = if t_sec < 2.5 {
+                    1.0
+                } else {
+                    let frac = (t_sec - 2.5).clamp(0.0, 1.0);
+                    10.0f64.powf(-3.0 * frac)
+                };
+                let l = gain
+                    * (0.35 * (TAU * 440.0 * t_sec).sin()
+                        + 0.15 * (TAU * 880.0 * t_sec + 0.2).sin());
+                let r = gain
+                    * (0.35 * (TAU * 440.0 * t_sec + 0.3).sin()
+                        + 0.15 * (TAU * 880.0 * t_sec + 0.7).sin());
+                (l as f32, r as f32)
+            } else if t_sec < 9.5 {
+                (0.0, 0.0)
+            } else {
+                let dt = t_sec - 9.5;
+                let ramp = if dt < 0.002 {
+                    0.5 * (1.0 - (std::f64::consts::PI * dt / 0.002).cos())
+                } else {
+                    1.0
+                };
+                let attack = 0.42 * (-dt * 45.0).exp() * (TAU * 2_400.0 * dt).sin();
+                let bass_l = 0.30 * (TAU * 82.41 * dt).sin()
+                    + 0.18 * (TAU * 164.81 * dt + 0.2).sin()
+                    + 0.08 * (TAU * 329.63 * dt + 0.4).sin();
+                let bass_r = 0.30 * (TAU * 82.41 * dt + 0.15).sin()
+                    + 0.18 * (TAU * 164.81 * dt + 0.5).sin()
+                    + 0.08 * (TAU * 329.63 * dt + 0.9).sin();
+                let l = (ramp * (attack + bass_l)).clamp(-0.707, 0.707);
+                let r = (ramp * (attack * 0.95 + bass_r)).clamp(-0.707, 0.707);
+                (l as f32, r as f32)
+            }
+        }
+        SignalKind::HardPannedStereo => {
+            // First half: Left = 440 Hz sine (-6 dBFS = 0.5), Right = 0.0.
+            // Second half: Left = 0.0, Right = 1320 Hz sine (-6 dBFS = 0.5).
+            // 5 ms cosine edge taper around midpoint prevents an artificial step click.
+            let half = duration_sec.max(2.0) * 0.5;
+            let taper = 0.005;
+            if t_sec < half {
+                let env = if t_sec > half - taper {
+                    let frac = ((half - t_sec) / taper).clamp(0.0, 1.0);
+                    0.5 * (1.0 - (std::f64::consts::PI * frac).cos())
+                } else {
+                    1.0
+                };
+                let l = 0.5 * env * (TAU * 440.0 * t_sec).sin();
+                (l as f32, 0.0)
+            } else {
+                let env = if t_sec < half + taper {
+                    let frac = ((t_sec - half) / taper).clamp(0.0, 1.0);
+                    0.5 * (1.0 - (std::f64::consts::PI * frac).cos())
+                } else {
+                    1.0
+                };
+                let r = 0.5 * env * (TAU * 1_320.0 * t_sec).sin();
+                (0.0, r as f32)
+            }
+        }
+        SignalKind::HotMaster0dbfs => {
+            // -0.2 dBFS (~0.9772) multi-tone bass + mid + treble master.
+            let l = 0.45 * (TAU * 55.0 * t_sec).sin()
+                + 0.25 * (TAU * 220.0 * t_sec + 0.1).sin()
+                + 0.18 * (TAU * 1_760.0 * t_sec + 0.3).sin()
+                + 0.097 * (TAU * 7_040.0 * t_sec + 0.5).sin();
+            let r = 0.45 * (TAU * 55.0 * t_sec + 0.2).sin()
+                + 0.25 * (TAU * 220.0 * t_sec + 0.6).sin()
+                + 0.18 * (TAU * 1_760.0 * t_sec + 0.9).sin()
+                + 0.097 * (TAU * 7_040.0 * t_sec + 1.2).sin();
+            (l as f32, r as f32)
         }
     }
 }

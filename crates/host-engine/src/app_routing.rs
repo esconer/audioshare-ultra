@@ -11,6 +11,12 @@ static ROUTED_SINK_INPUTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Ve
 static CREATED_APP_ROUTING_SINK_MODULE: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 
+/// Previous `@DEFAULT_SOURCE@` captured before `route_single_app_to_audioshare`
+/// redirects it to `AudioShare_Ultra.monitor`, so `restore_all_apps_to_default_sink`
+/// restores the user's real microphone instead of `<default_sink>.monitor`.
+#[cfg(target_os = "linux")]
+static PREV_DEFAULT_SOURCE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 #[cfg(target_os = "linux")]
 pub(crate) fn take_created_sink_module_id() -> Option<String> {
     CREATED_APP_ROUTING_SINK_MODULE
@@ -504,6 +510,7 @@ pub(crate) fn spawn_windows_process_loopback(
                                 break 'capture;
                             }
                         }
+                        let mut pushed_any = false;
                         loop {
                             let pkt_frames = match capture.GetNextPacketSize() {
                                 Ok(n) => n,
@@ -541,10 +548,13 @@ pub(crate) fn spawn_windows_process_loopback(
                                 let slice = core::slice::from_raw_parts(data_ptr as *const f32, total_samples);
                                 ring.push_samples(slice);
                             }
-                            // Never block the RT capture thread; wake the TX
-                            // loop after publishing samples into the ring.
-                            wakeup.notify();
+                            pushed_any = true;
                             let _ = capture.ReleaseBuffer(frames);
+                        }
+                        if pushed_any {
+                            // Wake the TX loop once per WASAPI event after draining
+                            // all queued packets into the ring.
+                            wakeup.notify();
                         }
                     }
                     let _ = client.Stop();
@@ -972,7 +982,20 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         if status.success() {
             // Only switch the capture source AFTER move-sink-input succeeded so
             // a failed route never leaves @DEFAULT_SOURCE@ stranded on an empty
-            // null sink monitor.
+            // null sink monitor. Snapshot the user's real default source first.
+            if let Ok(out) = crate::discovery_and_os::pactl_command()
+                .arg("get-default-source")
+                .output()
+            {
+                if out.status.success() {
+                    let prev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !prev.is_empty() && prev != "AudioShare_Ultra.monitor" {
+                        *PREV_DEFAULT_SOURCE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(prev);
+                    }
+                }
+            }
             let _ = crate::discovery_and_os::pactl_command()
                 .args(["set-default-source", "AudioShare_Ultra.monitor"])
                 .output();
@@ -1036,9 +1059,13 @@ pub fn restore_all_apps_to_default_sink() -> String {
                 .args(["move-sink-input", &id.to_string(), "@DEFAULT_SINK@"])
                 .output();
         }
-        // Always restore `@DEFAULT_SOURCE@` if it is still pointing at
-        // `AudioShare_Ultra.monitor`, even if the isolated app already exited
-        // (`to_restore.is_empty()`).
+        let prev_source = PREV_DEFAULT_SOURCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Always restore `@DEFAULT_SOURCE@` to the previously snapshotted real
+        // microphone if it is still pointing at `AudioShare_Ultra.monitor`, even
+        // if the isolated app already exited (`to_restore.is_empty()`).
         let current_source = crate::discovery_and_os::pactl_command()
             .arg("get-default-source")
             .output()
@@ -1046,7 +1073,16 @@ pub fn restore_all_apps_to_default_sink() -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         if !to_restore.is_empty() || current_source == "AudioShare_Ultra.monitor" {
-            if let Ok(out) = crate::discovery_and_os::pactl_command().arg("get-default-sink").output() {
+            if let Some(prev) =
+                prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
+            {
+                let _ = crate::discovery_and_os::pactl_command()
+                    .args(["set-default-source", &prev])
+                    .output();
+            } else if let Ok(out) = crate::discovery_and_os::pactl_command()
+                .arg("get-default-sink")
+                .output()
+            {
                 let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !sink.is_empty() && sink != "AudioShare_Ultra" {
                     let _ = crate::discovery_and_os::pactl_command()

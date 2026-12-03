@@ -85,6 +85,12 @@ pub struct QualityReport {
     pub idle_peak_dbfs: f64,
     pub latency: LatencyStats,
     pub counters: SimCounters,
+    pub lat_tail_p50_ms: f64,
+    pub lat_jitter_span_ms: f64,
+    pub true_peak_dbfs: f64,
+    pub clipped_samples: u64,
+    pub switch_clicks: u32,
+    pub stereo_crosstalk_db: f64,
 }
 
 /// Time-aligned interleaved stereo buffers (reference, output, and error diff).
@@ -278,7 +284,8 @@ fn detect_clicks_and_spikes(
     signal: SignalKind,
     out_rate_hz: u32,
     active: &[(f32, f32, f64, Option<f64>)],
-) -> (f64, u64, u64, u64) {
+    codec_switch_times_ms: &[f64],
+) -> (f64, u64, u64, u64, u32) {
     let d1_thresh = (signal.expected_max_d1(out_rate_hz) * 2.2 + 0.015).max(0.015);
     let expected_d2 = signal.expected_max_d2(out_rate_hz);
     let major_thresh = (expected_d2 * 2.5 + 0.015).max(0.015);
@@ -291,6 +298,8 @@ fn detect_clicks_and_spikes(
     let mut last_major_idx = 0usize;
     let mut last_micro_idx = 0usize;
     let mut last_d1_idx = 0usize;
+    let mut last_switch_idx = 0usize;
+    let mut switch_clicks = 0u32;
 
     for i in 2..active.len() {
         let d1 = (active[i].0 as f64 - active[i - 1].0 as f64)
@@ -304,17 +313,36 @@ fn detect_clicks_and_spikes(
             );
         max_d2_jump = max_d2_jump.max(d2);
         if !matches!(signal, SignalKind::Transient | SignalKind::Silence) {
+            let mut any_glitch = false;
             if d1 > d1_thresh && (last_d1_idx == 0 || i - last_d1_idx >= debounce_frames) {
                 d1_spikes += 1;
                 last_d1_idx = i;
+                any_glitch = true;
             }
             if d2 > major_thresh && (last_major_idx == 0 || i - last_major_idx >= debounce_frames) {
                 click_count_major += 1;
                 last_major_idx = i;
+                any_glitch = true;
             }
             if d2 > micro_thresh && (last_micro_idx == 0 || i - last_micro_idx >= debounce_frames) {
                 click_count_micro += 1;
                 last_micro_idx = i;
+                any_glitch = true;
+            }
+            if any_glitch
+                && !codec_switch_times_ms.is_empty()
+                && (last_switch_idx == 0 || i - last_switch_idx >= debounce_frames)
+            {
+                let t_out = active[i].2;
+                let t_src_opt = active[i].3;
+                let near_switch = codec_switch_times_ms.iter().any(|&sw_t| {
+                    (t_out - sw_t).abs() <= 25.0
+                        || t_src_opt.is_some_and(|t_src| (t_src - sw_t).abs() <= 25.0)
+                });
+                if near_switch {
+                    switch_clicks = switch_clicks.saturating_add(1);
+                    last_switch_idx = i;
+                }
             }
         }
     }
@@ -323,6 +351,7 @@ fn detect_clicks_and_spikes(
         click_count_major,
         click_count_micro,
         d1_spikes,
+        switch_clicks,
     )
 }
 
@@ -724,6 +753,19 @@ pub fn analyze_output_with_buffers(
     counters: SimCounters,
     capture_wavs: bool,
 ) -> (QualityReport, Option<AlignedWavBuffers>) {
+    analyze_output_with_events(cfg, out_frames, latencies_ms, counters, capture_wavs, &[])
+}
+
+/// Evaluate rendered stereo output frames against `cfg.signal`, incorporating
+/// `CodecSwitch` timestamps (ms) for switch-click attribution.
+pub fn analyze_output_with_events(
+    cfg: AnalyzeConfig,
+    out_frames: &[(f32, f32, f64, Option<f64>)],
+    latencies_ms: &[f64],
+    counters: SimCounters,
+    capture_wavs: bool,
+    codec_switch_times_ms: &[f64],
+) -> (QualityReport, Option<AlignedWavBuffers>) {
     let signal = cfg.signal;
     let out_rate_hz = cfg.out_rate_hz;
     let drift_ppm = cfg.drift_ppm;
@@ -736,8 +778,46 @@ pub fn analyze_output_with_buffers(
 
     let (dropout_samples, idle_noise_dbfs, idle_peak_dbfs) =
         compute_dropout_and_idle(signal, out_rate_hz, active);
-    let (max_d2_jump, click_count_major, click_count_micro, d1_spikes) =
-        detect_clicks_and_spikes(signal, out_rate_hz, active);
+    let (max_d2_jump, click_count_major, click_count_micro, d1_spikes, switch_clicks) =
+        detect_clicks_and_spikes(signal, out_rate_hz, active, codec_switch_times_ms);
+
+    let mut peak_abs = 0.0f64;
+    let mut clipped_samples = 0u64;
+    for &(l, r, _, _) in out_frames {
+        let al = (l as f64).abs();
+        let ar = (r as f64).abs();
+        peak_abs = peak_abs.max(al).max(ar);
+        if al >= 0.9995 {
+            clipped_samples += 1;
+        }
+        if ar >= 0.9995 {
+            clipped_samples += 1;
+        }
+    }
+    let true_peak_dbfs = 20.0 * (peak_abs + 1e-12).log10();
+
+    let lat_tail_p50_ms = if let Some(last) = out_frames.last() {
+        let tail_start_ms = (last.2 - 3_000.0).max(0.0);
+        let mut tail_lats: Vec<f64> = out_frames
+            .iter()
+            .filter_map(|&(_, _, out_t, ts_opt)| {
+                if out_t >= tail_start_ms {
+                    ts_opt.map(|src_t| (out_t - src_t).max(0.0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if tail_lats.is_empty() {
+            latency.p50_ms
+        } else {
+            tail_lats.sort_by(|a, b| a.total_cmp(b));
+            percentile(&tail_lats, 0.50)
+        }
+    } else {
+        0.0
+    };
+    let lat_jitter_span_ms = (latency.p95_ms - latency.p50_ms).max(0.0);
 
     let win_frames = (out_rate_hz as usize / 2).max(1);
     let mut win_fits: Vec<(f64, f64)> = Vec::with_capacity(active.len() / win_frames + 1);
@@ -798,6 +878,9 @@ pub fn analyze_output_with_buffers(
     let mut cad_frame_idx = 0usize;
     let mut cad_total_blocks = 0u64;
     let mut cad_burst_blocks = 0u64;
+    let mut xtalk_active_sq = 0.0f64;
+    let mut xtalk_bleed_sq = 0.0f64;
+    let mut xtalk_frames = 0u64;
 
     for (idx, &(l, r, t_out, t_src_opt)) in active.iter().enumerate() {
         let (slope, intercept) = win_fits[idx / win_frames];
@@ -825,6 +908,25 @@ pub fn analyze_output_with_buffers(
         let (trl, trr) = if let Some(t_src) = t_src_opt {
             let t_exact = ((t_src + best_tracked_off_ms) / 1000.0) * host_clock_scale;
             let (trl, trr) = sample_at(signal, t_exact, duration_sec);
+            let trl_abs = (trl as f64).abs();
+            let trr_abs = (trr as f64).abs();
+            if trl_abs > 0.05 && trr_abs < 1e-6 {
+                let (_, r_prev) = sample_at(signal, t_exact - 0.015, duration_sec);
+                let (_, r_next) = sample_at(signal, t_exact + 0.015, duration_sec);
+                if (r_prev as f64).abs() < 1e-6 && (r_next as f64).abs() < 1e-6 {
+                    xtalk_active_sq += (l as f64) * (l as f64);
+                    xtalk_bleed_sq += (r as f64) * (r as f64);
+                    xtalk_frames += 1;
+                }
+            } else if trr_abs > 0.05 && trl_abs < 1e-6 {
+                let (l_prev, _) = sample_at(signal, t_exact - 0.015, duration_sec);
+                let (l_next, _) = sample_at(signal, t_exact + 0.015, duration_sec);
+                if (l_prev as f64).abs() < 1e-6 && (l_next as f64).abs() < 1e-6 {
+                    xtalk_active_sq += (r as f64) * (r as f64);
+                    xtalk_bleed_sq += (l as f64) * (l as f64);
+                    xtalk_frames += 1;
+                }
+            }
             let tdl = l as f64 - trl as f64;
             let tdr = r as f64 - trr as f64;
             tracked_sig_sq += (trl as f64) * (trl as f64) + (trr as f64) * (trr as f64);
@@ -995,6 +1097,16 @@ pub fn analyze_output_with_buffers(
         idle_peak_dbfs,
         latency,
         counters,
+        lat_tail_p50_ms,
+        lat_jitter_span_ms,
+        true_peak_dbfs,
+        clipped_samples,
+        switch_clicks,
+        stereo_crosstalk_db: if xtalk_frames >= 100 && xtalk_active_sq > 1e-9 {
+            10.0 * ((xtalk_bleed_sq / xtalk_active_sq) + 1e-14).log10()
+        } else {
+            -140.0
+        },
     };
     (report, wav_bufs)
 }

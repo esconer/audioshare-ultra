@@ -5,3 +5,4 @@
     native <methods>;
 }
 -keepclassmembers class * { native <methods>; }
+-keepattributes SourceFile,LineNumberTable
