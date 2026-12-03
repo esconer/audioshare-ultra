@@ -102,8 +102,8 @@ const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
 const SMART_AUTO_PROBE_DWELL: Duration = Duration::from_secs(15);
 /// Collapse out of Lossless back into Opus faster than this indicates the
 /// Wi-Fi link cannot sustain lossless airtime.
-const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(2);
-/// Consecutive fast (`< 2 s`) collapses before engaging the Lossless lockout.
+const SMART_AUTO_FAST_COLLAPSE_WINDOW: Duration = Duration::from_secs(5);
+/// Consecutive fast (`< 5 s`) collapses before engaging the Lossless lockout.
 const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = 2;
 /// Duration Smart Auto stays pinned to Opus (`release_floor = 46‰`) after
 /// repeated fast collapses out of Lossless.
@@ -250,8 +250,8 @@ impl LossGovernor {
 ///
 /// Requires 15 s of clean dwell in `<= 120‰` (`Opus 224k/320k sf=2`) before
 /// permitting `LossGovernor` to release below `46‰`, suppresses 2-sf
-/// opportunistic `pair_fec` after a `< 2 s` collapse out of Lossless, and
-/// engages a 300 s Lossless lockout after 2 consecutive `< 2 s` collapses.
+/// opportunistic `pair_fec` after a `< 5 s` collapse out of Lossless, and
+/// engages a 300 s Lossless lockout after 2 consecutive `< 5 s` collapses.
 #[derive(Debug)]
 struct SmartAutoProbeGate {
     dwell_since: Option<Instant>,
@@ -334,7 +334,7 @@ impl SmartAutoProbeGate {
     }
 
     /// Observe the final transmitted codec mode for `SmartAuto` Wi-Fi packets.
-    /// Returns `true` when 2 consecutive `< 2 s` collapses engage the 300 s
+    /// Returns `true` when 2 consecutive `< 5 s` collapses engage the 300 s
     /// Lossless lockout.
     fn observe_tx_mode(
         &mut self,
@@ -371,9 +371,12 @@ impl SmartAutoProbeGate {
                         self.lockout_until = Some(now + SMART_AUTO_LOSSLESS_LOCKOUT);
                         return true;
                     }
-                } else {
-                    self.fast_collapses = 0;
                 }
+                // Note: do NOT reset `fast_collapses` on a 5..15 s collapse;
+                // only surviving >= SMART_AUTO_COLLAPSE_RESET_AFTER (15 s) in
+                // Lossless clears `fast_collapses` (handled above). This stops
+                // links with periodic 2.5-10 s Wi-Fi clumps from ping-ponging
+                // Opus <-> Lossless indefinitely.
             }
         }
         false
@@ -1987,6 +1990,9 @@ fn pack_and_send(
     outcomes: &mut Vec<(SocketAddr, PeerSendOutcome)>,
 ) -> bool {
     outcomes.clear();
+    if targets.is_empty() {
+        return false;
+    }
     let Ok(pkt_len) =
         pack_datagram_with_key(header, primary, fec_n1, fec_n2, session_key, datagram)
     else {
@@ -4325,10 +4331,10 @@ impl HostEngine {
                                 &mut probe_gate,
                                 now_fb,
                             );
+                            // Raw report drives the consecutive-window counter;
+                            // the paced estimate keeps it armed through the hold.
+                            high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
                         }
-                        // Raw report drives the consecutive-window counter;
-                        // the paced estimate keeps it armed through the hold.
-                        high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
                         clean_link_promoter.update(
                             raw_worst,
                             loss_governor.value,
@@ -4674,8 +4680,10 @@ impl HostEngine {
                     // Linux PipeWire delivers 2.5-5 ms chunks; fall back to silence
                     // after 40 ms on track-change/suspend pauses instead of starving
                     // the client for 80 ms. Windows keeps 80 ms for 10-22 ms WASAPI.
-                    if now_ms.saturating_sub(last_cb) <= capture_idle_ms {
-                        capture_wakeup.wait_bounded(seen, Duration::from_micros(1500));
+                    let elapsed_cb = now_ms.saturating_sub(last_cb);
+                    if elapsed_cb <= capture_idle_ms {
+                        let rem_ms = capture_idle_ms.saturating_sub(elapsed_cb).clamp(1, 5);
+                        capture_wakeup.wait_bounded(seen, Duration::from_millis(rem_ms));
                         continue;
                     }
                 } else if !cached_all_usb {
@@ -5510,7 +5518,7 @@ pub mod sim_internals {
     /// Fast collapse threshold (seconds) out of Lossless into Opus.
     pub const SMART_AUTO_FAST_COLLAPSE_WINDOW_SECS: u64 =
         super::SMART_AUTO_FAST_COLLAPSE_WINDOW.as_secs();
-    /// Consecutive `< 2 s` collapses required to engage Lossless lockout.
+    /// Consecutive `< 5 s` collapses required to engage Lossless lockout.
     pub const SMART_AUTO_LOCKOUT_COLLAPSE_COUNT: u8 = super::SMART_AUTO_LOCKOUT_COLLAPSE_COUNT;
     /// Duration (seconds) of the Lossless lockout after repeated fast collapses.
     pub const SMART_AUTO_LOSSLESS_LOCKOUT_SECS: u64 = super::SMART_AUTO_LOSSLESS_LOCKOUT.as_secs();
@@ -8544,6 +8552,41 @@ mod tests {
         ));
         assert_eq!(gate.fast_collapses, 0);
         assert!(!gate.should_suppress_pair_fec());
+    }
+
+    #[test]
+    fn test_smart_auto_probe_gate_catches_4s_collapse_and_preserves_count_under_15s() {
+        let base = Instant::now();
+        let mut gate = SmartAutoProbeGate::new();
+
+        // Collapse #1 at 4.0 s (< 5 s fast window) increments fast_collapses to 1.
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, base));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            base + Duration::from_secs(4),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+
+        // A 10 s stint (< 15 s reset threshold) that still collapses must NOT wipe fast_collapses.
+        let t2 = base + Duration::from_secs(30);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t2));
+        assert!(!gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            t2 + Duration::from_secs(10),
+        ));
+        assert_eq!(gate.fast_collapses, 1);
+
+        // Next fast collapse (< 5 s) engages the 300 s Lossless lockout.
+        let t3 = base + Duration::from_secs(60);
+        assert!(!gate.observe_tx_mode(CodecMode::StudioLosslessLpc, 0, t3));
+        assert!(gate.observe_tx_mode(
+            CodecMode::OpusRld,
+            80,
+            t3 + Duration::from_millis(2500),
+        ));
+        assert!(gate.lockout_until.is_some());
     }
 
     #[test]

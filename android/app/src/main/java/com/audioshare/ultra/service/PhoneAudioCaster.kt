@@ -149,9 +149,9 @@ class PhoneAudioCaster(
                     )
                     val subframe = FloatArray(240) // 120 stereo frames = 2.5 ms
                     var consecutiveZeroReads = 0
-                    while (running) {
+                    while (running && !stopRequested) {
                         var offset = 0
-                        while (offset < subframe.size && running) {
+                        while (offset < subframe.size && running && !stopRequested) {
                             val read = activeRecord.read(
                                 subframe,
                                 offset,

@@ -201,7 +201,9 @@ fun QrScannerDialog(
                                                     handled.compareAndSet(false, true)
                                                 ) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
-                                                        onScanned(host, pin)
+                                                        if (!disposed.get()) {
+                                                            onScanned(host, pin)
+                                                        }
                                                     }
                                                 }
                                             }

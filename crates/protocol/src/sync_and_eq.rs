@@ -194,11 +194,13 @@ impl BauerCrossfeedFilter {
     #[inline]
     pub fn process_with_enable(&mut self, stereo: &mut [f32], enabled: bool) {
         if !enabled && self.wet_mix <= 1.0e-5 {
-            self.wet_mix = 0.0;
-            self.delay_l = [0.0; 16];
-            self.delay_r = [0.0; 16];
-            self.lp_l = 0.0;
-            self.lp_r = 0.0;
+            if self.wet_mix > 0.0 {
+                self.wet_mix = 0.0;
+                self.delay_l = [0.0; 16];
+                self.delay_r = [0.0; 16];
+                self.lp_l = 0.0;
+                self.lp_r = 0.0;
+            }
             return;
         }
 

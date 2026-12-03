@@ -392,7 +392,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // Auto-mute if wired headphones are unplugged or Bluetooth earbuds disconnect unexpectedly
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !serviceStopped && isStreaming) {
                 runCatching {
                     nativeLogEvent(1, "audio-noisy", "Audio becoming noisy - output auto-muted")
                 }
@@ -980,7 +980,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private fun reportBluetoothRoute() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)

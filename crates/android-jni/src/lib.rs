@@ -421,13 +421,29 @@ fn initial_party_peers(
 /// dynamic HELLO/feedback source (`IP:65530`); that is still one listener for
 /// codec-policy purposes, not two.
 fn unique_peer_ip_count(peers: &HashMap<SocketAddr, PartyPeerState>) -> usize {
-    let mut ips: Vec<IpAddr> = Vec::with_capacity(peers.len());
+    const STACK_CAP: usize = MAX_PARTY_PEERS * 2;
+    let mut stack_ips: [Option<IpAddr>; STACK_CAP] = [None; STACK_CAP];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<IpAddr>> = None;
     for addr in peers.keys() {
-        if !ips.contains(&addr.ip()) {
-            ips.push(addr.ip());
+        let ip = addr.ip();
+        if let Some(ref mut vec) = overflow {
+            if !vec.contains(&ip) {
+                vec.push(ip);
+            }
+        } else if !stack_ips[..count].contains(&Some(ip)) {
+            if count < STACK_CAP {
+                stack_ips[count] = Some(ip);
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(peers.len());
+                vec.extend(stack_ips.iter().flatten().copied());
+                vec.push(ip);
+                overflow = Some(vec);
+            }
         }
     }
-    ips.len()
+    overflow.map_or(count, |v| v.len())
 }
 
 /// True when this IP is already registered on any port. At the peer cap an
@@ -677,6 +693,20 @@ impl AdbMicTcpSender {
                         if let Ok(s) = TcpStream::connect_timeout(&target, Duration::from_millis(250)) {
                             let _ = s.set_nodelay(true);
                             let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                            #[cfg(target_os = "android")]
+                            {
+                                use std::os::unix::io::AsRawFd;
+                                let sndbuf: libc::c_int = 32_768;
+                                let _ = unsafe {
+                                    libc::setsockopt(
+                                        s.as_raw_fd(),
+                                        libc::SOL_SOCKET,
+                                        libc::SO_SNDBUF,
+                                        (&sndbuf as *const libc::c_int).cast(),
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    )
+                                };
+                            }
                             q.clear_stale();
                             stream = Some(s);
                         }
@@ -2047,13 +2077,28 @@ pub mod android_native {
         if pcm_float.is_null() {
             return;
         }
+        let total_len = match env.get_array_length(&pcm_float) {
+            Ok(n) if n > 0 => n as usize,
+            _ => {
+                let _ = env.exception_clear();
+                return;
+            }
+        };
+        let guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *guard else { return };
         let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        if env.get_float_array_region(&pcm_float, 0, &mut buf).is_err() {
-            let _ = env.exception_clear();
-            return;
-        }
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            tx.mic_input_ring.push_samples(&buf);
+        let mut offset = 0usize;
+        while offset < total_len {
+            let chunk = (total_len - offset).min(SUBFRAME_STEREO_SAMPLES);
+            if env
+                .get_float_array_region(&pcm_float, offset as i32, &mut buf[..chunk])
+                .is_err()
+            {
+                let _ = env.exception_clear();
+                return;
+            }
+            tx.mic_input_ring.push_samples(&buf[..chunk]);
+            offset += chunk;
         }
     }
 

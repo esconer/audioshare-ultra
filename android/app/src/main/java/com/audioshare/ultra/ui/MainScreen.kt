@@ -1141,19 +1141,17 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     // are dispatched by AudioEngineService, which owns the single media receiver.
     // The 300 s silence auto-disconnect now lives in the service watchdog so it
     // also fires while the screen is off.
-    LaunchedEffect(isConnected, castPhoneInternalAudio, sharePhoneMic, dolbyEffects) {
+    LaunchedEffect(isConnected, castPhoneInternalAudio, sharePhoneMic) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (isConnected || castPhoneInternalAudio || sharePhoneMic) {
                 if (isConnected && !AudioEngineService.isStreaming) {
                     isConnected = false
                 }
                 val pollAttempt = connectAttemptId
-                val (raw, nativeAuthFailures) = withContext(Dispatchers.IO) {
-                    val stats = AudioEngineService.nativeGetTelemetry()
-                    val authFails = runCatching { AudioEngineService.nativeGetAuthFailures() }
-                        .getOrDefault(stats.getOrElse(5) { 0L })
-                    stats to authFails
+                val raw = withContext(Dispatchers.IO) {
+                    AudioEngineService.nativeGetTelemetry()
                 }
+                val nativeAuthFailures = raw.getOrElse(5) { 0L }
                 // Drop results sampled from the outgoing ClientEngine while a
                 // reconnect / corrected-PIN swap was in flight.
                 if (pollAttempt != connectAttemptId || awaitingConnectResult) {

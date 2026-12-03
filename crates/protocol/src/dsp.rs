@@ -233,8 +233,8 @@ impl ClockDriftResampler {
 
     #[inline(always)]
     fn filter_input_pair(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        let safe_l = if in_l.is_finite() { in_l } else { 0.0 };
-        let safe_r = if in_r.is_finite() { in_r } else { 0.0 };
+        let safe_l = if in_l.is_finite() { in_l.clamp(-1.0e6, 1.0e6) } else { 0.0 };
+        let safe_r = if in_r.is_finite() { in_r.clamp(-1.0e6, 1.0e6) } else { 0.0 };
         if !self.aa_active {
             return (safe_l, safe_r);
         }
@@ -876,7 +876,7 @@ impl BurstDecouplerRing {
                     out[frame * 2] *= gain;
                     out[frame * 2 + 1] *= gain;
                 }
-            } else if batch_frames == 1 && self.needs_recovery_fade.0.load(Ordering::Relaxed) {
+            } else if batch_frames == 1 && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
                 out[0] = 0.0;
                 out[1] = 0.0;
             }
@@ -2513,5 +2513,48 @@ mod tests {
         res.sustained_excess_windows = 3;
         res.reset_clock_controller();
         assert_eq!(res.sustained_excess_windows, 0);
+    }
+
+    #[test]
+    fn test_burst_decoupler_single_frame_recovery_not_permanently_muted() {
+        let ring = BurstDecouplerRing::new();
+        let mut rng = 0x1357_9BDFu32;
+
+        // Trigger underrun to arm needs_recovery_fade (returns false on underrun).
+        let mut underrun_buf = [0.0f32; 8];
+        assert!(!ring.pop_exact_or_dither(&mut underrun_buf, &mut rng));
+
+        // Push steady 0.5 signal and pull 1 stereo frame (2 floats) first, then 4 frames.
+        let src = [0.5f32; 16];
+        ring.push_samples(&src);
+
+        let mut one_frame = [0.0f32; 2];
+        assert!(ring.pop_exact_or_dither(&mut one_frame, &mut rng));
+
+        let mut next_frames = [0.0f32; 8];
+        assert!(ring.pop_exact_or_dither(&mut next_frames, &mut rng));
+        assert!(
+            next_frames.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+            "1-frame recovery pull must clear needs_recovery_fade; got {next_frames:?}"
+        );
+    }
+
+    #[test]
+    fn test_downsampling_aa_survives_f32_max_glitch() {
+        let mut res = ClockDriftResampler::new();
+        res.set_output_sample_rate(44_100);
+        let ring = BurstDecouplerRing::new();
+        let mut input = [0.25f32; 256];
+        input[20] = f32::MAX;
+        input[21] = -f32::MAX;
+        ring.push_samples(&input);
+
+        let mut out = [0.0f32; 192];
+        let mut rng = 0x2468_ACE1u32;
+        res.process_from_ring(&ring, &mut rng, &mut out);
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "f32::MAX glitch must not NaN-poison downsampling AA biquads"
+        );
     }
 }

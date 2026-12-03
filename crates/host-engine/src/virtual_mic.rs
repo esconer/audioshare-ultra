@@ -612,6 +612,14 @@ impl LinuxVirtualMicOutput {
             return None;
         };
 
+        // Shrink the Linux kernel pipe buffer from its 64 KiB default (~170 ms of
+        // stereo f32 @ 48 kHz) down to a single 4 KiB page (~10.7 ms) so burst
+        // writes into pacat cannot accumulate hidden pipe bufferbloat.
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        }
+
         // Dedicated per-instance stop flag: dropping a dead LinuxVirtualMicOutput
         // to respawn pacat must NEVER clear PhoneMicReceiver::running.
         let running = Arc::new(AtomicBool::new(true));
@@ -1756,8 +1764,12 @@ impl PhoneMicReceiver {
                         next_tick
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(2))
-                    } else {
+                    } else if initialized {
                         Duration::from_millis(2)
+                    } else {
+                        // Idle waiting for first phone packet: poll() still wakes
+                        // immediately on UDP arrival, cutting idle wakeups 500 -> 20 Hz.
+                        Duration::from_millis(50)
                     };
                     wait_udp_readable(&socket, wait_dur);
                 }
@@ -1852,22 +1864,22 @@ impl PhoneMicReceiver {
     /// snapshots this value every tick, so toggling encryption takes effect
     /// within one subframe without restarting the receiver.
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
-        *self
-            .session_key
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = session_key_from_pin(pin);
-        self.key_version.fetch_add(1, Ordering::AcqRel);
-        self.auth_failures.store(0, Ordering::Relaxed);
+        self.set_session_key(session_key_from_pin(pin));
     }
 
     /// Install an already-derived session key (e.g. the single key shared by
     /// all engines from the GUI). The RX thread snapshots it once per tick, so
     /// this takes effect within one subframe without restarting the receiver.
     pub fn set_session_key(&self, key: Option<SessionKey>) {
-        *self
+        let mut guard = self
             .session_key
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = key;
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(ref mut old) = *guard {
+            old.zeroize();
+        }
+        *guard = key;
+        drop(guard);
         self.key_version.fetch_add(1, Ordering::AcqRel);
         self.auth_failures.store(0, Ordering::Relaxed);
     }
@@ -1877,6 +1889,13 @@ impl PhoneMicReceiver {
         drop(self.adb_usb_watcher.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        if let Some(ref mut key) = *self
+            .session_key
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+        {
+            key.zeroize();
         }
         #[cfg(target_os = "linux")]
         {

@@ -544,6 +544,15 @@ mod rx_state {
         pub fn last_permille(&self) -> u16 {
             self.last_permille
         }
+
+        /// Discard partial and cached counters across HAL stream reopens so
+        /// blocking AAudio/CPAL reopens never report a false loss spike to the host.
+        #[inline]
+        pub fn reset(&mut self) {
+            self.primary = 0;
+            self.fec = 0;
+            self.last_permille = 0;
+        }
     }
 
     #[derive(Clone)]
@@ -2671,6 +2680,7 @@ impl AdbTcpClientBridge {
                         let _ = h.join();
                     }
                     if let Some(h) = out_handle {
+                        let _ = udp_base.send_to(&[], local_udp_addr);
                         let _ = h.join();
                     }
                     next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
@@ -2964,6 +2974,9 @@ impl ClientEngine {
         if let Some(h) = self.rx_handle.take() {
             let _ = h.join();
         }
+        if let Some(ref mut k) = *self.session_key.lock().unwrap_or_else(|e| e.into_inner()) {
+            k.zeroize();
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -3176,6 +3189,7 @@ impl ClientEngine {
         let mut sequencer = ZeroJitterSequencer::new();
         let mut resampler = ClockDriftResampler::new();
         let mut limiter = TruePeakLimiter::new(config.preamp_gain_db);
+        let mut last_gain_db_tenths: i32 = i32::MIN;
         let mut studio_eq = audioshare_protocol::sync_and_eq::StudioEqualizer::new();
         let mut role_blender = audioshare_protocol::sync_and_eq::ChannelRoleBlender::new();
         let mut crossfeed = audioshare_protocol::sync_and_eq::BauerCrossfeedFilter::new();
@@ -3373,6 +3387,7 @@ impl ClientEngine {
                     }
                     resampler.reset_clock_controller();
                     clock_anchor.reset();
+                    window.reset();
                     last_desktop_open_attempt = Some(Instant::now());
                     // Do not feed the blocking CPAL open duration into jitter/spike
                     // estimators, and re-anchor on the live edge after mid-stream reopen.
@@ -3521,6 +3536,7 @@ impl ClientEngine {
                     }
                     resampler.reset_clock_controller();
                     clock_anchor.reset();
+                    window.reset();
                     // AAudio open can block 150-370 ms on Android HALs. Clear the
                     // jitter reference so that open latency never triggers a false
                     // spike cushion, and on mid-stream reopens drain stale pre-open
@@ -4603,7 +4619,7 @@ impl ClientEngine {
                     }
                 })
                 .unwrap_or(480usize);
-            if hal_burst_samples != last_hal_burst_samples {
+            if hal_burst_samples.abs_diff(last_hal_burst_samples) >= 120 {
                 last_hal_burst_samples = hal_burst_samples;
                 resampler.reset_clock_controller();
                 clock_anchor.reset();
@@ -5189,9 +5205,11 @@ impl ClientEngine {
                     telemetry.enable_night_mode.load(Ordering::Relaxed),
                 );
 
-                let gain_db =
-                    (telemetry.preamp_gain_db_tenths.load(Ordering::Relaxed) as f32) / 10.0;
-                limiter.set_gain_db(gain_db);
+                let gain_tenths = telemetry.preamp_gain_db_tenths.load(Ordering::Relaxed);
+                if gain_tenths != last_gain_db_tenths {
+                    last_gain_db_tenths = gain_tenths;
+                    limiter.set_gain_db((gain_tenths as f32) / 10.0);
+                }
                 limiter.process_in_place(&mut raw_subframe);
 
                 // Apply Host Master Volume (0..=100%) with a short per-sample
@@ -5361,6 +5379,9 @@ impl ClientEngine {
             telemetry
                 .prebuffer_ready
                 .store(prebuffer_ready, Ordering::Relaxed);
+        }
+        if let Some(ref mut k) = active_key {
+            k.zeroize();
         }
     }
 }
@@ -7100,6 +7121,14 @@ mod tests {
         // A fully healthy window closes at 0%.
         assert_eq!(window.close(), 0);
         assert_eq!(window.last_permille(), 0);
+
+        // HAL reopen reset must wipe both in-progress and last closed counters.
+        window.record_fec();
+        assert_eq!(window.close(), 1000);
+        window.record_fec();
+        window.reset();
+        assert_eq!(window.last_permille(), 0);
+        assert_eq!(window.close(), 0);
     }
 
     #[test]

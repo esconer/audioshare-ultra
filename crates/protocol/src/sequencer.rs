@@ -348,10 +348,12 @@ impl ZeroJitterSequencer {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         // Precompute cumulative stereo frame energy once so every candidate lag
         // window's energy is an O(1) subtraction instead of 64 extra flops x 333 lags.
-        let mut prefix_e = [0.0f32; HISTORY_FRAMES + 1];
-        let mut running_e = 0.0f32;
+        let mut prefix_e = [0.0f64; HISTORY_FRAMES + 1];
+        let mut running_e = 0.0f64;
         for (i, frame) in self.history.as_chunks::<2>().0.iter().enumerate() {
-            running_e += frame[0] * frame[0] + frame[1] * frame[1];
+            let l = frame[0] as f64;
+            let r = frame[1] as f64;
+            running_e += l * l + r * r;
             prefix_e[i + 1] = running_e;
         }
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
@@ -378,7 +380,7 @@ impl ZeroJitterSequencer {
                 i += 4;
             }
             let corr = (c0 + c1) + (c2 + c3);
-            let energy = (prefix_e[cand_start + CROSSFADE_FRAMES] - prefix_e[cand_start]).max(0.0)
+            let energy = ((prefix_e[cand_start + CROSSFADE_FRAMES] - prefix_e[cand_start]).max(0.0) as f32)
                 + 1e-6f32;
             // Signed squared correlation normalized by candidate window energy (avoids sqrt!)
             (corr * corr.abs()) / energy
@@ -464,7 +466,7 @@ impl ZeroJitterSequencer {
     #[inline]
     fn sample_wsola_at(&self, pitch_lag: usize, frac: f32, i: usize) -> (f32, f32) {
         let cycle_off = i % pitch_lag;
-        let base_pos = (HISTORY_FRAMES - pitch_lag + cycle_off) as f32 + frac;
+        let base_pos = (HISTORY_FRAMES - pitch_lag + cycle_off) as f32 - frac;
         let (l0, r0) = self.sample_history_interp(base_pos);
         if pitch_lag < SUBFRAME_FRAMES {
             let xfade = (pitch_lag / 3).clamp(4, 16);
@@ -472,7 +474,7 @@ impl ZeroJitterSequencer {
                 let k = cycle_off - (pitch_lag - xfade);
                 let alpha = (k as f32 + 0.5) / (xfade as f32);
                 let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
-                let next_pos = (HISTORY_FRAMES - 2 * pitch_lag + cycle_off) as f32 + frac;
+                let next_pos = (HISTORY_FRAMES - 2 * pitch_lag + cycle_off) as f32 - 2.0 * frac;
                 let (l1, r1) = self.sample_history_interp(next_pos);
                 return (l0 * (1.0 - w_in) + l1 * w_in, r0 * (1.0 - w_in) + r1 * w_in);
             }
@@ -557,6 +559,7 @@ impl ZeroJitterSequencer {
         }
 
         // WSOLA Pitch-Period Waveform Extrapolation
+        self.consecutive_external_plc_count = 0;
         self.consecutive_plc_count = self.consecutive_plc_count.saturating_add(1);
         if self.consecutive_plc_count > 24 {
             out.fill(0.0);
@@ -1368,5 +1371,42 @@ mod tests {
             "AC declick held DC instead of WSOLA continuation"
         );
         assert_eq!(out[CROSSFADE_FRAMES * 2], jumped[CROSSFADE_FRAMES * 2]);
+    }
+
+    #[test]
+    fn test_wsola_plc_subsample_pitch_snr() {
+        let mut seq = ZeroJitterSequencer::new();
+        let freq = 440.0f32; // Non-integer period (109.09 samples @ 48 kHz)
+        let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        for s in 0u16..16 {
+            for i in 0..SUBFRAME_FRAMES {
+                let n = (s as usize) * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                buf[i * 2] = v;
+                buf[i * 2 + 1] = v;
+            }
+            assert!(seq.push_primary(s, &buf));
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        // Measure pure WSOLA waveform continuation SNR (excluding PLC attenuation ramp).
+        let (pitch_lag, frac) = seq.find_best_pitch_period();
+        let mut sig_p = 0.0f64;
+        let mut err_p = 0.0f64;
+        let base_n = 16 * SUBFRAME_FRAMES;
+        for i in 0..SUBFRAME_FRAMES {
+            let (l, _) = seq.sample_wsola_at(pitch_lag, frac, i);
+            let expected = (((base_n + i) as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+            let diff = (l - expected) as f64;
+            sig_p += (expected as f64) * (expected as f64);
+            err_p += diff * diff;
+        }
+        let snr_db = 10.0 * (sig_p / err_p.max(1e-12)).log10();
+        assert!(
+            snr_db > 45.0,
+            "WSOLA sub-sample pitch SNR regressed: {snr_db:.1} dB (expected > 45 dB)"
+        );
     }
 }

@@ -121,6 +121,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleConnectIntent(intent: Intent?) {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return
+        }
         // Check if launched via 1-Scan QR Code (asultra://connect?host=IP:PORT&pin=PIN)
         intent?.data?.let { uri ->
             if (uri.scheme == "asultra" && uri.host == "connect") {

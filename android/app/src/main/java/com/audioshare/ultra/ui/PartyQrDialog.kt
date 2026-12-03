@@ -158,8 +158,9 @@ fun PartyQrDialog(
                             .background(Color.White)
                             .padding(10.dp)
                     ) {
+                        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
                         Image(
-                            bitmap = bitmap.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = "Party Pairing QR Code",
                             modifier = Modifier.fillMaxSize()
                         )
