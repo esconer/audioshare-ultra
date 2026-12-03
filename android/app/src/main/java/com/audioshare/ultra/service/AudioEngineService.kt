@@ -260,6 +260,22 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var focusRequest: AudioFocusRequest? = null
     private var mediaSession: MediaSession? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
+    // Re-check 350 ms after device add/remove (AudioFlinger often updates
+    // getAudioDevicesForAttributes after the callback fires) and poll every
+    // 1.5 s while streaming to catch OS Media Output switches where no device
+    // is added or removed.
+    private val btRouteRecheckRunnable = Runnable {
+        if (!serviceDestroyed && !serviceStopped && audioDeviceCallback != null) {
+            reportBluetoothRoute()
+        }
+    }
+    private val btRoutePollRunnable = object : Runnable {
+        override fun run() {
+            if (serviceDestroyed || serviceStopped || audioDeviceCallback == null) return
+            reportBluetoothRoute()
+            mainHandler.postDelayed(this, 1500L)
+        }
+    }
     private var currentGainDb = 0.0f
     private var isLocallyMuted: Boolean = false
         set(value) {
@@ -904,20 +920,26 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                     reportBluetoothRoute()
+                    mainHandler.removeCallbacks(btRouteRecheckRunnable)
+                    mainHandler.postDelayed(btRouteRecheckRunnable, 350L)
                 }
 
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                     reportBluetoothRoute()
+                    mainHandler.removeCallbacks(btRouteRecheckRunnable)
+                    mainHandler.postDelayed(btRouteRecheckRunnable, 350L)
                 }
             }
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                am.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+                am.registerAudioDeviceCallback(callback, mainHandler)
                 audioDeviceCallback = callback
             } catch (_: Exception) {
             }
         }
         reportBluetoothRoute()
+        mainHandler.removeCallbacks(btRoutePollRunnable)
+        mainHandler.postDelayed(btRoutePollRunnable, 1500L)
     }
 
     private fun startNetworkMonitoring() {
@@ -1824,6 +1846,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
         }
         audioDeviceCallback = null
+        mainHandler.removeCallbacks(btRouteRecheckRunnable)
+        mainHandler.removeCallbacks(btRoutePollRunnable)
         audioManager = null
         stopNetworkMonitoring()
         if (noisyReceiverRegistered) {
