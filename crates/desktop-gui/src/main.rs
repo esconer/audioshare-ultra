@@ -233,9 +233,11 @@ enum SettingsTab {
     GeneralAndDiagnostics,
 }
 
-/// Results sent back from detached workers that run blocking OS operations
-/// (firewall / hotspot). `logic()` drains the channel every frame so the egui
-/// thread never stalls on `pkexec`, `netsh`, `nmcli`, or `netsh wlan`.
+/// Results sent back from detached workers that run blocking OS/engine
+/// operations (firewall, hotspot, PipeWire/WASAPI app routing, and
+/// `PhoneMicReceiver` start/stop). `logic()` drains the channel every frame so
+/// the egui thread never stalls on `pkexec`, `netsh`, `nmcli`, `pactl`, or
+/// audio device setup/teardown.
 enum BgTaskResult {
     Firewall { msg: String, firewall_ok: bool },
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -246,6 +248,26 @@ enum BgTaskResult {
     HotspotStop,
     AudioApps {
         apps: Vec<AudioAppEntry>,
+    },
+    AppRoute {
+        app_id: u32,
+        app_pid: u32,
+        result: Result<String, String>,
+    },
+    AppRestore {
+        msg: String,
+    },
+    PhoneMicStart {
+        requested_mode: PhoneRxRoutingMode,
+        fallback_mode: PhoneRxRoutingMode,
+        result: Result<PhoneMicReceiver, String>,
+    },
+    PhoneMicStop,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    PhoneMicRestartAborted {
+        fallback_mode: PhoneRxRoutingMode,
+        receiver: PhoneMicReceiver,
+        msg: String,
     },
 }
 
@@ -273,6 +295,12 @@ struct AudioShareApp {
     firewall_task_in_flight: bool,
     hotspot_task_in_flight: bool,
     audio_apps_task_in_flight: bool,
+    app_route_task_in_flight: bool,
+    phone_mic_task_in_flight: bool,
+    /// Set once by `shutdown_resources()` (called from `on_exit` and `Drop`) so
+    /// in-flight workers tear down any newly created `PhoneMicReceiver` instead
+    /// of leaking threads after the UI exits.
+    shutdown_requested: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     windows_firewall_ok: bool,
     dark_mode: bool,
@@ -399,6 +427,129 @@ fn format_windows_bt_lipsync_hint(offset_ms: u32) -> Option<String> {
     ))
 }
 
+/// Plain-English host banner distinguishing physical Bluetooth radio or phone
+/// Dolby/hardware DSP delay from Wi-Fi network latency.
+fn format_host_hardware_delay_banner(
+    bt_delay_ms: u16,
+    downstream_delay_ms: u16,
+    total_lipsync_ms: u16,
+    auto_bt_video_lipsync: bool,
+    is_linux: bool,
+) -> Option<String> {
+    if bt_delay_ms > 40 {
+        if is_linux {
+            if auto_bt_video_lipsync {
+                return Some(format!(
+                    "Bluetooth headset delay ({bt_delay_ms} ms — physical Bluetooth radio, not Wi-Fi lag) • Auto video lip-sync +{total_lipsync_ms} ms"
+                ));
+            }
+            return Some(format!(
+                "Bluetooth headset delay ({bt_delay_ms} ms — physical Bluetooth radio, not Wi-Fi lag)"
+            ));
+        }
+        let bt_mode_label = if bt_delay_ms <= 65 {
+            "LE/Low-Latency"
+        } else {
+            "A2DP"
+        };
+        return Some(format!(
+            "Bluetooth headset delay ({bt_mode_label} {bt_delay_ms} ms — physical Bluetooth radio, not Wi-Fi lag • Total ~{total_lipsync_ms} ms)"
+        ));
+    }
+    if downstream_delay_ms > 40 {
+        return Some(format!(
+            "Phone audio hardware / Dolby DSP delay ({downstream_delay_ms} ms — physical device output, not Wi-Fi lag)"
+        ));
+    }
+    None
+}
+
+/// Plain-English host banner for rejected handshakes (PIN/auth mismatch vs.
+/// Wi-Fi issues).
+fn format_host_rejected_handshake_banner(rejected: u64, pin_enabled: bool) -> Option<String> {
+    if rejected == 0 {
+        return None;
+    }
+    if pin_enabled {
+        Some(format!(
+            "PIN mismatch: blocked {rejected} connection attempt(s) (wrong or missing Pairing PIN — not a Wi-Fi issue). Verify PIN in Settings or re-scan QR."
+        ))
+    } else {
+        Some(format!(
+            "Blocked {rejected} connection attempt(s) — receiver may have PIN encryption ON while this PC has PIN OFF (or app version mismatch, not a Wi-Fi issue)."
+        ))
+    }
+}
+
+/// Plain-English banner for UDP 65532 Phone Mic PIN/auth mismatches.
+fn format_phone_mic_auth_banner(auth_fails: u64, pin_enabled: bool) -> Option<String> {
+    if auth_fails == 0 {
+        return None;
+    }
+    if pin_enabled {
+        Some(format!(
+            "PIN mismatch: {auth_fails} phone mic packet(s) rejected (not a Wi-Fi drop) — enter the same Pairing PIN on your phone."
+        ))
+    } else {
+        Some(format!(
+            "PIN mismatch: {auth_fails} encrypted phone mic packet(s) rejected (not a Wi-Fi drop) — enable PIN encryption in Settings or turn PIN off on your phone."
+        ))
+    }
+}
+
+/// Plain-English Receive-tab banner separating PIN/auth rejection from Wi-Fi
+/// or USB stream silence.
+fn format_client_auth_or_idle_banner(
+    auth_err: u64,
+    idle_secs: u16,
+    pin_enabled: bool,
+) -> Option<String> {
+    if auth_err > 0 {
+        if pin_enabled {
+            return Some(format!(
+                "PIN mismatch: {auth_err} packet(s) rejected (wrong Pairing PIN — not a Wi-Fi disconnect). Update PIN in Settings to match the Host."
+            ));
+        }
+        return Some(format!(
+            "PIN required: {auth_err} encrypted packet(s) rejected (not a Wi-Fi disconnect) — enable PIN encryption in Settings and enter the Host's PIN."
+        ));
+    }
+    if idle_secs >= 3 {
+        return Some(format!(
+            "No audio packets from Host for {idle_secs}s — check Wi-Fi/USB link or Host broadcast status; waiting to reconnect…"
+        ));
+    }
+    None
+}
+
+/// Plain-English Receive-tab banner distinguishing local Bluetooth or
+/// Dolby/DAC hardware output delay from Wi-Fi network latency.
+fn format_client_hardware_delay_banner(bt_delay_ms: u16, hardware_delay_ms: u16) -> Option<String> {
+    if bt_delay_ms > 40 {
+        return Some(format!(
+            "Bluetooth output delay ({bt_delay_ms} ms) is physical Bluetooth radio latency, not Wi-Fi lag."
+        ));
+    }
+    if hardware_delay_ms > 40 {
+        return Some(format!(
+            "Hardware / Dolby audio output delay ({hardware_delay_ms} ms) is physical device latency, not Wi-Fi lag."
+        ));
+    }
+    None
+}
+
+fn format_phone_mic_listening_status(mode: PhoneRxRoutingMode, output_device_name: &str) -> String {
+    if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+        #[cfg(target_os = "windows")]
+        {
+            return format!(
+                "Listening (UDP/USB 65532) -> {output_device_name} • In Zoom/Discord/Windows select 'CABLE Output (VB-Audio Virtual Cable)' as Microphone"
+            );
+        }
+    }
+    format!("Listening (UDP/USB 65532) -> {output_device_name}")
+}
+
 /// Default pairing adapter: the first Wi-Fi/Ethernet interface. The interface
 /// list sorts USB tethering first so the Android host page can surface it, but
 /// a QR code containing the RNDIS address is unreachable for a phone that is
@@ -474,6 +625,9 @@ impl AudioShareApp {
             firewall_task_in_flight: false,
             hotspot_task_in_flight: false,
             audio_apps_task_in_flight: false,
+            app_route_task_in_flight: false,
+            phone_mic_task_in_flight: false,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             windows_firewall_ok: true,
             dark_mode: true,
@@ -839,9 +993,7 @@ impl AudioShareApp {
                 self.last_applied_bt_delay = 0;
             }
             if self.selected_app_idx.is_some() {
-                let _ = restore_all_apps_to_default_sink();
-                self.selected_app_idx = None;
-                self.app_route_status = "Capturing Full System Audio".into();
+                self.dispatch_restore_all_apps(None);
             }
             self.measured_sonar_ms = None;
             self.measured_sonar_at = None;
@@ -1062,6 +1214,14 @@ impl AudioShareApp {
         self.hotspot_status = "Stopping 1-Hop Direct Hotspot…".into();
     }
 
+    fn has_bg_task_in_flight(&self) -> bool {
+        self.firewall_task_in_flight
+            || self.hotspot_task_in_flight
+            || self.audio_apps_task_in_flight
+            || self.app_route_task_in_flight
+            || self.phone_mic_task_in_flight
+    }
+
     fn dispatch_refresh_audio_apps(&mut self, ctx: &egui::Context) {
         if self.audio_apps_task_in_flight {
             return;
@@ -1076,78 +1236,385 @@ impl AudioShareApp {
         });
     }
 
-    /// Drain all worker results delivered since the previous frame and turn
-    /// them into the same status text / toasts the old synchronous calls set.
-    fn drain_bg_tasks(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.bg_task_rx.try_recv() {
-            match result {
-                BgTaskResult::Firewall { msg, firewall_ok } => {
-                    self.firewall_task_in_flight = false;
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.windows_firewall_ok = firewall_ok;
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = firewall_ok;
-                    self.show_toast(msg);
-                }
-                BgTaskResult::FirewallProbe { firewall_ok } => {
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.windows_firewall_ok = firewall_ok;
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = firewall_ok;
-                }
-                BgTaskResult::HotspotStart { result } => {
-                    self.hotspot_task_in_flight = false;
-                    match result {
-                        Ok(msg) => {
-                            self.direct_hotspot_active = true;
-                            self.refresh_interfaces_preserving_qr();
-                            self.hotspot_status = msg.clone();
-                            self.show_toast(msg);
+    fn dispatch_route_single_app(&mut self, app: AudioAppEntry, ctx: &egui::Context) {
+        if self.app_route_task_in_flight {
+            return;
+        }
+        self.app_route_task_in_flight = true;
+        self.app_route_status = format!("Routing {}…", app.name);
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let app_id = app.id;
+            let app_pid = app.pid;
+            let result = route_single_app_to_audioshare(&app);
+            let _ = tx.send(BgTaskResult::AppRoute {
+                app_id,
+                app_pid,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn dispatch_restore_all_apps(&mut self, ctx: Option<&egui::Context>) {
+        if self.app_route_task_in_flight {
+            return;
+        }
+        self.app_route_task_in_flight = true;
+        self.selected_app_idx = None;
+        self.app_route_status = "Restoring full system audio…".into();
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.cloned();
+        std::thread::spawn(move || {
+            let msg = restore_all_apps_to_default_sink();
+            let _ = tx.send(BgTaskResult::AppRestore { msg });
+            if let Some(c) = ctx_clone {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn dispatch_phone_mic_start(
+        &mut self,
+        requested_mode: PhoneRxRoutingMode,
+        fallback_mode: PhoneRxRoutingMode,
+        prev_receiver: Option<PhoneMicReceiver>,
+        ctx: &egui::Context,
+    ) {
+        if self.phone_mic_task_in_flight {
+            // Put back any caller-taken receiver so we never drop it silently.
+            if let Some(rx) = prev_receiver {
+                self.phone_mic_receiver = Some(rx);
+            }
+            return;
+        }
+        if self.pin_dirty {
+            self.apply_pin_now();
+        }
+        self.phone_mic_task_in_flight = true;
+        self.phone_rx_mode = requested_mode;
+        let is_restart = prev_receiver.is_some();
+        self.phone_rx_status = if is_restart {
+            "Switching Phone Receiver mode…".into()
+        } else {
+            "Starting Phone Receiver (UDP/USB 65532)…".into()
+        };
+        let phone_pin = if self.enable_pin_encryption && !self.pairing_pin.trim().is_empty() {
+            Some(self.pairing_pin.trim().to_string())
+        } else {
+            None
+        };
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let shutdown = Arc::clone(&self.shutdown_requested);
+        std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            if requested_mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                if let Some(existing) = prev_receiver {
+                    if audioshare_host_engine::find_vbcable_output_device_name().is_none() {
+                        let msg = "VB-Cable not found — kept 'Play on PC Speakers' active.".to_string();
+                        if shutdown.load(Ordering::Acquire) {
+                            let mut existing = existing;
+                            existing.stop();
+                            return;
                         }
-                        Err(e) => {
-                            self.hotspot_status = format!("Hotspot notice: {}", e);
-                            self.show_toast(format!("Hotspot notice: {}", e));
+                        if let Err(mpsc::SendError(BgTaskResult::PhoneMicRestartAborted {
+                            mut receiver,
+                            ..
+                        })) = tx.send(BgTaskResult::PhoneMicRestartAborted {
+                            fallback_mode,
+                            receiver: existing,
+                            msg,
+                        }) {
+                            receiver.stop();
                         }
+                        ctx_clone.request_repaint();
+                        return;
+                    }
+                    let mut existing = existing;
+                    existing.stop();
+                }
+            } else if let Some(mut existing) = prev_receiver {
+                existing.stop();
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            if let Some(mut existing) = prev_receiver {
+                existing.stop();
+            }
+
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let result = PhoneMicReceiver::start_with_mode_and_pin(
+                PHONE_MIC_PORT,
+                requested_mode,
+                phone_pin.as_deref(),
+            );
+            if shutdown.load(Ordering::Acquire) {
+                if let Ok(mut rx) = result {
+                    rx.stop();
+                }
+                return;
+            }
+            if let Err(mpsc::SendError(BgTaskResult::PhoneMicStart {
+                result: Ok(mut rx), ..
+            })) = tx.send(BgTaskResult::PhoneMicStart {
+                requested_mode,
+                fallback_mode,
+                result,
+            }) {
+                rx.stop();
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn dispatch_phone_mic_stop(&mut self, ctx: &egui::Context) {
+        if self.phone_mic_task_in_flight {
+            return;
+        }
+        let Some(mut rx) = self.phone_mic_receiver.take() else {
+            return;
+        };
+        self.phone_mic_task_in_flight = true;
+        self.measured_sonar_ms = None;
+        self.measured_sonar_at = None;
+        self.phone_rx_status = "Stopping Phone Receiver…".into();
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            rx.stop();
+            let _ = tx.send(BgTaskResult::PhoneMicStop);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    /// Apply a single completed background task result to app state. Returns
+    /// `true` when an `AudioApps` refresh detected that the isolated app exited
+    /// and the caller should dispatch a non-blocking restore.
+    fn apply_bg_task_result(&mut self, result: BgTaskResult) -> bool {
+        match result {
+            BgTaskResult::Firewall { msg, firewall_ok } => {
+                self.firewall_task_in_flight = false;
+                #[cfg(target_os = "windows")]
+                {
+                    self.windows_firewall_ok = firewall_ok;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = firewall_ok;
+                self.show_toast(msg);
+                false
+            }
+            BgTaskResult::FirewallProbe { firewall_ok } => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.windows_firewall_ok = firewall_ok;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = firewall_ok;
+                false
+            }
+            BgTaskResult::HotspotStart { result } => {
+                self.hotspot_task_in_flight = false;
+                match result {
+                    Ok(msg) => {
+                        self.direct_hotspot_active = true;
+                        self.refresh_interfaces_preserving_qr();
+                        self.hotspot_status = msg.clone();
+                        self.show_toast(msg);
+                    }
+                    Err(e) => {
+                        self.hotspot_status = format!("Hotspot notice: {}", e);
+                        self.show_toast(format!("Hotspot notice: {}", e));
                     }
                 }
-                BgTaskResult::HotspotStop => {
-                    self.hotspot_task_in_flight = false;
-                    self.direct_hotspot_active = false;
-                    self.refresh_interfaces_preserving_qr();
-                    self.hotspot_status = "Router LAN Mode".into();
-                    self.show_toast("1-Hop Direct Hotspot stopped");
-                }
-                BgTaskResult::AudioApps { apps } => {
-                    self.audio_apps_task_in_flight = false;
-                    let prev_selected = self
-                        .selected_app_idx
-                        .and_then(|idx| self.audio_apps.get(idx).map(|a| (a.id, a.pid)));
-                    self.audio_apps = apps;
-                    self.selected_app_idx = prev_selected.and_then(|(id, pid)| {
-                        self.audio_apps
+                false
+            }
+            BgTaskResult::HotspotStop => {
+                self.hotspot_task_in_flight = false;
+                self.direct_hotspot_active = false;
+                self.refresh_interfaces_preserving_qr();
+                self.hotspot_status = "Router LAN Mode".into();
+                self.show_toast("1-Hop Direct Hotspot stopped");
+                false
+            }
+            BgTaskResult::AudioApps { apps } => {
+                self.audio_apps_task_in_flight = false;
+                let prev_selected = self
+                    .selected_app_idx
+                    .and_then(|idx| self.audio_apps.get(idx).map(|a| (a.id, a.pid)));
+                self.audio_apps = apps;
+                self.selected_app_idx = prev_selected.and_then(|(id, pid)| {
+                    self.audio_apps
+                        .iter()
+                        .position(|a| a.id == id)
+                        .or_else(|| {
+                            if pid != 0 {
+                                self.audio_apps.iter().position(|a| a.pid == pid)
+                            } else {
+                                None
+                            }
+                        })
+                });
+                prev_selected.is_some() && self.selected_app_idx.is_none()
+            }
+            BgTaskResult::AppRoute {
+                app_id,
+                app_pid,
+                result,
+            } => {
+                self.app_route_task_in_flight = false;
+                match result {
+                    Ok(msg) => {
+                        self.selected_app_idx = self
+                            .audio_apps
                             .iter()
-                            .position(|a| a.id == id)
+                            .position(|a| a.id == app_id)
                             .or_else(|| {
-                                if pid != 0 {
-                                    self.audio_apps.iter().position(|a| a.pid == pid)
+                                if app_pid != 0 {
+                                    self.audio_apps.iter().position(|a| a.pid == app_pid)
                                 } else {
                                     None
                                 }
-                            })
-                    });
-                    if prev_selected.is_some() && self.selected_app_idx.is_none() {
-                        self.app_route_status = restore_all_apps_to_default_sink();
+                            });
+                        self.app_route_status = msg;
+                    }
+                    Err(err) => {
+                        self.app_route_status = err;
                     }
                 }
+                false
+            }
+            BgTaskResult::AppRestore { msg } => {
+                self.app_route_task_in_flight = false;
+                self.app_route_status = msg;
+                false
+            }
+            BgTaskResult::PhoneMicStart {
+                requested_mode,
+                fallback_mode,
+                result,
+            } => {
+                self.phone_mic_task_in_flight = false;
+                if self.shutdown_requested.load(Ordering::Acquire) {
+                    if let Ok(mut rx) = result {
+                        rx.stop();
+                    }
+                    return false;
+                }
+                match result {
+                    Ok(rx) => {
+                        self.phone_rx_mode = requested_mode;
+                        self.phone_rx_status = format_phone_mic_listening_status(
+                            requested_mode,
+                            &rx.output_device_name,
+                        );
+                        if let Some(mut old) = self.phone_mic_receiver.replace(rx) {
+                            old.stop();
+                        }
+                    }
+                    Err(e) => {
+                        self.phone_rx_mode = fallback_mode;
+                        self.phone_rx_status = format!("Error: {}", e);
+                        self.show_toast(format!("Phone receiver could not start: {}", e));
+                    }
+                }
+                false
+            }
+            BgTaskResult::PhoneMicStop => {
+                self.phone_mic_task_in_flight = false;
+                self.phone_rx_status = "Phone receiver stopped.".into();
+                false
+            }
+            BgTaskResult::PhoneMicRestartAborted {
+                fallback_mode,
+                mut receiver,
+                msg,
+            } => {
+                self.phone_mic_task_in_flight = false;
+                if self.shutdown_requested.load(Ordering::Acquire) {
+                    receiver.stop();
+                    return false;
+                }
+                self.phone_rx_mode = fallback_mode;
+                self.phone_rx_status = format!("Error: {}", msg);
+                self.show_toast(msg);
+                if let Some(mut old) = self.phone_mic_receiver.replace(receiver) {
+                    old.stop();
+                }
+                false
+            }
+        }
+    }
+
+    /// Drain all worker results delivered since the previous frame and apply
+    /// them without blocking the UI thread.
+    fn drain_bg_tasks(&mut self, ctx: &egui::Context) {
+        let mut needs_app_restore = false;
+        while let Ok(result) = self.bg_task_rx.try_recv() {
+            if self.apply_bg_task_result(result) {
+                needs_app_restore = true;
             }
             // A result may have arrived while the idle Host tab had no
             // repaint scheduled; make sure the banner gets drawn.
             ctx.request_repaint();
         }
+        if needs_app_restore {
+            self.dispatch_restore_all_apps(Some(ctx));
+        }
+    }
+
+    /// Idempotent resource teardown shared by `eframe::App::on_exit` and
+    /// `Drop` so no engine threads, OS guards, or busy flags are left behind.
+    fn shutdown_resources(&mut self) {
+        if self.shutdown_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
+        self.firewall_task_in_flight = false;
+        self.hotspot_task_in_flight = false;
+        self.audio_apps_task_in_flight = false;
+        self.app_route_task_in_flight = false;
+        self.phone_mic_task_in_flight = false;
+
+        if self.last_applied_bt_delay != 0 {
+            // Synchronous reset: a detached thread would be killed by process
+            // exit and leave the system speaker with a stale +Nms offset.
+            reset_video_lipsync_offset_blocking();
+            self.last_applied_bt_delay = 0;
+        }
+        if stop_hotspot {
+            DirectHotspotController::stop_direct_hotspot();
+            self.direct_hotspot_active = false;
+        }
+        if let Some(mut host) = self.host_engine.take() {
+            host.stop();
+        }
+        if self.selected_app_idx.is_some() {
+            let _ = restore_all_apps_to_default_sink();
+            self.selected_app_idx = None;
+        }
+        if let Some(mut client) = self.client_engine.take() {
+            client.stop();
+        }
+        if let Some(mut mic) = self.phone_mic_receiver.take() {
+            mic.stop();
+        }
+        // Clean up any PhoneMicReceiver that finished starting right before shutdown.
+        while let Ok(res) = self.bg_task_rx.try_recv() {
+            match res {
+                BgTaskResult::PhoneMicStart {
+                    result: Ok(mut rx), ..
+                } => rx.stop(),
+                BgTaskResult::PhoneMicRestartAborted { mut receiver, .. } => receiver.stop(),
+                _ => {}
+            }
+        }
+        self.beacon = None;
+        self.adb_watcher = None;
+        self.os_guard = None;
     }
 
     /// Push the current PIN setting into every live engine at once.
@@ -1250,11 +1717,7 @@ impl eframe::App for AudioShareApp {
             ctx.request_repaint_after(Duration::from_millis(interval_ms));
         } else if self.tab == AppTab::ClientReceiver && !is_minimized {
             ctx.request_repaint_after(Duration::from_millis(1000));
-        } else if self.toast.is_some()
-            || self.firewall_task_in_flight
-            || self.hotspot_task_in_flight
-            || self.audio_apps_task_in_flight
-        {
+        } else if self.toast.is_some() || self.has_bg_task_in_flight() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -1661,32 +2124,13 @@ impl eframe::App for AudioShareApp {
             self.enable_pin_encryption = false;
         }
         self.save_persistent_config();
-        if self.last_applied_bt_delay != 0 {
-            // Synchronous reset: a detached thread would be killed by process
-            // exit and leave the system speaker with a stale +Nms offset.
-            reset_video_lipsync_offset_blocking();
-            self.last_applied_bt_delay = 0;
-        }
-        if self.direct_hotspot_active || self.hotspot_task_in_flight {
-            DirectHotspotController::stop_direct_hotspot();
-            self.direct_hotspot_active = false;
-            self.hotspot_task_in_flight = false;
-        }
-        if let Some(mut host) = self.host_engine.take() {
-            host.stop();
-        }
-        if self.selected_app_idx.is_some() {
-            let _ = restore_all_apps_to_default_sink();
-        }
-        if let Some(mut client) = self.client_engine.take() {
-            client.stop();
-        }
-        if let Some(mut mic) = self.phone_mic_receiver.take() {
-            mic.stop();
-        }
-        self.beacon = None;
-        self.adb_watcher = None;
-        self.os_guard = None;
+        self.shutdown_resources();
+    }
+}
+
+impl Drop for AudioShareApp {
+    fn drop(&mut self) {
+        self.shutdown_resources();
     }
 }
 
@@ -2137,6 +2581,15 @@ impl AudioShareApp {
                 .as_ref()
                 .map(|h| h.telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed))
                 .unwrap_or(0);
+            let downstream_delay = self
+                .host_engine
+                .as_ref()
+                .map(|h| {
+                    h.telemetry
+                        .max_client_downstream_delay_ms
+                        .load(Ordering::Relaxed)
+                })
+                .unwrap_or(0);
             let total_lipsync = self
                 .host_engine
                 .as_ref()
@@ -2177,9 +2630,7 @@ impl AudioShareApp {
             ) {
                 #[cfg(target_os = "linux")]
                 if !self.enable_virtual_speaker && self.selected_app_idx.is_some() {
-                    let _ = restore_all_apps_to_default_sink();
-                    self.selected_app_idx = None;
-                    self.app_route_status = "Capturing Full System Audio".into();
+                    self.dispatch_restore_all_apps(Some(ui.ctx()));
                 }
                 if self.host_engine.is_some() {
                     let _ = self.os_guard.take();
@@ -2190,51 +2641,39 @@ impl AudioShareApp {
                 self.save_persistent_config();
             }
 
-            if bt_delay > 40 {
+            if let Some(hw_pill_text) = format_host_hardware_delay_banner(
+                bt_delay,
+                downstream_delay,
+                total_lipsync,
+                self.auto_bt_video_lipsync,
+                cfg!(target_os = "linux"),
+            ) {
                 ui.add_space(2.0);
-                #[cfg(target_os = "linux")]
-                let bt_pill_text = if self.auto_bt_video_lipsync {
-                    format!(
-                        "Phone Bluetooth Active (A2DP {} ms -> Total Video Offset +{} ms)",
-                        bt_delay, total_lipsync
-                    )
-                } else {
-                    format!("Phone Bluetooth Active (A2DP {} ms)", bt_delay)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let bt_mode_label = if bt_delay <= 65 {
-                    "LE/Low-Latency"
-                } else {
-                    "A2DP"
-                };
-                #[cfg(not(target_os = "linux"))]
-                let bt_pill_text = format!(
-                    "Phone Bluetooth Active ({} {} ms • Total Stream Delay ~{} ms)",
-                    bt_mode_label, bt_delay, total_lipsync
-                );
-                let _ = total_lipsync;
                 ui.horizontal_wrapped(|ui| {
-                    uw::status_pill(ui, &bt_pill_text, p.warn_bg, p.warn_fg);
+                    uw::status_pill(ui, &hw_pill_text, p.warn_bg, p.warn_fg);
                     #[cfg(target_os = "linux")]
-                    if !self.auto_bt_video_lipsync
+                    if bt_delay > 40
+                        && !self.auto_bt_video_lipsync
                         && ui.small_button("Enable Video Lip-Sync").clicked()
                     {
                         self.auto_bt_video_lipsync = true;
                         self.save_persistent_config();
                     }
                     #[cfg(target_os = "windows")]
-                    if let Some(hint) = format_windows_bt_lipsync_hint(u32::from(
-                        if total_lipsync > 0 {
-                            total_lipsync
-                        } else {
-                            bt_delay
-                        },
-                    )) {
-                        ui.label(
-                            egui::RichText::new(hint)
-                                .size(11.5)
-                                .color(p.muted_text),
-                        );
+                    if bt_delay > 40 {
+                        if let Some(hint) = format_windows_bt_lipsync_hint(u32::from(
+                            if total_lipsync > 0 {
+                                total_lipsync
+                            } else {
+                                bt_delay
+                            },
+                        )) {
+                            ui.label(
+                                egui::RichText::new(hint)
+                                    .size(11.5)
+                                    .color(p.muted_text),
+                            );
+                        }
                     }
                 });
             }
@@ -2289,17 +2728,10 @@ impl AudioShareApp {
                 .as_ref()
                 .map(|h| h.telemetry.rejected_handshakes.load(Ordering::Relaxed))
                 .unwrap_or(0);
-            if rejected > 0 {
+            let pin_active = self.enable_pin_encryption && !self.pairing_pin.trim().is_empty();
+            if let Some(rej_banner) = format_host_rejected_handshake_banner(rejected, pin_active) {
                 ui.add_space(2.0);
-                uw::status_pill(
-                    ui,
-                    &format!(
-                        "Rejected {} client handshake(s) — check matching PIN & app version (v2)",
-                        rejected
-                    ),
-                    p.warn_bg,
-                    p.warn_fg,
-                );
+                uw::status_pill(ui, &rej_banner, p.warn_bg, p.warn_fg);
             }
         });
 
@@ -2683,16 +3115,19 @@ impl AudioShareApp {
                                 .size(13.0)
                                 .strong(),
                         );
+                        let mut restore_clicked = false;
+                        let mut route_app_clicked: Option<AudioAppEntry> = None;
                         ui.horizontal_wrapped(|ui| {
-                            if uw::pill_choice(
-                                ui,
-                                dark,
-                                self.selected_app_idx.is_none(),
-                                "All System Audio",
-                            ) {
-                                self.selected_app_idx = None;
-                                self.app_route_status = restore_all_apps_to_default_sink();
-                            }
+                            ui.add_enabled_ui(!self.app_route_task_in_flight, |ui| {
+                                if uw::pill_choice(
+                                    ui,
+                                    dark,
+                                    self.selected_app_idx.is_none(),
+                                    "All System Audio",
+                                ) {
+                                    restore_clicked = true;
+                                }
+                            });
                             let refresh_label = if self.audio_apps_task_in_flight {
                                 "Refreshing…"
                             } else {
@@ -2709,25 +3144,26 @@ impl AudioShareApp {
                             }
                         });
                         if !self.audio_apps.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for (idx, app) in self.audio_apps.iter().enumerate() {
-                                    let selected = self.selected_app_idx == Some(idx);
-                                    if uw::pill_choice(
-                                        ui,
-                                        dark,
-                                        selected,
-                                        &format!("{} ({})", app.name, app.pid),
-                                    ) {
-                                        match route_single_app_to_audioshare(app) {
-                                            Ok(msg) => {
-                                                self.selected_app_idx = Some(idx);
-                                                self.app_route_status = msg;
-                                            }
-                                            Err(err) => self.app_route_status = err,
+                            ui.add_enabled_ui(!self.app_route_task_in_flight, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, app) in self.audio_apps.iter().enumerate() {
+                                        let selected = self.selected_app_idx == Some(idx);
+                                        if uw::pill_choice(
+                                            ui,
+                                            dark,
+                                            selected,
+                                            &format!("{} ({})", app.name, app.pid),
+                                        ) {
+                                            route_app_clicked = Some(app.clone());
                                         }
                                     }
-                                }
+                                });
                             });
+                        }
+                        if restore_clicked {
+                            self.dispatch_restore_all_apps(Some(ui.ctx()));
+                        } else if let Some(app) = route_app_clicked {
+                            self.dispatch_route_single_app(app, ui.ctx());
                         }
                         ui.label(
                             egui::RichText::new(&self.app_route_status)
@@ -2745,110 +3181,48 @@ impl AudioShareApp {
                         );
                         let prev_mode = self.phone_rx_mode;
                         let mut mode_changed = false;
-                        ui.horizontal_wrapped(|ui| {
-                            if uw::pill_choice(
-                                ui,
-                                dark,
-                                self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls,
-                                "Virtual Mic (Zoom / Discord)",
-                            ) && self.phone_rx_mode != PhoneRxRoutingMode::VirtualMicForCalls
-                            {
-                                self.phone_rx_mode = PhoneRxRoutingMode::VirtualMicForCalls;
-                                mode_changed = true;
-                            }
-                            if uw::pill_choice(
-                                ui,
-                                dark,
-                                self.phone_rx_mode == PhoneRxRoutingMode::PlayOnPcSpeakers,
-                                "Play on PC Speakers",
-                            ) && self.phone_rx_mode != PhoneRxRoutingMode::PlayOnPcSpeakers
-                            {
-                                self.phone_rx_mode = PhoneRxRoutingMode::PlayOnPcSpeakers;
-                                mode_changed = true;
-                            }
+                        ui.add_enabled_ui(!self.phone_mic_task_in_flight, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if uw::pill_choice(
+                                    ui,
+                                    dark,
+                                    self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls,
+                                    "Virtual Mic (Zoom / Discord)",
+                                ) && self.phone_rx_mode != PhoneRxRoutingMode::VirtualMicForCalls
+                                {
+                                    self.phone_rx_mode = PhoneRxRoutingMode::VirtualMicForCalls;
+                                    mode_changed = true;
+                                }
+                                if uw::pill_choice(
+                                    ui,
+                                    dark,
+                                    self.phone_rx_mode == PhoneRxRoutingMode::PlayOnPcSpeakers,
+                                    "Play on PC Speakers",
+                                ) && self.phone_rx_mode != PhoneRxRoutingMode::PlayOnPcSpeakers
+                                {
+                                    self.phone_rx_mode = PhoneRxRoutingMode::PlayOnPcSpeakers;
+                                    mode_changed = true;
+                                }
+                            });
                         });
 
                         if mode_changed && self.phone_mic_receiver.is_some() {
-                            // Pre-flight check on Windows so switching to
-                            // Virtual Mic without VB-Cable never destroys a
-                            // working `PlayOnPcSpeakers` stream.
-                            #[cfg(target_os = "windows")]
-                            let vbcable_missing = self.phone_rx_mode
-                                == PhoneRxRoutingMode::VirtualMicForCalls
-                                && audioshare_host_engine::find_vbcable_output_device_name()
-                                    .is_none();
-                            #[cfg(not(target_os = "windows"))]
-                            let vbcable_missing = false;
-
-                            if vbcable_missing {
-                                self.phone_rx_mode = prev_mode;
-                                let msg = "VB-Cable not found — kept 'Play on PC Speakers' active.";
-                                self.phone_rx_status = format!("Error: {}", msg);
-                                self.show_toast(msg);
-                            } else {
-                                if self.pin_dirty {
-                                    self.apply_pin_now();
-                                }
-                                if let Some(mut m) = self.phone_mic_receiver.take() {
-                                    m.stop();
-                                }
-                                let phone_pin = if self.enable_pin_encryption
-                                    && !self.pairing_pin.trim().is_empty()
-                                {
-                                    Some(self.pairing_pin.trim().to_string())
-                                } else {
-                                    None
-                                };
-                                match PhoneMicReceiver::start_with_mode_and_pin(
-                                    PHONE_MIC_PORT,
-                                    self.phone_rx_mode,
-                                    phone_pin.as_deref(),
-                                ) {
-                                    Ok(rx) => {
-                                        self.phone_rx_status = if self.phone_rx_mode
-                                            == PhoneRxRoutingMode::VirtualMicForCalls
-                                        {
-                                            #[cfg(target_os = "windows")]
-                                            {
-                                                format!(
-                                                    "Listening (UDP/USB 65532) -> {} • In Zoom/Discord/Windows select 'CABLE Output (VB-Audio Virtual Cable)' as Microphone",
-                                                    rx.output_device_name
-                                                )
-                                            }
-                                            #[cfg(not(target_os = "windows"))]
-                                            {
-                                                format!(
-                                                    "Listening (UDP/USB 65532) -> {}",
-                                                    rx.output_device_name
-                                                )
-                                            }
-                                        } else {
-                                            format!(
-                                                "Listening (UDP/USB 65532) -> {}",
-                                                rx.output_device_name
-                                            )
-                                        };
-                                        self.phone_mic_receiver = Some(rx);
-                                    }
-                                    Err(e) => {
-                                        self.phone_rx_mode = prev_mode;
-                                        self.phone_rx_status = format!("Error: {}", e);
-                                        self.show_toast(format!(
-                                            "Phone receiver could not restart: {}",
-                                            e
-                                        ));
-                                    }
-                                }
-                            }
+                            let existing = self.phone_mic_receiver.take();
+                            let ctx_clone = ui.ctx().clone();
+                            self.dispatch_phone_mic_start(
+                                self.phone_rx_mode,
+                                prev_mode,
+                                existing,
+                                &ctx_clone,
+                            );
                         }
 
                         ui.horizontal_wrapped(|ui| {
                             let mic_active = self.phone_mic_receiver.is_some();
-                            let (btn_label, btn_col) = if mic_active {
-                                (
-                                    "■  Stop Phone Receiver",
-                                    p.danger,
-                                )
+                            let (btn_label, btn_col) = if self.phone_mic_task_in_flight {
+                                ("Working…", egui::Color32::from_rgb(71, 85, 105))
+                            } else if mic_active {
+                                ("■  Stop Phone Receiver", p.danger)
                             } else {
                                 (
                                     "▶  Start Phone Receiver",
@@ -2861,62 +3235,20 @@ impl AudioShareApp {
                                     .color(egui::Color32::WHITE),
                             )
                             .fill(btn_col);
-                            if ui.add(btn).clicked() {
-                                if let Some(mut m) = self.phone_mic_receiver.take() {
-                                    m.stop();
-                                    self.measured_sonar_ms = None;
-                                    self.measured_sonar_at = None;
-                                    self.phone_rx_status = "Phone receiver stopped.".into();
+                            if ui
+                                .add_enabled(!self.phone_mic_task_in_flight, btn)
+                                .clicked()
+                            {
+                                let ctx_clone = ui.ctx().clone();
+                                if self.phone_mic_receiver.is_some() {
+                                    self.dispatch_phone_mic_stop(&ctx_clone);
                                 } else {
-                                    if self.pin_dirty {
-                                        self.apply_pin_now();
-                                    }
-                                    let phone_pin = if self.enable_pin_encryption
-                                        && !self.pairing_pin.trim().is_empty()
-                                    {
-                                        Some(self.pairing_pin.trim().to_string())
-                                    } else {
-                                        None
-                                    };
-                                    match PhoneMicReceiver::start_with_mode_and_pin(
-                                        PHONE_MIC_PORT,
+                                    self.dispatch_phone_mic_start(
                                         self.phone_rx_mode,
-                                        phone_pin.as_deref(),
-                                    ) {
-                                        Ok(rx) => {
-                                            self.phone_rx_status = if self.phone_rx_mode
-                                                == PhoneRxRoutingMode::VirtualMicForCalls
-                                            {
-                                                #[cfg(target_os = "windows")]
-                                                {
-                                                    format!(
-                                                        "Listening (UDP/USB 65532) -> {} • In Zoom/Discord/Windows select 'CABLE Output (VB-Audio Virtual Cable)' as Microphone",
-                                                        rx.output_device_name
-                                                    )
-                                                }
-                                                #[cfg(not(target_os = "windows"))]
-                                                {
-                                                    format!(
-                                                        "Listening (UDP/USB 65532) -> {}",
-                                                        rx.output_device_name
-                                                    )
-                                                }
-                                            } else {
-                                                format!(
-                                                    "Listening (UDP/USB 65532) -> {}",
-                                                    rx.output_device_name
-                                                )
-                                            };
-                                            self.phone_mic_receiver = Some(rx);
-                                        }
-                                        Err(e) => {
-                                            self.phone_rx_status = format!("Error: {}", e);
-                                            self.show_toast(format!(
-                                                "Phone receiver could not start: {}",
-                                                e
-                                            ));
-                                        }
-                                    }
+                                        self.phone_rx_mode,
+                                        None,
+                                        &ctx_clone,
+                                    );
                                 }
                             }
 
@@ -2924,19 +3256,18 @@ impl AudioShareApp {
                                 let pkts = mic.mic_packets_received.load(Ordering::Relaxed);
                                 let peak = mic.mic_peak_level_pct.load(Ordering::Relaxed);
                                 let auth_fails = mic.auth_failures.load(Ordering::Relaxed);
+                                let pin_active = self.enable_pin_encryption
+                                    && !self.pairing_pin.trim().is_empty();
                                 uw::status_pill(
                                     ui,
                                     &format!("RX: {} pkts • Peak: {}%", pkts, peak),
                                     p.ok_bg,
                                     p.ok_fg,
                                 );
-                                if auth_fails > 0 {
-                                    uw::status_pill(
-                                        ui,
-                                        &format!("PIN Mismatch ({} dropped)", auth_fails),
-                                        p.warn_bg,
-                                        p.warn_fg,
-                                    );
+                                if let Some(mic_auth_banner) =
+                                    format_phone_mic_auth_banner(auth_fails, pin_active)
+                                {
+                                    uw::status_pill(ui, &mic_auth_banner, p.warn_bg, p.warn_fg);
                                 }
 
                                 if let Some(ref host) = self.host_engine {
@@ -3058,28 +3389,21 @@ impl AudioShareApp {
                     .telemetry
                     .seconds_since_last_packet
                     .load(Ordering::Relaxed);
-                if auth_err > 0 {
+                let pin_active =
+                    self.enable_pin_encryption && !self.pairing_pin.trim().is_empty();
+                if let Some(banner) =
+                    format_client_auth_or_idle_banner(auth_err, idle_secs, pin_active)
+                {
                     ui.add_space(2.0);
-                    uw::status_pill(
-                        ui,
-                        &format!(
-                            "Authentication failed ({} packet(s)) — verify Pairing PIN in Settings",
-                            auth_err
-                        ),
-                        p.warn_bg,
-                        p.warn_fg,
-                    );
-                } else if idle_secs >= 3 {
+                    uw::status_pill(ui, &banner, p.warn_bg, p.warn_fg);
+                }
+                let snap = client.telemetry.latency_snapshot(DESKTOP_OUTPUT_BUFFER_MS);
+                if let Some(hw_banner) = format_client_hardware_delay_banner(
+                    snap.bluetooth_delay_ms,
+                    snap.hardware_delay_ms,
+                ) {
                     ui.add_space(2.0);
-                    uw::status_pill(
-                        ui,
-                        &format!(
-                            "No audio packets from Host for {}s — waiting for stream or reconnect…",
-                            idle_secs
-                        ),
-                        p.warn_bg,
-                        p.warn_fg,
-                    );
+                    uw::status_pill(ui, &hw_banner, p.warn_bg, p.warn_fg);
                 }
             }
 
@@ -4141,5 +4465,176 @@ pairing_pin=482910
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_bg_task_state_machine_clears_busy_flags_and_updates_status() {
+        let mut app = AudioShareApp::test_instance();
+        app.audio_apps = vec![
+            AudioAppEntry { id: 10, pid: 1001, name: "Firefox".into() },
+            AudioAppEntry { id: 20, pid: 2002, name: "Spotify".into() },
+        ];
+
+        // 1. Firewall task completion clears busy flag and raises toast.
+        app.firewall_task_in_flight = true;
+        assert!(app.has_bg_task_in_flight());
+        assert!(!app.apply_bg_task_result(BgTaskResult::Firewall {
+            msg: "Firewall rules applied".into(),
+            firewall_ok: true,
+        }));
+        assert!(!app.firewall_task_in_flight);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Firewall rules applied")
+        );
+
+        // 2. Hotspot start error clears busy flag without marking active.
+        app.hotspot_task_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::HotspotStart {
+            result: Err("No 5GHz adapter".into()),
+        }));
+        assert!(!app.hotspot_task_in_flight);
+        assert!(!app.direct_hotspot_active);
+        assert!(app.hotspot_status.contains("No 5GHz adapter"));
+
+        // 3. Per-app route completion selects app and clears busy flag.
+        app.app_route_task_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::AppRoute {
+            app_id: 20,
+            app_pid: 2002,
+            result: Ok("Isolated Spotify".into()),
+        }));
+        assert!(!app.app_route_task_in_flight);
+        assert_eq!(app.selected_app_idx, Some(1));
+        assert_eq!(app.app_route_status, "Isolated Spotify");
+
+        // 4. Per-app route failure preserves previous selection and clears busy flag.
+        app.app_route_task_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::AppRoute {
+            app_id: 10,
+            app_pid: 1001,
+            result: Err("pactl failed".into()),
+        }));
+        assert!(!app.app_route_task_in_flight);
+        assert_eq!(app.selected_app_idx, Some(1));
+        assert_eq!(app.app_route_status, "pactl failed");
+
+        // 5. App restore completion clears busy flag and updates status.
+        app.app_route_task_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::AppRestore {
+            msg: "Capturing Full System Audio".into(),
+        }));
+        assert!(!app.app_route_task_in_flight);
+        assert_eq!(app.app_route_status, "Capturing Full System Audio");
+
+        // 6. Phone mic start failure restores fallback mode and clears busy flag.
+        app.phone_mic_task_in_flight = true;
+        app.phone_rx_mode = PhoneRxRoutingMode::VirtualMicForCalls;
+        assert!(!app.apply_bg_task_result(BgTaskResult::PhoneMicStart {
+            requested_mode: PhoneRxRoutingMode::VirtualMicForCalls,
+            fallback_mode: PhoneRxRoutingMode::PlayOnPcSpeakers,
+            result: Err("Audio device busy".into()),
+        }));
+        assert!(!app.phone_mic_task_in_flight);
+        assert_eq!(app.phone_rx_mode, PhoneRxRoutingMode::PlayOnPcSpeakers);
+        assert!(app.phone_rx_status.contains("Audio device busy"));
+
+        // 7. Phone mic stop clears busy flag and updates status.
+        app.phone_mic_task_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::PhoneMicStop));
+        assert!(!app.phone_mic_task_in_flight);
+        assert_eq!(app.phone_rx_status, "Phone receiver stopped.");
+        assert!(!app.has_bg_task_in_flight());
+    }
+
+    #[test]
+    fn test_bg_task_audio_apps_refresh_requests_restore_when_selected_app_exits() {
+        let mut app = AudioShareApp::test_instance();
+        app.audio_apps = vec![
+            AudioAppEntry { id: 1, pid: 101, name: "Browser".into() },
+            AudioAppEntry { id: 2, pid: 202, name: "Player".into() },
+        ];
+        app.selected_app_idx = Some(1);
+        app.audio_apps_task_in_flight = true;
+
+        // Player (id 2, pid 202) exited -> apply_bg_task_result must clear busy
+        // flag, clear selected_app_idx, and return true so caller dispatches
+        // non-blocking restore instead of blocking inline.
+        let needs_restore = app.apply_bg_task_result(BgTaskResult::AudioApps {
+            apps: vec![AudioAppEntry { id: 1, pid: 101, name: "Browser".into() }],
+        });
+        assert!(!app.audio_apps_task_in_flight);
+        assert_eq!(app.selected_app_idx, None);
+        assert!(needs_restore);
+    }
+
+    #[test]
+    fn test_shutdown_resources_clears_busy_flags_and_is_idempotent() {
+        let mut app = AudioShareApp::test_instance();
+        app.firewall_task_in_flight = true;
+        app.audio_apps_task_in_flight = true;
+        app.app_route_task_in_flight = true;
+        app.phone_mic_task_in_flight = true;
+        assert!(app.has_bg_task_in_flight());
+
+        app.shutdown_resources();
+        assert!(app.shutdown_requested.load(Ordering::Acquire));
+        assert!(!app.has_bg_task_in_flight());
+
+        // Calling shutdown_resources again (e.g. Drop after on_exit) is a no-op.
+        app.shutdown_resources();
+        assert!(app.shutdown_requested.load(Ordering::Acquire));
+        assert!(!app.has_bg_task_in_flight());
+    }
+
+    #[test]
+    fn test_status_banners_distinguish_pin_and_hardware_delay_from_wifi() {
+        // Host hardware / Bluetooth delay banners
+        assert_eq!(format_host_hardware_delay_banner(0, 0, 0, true, true), None);
+        let bt_linux = format_host_hardware_delay_banner(180, 180, 195, true, true)
+            .expect("BT delay > 40ms must show banner");
+        assert!(bt_linux.contains("180 ms"));
+        assert!(bt_linux.contains("not Wi-Fi lag"));
+        assert!(bt_linux.contains("+195 ms"));
+
+        let bt_win = format_host_hardware_delay_banner(55, 55, 70, false, false)
+            .expect("LE Audio BT delay > 40ms must show banner");
+        assert!(bt_win.contains("LE/Low-Latency"));
+        assert!(bt_win.contains("not Wi-Fi lag"));
+
+        let dolby = format_host_hardware_delay_banner(0, 95, 110, true, false)
+            .expect("Non-BT hardware/Dolby delay > 40ms must show banner");
+        assert!(dolby.contains("Dolby"));
+        assert!(dolby.contains("95 ms"));
+        assert!(dolby.contains("not Wi-Fi lag"));
+
+        // Host rejected handshake / PIN mismatch banner
+        assert_eq!(format_host_rejected_handshake_banner(0, true), None);
+        let rej_pin = format_host_rejected_handshake_banner(3, true).unwrap();
+        assert!(rej_pin.contains("PIN mismatch"));
+        assert!(rej_pin.contains("not a Wi-Fi issue"));
+
+        // Phone mic auth mismatch banner
+        assert_eq!(format_phone_mic_auth_banner(0, true), None);
+        let mic_pin = format_phone_mic_auth_banner(4, true).unwrap();
+        assert!(mic_pin.contains("PIN mismatch"));
+        assert!(mic_pin.contains("not a Wi-Fi drop"));
+
+        // Client auth vs idle banner
+        assert_eq!(format_client_auth_or_idle_banner(0, 0, true), None);
+        let client_pin = format_client_auth_or_idle_banner(2, 5, true).unwrap();
+        assert!(client_pin.contains("PIN mismatch"));
+        assert!(client_pin.contains("not a Wi-Fi disconnect"));
+        let client_idle = format_client_auth_or_idle_banner(0, 5, true).unwrap();
+        assert!(client_idle.contains("Wi-Fi/USB"));
+
+        // Client hardware delay banner
+        assert_eq!(format_client_hardware_delay_banner(0, 20), None);
+        let client_bt = format_client_hardware_delay_banner(160, 0).unwrap();
+        assert!(client_bt.contains("Bluetooth"));
+        assert!(client_bt.contains("not Wi-Fi lag"));
+        let client_hw = format_client_hardware_delay_banner(0, 85).unwrap();
+        assert!(client_hw.contains("Dolby"));
+        assert!(client_hw.contains("not Wi-Fi lag"));
     }
 }
