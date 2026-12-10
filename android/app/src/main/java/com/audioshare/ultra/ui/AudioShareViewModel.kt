@@ -144,6 +144,7 @@ data class AudioShareUiState(
     val muteHostSpeakerInParty: Boolean = true,
     val partyCodecProfile: Int = 0,
     val partyBitrateKbps: Int = 256,
+    val partyCapturePackages: Set<String> = emptySet(),
     val showManualConnect: Boolean = false,
     val showTelemetryDrawer: Boolean = false,
     val showEqDrawer: Boolean = false,
@@ -204,7 +205,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             forwardPartyToPc = prefs.getBoolean("party_forward_pc", false),
             muteHostSpeakerInParty = prefs.getBoolean("party_mute_local", true),
             partyCodecProfile = savedPartyCodec,
-            partyBitrateKbps = savedPartyBitrate
+            partyBitrateKbps = savedPartyBitrate,
+            partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet()
         )
     }
 

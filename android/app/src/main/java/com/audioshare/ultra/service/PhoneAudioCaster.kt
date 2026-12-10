@@ -26,6 +26,7 @@ class PhoneAudioCaster(
     private val mediaProjection: MediaProjection,
     private val targetEndpoints: List<String>, // Can be 1 PC or multiple Phones (Party Mode!)
     private val pinCode: String = "",
+    private val targetUids: IntArray = IntArray(0),
     private val onProjectionStopped: (() -> Unit)? = null
 ) {
     @Volatile
@@ -75,15 +76,32 @@ class PhoneAudioCaster(
                 Handler(Looper.getMainLooper())
             )
 
-            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+            // CRITICAL Android AudioPlaybackCaptureConfiguration.Builder rule:
+            // calling BOTH addMatchingUid() and excludeUid() throws
+            // IllegalArgumentException. Filter out our own UID first so
+            // AudioShare Ultra never feeds its own playback back into the cast.
+            val selfUid = Process.myUid()
+            val filteredTargetUids = targetUids
+                .asSequence()
+                .filter { it > 0 && it != selfUid }
+                .distinct()
+                .toList()
+
+            val configBuilder = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                // Never capture AudioShare Ultra's own playback. Without this,
-                // a phone that is also listening to the Party stream would
-                // feed its own speaker output back into the transmitter.
-                .excludeUid(Process.myUid())
-                .build()
+
+            if (filteredTargetUids.isNotEmpty()) {
+                for (uid in filteredTargetUids) {
+                    configBuilder.addMatchingUid(uid)
+                }
+            } else {
+                // Full Device Audio: exclude AudioShare Ultra's own playback so
+                // a phone listening to the Party stream cannot create feedback.
+                configBuilder.excludeUid(selfUid)
+            }
+            val captureConfig = configBuilder.build()
 
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)

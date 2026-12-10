@@ -58,6 +58,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_STOP_CLIENT_ONLY = "ACTION_STOP_CLIENT_ONLY"
         const val EXTRA_PARTY_CAST_ACTIVE = "PARTY_CAST_ACTIVE"
         const val EXTRA_PARTY_CAST_ERROR = "PARTY_CAST_ERROR"
+        const val EXTRA_TARGET_UIDS = "TARGET_UIDS"
         const val ACTION_START_PHONE_MIC = "ACTION_START_PHONE_MIC"
         const val ACTION_STOP_PHONE_MIC = "ACTION_STOP_PHONE_MIC"
         const val ACTION_TOGGLE_MIC_MUTE = "ACTION_TOGGLE_MIC_MUTE"
@@ -1319,9 +1320,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             val partyBitrateKbps = prefs.getInt("party_bitrate_kbps", 256).coerceIn(96, 320)
             val muteLocal = prefs.getBoolean("party_mute_local", true)
+            val targetUids = intent.getIntArrayExtra(EXTRA_TARGET_UIDS) ?: IntArray(0)
 
             var casterRef: PhoneAudioCaster? = null
-            val caster = PhoneAudioCaster(acquired, targets, pin) {
+            val caster = PhoneAudioCaster(acquired, targets, pin, targetUids) {
                 // Ignore a late callback from a caster that was already
                 // replaced or explicitly stopped.
                 val stopped = casterRef
@@ -1371,7 +1373,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                     broadcastPartyCastState(true)
                     runCatching {
-                        nativeLogEvent(0, "party-cast", "Party cast started (${targets.size} target(s))")
+                        val captureScope = if (targetUids.isEmpty()) "all apps" else "${targetUids.size} app UID(s)"
+                        nativeLogEvent(0, "party-cast", "Party cast started (${targets.size} target(s), $captureScope)")
                     }
                     // Re-publish the notification now isPartyCasting is true so the
                     // Party Host actions (Mute Cast / Stop Party) replace Pause PC.

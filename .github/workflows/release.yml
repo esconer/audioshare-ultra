@@ -152,7 +152,7 @@ jobs:
         run: |
           SDKMANAGER=$(find $ANDROID_HOME/cmdline-tools -name sdkmanager -type f | head -n 1)
           yes | $SDKMANAGER --licenses || true
-          $SDKMANAGER "platforms;android-34" "build-tools;34.0.0" || true
+          $SDKMANAGER "platforms;android-37.0" "build-tools;36.0.0" || true
 
       - name: Install Rust Android Targets
         uses: dtolnay/rust-toolchain@stable
@@ -177,7 +177,7 @@ jobs:
       - name: Setup Gradle & Assemble Signed Release APK
         uses: gradle/actions/setup-gradle@v5
         with:
-          gradle-version: "8.9"
+          gradle-version: "9.6.0"
 
       - name: Decode release keystore (if configured) & build R8 APK
         working-directory: ./android

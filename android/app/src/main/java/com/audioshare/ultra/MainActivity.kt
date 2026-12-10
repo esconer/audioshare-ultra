@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.graphics.Color
+import androidx.core.content.ContextCompat
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.ui.HostPinStore
 import com.audioshare.ultra.ui.MainScreen
@@ -42,6 +43,23 @@ private val StudioDarkColors = darkColorScheme(
 
 class MainActivity : ComponentActivity() {
     companion object {
+        // String literal + numeric API 37 guard compiles cleanly across SDK 34..37.
+        const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+        const val API_LEVEL_ANDROID_17 = 37
+
+        fun hasLocalNetworkPermission(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < API_LEVEL_ANDROID_17) return true
+            return ContextCompat.checkSelfPermission(
+                context,
+                PERMISSION_ACCESS_LOCAL_NETWORK
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        fun isLoopbackAddress(addr: String): Boolean {
+            val trimmed = addr.trim()
+            return trimmed.startsWith("127.0.0.1") || trimmed.startsWith("[::1]")
+        }
+
         private val _pendingDeepLink = MutableStateFlow<Pair<String, String>?>(null)
         val pendingDeepLink: StateFlow<Pair<String, String>?> = _pendingDeepLink.asStateFlow()
 
@@ -73,7 +91,7 @@ class MainActivity : ComponentActivity() {
         // native stream has opened an AAudio stream of its own.
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
 
-        // targetSdk 34: the FGS notification controls (Mute / Play-Pause /
+        // targetSdk 37: the FGS notification controls (Mute / Play-Pause /
         // Disconnect) stay hidden until POST_NOTIFICATIONS is granted.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -100,10 +118,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Acquire the multicast lock only while the UI is visible.
-        multicastLock?.let { if (!it.isHeld) it.acquire() }
-        // Resume LAN discovery only while the UI is visible.
-        AudioEngineService.nativeSetScannerPaused(false)
+        // On Android 17+ (API 37+), gate LAN UDP beacon discovery behind
+        // ACCESS_LOCAL_NETWORK so we never probe the local subnet before consent.
+        if (hasLocalNetworkPermission(this)) {
+            multicastLock?.let { if (!it.isHeld) it.acquire() }
+            AudioEngineService.nativeSetScannerPaused(false)
+        } else {
+            AudioEngineService.nativeSetScannerPaused(true)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Immediately enable LAN discovery if permission was just granted in-app
+        // or via App Settings without requiring an Activity restart.
+        if (hasLocalNetworkPermission(this)) {
+            multicastLock?.let { if (!it.isHeld) it.acquire() }
+            AudioEngineService.nativeSetScannerPaused(false)
+        }
     }
 
     override fun onStop() {
@@ -125,7 +157,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         // Check if launched via 1-Scan QR Code (asultra://connect?host=IP:PORT&pin=PIN)
-        intent?.data?.let { uri ->
+        intent.data?.let { uri ->
             if (uri.scheme == "asultra" && uri.host == "connect") {
                 val scannedHost = uri.getQueryParameter("host")?.trim()
                 if (!scannedHost.isNullOrEmpty() &&
@@ -146,6 +178,12 @@ class MainActivity : ComponentActivity() {
                     // avoiding the cold-start race where an ephemeral broadcast fires
                     // before setContent { MainScreen() } registers its receiver.
                     _pendingDeepLink.value = scannedHost to effectivePin
+
+                    // On Android 17+, defer LAN service start to MainScreen's
+                    // ACCESS_LOCAL_NETWORK permission flow; loopback (127.0.0.1) still connects directly.
+                    if (!isLoopbackAddress(scannedHost) && !hasLocalNetworkPermission(this)) {
+                        return
+                    }
 
                     val svcIntent = Intent(this, AudioEngineService::class.java).apply {
                         putExtra("HOST_ADDR", scannedHost)

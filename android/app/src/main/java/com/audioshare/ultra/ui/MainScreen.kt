@@ -80,6 +80,7 @@ private fun HeroStageSection(
     hostAddress: String,
     sleepRemainingMins: Int,
     gamingLock: Boolean,
+    dolbyEffects: Boolean,
     latencyDebug: Boolean,
     isLocallyMuted: Boolean,
     isRemotePlaying: Boolean,
@@ -170,6 +171,8 @@ private fun HeroStageSection(
             FluidAudioVisualizer(vuPct = vuNow, isLive = !dtxSilent)
             val estMs = t.getOrElse(20) { 0L } / 10.0
             val btMs = t.getOrElse(17) { 0L }
+            val dacMs = t.getOrElse(10) { 0L }
+            val netBufferMs = (t.getOrElse(11) { 0L } + t.getOrElse(14) { 0L }) / 1000.0
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -187,7 +190,16 @@ private fun HeroStageSection(
                     )
                     Text(
                         text = buildString {
-                            append(if (btMs > 0) "BT A2DP ${btMs}ms" else "Est. Latency")
+                            when {
+                                btMs > 0 && dolbyEffects ->
+                                    append("Net ~${"%.0f".format(netBufferMs)}ms • +${btMs}ms BT & Dolby HAL")
+                                btMs > 0 ->
+                                    append("Net ~${"%.0f".format(netBufferMs)}ms • +${btMs}ms physical BT delay")
+                                dolbyEffects ->
+                                    append("Net ~${"%.0f".format(netBufferMs)}ms • Dolby/mixer HAL (${dacMs}ms)")
+                                else ->
+                                    append("Est. Latency (Raw low-latency path)")
+                            }
                             if (groupDelay > 0) append(" • Sync +${groupDelay}ms")
                             if (latencyDebug) append(" • Drift ${t[4]}ppm")
                         },
@@ -364,6 +376,11 @@ private fun TelemetryDrawerSection(
                     "Estimate = packetization + target FIFO + max(DAC, BT, output) + codec lookahead.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Network delay is only packetization + FIFO; Bluetooth A2DP and Dolby/shared-mixer DAC queues are physical output hardware delays.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioColors.Muted
                 )
             }
 
@@ -649,6 +666,12 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     var showQrScanner by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
     var showPartyQrDialog by remember { mutableStateOf(false) }
+    var showAppSourcePicker by remember { mutableStateOf(false) }
+    var hasLocalNetworkPerm by remember {
+        mutableStateOf(MainActivity.hasLocalNetworkPermission(context))
+    }
+    var localNetworkPermDenied by remember { mutableStateOf(false) }
+    var pendingLanConnect by remember { mutableStateOf<Triple<String, Boolean?, String>?>(null) }
     // partySilenceWarning is now owned by the ViewModel (survives rotation).
     var pendingEncryptedHost by remember { mutableStateOf<String?>(null) }
     var promptPinInput by remember { mutableStateOf("") }
@@ -757,6 +780,10 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     var partyBitrateKbps by vmField(
         { it.partyBitrateKbps },
         { s, v -> s.copy(partyBitrateKbps = v) }
+    )
+    var partyCapturePackages by vmField(
+        { it.partyCapturePackages },
+        { s, v -> s.copy(partyCapturePackages = v) }
     )
     var sleepTimerMinutes by vmField(
         { it.sleepRemainingMins },
@@ -919,9 +946,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
         }
     }
 
-    // Route every "connect" gesture through one place. True connection state
-    // comes back via ACTION_STREAM_STATE, so we never claim success optimistically.
-    fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
+    fun launchConnectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
         val cleanPin = pin.trim()
         hostAddress = addr
         pinCode = cleanPin
@@ -960,6 +985,43 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                 context.startService(micIntent)
             }
         }
+    }
+
+    val localNetworkPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasLocalNetworkPerm = granted || MainActivity.hasLocalNetworkPermission(context)
+        localNetworkPermDenied = !hasLocalNetworkPerm
+        val queued = pendingLanConnect
+        pendingLanConnect = null
+        if (hasLocalNetworkPerm) {
+            AudioEngineService.nativeSetScannerPaused(false)
+            if (queued != null) {
+                launchConnectToHost(queued.first, queued.second, queued.third)
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Local Network permission is needed for Wi-Fi streaming. USB (127.0.0.1) still works."
+                )
+            }
+        }
+    }
+
+    // Route every "connect" gesture through one place. On Android 17+ (API 37+),
+    // non-USB / non-loopback targets request ACCESS_LOCAL_NETWORK first.
+    fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
+        val isLocalLoopbackOrUsb = isUsb == true || MainActivity.isLoopbackAddress(addr)
+        if (!isLocalLoopbackOrUsb &&
+            Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+            !MainActivity.hasLocalNetworkPermission(context)
+        ) {
+            hasLocalNetworkPerm = false
+            pendingLanConnect = Triple(addr, isUsb, pin)
+            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+            return
+        }
+        launchConnectToHost(addr, isUsb, pin)
     }
 
 
@@ -1013,12 +1075,14 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
             }
             val cleanPin = pinCode.trim()
             HostPinStore.savePin(prefs, hostAddress, cleanPin)
+            val targetUids = resolveSelectedUids(context, partyCapturePackages)
             val svcIntent = Intent(context, AudioEngineService::class.java).apply {
                 action = AudioEngineService.ACTION_START_PARTY_CAST
                 putExtra("PROJECTION_RESULT_CODE", result.resultCode)
                 putExtra("PROJECTION_DATA", resultData)
                 putExtra("TARGET_HOSTS", if (forwardPartyToPc) hostAddress else "")
                 putExtra("PIN", cleanPin)
+                putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1067,11 +1131,20 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
         if (linkedHost.isNotEmpty()) {
             hostAddress = linkedHost
             pinCode = linkedPin
-            awaitingConnectResult = true
-            connectAttemptId += 1
-            lastHandledAuthFailures = 0L
-            vm.resetTelemetry()
-            showPinMismatchDialog = false
+            if (!MainActivity.isLoopbackAddress(linkedHost) &&
+                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                !MainActivity.hasLocalNetworkPermission(context)
+            ) {
+                hasLocalNetworkPerm = false
+                pendingLanConnect = Triple(linkedHost, null, linkedPin)
+                localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+            } else {
+                awaitingConnectResult = true
+                connectAttemptId += 1
+                lastHandledAuthFailures = 0L
+                vm.resetTelemetry()
+                showPinMismatchDialog = false
+            }
         }
     }
 
@@ -1080,6 +1153,10 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     LaunchedEffect(Unit) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
+                hasLocalNetworkPerm = MainActivity.hasLocalNetworkPermission(context)
+                if (hasLocalNetworkPerm) {
+                    localNetworkPermDenied = false
+                }
                 isConnected = AudioEngineService.isStreaming
                 castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
                 sharePhoneMic = AudioEngineService.isPhoneMicActive
@@ -1180,6 +1257,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             NavigationBar(containerColor = Color(0xFF0E131D)) {
@@ -1263,6 +1341,7 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                 hostAddress = hostAddress,
                 sleepRemainingMins = sleepTimerMinutes,
                 gamingLock = gamingLock,
+                dolbyEffects = dolbyEffects,
                 latencyDebug = latencyDebug,
                 isLocallyMuted = isLocallyMuted,
                 isRemotePlaying = isRemotePlaying,
@@ -1307,6 +1386,69 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
             // Tab navigation moved to the ergonomic bottom NavigationBar above.
 
             if (selectedTab == 0) {
+                // 0a. Android 17+ (API 37+) Local Network Permission Rationale Card
+                if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 && !hasLocalNetworkPerm) {
+                    StudioCard(borderColor = StudioColors.WarnFg.copy(alpha = 0.45f)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Wifi,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = StudioColors.WarnFg
+                                )
+                                Text(
+                                    "Local Network Access Required for Wi-Fi",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StudioColors.WarnFg
+                                )
+                            }
+                            Text(
+                                text = if (localNetworkPermDenied) {
+                                    "Local Network permission was denied. Allow it to discover PCs and stream over Wi-Fi, or use USB (127.0.0.1) without it."
+                                } else {
+                                    "Android 17 requires Local Network access for LAN discovery and Wi-Fi audio streaming. USB (127.0.0.1) works without this permission."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Allow Local Network")
+                                }
+                                if (localNetworkPermDenied) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                        data = Uri.parse("package:${context.packageName}")
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text("Settings")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 0. 1-Tap OEM Battery / Doze Exemption Banner
                 if (!isBatteryUnrestricted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     StudioCard {
@@ -1985,6 +2127,60 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                             }
                         )
 
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Audio Source",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                StatusBadge(
+                                    text = if (partyCapturePackages.isEmpty()) {
+                                        "All Apps"
+                                    } else {
+                                        "${partyCapturePackages.size} App(s)"
+                                    },
+                                    containerColor = StudioColors.AccentDeep,
+                                    contentColor = StudioColors.AccentSoft
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = partyCapturePackages.isEmpty(),
+                                    enabled = !castPhoneInternalAudio,
+                                    onClick = {
+                                        partyCapturePackages = emptySet()
+                                        prefs.edit().remove("party_capture_packages").apply()
+                                    },
+                                    label = { Text("All Apps") }
+                                )
+                                FilterChip(
+                                    selected = partyCapturePackages.isNotEmpty(),
+                                    enabled = !castPhoneInternalAudio,
+                                    onClick = { showAppSourcePicker = true },
+                                    label = {
+                                        Text(
+                                            if (partyCapturePackages.isEmpty()) "Specific App(s)..."
+                                            else "Specific App(s) (${partyCapturePackages.size})"
+                                        )
+                                    }
+                                )
+                            }
+                            Text(
+                                text = "DRM-protected apps may block internal audio capture on Android.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioColors.Muted
+                            )
+                        }
+
                         SettingSwitchRow(
                             title = "Mute This Phone's Speaker During Party Cast",
                             subtitle = "Keeps the room echo-free — use peers/PCs as synced speakers",
@@ -2264,6 +2460,21 @@ fun MainScreen(vm: AudioShareViewModel = viewModel()) {
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showAppSourcePicker) {
+        AppAudioSourcePickerDialog(
+            selectedPackages = partyCapturePackages,
+            onConfirm = { updated ->
+                partyCapturePackages = updated
+                prefs.edit().apply {
+                    if (updated.isEmpty()) remove("party_capture_packages")
+                    else putStringSet("party_capture_packages", updated)
+                }.apply()
+                showAppSourcePicker = false
+            },
+            onDismiss = { showAppSourcePicker = false }
+        )
     }
 
     if (showQrScanner) {
