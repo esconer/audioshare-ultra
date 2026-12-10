@@ -13,7 +13,7 @@ AudioShare Ultra is organized as a seven-crate Rust workspace plus a native Kotl
 | `crates/desktop-gui` | Native `egui` desktop interface (Windows & Linux) |
 | `crates/cli` | `as-ultra` headless host, client, benchmark, and soak CLI |
 | `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts), `ci_quality_gate` (18 gates), and `sim_probe` |
-| `android/` | Kotlin + Jetpack Compose Android app (`minSdk 26`, AAudio Exclusive MMAP + shared Dolby/BT routing) |
+| `android/` | Kotlin + Jetpack Compose Android app (`minSdk 26`, `targetSdk 37` in `v1.0.1`, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, and `ACCESS_LOCAL_NETWORK` permission flow) |
 
 ## Frozen `wire v2` Protocol
 
@@ -55,3 +55,8 @@ Crystal oscillators on PCs and phones typically drift by ±20 to ±200 ppm. Audi
 
 - **Low-Latency Default:** Native **AAudio Exclusive MMAP** (`sharing=0, perf=12, mmap=yes`, ~4–5 ms hardware burst), automatically reclaimed after transient notification/call `AUDIOFOCUS_GAIN`.
 - **Dolby Atmos & Bluetooth Compatibility:** Automatically routes through the shared mixer with `2 × burst` double-buffering when **Dolby Atmos / System Effects** or **Bluetooth A2DP/SCO/BLE** is active, resetting `LossWindow` across HAL reopens so transient stream reopens never trigger false packet-loss spikes.
+
+## Android Per-App Capture & Android 17 Networking (`v1.0.1`)
+
+- **Per-App Audio Playback Capture (Android 10+ / API 29+):** `PhoneAudioCaster` builds an `AudioPlaybackCaptureConfiguration` targeting `USAGE_MEDIA`, `USAGE_GAME`, and `USAGE_UNKNOWN` while always excluding AudioShare Ultra's own UID (`excludeUid(Process.myUid())`) to prevent feedback loops. When the user selects one or more apps in the multi-select launcher app picker, each selected app UID is registered via `AudioPlaybackCaptureConfiguration.Builder.addMatchingUid`; an empty selection captures all eligible playback audio. Android's audio policy framework enforces per-app opt-outs (`android:allowAudioPlaybackCapture="false"`) and DRM-protected streams, which yield silence by OS design.
+- **Android 17 (`targetSdk = 37`) Local Network Permission:** Android 17 gates LAN/RFC1918 socket access behind the `ACCESS_LOCAL_NETWORK` runtime permission. Without this grant, kernel UDP `sendto`/`recvfrom` operations on LAN peers (`65530/UDP` audio, `65531/UDP` discovery, `65532/UDP` Phone Mic) fail with `EPERM`, whereas loopback `127.0.0.1` ADB reverse tunnels remain unaffected.

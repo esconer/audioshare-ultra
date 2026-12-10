@@ -17,7 +17,7 @@ Download the matching release artifacts from [GitHub Releases](https://github.co
    - **Linux (`ufw`):** `sudo ufw allow 65530:65532/udp`
    - **Linux (`firewalld`):** `sudo firewall-cmd --add-port=65530-65532/udp --permanent && sudo firewall-cmd --reload`
    - **Windows Defender Firewall:** Allow inbound UDP `65530–65532` on Private (and Public if using a mobile hotspot).
-3. Open **AudioShare Ultra** on Android (connected to the same Wi-Fi network).
+3. Open **AudioShare Ultra** on Android (connected to the same Wi-Fi network). On **Android 17+ (`targetSdk = 37`)**, grant the **Local Network** (`ACCESS_LOCAL_NETWORK`) runtime permission when prompted so the app can discover hosts and exchange LAN UDP packets (wired USB ADB mode does not require local network access).
 4. Tap your auto-discovered PC from the list, or tap **Scan QR** and scan the QR code shown in the desktop GUI.
 
 ### Optional PIN Encryption
@@ -51,10 +51,11 @@ Use your Android phone's microphone in Discord, Zoom, OBS, Google Meet, or Teams
 
 ## 5. Per-App Audio Isolation
 
-Stream only a single game, browser, or media player instead of all desktop audio:
+Stream only a single game, browser, or media player instead of all system audio:
 
 - **Windows 10/11:** Open the **App Isolation** picker in the desktop GUI (powered by Windows CoreAudio Process Loopback / `IAudioSessionManager2`) and pick the running application. If that app closes, AudioShare Ultra automatically falls back to Full System Audio.
 - **Linux:** Select any active PipeWire/PulseAudio stream in the app picker; AudioShare Ultra routes only that sink-input into the virtual capture sink and restores all apps to your default speaker on stop.
+- **Android 10+ (API 29+, `v1.0.1`):** In Party Mode / Phone Audio Cast, open the **multi-select launcher app picker** to isolate one or more installed apps (backed by `AudioPlaybackCaptureConfiguration.Builder.addMatchingUid`), or leave the selection empty to capture all eligible playback audio. Apps that opt out via `android:allowAudioPlaybackCapture="false"` or play DRM-protected content produce silence by Android OS policy.
 
 ## 6. Choosing a Quality Profile
 
@@ -69,4 +70,4 @@ Stream only a single game, browser, or media player instead of all desktop audio
 ## 7. Multi-Device & Party Mode
 
 - **PC to Multiple Phones:** Connect multiple Android devices to the same PC host simultaneously; `GroupSyncEstimator` aligns heterogeneous device latencies for multi-room playback.
-- **Phone-to-Phone Party Mode:** Tap **Party Mode** on Android to broadcast internal Android playback audio (via Android `AudioPlaybackCapture`) to nearby phones or a PC without needing a desktop host.
+- **Phone-to-Phone Party Mode:** Tap **Party Mode** on Android to broadcast internal Android playback audio (all eligible apps or specific apps selected via the multi-select picker using Android `AudioPlaybackCapture`) to nearby phones or a PC without needing a desktop host.

@@ -14,8 +14,9 @@
 
 ## 2. PC Not Discovered or Connection Times Out
 
-**Symptom:** Android does not list your PC automatically or shows no audio after connecting.
+**Symptom:** Android does not list your PC automatically, shows no audio after connecting, or logs `EPERM` on LAN UDP sockets.
 
+- **Android 17+ (`targetSdk = 37`) `ACCESS_LOCAL_NETWORK` / `EPERM`:** On Android 17+, denying the **Local Network** (`ACCESS_LOCAL_NETWORK`) runtime permission causes LAN discovery (`65531/UDP`) and LAN audio/mic UDP sends (`65530/UDP`, `65532/UDP`) to fail with `EPERM` (`Operation not permitted`). Open **Android Settings → Apps → AudioShare Ultra → Permissions**, grant **Local Network** access, and reconnect—or switch to wired **USB ADB** mode (`127.0.0.1`), which does not require local network access.
 - **Check UDP Firewall Ports `65530–65532`:**
   - **Windows:** Click the **Open Firewall** button in the desktop GUI (or allow inbound UDP `65530–65532` for Private and Public profiles in Windows Defender Firewall).
   - **Linux:** Allow `65530:65532/udp` in `ufw` or `firewalld`.
@@ -51,3 +52,11 @@
 
 - **Disable Aggressive OEM Battery Optimization:** Set AudioShare Ultra to **Unrestricted** battery usage in Android App Info so OEM task killers do not throttle the foreground service during Doze.
 - **Exclusive MMAP vs. Dolby Atmos:** When **Dolby Atmos / System Effects** is OFF and no Bluetooth device is connected, AudioShare Ultra uses AAudio Exclusive MMAP (`~5 ms` hardware delay) and automatically reclaims it after phone calls or notification ducking. Enabling Dolby Atmos or connecting Bluetooth earbuds routes through Android's shared mixer by design (`~18–27 ms` + Bluetooth A2DP hardware delay).
+
+## 7. Android Per-App Audio Capture Outputs Silence
+
+**Symptom:** Party Mode / Phone Audio Cast streams silence for a selected app on Android 10+ (API 29+).
+
+- **DRM & App Capture Opt-Out:** Android's `AudioPlaybackCapture` respects each app's `android:allowAudioPlaybackCapture="false"` manifest attribute and blocks DRM-protected playback streams (such as Widevine-protected video apps). Those apps output silence by Android OS policy and cannot be overridden.
+- **Check Multi-Select App Picker (`addMatchingUid`):** Confirm the playing app is selected in the multi-select launcher app picker, or clear all selections to capture all eligible system playback (AudioShare Ultra always excludes its own UID to prevent audio feedback).
+- **Re-Authorize After Projection Revocation:** On Android 14+, stopping the cast notification from the status bar revokes `MediaProjection` immediately; restart Party Mode / Cast to grant a fresh projection session.
