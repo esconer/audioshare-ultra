@@ -1344,20 +1344,71 @@ pub fn push_mono_mic_chunk(
 /// magnitude reduction.
 #[inline]
 pub fn vu_peak_lr_packed(samples: &[f32]) -> u16 {
+    // Accumulate 4 stereo frames (8 samples) as finite f32 magnitudes.
+    // On baseline x86_64 (SSE2) and ARM64 (NEON), float max maps to native
+    // SIMD instructions (`maxps` / `fmax`), whereas `u32::max` lacks SSE2 SIMD.
+    // For any NaN sample, `nan.abs() > acc` is false (ignored automatically);
+    // only ±Inf can pollute `acc`, caught once at the end by `is_finite()`.
+    let mut acc = [0.0f32; 8];
+    let (octs, rem) = samples.as_chunks::<8>();
+    for &chunk in octs {
+        for i in 0..8 {
+            let v = chunk[i].abs();
+            if v > acc[i] {
+                acc[i] = v;
+            }
+        }
+    }
+    let mut max_l = acc[0].max(acc[2]).max(acc[4]).max(acc[6]);
+    let mut max_r = acc[1].max(acc[3]).max(acc[5]).max(acc[7]);
+
+    let (pairs, tail) = rem.as_chunks::<2>();
+    for &[l, r] in pairs {
+        let al = l.abs();
+        let ar = r.abs();
+        if al > max_l {
+            max_l = al;
+        }
+        if ar > max_r {
+            max_r = ar;
+        }
+    }
+    if let Some(&l) = tail.first() {
+        let al = l.abs();
+        if al > max_l {
+            max_l = al;
+        }
+    }
+
+    if !max_l.is_finite() || !max_r.is_finite() {
+        let (lb, rb) = vu_peak_lr_filtered_cold(samples);
+        max_l = f32::from_bits(lb);
+        max_r = f32::from_bits(rb);
+    }
+
+    let l_pct = (max_l.min(1.0) * 100.0).round() as u8;
+    let r_pct = (max_r.min(1.0) * 100.0).round() as u8;
+    ((l_pct as u16) << 8) | (r_pct as u16)
+}
+
+#[cold]
+#[inline(never)]
+fn vu_peak_lr_filtered_cold(samples: &[f32]) -> (u32, u32) {
     const ABS_MASK: u32 = 0x7FFF_FFFF;
     const EXP_INF: u32 = 0x7F80_0000;
 
     let mut max_l_bits: u32 = 0;
     let mut max_r_bits: u32 = 0;
-
     let (frames, remainder) = samples.as_chunks::<2>();
     for &[l, r] in frames {
         let lb = l.to_bits() & ABS_MASK;
         let rb = r.to_bits() & ABS_MASK;
-        let fl = if lb < EXP_INF { lb } else { 0 };
-        let fr = if rb < EXP_INF { rb } else { 0 };
-        max_l_bits = max_l_bits.max(fl);
-        max_r_bits = max_r_bits.max(fr);
+        if lb < EXP_INF {
+            max_l_bits = max_l_bits.max(lb);
+        }
+        if rb < EXP_INF {
+            max_r_bits = max_r_bits.max(rb);
+        }
     }
     if let Some(&l) = remainder.first() {
         let lb = l.to_bits() & ABS_MASK;
@@ -1365,10 +1416,7 @@ pub fn vu_peak_lr_packed(samples: &[f32]) -> u16 {
             max_l_bits = max_l_bits.max(lb);
         }
     }
-
-    let l_pct = (f32::from_bits(max_l_bits).min(1.0) * 100.0).round() as u8;
-    let r_pct = (f32::from_bits(max_r_bits).min(1.0) * 100.0).round() as u8;
-    ((l_pct as u16) << 8) | (r_pct as u16)
+    (max_l_bits, max_r_bits)
 }
 
 /// Unpack a stereo VU peak word produced by [`vu_peak_lr_packed`] into `(left_pct, right_pct)`.
