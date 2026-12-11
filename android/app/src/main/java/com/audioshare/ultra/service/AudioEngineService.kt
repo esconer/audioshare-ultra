@@ -127,6 +127,34 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         private val _isRemotePlayingFlow = MutableStateFlow(true)
         val isRemotePlayingFlow: StateFlow<Boolean> = _isRemotePlayingFlow.asStateFlow()
 
+        @Volatile
+        var hasLegacyV2Mismatch: Boolean = false
+            private set
+        private val _hasLegacyV2MismatchFlow = MutableStateFlow(false)
+        val hasLegacyV2MismatchFlow: StateFlow<Boolean> = _hasLegacyV2MismatchFlow.asStateFlow()
+
+        @Volatile
+        var protocolMismatchCount: Long = 0L
+            private set
+
+        /** Telemetry slot 27 (`TELEMETRY_IDX_PROTOCOL_MISMATCH`) from native JNI. */
+        fun updateProtocolMismatchFromTelemetry(raw: LongArray) {
+            val mismatch = raw.size > 27 && raw[27] != 0L
+            if (mismatch) {
+                protocolMismatchCount += 1L
+            }
+            if (hasLegacyV2Mismatch != mismatch) {
+                hasLegacyV2Mismatch = mismatch
+                _hasLegacyV2MismatchFlow.value = mismatch
+            }
+        }
+
+        fun resetProtocolMismatchState() {
+            protocolMismatchCount = 0L
+            hasLegacyV2Mismatch = false
+            _hasLegacyV2MismatchFlow.value = false
+        }
+
         // Process-wide single-thread executor and generation counters matching
         // the process-wide Rust statics (`GLOBAL_ANDROID_CLIENT` /
         // `GLOBAL_PHONE_MIC_TX`). Keeping these in the companion object ensures
@@ -449,6 +477,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // so regaining focus triggers one bounded Exclusive MMAP reclaim attempt
     // if AAudio was kicked down to the shared mixer.
     private var lostAudioFocus: Boolean = false
+    // Tracks whether playback gain is currently muted (-96 dB) or ducked (-12 dB)
+    // due to AUDIOFOCUS_LOSS_TRANSIENT / AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK so
+    // turning Exclusive Audio Focus OFF mid-call/duck restores liveGainDb cleanly.
+    private var focusAttenuated: Boolean = false
     // Only microphone / internal-audio capture may declare the MICROPHONE
     // foreground-service type. Plain playback must never request it.
     private var micCaptureActive: Boolean = false
@@ -530,8 +562,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         override fun run() {
             if (!isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) return
             if (isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) {
-                val silenceSec = runCatching { nativeGetTelemetry().getOrElse(6) { 0L } }
-                    .getOrDefault(0L)
+                val telemetry = runCatching { nativeGetTelemetry() }.getOrNull()
+                if (telemetry != null) {
+                    updateProtocolMismatchFromTelemetry(telemetry)
+                }
+                val silenceSec = telemetry?.getOrElse(6) { 0L } ?: 0L
                 if (silenceSec >= 300L) {
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
@@ -596,6 +631,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isStreaming = false
             isLocallyMuted = false
             remoteMediaPlaying = true
+            resetProtocolMismatchState()
             sleepDeadlineElapsedMs = 0L
             sleepHandler.removeCallbacks(sleepTickRunnable)
             stopSilenceWatchdog()
@@ -680,9 +716,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (exclusiveFocus && !isLocallyMuted) {
                     requestAudioFocus(dolbyEffects)
                 } else if (!exclusiveFocus) {
+                    val wasAttenuated = focusAttenuated
+                    val hadFocusLoss = lostAudioFocus
+                    if ((wasAttenuated || hadFocusLoss) && !isLocallyMuted) {
+                        val liveGainDb = prefs.getFloat("gain_db", currentGainDb)
+                        currentGainDb = liveGainDb
+                        nativeSetGainDb(liveGainDb)
+                        if (!dolbyEffects) {
+                            runCatching { nativeRequestExclusiveMmapReclaim() }
+                        }
+                    }
                     focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
                     focusRequest = null
                     lostAudioFocus = false
+                    focusAttenuated = false
                 }
                 setupHardwareBluetoothMediaSession()
                 if (foregroundStarted) {
@@ -818,6 +865,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // Re-claim audio focus too so future phone calls trigger focus loss.
             if (isLocallyMuted) {
                 isLocallyMuted = false
+                focusAttenuated = false
                 val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
                 val savedGain = prefs.getFloat("gain_db", currentGainDb)
                 nativeSetGainDb(savedGain)
@@ -863,6 +911,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isLocallyMuted = !isLocallyMuted
             nativeSetGainDb(if (isLocallyMuted) -96.0f else savedGain)
             if (!isLocallyMuted && isStreaming) {
+                focusAttenuated = false
                 // Re-claim audio focus so the app that stole it pauses instead
                 // of playing over us after the user unmutes.
                 requestAudioFocus(dolbyEffects)
@@ -908,6 +957,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         currentHostAddr = hostAddr
         currentIsUsb = isUsb
         isLocallyMuted = false
+        resetProtocolMismatchState()
 
         setupHardwareBluetoothMediaSession()
         startForegroundNotification(hostAddr, isUsb)
@@ -978,6 +1028,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // Stop any previously-running ClientEngine (e.g. if the user tried
             // switching to an invalid host address while Party/Mic was active,
             // `android_start_stream` returned Err before stopping the old client).
+            resetProtocolMismatchState()
             releaseClientPlaybackResources()
             runOnEngine {
                 if (gen == connectGen.get()) {
@@ -1037,16 +1088,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun setupHardwareBluetoothMediaSession() {
-        val mediaStyleEnabled = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-            .getBoolean("media_style_notification", true)
-        if (!mediaStyleEnabled) {
-            mediaSession?.isActive = false
-            mediaSession?.release()
-            mediaSession = null
-            return
-        }
-        if (mediaSession != null) return
-        mediaSession = MediaSession(this, "AudioShareUltraMediaSession").apply {
+        runCatching {
+            val mediaStyleEnabled = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                .getBoolean("media_style_notification", true)
+            if (!mediaStyleEnabled) {
+                mediaSession?.isActive = false
+                mediaSession?.release()
+                mediaSession = null
+                return
+            }
+            if (mediaSession != null) return
+            mediaSession = MediaSession(this, "AudioShareUltraMediaSession").apply {
             setMetadata(
                 MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_TITLE, "AudioShare Ultra")
@@ -1097,8 +1149,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
             })
             isActive = true
+            }
+            updateMediaSessionPlaybackState(true)
+        }.onFailure { err ->
+            Log.w("AudioEngineService", "MediaSession setup skipped: ${err.message}")
+            runCatching { mediaSession?.release() }
+            mediaSession = null
         }
-        updateMediaSessionPlaybackState(true)
     }
 
     /// Report the active Bluetooth route independently of the Compose UI.
@@ -1193,7 +1250,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun reportBluetoothRoute() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1265,10 +1323,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
         }
         nativeReportBluetoothDelayMs(reportedDelayMs)
+        }.onFailure { err ->
+            Log.w("AudioEngineService", "Bluetooth route query skipped: ${err.message}")
+        }
     }
 
     private fun requestAudioFocus(@Suppress("UNUSED_PARAMETER") useDolby: Boolean) {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         // Reconnects call onStartCommand again; abandon the previous request
         // instead of overwriting it and leaking focus ownership.
         focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
@@ -1277,7 +1339,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val exclusiveFocus = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             .getBoolean("exclusive_audio_focus", true)
         if (!exclusiveFocus) {
+            if ((focusAttenuated || lostAudioFocus) && !isLocallyMuted && isStreaming) {
+                val liveGainDb = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                    .getFloat("gain_db", currentGainDb)
+                currentGainDb = liveGainDb
+                nativeSetGainDb(liveGainDb)
+                if (!dolbyEffects) {
+                    runCatching { nativeRequestExclusiveMmapReclaim() }
+                }
+            }
             lostAudioFocus = false
+            focusAttenuated = false
             return
         }
         // Always request MEDIA/MUSIC focus to match the AAudio USAGE_MEDIA /
@@ -1295,20 +1367,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             .build()
         focusRequest = request
         am.requestAudioFocus(request)
+        }.onFailure { err ->
+            Log.w("AudioEngineService", "AudioFocus request skipped: ${err.message}")
+        }
     }
 
     private fun applyDspFromPrefs() {
-        val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-        AudioEngineService.nativeConfigureDsp(
-            prefs.getFloat("bass_db", 0.0f),
-            prefs.getFloat("vocal_db", 0.0f),
-            prefs.getFloat("treble_db", 0.0f),
-            prefs.getInt("channel_role", 0),
-            prefs.getBoolean("crossfeed", false),
-            prefs.getBoolean("night_mode", false),
-            prefs.getBoolean("gaming_lock", false),
-            prefs.getBoolean("dolby_fx", dolbyEffects)
-        )
+        runCatching {
+            val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            AudioEngineService.nativeConfigureDsp(
+                prefs.getFloat("bass_db", 0.0f),
+                prefs.getFloat("vocal_db", 0.0f),
+                prefs.getFloat("treble_db", 0.0f),
+                prefs.getInt("channel_role", 0),
+                prefs.getBoolean("crossfeed", false),
+                prefs.getBoolean("night_mode", false),
+                prefs.getBoolean("gaming_lock", false),
+                prefs.getBoolean("dolby_fx", dolbyEffects)
+            )
+        }
     }
 
     private fun acquireRealtimeHardwareLocks() {
@@ -1327,7 +1404,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 setReferenceCounted(false)
             }
         }
-        wifiLock?.let { if (!it.isHeld) it.acquire() }
+        runCatching { wifiLock?.let { if (!it.isHeld) it.acquire() } }
 
         // On Android 10-12 (API 29-32), WIFI_MODE_FULL_LOW_LATENCY is suspended
         // once the screen turns off, letting Wi-Fi drop into DTIM power-save.
@@ -1343,19 +1420,21 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     setReferenceCounted(false)
                 }
             }
-            highPerfWifiLock?.let { if (!it.isHeld) it.acquire() }
+            runCatching { highPerfWifiLock?.let { if (!it.isHeld) it.acquire() } }
         }
 
-        if (wakeLock == null) {
-            val powerMgr = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = powerMgr.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "AudioShareUltra::RealtimeWakeLock"
-            ).apply {
-                setReferenceCounted(false)
+        runCatching {
+            if (wakeLock == null) {
+                val powerMgr = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = powerMgr?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "AudioShareUltra::RealtimeWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
             }
+            wakeLock?.let { if (!it.isHeld) it.acquire() }
         }
-        wakeLock?.let { if (!it.isHeld) it.acquire() }
 
         // Android 12+ ADPF (Dynamic Performance Framework): Request a 2.5 ms
         // real-time scheduler boost for the native audio threads, not for the
@@ -1794,7 +1873,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 "AudioShare Ultra Real-Time Stream",
                 NotificationManager.IMPORTANCE_LOW
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(chan)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(chan)
         }
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
@@ -1923,30 +2002,43 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         val notification = builder.build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Declare MICROPHONE only while a mic capture actually runs and
-            // RECORD_AUDIO is granted. Internal-audio playback capture is a
-            // mediaProjection service, not a microphone one.
-            val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
-                android.content.pm.PackageManager.PERMISSION_GRANTED
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            if (includeMicType && micGranted) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Declare MICROPHONE only while a mic capture actually runs and
+                // RECORD_AUDIO is granted. Internal-audio playback capture is a
+                // mediaProjection service, not a microphone one.
+                val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (includeMicType && micGranted) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (includeProjectionType) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                try {
+                    startForeground(101, notification, type)
+                } catch (sec: SecurityException) {
+                    if (type != ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) {
+                        startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    } else {
+                        throw sec
+                    }
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (includeProjectionType) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                startForeground(101, notification, type)
+            } else {
+                startForeground(101, notification)
             }
-            if (includeProjectionType) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(101, notification, type)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            if (includeProjectionType) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(101, notification, type)
-        } else {
-            startForeground(101, notification)
+            foregroundStarted = true
+        } catch (err: Exception) {
+            Log.e("AudioEngineService", "startForeground failed: ${err.message}", err)
+            runCatching { nativeLogEvent(2, "fgs", "startForeground failed: ${err.message}") }
         }
-        foregroundStarted = true
     }
 
     override fun onAudioFocusChange(focusChange: Int) {
@@ -1979,22 +2071,30 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val liveGainDb = prefs.getFloat("gain_db", currentGainDb)
         currentGainDb = liveGainDb
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeSetGainDb(-96.0f) // Auto-mute during phone call
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusAttenuated = true
+                nativeSetGainDb(-96.0f) // Auto-mute during phone call
+            }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 // Permanent loss outlives the focus transition: keep the mute
                 // sticky so a later AUDIOFOCUS_GAIN cannot silently unmute us.
+                focusAttenuated = false
                 isLocallyMuted = true
                 nativeSetGainDb(-96.0f)
                 if (foregroundStarted) {
                     startForegroundNotification(currentHostAddr, currentIsUsb)
                 }
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusAttenuated = true
                 nativeSetGainDb((liveGainDb - 12.0f).coerceAtLeast(-96.0f))
+            }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                focusAttenuated = false
                 nativeSetGainDb(liveGainDb)
-                if (lostAudioFocus && isStreaming && !dolbyEffects) {
-                    lostAudioFocus = false
+                val shouldReclaim = lostAudioFocus && isStreaming && !dolbyEffects
+                lostAudioFocus = false
+                if (shouldReclaim) {
                     runCatching { nativeRequestExclusiveMmapReclaim() }
                 }
             }
@@ -2039,6 +2139,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
         focusRequest = null
         lostAudioFocus = false
+        focusAttenuated = false
         audioDeviceCallback?.let { callback ->
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -2078,6 +2179,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isMicMuted = false
         isLocallyMuted = false
         remoteMediaPlaying = true
+        resetProtocolMismatchState()
         runCatching { nativeSetPartyCastMuted(false) }
         partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
         applyLocalPartySpeakerMute(false)

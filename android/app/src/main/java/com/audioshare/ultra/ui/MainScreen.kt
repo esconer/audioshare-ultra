@@ -166,6 +166,7 @@ private fun MainScreenContent(
     val isLocallyMuted by AudioEngineService.isLocallyMutedFlow.collectAsState()
     val isMicMuted by AudioEngineService.isMicMutedFlow.collectAsState()
     val isRemotePlaying by AudioEngineService.isRemotePlayingFlow.collectAsState()
+    val serviceLegacyV2Mismatch by AudioEngineService.hasLegacyV2MismatchFlow.collectAsState()
 
     fun <T> vmField(
         read: (AudioShareUiState) -> T,
@@ -194,6 +195,7 @@ private fun MainScreenContent(
     var manualAuthError by remember { mutableStateOf<String?>(null) }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
     var djSavedMicMuted by remember { mutableStateOf<Boolean?>(null) }
+    var protocolMismatchDismissed by remember { mutableStateOf(false) }
     var lastObservedRoute by remember { mutableStateOf<String?>(null) }
 
     var hasLocalNetworkPerm by remember { mutableStateOf(MainActivity.hasLocalNetworkPermission(context)) }
@@ -348,6 +350,8 @@ private fun MainScreenContent(
         connectAttemptId += 1
         lastHandledAuthFailures = 0L
         manualAuthError = null
+        protocolMismatchDismissed = false
+        AudioEngineService.resetProtocolMismatchState()
         activeSpace = 0
         vm.resetTelemetry()
         prefs.edit().putString("last_host_addr", addr).apply()
@@ -358,10 +362,20 @@ private fun MainScreenContent(
             putExtra("GAIN_DB", preampGainDb)
             putExtra("PIN", cleanPin)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }.onFailure { err ->
+            awaitingConnectResult = false
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Unable to start audio service: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+            return
         }
         if (sharePhoneMic && !castPhoneInternalAudio) {
             val micIntent = Intent(context, AudioEngineService::class.java).apply {
@@ -369,10 +383,19 @@ private fun MainScreenContent(
                 putExtra("HOST_ADDR", addr)
                 putExtra("PIN", cleanPin)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(micIntent)
-            } else {
-                context.startService(micIntent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(micIntent)
+                } else {
+                    context.startService(micIntent)
+                }
+            }.onFailure { err ->
+                sharePhoneMic = false
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
+                    )
+                }
             }
         }
     }
@@ -440,10 +463,19 @@ private fun MainScreenContent(
             putExtra("HOST_ADDR", hostAddress)
             putExtra("PIN", pinCode)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }.onFailure { err ->
+            sharePhoneMic = false
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
         }
     }
 
@@ -639,11 +671,14 @@ private fun MainScreenContent(
                     isConnected = false
                 }
                 val pollAttempt = connectAttemptId
-                val raw = withContext(Dispatchers.IO) { AudioEngineService.nativeGetTelemetry() }
-                if (pollAttempt != connectAttemptId || awaitingConnectResult) {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching { AudioEngineService.nativeGetTelemetry() }.getOrNull()
+                }
+                if (raw == null || pollAttempt != connectAttemptId || awaitingConnectResult) {
                     delay(60)
                     continue
                 }
+                AudioEngineService.updateProtocolMismatchFromTelemetry(raw)
                 vm.updateTelemetry(raw)
                 val authErrs = raw.getOrElse(5) { 0L }
                 if (isConnected && !awaitingConnectResult && authErrs > lastHandledAuthFailures) {
@@ -677,6 +712,13 @@ private fun MainScreenContent(
         }
     }
 
+    val wireProtocolMismatchActive = isConnected && (state.wireProtocolMismatch || serviceLegacyV2Mismatch)
+    LaunchedEffect(connectAttemptId, wireProtocolMismatchActive) {
+        if (!wireProtocolMismatchActive) {
+            protocolMismatchDismissed = false
+        }
+    }
+
     val isLiveStage = isConnected || castPhoneInternalAudio || sharePhoneMic || showLiveStageOverride
     val resolvedHostName = remember(discoveredHosts, hostAddress) {
         val normTarget = HostPinStore.normalizeHost(hostAddress)
@@ -699,6 +741,7 @@ private fun MainScreenContent(
                 .fillMaxSize()
                 .background(tokens.phoneBg)
                 .drawBehind {
+                    if (size.width <= 0f || size.height <= 0f) return@drawBehind
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
@@ -706,7 +749,7 @@ private fun MainScreenContent(
                                 Color.Transparent
                             ),
                             center = Offset(size.width * 0.5f, 0f),
-                            radius = size.width * 0.85f
+                            radius = (size.width * 0.85f).coerceAtLeast(1f)
                         )
                     )
                 }
@@ -801,7 +844,8 @@ private fun MainScreenContent(
                     isConnected = isConnected,
                     isLocallyMuted = isLocallyMuted,
                     isRemotePlaying = isRemotePlaying,
-                    wireProtocolMismatch = state.wireProtocolMismatch,
+                    wireProtocolMismatch = wireProtocolMismatchActive && !protocolMismatchDismissed,
+                    onDismissProtocolMismatch = { protocolMismatchDismissed = true },
                     latencyDebug = latencyDebug,
                     sleepRemainingMins = sleepTimerMinutes,
                     activeSpace = activeSpace.coerceIn(0, 1),
@@ -948,24 +992,29 @@ private fun MainScreenContent(
                         )
                     },
                     onDjDuckStart = {
-                        val saved = djSavedPreamp ?: preampGainDb.also { djSavedPreamp = it }
-                        preampGainDb = (saved - 12f).coerceAtLeast(-12f)
-                        applyDspLive(updatePreamp = true)
-                        if (sharePhoneMic && isMicMuted) {
-                            djSavedMicMuted = true
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_SET_MIC_MUTE
-                                    putExtra("MIC_MUTED", false)
-                                }
-                            )
+                        if (sharePhoneMic) {
+                            val saved = djSavedPreamp ?: preampGainDb.also { djSavedPreamp = it }
+                            if (!AudioEngineService.isLocallyMutedState) {
+                                AudioEngineService.nativeSetGainDb((saved - 12f).coerceAtLeast(-96f))
+                            }
+                            if (isMicMuted) {
+                                djSavedMicMuted = true
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                        putExtra("MIC_MUTED", false)
+                                    }
+                                )
+                            }
                         }
                     },
                     onDjDuckEnd = {
                         djSavedPreamp?.let { prev ->
                             preampGainDb = prev
-                            applyDspLive(updatePreamp = true)
+                            if (!AudioEngineService.isLocallyMutedState) {
+                                AudioEngineService.nativeSetGainDb(prev)
+                            }
                             djSavedPreamp = null
                         }
                         if (djSavedMicMuted == true) {

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Adjust
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
@@ -127,6 +128,7 @@ fun LiveStageScreen(
     isLocallyMuted: Boolean,
     isRemotePlaying: Boolean,
     wireProtocolMismatch: Boolean,
+    onDismissProtocolMismatch: () -> Unit,
     latencyDebug: Boolean,
     sleepRemainingMins: Int,
     activeSpace: Int, // 0 = Listen, 1 = Broadcast (Camera omitted for v1.1)
@@ -186,7 +188,7 @@ fun LiveStageScreen(
             .padding(horizontal = 14.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // v2 -> v3 Protocol Mismatch Banner
+        // v2 -> v3 Protocol Mismatch Banner (dismissible)
         AnimatedVisibility(visible = wireProtocolMismatch) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -197,7 +199,7 @@ fun LiveStageScreen(
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.WarningAmber,
@@ -207,15 +209,31 @@ fun LiveStageScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Protocol Mismatch (wire v2 vs v3)",
+                            text = "Legacy Wire v2 Host Detected",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = tokens.dangerText
                         )
                         Text(
-                            text = "Host is on v1.0.1 (0xA4). Update Desktop app to v1.1 (0xA5).",
+                            text = "Host uses legacy Wire v2 (v1.0, 0xA4) — update PC app to v1.1 (0xA5).",
                             fontSize = 10.sp,
                             color = tokens.dangerText.copy(alpha = 0.85f)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(tokens.danger.copy(alpha = 0.16f))
+                            .border(1.dp, tokens.danger.copy(alpha = 0.35f), CircleShape)
+                            .clickable { onDismissProtocolMismatch() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss protocol warning",
+                            tint = tokens.dangerText,
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                 }
@@ -388,6 +406,7 @@ fun LiveStageScreen(
                                 PartyBroadcastCard(
                                     telemetryFlow = telemetryFlow,
                                     hostAddress = hostAddress,
+                                    sharePhoneMic = sharePhoneMic,
                                     castPhoneInternalAudio = castPhoneInternalAudio,
                                     partySilenceWarning = partySilenceWarning,
                                     partyCapturePackages = partyCapturePackages,
@@ -424,6 +443,7 @@ fun LiveStageScreen(
                             PartyBroadcastCard(
                                 telemetryFlow = telemetryFlow,
                                 hostAddress = hostAddress,
+                                sharePhoneMic = sharePhoneMic,
                                 castPhoneInternalAudio = castPhoneInternalAudio,
                                 partySilenceWarning = partySilenceWarning,
                                 partyCapturePackages = partyCapturePackages,
@@ -852,23 +872,26 @@ private fun HeroAudioHaloCard(
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.size(160.dp)) {
+                if (size.minDimension <= 0f) return@Canvas
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val innerOrbRadius = size.minDimension * 0.34f
                 val barStartRadius = size.minDimension * 0.38f
                 val maxBarLen = size.minDimension * 0.115f
                 val activePhase = if (isConnected && !isLocallyMuted) haloPhase else 0f
+                val glowRadius = (size.minDimension * 0.56f).coerceAtLeast(1f)
+                val glowAlpha = (0.14f + 0.24f * smoothEnergy).coerceIn(0f, 1f)
 
                 // Ambient glow
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            haloColor.copy(alpha = 0.14f + 0.24f * smoothEnergy),
+                            haloColor.copy(alpha = glowAlpha),
                             Color.Transparent
                         ),
                         center = center,
-                        radius = size.minDimension * 0.56f
+                        radius = glowRadius
                     ),
-                    radius = size.minDimension * 0.56f,
+                    radius = glowRadius,
                     center = center
                 )
 
@@ -1136,7 +1159,8 @@ private fun MasterVolumeTransportCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val gainPct = (10.0.pow(preampGainDb / 20.0) * 100.0).roundToInt().coerceIn(0, 1600)
+            val safePreamp = if (preampGainDb.isFinite()) preampGainDb.coerceIn(-12f, 24f) else 0f
+            val gainPct = (10.0.pow(safePreamp / 20.0) * 100.0).roundToInt().coerceIn(0, 1600)
             Text(
                 text = "Master Volume",
                 style = MaterialTheme.typography.labelLarge,
@@ -1144,7 +1168,7 @@ private fun MasterVolumeTransportCard(
                 color = tokens.textSecondary
             )
             Text(
-                text = if (isLocallyMuted) "MUTED" else "${gainPct}% · %+.1f dB".format(preampGainDb),
+                text = if (isLocallyMuted) "MUTED" else "${gainPct}% · %+.1f dB".format(safePreamp),
                 style = MaterialTheme.typography.labelLarge,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -1152,8 +1176,9 @@ private fun MasterVolumeTransportCard(
             )
         }
 
+        val safeSliderPreamp = if (preampGainDb.isFinite()) preampGainDb.coerceIn(-12f, 24f) else 0f
         Slider(
-            value = preampGainDb,
+            value = safeSliderPreamp,
             onValueChange = onPreampChanged,
             onValueChangeFinished = onPreampFinished,
             valueRange = -12f..24f,
@@ -1291,13 +1316,18 @@ private fun WirelessMicCard(
         label = "micVu"
     )
     var isPttLive by remember { mutableStateOf(false) }
+    var pttUnmutedOnPress by remember { mutableStateOf(false) }
+    val latestIsMicMuted by rememberUpdatedState(isMicMuted)
     val latestOnSetMicMuted by rememberUpdatedState(onSetMicMuted)
 
     DisposableEffect(Unit) {
         onDispose {
             if (isPttLive) {
                 isPttLive = false
-                latestOnSetMicMuted(true)
+                if (pttUnmutedOnPress) {
+                    pttUnmutedOnPress = false
+                    latestOnSetMicMuted(true)
+                }
             }
         }
     }
@@ -1376,7 +1406,7 @@ private fun WirelessMicCard(
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .fillMaxWidth(smoothMic)
+                            .fillMaxWidth(smoothMic.coerceIn(0f, 1f))
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (isMicMuted) tokens.warn else tokens.accent)
                     )
@@ -1407,13 +1437,20 @@ private fun WirelessMicCard(
                         detectTapGestures(
                             onPress = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val wasMuted = latestIsMicMuted
                                 isPttLive = true
-                                latestOnSetMicMuted(false)
+                                pttUnmutedOnPress = wasMuted
+                                if (wasMuted) {
+                                    latestOnSetMicMuted(false)
+                                }
                                 try {
                                     tryAwaitRelease()
                                 } finally {
                                     isPttLive = false
-                                    latestOnSetMicMuted(true)
+                                    if (wasMuted) {
+                                        pttUnmutedOnPress = false
+                                        latestOnSetMicMuted(true)
+                                    }
                                 }
                             }
                         )
@@ -1441,6 +1478,7 @@ private fun WirelessMicCard(
 private fun PartyBroadcastCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     hostAddress: String,
+    sharePhoneMic: Boolean,
     castPhoneInternalAudio: Boolean,
     partySilenceWarning: Boolean,
     partyCapturePackages: Set<String>,
@@ -1468,6 +1506,13 @@ private fun PartyBroadcastCard(
     var isDjDucking by remember { mutableStateOf(false) }
     val latestOnDjDuckStart by rememberUpdatedState(onDjDuckStart)
     val latestOnDjDuckEnd by rememberUpdatedState(onDjDuckEnd)
+
+    LaunchedEffect(sharePhoneMic) {
+        if (!sharePhoneMic && isDjDucking) {
+            isDjDucking = false
+            latestOnDjDuckEnd()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1653,14 +1698,24 @@ private fun PartyBroadcastCard(
 
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = if (isDjDucking) tokens.warn else tokens.partySoft,
+            color = when {
+                !sharePhoneMic -> tokens.surface2
+                isDjDucking -> tokens.warn
+                else -> tokens.partySoft
+            },
             border = BorderStroke(
                 1.dp,
-                if (isDjDucking) tokens.warn else tokens.party.copy(alpha = 0.45f)
+                when {
+                    !sharePhoneMic -> tokens.borderHair
+                    isDjDucking -> tokens.warn
+                    else -> tokens.party.copy(alpha = 0.45f)
+                }
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .pointerInput(Unit) {
+                .alpha(if (sharePhoneMic) 1f else 0.5f)
+                .pointerInput(sharePhoneMic) {
+                    if (!sharePhoneMic) return@pointerInput
                     detectTapGestures(
                         onPress = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1686,15 +1741,27 @@ private fun PartyBroadcastCard(
                 Icon(
                     imageVector = Icons.Rounded.Mic,
                     contentDescription = null,
-                    tint = if (isDjDucking) Color(0xFF1A1000) else tokens.partyText,
+                    tint = when {
+                        !sharePhoneMic -> tokens.textMuted
+                        isDjDucking -> Color(0xFF1A1000)
+                        else -> tokens.partyText
+                    },
                     modifier = Modifier.size(15.dp)
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (isDjDucking) "DJ LIVE (-12 dB Ducked)" else "Hold DJ Announce (-12 dB)",
+                    text = when {
+                        !sharePhoneMic -> "Hold DJ Announce (-12 dB) · Mic Off"
+                        isDjDucking -> "DJ LIVE (-12 dB Ducked)"
+                        else -> "Hold DJ Announce (-12 dB)"
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isDjDucking) Color(0xFF1A1000) else tokens.partyText
+                    color = when {
+                        !sharePhoneMic -> tokens.textMuted
+                        isDjDucking -> Color(0xFF1A1000)
+                        else -> tokens.partyText
+                    }
                 )
             }
         }
@@ -1893,7 +1960,7 @@ private fun QuickActionDock(
         ) {
             DockActionItem(
                 icon = Icons.Rounded.Adjust,
-                label = "Room 3D",
+                label = "Room 2D",
                 tint = tokens.accent,
                 onClick = onOpenSpatial,
                 modifier = Modifier.weight(1f)

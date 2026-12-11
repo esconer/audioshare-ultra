@@ -302,10 +302,11 @@ private fun RadarStatusBanner(
                 contentAlignment = Alignment.Center
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    if (size.minDimension <= 0f) return@Canvas
                     val maxR = size.minDimension / 2f
-                    val r = maxR * (0.48f + 0.52f * pulseProgress)
+                    val r = (maxR * (0.48f + 0.52f * pulseProgress)).coerceAtLeast(0.5f)
                     drawCircle(
-                        color = tokens.accent.copy(alpha = (1f - pulseProgress) * 0.7f),
+                        color = tokens.accent.copy(alpha = ((1f - pulseProgress) * 0.7f).coerceIn(0f, 1f)),
                         radius = r,
                         style = Stroke(width = 1.5.dp.toPx())
                     )
