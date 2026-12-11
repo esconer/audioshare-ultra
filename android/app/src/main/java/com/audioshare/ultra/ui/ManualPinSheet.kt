@@ -29,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -64,17 +63,7 @@ fun ManualPinSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showPinPlain by remember { mutableStateOf(false) }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedContainerColor = tokens.surface2,
-        unfocusedContainerColor = tokens.surface2,
-        focusedBorderColor = tokens.accent,
-        unfocusedBorderColor = tokens.borderStrong,
-        focusedTextColor = tokens.textPrimary,
-        unfocusedTextColor = tokens.textPrimary,
-        cursorColor = tokens.accent,
-        focusedPlaceholderColor = tokens.textMuted,
-        unfocusedPlaceholderColor = tokens.textMuted
-    )
+    val fieldColors = flagshipTextFieldColors()
 
     FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,

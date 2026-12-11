@@ -166,6 +166,7 @@ fun HeroAudioStage(
 /** Precision studio LED bar visualizer with calibrated headroom zones and scale. */
 @Composable
 fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modifier) {
+    val tokens = LocalStudioTokens.current
     val smoothLevel by animateFloatAsState(
         targetValue = if (isLive) (vuPct / 100f).coerceIn(0.02f, 1f) else 0.0f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
@@ -176,8 +177,8 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(StudioColors.TileBg)
-                .border(1.dp, StudioColors.TileBorder, RoundedCornerShape(10.dp))
+                .background(tokens.phoneBg.copy(alpha = 0.72f))
+                .border(1.dp, tokens.borderHair, RoundedCornerShape(10.dp))
                 .padding(horizontal = 8.dp, vertical = 7.dp)
         ) {
             Canvas(
@@ -196,10 +197,10 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
                     val wave = if (lit) 0.78f + 0.22f * sin(i * 0.7f + smoothLevel * 8f) else 0.55f
                     val segH = (size.height * wave).coerceAtLeast(6.dp.toPx())
                     val color = when {
-                        !lit -> Color(0xFF182234)
-                        frac >= 0.88f -> Color(0xFFEF4444)
-                        frac >= 0.70f -> Color(0xFFF59E0B)
-                        else -> Color(0xFF10B981)
+                        !lit -> tokens.surface3
+                        frac >= 0.88f -> tokens.danger
+                        frac >= 0.70f -> tokens.warn
+                        else -> tokens.accent
                     }
                     drawRoundRect(
                         color = color,
@@ -221,7 +222,7 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
                     text = tick,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                     fontFamily = FontFamily.Monospace,
-                    color = StudioColors.Muted.copy(alpha = 0.7f)
+                    color = tokens.textMuted
                 )
             }
         }

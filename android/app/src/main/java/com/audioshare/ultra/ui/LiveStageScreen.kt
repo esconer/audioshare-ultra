@@ -3,6 +3,16 @@ package com.audioshare.ultra.ui
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -289,13 +299,22 @@ fun LiveStageScreen(
         ) {
             val isTablet = maxWidth >= 600.dp
 
+            AnimatedContent(
+                targetState = activeSpace,
+                transitionSpec = {
+                    val dir = if (targetState > initialState) 1 else -1
+                    (slideInHorizontally(tween(220)) { it / 8 * dir } + fadeIn(tween(200)))
+                        .togetherWith(slideOutHorizontally(tween(180)) { -it / 8 * dir } + fadeOut(tween(150)))
+                },
+                label = "spaceContentTransition"
+            ) { space ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (activeSpace == 0) {
+                if (space == 0) {
                     if (isTablet) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -461,6 +480,7 @@ fun LiveStageScreen(
                 }
                 Spacer(Modifier.height(4.dp))
             }
+            }
         }
 
         // 4-Button Quick Action Dock (Room 2D, Tune & EQ, Telemetry, Pro)
@@ -526,9 +546,12 @@ private fun LiveTopStatusBar(
                 if (isConnected) {
                     Text(
                         text = "${"%.1f".format(estMs)}ms",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = tokens.accent
                     )
                 }
@@ -687,6 +710,16 @@ private fun SpaceRailTab(
 ) {
     val tokens = LocalStudioTokens.current
     val tabShape = RoundedCornerShape(16.dp)
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) tokens.accent else Color.Transparent,
+        animationSpec = tween(durationMillis = 220),
+        label = "spaceTabBg"
+    )
+    val fgColor by animateColorAsState(
+        targetValue = if (selected) tokens.onAccent else tokens.textSecondary,
+        animationSpec = tween(durationMillis = 220),
+        label = "spaceTabFg"
+    )
     Box(
         modifier = modifier
             .then(
@@ -702,7 +735,7 @@ private fun SpaceRailTab(
                 }
             )
             .clip(tabShape)
-            .background(if (selected) tokens.accent else Color.Transparent)
+            .background(bgColor)
             .clickable { onClick() }
             .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -711,7 +744,7 @@ private fun SpaceRailTab(
             text = label,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-            color = if (selected) tokens.onAccent else tokens.textSecondary
+            color = fgColor
         )
     }
 }
@@ -944,9 +977,12 @@ private fun HeroAudioHaloCard(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = if (isConnected) "%.1f".format(estMs) else "--.-",
-                    fontSize = 26.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.ExtraBold,
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontSize = 26.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFeatureSettings = "tnum"
+                    ),
                     color = tokens.textPrimary
                 )
                 Text(
@@ -1051,8 +1087,11 @@ private fun StereoVuBarRow(label: String, level: Float, rawPct: Int) {
         }
         Text(
             text = vuPctToDbLabel(rawPct),
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum"
+            ),
             color = tokens.textSecondary,
             modifier = Modifier.width(50.dp)
         )
@@ -2011,10 +2050,22 @@ private fun DockActionItem(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessHigh),
+        label = "dockItemScale"
+    )
     Column(
         modifier = modifier
+            .graphicsLayer(scaleX = scale, scaleY = scale)
             .clip(RoundedCornerShape(14.dp))
-            .clickable { onClick() }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
             .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)

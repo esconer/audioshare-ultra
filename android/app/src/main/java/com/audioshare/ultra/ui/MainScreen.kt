@@ -18,6 +18,13 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
@@ -768,7 +775,11 @@ private fun MainScreenContent(
             }
         }
     ) { innerPadding ->
-        val topAuraBase = if (isLiveStage && activeSpace == 1) tokens.party else tokens.accent
+        val topAuraBase by animateColorAsState(
+            targetValue = if (isLiveStage && activeSpace == 1) tokens.party else tokens.accent,
+            animationSpec = tween(durationMillis = 360),
+            label = "stageAuraColor"
+        )
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -789,7 +800,15 @@ private fun MainScreenContent(
                 }
                 .padding(innerPadding)
         ) {
-            if (!isLiveStage) {
+            AnimatedContent(
+                targetState = isLiveStage,
+                transitionSpec = {
+                    (fadeIn(tween(220)) + scaleIn(initialScale = 0.985f, animationSpec = tween(220)))
+                        .togetherWith(fadeOut(tween(160)))
+                },
+                label = "connectLiveStageTransition"
+            ) { live ->
+            if (!live) {
                 ConnectStageScreen(
                     discoveredHosts = discoveredHosts,
                     savedWolHosts = state.savedWolHosts,
@@ -1117,6 +1136,7 @@ private fun MainScreenContent(
                     onOpenTelemetrySheet = { activeSheet = ActiveSheet.TELEMETRY },
                     onOpenProSheet = { activeSheet = ActiveSheet.PRO }
                 )
+            }
             }
         }
     }
@@ -1482,6 +1502,8 @@ private fun MainScreenContent(
                         onValueChange = { promptPinInput = it },
                         label = { Text("PIN") },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = flagshipTextFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 8.dp)

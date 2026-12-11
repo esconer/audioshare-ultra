@@ -793,11 +793,14 @@ private fun AddWolHostDialog(
                     text = "Sends a 102-byte UDP magic packet to 255.255.255.255:9 to wake your PC.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                val fieldColors = flagshipTextFieldColors()
                 OutlinedTextField(
                     value = pcName,
                     onValueChange = { pcName = it },
                     label = { Text("PC Name") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -808,6 +811,8 @@ private fun AddWolHostDialog(
                     },
                     label = { Text("MAC Address (e.g. AA:BB:CC:DD:EE:FF)") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -816,6 +821,8 @@ private fun AddWolHostDialog(
                     onValueChange = { ipInput = it },
                     label = { Text("Last Host IP:Port (Optional)") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = fieldColors,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
                 )

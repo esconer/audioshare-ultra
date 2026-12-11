@@ -9,7 +9,14 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -19,7 +26,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextAlign
@@ -76,19 +85,37 @@ fun QrScannerDialog(
         }
     }
 
+    val tokens = LocalStudioTokens.current
+    val scanTransition = rememberInfiniteTransition(label = "qrLaser")
+    val laserProgress by scanTransition.animateFloat(
+        initialValue = 0.08f,
+        targetValue = 0.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "qrLaserY"
+    )
+
     Dialog(onDismissRequest = onDismiss) {
-        StudioCard {
-            Text("Scan PC Pairing QR", style = MaterialTheme.typography.titleMedium)
+        FlagshipCard(contentPadding = 18.dp, contentSpacing = 12.dp) {
             Text(
-                "Point at the QR code in AudioShare Ultra on your PC.",
+                text = "Scan PC Pairing QR",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = tokens.textPrimary
+            )
+            Text(
+                text = "Point at the QR code in AudioShare Ultra on your PC.",
                 style = MaterialTheme.typography.bodySmall,
-                color = StudioColors.Muted
+                color = tokens.textSecondary
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(260.dp)
-                    .clip(RoundedCornerShape(12.dp)),
+                    .clip(RoundedCornerShape(16.dp))
+                    .border(1.dp, tokens.borderStrong, RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (cameraError != null) {
@@ -102,21 +129,22 @@ fun QrScannerDialog(
                         Text(
                             text = "Camera unavailable",
                             style = MaterialTheme.typography.titleSmall,
-                            color = StudioColors.DangerSoft,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.dangerText,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = cameraError.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
-                            color = StudioColors.Muted,
+                            color = tokens.textSecondary,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "You can close this dialog and enter the host IP manually.",
                             style = MaterialTheme.typography.labelSmall,
-                            color = StudioColors.Muted,
+                            color = tokens.textMuted,
                             textAlign = TextAlign.Center
                         )
                     }
@@ -231,11 +259,21 @@ fun QrScannerDialog(
                             previewView
                         }
                     )
-                    // Minimal viewfinder corner frame.
-                    Canvas(modifier = Modifier.size(180.dp)) {
+                    // Viewfinder corner brackets + smooth accent laser sweep
+                    Canvas(modifier = Modifier.size(188.dp)) {
                         val len = 26.dp.toPx()
                         val stroke = 3.dp.toPx()
-                        val c = StudioColors.AccentSoft
+                        val c = tokens.accent
+                        val laserY = size.height * laserProgress
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                listOf(Color.Transparent, c.copy(alpha = 0.85f), Color.Transparent)
+                            ),
+                            start = Offset(8.dp.toPx(), laserY),
+                            end = Offset(size.width - 8.dp.toPx(), laserY),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
                         listOf(
                             Offset(0f, 0f) to Offset(len, 0f),
                             Offset(0f, 0f) to Offset(0f, len),
@@ -249,8 +287,11 @@ fun QrScannerDialog(
                     }
                 }
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+            FlagshipSecondaryButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Cancel", fontWeight = FontWeight.SemiBold)
             }
         }
     }

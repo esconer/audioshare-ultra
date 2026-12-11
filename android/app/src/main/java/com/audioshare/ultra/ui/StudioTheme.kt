@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -12,6 +13,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +37,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -42,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -55,6 +61,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -676,9 +683,17 @@ fun FlagshipPrimaryButton(
     val fg = contentColor ?: tokens.onAccent
     val glow = glowColor ?: tokens.accentGlow
     val shape = RoundedCornerShape(16.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessHigh),
+        label = "primaryBtnScale"
+    )
 
     Box(
         modifier = modifier
+            .graphicsLayer(scaleX = scale, scaleY = scale)
             .alpha(if (enabled) 1f else 0.48f)
             .then(
                 if (enabled) {
@@ -694,7 +709,13 @@ fun FlagshipPrimaryButton(
             )
             .clip(shape)
             .background(bg)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
             .heightIn(min = 44.dp)
             .padding(contentPadding),
         contentAlignment = Alignment.Center
@@ -726,14 +747,28 @@ fun FlagshipSecondaryButton(
     val tokens = LocalStudioTokens.current
     val shape = RoundedCornerShape(16.dp)
     val fg = contentColor ?: tokens.textPrimary
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessHigh),
+        label = "secondaryBtnScale"
+    )
 
     Box(
         modifier = modifier
+            .graphicsLayer(scaleX = scale, scaleY = scale)
             .alpha(if (enabled) 1f else 0.48f)
             .clip(shape)
             .background(tokens.surface2)
             .border(1.dp, borderColor ?: tokens.borderHair, shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
             .heightIn(min = 42.dp)
             .padding(contentPadding),
         contentAlignment = Alignment.Center
@@ -803,4 +838,23 @@ fun FlagshipModalBottomSheet(
             }
         }
     }
+}
+
+/** Unified surface2 input field colors for sheets and dialogs. */
+@Composable
+fun flagshipTextFieldColors(): TextFieldColors {
+    val tokens = LocalStudioTokens.current
+    return OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = tokens.surface2,
+        unfocusedContainerColor = tokens.surface2,
+        focusedBorderColor = tokens.accent,
+        unfocusedBorderColor = tokens.borderStrong,
+        focusedTextColor = tokens.textPrimary,
+        unfocusedTextColor = tokens.textPrimary,
+        focusedLabelColor = tokens.accent,
+        unfocusedLabelColor = tokens.textSecondary,
+        cursorColor = tokens.accent,
+        focusedPlaceholderColor = tokens.textMuted,
+        unfocusedPlaceholderColor = tokens.textMuted
+    )
 }

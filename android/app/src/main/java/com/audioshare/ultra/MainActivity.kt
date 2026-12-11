@@ -89,11 +89,15 @@ class MainActivity : ComponentActivity() {
             handleConnectIntent(intent)
         }
 
-        val initialMaterialYou = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-            .getBoolean("material_you_enabled", false)
+        val initPrefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+        val initialMaterialYou = initPrefs.getBoolean("material_you_enabled", false)
+        val initialM3Seed = initPrefs.getString("m3_color_seed", "m3-sage") ?: "m3-sage"
 
         setContent {
-            AudioShareStudioTheme(useMaterialYou = initialMaterialYou) {
+            AudioShareStudioTheme(
+                useMaterialYou = initialMaterialYou,
+                m3ColorSeed = initialM3Seed
+            ) {
                 MainScreen()
             }
         }

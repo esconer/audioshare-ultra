@@ -169,6 +169,8 @@ fun AppAudioSourcePickerDialog(
                     onValueChange = { searchQuery = it },
                     label = { Text("Filter apps") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = flagshipTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
