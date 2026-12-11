@@ -25,8 +25,8 @@ use audioshare_host_engine::discovery_and_os::{
 use audioshare_host_engine::discovery_and_os::is_windows_firewall_configured;
 use audioshare_host_engine::virtual_mic::{PhoneMicReceiver, PhoneRxRoutingMode, PHONE_MIC_PORT};
 use audioshare_host_engine::{
-    is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostEngine, NetworkInterfaceInfo,
-    DEFAULT_PORT,
+    is_usb_subnet_ip, list_valid_host_interfaces, ConnectedClient, HostConfig, HostEngine,
+    NetworkInterfaceInfo, DEFAULT_PORT,
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::AudioSnapshotRing;
@@ -369,6 +369,7 @@ struct AudioShareApp {
     /// `new()` before the first frame is drawn.
     scanner: Option<DiscoveryScanner>,
     client_engine: Option<ClientEngine>,
+    client_connected_with_pin: bool,
     manual_server_ip: String,
     preamp_gain_db: f32,
     eq_bass_db: f32,
@@ -642,6 +643,37 @@ fn effective_client_pin(use_pin: bool, encryption_enabled: bool, pin: &str) -> O
     }
 }
 
+/// Decide whether `apply_pin_now()` should push a live session-key update to
+/// `client_engine`. Only clients connected with PIN encryption
+/// (`client_connected_with_pin == true`) are updated; clients connected to an
+/// unencrypted discovered host keep plaintext decryption intact.
+fn live_client_session_key_update(
+    client_connected_with_pin: bool,
+    key: Option<SessionKey>,
+) -> Option<Option<SessionKey>> {
+    client_connected_with_pin.then_some(key)
+}
+
+/// Format a single connected peer line for the host diagnostics clipboard report.
+/// `c.hardware_delay_ms` carries the client's effective unaligned delay on the
+/// wire, so display it as `eff_delay={}ms` rather than `hw={}ms`.
+fn format_host_peer_diagnostics_line(c: &ConnectedClient) -> String {
+    format!(
+        "\nPeer    : {} usb={} loss={:.1}% true_loss={:.1}% late_drop={:.1}% jitter_p95={}us owd_grad={:+.1}ms bt={}ms eff_delay={}ms gaming={} muted={}",
+        c.addr,
+        c.is_usb,
+        c.fec_rate_permille as f32 / 10.0,
+        f32::from(c.true_loss_permille) / 10.0,
+        f32::from(c.late_drop_permille) / 10.0,
+        c.jitter_p95_us,
+        f32::from(c.owd_gradient_ms_x10) / 10.0,
+        c.bluetooth_delay_ms,
+        c.hardware_delay_ms,
+        c.gaming_lock,
+        c.muted,
+    )
+}
+
 /// Resolve the preferred output directory for 30s WAV snapshots:
 /// `~/Downloads` (or `%USERPROFILE%\Downloads`) when present, falling back to
 /// the user's home directory, and finally the OS temporary directory.
@@ -842,6 +874,7 @@ impl AudioShareApp {
             phone_rx_status: "Stopped — click Start Phone Receiver, then enable Share Phone Microphone on your phone.".into(),
             scanner: None,
             client_engine: None,
+            client_connected_with_pin: false,
             manual_server_ip: format!("127.0.0.1:{}", DEFAULT_PORT),
             preamp_gain_db: 0.0,
             eq_bass_db: 0.0,
@@ -1245,13 +1278,18 @@ impl AudioShareApp {
         }
     }
 
+    fn disconnect_client(&mut self) {
+        if let Some(mut c) = self.client_engine.take() {
+            c.stop();
+        }
+        self.client_connected_with_pin = false;
+    }
+
     fn connect_client(&mut self, addr: SocketAddr, use_pin: bool) {
         if self.pin_dirty {
             self.apply_pin_now();
         }
-        if let Some(mut c) = self.client_engine.take() {
-            c.stop();
-        }
+        self.disconnect_client();
         self.drift_history = VecDeque::from(vec![0.0; 120]);
         let cfg = ClientConfig {
             server_addr: addr,
@@ -1264,9 +1302,11 @@ impl AudioShareApp {
         match ClientEngine::connect_with_options(cfg, pin_opt, 0, startup_options) {
             Ok(engine) => {
                 self.client_engine = Some(engine);
+                self.client_connected_with_pin = use_pin;
                 self.client_status_msg = format!("Connected to {} (Zero-Jitter Lock Active)", addr);
             }
             Err(e) => {
+                self.client_connected_with_pin = false;
                 self.client_status_msg = format!("Connection error: {}", e);
             }
         }
@@ -1846,9 +1886,7 @@ impl AudioShareApp {
             let _ = restore_all_apps_to_default_sink();
             self.selected_app_idx = None;
         }
-        if let Some(mut client) = self.client_engine.take() {
-            client.stop();
-        }
+        self.disconnect_client();
         if let Some(mut mic) = self.phone_mic_receiver.take() {
             mic.stop();
         }
@@ -1894,7 +1932,11 @@ impl AudioShareApp {
             host.set_session_key(key);
         }
         if let Some(ref client) = self.client_engine {
-            client.set_session_key(key);
+            if let Some(client_key) =
+                live_client_session_key_update(self.client_connected_with_pin, key)
+            {
+                client.set_session_key(client_key);
+            }
         }
         if let Some(ref mic) = self.phone_mic_receiver {
             mic.set_session_key(key);
@@ -2707,20 +2749,7 @@ impl AudioShareApp {
                                 summary.push('\n');
                                 summary.push_str(&host.telemetry.diagnostics_summary());
                                 for c in host.connected_clients() {
-                                    summary.push_str(&format!(
-                                        "\nPeer    : {} usb={} loss={:.1}% true_loss={:.1}% late_drop={:.1}% jitter_p95={}us owd_grad={:+.1}ms bt={}ms hw={}ms gaming={} muted={}",
-                                        c.addr,
-                                        c.is_usb,
-                                        c.fec_rate_permille as f32 / 10.0,
-                                        f32::from(c.true_loss_permille) / 10.0,
-                                        f32::from(c.late_drop_permille) / 10.0,
-                                        c.jitter_p95_us,
-                                        f32::from(c.owd_gradient_ms_x10) / 10.0,
-                                        c.bluetooth_delay_ms,
-                                        c.hardware_delay_ms,
-                                        c.gaming_lock,
-                                        c.muted,
-                                    ));
+                                    summary.push_str(&format_host_peer_diagnostics_line(&c));
                                 }
                             }
                             if let Some(ref client) = self.client_engine {
@@ -3655,9 +3684,7 @@ impl AudioShareApp {
                         )
                         .fill(p.danger);
                         if ui.add(disc_btn).clicked() {
-                            if let Some(mut c) = self.client_engine.take() {
-                                c.stop();
-                            }
+                            self.disconnect_client();
                             self.drift_history = VecDeque::from(vec![0.0; 120]);
                             self.client_status_msg = "Disconnected.".into();
                         }
@@ -5233,5 +5260,61 @@ pairing_pin=482910
         assert_eq!(std::fs::read(&p3).expect("read p3"), wav3);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_live_client_session_key_update_skips_unencrypted_host_and_resets_on_disconnect() {
+        let key = SessionKey::from_pin("482910");
+        assert!(live_client_session_key_update(false, Some(key)).is_none());
+        assert!(live_client_session_key_update(false, None).is_none());
+        assert!(live_client_session_key_update(true, Some(key)).is_some());
+        assert!(matches!(
+            live_client_session_key_update(true, None),
+            Some(None)
+        ));
+
+        let mut app = AudioShareApp::test_instance();
+        assert!(!app.client_connected_with_pin);
+
+        app.client_connected_with_pin = true;
+        app.disconnect_client();
+        assert!(!app.client_connected_with_pin);
+
+        app.client_connected_with_pin = true;
+        app.shutdown_resources();
+        assert!(!app.client_connected_with_pin);
+    }
+
+    #[test]
+    fn test_format_host_peer_diagnostics_line_uses_eff_delay_label() {
+        let peer = ConnectedClient {
+            addr: "192.168.1.42:65530".parse().unwrap(),
+            last_seen: Instant::now(),
+            is_usb: false,
+            muted: false,
+            fec_rate_permille: 15,
+            true_loss_permille: 5,
+            late_drop_permille: 2,
+            jitter_p95_us: 3400,
+            owd_gradient_ms_x10: -12,
+            bluetooth_delay_ms: 140,
+            hardware_delay_ms: 42,
+            client_volume: 100,
+            gaming_lock: true,
+            feedback_window: audioshare_protocol::wire::FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        };
+        let line = format_host_peer_diagnostics_line(&peer);
+        assert!(
+            line.contains("eff_delay=42ms"),
+            "expected eff_delay=42ms in peer diagnostics line, got: {line}"
+        );
+        assert!(
+            !line.contains(" hw="),
+            "must not mislabel effective delay as hw=, got: {line}"
+        );
+        assert!(line.contains("bt=140ms"));
+        assert!(line.contains("gaming=true"));
+        assert!(line.contains("muted=false"));
     }
 }
