@@ -4763,6 +4763,7 @@ impl HostEngine {
                         loss_governor = LossGovernor::new(now_sweep);
                         high_loss_gate = HighLossWindowGate::new();
                         bt_coex_10ms_gate.reset();
+                        telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                         reset_probe_gate(&mut probe_gate, "no_clients");
                         0
                     } else {

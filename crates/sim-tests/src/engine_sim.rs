@@ -2569,6 +2569,7 @@ pub(crate) fn refill_rx_fifo(
             let expand_hold = !usb_link
                 && !has_primary_slot
                 && !slot_missing
+                && plc_pace_ok
                 && missing_delta < in_flight_wait
                 && rx.sequencer.is_slot_missing(plc_probe_seq)
                 && rx

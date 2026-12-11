@@ -1386,18 +1386,24 @@ impl PingChimeGenerator {
         match (gain_l != 0.0, gain_r != 0.0) {
             (true, true) => {
                 for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
-                    frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
-                    frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
+                    let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                    frame[0] = (s0 + tone * gain_l).clamp(-1.0, 1.0);
+                    frame[1] = (s1 + tone * gain_r).clamp(-1.0, 1.0);
                 }
             }
             (true, false) => {
                 for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
-                    frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
+                    let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    frame[0] = (s0 + tone * gain_l).clamp(-1.0, 1.0);
+                    frame[1] = if frame[1].is_finite() { frame[1] } else { 0.0 };
                 }
             }
             (false, true) => {
                 for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
-                    frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
+                    frame[0] = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                    frame[1] = (s1 + tone * gain_r).clamp(-1.0, 1.0);
                 }
             }
             (false, false) => {}
@@ -2424,6 +2430,29 @@ mod tests {
             let mut hot = [0.85f32; crate::SUBFRAME_STEREO_SAMPLES];
             chime.mix_into_subframe(&mut hot);
             assert!(hot.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        }
+    }
+
+    #[test]
+    fn test_ping_chime_sanitizes_non_finite_input() {
+        let mut chime = PingChimeGenerator::new();
+        for role in [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::SurroundAmbient,
+        ] {
+            chime.trigger(role);
+            let mut poisoned = [f32::NAN; crate::SUBFRAME_STEREO_SAMPLES];
+            poisoned[0] = f32::NAN;
+            poisoned[1] = f32::INFINITY;
+            poisoned[2] = f32::NEG_INFINITY;
+            poisoned[3] = 0.25;
+            chime.mix_into_subframe(&mut poisoned);
+            assert!(
+                poisoned.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)),
+                "role {role:?} left non-finite or out-of-range sample in output"
+            );
         }
     }
 

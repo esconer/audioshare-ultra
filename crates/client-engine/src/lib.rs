@@ -3761,6 +3761,12 @@ impl ClientEngine {
         wav
     }
 
+    /// Clone a shared handle to the rolling 30-second audio snapshot ring so
+    /// callers (e.g. desktop UI) can move WAV serialization off the UI thread.
+    pub fn snapshot_ring_handle(&self) -> Arc<Mutex<AudioSnapshotRing>> {
+        Arc::clone(&self.audio_snapshot)
+    }
+
     /// Trigger a 180 ms 1 kHz Hann-enveloped acoustic role-identification ping
     /// chime mixed cleanly into output according to the active [`ChannelRole`].
     pub fn trigger_ping_chime(&self) {
@@ -3775,6 +3781,10 @@ impl ClientEngine {
         if let Some(h) = self.rx_handle.take() {
             let _ = h.join();
         }
+        self.telemetry
+            .scan_shield_active
+            .store(false, Ordering::Relaxed);
+        self.telemetry.scan_shield_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = *self.session_key.lock().unwrap_or_else(|e| e.into_inner()) {
             k.zeroize();
         }
@@ -4956,6 +4966,7 @@ impl ClientEngine {
                             backwards_resync_candidate = None;
                             consecutive_fec_heals = 0;
                             owd_tracker.reset();
+                            late_drop_tracker.reset();
                             last_audio_rx_instant = None;
                             opus_decoder = None;
                             opus_tail.clear();
@@ -5527,6 +5538,7 @@ impl ClientEngine {
                             sequencer.arm_declick();
                             consecutive_empty_ticks = 0;
                             pre_blackout_scan_shield_active = false;
+                            late_drop_tracker.reset();
                             last_plc_emit = None;
                             resampler.reset_clock_window();
                         }
@@ -5847,12 +5859,13 @@ impl ClientEngine {
                 let has_opus_tail = opus_tail.has_seq(next_play_seq);
                 let has_opus_ring = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
                 let has_opus_slot = has_opus_tail || has_opus_ring;
-                // Outside an active scan-shield storm, wait for an in-flight
-                // primary Opus packet while the FIFO has headroom instead of
-                // prematurely consuming Opus RED and dropping the arriving
-                // primary as a late arrival. During an active scan-shield storm
-                // (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so the
-                // FIFO keeps maximum shock-absorber depth.
+                // Unless the OWD gradient indicates a rising queue ramp
+                // (`owd_tracker.last_owd_gradient_ms_x10() > 20`, i.e. > 2.0 ms/s),
+                // wait for an in-flight primary Opus packet while the FIFO has
+                // headroom instead of prematurely consuming Opus RED and dropping
+                // the arriving primary as a late arrival. During a rising OWD
+                // ramp (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so
+                // the FIFO keeps maximum shock-absorber depth.
                 let hold_opus_red = !has_opus_tail
                     && has_opus_ring
                     && opus_ring[opus_slot_idx].from_red
@@ -5994,18 +6007,20 @@ impl ClientEngine {
                     let expand_hold = !usb_link
                         && !has_primary_slot
                         && !slot_missing
+                        && plc_pace_ok
                         && missing_delta < in_flight_wait
                         && sequencer.is_slot_missing(plc_probe_seq)
                         && late_drop_tracker
                             .take_expand_step(fifo_sf_now, adaptive_wifi_subframes);
-                    let st = if expand_hold {
+                    if expand_hold {
                         // Insert 1 smooth WSOLA hold frame without advancing
                         // `next_play_seq` so the physical FIFO grows above the
                         // jitter tail instead of staying trapped in ADPCM FEC.
                         sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
                         opus_decoder = None;
                         opus_tail.clear();
-                        STATUS_PRIMARY_LOSSLESS
+                        // Mark via sentinel so playout match skips advancing `next_play_seq`.
+                        u32::MAX
                     } else {
                         let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
                         if st != STATUS_EMPTY {
@@ -6014,12 +6029,6 @@ impl ClientEngine {
                             opus_decoder = None;
                             opus_tail.clear();
                         }
-                        st
-                    };
-                    if expand_hold {
-                        // Mark via sentinel so playout match skips advancing `next_play_seq`.
-                        u32::MAX
-                    } else {
                         st
                     }
                 };
