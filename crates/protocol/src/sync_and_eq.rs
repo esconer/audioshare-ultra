@@ -1363,16 +1363,14 @@ impl PingChimeGenerator {
         let env_cos = self.env_cos;
         let env_sin = self.env_sin;
 
-        for frame in out.as_chunks_mut::<2>().0.iter_mut().take(frames_to_gen) {
-            let env = (0.5 * (1.0 - env_re)).clamp(0.0, 1.0);
-            let tone = (osc_im * env * PEAK_GAIN).clamp(-PEAK_GAIN, PEAK_GAIN) as f32;
-
-            if gain_l != 0.0 {
-                frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
-            }
-            if gain_r != 0.0 {
-                frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
-            }
+        // Pre-compute the 120-frame mono chime tone into a stack buffer using
+        // branchless arithmetic, then apply the role-specialized stereo mix
+        // (hoisting role branches out of the inner loop for clean vectorization).
+        let mut tones = [0.0f32; crate::SUBFRAME_FRAMES];
+        for tone_slot in tones.iter_mut().take(frames_to_gen) {
+            let env_clamped = (0.5 * (1.0 - env_re)).clamp(0.0, 1.0);
+            let t_clamped = (osc_im * env_clamped * PEAK_GAIN).clamp(-PEAK_GAIN, PEAK_GAIN);
+            *tone_slot = t_clamped as f32;
 
             let next_osc_re = osc_re * osc_cos - osc_im * osc_sin;
             let next_osc_im = osc_re * osc_sin + osc_im * osc_cos;
@@ -1383,6 +1381,26 @@ impl PingChimeGenerator {
             let next_env_im = env_re * env_sin + env_im * env_cos;
             env_re = next_env_re;
             env_im = next_env_im;
+        }
+        let frames = &mut out.as_chunks_mut::<2>().0[..frames_to_gen];
+        match (gain_l != 0.0, gain_r != 0.0) {
+            (true, true) => {
+                for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
+                    frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
+                    frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
+                }
+            }
+            (true, false) => {
+                for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
+                    frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
+                }
+            }
+            (false, true) => {
+                for (frame, &tone) in frames.iter_mut().zip(tones.iter()) {
+                    frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
+                }
+            }
+            (false, false) => {}
         }
 
         self.osc_re = osc_re;

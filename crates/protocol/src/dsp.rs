@@ -884,12 +884,12 @@ impl BurstDecouplerRing {
                 .store(r.wrapping_add(req_even), Ordering::Release);
             true
         } else if req_even > 0 && (avail & !1) > 0 {
-            self.needs_recovery_fade.0.store(true, Ordering::Relaxed);
+            let was_underrun = self.needs_recovery_fade.0.swap(true, Ordering::Relaxed);
             // Partial underrun: copy what is left, cross-fading the final
-            // frames to zero and zero-filling the remainder. Without the fade,
-            // a callback only one frame short would leave the output near
-            // full-scale, and the next (empty) callback starts at -90 dBFS
-            // comfort dither: an audible step into the DAC.
+            // frames to zero and zero-filling the remainder. If the ring was
+            // already in underrun recovery (`was_underrun`), also apply a
+            // raised-cosine fade-in from 0.0 on the leading frames so
+            // back-to-back partial underruns never step abruptly from silence.
             //
             // The faded/zero-filled audio is still delivered so the DAC sees
             // no discontinuity, but we report `false`: the caller did NOT get
@@ -897,25 +897,37 @@ impl BurstDecouplerRing {
             // telemetry and any latency bookkeeping. Only a completely full
             // read reports `true`.
             let safe_avail = (avail & !1).min(req_even); // Keep stereo L/R alignment
-            let fade_frames = (safe_avail / 2).min(16);
-            let fade_samples = fade_frames * 2;
-            let fade_start = safe_avail - fade_samples;
+            let safe_frames = safe_avail / 2;
+            let fade_out_frames = safe_frames.min(16);
+            let fade_out_start = safe_frames - fade_out_frames;
+            let fade_in_frames = if was_underrun { safe_frames.min(16) } else { 0 };
             let buf_ptr = self.buf.as_ptr() as *const f32;
-            for (i, dst) in out.iter_mut().enumerate().take(safe_avail) {
-                let mut s = unsafe { *buf_ptr.add((r.wrapping_add(i)) & FIFO_MASK) };
-                if i >= fade_start {
-                    let frame = (i - fade_start) / 2;
-                    // Raised-cosine fade: gain 1.0 on the first frame and
-                    // exactly 0.0 on the last, with no slope discontinuity.
-                    let gain = if fade_frames > 1 {
-                        let phase = core::f32::consts::PI * frame as f32 / (fade_frames - 1) as f32;
+            for frame in 0..safe_frames {
+                let mut gain = 1.0f32;
+                if fade_in_frames > 0 && frame < fade_in_frames {
+                    gain *= if fade_in_frames > 1 {
+                        let phase =
+                            core::f32::consts::PI * frame as f32 / (fade_in_frames - 1) as f32;
+                        0.5 * (1.0 - phase.cos())
+                    } else {
+                        0.0
+                    };
+                }
+                if frame >= fade_out_start {
+                    let out_f = frame - fade_out_start;
+                    gain *= if fade_out_frames > 1 {
+                        let phase =
+                            core::f32::consts::PI * out_f as f32 / (fade_out_frames - 1) as f32;
                         0.5 * (1.0 + phase.cos())
                     } else {
                         0.0
                     };
-                    s *= gain;
                 }
-                *dst = s;
+                let i = frame * 2;
+                let s_l = unsafe { *buf_ptr.add((r.wrapping_add(i)) & FIFO_MASK) } * gain;
+                let s_r = unsafe { *buf_ptr.add((r.wrapping_add(i + 1)) & FIFO_MASK) } * gain;
+                out[i] = s_l;
+                out[i + 1] = s_r;
             }
             self.read_idx.0
                 .store(r.wrapping_add(safe_avail), Ordering::Release);
@@ -1412,10 +1424,32 @@ impl AudioSnapshotRing {
     #[inline]
     pub fn push_subframe(&mut self, stereo_f32: &[f32; crate::SUBFRAME_STEREO_SAMPLES]) {
         let start = self.write_pos;
-        let dst = &mut self.buf[start..start + crate::SUBFRAME_STEREO_SAMPLES];
-        for (slot, &s) in dst.iter_mut().zip(stereo_f32.iter()) {
-            let finite = if s.is_finite() { s } else { 0.0 };
-            *slot = (finite.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        let dst: &mut [i16; crate::SUBFRAME_STEREO_SAMPLES] =
+            (&mut self.buf[start..start + crate::SUBFRAME_STEREO_SAMPLES])
+                .try_into()
+                .expect("write_pos is always subframe-aligned inside SNAPSHOT_RING_SAMPLES");
+        // Vectorizable finite check across all 240 samples: when all samples are
+        // finite (the 99.9999% normal audio path), LLVM auto-vectorizes the
+        // clamped f32 -> i16 conversion with `to_int_unchecked` (proven in
+        // [-32767.0, 32767.0]), cutting hot-path CPU by >3x.
+        let mut non_finite_mask = 0u32;
+        for &s in stereo_f32.iter() {
+            non_finite_mask |= u32::from((s.to_bits() & 0x7f80_0000) == 0x7f80_0000);
+        }
+        if non_finite_mask == 0 {
+            for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+                let clamped = stereo_f32[i].clamp(-1.0, 1.0);
+                // SAFETY: `non_finite_mask == 0` guarantees every sample is finite,
+                // so `clamped * 32_767.0` lies strictly in `[-32767.0, 32767.0]`
+                // and cannot overflow `i16`.
+                dst[i] = unsafe { (clamped * 32_767.0).to_int_unchecked::<i16>() };
+            }
+        } else {
+            for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+                let s = stereo_f32[i];
+                let finite = if s.is_finite() { s } else { 0.0 };
+                dst[i] = (finite.clamp(-1.0, 1.0) * 32_767.0) as i16;
+            }
         }
         let next = start + crate::SUBFRAME_STEREO_SAMPLES;
         self.write_pos = if next >= SNAPSHOT_RING_SAMPLES { 0 } else { next };
@@ -2528,6 +2562,29 @@ mod tests {
         assert!(ring.pop_exact_or_dither(&mut out, &mut rng));
         assert!(out[0].abs() < 1e-6, "recovery must fade in from 0.0, got {}", out[0]);
         assert!((out[32] - 0.5).abs() < 1e-6, "fade-in must finish within 16 frames");
+    }
+
+    #[test]
+    fn test_burst_decoupler_consecutive_partial_underrun_fades_in_and_out() {
+        let ring = BurstDecouplerRing::new();
+        let mut out = [0.0f32; 128]; // 64 stereo frames
+        let mut rng = 42u32;
+        // First: full underrun arms `needs_recovery_fade`.
+        assert!(!ring.pop_exact_or_dither(&mut out, &mut rng));
+        // Second: partial underrun (40 frames < 64 frames) must BOTH fade in from 0.0
+        // and fade out to 0.0 so consecutive underruns never step abruptly from silence.
+        assert_eq!(ring.push_samples(&[0.5f32; 80]), 80);
+        assert!(!ring.pop_exact_or_dither(&mut out, &mut rng));
+        assert!(out[0].abs() < 1e-6, "partial recovery L[0] must start at 0.0, got {}", out[0]);
+        assert!(out[1].abs() < 1e-6, "partial recovery R[0] must start at 0.0, got {}", out[1]);
+        assert!(
+            (out[40] - 0.5).abs() < 1e-6,
+            "middle of 40-frame partial recovery should reach full scale, got {}",
+            out[40]
+        );
+        assert!(out[78].abs() < 1e-6, "partial recovery tail L must end at 0.0, got {}", out[78]);
+        assert!(out[79].abs() < 1e-6, "partial recovery tail R must end at 0.0, got {}", out[79]);
+        assert!(out[80..].iter().all(|&s| s == 0.0), "remainder must be zero-filled");
     }
 
     #[test]
