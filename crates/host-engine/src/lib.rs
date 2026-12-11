@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -15,15 +15,16 @@ use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::dsp::ClockDriftResampler;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
-    encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES,
-    MAX_LOSSLESS_SUBFRAME_BYTES,
+    encode_lpc_red_subframe, encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES,
+    MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{
-    OpusRedHistory, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES,
+    OpusFrameSize, OpusRedHistory, OpusStreamEncoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+    MAX_OPUS_SUBFRAME_BYTES, OPUS_FRAME_10MS_STEREO_SAMPLES,
 };
 use audioshare_protocol::wire::{
-    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, WireHeader,
-    CONTROL_FEEDBACK_MAGIC, HEADER_LEN, MAC_TAG_LEN,
+    is_legacy_v2_feedback, is_legacy_v2_packet, pack_datagram_with_key, ClientFeedbackPacket,
+    CodecMode, FeedbackReplayWindow, WireHeader, CONTROL_FEEDBACK_MAGIC, HEADER_LEN, MAC_TAG_LEN,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -690,7 +691,63 @@ impl CaptureWakeup {
     }
 }
 
-/// Pure profile/framing/bitrate selector shared by `realtime_tx_loop` and unit tests.
+/// Per-slot byte budget for stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC
+/// on lossless streams. Fits 100% bit-exact (`shift=0`) copies for typical music
+/// and speech, falls back to stateless 9-bit (`shift=7`, ~54 dB SNR) on complex
+/// passages, and leaves room for two FEC slots alongside 2-subframe primary
+/// payloads inside `MAX_SAFE_UDP_PAYLOAD` (1380 B).
+const LPC_RED_SLOT_BUDGET_BYTES: usize = 340;
+/// High p95 jitter (25 ms) or steep positive OWD gradient (+10 ms) threshold
+/// for widening Opus RED stride inside already-active 10 ms (`sf=4`) framing
+/// without triggering codec or framing switches.
+const HIGH_JITTER_STRIDE_THRESHOLD_US: u16 = 25_000;
+const HIGH_OWD_GRADIENT_STRIDE_THRESHOLD_X10: i16 = 100;
+
+/// Map the packet subframe count (`1`, `2`, `4`) to the corresponding native
+/// Opus CELT frame duration (`2.5 ms`, `5.0 ms`, `10.0 ms`).
+#[inline]
+const fn opus_frame_size_for_subframes(subframes_per_pkt: usize) -> Option<OpusFrameSize> {
+    match subframes_per_pkt {
+        1 => Some(OpusFrameSize::Ms2_5),
+        2 => Some(OpusFrameSize::Ms5),
+        4 => Some(OpusFrameSize::Ms10),
+        _ => None,
+    }
+}
+
+/// Combine `ASULCTR3` loss counters without adding mid-ramp `delay_pressure`
+/// from jitter/OWD gradient (which would cause audible codec switch clicks).
+#[inline]
+pub(crate) fn effective_client_loss_permille(
+    fec_rate_permille: u16,
+    true_loss_permille: u16,
+    late_drop_permille: u16,
+) -> u16 {
+    fec_rate_permille
+        .max(true_loss_permille.saturating_add(late_drop_permille))
+        .min(1000)
+}
+
+/// Encode one stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC subframe for
+/// lossless mode, falling back to 124 B ADPCM only if even 9-bit LPC exceeds
+/// `budget` so a lossless side-FEC slot is never left blank.
+#[inline]
+fn encode_lossless_side_fec(
+    pcm_i16: &[i16; SUBFRAME_STEREO_SAMPLES],
+    exact_encoded: Option<&[u8]>,
+    budget: usize,
+    out: &mut [u8; MAX_LPC_RED_BYTES],
+) -> usize {
+    if let Some(len) = encode_lpc_red_subframe(pcm_i16, exact_encoded, budget, out) {
+        len
+    } else {
+        let mut adpcm = [0u8; ADPCM_FEC_BYTES];
+        encode_fec_subframe(pcm_i16, &mut adpcm);
+        out[..ADPCM_FEC_BYTES].copy_from_slice(&adpcm);
+        ADPCM_FEC_BYTES
+    }
+}
+
 /// Select loss-adaptive 1-based `(fec_n1, fec_n2)` packet strides for Opus RED.
 ///
 /// Only widens beyond `(1, 2)` when 10 ms (`subframes_per_pkt >= 4`) framing is
@@ -713,6 +770,52 @@ pub(crate) fn opus_red_strides_for_loss(
         (1, 3)
     } else {
         (1, 2)
+    }
+}
+
+/// Rich-feedback variant of [`opus_red_strides_for_loss`] that uses `ASULCTR3`
+/// `jitter_p95_us` and `owd_gradient_ms_x10` to widen RED burst protection from
+/// `(1, 2)` to `(1, 3)` when 10 ms (`sf=4`) framing is already active, without
+/// introducing mid-ramp codec or framing switches.
+/// Loss threshold (2.0%) above which BT 2.4 GHz SmartAuto switches to native
+/// 10 ms Opus (`sf=4`) + `(N-1, N-3)` burst-spread RED to reduce radio contention.
+const BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE: u16 = 20;
+
+#[cfg(test)]
+#[inline]
+fn opus_red_strides_for_link(
+    worst_loss_permille: u16,
+    subframes_per_pkt: usize,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+) -> (usize, usize) {
+    opus_red_strides_for_link_with_bt(
+        worst_loss_permille,
+        subframes_per_pkt,
+        jitter_p95_us,
+        owd_gradient_ms_x10,
+        false,
+    )
+}
+
+#[inline]
+fn opus_red_strides_for_link_with_bt(
+    worst_loss_permille: u16,
+    subframes_per_pkt: usize,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+    bt_active: bool,
+) -> (usize, usize) {
+    let (d1, d2) = opus_red_strides_for_loss(worst_loss_permille, subframes_per_pkt);
+    if subframes_per_pkt >= 4
+        && (d1, d2) == (1, 2)
+        && (bt_active
+            || jitter_p95_us >= HIGH_JITTER_STRIDE_THRESHOLD_US
+            || owd_gradient_ms_x10 >= HIGH_OWD_GRADIENT_STRIDE_THRESHOLD_X10)
+    {
+        (1, 3)
+    } else {
+        (d1, d2)
     }
 }
 
@@ -770,14 +873,24 @@ fn select_tx_profile(
                         .max(SMART_AUTO_OPUS_FLOOR_KBPS),
                 )
             } else if bt_active && any_wifi_client {
-                // Single-antenna Wi-Fi + A2DP link: stay on transparent Opus
+                // Single-antenna 2.4 GHz Wi-Fi + A2DP link: stay on transparent Opus
                 // instead of probing 1+ Mbps lossless that A2DP re-encodes anyway.
-                // 256 kbps (2-sf RED ~168 B <= 255 B) prevents Opus->A2DP cascading grit.
-                (
-                    CodecMode::CompressedLowDelay,
-                    2,
-                    selected_kbps.clamp(160, 256),
-                )
+                // When contention loss is elevated (>= 2.0%), switch to native 10 ms
+                // Opus (sf=4) to halve Wi-Fi packet rate (4x vs 1-sf) and pair with
+                // (N-1, N-3) burst-spread RED.
+                if worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE {
+                    (
+                        CodecMode::CompressedLowDelay,
+                        4,
+                        selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224),
+                    )
+                } else {
+                    (
+                        CodecMode::CompressedLowDelay,
+                        2,
+                        selected_kbps.clamp(160, 256),
+                    )
+                }
             } else if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
                 // Smooth intra-Opus bitrate scaling (zero codec switch, zero
                 // framing jump): keep 320k cap on 2-sf Wi-Fi so exact [P-1]/[P-2]
@@ -2030,6 +2143,14 @@ pub struct ConnectedClient {
     pub is_usb: bool,
     pub muted: bool,
     pub fec_rate_permille: u16,
+    /// True unrecovered packet loss rate in permille (`ASULCTR3`).
+    pub true_loss_permille: u16,
+    /// Late-arrival drop rate in permille (`ASULCTR3`).
+    pub late_drop_permille: u16,
+    /// 95th-percentile inter-arrival jitter in microseconds (`ASULCTR3`).
+    pub jitter_p95_us: u16,
+    /// Signed one-way delay gradient in tenths of a millisecond (`ASULCTR3`).
+    pub owd_gradient_ms_x10: i16,
     /// Genuine Bluetooth A2DP delay reported by the client (0 when not on BT).
     pub bluetooth_delay_ms: u16,
     /// Measured DAC/hardware presentation delay reported by the client.
@@ -2129,6 +2250,17 @@ pub struct HostTelemetry {
     /// Failed `send_to` calls on the real-time TX socket. The socket is
     /// non-blocking, so without this counter a saturated link drops silently.
     pub tx_send_errors: AtomicU64,
+    /// Worst active client `true_loss_permille` from `ASULCTR3` feedback.
+    pub max_client_true_loss_permille: AtomicU16,
+    /// Worst active client `late_drop_permille` from `ASULCTR3` feedback.
+    pub max_client_late_drop_permille: AtomicU16,
+    /// Worst active client `jitter_p95_us` from `ASULCTR3` feedback.
+    pub max_client_jitter_p95_us: AtomicU16,
+    /// Highest active client `owd_gradient_ms_x10` from `ASULCTR3` feedback.
+    pub max_client_owd_gradient_ms_x10: AtomicI16,
+    /// Count of rejected legacy protocol v2 (`0xA4` / `ASULCTR2`) packets so
+    /// Desktop GUI can render a v2/v3 version-mismatch banner.
+    pub legacy_v2_mismatch_packets: AtomicU64,
     /// Test-only instrumentation: Opus encoders created by this host's TX loop.
     /// Used by the zero-client idle-allocation regression test.
     #[cfg(test)]
@@ -2170,6 +2302,11 @@ impl Default for HostTelemetry {
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
             capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
+            max_client_true_loss_permille: AtomicU16::new(0),
+            max_client_late_drop_permille: AtomicU16::new(0),
+            max_client_jitter_p95_us: AtomicU16::new(0),
+            max_client_owd_gradient_ms_x10: AtomicI16::new(0),
+            legacy_v2_mismatch_packets: AtomicU64::new(0),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         }
@@ -2195,7 +2332,7 @@ impl HostTelemetry {
             "Host: profile={:?} codec={} opus={} bitrate={}kbps \
              pkt_interval={:.2}ms subframes={} dtx={} smart_dtx={} \
              packets_sent={} bytes_sent={} send_err={} \
-             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}",
+             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}              true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={}",
             profile,
             codec,
             self.prefer_opus.load(Ordering::Relaxed),
@@ -2215,6 +2352,11 @@ impl HostTelemetry {
             self.capture_ring_overflows.load(Ordering::Relaxed),
             self.hotplug_rebinds.load(Ordering::Relaxed),
             self.rejected_handshakes.load(Ordering::Relaxed),
+            self.max_client_true_loss_permille.load(Ordering::Relaxed),
+            self.max_client_late_drop_permille.load(Ordering::Relaxed),
+            self.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            self.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            self.legacy_v2_mismatch_packets.load(Ordering::Relaxed),
         )
     }
 
@@ -2571,6 +2713,11 @@ impl HostEngine {
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
             capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
+            max_client_true_loss_permille: AtomicU16::new(0),
+            max_client_late_drop_permille: AtomicU16::new(0),
+            max_client_jitter_p95_us: AtomicU16::new(0),
+            max_client_owd_gradient_ms_x10: AtomicI16::new(0),
+            legacy_v2_mismatch_packets: AtomicU64::new(0),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         });
@@ -2589,6 +2736,10 @@ impl HostEngine {
                     is_usb,
                     muted: false,
                     fec_rate_permille: 0,
+                    true_loss_permille: 0,
+                    late_drop_permille: 0,
+                    jitter_p95_us: 0,
+                    owd_gradient_ms_x10: 0,
                     bluetooth_delay_ms: 0,
                     hardware_delay_ms: 0,
                     client_volume: 100,
@@ -2788,6 +2939,28 @@ impl HostEngine {
         map.retain(|addr, _| addr.ip() != src_addr.ip() || addr.port() == src_addr.port());
     }
 
+    /// Count of legacy protocol v2 (`0xA4` / `ASULCTR2`) packets detected by
+    /// this host so Desktop GUI can render a v2/v3 version-mismatch banner.
+    pub fn legacy_v2_mismatch_count(&self) -> u64 {
+        self.telemetry
+            .legacy_v2_mismatch_packets
+            .load(Ordering::Relaxed)
+    }
+
+    /// True once at least one legacy protocol v2 (`0xA4` / `ASULCTR2`) peer
+    /// packet has been detected.
+    pub fn has_legacy_v2_mismatch(&self) -> bool {
+        self.legacy_v2_mismatch_count() > 0
+    }
+
+    /// Clear the legacy protocol v2 mismatch counter (e.g. after user dismisses
+    /// or updates the peer).
+    pub fn clear_legacy_v2_mismatch(&self) {
+        self.telemetry
+            .legacy_v2_mismatch_packets
+            .store(0, Ordering::Relaxed);
+    }
+
     fn refresh_client_delay_telemetry(
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
@@ -2799,6 +2972,31 @@ impl HostEngine {
         telemetry
             .max_client_downstream_delay_ms
             .store(max_downstream, Ordering::Relaxed);
+        let mut max_true_loss = 0u16;
+        let mut max_late_drop = 0u16;
+        let mut max_jitter_p95 = 0u16;
+        let mut max_owd_grad = i16::MIN;
+        let mut any_unmuted = false;
+        for c in map.values().filter(|c| !c.muted) {
+            any_unmuted = true;
+            max_true_loss = max_true_loss.max(c.true_loss_permille);
+            max_late_drop = max_late_drop.max(c.late_drop_permille);
+            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+        }
+        telemetry
+            .max_client_true_loss_permille
+            .store(max_true_loss, Ordering::Relaxed);
+        telemetry
+            .max_client_late_drop_permille
+            .store(max_late_drop, Ordering::Relaxed);
+        telemetry
+            .max_client_jitter_p95_us
+            .store(max_jitter_p95, Ordering::Relaxed);
+        telemetry.max_client_owd_gradient_ms_x10.store(
+            if any_unmuted { max_owd_grad } else { 0 },
+            Ordering::Relaxed,
+        );
     }
 
     /// Recompute the session-wide 5 ms hard-lock flag. At least one unmuted
@@ -3780,6 +3978,11 @@ impl HostEngine {
         // so one lost 10 ms packet is fully healed by the next packet.
         let mut fec_hist = [[0u8; ADPCM_FEC_BYTES]; 4];
         let mut fec_hist_len: usize = 0;
+        // Stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC history for
+        // lossless streams (`[N-1]` at index 0, `[N-2]` at index 1).
+        let mut lpc_red_hist = [[0u8; MAX_LPC_RED_BYTES]; 4];
+        let mut lpc_red_hist_lens = [0usize; 4];
+        let mut lpc_red_hist_len: usize = 0;
         // Opus RED [P-1]/[P-2]: exact previously-sent Opus packets piggybacked
         // in `fec_n1`/`fec_n2` while the wire mode is `OpusRld` on a Wi-Fi
         // stream. Reset on DTX silence, codec-mode switch and pure-USB sessions.
@@ -3858,9 +4061,13 @@ impl HostEngine {
         // every tick avoids ~12 KB of stack zero-initialization.
         let mut primary_bundle = [0u8; MAX_LOSSLESS_PCM24_BYTES * 4 + 12];
         let mut packet_fec = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut packet_lpc_red = [[0u8; MAX_LPC_RED_BYTES]; 4];
+        let mut packet_lpc_red_lens = [0usize; 4];
         let mut f32_subframes = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+        let mut opus_frame_f32 = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
         let mut i16_subframes = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
         let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let mut enc_opus = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
         let mut enc_24 = [0u8; MAX_LOSSLESS_PCM24_BYTES];
         let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
@@ -4126,6 +4333,10 @@ impl HostEngine {
                             is_usb,
                             muted: false,
                             fec_rate_permille: 0,
+                            true_loss_permille: 0,
+                            late_drop_permille: 0,
+                            jitter_p95_us: 0,
+                            owd_gradient_ms_x10: 0,
                             bluetooth_delay_ms: 0,
                             hardware_delay_ms: 0,
                             client_volume: 100,
@@ -4210,6 +4421,10 @@ impl HostEngine {
                             entry.last_seen = Instant::now();
                             entry.consecutive_send_errors = 0;
                             entry.fec_rate_permille = fb.fec_rate_permille;
+                            entry.true_loss_permille = fb.true_loss_permille;
+                            entry.late_drop_permille = fb.late_drop_permille;
+                            entry.jitter_p95_us = fb.jitter_p95_us;
+                            entry.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
                             entry.bluetooth_delay_ms = fb.bluetooth_delay_ms;
                             entry.hardware_delay_ms = fb.hardware_delay_ms;
                             entry.client_volume = fb.client_volume;
@@ -4276,6 +4491,10 @@ impl HostEngine {
                                     is_usb,
                                     muted: false,
                                     fec_rate_permille: fb.fec_rate_permille,
+                                    true_loss_permille: fb.true_loss_permille,
+                                    late_drop_permille: fb.late_drop_permille,
+                                    jitter_p95_us: fb.jitter_p95_us,
+                                    owd_gradient_ms_x10: fb.owd_gradient_ms_x10,
                                     bluetooth_delay_ms: fb.bluetooth_delay_ms,
                                     hardware_delay_ms: fb.hardware_delay_ms,
                                     client_volume: fb.client_volume,
@@ -4305,7 +4524,13 @@ impl HostEngine {
                         let raw_worst = map
                             .values()
                             .filter(|c| !c.muted)
-                            .map(|c| c.fec_rate_permille)
+                            .map(|c| {
+                                effective_client_loss_permille(
+                                    c.fec_rate_permille,
+                                    c.true_loss_permille,
+                                    c.late_drop_permille,
+                                )
+                            })
                             .max()
                             .unwrap_or(0);
                         Self::refresh_client_delay_telemetry(&map, &telemetry);
@@ -4429,8 +4654,16 @@ impl HostEngine {
                             reset_probe_gate(&mut probe_gate, "all_usb");
                         }
                     }
+                } else if is_legacy_v2_feedback(&ctrl_buf[..len])
+                    || is_legacy_v2_packet(&ctrl_buf[..len])
+                {
+                    // Legacy v2 (0xA4 / ASULCTR2) peer tried to talk to a wire v3 host.
+                    telemetry
+                        .legacy_v2_mismatch_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    Self::note_rejected_handshake(&telemetry, "legacy v2 protocol mismatch");
                 } else if len >= 8 && &ctrl_buf[..8] == b"ASULCTRL" {
-                    // Legacy v1 (0.2.x) client tried to join a v2 host. Count
+                    // Legacy v1 (0.2.x) client tried to join a v3 host. Count
                     // the rejection so operators can spot version mismatches.
                     Self::note_rejected_handshake(&telemetry, "legacy v1 handshake");
                 }
@@ -4483,7 +4716,13 @@ impl HostEngine {
                             .filter(|c| {
                                 !c.muted && c.last_seen.elapsed() < Duration::from_secs(3)
                             })
-                            .map(|c| c.fec_rate_permille)
+                            .map(|c| {
+                                effective_client_loss_permille(
+                                    c.fec_rate_permille,
+                                    c.true_loss_permille,
+                                    c.late_drop_permille,
+                                )
+                            })
                             .max()
                             .unwrap_or(0);
                         let sweep_profile = QualityProfile::from_u8(
@@ -4559,6 +4798,7 @@ impl HostEngine {
             // feedback window must not jump Smart Auto from 5 ms to 10 ms.
             if profile == QualityProfile::SmartAuto
                 && subframes_per_pkt == 4
+                && !(bt_active && worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE)
                 && !high_loss_gate.allows_four_subframes()
             {
                 subframes_per_pkt = 2;
@@ -4829,6 +5069,7 @@ impl HostEngine {
                 opus_encoder = None;
                 opus_last_active_at = None;
                 fec_hist_len = 0;
+                lpc_red_hist_len = 0;
                 has_prev_subframe = false;
                 prev_f32_subframe.fill(0.0);
                 // DTX silence entry (and zero-client standby) invalidates the
@@ -4882,13 +5123,25 @@ impl HostEngine {
             // Opus heals gaps with phase-aligned CELT PLC). Encoding and
             // sending it wasted 248 B/packet ~= 397 kbps at 200 pps.
             let suppress_adpcm_fec = dynamic_codec_mode == CodecMode::OpusRld;
-            if suppress_adpcm_fec {
+            let use_lpc_red_fec = dynamic_codec_mode == CodecMode::StudioLosslessLpc;
+            if suppress_adpcm_fec || use_lpc_red_fec {
                 fec_hist_len = 0;
             }
+            if !use_lpc_red_fec {
+                lpc_red_hist_len = 0;
+            }
             let prev_hist = fec_hist;
-            let prev_hist_len = if suppress_adpcm_fec { 0 } else { fec_hist_len };
+            let prev_hist_len = if suppress_adpcm_fec || use_lpc_red_fec {
+                0
+            } else {
+                fec_hist_len
+            };
             let send_n1 = prev_hist_len >= 1;
             let send_n2 = prev_hist_len >= 2;
+            let prev_lpc_hist = lpc_red_hist;
+            let prev_lpc_lens = lpc_red_hist_lens;
+            let prev_lpc_len = if use_lpc_red_fec { lpc_red_hist_len } else { 0 };
+            let mut opus_entry_count = 0usize;
 
             // Encode only when at least one receiver is connected and the
             // packet is not being suppressed by Smart DTX. With zero targets
@@ -4899,14 +5152,19 @@ impl HostEngine {
             if has_targets && !is_dtx_active {
                 if dynamic_codec_mode == CodecMode::OpusRld {
                     let mut opus_ok = true;
-                    for sub_idx in 0..subframes_per_pkt {
-                        let entry_start = primary_cursor;
+                    if let Some(frame_size) = opus_frame_size_for_subframes(subframes_per_pkt) {
+                        for (sub_idx, sf) in f32_subframes.iter().enumerate().take(subframes_per_pkt)
+                        {
+                            let dst_start = sub_idx * SUBFRAME_STEREO_SAMPLES;
+                            opus_frame_f32[dst_start..dst_start + SUBFRAME_STEREO_SAMPLES]
+                                .copy_from_slice(sf);
+                        }
                         let opus_len = opus_encoder.as_mut().and_then(|encoder| {
-                            encoder.encode_subframe_f32_for_bundle(
-                                &f32_subframes[sub_idx],
+                            encoder.encode_frame_f32(
+                                &opus_frame_f32[..frame_size.stereo_samples()],
+                                frame_size,
                                 tx_bitrate_kbps,
-                                subframes_per_pkt as u8,
-                                &mut enc_primary,
+                                &mut enc_opus,
                             )
                         });
                         match opus_len {
@@ -4916,28 +5174,64 @@ impl HostEngine {
                                 primary_bundle[primary_cursor + 1] = len_be[1];
                                 primary_cursor += 2;
                                 primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc_primary[..len]);
+                                    .copy_from_slice(&enc_opus[..len]);
                                 primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[0] = (0, primary_cursor);
+                                opus_entry_count = 1;
                             }
                             None => {
-                                // One failed subframe invalidates the whole
-                                // packet: earlier subframes are Opus-tagged.
-                                // Drop the encoder, rewind the cursor and let
-                                // the loop below rebuild EVERY subframe as VBR.
                                 opus_encoder = None;
-                                // One transient encode error no longer latches
-                                // Opus off forever; retry once per backoff.
                                 opus_retry.note_failure(tick_now);
                                 dynamic_codec_mode = CodecMode::CompressedLowDelay;
                                 primary_cursor = 0;
                                 opus_ok = false;
-                                break;
                             }
+                        }
+                    } else {
+                        for sub_idx in 0..subframes_per_pkt {
+                            let entry_start = primary_cursor;
+                            let opus_len = opus_encoder.as_mut().and_then(|encoder| {
+                                encoder.encode_subframe_f32_for_bundle(
+                                    &f32_subframes[sub_idx],
+                                    tx_bitrate_kbps,
+                                    subframes_per_pkt as u8,
+                                    &mut enc_primary,
+                                )
+                            });
+                            match opus_len {
+                                Some(len) => {
+                                    let len_be = (len as u16).to_be_bytes();
+                                    primary_bundle[primary_cursor] = len_be[0];
+                                    primary_bundle[primary_cursor + 1] = len_be[1];
+                                    primary_cursor += 2;
+                                    primary_bundle[primary_cursor..primary_cursor + len]
+                                        .copy_from_slice(&enc_primary[..len]);
+                                    primary_cursor += len;
+                                    subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                }
+                                None => {
+                                    // One failed subframe invalidates the whole
+                                    // packet: earlier subframes are Opus-tagged.
+                                    // Drop the encoder, rewind the cursor and let
+                                    // the loop below rebuild EVERY subframe as VBR.
+                                    opus_encoder = None;
+                                    // One transient encode error no longer latches
+                                    // Opus off forever; retry once per backoff.
+                                    opus_retry.note_failure(tick_now);
+                                    dynamic_codec_mode = CodecMode::CompressedLowDelay;
+                                    primary_cursor = 0;
+                                    opus_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if opus_ok {
+                            opus_entry_count = subframes_per_pkt;
                         }
                     }
                     if opus_ok {
                         fec_hist_len = 0;
+                        lpc_red_hist_len = 0;
                         opus_last_active_at = Some(tick_now);
                     }
                 }
@@ -4946,10 +5240,11 @@ impl HostEngine {
                     // VBR / 24-bit / lossless, or a full VBR rebuild after an
                     // Opus failure. `primary_cursor` is 0 on the rebuild path,
                     // so no stale Opus bytes can survive in the datagram.
+                    let lossless_active = dynamic_codec_mode == CodecMode::StudioLosslessLpc;
                     for sub_idx in 0..subframes_per_pkt {
                         if use_pcm24 {
                             // 24-bit Master encodes from `f32_subframes`; fast-round
-                            // only for the optional ADPCM FEC backup without touching
+                            // only for the optional side-FEC backup without touching
                             // `noise_shaper` state.
                             for (dst, &s) in i16_subframes[sub_idx]
                                 .iter_mut()
@@ -4963,13 +5258,14 @@ impl HostEngine {
                                 &mut i16_subframes[sub_idx],
                             );
                         }
-                        fec_hist.copy_within(0..3, 1);
-                        encode_fec_subframe(&i16_subframes[sub_idx], &mut fec_hist[0]);
-                        fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
-                        packet_fec[sub_idx] = fec_hist[0];
 
                         let entry_start = primary_cursor;
                         if dynamic_codec_mode == CodecMode::CompressedLowDelay {
+                            fec_hist.copy_within(0..3, 1);
+                            encode_fec_subframe(&i16_subframes[sub_idx], &mut fec_hist[0]);
+                            fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
+                            packet_fec[sub_idx] = fec_hist[0];
+
                             let enc_len = encode_vbr_subframe(
                                 &i16_subframes[sub_idx],
                                 tx_bitrate_kbps,
@@ -5010,6 +5306,22 @@ impl HostEngine {
                             primary_bundle[primary_cursor..primary_cursor + enc_len]
                                 .copy_from_slice(&enc_24[..enc_len]);
                             primary_cursor += enc_len;
+
+                            if lossless_active {
+                                lpc_red_hist.copy_within(0..3, 1);
+                                lpc_red_hist_lens.copy_within(0..3, 1);
+                                let red_len = encode_lossless_side_fec(
+                                    &i16_subframes[sub_idx],
+                                    None,
+                                    LPC_RED_SLOT_BUDGET_BYTES,
+                                    &mut lpc_red_hist[0],
+                                );
+                                lpc_red_hist_lens[0] = red_len;
+                                lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
+                                packet_lpc_red[sub_idx][..red_len]
+                                    .copy_from_slice(&lpc_red_hist[0][..red_len]);
+                                packet_lpc_red_lens[sub_idx] = red_len;
+                            }
                         } else {
                             // Tier 0 of Smart Auto is lossless; keep Opus primed
                             // only during the 15 s cooldown after active Opus use.
@@ -5032,6 +5344,22 @@ impl HostEngine {
                             primary_bundle[primary_cursor..primary_cursor + enc_len]
                                 .copy_from_slice(&enc_primary[..enc_len]);
                             primary_cursor += enc_len;
+
+                            if lossless_active {
+                                lpc_red_hist.copy_within(0..3, 1);
+                                lpc_red_hist_lens.copy_within(0..3, 1);
+                                let red_len = encode_lossless_side_fec(
+                                    &i16_subframes[sub_idx],
+                                    Some(&enc_primary[..enc_len]),
+                                    LPC_RED_SLOT_BUDGET_BYTES,
+                                    &mut lpc_red_hist[0],
+                                );
+                                lpc_red_hist_lens[0] = red_len;
+                                lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
+                                packet_lpc_red[sub_idx][..red_len]
+                                    .copy_from_slice(&lpc_red_hist[0][..red_len]);
+                                packet_lpc_red_lens[sub_idx] = red_len;
+                            }
                         }
                         subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                     }
@@ -5107,6 +5435,7 @@ impl HostEngine {
                 opus_encoder = None;
                 opus_last_active_at = None;
                 fec_hist_len = 0;
+                lpc_red_hist_len = 0;
                 let heartbeat_now = Instant::now();
                 // Force an immediate SilenceHeartbeat on DTX entry plus one
                 // confirmation heartbeat on the next tick so a single dropped
@@ -5215,7 +5544,7 @@ impl HostEngine {
                 // fast Lossless->Opus collapse suppressed opportunistic pair_fec.
                 // Disable 4-frame pair_fec for 24-bit PCM so bundles stay under
                 // 1380 B whenever possible.
-                let pair_fec = dynamic_codec_mode != CodecMode::OpusRld
+                let pair_fec = dynamic_codec_mode == CodecMode::CompressedLowDelay
                     && !use_pcm24
                     && !probe_gate.should_suppress_pair_fec()
                     && (subframes_per_pkt == 4
@@ -5225,14 +5554,33 @@ impl HostEngine {
                                 active_key.is_some(),
                                 ADPCM_FEC_BYTES * 4,
                             )));
-                // Non-Opus modes keep the existing ADPCM FEC packing exactly
-                // as before. OpusRld on Wi-Fi substitutes the exact prior Opus
-                // packets ([P-1] in fec_n1, [P-2] in fec_n2); OpusRld on a pure
-                // USB session leaves both slots empty.
+                // OpusRld on Wi-Fi attaches exact prior Opus packets (`TAG_OPUS_RED`
+                // with u16 lengths); StudioLosslessLpc attaches stateless Hybrid
+                // Exact-LPC / 9-bit LPC-RED (`TAG_LPC_RED`); VBR fallback retains
+                // ADPCM FEC; OpusRld on pure USB leaves both slots empty.
                 let (full_n1, full_n2): (&[u8], &[u8]) = if opus_red_active {
-                    let (red_d1, red_d2) =
-                        opus_red_strides_for_loss(loss_governor.value, subframes_per_pkt);
+                    let (red_d1, red_d2) = opus_red_strides_for_link_with_bt(
+                        loss_governor.value,
+                        subframes_per_pkt,
+                        telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed),
+                        telemetry
+                            .max_client_owd_gradient_ms_x10
+                            .load(Ordering::Relaxed),
+                        bt_active,
+                    );
                     opus_red.fec_slices_with_strides(red_d1, red_d2)
+                } else if dynamic_codec_mode == CodecMode::StudioLosslessLpc {
+                    let n1 = if prev_lpc_len >= 1 {
+                        &prev_lpc_hist[0][..prev_lpc_lens[0]]
+                    } else {
+                        &[]
+                    };
+                    let n2 = if prev_lpc_len >= 2 {
+                        &prev_lpc_hist[1][..prev_lpc_lens[1]]
+                    } else {
+                        &[]
+                    };
+                    (n1, n2)
                 } else if suppress_adpcm_fec {
                     (&[], &[])
                 } else {
@@ -5245,12 +5593,25 @@ impl HostEngine {
                     );
                     (&fec_pair_1[..n1_len], &fec_pair_2[..n2_len])
                 };
-                match plan_datagram_with_fec(
+                let mut plan = plan_datagram_with_fec(
                     primary_cursor,
                     active_key.is_some(),
                     full_n1.len(),
                     full_n2.len(),
-                ) {
+                );
+                // A single native 5 ms / 10 ms Opus frame cannot be split across
+                // subframes; if primary + RED ever exceeded MTU, drop RED while
+                // strictly enforcing `<= MAX_SAFE_UDP_PAYLOAD`.
+                if dynamic_codec_mode == CodecMode::OpusRld
+                    && opus_entry_count == 1
+                    && plan == DatagramPlan::SplitPerSubframe
+                {
+                    plan = DatagramPlan::Single {
+                        n1: false,
+                        n2: false,
+                    };
+                }
+                match plan {
                     DatagramPlan::Single { n1, n2 } => {
                         let f1_slice = if n1 { full_n1 } else { &[] };
                         let f2_slice = if n2 { full_n2 } else { &[] };
@@ -5280,10 +5641,10 @@ impl HostEngine {
                         );
                     }
                     DatagramPlan::SplitPerSubframe => {
-                        // Two incompressible 24-bit subframes can exceed the
-                        // MTU even with both FEC frames removed. Keep the
-                        // audio by sending one subframe per datagram, with the
-                        // FEC history re-based to each new packet sequence.
+                        // Two incompressible 24-bit or 16-bit subframes can exceed
+                        // the MTU with FEC attached. Keep the audio by sending one
+                        // subframe per datagram, with the FEC history re-based to
+                        // each new packet sequence and bounded to <= 1380 B.
                         for (split_idx, &(start, end)) in
                             subframe_ranges.iter().take(subframes_per_pkt).enumerate()
                         {
@@ -5295,30 +5656,60 @@ impl HostEngine {
                             // 3550 jitter; stamp the actual send wall clock.
                             split_hdr.tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
 
-                            let fec = split_packet_fec(
-                                split_idx,
-                                send_n1,
-                                send_n2,
-                                &prev_hist[0],
-                                &prev_hist[1],
-                                &packet_fec,
-                            );
-                            let (n1, n2) = match plan_datagram(
+                            let (cand_n1, cand_n2): (&[u8], &[u8]) =
+                                if dynamic_codec_mode == CodecMode::StudioLosslessLpc {
+                                    let n1 = if split_idx == 0 {
+                                        if prev_lpc_len >= 1 {
+                                            &prev_lpc_hist[0][..prev_lpc_lens[0]]
+                                        } else {
+                                            &[]
+                                        }
+                                    } else {
+                                        &packet_lpc_red[split_idx - 1]
+                                            [..packet_lpc_red_lens[split_idx - 1]]
+                                    };
+                                    let n2 = if split_idx == 0 {
+                                        if prev_lpc_len >= 2 {
+                                            &prev_lpc_hist[1][..prev_lpc_lens[1]]
+                                        } else {
+                                            &[]
+                                        }
+                                    } else if split_idx == 1 {
+                                        if prev_lpc_len >= 1 {
+                                            &prev_lpc_hist[0][..prev_lpc_lens[0]]
+                                        } else {
+                                            &[]
+                                        }
+                                    } else {
+                                        &packet_lpc_red[split_idx - 2]
+                                            [..packet_lpc_red_lens[split_idx - 2]]
+                                    };
+                                    (n1, n2)
+                                } else {
+                                    let fec = split_packet_fec(
+                                        split_idx,
+                                        send_n1,
+                                        send_n2,
+                                        &prev_hist[0],
+                                        &prev_hist[1],
+                                        &packet_fec,
+                                    );
+                                    (
+                                        if fec.want_n1 { fec.n1 } else { &[] },
+                                        if fec.want_n2 { fec.n2 } else { &[] },
+                                    )
+                                };
+                            let (n1, n2) = match plan_datagram_with_fec(
                                 end - start,
                                 active_key.is_some(),
-                                fec.want_n1,
-                                fec.want_n2,
+                                cand_n1.len(),
+                                cand_n2.len(),
                             ) {
                                 DatagramPlan::Single { n1, n2 } => (n1, n2),
-                                DatagramPlan::SplitPerSubframe => {
-                                    // A single 24-bit subframe is at most
-                                    // 722 bytes and always fits.
-                                    debug_assert!(false, "single subframe exceeds safe MTU");
-                                    (false, false)
-                                }
+                                DatagramPlan::SplitPerSubframe => (false, false),
                             };
-                            let f1_slice = if n1 { fec.n1 } else { &[] };
-                            let f2_slice = if n2 { fec.n2 } else { &[] };
+                            let f1_slice = if n1 { cand_n1 } else { &[] };
+                            let f2_slice = if n2 { cand_n2 } else { &[] };
                             sent_any |= pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -5363,9 +5754,9 @@ impl HostEngine {
                 // The Opus payloads live in `primary_bundle`, each preceded by
                 // a 2-byte big-endian length. Rebuild exact slices from the
                 // recorded ranges (no allocation on the RT TX path).
-                let n = subframes_per_pkt.min(4);
+                let n = opus_entry_count.min(4);
                 let mut cur_opus_slices: [&[u8]; 4] = [&[]; 4];
-                let mut ranges_ok = true;
+                let mut ranges_ok = n > 0;
                 for sub_idx in 0..n {
                     let (start, end) = subframe_ranges[sub_idx];
                     if start + 2 <= end && end <= primary_cursor {
@@ -5484,14 +5875,15 @@ pub mod sim_internals {
     use std::time::{Duration, Instant};
 
     pub use audioshare_protocol::lpc_lossless::{
-        encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
-        encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES,
-        MAX_LOSSLESS_SUBFRAME_BYTES,
+        decode_lpc_red_to_f32, encode_fec_subframe, encode_lossless_pcm24_subframe,
+        encode_lossless_subframe, encode_lpc_red_subframe, encode_vbr_subframe, QualityProfile,
+        ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
+        TAG_LPC_RED,
     };
     pub use audioshare_protocol::opus_codec::{
-        pack_opus_red_blob, unpack_opus_red_blob, OpusRedHistory, OpusStreamEncoder,
-        OpusStreamEncoder as OpusRldEncoder, MAX_OPUS_PACKET_BYTES, MAX_OPUS_RED_BYTES,
-        MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
+        pack_opus_red_blob, unpack_opus_red_blob, OpusFrameSize, OpusRedHistory, OpusStreamEncoder,
+        OpusStreamEncoder as OpusRldEncoder, MAX_OPUS_NATIVE_FRAME_BYTES, MAX_OPUS_PACKET_BYTES,
+        MAX_OPUS_RED_BYTES, MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
     };
     pub use audioshare_protocol::sync_and_eq::NoiseShapedQuantizer;
     pub use audioshare_protocol::wire::CodecMode;
@@ -5770,6 +6162,25 @@ pub mod sim_internals {
         super::opus_red_strides_for_loss(worst_loss_permille, subframes_per_pkt)
     }
 
+    pub const BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE: u16 =
+        super::BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE;
+
+    pub fn opus_red_strides_for_link_with_bt(
+        worst_loss_permille: u16,
+        subframes_per_pkt: usize,
+        jitter_p95_us: u16,
+        owd_gradient_ms_x10: i16,
+        bt_active: bool,
+    ) -> (usize, usize) {
+        super::opus_red_strides_for_link_with_bt(
+            worst_loss_permille,
+            subframes_per_pkt,
+            jitter_p95_us,
+            owd_gradient_ms_x10,
+            bt_active,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn select_tx_profile(
@@ -6040,6 +6451,10 @@ mod tests {
                 is_usb: true,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 17,
                 client_volume: 100,
@@ -6056,6 +6471,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 145,
                 hardware_delay_ms: 30,
                 client_volume: 100,
@@ -6072,6 +6491,10 @@ mod tests {
                 is_usb: false,
                 muted: true,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 200,
                 hardware_delay_ms: 200,
                 client_volume: 100,
@@ -6283,12 +6706,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
             sock.send_to(&buf, dest).expect("send feedback");
@@ -6764,6 +7192,10 @@ mod tests {
                 is_usb: false,
                 muted,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -6984,6 +7416,10 @@ mod tests {
                 is_usb,
                 muted,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -7030,6 +7466,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -7714,12 +8154,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
             sock.send_to(&buf, dest).expect("send feedback");
@@ -8039,6 +8484,7 @@ mod tests {
             hardware_delay_ms: 0,
             feedback_seq: 1,
             auth_tag: [0u8; AEAD_TAG_LEN],
+            ..Default::default()
         }
         .encode_signed(None, &mut fb_buf);
 
@@ -8186,12 +8632,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(None, &mut buf);
             sock.send_to(&buf, dest).unwrap();
@@ -8301,6 +8752,10 @@ mod tests {
                 is_usb,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -8736,6 +9191,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -8791,5 +9250,256 @@ mod tests {
             ),
             (CodecMode::StudioLosslessLpc, 2, 510)
         );
+    }
+
+    #[test]
+    fn test_w1a_native_opus_5ms_10ms_and_u16_red_within_mtu() {
+        use audioshare_protocol::opus_codec::{
+            unpack_opus_red_blob, OpusStreamDecoder, OPUS_FRAME_10MS_STEREO_SAMPLES, TAG_OPUS_RED,
+        };
+        use audioshare_protocol::wire::ParsedPacket;
+
+        for (profile, expected_sf, expected_frames) in [
+            (QualityProfile::LowLatencyCompressed, 2u8, 240usize),
+            (QualityProfile::MaxStability24Ghz, 4u8, 480usize),
+        ] {
+            let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+            rx.set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("timeout");
+            let rx_addr = rx.local_addr().expect("rx addr");
+            let wifi_dummy = SocketAddr::from(([192, 0, 2, 1], 65530));
+            let config = HostConfig {
+                bind_port: 0,
+                use_test_tone: true,
+                subframes_per_packet: expected_sf,
+                enable_smart_dtx: false,
+            };
+            let mut engine =
+                HostEngine::start(config, vec![rx_addr, wifi_dummy]).expect("start host");
+            engine
+                .telemetry
+                .quality_profile
+                .store(profile as u8, Ordering::Relaxed);
+            engine.telemetry.prefer_opus.store(true, Ordering::Relaxed);
+
+            let mut decoder = OpusStreamDecoder::new().expect("decoder");
+            let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let mut pcm = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+            let mut saw_native = 0usize;
+            let mut saw_red = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(3);
+
+            while (saw_native < 4 || saw_red < 2) && Instant::now() < deadline {
+                let Ok(len) = rx.recv(&mut buf) else {
+                    continue;
+                };
+                assert!(len <= MAX_SAFE_UDP_PAYLOAD, "MTU exceeded: {len}");
+                let Ok(parsed) = ParsedPacket::parse_and_decrypt(&mut buf[..len], None) else {
+                    continue;
+                };
+                if parsed.header.mode != CodecMode::OpusRld
+                    || parsed.header.subframe_count != expected_sf
+                {
+                    continue;
+                }
+                let p = parsed.primary_payload;
+                assert!(p.len() >= 4, "primary too short");
+                let entry_len = u16::from_be_bytes([p[0], p[1]]) as usize;
+                assert_eq!(
+                    2 + entry_len,
+                    p.len(),
+                    "native {expected_sf}-sf Opus must emit 1 length-prefixed frame"
+                );
+                let decoded_frames = decoder
+                    .decode_frame(&p[2..2 + entry_len], &mut pcm)
+                    .expect("decode native Opus frame");
+                assert_eq!(decoded_frames, expected_frames);
+                saw_native += 1;
+
+                if !parsed.fec_n1_payload.is_empty() {
+                    assert_eq!(parsed.fec_n1_payload[0], TAG_OPUS_RED);
+                    let mut entries = 0usize;
+                    assert!(unpack_opus_red_blob(parsed.fec_n1_payload, |_, raw| {
+                        assert!(!raw.is_empty());
+                        entries += 1;
+                    }));
+                    assert_eq!(entries, 1);
+                    saw_red += 1;
+                }
+            }
+            engine.stop();
+            assert!(saw_native >= 4, "expected >=4 native sf={expected_sf} packets");
+            assert!(saw_red >= 2, "expected >=2 u16 RED blobs for sf={expected_sf}");
+        }
+    }
+
+    #[test]
+    fn test_w1a_lossless_side_fec_uses_stateless_lpc_red() {
+        use audioshare_protocol::lpc_lossless::{decode_lpc_red_to_f32, TAG_LPC_RED};
+        use audioshare_protocol::wire::ParsedPacket;
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let rx_addr = rx.local_addr().expect("rx addr");
+        let config = HostConfig {
+            bind_port: 0,
+            use_test_tone: true,
+            subframes_per_packet: 2,
+            enable_smart_dtx: false,
+        };
+        let mut engine = HostEngine::start(config, vec![rx_addr]).expect("start host");
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut saw_lpc_red = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while saw_lpc_red < 3 && Instant::now() < deadline {
+            let Ok(len) = rx.recv(&mut buf) else {
+                continue;
+            };
+            assert!(len <= MAX_SAFE_UDP_PAYLOAD, "MTU exceeded: {len}");
+            let Ok(parsed) = ParsedPacket::parse_and_decrypt(&mut buf[..len], None) else {
+                continue;
+            };
+            if parsed.header.mode != CodecMode::StudioLosslessLpc {
+                continue;
+            }
+            if !parsed.fec_n1_payload.is_empty() {
+                assert_eq!(
+                    parsed.fec_n1_payload[0], TAG_LPC_RED,
+                    "lossless side-FEC must emit TAG_LPC_RED"
+                );
+                assert!(
+                    decode_lpc_red_to_f32(parsed.fec_n1_payload, &mut out_f32),
+                    "LPC-RED fec_n1 must decode cleanly"
+                );
+                saw_lpc_red += 1;
+            }
+        }
+        engine.stop();
+        assert!(saw_lpc_red >= 3, "expected >=3 lossless LPC-RED packets");
+    }
+
+    #[test]
+    fn test_w1a_asulctr3_rich_feedback_and_legacy_v2_mismatch_counter() {
+        use audioshare_protocol::wire::{
+            ClientFeedbackPacket, CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC_V2,
+            WIRE_MAGIC_V2,
+        };
+
+        // Pure helper checks: true_loss + late_drop drive effective loss without
+        // mid-ramp delay_pressure from jitter/OWD.
+        assert_eq!(effective_client_loss_permille(20, 0, 0), 20);
+        assert_eq!(effective_client_loss_permille(20, 40, 25), 65);
+        assert_eq!(opus_red_strides_for_link(10, 2, 40_000, 200), (1, 2));
+        assert_eq!(opus_red_strides_for_link(10, 4, 30_000, 0), (1, 3));
+        assert_eq!(opus_red_strides_for_link(10, 4, 0, 120), (1, 3));
+        // BT 2.4 GHz coex on 10 ms framing widens RED to (1, 3) even at low loss.
+        assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, true), (1, 3));
+        assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, false), (1, 2));
+        // SmartAuto on Wi-Fi + BT switches to 10 ms (sf=4) when loss >= 2.0%.
+        assert_eq!(
+            select_tx_profile(QualityProfile::SmartAuto, 2, 256, 20, false, true, true, false),
+            (CodecMode::CompressedLowDelay, 4, 224)
+        );
+
+        // Bind a free port for live HostEngine test.
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("probe");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let config = HostConfig {
+            bind_port: port,
+            use_test_tone: true,
+            subframes_per_packet: 2,
+            enable_smart_dtx: false,
+        };
+        let mut engine = HostEngine::start(config, vec![]).expect("start host");
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let client = UdpSocket::bind("127.0.0.1:0").expect("client");
+
+        // 1. Send legacy ASULCTR2 feedback (36 B) and legacy 0xA4 packet (16 B).
+        assert!(!engine.has_legacy_v2_mismatch());
+        let mut v2_fb = [0u8; 36];
+        v2_fb[0..8].copy_from_slice(CONTROL_FEEDBACK_MAGIC_V2);
+        client.send_to(&v2_fb, dest).expect("send v2 fb");
+
+        let mut v2_pkt = [0u8; 16];
+        v2_pkt[0] = WIRE_MAGIC_V2;
+        let crc = v2_pkt[..14].iter().fold(0xFFFFu16, |mut acc, &b| {
+            acc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                acc = if (acc & 0x8000) != 0 { (acc << 1) ^ 0x1021 } else { acc << 1 };
+            }
+            acc
+        });
+        v2_pkt[14..16].copy_from_slice(&crc.to_be_bytes());
+        client.send_to(&v2_pkt, dest).expect("send v2 pkt");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.legacy_v2_mismatch_count() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.has_legacy_v2_mismatch());
+        assert_eq!(engine.legacy_v2_mismatch_count(), 2);
+
+        // 2. Send ASULCTR3 rich feedback and verify telemetry gauges update.
+        let fb = ClientFeedbackPacket {
+            fec_rate_permille: 30,
+            true_loss_permille: 18,
+            late_drop_permille: 12,
+            jitter_p95_us: 14_500,
+            owd_gradient_ms_x10: 45,
+            feedback_seq: 1,
+            ..Default::default()
+        };
+        let mut fb_buf = [0u8; CONTROL_FEEDBACK_LEN];
+        fb.encode(&mut fb_buf);
+        client.send_to(&fb_buf, dest).expect("send v3 fb");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed) != 14_500
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_true_loss_permille
+                .load(Ordering::Relaxed),
+            18
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_late_drop_permille
+                .load(Ordering::Relaxed),
+            12
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_jitter_p95_us
+                .load(Ordering::Relaxed),
+            14_500
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_owd_gradient_ms_x10
+                .load(Ordering::Relaxed),
+            45
+        );
+
+        engine.clear_legacy_v2_mismatch();
+        assert!(!engine.has_legacy_v2_mismatch());
+        engine.stop();
     }
 }

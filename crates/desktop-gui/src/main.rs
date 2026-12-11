@@ -481,6 +481,41 @@ fn format_host_rejected_handshake_banner(rejected: u64, pin_enabled: bool) -> Op
     }
 }
 
+/// Plain-English host banner when a legacy v1.0.1 (`0xA4` / `ASULCTR2`) client
+/// attempts to connect to this wire v3 (`0xA5` / `ASULCTR3`) host.
+fn format_legacy_v2_mismatch_banner(mismatch_count: u64) -> Option<String> {
+    if mismatch_count == 0 {
+        return None;
+    }
+    if mismatch_count == 1 {
+        Some(
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+                .to_string(),
+        )
+    } else {
+        Some(format!(
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5). ({mismatch_count} packets blocked)"
+        ))
+    }
+}
+
+/// Compact `ASULCTR3` rich client telemetry summary for Connected Receivers
+/// and Latency Debug rows.
+fn format_client_v3_telemetry(
+    true_loss_permille: u16,
+    late_drop_permille: u16,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+) -> String {
+    format!(
+        "True Loss {:.1}% • Late Drop {:.1}% • Jitter p95 {:.1} ms • OWD {:+.1} ms",
+        f32::from(true_loss_permille) / 10.0,
+        f32::from(late_drop_permille) / 10.0,
+        f32::from(jitter_p95_us) / 1000.0,
+        f32::from(owd_gradient_ms_x10) / 10.0,
+    )
+}
+
 /// Plain-English banner for UDP 65532 Phone Mic PIN/auth mismatches.
 fn format_phone_mic_auth_banner(auth_fails: u64, pin_enabled: bool) -> Option<String> {
     if auth_fails == 0 {
@@ -2458,10 +2493,14 @@ impl AudioShareApp {
                                 summary.push_str(&host.telemetry.diagnostics_summary());
                                 for c in host.connected_clients() {
                                     summary.push_str(&format!(
-                                        "\nPeer    : {} usb={} loss={:.1}% bt={}ms hw={}ms gaming={} muted={}",
+                                        "\nPeer    : {} usb={} loss={:.1}% true_loss={:.1}% late_drop={:.1}% jitter_p95={}us owd_grad={:+.1}ms bt={}ms hw={}ms gaming={} muted={}",
                                         c.addr,
                                         c.is_usb,
                                         c.fec_rate_permille as f32 / 10.0,
+                                        f32::from(c.true_loss_permille) / 10.0,
+                                        f32::from(c.late_drop_permille) / 10.0,
+                                        c.jitter_p95_us,
+                                        f32::from(c.owd_gradient_ms_x10) / 10.0,
                                         c.bluetooth_delay_ms,
                                         c.hardware_delay_ms,
                                         c.gaming_lock,
@@ -2532,6 +2571,19 @@ impl AudioShareApp {
             self.vu_peak_hold = vu_pct as f32;
         } else {
             self.vu_peak_hold = (self.vu_peak_hold - 30.0 * dt).max(0.0);
+        }
+
+        if let Some(ref host) = self.host_engine {
+            if host.has_legacy_v2_mismatch() {
+                if let Some(banner) =
+                    format_legacy_v2_mismatch_banner(host.legacy_v2_mismatch_count())
+                {
+                    if uw::dismissible_warning_banner(ui, dark, &banner) {
+                        host.clear_legacy_v2_mismatch();
+                    }
+                    ui.add_space(8.0);
+                }
+            }
         }
 
         // =========================================================================
@@ -2723,15 +2775,23 @@ impl AudioShareApp {
                 }
             }
 
-            let rejected = self
+            let (rejected, v2_mismatch) = self
                 .host_engine
                 .as_ref()
-                .map(|h| h.telemetry.rejected_handshakes.load(Ordering::Relaxed))
-                .unwrap_or(0);
+                .map(|h| {
+                    (
+                        h.telemetry.rejected_handshakes.load(Ordering::Relaxed),
+                        h.legacy_v2_mismatch_count(),
+                    )
+                })
+                .unwrap_or((0, 0));
             let pin_active = self.enable_pin_encryption && !self.pairing_pin.trim().is_empty();
-            if let Some(rej_banner) = format_host_rejected_handshake_banner(rejected, pin_active) {
-                ui.add_space(2.0);
-                uw::status_pill(ui, &rej_banner, p.warn_bg, p.warn_fg);
+            if v2_mismatch == 0 || rejected > v2_mismatch {
+                if let Some(rej_banner) = format_host_rejected_handshake_banner(rejected, pin_active)
+                {
+                    ui.add_space(2.0);
+                    uw::status_pill(ui, &rej_banner, p.warn_bg, p.warn_fg);
+                }
             }
         });
 
@@ -2806,6 +2866,12 @@ impl AudioShareApp {
                         .size(13.5)
                         .strong(),
                 );
+                let (wire_bg, wire_fg) = if is_running {
+                    (p.ok_bg, p.ok_fg)
+                } else {
+                    (p.inner_fill, p.muted_text)
+                };
+                uw::status_pill(ui, "wire v3 (0xA5)", wire_bg, wire_fg);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Pair New Phone (QR)").clicked() {
                         self.refresh_interfaces_preserving_qr();
@@ -2831,9 +2897,14 @@ impl AudioShareApp {
                             // Link-health dot: green (<1% loss), amber (1-5%), red (>5%).
                             let (dot_rect, _) =
                                 ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            let health_col = if client.fec_rate_permille < 10 {
+                            let eff_loss = client.fec_rate_permille.max(
+                                client
+                                    .true_loss_permille
+                                    .saturating_add(client.late_drop_permille),
+                            );
+                            let health_col = if eff_loss < 10 {
                                 egui::Color32::from_rgb(16, 185, 129)
-                            } else if client.fec_rate_permille < 50 {
+                            } else if eff_loss < 50 {
                                 egui::Color32::from_rgb(245, 158, 11)
                             } else {
                                 egui::Color32::from_rgb(239, 68, 68)
@@ -2862,6 +2933,20 @@ impl AudioShareApp {
                                     host.set_client_muted(client.addr, !client.muted);
                                 }
                             });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            ui.label(
+                                egui::RichText::new(format_client_v3_telemetry(
+                                    client.true_loss_permille,
+                                    client.late_drop_permille,
+                                    client.jitter_p95_us,
+                                    client.owd_gradient_ms_x10,
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.muted_text),
+                            );
                         });
                     });
                 }
@@ -3826,11 +3911,14 @@ impl AudioShareApp {
         if let Some(ref host) = self.host_engine {
             any_engine = true;
             uw::studio_card(ui, dark, |ui| {
-                ui.label(
-                    egui::RichText::new("Host Pipeline: Capture -> Wire")
-                        .size(14.5)
-                        .strong(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Host Pipeline: Capture -> Wire")
+                            .size(14.5)
+                            .strong(),
+                    );
+                    uw::status_pill(ui, "wire v3 (0xA5)", p.ok_bg, p.ok_fg);
+                });
                 ui.separator();
 
                 let pacing_ms =
@@ -3857,6 +3945,22 @@ impl AudioShareApp {
                     .manual_group_sync_trim_ms
                     .load(Ordering::Relaxed);
                 let rebinds = host.telemetry.hotplug_rebinds.load(Ordering::Relaxed);
+                let max_true_loss = host
+                    .telemetry
+                    .max_client_true_loss_permille
+                    .load(Ordering::Relaxed);
+                let max_late_drop = host
+                    .telemetry
+                    .max_client_late_drop_permille
+                    .load(Ordering::Relaxed);
+                let max_jitter_p95 = host
+                    .telemetry
+                    .max_client_jitter_p95_us
+                    .load(Ordering::Relaxed);
+                let max_owd_grad = host
+                    .telemetry
+                    .max_client_owd_gradient_ms_x10
+                    .load(Ordering::Relaxed);
 
                 ui.columns(3, |cols| {
                     uw::metric_tile(
@@ -3909,6 +4013,33 @@ impl AudioShareApp {
                     );
                 });
 
+                ui.columns(4, |cols| {
+                    uw::metric_tile(
+                        &mut cols[0],
+                        dark,
+                        "True Loss (Max)",
+                        &format!("{:.1}%", f32::from(max_true_loss) / 10.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[1],
+                        dark,
+                        "Late Drop (Max)",
+                        &format!("{:.1}%", f32::from(max_late_drop) / 10.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[2],
+                        dark,
+                        "Jitter p95 (Max)",
+                        &format!("{:.1} ms", f32::from(max_jitter_p95) / 1000.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[3],
+                        dark,
+                        "OWD Gradient",
+                        &format!("{:+.1} ms", f32::from(max_owd_grad) / 10.0),
+                    );
+                });
+
                 if clients.is_empty() {
                     ui.label("No clients connected.");
                 } else {
@@ -3925,6 +4056,20 @@ impl AudioShareApp {
                             c.client_volume,
                             if c.muted { " | MUTED" } else { "" }
                         ));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "    ASULCTR3: {}",
+                                format_client_v3_telemetry(
+                                    c.true_loss_permille,
+                                    c.late_drop_permille,
+                                    c.jitter_p95_us,
+                                    c.owd_gradient_ms_x10,
+                                )
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.muted_text),
+                        );
                     }
                 }
             });
@@ -4636,5 +4781,29 @@ pairing_pin=482910
         let client_hw = format_client_hardware_delay_banner(0, 85).unwrap();
         assert!(client_hw.contains("Dolby"));
         assert!(client_hw.contains("not Wi-Fi lag"));
+    }
+
+    #[test]
+    fn test_legacy_v2_mismatch_banner_and_asulctr3_telemetry_formatting() {
+        assert_eq!(format_legacy_v2_mismatch_banner(0), None);
+        let single = format_legacy_v2_mismatch_banner(1).expect("count=1 must show banner");
+        assert_eq!(
+            single,
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+        );
+        let multi = format_legacy_v2_mismatch_banner(5).expect("count=5 must show banner");
+        assert!(multi.contains(
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+        ));
+        assert!(multi.contains("5 packets blocked"));
+
+        assert_eq!(
+            format_client_v3_telemetry(18, 12, 14_500, 45),
+            "True Loss 1.8% • Late Drop 1.2% • Jitter p95 14.5 ms • OWD +4.5 ms"
+        );
+        assert_eq!(
+            format_client_v3_telemetry(0, 0, 0, -12),
+            "True Loss 0.0% • Late Drop 0.0% • Jitter p95 0.0 ms • OWD -1.2 ms"
+        );
     }
 }

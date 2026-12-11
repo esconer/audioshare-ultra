@@ -12,34 +12,14 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.ui.AudioShareStudioTheme
 import com.audioshare.ultra.ui.HostPinStore
 import com.audioshare.ultra.ui.MainScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-
-private val StudioDarkColors = darkColorScheme(
-    primary = Color(0xFF4F8BFF),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF2563EB),
-    onPrimaryContainer = Color(0xFFFFFFFF),
-    secondary = Color(0xFF38BDF8),
-    secondaryContainer = Color(0xFF16253E),
-    onSecondaryContainer = Color(0xFFE0F2FE),
-    tertiary = Color(0xFF34D399),
-    background = Color(0xFF070A10),
-    onBackground = Color(0xFFF4F7FB),
-    surface = Color(0xFF0E1420),
-    onSurface = Color(0xFFF4F7FB),
-    surfaceVariant = Color(0xFF151D2E),
-    onSurfaceVariant = Color(0xFF8B9AB5),
-    error = Color(0xFFF87171)
-)
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -109,8 +89,11 @@ class MainActivity : ComponentActivity() {
             handleConnectIntent(intent)
         }
 
+        val initialMaterialYou = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            .getBoolean("material_you_enabled", false)
+
         setContent {
-            MaterialTheme(colorScheme = StudioDarkColors) {
+            AudioShareStudioTheme(useMaterialYou = initialMaterialYou) {
                 MainScreen()
             }
         }
@@ -165,22 +148,13 @@ class MainActivity : ComponentActivity() {
                     scannedHost.matches(Regex("^[0-9a-fA-F.:\\[\\]]+$"))
                 ) {
                     val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-                    // Desktop `build_qr_connect_uri` and Android `PartyQrDialog`
-                    // omit `&pin=` when PIN encryption is OFF. Clear any stale
-                    // saved PIN for that host when `pin` is omitted so scanning
-                    // an unencrypted QR code never fails with a stale old PIN.
                     val effectivePin = (uri.getQueryParameter("pin") ?: "").trim()
 
                     prefs.edit().putString("last_host_addr", scannedHost).apply()
                     HostPinStore.savePin(prefs, scannedHost, effectivePin)
 
-                    // Store in a StateFlow so MainScreen consumes it once composed,
-                    // avoiding the cold-start race where an ephemeral broadcast fires
-                    // before setContent { MainScreen() } registers its receiver.
                     _pendingDeepLink.value = scannedHost to effectivePin
 
-                    // On Android 17+, defer LAN service start to MainScreen's
-                    // ACCESS_LOCAL_NETWORK permission flow; loopback (127.0.0.1) still connects directly.
                     if (!isLoopbackAddress(scannedHost) && !hasLocalNetworkPermission(this)) {
                         return
                     }

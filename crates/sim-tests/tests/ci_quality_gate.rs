@@ -534,7 +534,7 @@ fn gate_hotpath_cpu_budgets() {
     let resamp_ns = t0.elapsed().as_nanos() as f64 / (iters_resamp as f64);
 
     // 2. WireHeader::compute_crc16
-    let hdr_bytes = [0xA5u8; 14];
+    let hdr_bytes = [0xA5u8; 16];
     let iters_crc: u32 = 500_000;
     let t1 = Instant::now();
     let mut crc_acc = 0u16;

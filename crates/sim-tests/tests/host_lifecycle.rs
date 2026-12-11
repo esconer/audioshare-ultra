@@ -36,6 +36,7 @@ fn send_feedback(sock: &UdpSocket, dest: SocketAddr, key: &SessionKey, seq: u32)
         hardware_delay_ms: 0,
         feedback_seq: seq,
         auth_tag: [0u8; AEAD_TAG_LEN],
+        ..Default::default()
     };
     let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
     packet.encode_signed(Some(key), &mut buf);

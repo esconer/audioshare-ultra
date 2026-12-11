@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
 
 @Immutable
 data class DiscoveredHostItem(
@@ -19,13 +20,12 @@ data class DiscoveredHostItem(
 )
 
 /**
- * Immutable, Compose-friendly view of the 25-slot JNI telemetry array.
+ * Immutable, Compose-friendly view of the 25-slot JNI telemetry array plus
+ * v1.1 extended hooks (`stereoVuLeft`, `stereoVuRight`, `wireProtocolMismatch`).
  *
- * Every slot is a primitive `Long`, so [TelemetrySnapshot] is safe to pass into
+ * Every slot is a primitive, so [TelemetrySnapshot] is safe to pass into
  * leaf composables: a 16 Hz telemetry tick only re-executes the leaves that
- * actually read the snapshot, not the whole screen. The index-based accessors
- * mirror the native `stats[]` contract used by the JNI layer and keep the
- * existing UI formulas readable.
+ * actually read the snapshot, not the whole screen.
  */
 @Immutable
 data class TelemetrySnapshot(
@@ -53,7 +53,11 @@ data class TelemetrySnapshot(
     val codecLookaheadTenthsMs: Long = 0L,
     val partyPacked: Long = 0L,
     val partySyncMs: Long = 0L,
-    val vuPeak: Long = 0L
+    val vuPeak: Long = 0L,
+    // v1.1 hooks (gracefully default to vuPeak / false until Wave 1B extends the JNI array)
+    val stereoVuLeft: Long = vuPeak,
+    val stereoVuRight: Long = vuPeak,
+    val wireProtocolMismatch: Boolean = false
 ) {
     operator fun get(index: Int): Long = when (index) {
         0 -> rxPackets
@@ -81,46 +85,58 @@ data class TelemetrySnapshot(
         22 -> partyPacked
         23 -> partySyncMs
         24 -> vuPeak
+        25 -> stereoVuLeft
+        26 -> stereoVuRight
+        27 -> if (wireProtocolMismatch) 1L else 0L
         else -> 0L
     }
 
     /** Drop-in replacement for the old `LongArray.getOrElse(i) { default }` reads. */
     fun getOrElse(index: Int, defaultValue: () -> Long): Long =
-        if (index in 0..24) get(index) else defaultValue()
+        if (index in 0..27) get(index) else defaultValue()
 
     companion object {
-        fun fromRaw(raw: LongArray): TelemetrySnapshot = TelemetrySnapshot(
-            rxPackets = raw.getOrElse(0) { 0L },
-            losslessFrames = raw.getOrElse(1) { 0L },
-            fecHealed = raw.getOrElse(2) { 0L },
-            wsolaPlc = raw.getOrElse(3) { 0L },
-            clockDriftPpm = raw.getOrElse(4) { 0L },
-            authErrors = raw.getOrElse(5) { 0L },
-            hostSilenceSec = raw.getOrElse(6) { 0L },
-            dtxSilent = raw.getOrElse(7) { 0L },
-            hostVolumePct = raw.getOrElse(8) { 0L },
-            groupDelayMs = raw.getOrElse(9) { 0L },
-            dacMs = raw.getOrElse(10) { 0L },
-            packetizationUs = raw.getOrElse(11) { 0L },
-            jitterUs = raw.getOrElse(12) { 0L },
-            adaptiveUs = raw.getOrElse(13) { 0L },
-            targetFifoUs = raw.getOrElse(14) { 0L },
-            bufferedUs = raw.getOrElse(15) { 0L },
-            groupSyncUs = raw.getOrElse(16) { 0L },
-            btMs = raw.getOrElse(17) { 0L },
-            prebufferReady = raw.getOrElse(18) { 0L },
-            codecMode = raw.getOrElse(19) { 0L },
-            estimatedLatencyTenthsMs = raw.getOrElse(20) { 0L },
-            codecLookaheadTenthsMs = raw.getOrElse(21) { 0L },
-            partyPacked = raw.getOrElse(22) { 0L },
-            partySyncMs = raw.getOrElse(23) { 0L },
-            vuPeak = raw.getOrElse(24) { 0L }
-        )
+        fun fromRaw(raw: LongArray): TelemetrySnapshot {
+            val peak = raw.getOrElse(24) { 0L }
+            val vuL = if (raw.size > 25) raw[25] else peak
+            val vuR = if (raw.size > 26) raw[26] else peak
+            val mismatch = if (raw.size > 27) raw[27] != 0L else false
+            return TelemetrySnapshot(
+                rxPackets = raw.getOrElse(0) { 0L },
+                losslessFrames = raw.getOrElse(1) { 0L },
+                fecHealed = raw.getOrElse(2) { 0L },
+                wsolaPlc = raw.getOrElse(3) { 0L },
+                clockDriftPpm = raw.getOrElse(4) { 0L },
+                authErrors = raw.getOrElse(5) { 0L },
+                hostSilenceSec = raw.getOrElse(6) { 0L },
+                dtxSilent = raw.getOrElse(7) { 0L },
+                hostVolumePct = raw.getOrElse(8) { 0L },
+                groupDelayMs = raw.getOrElse(9) { 0L },
+                dacMs = raw.getOrElse(10) { 0L },
+                packetizationUs = raw.getOrElse(11) { 0L },
+                jitterUs = raw.getOrElse(12) { 0L },
+                adaptiveUs = raw.getOrElse(13) { 0L },
+                targetFifoUs = raw.getOrElse(14) { 0L },
+                bufferedUs = raw.getOrElse(15) { 0L },
+                groupSyncUs = raw.getOrElse(16) { 0L },
+                btMs = raw.getOrElse(17) { 0L },
+                prebufferReady = raw.getOrElse(18) { 0L },
+                codecMode = raw.getOrElse(19) { 0L },
+                estimatedLatencyTenthsMs = raw.getOrElse(20) { 0L },
+                codecLookaheadTenthsMs = raw.getOrElse(21) { 0L },
+                partyPacked = raw.getOrElse(22) { 0L },
+                partySyncMs = raw.getOrElse(23) { 0L },
+                vuPeak = peak,
+                stereoVuLeft = vuL,
+                stereoVuRight = vuR,
+                wireProtocolMismatch = mismatch
+            )
+        }
     }
 }
 
 data class AudioShareUiState(
-    val selectedTab: Int = 0,
+    val selectedTab: Int = 0, // 0 = Listen, 1 = Broadcast (in Live Stage)
     val hostAddress: String = "192.168.42.129:65530",
     val pinCode: String = "",
     val isConnected: Boolean = false,
@@ -137,6 +153,7 @@ data class AudioShareUiState(
     val dolbyEffects: Boolean = false,
     val latencyDebug: Boolean = false,
     val channelRole: Int = 0,
+    val acousticGroupDelayMs: Int = 0,
     val qualityMode: Int = 0,
     val compressedBitrateKbps: Int = 256,
     val btDelayOverrideMs: Int = 0,
@@ -145,20 +162,17 @@ data class AudioShareUiState(
     val partyCodecProfile: Int = 0,
     val partyBitrateKbps: Int = 256,
     val partyCapturePackages: Set<String> = emptySet(),
-    val showManualConnect: Boolean = false,
-    val showTelemetryDrawer: Boolean = false,
-    val showEqDrawer: Boolean = false,
-    val showCodecDrawer: Boolean = false,
+    val useMaterialYou: Boolean = false,
+    val showLiveStageOverride: Boolean = false,
+    val wireProtocolMismatch: Boolean = false,
+    val savedWolHosts: List<WolHostEntry> = emptyList(),
     val discoveredHosts: List<DiscoveredHostItem> = emptyList(),
     val btEarbudsDetected: Boolean = false,
-    // One-shot gesture guards that used to be Compose-local; keeping them in
-    // the ViewModel means a permission dialog surviving rotation no longer
-    // silently drops the pending action.
     val pendingInternalAudioCast: Boolean = false,
     val partySilenceWarning: Boolean = false
 )
 
-/** Rotation-safe state holder for the Compose UI. */
+/** Rotation-safe state holder for the modular Compose UI. */
 class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
 
@@ -167,6 +181,10 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _telemetry = MutableStateFlow(TelemetrySnapshot())
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
+
+    private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
+    val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
+    private var tickCounter = 0
 
     private fun loadInitial(): AudioShareUiState {
         val savedBitrate = prefs.getInt("target_bitrate_kbps", 256).let {
@@ -197,8 +215,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             gamingLock = prefs.getBoolean("gaming_lock", false),
             dolbyEffects = prefs.getBoolean("dolby_fx", false),
             latencyDebug = hud,
-            showTelemetryDrawer = hud,
             channelRole = prefs.getInt("channel_role", 0),
+            acousticGroupDelayMs = prefs.getInt("acoustic_group_delay_ms", 0).coerceIn(0, 150),
             qualityMode = prefs.getInt("quality_mode", 0),
             compressedBitrateKbps = savedBitrate,
             btDelayOverrideMs = prefs.getInt("bt_delay_override_ms", 0),
@@ -206,12 +224,40 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             muteHostSpeakerInParty = prefs.getBoolean("party_mute_local", true),
             partyCodecProfile = savedPartyCodec,
             partyBitrateKbps = savedPartyBitrate,
-            partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet()
+            partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet(),
+            useMaterialYou = prefs.getBoolean("material_you_enabled", false),
+            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
         )
     }
 
     fun update(block: (AudioShareUiState) -> AudioShareUiState) {
         _uiState.update(block)
+    }
+
+    fun setMaterialYouEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("material_you_enabled", enabled).apply()
+        _uiState.update { it.copy(useMaterialYou = enabled) }
+    }
+
+    fun saveWolHost(name: String, mac: String, lastIp: String = ""): Boolean {
+        if (WakeOnLanHelper.parseMacBytes(mac) == null) return false
+        val updated = WakeOnLanHelper.saveHost(prefs, name, mac, lastIp)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+        return true
+    }
+
+    fun removeWolHost(mac: String) {
+        val updated = WakeOnLanHelper.removeHost(prefs, mac)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+    }
+
+    /** v1.1 hook: plays a 1 kHz speaker identification chime. */
+    fun triggerPingChime(): Boolean = AudioEngineService.triggerPingChime()
+
+    /** v1.1 hook: exports a 30s rolling audio snapshot WAV (safe fallback until Wave 1B JNI binds). */
+    fun exportSnapshotWav(context: Context): String? {
+        val outFile = File(context.cacheDir, "audioshare_snapshot_${System.currentTimeMillis()}.wav")
+        return AudioEngineService.exportSnapshotWav(outFile.absolutePath)
     }
 
     /**
@@ -230,20 +276,39 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()
+        _latencyHistory.value = emptyList()
+        tickCounter = 0
+        if (_uiState.value.wireProtocolMismatch) {
+            _uiState.update { it.copy(wireProtocolMismatch = false) }
+        }
     }
 
     /**
      * Publishes a 16 Hz telemetry tick on [telemetry] without touching
-     * [uiState] unless [AudioShareUiState.btEarbudsDetected] actually changes,
-     * so leaf composables recompose independently of the full screen.
+     * [uiState] unless [AudioShareUiState.btEarbudsDetected] or
+     * [AudioShareUiState.wireProtocolMismatch] actually changes.
      */
     fun updateTelemetry(raw: LongArray) {
         val snap = TelemetrySnapshot.fromRaw(raw)
         _telemetry.value = snap
+        tickCounter += 1
+        if (tickCounter % 4 == 0 && snap.estimatedLatencyTenthsMs > 0L) {
+            val ms = snap.estimatedLatencyTenthsMs / 10f
+            _latencyHistory.update { hist ->
+                val next = if (hist.size >= 48) hist.drop(hist.size - 47) + ms else hist + ms
+                next
+            }
+        }
         val btDetected = snap.btMs > 0L
-        if (_uiState.value.btEarbudsDetected != btDetected) {
+        val mismatch = snap.wireProtocolMismatch
+        if (_uiState.value.btEarbudsDetected != btDetected ||
+            _uiState.value.wireProtocolMismatch != mismatch
+        ) {
             _uiState.update { st ->
-                if (st.btEarbudsDetected == btDetected) st else st.copy(btEarbudsDetected = btDetected)
+                st.copy(
+                    btEarbudsDetected = btDetected,
+                    wireProtocolMismatch = mismatch
+                )
             }
         }
     }

@@ -17,6 +17,19 @@ const CROSSFADE_FRAMES: usize = 32; // 0.66ms raised-cosine overlap-add crossfad
 /// Tick-1 WSOLA onset splice length (0.08 ms): slope-predicted continuation
 /// from the last played sample without smearing a 32-frame static-DC flatline.
 const PLC_ONSET_SPLICE_FRAMES: usize = 4;
+/// Precomputed raised-cosine weights `0.5 * (1 - cos(i * PI / 4))` for tick-1 onset splice.
+const PLC_ONSET_COS_LUT: [f32; PLC_ONSET_SPLICE_FRAMES] = [0.0, 0.14644661, 0.5, 0.853_553_4];
+/// Precomputed raised-cosine weights `0.5 * (1 - cos(i * PI / 31))` for consecutive PLC crossfade.
+const PLC_CONSEC_COS_LUT: [f32; CROSSFADE_FRAMES] = [
+    0.0, 0.00256534, 0.01023503, 0.02293037,
+    0.04052109, 0.06282669, 0.08961828, 0.12062094,
+    0.15551654, 0.19394701, 0.235_518, 0.27980292,
+    0.32634737, 0.37467373, 0.424_286_1, 0.47467542,
+    0.525_324_6, 0.575_713_9, 0.625_326_3, 0.67365263,
+    0.720_197_1, 0.764_482, 0.806_053, 0.84448346,
+    0.87937906, 0.91038172, 0.937_173_3, 0.959_478_9,
+    0.977_069_6, 0.989_765, 0.997_434_7, 1.0,
+];
 /// Linear correction applied when a lossy FEC reconstruction is followed by a
 /// bit-exact primary frame. 8 frames = 0.17 ms at 48 kHz: long enough to hide
 /// the accumulated ADPCM error, short enough to leave the transient intact.
@@ -47,6 +60,9 @@ pub struct ZeroJitterSequencer {
     plc_recovery_tail: [f32; CROSSFADE_FRAMES * 2],
     consecutive_plc_count: u32,
     consecutive_external_plc_count: u32,
+    /// Cached WSOLA pitch lag from the previous PLC tick so consecutive PLC
+    /// subframes only need a fast ±4 lag refinement instead of a full search.
+    last_pitch_lag: Option<usize>,
     /// True when the most recently popped subframe was an IMA-ADPCM FEC
     /// reconstruction. The next bit-exact primary frame is joined to it with
     /// a short linear correction so the codec switch cannot click.
@@ -74,6 +90,7 @@ impl ZeroJitterSequencer {
             plc_recovery_tail: [0.0; CROSSFADE_FRAMES * 2],
             consecutive_plc_count: 0,
             consecutive_external_plc_count: 0,
+            last_pitch_lag: None,
             last_pop_was_fec: false,
             pending_fade_in: true,
             pending_declick: false,
@@ -96,6 +113,7 @@ impl ZeroJitterSequencer {
         self.plc_recovery_tail.fill(0.0);
         self.consecutive_plc_count = 0;
         self.consecutive_external_plc_count = 0;
+        self.last_pitch_lag = None;
         self.last_pop_was_fec = false;
         self.pending_fade_in = true;
         self.pending_declick = false;
@@ -177,6 +195,7 @@ impl ZeroJitterSequencer {
                     out[i * 2 + 1] * w_in + self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in);
             }
             self.consecutive_plc_count = 0;
+            self.last_pitch_lag = None;
             self.pending_declick = false;
         }
         if is_plc {
@@ -340,108 +359,315 @@ impl ZeroJitterSequencer {
         self.history[keep..].copy_from_slice(frame);
     }
 
-    /// Find best pitch period P in [16..=600] frames (80 Hz .. 3000 Hz) via
-    /// energy-normalized joint-stereo autocorrelation, dense search in [16..=96],
-    /// ±1 lag refinement, and parabolic sub-sample interpolation.
+    /// Evaluate full 32-frame energy-normalized joint-stereo autocorrelation at
+    /// `lag` in a single 4-way unrolled pass over `tmpl` and `history`.
     #[inline]
-    fn find_best_pitch_period(&self) -> (usize, f32) {
+    fn eval_lag_direct(&self, tmpl: &[f32; CROSSFADE_FRAMES * 2], lag: usize) -> f32 {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
-        // Precompute cumulative stereo frame energy once so every candidate lag
-        // window's energy is an O(1) subtraction instead of 64 extra flops x 333 lags.
-        let mut prefix_e = [0.0f64; HISTORY_FRAMES + 1];
-        let mut running_e = 0.0f64;
-        for (i, frame) in self.history.as_chunks::<2>().0.iter().enumerate() {
-            let l = frame[0] as f64;
-            let r = frame[1] as f64;
-            running_e += l * l + r * r;
-            prefix_e[i + 1] = running_e;
+        let cand_start = template_start - lag;
+        let cand: &[f32; CROSSFADE_FRAMES * 2] = self.history
+            [cand_start * 2..(cand_start + CROSSFADE_FRAMES) * 2]
+            .try_into()
+            .unwrap();
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut e0 = 0.0f32;
+        let mut e1 = 0.0f32;
+        let mut e2 = 0.0f32;
+        let mut e3 = 0.0f32;
+        let mut i = 0usize;
+        while i < CROSSFADE_FRAMES * 2 {
+            let t0 = tmpl[i];
+            let t1 = tmpl[i + 1];
+            let t2 = tmpl[i + 2];
+            let t3 = tmpl[i + 3];
+            let x0 = cand[i];
+            let x1 = cand[i + 1];
+            let x2 = cand[i + 2];
+            let x3 = cand[i + 3];
+            c0 += t0 * x0;
+            c1 += t1 * x1;
+            c2 += t2 * x2;
+            c3 += t3 * x3;
+            e0 += x0 * x0;
+            e1 += x1 * x1;
+            e2 += x2 * x2;
+            e3 += x3 * x3;
+            i += 4;
         }
+        let corr = (c0 + c1) + (c2 + c3);
+        let energy = ((e0 + e1) + (e2 + e3)) + 1e-6f32;
+        (corr * corr.abs()) / energy
+    }
+
+    #[inline]
+    fn parabolic_sub_sample(s_m: f32, best_score: f32, s_p: f32) -> f32 {
+        let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
+        if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
+            ((s_m - s_p) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    }
+
+    /// Fast ±4 lag local refinement around a cached pitch period for consecutive
+    /// PLC ticks, avoiding the 720-frame prefix scan and full 16..=600 search.
+    #[inline]
+    fn refine_pitch_period_local(&self, center_lag: usize) -> (usize, f32) {
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
             [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
             .try_into()
             .unwrap();
-        let eval_lag = |lag: usize| -> f32 {
+        let lo = center_lag.saturating_sub(4).max(16);
+        let hi = (center_lag + 4).min(600);
+        let mut scores = [0.0f32; 9];
+        let mut best_lag = center_lag.clamp(16, 600);
+        let mut best_score = f32::MIN;
+        let mut best_idx = 0usize;
+
+        for (idx, lag) in (lo..=hi).enumerate() {
+            let score = self.eval_lag_direct(tmpl, lag);
+            scores[idx] = score;
+            if score > best_score {
+                best_score = score;
+                best_lag = lag;
+                best_idx = idx;
+            }
+        }
+
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = if best_idx > 0 {
+                scores[best_idx - 1]
+            } else {
+                self.eval_lag_direct(tmpl, best_lag - 1)
+            };
+            let s_p = if best_lag < hi {
+                scores[best_idx + 1]
+            } else {
+                self.eval_lag_direct(tmpl, best_lag + 1)
+            };
+            Self::parabolic_sub_sample(s_m, best_score, s_p)
+        } else {
+            0.0
+        };
+        (best_lag, frac)
+    }
+
+    /// Find best pitch period P in [16..=600] frames (80 Hz .. 3000 Hz) via
+    /// 2-stage coarse-to-fine energy-normalized joint-stereo autocorrelation:
+    /// Stage 1 scans a 2x-decimated stereo template (16 frames, 12 kHz Nyquist)
+    /// across dense HF [16..=64], step-2 mid [66..=120], and step-4 bass
+    /// [124..=600] lags, keeping top-K separated peaks plus the best short-lag
+    /// peak with 0.2% anti-harmonic protection; Stage 2 refines those peaks
+    /// with full 32-frame correlation and parabolic sub-sample interpolation.
+    #[inline]
+    fn find_best_pitch_period(&self) -> (usize, f32) {
+        const HALF_HISTORY: usize = HISTORY_FRAMES / 2;
+        const HALF_CROSSFADE: usize = CROSSFADE_FRAMES / 2;
+        const TOP_K: usize = 4;
+
+        #[derive(Clone, Copy)]
+        struct CoarseCand {
+            lag: usize,
+            radius: usize,
+            score: f32,
+        }
+
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        // Parity-split cumulative stereo frame energy for O(1) decimated window energy.
+        let mut prefix_e_even = [0.0f64; HALF_HISTORY + 1];
+        let mut prefix_e_odd = [0.0f64; HALF_HISTORY + 1];
+        let mut run_even = 0.0f64;
+        let mut run_odd = 0.0f64;
+        for j in 0..HALF_HISTORY {
+            let base = j * 4;
+            let le = self.history[base] as f64;
+            let re = self.history[base + 1] as f64;
+            run_even += le * le + re * re;
+            prefix_e_even[j + 1] = run_even;
+
+            let lo = self.history[base + 2] as f64;
+            let ro = self.history[base + 3] as f64;
+            run_odd += lo * lo + ro * ro;
+            prefix_e_odd[j + 1] = run_odd;
+        }
+
+        // 2x-decimated stereo template (16 stereo frames = 32 floats).
+        let mut tmpl_even = [0.0f32; CROSSFADE_FRAMES];
+        for k in 0..HALF_CROSSFADE {
+            let src = (template_start + k * 2) * 2;
+            tmpl_even[k * 2] = self.history[src];
+            tmpl_even[k * 2 + 1] = self.history[src + 1];
+        }
+
+        let eval_lag_coarse = |lag: usize| -> f32 {
             let cand_start = template_start - lag;
-            let cand: &[f32; CROSSFADE_FRAMES * 2] = self.history
-                [cand_start * 2..(cand_start + CROSSFADE_FRAMES) * 2]
-                .try_into()
-                .unwrap();
-            // 4-way unrolled dot product over contiguous 64-float slices for SIMD auto-vectorization.
+            let base = cand_start * 2;
+            let h = &self.history[base..base + CROSSFADE_FRAMES * 2];
             let mut c0 = 0.0f32;
             let mut c1 = 0.0f32;
             let mut c2 = 0.0f32;
             let mut c3 = 0.0f32;
-            let mut i = 0usize;
-            while i < CROSSFADE_FRAMES * 2 {
-                c0 += tmpl[i] * cand[i];
-                c1 += tmpl[i + 1] * cand[i + 1];
-                c2 += tmpl[i + 2] * cand[i + 2];
-                c3 += tmpl[i + 3] * cand[i + 3];
-                i += 4;
+            let mut k = 0usize;
+            while k < HALF_CROSSFADE {
+                let ti = k * 2;
+                let hi = k * 4;
+                c0 += tmpl_even[ti] * h[hi];
+                c1 += tmpl_even[ti + 1] * h[hi + 1];
+                c2 += tmpl_even[ti + 2] * h[hi + 4];
+                c3 += tmpl_even[ti + 3] * h[hi + 5];
+                k += 2;
             }
             let corr = (c0 + c1) + (c2 + c3);
-            let energy = ((prefix_e[cand_start + CROSSFADE_FRAMES] - prefix_e[cand_start]).max(0.0) as f32)
-                + 1e-6f32;
-            // Signed squared correlation normalized by candidate window energy (avoids sqrt!)
+            let half = cand_start >> 1;
+            let e_raw = if (cand_start & 1) == 0 {
+                prefix_e_even[half + HALF_CROSSFADE] - prefix_e_even[half]
+            } else {
+                prefix_e_odd[half + HALF_CROSSFADE] - prefix_e_odd[half]
+            };
+            let energy = (e_raw.max(0.0) as f32) + 1e-6f32;
             (corr * corr.abs()) / energy
         };
 
-        let mut coarse_lag = SUBFRAME_FRAMES;
-        let mut best_score = f32::MIN;
-        // Dense search for short high-frequency periods [16..=96] (up to 3 kHz)
-        // plus step-2 search for [98..=600] with 0.2% anti-harmonic margin so
-        // integer multiples (2x, 3x period) do not steal the lock from the fundamental.
-        for lag in 16..=96 {
-            let score = eval_lag(lag);
-            let threshold = if best_score == f32::MIN {
-                f32::MIN
-            } else {
-                best_score + best_score.abs() * 0.002
-            };
-            if score > threshold {
-                best_score = score;
-                coarse_lag = lag;
+        let mut top = [CoarseCand {
+            lag: SUBFRAME_FRAMES,
+            radius: 1,
+            score: f32::MIN,
+        }; TOP_K + 1];
+        let mut top_len = 0usize;
+        let mut best_short = CoarseCand {
+            lag: SUBFRAME_FRAMES,
+            radius: 1,
+            score: f32::MIN,
+        };
+
+        let mut push_cand = |lag: usize, radius: usize, score: f32| {
+            if lag <= 120 {
+                let short_thresh = if best_short.score == f32::MIN {
+                    f32::MIN
+                } else {
+                    best_short.score + best_short.score.abs() * 0.002
+                };
+                if score > short_thresh {
+                    best_short = CoarseCand { lag, radius, score };
+                }
             }
+            for item in top.iter_mut().take(top_len) {
+                if item.lag.abs_diff(lag) <= 5 {
+                    if score > item.score {
+                        *item = CoarseCand { lag, radius, score };
+                    }
+                    return;
+                }
+            }
+            if top_len < TOP_K {
+                top[top_len] = CoarseCand { lag, radius, score };
+                top_len += 1;
+            } else {
+                let mut min_idx = 0usize;
+                for idx in 1..TOP_K {
+                    if top[idx].score < top[min_idx].score {
+                        min_idx = idx;
+                    }
+                }
+                let min_s = top[min_idx].score;
+                if score > min_s + min_s.abs() * 0.002 {
+                    top[min_idx] = CoarseCand { lag, radius, score };
+                }
+            }
+        };
+
+        for lag in 16..=64 {
+            push_cand(lag, 1, eval_lag_coarse(lag));
         }
-        for lag in (98..=600).step_by(2) {
-            let score = eval_lag(lag);
-            let threshold = if best_score == f32::MIN {
-                f32::MIN
-            } else {
-                best_score + best_score.abs() * 0.002
-            };
-            if score > threshold {
-                best_score = score;
-                coarse_lag = lag;
-            }
+        for lag in (66..=120).step_by(2) {
+            push_cand(lag, 1, eval_lag_coarse(lag));
+        }
+        for lag in (124..=600).step_by(4) {
+            push_cand(lag, 2, eval_lag_coarse(lag));
         }
 
-        // Refine ±1 frame around coarse peak so odd pitch periods (e.g. 440 Hz = 109)
-        // lock cleanly without frame-to-frame phase drift.
-        let mut best_lag = coarse_lag;
-        let lo = coarse_lag.saturating_sub(1).max(16);
-        let hi = (coarse_lag + 1).min(600);
-        for lag in lo..=hi {
-            if lag == coarse_lag {
-                continue;
+        // Preserve best short-lag candidate so distant bass harmonics cannot evict HF/mid fundamentals.
+        if best_short.score > f32::MIN
+            && !top[..top_len]
+                .iter()
+                .any(|c| c.lag.abs_diff(best_short.lag) <= 2)
+        {
+            top[top_len] = best_short;
+            top_len += 1;
+        }
+
+        // Sort coarse candidates by lag ascending so 0.2% anti-harmonic margin favors fundamentals.
+        for i in 1..top_len {
+            let key = top[i];
+            let mut j = i;
+            while j > 0 && top[j - 1].lag > key.lag {
+                top[j] = top[j - 1];
+                j -= 1;
             }
-            let score = eval_lag(lag);
-            if score > best_score {
-                best_score = score;
-                best_lag = lag;
+            top[j] = key;
+        }
+
+        // Stage 2: Full 32-frame refinement over each coarse peak neighborhood.
+        let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
+            [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
+            .try_into()
+            .unwrap();
+        let mut best_lag = SUBFRAME_FRAMES;
+        let mut best_score = f32::MIN;
+        let mut best_sm: Option<f32> = None;
+        let mut best_sp: Option<f32> = None;
+
+        for cand in top.iter().take(top_len) {
+            let lo = cand.lag.saturating_sub(cand.radius).max(16);
+            let hi = (cand.lag + cand.radius).min(600);
+            let mut local_scores = [0.0f32; 5];
+            let mut local_lag = cand.lag;
+            let mut local_score = f32::MIN;
+            let mut local_idx = 0usize;
+
+            for (idx, lag) in (lo..=hi).enumerate() {
+                let score = self.eval_lag_direct(tmpl, lag);
+                local_scores[idx] = score;
+                if score > local_score {
+                    local_score = score;
+                    local_lag = lag;
+                    local_idx = idx;
+                }
+            }
+
+            let threshold = if best_score == f32::MIN {
+                f32::MIN
+            } else {
+                best_score + best_score.abs() * 0.002
+            };
+            if local_score > threshold {
+                best_score = local_score;
+                best_lag = local_lag;
+                best_sm = if local_idx > 0 {
+                    Some(local_scores[local_idx - 1])
+                } else {
+                    None
+                };
+                best_sp = if local_lag < hi {
+                    Some(local_scores[local_idx + 1])
+                } else {
+                    None
+                };
             }
         }
 
         // Parabolic sub-sample refinement [-0.5, 0.5] to avoid 15-60 deg HF phase error.
-        let mut frac = 0.0f32;
-        if best_lag > 16 && best_lag < 600 {
-            let s_m = eval_lag(best_lag - 1);
-            let s_p = eval_lag(best_lag + 1);
-            let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
-            if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
-                frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
-            }
-        }
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = best_sm.unwrap_or_else(|| self.eval_lag_direct(tmpl, best_lag - 1));
+            let s_p = best_sp.unwrap_or_else(|| self.eval_lag_direct(tmpl, best_lag + 1));
+            Self::parabolic_sub_sample(s_m, best_score, s_p)
+        } else {
+            0.0
+        };
         (best_lag, frac)
     }
 
@@ -464,8 +690,7 @@ impl ZeroJitterSequencer {
     }
 
     #[inline]
-    fn sample_wsola_at(&self, pitch_lag: usize, frac: f32, i: usize) -> (f32, f32) {
-        let cycle_off = i % pitch_lag;
+    fn sample_wsola_cycle(&self, pitch_lag: usize, frac: f32, cycle_off: usize) -> (f32, f32) {
         let base_pos = (HISTORY_FRAMES - pitch_lag + cycle_off) as f32 - frac;
         let (l0, r0) = self.sample_history_interp(base_pos);
         if pitch_lag < SUBFRAME_FRAMES {
@@ -480,6 +705,11 @@ impl ZeroJitterSequencer {
             }
         }
         (l0, r0)
+    }
+
+    #[inline]
+    fn sample_wsola_at(&self, pitch_lag: usize, frac: f32, i: usize) -> (f32, f32) {
+        self.sample_wsola_cycle(pitch_lag, frac, i % pitch_lag)
     }
 
     /// Consumer (Real-Time Audio Thread): Pop next 2.5ms subframe with WSOLA Pitch-Period PLC
@@ -523,6 +753,7 @@ impl ZeroJitterSequencer {
                                 out[i * 2 + 1] * w_in + self.plc_recovery_tail[i * 2 + 1] * w_plc;
                         }
                         self.consecutive_plc_count = 0;
+                        self.last_pitch_lag = None;
                         // The PLC recovery crossfade already spliced frame 0.
                         // Disarm pending_declick so apply_boundary_ramps() below
                         // does not add the same step a second time.
@@ -564,6 +795,7 @@ impl ZeroJitterSequencer {
         if self.consecutive_plc_count > 24 {
             out.fill(0.0);
             self.plc_recovery_tail.fill(0.0);
+            self.last_pitch_lag = None;
             self.last_pop_was_fec = false;
             self.last_played = [0.0; 2];
             self.append_to_history(out);
@@ -586,6 +818,7 @@ impl ZeroJitterSequencer {
                 out[i * 2 + 1] = last_r * w;
             }
             self.plc_recovery_tail.fill(0.0);
+            self.last_pitch_lag = None;
             self.last_pop_was_fec = false;
             self.last_played = [
                 out[SUBFRAME_STEREO_SAMPLES - 2],
@@ -608,7 +841,17 @@ impl ZeroJitterSequencer {
         } else {
             (0.0f32, 0.0f32)
         };
-        let (pitch_lag, pitch_frac) = self.find_best_pitch_period();
+        let (pitch_lag, pitch_frac) = if self.consecutive_plc_count > 1 {
+            if let Some(prev_lag) = self.last_pitch_lag {
+                self.refine_pitch_period_local(prev_lag)
+            } else {
+                self.find_best_pitch_period()
+            }
+        } else {
+            self.find_best_pitch_period()
+        };
+        self.last_pitch_lag = Some(pitch_lag);
+
         let [last_l, last_r] = self.last_played;
         let prev_l = self.history[(HISTORY_FRAMES - 2) * 2];
         let prev_r = self.history[(HISTORY_FRAMES - 2) * 2 + 1];
@@ -618,10 +861,16 @@ impl ZeroJitterSequencer {
         // Keep an unattenuated copy of the extrapolated waveform so `self.history`
         // does not compound `0.85^k` volume collapse across consecutive PLC ticks.
         let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut cycle_off = 0usize;
+        let inv_subframe_m1 = 1.0f32 / ((SUBFRAME_FRAMES - 1) as f32);
+        let atten_delta = target_attenuation - start_attenuation;
         for i in 0..SUBFRAME_FRAMES {
-            let frac = (i as f32) / ((SUBFRAME_FRAMES - 1) as f32);
-            let attenuation = start_attenuation + (target_attenuation - start_attenuation) * frac;
-            let (raw_l, raw_r) = self.sample_wsola_at(pitch_lag, pitch_frac, i);
+            let attenuation = start_attenuation + atten_delta * ((i as f32) * inv_subframe_m1);
+            let (raw_l, raw_r) = self.sample_wsola_cycle(pitch_lag, pitch_frac, cycle_off);
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
             raw_plc[i * 2] = raw_l;
             raw_plc[i * 2 + 1] = raw_r;
 
@@ -630,16 +879,14 @@ impl ZeroJitterSequencer {
 
             if self.consecutive_plc_count == 1 {
                 if i < PLC_ONSET_SPLICE_FRAMES {
-                    let alpha = (i as f32) / (PLC_ONSET_SPLICE_FRAMES as f32);
-                    let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+                    let w_in = PLC_ONSET_COS_LUT[i];
                     let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
                     let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
                     l = pred_l * (1.0 - w_in) + l * w_in;
                     r = pred_r * (1.0 - w_in) + r * w_in;
                 }
             } else if i < CROSSFADE_FRAMES {
-                let alpha = (i as f32) / ((CROSSFADE_FRAMES - 1) as f32);
-                let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+                let w_in = PLC_CONSEC_COS_LUT[i];
                 l = self.plc_recovery_tail[i * 2] * (1.0 - w_in) + l * w_in;
                 r = self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in) + r * w_in;
             }
@@ -651,7 +898,11 @@ impl ZeroJitterSequencer {
         // Prepare continuation tail at the current output attenuation for the next
         // PLC frame or real packet recovery.
         for i in 0..CROSSFADE_FRAMES {
-            let (rl, rr) = self.sample_wsola_at(pitch_lag, pitch_frac, SUBFRAME_FRAMES + i);
+            let (rl, rr) = self.sample_wsola_cycle(pitch_lag, pitch_frac, cycle_off);
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
             self.plc_recovery_tail[i * 2] = rl * target_attenuation;
             self.plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
         }
@@ -1408,5 +1659,64 @@ mod tests {
             snr_db > 45.0,
             "WSOLA sub-sample pitch SNR regressed: {snr_db:.1} dB (expected > 45 dB)"
         );
+    }
+
+    #[test]
+    fn test_wsola_pitch_accuracy_and_consecutive_plc_stability() {
+        for (freq, expected_period) in [(100.0f32, 480.0f32), (440.0f32, 48_000.0 / 440.0), (1500.0f32, 32.0f32)] {
+            let mut seq = ZeroJitterSequencer::new();
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+            // Prime full 720-frame history (8 subframes = 960 frames)
+            for s in 0u16..8 {
+                for i in 0..SUBFRAME_FRAMES {
+                    let n = (s as usize) * SUBFRAME_FRAMES + i;
+                    let v = ((n as f32) * std::f32::consts::TAU * freq / 48_000.0).sin() * 0.5;
+                    buf[i * 2] = v;
+                    buf[i * 2 + 1] = v;
+                }
+                assert!(seq.push_primary(s, &buf));
+                assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+            }
+
+            let (lag, frac) = seq.find_best_pitch_period();
+            let est_period = lag as f32 + frac;
+            assert!(
+                (est_period - expected_period).abs() <= 0.6,
+                "freq={freq} Hz: estimated period {est_period:.2} (lag={lag}, frac={frac:.3}), expected {expected_period:.2}"
+            );
+
+            // Run 8 consecutive PLC ticks exercising cached ±4 refinement and verify
+            // pitch lock stability, energy retention, and smooth transitions.
+            let mut prev_l = out[SUBFRAME_STEREO_SAMPLES - 2];
+            let max_step_ref = 0.5 * (std::f32::consts::TAU * freq / 48_000.0) * 2.0 + 0.02;
+            for tick in 0u16..8 {
+                assert_eq!(seq.pop_next(8 + tick, &mut out), STATUS_EMPTY);
+                let cached = seq.last_pitch_lag.expect("cached pitch lag must be populated");
+                assert!(
+                    (cached as f32 - expected_period).abs() <= 2.0,
+                    "freq={freq} Hz tick={tick}: cached lag drifted to {cached} (expected ~{expected_period:.1})"
+                );
+                let energy: f32 = out.iter().map(|x| x * x).sum();
+                assert!(
+                    energy > 1.0,
+                    "freq={freq} Hz tick={tick}: consecutive PLC energy collapsed ({energy})"
+                );
+                for i in 0..SUBFRAME_FRAMES {
+                    let step = (out[i * 2] - prev_l).abs();
+                    assert!(
+                        step < max_step_ref,
+                        "freq={freq} Hz tick={tick} frame={i}: click step {step} > {max_step_ref}"
+                    );
+                    prev_l = out[i * 2];
+                }
+            }
+
+            // Recovery clears cached pitch lag cleanly.
+            assert!(seq.push_primary(16, &buf));
+            assert_eq!(seq.pop_next(16, &mut out), STATUS_PRIMARY_LOSSLESS);
+            assert_eq!(seq.last_pitch_lag, None);
+        }
     }
 }

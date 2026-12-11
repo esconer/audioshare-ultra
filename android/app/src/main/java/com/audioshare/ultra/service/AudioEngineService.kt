@@ -227,6 +227,106 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @JvmStatic
         external fun nativeInstallCrashHook(crashLogPath: String)
+
+        @JvmStatic
+        external fun nativeTriggerPingChime(): Boolean
+
+        @JvmStatic
+        external fun nativeExportSnapshotWav(): ByteArray
+
+        // =========================================================================
+        // v1.1 Studio DSP & Snapshot Hooks (Rust JNI wired with safe fallbacks)
+        // =========================================================================
+
+        /**
+         * Plays a brief 1 kHz calibration chime on the local speaker/headset so the
+         * user can identify this phone in the 2D Spatial Room Stage sheet.
+         * Invokes the native Rust DSP ping generator first when a client stream is
+         * active, falling back to a lightweight Android AudioTrack tone otherwise.
+         */
+        fun triggerPingChime(): Boolean {
+            if (runCatching { nativeTriggerPingChime() }.getOrDefault(false)) {
+                return true
+            }
+            return runCatching {
+                engineExecutor.execute {
+                    runCatching {
+                        val sampleRate = 48_000
+                        val durationMs = 180
+                        val numSamples = (sampleRate * durationMs) / 1000
+                        val pcm = ShortArray(numSamples)
+                        val freqHz = 1000.0
+                        val fadeSamples = (sampleRate * 15) / 1000
+                        for (i in 0 until numSamples) {
+                            val env = when {
+                                i < fadeSamples -> i.toDouble() / fadeSamples
+                                i > numSamples - fadeSamples -> (numSamples - i).toDouble() / fadeSamples
+                                else -> 1.0
+                            }
+                            val sample = kotlin.math.sin(2.0 * kotlin.math.PI * freqHz * i / sampleRate)
+                            pcm[i] = (sample * env * 12_000.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                        val attrs = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                        val format = android.media.AudioFormat.Builder()
+                            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                        val minBuf = android.media.AudioTrack.getMinBufferSize(
+                            sampleRate,
+                            android.media.AudioFormat.CHANNEL_OUT_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT
+                        ).coerceAtLeast(pcm.size * 2)
+                        val track = android.media.AudioTrack.Builder()
+                            .setAudioAttributes(attrs)
+                            .setAudioFormat(format)
+                            .setBufferSizeInBytes(minBuf)
+                            .setTransferMode(android.media.AudioTrack.MODE_STATIC)
+                            .build()
+                        try {
+                            track.write(pcm, 0, pcm.size)
+                            track.play()
+                            Thread.sleep((durationMs + 40).toLong())
+                        } finally {
+                            runCatching { track.stop() }
+                            runCatching { track.release() }
+                        }
+                    }
+                }
+                true
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Exports the last 30 seconds of rolling PCM16 stereo audio from the active
+         * native client ring buffer to [outputPath], returning [outputPath] on
+         * success or `null` when no active audio buffer is available.
+         */
+        fun exportSnapshotWav(outputPath: String): String? {
+            return runCatching {
+                val wavBytes = nativeExportSnapshotWav()
+                if (wavBytes.isEmpty()) {
+                    runCatching {
+                        nativeLogEvent(0, "snapshot-wav", "30s replay snapshot skipped (no active stream or empty buffer)")
+                    }
+                    return null
+                }
+                val outFile = java.io.File(outputPath)
+                outFile.parentFile?.mkdirs()
+                outFile.writeBytes(wavBytes)
+                runCatching {
+                    nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> ${outFile.absolutePath}")
+                }
+                outFile.absolutePath
+            }.onFailure { err ->
+                runCatching {
+                    nativeLogEvent(1, "snapshot-wav", "30s replay snapshot export failed: ${err.message}")
+                }
+            }.getOrNull()
+        }
     }
 
     private var wifiLock: WifiManager.WifiLock? = null

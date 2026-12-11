@@ -22,6 +22,7 @@ fn feedback(seq: u32, mode: u8) -> ClientFeedbackPacket {
         hardware_delay_ms: 0,
         feedback_seq: seq,
         auth_tag: [0u8; AEAD_TAG_LEN],
+        ..Default::default()
     }
 }
 
@@ -58,28 +59,28 @@ fn two_clients_same_pin_and_seq_authenticate_independently() {
     assert_eq!(key_a, key_b, "same PIN must derive the same authentication key");
 
     // Two phones, same PIN, same seq, different feedback bodies (VBR vs Opus).
-    let tag_a = key_a.sign_feedback(&[0u8; 20], 1);
-    let tag_b = key_b.sign_feedback(&[1u8; 20], 1);
+    let tag_a = key_a.sign_feedback(&[0u8; 32], 1);
+    let tag_b = key_b.sign_feedback(&[1u8; 32], 1);
     assert_ne!(tag_a, tag_b, "different bodies must produce different tags");
 
     // Each tag verifies against its own body under either client's key.
-    assert!(key_a.verify_feedback(&[0u8; 20], 1, &tag_a));
-    assert!(key_b.verify_feedback(&[0u8; 20], 1, &tag_a));
-    assert!(key_a.verify_feedback(&[1u8; 20], 1, &tag_b));
+    assert!(key_a.verify_feedback(&[0u8; 32], 1, &tag_a));
+    assert!(key_b.verify_feedback(&[0u8; 32], 1, &tag_a));
+    assert!(key_a.verify_feedback(&[1u8; 32], 1, &tag_b));
     // ...and neither may be transplanted onto the other's body.
-    assert!(!key_a.verify_feedback(&[1u8; 20], 1, &tag_a));
-    assert!(!key_b.verify_feedback(&[0u8; 20], 1, &tag_b));
+    assert!(!key_a.verify_feedback(&[1u8; 32], 1, &tag_a));
+    assert!(!key_b.verify_feedback(&[0u8; 32], 1, &tag_b));
 }
 
 #[test]
 fn feedback_tag_is_bound_to_sequence_and_body() {
     let key = SessionKey::from_pin("1234");
-    let body = [7u8; 20];
+    let body = [7u8; 32];
     let tag = key.sign_feedback(&body, 42);
 
     assert!(key.verify_feedback(&body, 42, &tag));
     assert!(!key.verify_feedback(&body, 43, &tag), "seq must be bound");
-    assert!(!key.verify_feedback(&[8u8; 20], 42, &tag), "body must be bound");
+    assert!(!key.verify_feedback(&[8u8; 32], 42, &tag), "body must be bound");
 
     let mut forged = tag;
     forged[0] ^= 0x01;

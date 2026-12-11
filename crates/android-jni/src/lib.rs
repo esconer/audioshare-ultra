@@ -17,7 +17,7 @@ use audioshare_host_engine::{
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::diagnostics;
-use audioshare_protocol::dsp::BurstDecouplerRing;
+use audioshare_protocol::dsp::{unpack_vu_lr, BurstDecouplerRing};
 use audioshare_protocol::latency::codec_mode_name;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_subframe, encode_vbr_subframe, ADPCM_FEC_BYTES,
@@ -1861,11 +1861,125 @@ pub fn android_get_discovered_hosts_csv() -> String {
     out
 }
 
+/// Total slot count of the Android JNI telemetry `LongArray`:
+/// - `0..10`: legacy counters (rx, lossless, fec, plc, drift, auth, silence, dtx, host vol, group delay)
+/// - `10..22`: live latency breakdown & codec mode
+/// - `22..24`: Party Host telemetry
+/// - `24`: legacy mono client output VU peak (`0..=100`)
+/// - `25`: v1.1 stereo client output VU left peak (`0..=100`)
+/// - `26`: v1.1 stereo client output VU right peak (`0..=100`)
+/// - `27`: v1.1 wire protocol v2/v3 mismatch flag (`0` = ok, `1` = mismatch)
+pub const ANDROID_TELEMETRY_LEN: usize = 28;
+pub const TELEMETRY_IDX_STEREO_VU_LEFT: usize = 25;
+pub const TELEMETRY_IDX_STEREO_VU_RIGHT: usize = 26;
+pub const TELEMETRY_IDX_PROTOCOL_MISMATCH: usize = 27;
+
+#[inline]
+fn write_v11_telemetry_slots(
+    stats: &mut [i64; ANDROID_TELEMETRY_LEN],
+    vu_lr_packed: u16,
+    protocol_mismatch: bool,
+) {
+    let (vu_l, vu_r) = unpack_vu_lr(vu_lr_packed);
+    stats[TELEMETRY_IDX_STEREO_VU_LEFT] = vu_l as i64;
+    stats[TELEMETRY_IDX_STEREO_VU_RIGHT] = vu_r as i64;
+    stats[TELEMETRY_IDX_PROTOCOL_MISMATCH] = i64::from(protocol_mismatch);
+}
+
+/// Snapshot live client + Party Host telemetry into the 28-slot JNI array.
+/// Indices `0..25` remain 100% backward-compatible with v1.0 callers.
+pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
+    let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
+    if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+        let latency = c.telemetry.latency_snapshot(0.0);
+        stats[0] = c.telemetry.packets_received.load(Ordering::Relaxed) as i64;
+        stats[1] = c.telemetry.primary_frames_played.load(Ordering::Relaxed) as i64;
+        stats[2] = c.telemetry.fec_healed_frames.load(Ordering::Relaxed) as i64;
+        stats[3] = c.telemetry.plc_extrapolated_frames.load(Ordering::Relaxed) as i64;
+        stats[4] = c.telemetry.clock_drift_ppm.load(Ordering::Relaxed) as i64;
+        stats[5] = c.telemetry.auth_failures.load(Ordering::Relaxed) as i64;
+        stats[6] = c
+            .telemetry
+            .seconds_since_last_packet
+            .load(Ordering::Relaxed) as i64;
+        stats[7] = i64::from(c.telemetry.server_dtx_silent.load(Ordering::Relaxed));
+        stats[8] = c.telemetry.host_volume.load(Ordering::Relaxed) as i64;
+        stats[9] = c.telemetry.max_group_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[10] = c.telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[11] = c.telemetry.packet_interval_us.load(Ordering::Relaxed) as i64;
+        stats[12] = c.telemetry.network_jitter_us.load(Ordering::Relaxed) as i64;
+        stats[13] = c.telemetry.adaptive_buffer_us.load(Ordering::Relaxed) as i64;
+        stats[14] = c.telemetry.target_buffer_us.load(Ordering::Relaxed) as i64;
+        stats[15] = c.telemetry.buffered_audio_us.load(Ordering::Relaxed) as i64;
+        stats[16] = c.telemetry.group_sync_extra_us.load(Ordering::Relaxed) as i64;
+        stats[17] = c.telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[18] = i64::from(c.telemetry.prebuffer_ready.load(Ordering::Relaxed));
+        stats[19] = c.telemetry.codec_mode.load(Ordering::Relaxed) as i64;
+        stats[20] = (latency.estimated_one_way_ms() * 10.0).round() as i64;
+        stats[21] = (latency.codec_lookahead_ms * 10.0).round() as i64;
+        stats[24] = c.telemetry.client_vu_peak_pct.load(Ordering::Relaxed) as i64;
+        write_v11_telemetry_slots(
+            &mut stats,
+            c.telemetry.client_vu_peak_lr_packed.load(Ordering::Relaxed),
+            c.telemetry.protocol_mismatch.load(Ordering::Relaxed),
+        );
+    }
+    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
+        // Pack Party Host telemetry into slots 22 and 23:
+        // stats[22]: (capture_vu << 40) | (remote_cmd << 32) | (bound_port << 16)
+        //            | (active_codec_mode << 8) | listener_count
+        // stats[23]: party max_group_delay_ms
+        let listeners = tx.party_telemetry.listener_count.load(Ordering::Relaxed) as i64;
+        let mode = tx.party_telemetry.active_codec_mode.load(Ordering::Relaxed) as i64;
+        let port = tx.party_telemetry.bound_port as i64;
+        // Telemetry polling must be read-only: the UI calls this every
+        // 60-250 ms for the VU meter, so consuming the pending command here
+        // would steal peer media keys from partyMediaPollRunnable. The
+        // dedicated nativeTakePartyMediaCommand() owns consumption.
+        let remote_cmd = tx
+            .party_telemetry
+            .pending_remote_media_cmd
+            .load(Ordering::Relaxed) as i64;
+        let party_vu = tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed) as i64;
+        stats[22] =
+            (party_vu << 40) | (remote_cmd << 32) | (port << 16) | (mode << 8) | listeners;
+        stats[23] = tx
+            .party_telemetry
+            .max_group_delay_ms
+            .load(Ordering::Relaxed) as i64;
+    }
+    stats
+}
+
+/// Trigger the 180 ms 1 kHz acoustic role-identification ping chime on the
+/// active client engine. Returns `true` if an active engine was triggered.
+pub fn android_trigger_ping_chime() -> bool {
+    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+        client.trigger_ping_chime();
+        true
+    } else {
+        false
+    }
+}
+
+/// Export the rolling 30-second stereo PCM16 audio snapshot from the active
+/// client engine as RIFF/WAVE bytes (empty if no client engine is active).
+pub fn android_export_snapshot_wav() -> Vec<u8> {
+    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+        client.export_snapshot_wav()
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod android_native {
     use super::*;
     use jni::objects::{JClass, JString};
-    use jni::sys::{jboolean, jfloat, jint, jintArray, jlong, jlongArray, jstring};
+    use jni::sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jstring};
     use jni::JNIEnv;
 
     #[no_mangle]
@@ -2189,70 +2303,15 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jlongArray {
-        // Keep this array length and index order in sync with the Kotlin
-        // `LongArray(25)` telemetry buffer: 0..10 legacy counters, 11..21 live
-        // latency breakdown, 22..23 party host, 24 client output VU peak.
-        let mut stats = [0i64; 25];
-        if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            let latency = c.telemetry.latency_snapshot(0.0);
-            stats[0] = c.telemetry.packets_received.load(Ordering::Relaxed) as i64;
-            stats[1] = c.telemetry.primary_frames_played.load(Ordering::Relaxed) as i64;
-            stats[2] = c.telemetry.fec_healed_frames.load(Ordering::Relaxed) as i64;
-            stats[3] = c.telemetry.plc_extrapolated_frames.load(Ordering::Relaxed) as i64;
-            stats[4] = c.telemetry.clock_drift_ppm.load(Ordering::Relaxed) as i64;
-            stats[5] = c.telemetry.auth_failures.load(Ordering::Relaxed) as i64;
-            stats[6] = c
-                .telemetry
-                .seconds_since_last_packet
-                .load(Ordering::Relaxed) as i64;
-            stats[7] = i64::from(c.telemetry.server_dtx_silent.load(Ordering::Relaxed));
-            stats[8] = c.telemetry.host_volume.load(Ordering::Relaxed) as i64;
-            stats[9] = c.telemetry.max_group_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[10] = c.telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[11] = c.telemetry.packet_interval_us.load(Ordering::Relaxed) as i64;
-            stats[12] = c.telemetry.network_jitter_us.load(Ordering::Relaxed) as i64;
-            stats[13] = c.telemetry.adaptive_buffer_us.load(Ordering::Relaxed) as i64;
-            stats[14] = c.telemetry.target_buffer_us.load(Ordering::Relaxed) as i64;
-            stats[15] = c.telemetry.buffered_audio_us.load(Ordering::Relaxed) as i64;
-            stats[16] = c.telemetry.group_sync_extra_us.load(Ordering::Relaxed) as i64;
-            stats[17] = c.telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[18] = i64::from(c.telemetry.prebuffer_ready.load(Ordering::Relaxed));
-            stats[19] = c.telemetry.codec_mode.load(Ordering::Relaxed) as i64;
-            stats[20] = (latency.estimated_one_way_ms() * 10.0).round() as i64;
-            stats[21] = (latency.codec_lookahead_ms * 10.0).round() as i64;
-            stats[24] = c.telemetry.client_vu_peak_pct.load(Ordering::Relaxed) as i64;
-        }
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            // Pack Party Host telemetry into slots 22 and 23:
-            // stats[22]: (capture_vu << 40) | (remote_cmd << 32) | (bound_port << 16)
-            //            | (active_codec_mode << 8) | listener_count
-            // stats[23]: party max_group_delay_ms
-            let listeners = tx.party_telemetry.listener_count.load(Ordering::Relaxed) as i64;
-            let mode = tx.party_telemetry.active_codec_mode.load(Ordering::Relaxed) as i64;
-            let port = tx.party_telemetry.bound_port as i64;
-            // Telemetry polling must be read-only: the UI calls this every
-            // 60-250 ms for the VU meter, so consuming the pending command here
-            // would steal peer media keys from partyMediaPollRunnable. The
-            // dedicated nativeTakePartyMediaCommand() owns consumption.
-            let remote_cmd = tx
-                .party_telemetry
-                .pending_remote_media_cmd
-                .load(Ordering::Relaxed) as i64;
-            let party_vu = tx
-                .party_telemetry
-                .capture_vu_peak_pct
-                .load(Ordering::Relaxed) as i64;
-            stats[22] =
-                (party_vu << 40) | (remote_cmd << 32) | (port << 16) | (mode << 8) | listeners;
-            stats[23] = tx
-                .party_telemetry
-                .max_group_delay_ms
-                .load(Ordering::Relaxed) as i64;
-        }
-        let Ok(arr) = env.new_long_array(25) else {
+        let stats = android_collect_telemetry();
+        let Ok(arr) = env.new_long_array(stats.len() as i32) else {
+            let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        let _ = env.set_long_array_region(&arr, 0, &stats);
+        if env.set_long_array_region(&arr, 0, &stats).is_err() {
+            let _ = env.exception_clear();
+            return std::ptr::null_mut();
+        }
         arr.into_raw()
     }
 
@@ -2398,6 +2457,37 @@ pub mod android_native {
             }
         };
         android_install_crash_hook(&path);
+    }
+
+    /// Trigger the 180 ms 1 kHz role-identification ping chime on the active
+    /// client engine. Returns JNI true (`1`) if triggered, false (`0`) if idle.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerPingChime(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        if android_trigger_ping_chime() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Export the rolling 30-second stereo PCM16 audio snapshot as a RIFF/WAVE
+    /// byte array (empty array if no active client engine; never panics).
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeExportSnapshotWav(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jbyteArray {
+        let wav = android_export_snapshot_wav();
+        match env.byte_array_from_slice(&wav) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
     }
 }
 
@@ -2831,6 +2921,7 @@ mod tests {
             hardware_delay_ms: 17,
             feedback_seq: 1,
             auth_tag: [0u8; 16],
+            ..Default::default()
         };
         let mut bytes = [0u8; CONTROL_FEEDBACK_LEN];
         fb.encode(&mut bytes);
@@ -3185,5 +3276,38 @@ mod tests {
         // Out-of-range values clamp before scaling.
         assert_eq!(db_to_tenths(100.0, -12.0, 24.0), 240);
         assert_eq!(db_to_tenths(-100.0, -12.0, 24.0), -120);
+    }
+
+    #[test]
+    fn test_v11_telemetry_slots_append_stereo_vu_and_protocol_mismatch() {
+        let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
+        assert_eq!(stats.len(), 28);
+
+        // Preserve legacy mono peak in slot 24 while populating v1.1 slots 25..28.
+        stats[24] = 88;
+        let packed = (37u16 << 8) | 88u16;
+        write_v11_telemetry_slots(&mut stats, packed, true);
+        assert_eq!(stats[24], 88);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_LEFT], 37);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_RIGHT], 88);
+        assert_eq!(stats[TELEMETRY_IDX_PROTOCOL_MISMATCH], 1);
+
+        // Clearing protocol mismatch flips slot 27 back to 0 without disturbing VU.
+        write_v11_telemetry_slots(&mut stats, 100u16 << 8, false);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_LEFT], 100);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_RIGHT], 0);
+        assert_eq!(stats[TELEMETRY_IDX_PROTOCOL_MISMATCH], 0);
+    }
+
+    #[test]
+    fn test_v11_idle_jni_helpers_never_panic_without_active_client() {
+        // Ensure clean idle state if no client is running.
+        assert!(!android_trigger_ping_chime());
+        assert!(android_export_snapshot_wav().is_empty());
+        let idle = android_collect_telemetry();
+        assert_eq!(idle.len(), ANDROID_TELEMETRY_LEN);
+        assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_LEFT], 0);
+        assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_RIGHT], 0);
+        assert_eq!(idle[TELEMETRY_IDX_PROTOCOL_MISMATCH], 0);
     }
 }

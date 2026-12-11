@@ -6,28 +6,31 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use audioshare_client_engine::sim_internals::{
-    adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots,
+    adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots, OwdTracker,
     clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_for_link,
     decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
     effective_link_ceiling, fifo_target_subframes, hal_burst_margin_for_link,
     heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
     is_link_jittering, is_usb_link, needs_stream_resync, plc_emergency_watermark_samples,
     primary_is_opus, reset_on_plc_burst_resync, resync_ahead_subframes, resync_behind_subframes,
-    should_advance_client_playhead, should_hold_missing_slot, should_jump_live_edge_blackout,
-    spike_cushion_subframes, trim_post_stall_backlog_with_hal, update_pkt_subframe_count,
-    update_scan_shield, wifi_floor_for_packet, ClientTelemetry, ClockAnchorSample,
-    ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
-    ADAPTIVE_DECAY_MAX_FEC_PERMILLE, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
+    medium_blackout_relock_cushion, should_advance_client_playhead, should_hold_missing_slot,
+    should_jump_live_edge_blackout, should_relock_medium_blackout, spike_cushion_subframes,
+    trim_post_stall_backlog_with_hal, update_pkt_subframe_count, update_scan_shield,
+    wifi_floor_for_packet, ClientTelemetry, ClockAnchorSample, ClockSetpointAnchor, LossWindow,
+    OpusRingSlot, OpusStreamDecoder, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
+    MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS, MEDIUM_BLACKOUT_RELOCK_WINDOW,
+    PLC_EMERGENCY_WATERMARK_SUBFRAMES,
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
     encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active,
-    opus_red_strides_for_loss, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
+    opus_red_strides_for_link_with_bt, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
     split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
-    MAX_OPUS_SUBFRAME_BYTES, OPUS_WARM_IDLE_COOLDOWN, SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE,
-    SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES, TAG_OPUS_RED, TAG_OPUS_RLD,
+    MAX_OPUS_SUBFRAME_BYTES, OPUS_WARM_IDLE_COOLDOWN,
+    BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE, SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES,
+    TAG_OPUS_RED, TAG_OPUS_RLD,
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::{
@@ -42,6 +45,7 @@ use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
 };
 
+pub use crate::metrics::SimReport;
 use crate::metrics::{
     analyze_output_with_events, percentile, AlignedWavBuffers, AnalyzeConfig, QualityReport,
     SimCounters,
@@ -81,6 +85,8 @@ pub enum TransportMode {
     WifiSpikeThenCleanRecovery,
     WifiDupAndReorderStorm,
     SeqWrapMidClump,
+    WifiBtA2dpCoexTorture,
+    WifiMeshRoamingBlackout,
     UsbClean,
     UsbCoalescingStall,
 }
@@ -115,6 +121,8 @@ impl TransportMode {
             Self::WifiSpikeThenCleanRecovery,
             Self::WifiDupAndReorderStorm,
             Self::SeqWrapMidClump,
+            Self::WifiBtA2dpCoexTorture,
+            Self::WifiMeshRoamingBlackout,
             Self::UsbClean,
             Self::UsbCoalescingStall,
         ]
@@ -149,6 +157,8 @@ impl TransportMode {
             Self::WifiSpikeThenCleanRecovery => "wifi_spike_then_clean_recovery",
             Self::WifiDupAndReorderStorm => "wifi_dup_and_reorder_storm",
             Self::SeqWrapMidClump => "seq_wrap_mid_clump",
+            Self::WifiBtA2dpCoexTorture => "wifi_bt_a2dp_coex_torture",
+            Self::WifiMeshRoamingBlackout => "wifi_mesh_roaming_blackout",
             Self::UsbClean => "usb_clean",
             Self::UsbCoalescingStall => "usb_coalesce_stall",
         }
@@ -294,6 +304,16 @@ pub struct SimConfig {
     pub bt_coex: bool,
     pub smart_dtx: bool,
     pub capture_wavs: bool,
+    /// Optional `(min_ms, max_ms)` uplink control-feedback transport latency range.
+    /// `None` selects profile-appropriate defaults: `(5.0, 15.0)` ms for Wi-Fi
+    /// and `(0.5, 1.5)` ms for USB.
+    pub uplink_feedback_delay_ms: Option<(f64, f64)>,
+    /// Optional starting offset added (with wrapping) to wire `tx_timestamp_us`
+    /// (and offset RX timestamps when non-zero) to exercise `u32::MAX` rollover.
+    pub tx_timestamp_offset_us: u32,
+    /// Optional deterministic interval (ms) that forces alternating
+    /// `Lossless16 <-> OpusRld(192)` codec switches on the host TX path.
+    pub forced_codec_toggle_ms: Option<f64>,
 }
 
 impl Default for SimConfig {
@@ -314,6 +334,9 @@ impl Default for SimConfig {
             bt_coex: false,
             smart_dtx: false,
             capture_wavs: false,
+            uplink_feedback_delay_ms: None,
+            tx_timestamp_offset_us: 0,
+            forced_codec_toggle_ms: None,
         }
     }
 }
@@ -746,6 +769,7 @@ struct NetworkChannel {
     ge_bad: bool,
     last_dtx_hb: Option<Vec<u8>>,
     reordered_hb_injected: bool,
+    mesh_stale_burst_count: u8,
 }
 
 impl NetworkChannel {
@@ -765,6 +789,7 @@ impl NetworkChannel {
             TransportMode::WifiDolbySession2 => 1_500.0,
             TransportMode::WifiSpikeThenCleanRecovery => 4_100.0,
             TransportMode::SeqWrapMidClump => 120.0,
+            TransportMode::WifiBtA2dpCoexTorture => 850.0,
             _ => 2_000.0,
         };
         Self {
@@ -781,6 +806,7 @@ impl NetworkChannel {
             ge_bad: false,
             last_dtx_hb: None,
             reordered_hb_injected: false,
+            mesh_stale_burst_count: 0,
         }
     }
 
@@ -1272,6 +1298,46 @@ impl NetworkChannel {
                 }
                 self.in_flight.push((arr, bytes));
             }
+            TransportMode::WifiBtA2dpCoexTorture => {
+                // 2.4 GHz BT A2DP / Wi-Fi shared-antenna TDM switching:
+                // periodic 35-85 ms antenna stalls + bursty reordering + ~1.2% loss.
+                if self.ge_loss(0.45, 0.012) {
+                    counters.packets_lost += 1;
+                    return;
+                }
+                if send_t >= self.next_wifi_stall_ms {
+                    let stall_dur = 35.0 + self.rng.next_f64() * 50.0;
+                    self.wifi_stall_until_ms = send_t + stall_dur;
+                    self.next_wifi_stall_ms = send_t + 650.0 + self.rng.next_f64() * 400.0;
+                }
+                let jitter = 1.2 + (4.5f64.ln() + 0.8 * self.rng.next_normal()).exp().min(40.0);
+                let arr = if send_t < self.wifi_stall_until_ms {
+                    self.wifi_stall_until_ms + 0.12 * self.rng.next_f64()
+                } else {
+                    send_t + jitter
+                };
+                self.in_flight.push((arr, bytes));
+            }
+            TransportMode::WifiMeshRoamingBlackout => {
+                // Mesh AP roam: clean -> 420 ms total silence (4000..4420 ms)
+                // followed by a 20-packet stale burst flushed at 4420 ms -> clean recovery.
+                if (4_000.0..4_420.0).contains(&send_t) {
+                    if self.mesh_stale_burst_count < 20 {
+                        let idx = self.mesh_stale_burst_count as f64;
+                        self.mesh_stale_burst_count += 1;
+                        self.in_flight.push((4_420.0 + idx * 0.15, bytes));
+                    } else {
+                        counters.packets_lost += 1;
+                    }
+                    return;
+                }
+                if self.rng.next_f64() < 0.002 {
+                    counters.packets_lost += 1;
+                    return;
+                }
+                let jitter = 0.8 + (2.0f64.ln() + 0.55 * self.rng.next_normal()).exp().min(14.0);
+                self.in_flight.push((send_t + jitter, bytes));
+            }
         }
     }
 
@@ -1346,6 +1412,7 @@ impl NetworkChannel {
             | TransportMode::WifiApClumpResync184
             | TransportMode::WifiDolbySession2
             | TransportMode::WifiDupAndReorderStorm => 12.0,
+            TransportMode::WifiBtA2dpCoexTorture => 18.0,
             _ => 0.0,
         };
         if reorder_pct > 0.0 && arrived.len() >= 2 && self.rng.next_f64() * 100.0 < reorder_pct {
@@ -1374,6 +1441,8 @@ struct HostTxState {
     probe_gate: SmartAutoProbeGate,
     clean_link_promoter: CleanLinkPromoter,
     feedback_permille: u16,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
     last_feedback_rx_ms: f64,
     last_sweep_ms: f64,
     roam_restart_done: bool,
@@ -1419,6 +1488,8 @@ impl HostTxState {
             probe_gate: SmartAutoProbeGate::new(),
             clean_link_promoter: CleanLinkPromoter::new(),
             feedback_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
             last_feedback_rx_ms: 0.0,
             last_sweep_ms: 1_000.0,
             roam_restart_done: false,
@@ -1466,7 +1537,9 @@ impl HostTxState {
             is_usb,
         );
         if profile == QualityProfile::SmartAuto
-            && self.loss_governor.value() > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            && cand_sf == 4
+            && !(bt_active
+                && self.loss_governor.value() >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE)
             && !self.high_loss_gate.allows_four_subframes()
         {
             cand_sf = 2;
@@ -1530,8 +1603,10 @@ pub(crate) struct ClientRxState {
     jitter_estimate_us: f32,
     prev_rx_us: Option<u32>,
     prev_tx_us: u32,
+    rx_ts_offset_us: u32,
     scan_shield_until: Option<Instant>,
     scan_shield_subframes: f32,
+    medium_blackout_relock_until: Option<Instant>,
     cushion_hold_until: Instant,
     prev_clock_target_subframes: usize,
     last_rx_packet_ms: Option<f64>,
@@ -1548,6 +1623,7 @@ pub(crate) struct ClientRxState {
     last_plc_emit_ms: Option<f64>,
     consecutive_fec_heals: u16,
     loss_window: LossWindow,
+    owd_tracker: OwdTracker,
     dither_rng: u32,
 }
 
@@ -1581,8 +1657,10 @@ impl ClientRxState {
             jitter_estimate_us: 0.0,
             prev_rx_us: None,
             prev_tx_us: 0,
+            rx_ts_offset_us: 0,
             scan_shield_until: None,
             scan_shield_subframes: 0.0,
+            medium_blackout_relock_until: None,
             cushion_hold_until: t0,
             prev_clock_target_subframes: fifo_target_subframes(floor),
             last_rx_packet_ms: None,
@@ -1599,6 +1677,7 @@ impl ClientRxState {
             last_plc_emit_ms: None,
             consecutive_fec_heals: 0,
             loss_window: LossWindow::default(),
+            owd_tracker: OwdTracker::new(),
             dither_rng: 1,
         }
     }
@@ -1748,6 +1827,7 @@ pub(crate) fn ingest_arrived_packets(
                 rx.consecutive_empty_ticks = 0;
                 rx.last_plc_emit_ms = None;
                 rx.prev_rx_us = None;
+                rx.owd_tracker.reset();
             }
             rx.last_rx_packet_ms = Some(t_ms);
             continue;
@@ -1870,6 +1950,7 @@ pub(crate) fn ingest_arrived_packets(
                 rx.clock_anchor.reset();
                 rx.shadow_phase = 0.0;
                 rx.consecutive_empty_ticks = 0;
+                rx.medium_blackout_relock_until = None;
                 rx.last_plc_emit_ms = None;
                 rx.backwards_resync_candidate = None;
             }
@@ -1881,7 +1962,7 @@ pub(crate) fn ingest_arrived_packets(
             parsed.header.subframe_count,
         );
 
-        let rx_now_us = (t_ms * 1000.0) as u32;
+        let rx_now_us = ((t_ms * 1000.0) as u32).wrapping_add(rx.rx_ts_offset_us);
         let tx_now_us = parsed.header.tx_timestamp_us;
         rx.last_rx_packet_ms = Some(t_ms);
         if let Some(prx) = rx.prev_rx_us {
@@ -1893,6 +1974,7 @@ pub(crate) fn ingest_arrived_packets(
         }
         rx.prev_rx_us = Some(rx_now_us);
         rx.prev_tx_us = tx_now_us;
+        let _ = rx.owd_tracker.observe(rx_now_us, tx_now_us, summary.packets == 1);
 
         let opus_primary = primary_is_opus(parsed.header.mode, parsed.primary_payload);
         if !opus_primary {
@@ -1921,6 +2003,10 @@ pub(crate) fn ingest_arrived_packets(
             let delta_play = s.wrapping_sub(rx.next_play_seq) as i16;
             if delta_play < 0 {
                 counters.late_dropped_subframes += 1;
+                let late_ms = (-delta_play) as f64 * 2.5;
+                if late_ms > counters.late_arrival_max_ms {
+                    counters.late_arrival_max_ms = late_ms;
+                }
                 cursor += sub_len;
                 continue;
             }
@@ -2034,11 +2120,18 @@ pub(crate) fn ingest_arrived_packets(
             .min(ceiling.max(rx.scan_shield_subframes));
 
         let pre_empty = rx.consecutive_empty_ticks;
-        if pre_empty >= 16 {
+        let relock_window_active = rx.medium_blackout_relock_until.is_some_and(|u| now < u);
+        if pre_empty >= 16 || relock_window_active {
             let scan_shield_active = rx.scan_shield_until.is_some_and(|u| now < u);
             let cur_target_fifo_sf = fifo_target_subframes(
                 rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf),
             ) as i16;
+            let relock_cushion = medium_blackout_relock_cushion(
+                rx.initial_wifi_floor,
+                hal_burst_sf,
+                hal_margin_sf,
+            );
+            let relock_target_sf = fifo_target_subframes(relock_cushion) as i16;
             let fifo_now_sf = rx
                 .resampler
                 .samples_to_subframes(rx.burst_fifo.available_samples())
@@ -2046,15 +2139,30 @@ pub(crate) fn ingest_arrived_packets(
             let ahead = resync_ahead_subframes(fifo_now_sf);
             let d_min = summary.min_seq.wrapping_sub(rx.next_play_seq) as i16;
             let d_max = summary.max_end_seq.wrapping_sub(rx.next_play_seq) as i16;
-            if should_jump_live_edge_blackout(
+            let medium_relock = should_relock_medium_blackout(
                 pre_empty,
-                pre_batch_latest.wrapping_sub(rx.next_play_seq) as i16,
-                d_min.max(d_max),
-                cur_target_fifo_sf,
+                relock_window_active,
+                d_max,
+                relock_target_sf,
                 ahead,
-                scan_shield_active,
-            ) {
-                if !usb_link {
+            );
+            let standard_jump = !medium_relock
+                && should_jump_live_edge_blackout(
+                    pre_empty,
+                    pre_batch_latest.wrapping_sub(rx.next_play_seq) as i16,
+                    d_min.max(d_max),
+                    cur_target_fifo_sf,
+                    ahead,
+                    scan_shield_active,
+                );
+            if medium_relock || standard_jump {
+                if medium_relock {
+                    rx.scan_shield_until = None;
+                    rx.scan_shield_subframes = 0.0;
+                    rx.adaptive_wifi_subframes = relock_cushion;
+                    rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 2_000);
+                    rx.medium_blackout_relock_until = None;
+                } else if !usb_link {
                     let stall_span = pre_empty.max(d_max.max(0) as u16);
                     if try_arm_scan_shield(bt_active, stall_span, t_ms, now, rx, events) {
                         let ceil = effective_link_ceiling(
@@ -2114,6 +2222,7 @@ pub(crate) fn ingest_arrived_packets(
                     rx.next_play_seq = target;
                     rx.sequencer.arm_declick();
                     rx.consecutive_empty_ticks = 0;
+                    rx.medium_blackout_relock_until = None;
                     rx.last_plc_emit_ms = None;
                     rx.resampler.reset_clock_window();
                 }
@@ -2163,7 +2272,17 @@ pub(crate) fn refill_rx_fifo(
         rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
     }
 
-    let base_target = rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
+    let relock_cap_active = rx.medium_blackout_relock_until.is_some_and(|u| now < u);
+    let effective_adaptive = if relock_cap_active {
+        rx.adaptive_wifi_subframes.min(medium_blackout_relock_cushion(
+            rx.initial_wifi_floor,
+            hal_burst_sf,
+            hal_margin_sf,
+        ))
+    } else {
+        rx.adaptive_wifi_subframes
+    };
+    let base_target = effective_adaptive.max(hal_burst_sf + hal_margin_sf);
     let base_fifo_subframes = fifo_target_subframes(base_target);
     if base_fifo_subframes + 2 <= rx.prev_clock_target_subframes {
         rx.resampler.reset_clock_window();
@@ -2381,6 +2500,7 @@ pub(crate) fn refill_rx_fifo(
                             (rx.adaptive_wifi_subframes + 0.15).min(ceil);
                     }
                     counters.fec_healed_frames += 1;
+                    counters.red_healed_count += 1;
                 } else {
                     rx.consecutive_fec_heals = 0;
                     rx.loss_window.record_primary();
@@ -2400,6 +2520,9 @@ pub(crate) fn refill_rx_fifo(
                 rx.last_plc_emit_ms = if was_live_edge { Some(t_ms) } else { None };
                 rx.loss_window.record_fec();
                 rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 4_000);
+                if rx.consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS {
+                    rx.medium_blackout_relock_until = Some(now + MEDIUM_BLACKOUT_RELOCK_WINDOW);
+                }
                 let shield_armed = if usb_link {
                     false
                 } else {
@@ -2553,6 +2676,7 @@ pub(crate) fn step_rx_feedback_window(
     configured_floor: f32,
 ) -> u16 {
     let raw = rx.loss_window.close();
+    rx.owd_tracker.close_window();
     if rx.adaptive_wifi_subframes > rx.initial_wifi_floor
         && now >= rx.cushion_hold_until
         && raw <= ADAPTIVE_DECAY_MAX_FEC_PERMILLE
@@ -2582,14 +2706,15 @@ pub(crate) fn step_rx_hal_output(
     let avail_samples = rx.burst_fifo.available_samples();
     if rx.prebuffer_ready && avail_samples > 0 && avail_samples < hal_burst_samples {
         counters.partial_xruns += 1;
+        if hal_end_ms >= 1_500.0 {
+            counters.cushion_headroom_min_ms = 0.0;
+        }
         rx.ring_underruns += 1;
         let partial_frames = avail_samples / 2;
-        let popped = rx
+        let _ = rx
             .burst_fifo
-            .pop_exact_or_dither(&mut hal_out[..avail_samples], &mut rx.dither_rng);
-        if popped {
-            rx.limiter.process_in_place(&mut hal_out[..avail_samples]);
-        }
+            .pop_exact_or_dither(hal_out, &mut rx.dither_rng);
+        rx.limiter.process_in_place(hal_out);
         for f in 0..partial_frames {
             let ts_opt = rx.fifo_ts.pop_front().flatten();
             let out_t = hal_end_ms - ((hal_frames - 1 - f) as f64) * dt_out_ms;
@@ -2600,7 +2725,7 @@ pub(crate) fn step_rx_hal_output(
         }
         for f in partial_frames..hal_frames {
             let out_t = hal_end_ms - ((hal_frames - 1 - f) as f64) * dt_out_ms;
-            out_frames.push((0.0, 0.0, out_t, None));
+            out_frames.push((hal_out[f * 2], hal_out[f * 2 + 1], out_t, None));
         }
     } else {
         let ok = rx.prebuffer_ready
@@ -2610,6 +2735,9 @@ pub(crate) fn step_rx_hal_output(
         if !ok {
             if rx.prebuffer_ready {
                 counters.xruns += 1;
+                if hal_end_ms >= 1_500.0 {
+                    counters.cushion_headroom_min_ms = 0.0;
+                }
                 rx.ring_underruns += 1;
             }
             for f in 0..hal_frames {
@@ -2629,6 +2757,9 @@ pub(crate) fn step_rx_hal_output(
                 if tot_post < counters.post_hal_min_buf_ms {
                     counters.post_hal_min_buf_ms = tot_post;
                 }
+                if tot_post < counters.cushion_headroom_min_ms {
+                    counters.cushion_headroom_min_ms = tot_post;
+                }
                 if tot_post < hal_period_ms {
                     counters.post_hal_below_burst += 1;
                 }
@@ -2643,6 +2774,60 @@ pub(crate) fn step_rx_hal_output(
                 }
             }
         }
+    }
+}
+
+/// Deterministic delayed uplink queue modeling client -> host control feedback
+/// (`ASULCTR3`) transport latency without perturbing the downlink channel RNG.
+#[derive(Clone, Copy)]
+struct UplinkFeedbackSample {
+    raw_permille: u16,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+}
+
+struct UplinkFeedbackQueue {
+    rng: Rng,
+    min_delay_ms: f64,
+    max_delay_ms: f64,
+    in_flight: Vec<(f64, UplinkFeedbackSample)>,
+}
+
+impl UplinkFeedbackQueue {
+    fn new(min_delay_ms: f64, max_delay_ms: f64) -> Self {
+        let lo = min_delay_ms.max(0.0);
+        let hi = max_delay_ms.max(lo);
+        Self {
+            rng: Rng::new(0xFB00_0001_A5E1_1101),
+            min_delay_ms: lo,
+            max_delay_ms: hi,
+            in_flight: Vec::with_capacity(8),
+        }
+    }
+
+    fn enqueue(&mut self, now_ms: f64, sample: UplinkFeedbackSample) {
+        let span = self.max_delay_ms - self.min_delay_ms;
+        let delay = self.min_delay_ms + span * self.rng.next_f64();
+        self.in_flight.push((now_ms + delay, sample));
+    }
+
+    fn next_arr_ms(&self) -> f64 {
+        self.in_flight
+            .iter()
+            .map(|(arr, _)| *arr)
+            .fold(f64::MAX, f64::min)
+    }
+
+    fn pop_ready(&mut self, now_ms: f64) -> Option<UplinkFeedbackSample> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_arr = f64::MAX;
+        for (i, &(arr, _)) in self.in_flight.iter().enumerate() {
+            if arr <= now_ms + 1e-9 && arr < best_arr {
+                best_arr = arr;
+                best_idx = Some(i);
+            }
+        }
+        best_idx.map(|i| self.in_flight.swap_remove(i).1)
     }
 }
 
@@ -2663,6 +2848,16 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let mut host = HostTxState::new(config, t0);
     let mut net = NetworkChannel::new(config.transport, bt_active);
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
+    if config.tx_timestamp_offset_us != 0 {
+        // Offset RX by -1.5 s relative to TX so TX and RX wrap u32::MAX at distinct times.
+        rx.rx_ts_offset_us = config.tx_timestamp_offset_us.wrapping_sub(1_500_000);
+    }
+    let (fb_min_ms, fb_max_ms) = match config.uplink_feedback_delay_ms {
+        Some((lo, hi)) => (lo, hi),
+        None if is_usb => (0.5, 1.5),
+        None => (5.0, 15.0),
+    };
+    let mut uplink_fb = UplinkFeedbackQueue::new(fb_min_ms, fb_max_ms);
 
     let cap_frames = ((config.cap_period_ms * config.cap_rate_hz as f64) / 1000.0)
         .round()
@@ -2689,6 +2884,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
 
     let mut counters = SimCounters {
         post_hal_min_buf_ms: f64::MAX,
+        cushion_headroom_min_ms: f64::MAX,
         ..Default::default()
     };
     let mut target_buf_samples: Vec<f64> = Vec::with_capacity(8192);
@@ -2714,7 +2910,8 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
             .min(next_rx_poll_ms)
             .min(next_clock_sample_ms)
             .min(next_hal_ms)
-            .min(next_feedback_ms);
+            .min(next_feedback_ms)
+            .min(uplink_fb.next_arr_ms());
         if t_ms >= end_ms {
             break;
         }
@@ -2812,7 +3009,17 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
             }
 
             let (active_tx_codec, subframes_per_pkt) =
-                host.resolve_tx_codec(config, is_usb, bt_active, now);
+                if let Some(toggle_ms) = config.forced_codec_toggle_ms {
+                    let phase = ((t_ms / toggle_ms.max(25.0)).floor() as u64) % 2;
+                    let codec = if phase == 0 {
+                        ActiveTxCodec::Lossless16
+                    } else {
+                        ActiveTxCodec::OpusRld(192)
+                    };
+                    (codec, config.subframes_per_pkt.max(1) as usize)
+                } else {
+                    host.resolve_tx_codec(config, is_usb, bt_active, now)
+                };
             let needed_samples = subframes_per_pkt * SUBFRAME_STEREO_SAMPLES;
 
             if host.ring.available_samples() >= needed_samples {
@@ -2960,7 +3167,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                                 subframe_count: subframes_per_pkt as u8,
                                 encrypted: key.is_some(),
                                 sequence: base_seq,
-                                tx_timestamp_us: (t_ms * 1000.0) as u32,
+                                tx_timestamp_us: ((t_ms * 1000.0) as u32).wrapping_add(config.tx_timestamp_offset_us),
                                 primary_len: 0,
                                 fec_n1_len: 0,
                                 fec_n2_len: 0,
@@ -3186,9 +3393,12 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
                     let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                     let (full_n1, full_n2): (&[u8], &[u8]) = if opus_red_active {
-                        let (red_d1, red_d2) = opus_red_strides_for_loss(
+                        let (red_d1, red_d2) = opus_red_strides_for_link_with_bt(
                             host.loss_governor.value(),
                             subframes_per_pkt,
+                            host.jitter_p95_us,
+                            host.owd_gradient_ms_x10,
+                            bt_active,
                         );
                         host.opus_red.fec_slices_with_strides(red_d1, red_d2)
                     } else if suppress_adpcm {
@@ -3209,7 +3419,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                         subframe_count: subframes_per_pkt as u8,
                         encrypted: key.is_some(),
                         sequence: base_seq,
-                        tx_timestamp_us: (t_ms * 1000.0) as u32,
+                        tx_timestamp_us: ((t_ms * 1000.0) as u32).wrapping_add(config.tx_timestamp_offset_us),
                         primary_len: 0,
                         fec_n1_len: 0,
                         fec_n2_len: 0,
@@ -3263,7 +3473,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                                 let mut split_hdr = hdr;
                                 split_hdr.subframe_count = 1;
                                 split_hdr.sequence = base_seq.wrapping_add(split_idx as u16);
-                                split_hdr.tx_timestamp_us = (send_t * 1000.0) as u32;
+                                split_hdr.tx_timestamp_us = ((send_t * 1000.0) as u32).wrapping_add(config.tx_timestamp_offset_us);
                                 let sf_fec = split_packet_fec(
                                     split_idx,
                                     send_n1,
@@ -3389,11 +3599,26 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
             step_rx_clock_sample(&mut rx, hal_burst_sf_fixed, hal_margin_sf_fixed);
         }
 
-        // 5. Periodic 500 ms loss window & cushion decay
+        // 5. Periodic 500 ms loss window & cushion decay (enqueued onto delayed uplink)
         if (t_ms - next_feedback_ms).abs() < 1e-9 {
             next_feedback_ms += 500.0;
             let raw = step_rx_feedback_window(&mut rx, now, usb_link, bt_active, configured_floor);
+            uplink_fb.enqueue(
+                t_ms,
+                UplinkFeedbackSample {
+                    raw_permille: raw,
+                    jitter_p95_us: rx.owd_tracker.last_jitter_p95_us(),
+                    owd_gradient_ms_x10: rx.owd_tracker.last_owd_gradient_ms_x10(),
+                },
+            );
+        }
+
+        // 5b. Host receives delayed uplink feedback
+        while let Some(fb) = uplink_fb.pop_ready(t_ms) {
+            let raw = fb.raw_permille;
             host.feedback_permille = raw;
+            host.jitter_p95_us = fb.jitter_p95_us;
+            host.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
             host.last_feedback_rx_ms = t_ms;
             update_smart_auto_governor(
                 raw,
@@ -3427,6 +3652,9 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     counters.final_locked_ppm = rx.effective_ratio_ppm();
     if counters.post_hal_min_buf_ms == f64::MAX {
         counters.post_hal_min_buf_ms = 0.0;
+    }
+    if counters.cushion_headroom_min_ms == f64::MAX {
+        counters.cushion_headroom_min_ms = 0.0;
     }
     if !target_buf_samples.is_empty() {
         target_buf_samples.sort_by(|a, b| a.total_cmp(b));

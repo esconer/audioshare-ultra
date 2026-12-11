@@ -1,20 +1,38 @@
 use crate::crypto::{SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
 use crate::MAX_SAFE_UDP_PAYLOAD;
 
-/// Protocol v2 magic. Bumped from 0xA3 so legacy 0.2.1 clients fail cleanly.
-pub const WIRE_MAGIC: u8 = 0xA4;
-pub const HEADER_LEN: usize = 16;
+/// Protocol v3 magic. Bumped from 0xA4 (v2) so legacy peers fail cleanly and
+/// can be identified via [`is_legacy_v2_packet`].
+pub const WIRE_MAGIC: u8 = 0xA5;
+/// Legacy protocol v2 magic retained strictly for version-mismatch detection.
+pub const WIRE_MAGIC_V2: u8 = 0xA4;
+/// Wire v3 header length: 16-byte AAD-protected body + 2-byte CRC-16-CCITT.
+pub const HEADER_LEN: usize = 18;
+/// Length of the AAD-protected prefix of [`WireHeader`] (bytes `0..16`).
+pub const HEADER_AAD_LEN: usize = 16;
 /// Encrypted trailer: 4-byte per-session salt + 16-byte Poly1305 tag.
 pub const MAC_TAG_LEN: usize = NONCE_SALT_LEN + AEAD_TAG_LEN;
+/// Maximum net encrypted payload budget (`primary + fec_n1 + fec_n2`) inside
+/// [`MAX_SAFE_UDP_PAYLOAD`] (1380 - 18 - 20 = 1342 bytes).
+pub const MAX_ENCRYPTED_PAYLOAD_LEN: usize = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - MAC_TAG_LEN;
 
-/// Protocol v2 feedback magic (legacy "ASULCTRL" is rejected).
-pub const CONTROL_FEEDBACK_MAGIC: &[u8; 8] = b"ASULCTR2";
-pub const CONTROL_FEEDBACK_LEN: usize = 36;
+/// Protocol v3 feedback magic (`ASULCTR3`).
+pub const CONTROL_FEEDBACK_MAGIC: &[u8; 8] = b"ASULCTR3";
+/// Legacy protocol v2 feedback magic retained strictly for version-mismatch detection.
+pub const CONTROL_FEEDBACK_MAGIC_V2: &[u8; 8] = b"ASULCTR2";
+/// Length of the authenticated feedback body before the 16-byte HMAC-SHA256 tag.
+pub const CONTROL_FEEDBACK_BODY_LEN: usize = 32;
+/// Total length of a wire v3 [`ClientFeedbackPacket`] (32 B body + 16 B HMAC-SHA256).
+pub const CONTROL_FEEDBACK_LEN: usize = CONTROL_FEEDBACK_BODY_LEN + AEAD_TAG_LEN;
+/// Legacy protocol v2 feedback length (20 B body + 16 B HMAC-SHA256).
+const CONTROL_FEEDBACK_V2_LEN: usize = 36;
+/// Legacy protocol v2 wire header length (14 B body + 2 B CRC-16).
+const HEADER_V2_LEN: usize = 16;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecMode {
-    /// 0.0ms Lookahead Reversible Mid-Side + 2nd-Order LPC Lossless
+    /// 0.0ms Lookahead Reversible Mid-Side + Adaptive 0/1/2-Order LPC Lossless
     StudioLosslessLpc = 0,
     /// Uncompressed Raw 16-bit PCM
     RawPcm16 = 1,
@@ -46,8 +64,8 @@ impl CodecMode {
     }
 }
 
-/// 36-Byte Client -> Host Authenticated & Replay-Protected Feedback Packet
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 48-Byte Client -> Host Authenticated & Replay-Protected Feedback Packet (v3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientFeedbackPacket {
     /// Rolling FEC recovery rate in permille (0..=1000, where 50 = 5.0% packet loss)
     pub fec_rate_permille: u16,
@@ -71,6 +89,16 @@ pub struct ClientFeedbackPacket {
     pub hardware_delay_ms: u16,
     /// Strictly monotonic per-client sequence number preventing command replay.
     pub feedback_seq: u32,
+    /// True unrecovered packet loss rate in permille (0..=1000).
+    pub true_loss_permille: u16,
+    /// Late-arrival drop rate in permille (0..=1000).
+    pub late_drop_permille: u16,
+    /// 95th-percentile inter-arrival jitter in microseconds (0..=65535 us).
+    pub jitter_p95_us: u16,
+    /// Signed one-way delay gradient in tenths of a millisecond (ms * 10).
+    pub owd_gradient_ms_x10: i16,
+    /// Echoed host `WireHeader::tx_timestamp_us` for RTT estimation.
+    pub echo_tx_timestamp_us: u32,
     /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
     pub auth_tag: [u8; AEAD_TAG_LEN],
 }
@@ -84,20 +112,27 @@ impl ClientFeedbackPacket {
         out[13] = self.requested_mode;
         out[14..16].copy_from_slice(&self.hardware_delay_ms.to_be_bytes());
         out[16..20].copy_from_slice(&self.feedback_seq.to_be_bytes());
-        out[20..36].copy_from_slice(&self.auth_tag);
+        out[20..22].copy_from_slice(&self.true_loss_permille.to_be_bytes());
+        out[22..24].copy_from_slice(&self.late_drop_permille.to_be_bytes());
+        out[24..26].copy_from_slice(&self.jitter_p95_us.to_be_bytes());
+        out[26..28].copy_from_slice(&self.owd_gradient_ms_x10.to_be_bytes());
+        out[28..32].copy_from_slice(&self.echo_tx_timestamp_us.to_be_bytes());
+        out[32..48].copy_from_slice(&self.auth_tag);
     }
 
-    /// Encode, signing the 20-byte body when a session key is active. Without
+    /// Encode, signing the 32-byte body when a session key is active. Without
     /// a key the tag is explicitly zeroed (legacy unencrypted LAN/party mode).
     pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; CONTROL_FEEDBACK_LEN]) {
         self.encode(out);
         let tag = key
             .map(|k| {
-                let body: &[u8; 20] = out[..20].try_into().expect("20-byte feedback body");
+                let body: &[u8; CONTROL_FEEDBACK_BODY_LEN] = out[..CONTROL_FEEDBACK_BODY_LEN]
+                    .try_into()
+                    .expect("32-byte feedback body");
                 k.sign_feedback(body, self.feedback_seq)
             })
             .unwrap_or([0u8; AEAD_TAG_LEN]);
-        out[20..36].copy_from_slice(&tag);
+        out[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN].copy_from_slice(&tag);
     }
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
@@ -105,7 +140,7 @@ impl ClientFeedbackPacket {
             return None;
         }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];
-        auth_tag.copy_from_slice(&buf[20..36]);
+        auth_tag.copy_from_slice(&buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN]);
         Some(Self {
             fec_rate_permille: u16::from_be_bytes([buf[8], buf[9]]),
             bluetooth_delay_ms: u16::from_be_bytes([buf[10], buf[11]]),
@@ -113,6 +148,11 @@ impl ClientFeedbackPacket {
             requested_mode: buf[13],
             hardware_delay_ms: u16::from_be_bytes([buf[14], buf[15]]),
             feedback_seq: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            true_loss_permille: u16::from_be_bytes([buf[20], buf[21]]),
+            late_drop_permille: u16::from_be_bytes([buf[22], buf[23]]),
+            jitter_p95_us: u16::from_be_bytes([buf[24], buf[25]]),
+            owd_gradient_ms_x10: i16::from_be_bytes([buf[26], buf[27]]),
+            echo_tx_timestamp_us: u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]),
             auth_tag,
         })
     }
@@ -122,7 +162,8 @@ impl ClientFeedbackPacket {
     pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
         let packet = Self::decode(buf)?;
         if let Some(key) = key {
-            let body: &[u8; 20] = buf[..20].try_into().ok()?;
+            let body: &[u8; CONTROL_FEEDBACK_BODY_LEN] =
+                buf[..CONTROL_FEEDBACK_BODY_LEN].try_into().ok()?;
             if !key.verify_feedback(body, packet.feedback_seq, &packet.auth_tag) {
                 return None;
             }
@@ -132,6 +173,26 @@ impl ClientFeedbackPacket {
         }
         Some(packet)
     }
+}
+
+/// Detect a legacy protocol v2 (`ASULCTR2`, >= 36 B) feedback packet so hosts
+/// can surface an "Update app to v1.1" version-mismatch banner instead of
+/// silently dropping control traffic.
+#[inline]
+pub fn is_legacy_v2_feedback(buf: &[u8]) -> bool {
+    buf.len() >= CONTROL_FEEDBACK_V2_LEN && &buf[0..8] == CONTROL_FEEDBACK_MAGIC_V2
+}
+
+/// Detect a legacy protocol v2 (`0xA4`) audio packet with a valid v2 CRC-16
+/// over bytes `0..14` so peers can surface an "Update app to v1.1" banner.
+#[inline]
+pub fn is_legacy_v2_packet(buf: &[u8]) -> bool {
+    if buf.len() < HEADER_V2_LEN || buf[0] != WIRE_MAGIC_V2 {
+        return false;
+    }
+    let expected = WireHeader::compute_crc16_slice(&buf[..14]);
+    let actual = u16::from_be_bytes([buf[14], buf[15]]);
+    expected == actual
 }
 
 /// Replay gate for authenticated feedback. Unencrypted LAN/party feedback has
@@ -197,7 +258,7 @@ impl FeedbackReplayWindow {
     }
 }
 
-/// 16-Byte Wire Header (64-bit aligned, big-endian network serialization)
+/// 18-Byte Wire Header v3 (big-endian network serialization, 16 B AAD + 2 B CRC-16)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireHeader {
     pub mode: CodecMode,
@@ -206,8 +267,8 @@ pub struct WireHeader {
     pub sequence: u16,
     pub tx_timestamp_us: u32,
     pub primary_len: u16,
-    pub fec_n1_len: u8,
-    pub fec_n2_len: u8,
+    pub fec_n1_len: u16,
+    pub fec_n2_len: u16,
     pub host_volume: u8,
     pub stream_id: u8,
     pub header_crc16: u16,
@@ -227,7 +288,6 @@ pub enum WireError {
 
 impl WireHeader {
     /// Branchless L1-cache 256-entry byte lookup table for CRC-16-CCITT (poly 0x1021).
-    /// Halves the dependent lookup chain from 28 nibble steps to 14 byte steps per header.
     const CRC16_BYTE_LUT: [u16; 256] = {
         let mut table = [0u16; 256];
         let mut i = 0usize;
@@ -249,13 +309,18 @@ impl WireHeader {
     };
 
     #[inline]
-    pub fn compute_crc16(bytes_14: &[u8; 14]) -> u16 {
+    pub(crate) fn compute_crc16_slice(bytes: &[u8]) -> u16 {
         let mut crc: u16 = 0xFFFF;
-        for &b in bytes_14 {
+        for &b in bytes {
             let idx = ((crc >> 8) as u8) ^ b;
             crc = (crc << 8) ^ Self::CRC16_BYTE_LUT[idx as usize];
         }
         crc
+    }
+
+    #[inline]
+    pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        Self::compute_crc16_slice(bytes_16)
     }
 
     #[inline]
@@ -267,8 +332,10 @@ impl WireHeader {
         let seq_be = self.sequence.to_be_bytes();
         let ts_be = self.tx_timestamp_us.to_be_bytes();
         let prim_be = self.primary_len.to_be_bytes();
+        let fec1_be = self.fec_n1_len.to_be_bytes();
+        let fec2_be = self.fec_n2_len.to_be_bytes();
 
-        let first_14: [u8; 14] = [
+        let first_16: [u8; HEADER_AAD_LEN] = [
             WIRE_MAGIC,
             flags,
             seq_be[0],
@@ -279,16 +346,18 @@ impl WireHeader {
             ts_be[3],
             prim_be[0],
             prim_be[1],
-            self.fec_n1_len,
-            self.fec_n2_len,
+            fec1_be[0],
+            fec1_be[1],
+            fec2_be[0],
+            fec2_be[1],
             self.host_volume,
             self.stream_id,
         ];
 
-        let crc = Self::compute_crc16(&first_14).to_be_bytes();
-        out[..14].copy_from_slice(&first_14);
-        out[14] = crc[0];
-        out[15] = crc[1];
+        let crc = Self::compute_crc16(&first_16).to_be_bytes();
+        out[..HEADER_AAD_LEN].copy_from_slice(&first_16);
+        out[16] = crc[0];
+        out[17] = crc[1];
     }
 
     #[inline]
@@ -296,13 +365,16 @@ impl WireHeader {
         if buf.len() < HEADER_LEN {
             return Err(WireError::PacketTooShort);
         }
+        if buf.len() > MAX_SAFE_UDP_PAYLOAD {
+            return Err(WireError::PacketExceedsMtu);
+        }
         if buf[0] != WIRE_MAGIC {
             return Err(WireError::InvalidMagic);
         }
 
-        let first_14: &[u8; 14] = buf[..14].try_into().unwrap();
-        let expected_crc = Self::compute_crc16(first_14);
-        let actual_crc = u16::from_be_bytes([buf[14], buf[15]]);
+        let first_16: &[u8; HEADER_AAD_LEN] = buf[..HEADER_AAD_LEN].try_into().unwrap();
+        let expected_crc = Self::compute_crc16(first_16);
+        let actual_crc = u16::from_be_bytes([buf[16], buf[17]]);
         if expected_crc != actual_crc {
             return Err(WireError::HeaderCrcMismatch);
         }
@@ -321,10 +393,10 @@ impl WireHeader {
         let sequence = u16::from_be_bytes([buf[2], buf[3]]);
         let tx_timestamp_us = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let primary_len = u16::from_be_bytes([buf[8], buf[9]]);
-        let fec_n1_len = buf[10];
-        let fec_n2_len = buf[11];
-        let host_volume = buf[12];
-        let stream_id = buf[13];
+        let fec_n1_len = u16::from_be_bytes([buf[10], buf[11]]);
+        let fec_n2_len = u16::from_be_bytes([buf[12], buf[13]]);
+        let host_volume = buf[14];
+        let stream_id = buf[15];
 
         let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
         let total_expected = HEADER_LEN
@@ -333,6 +405,9 @@ impl WireHeader {
             + (fec_n2_len as usize)
             + mac_extra;
 
+        if total_expected > MAX_SAFE_UDP_PAYLOAD {
+            return Err(WireError::PacketExceedsMtu);
+        }
         if buf.len() < total_expected {
             return Err(WireError::PayloadLengthMismatch);
         }
@@ -380,7 +455,7 @@ impl<'a> ParsedPacket<'a> {
         })
     }
 
-    /// Parse and verify/decrypt in-place with ChaCha20-Poly1305 AEAD (v2).
+    /// Parse and verify/decrypt in-place with ChaCha20-Poly1305 AEAD (v3).
     #[inline]
     pub fn parse_and_decrypt(
         datagram: &'a mut [u8],
@@ -394,7 +469,7 @@ impl<'a> ParsedPacket<'a> {
 
         if header.encrypted {
             let key = session_key.ok_or(WireError::AuthenticationFailed)?;
-            let header_14: [u8; 14] = datagram[..14]
+            let header_16: [u8; HEADER_AAD_LEN] = datagram[..HEADER_AAD_LEN]
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
             let salt: [u8; NONCE_SALT_LEN] = datagram[payload_end..payload_end + NONCE_SALT_LEN]
@@ -405,7 +480,7 @@ impl<'a> ParsedPacket<'a> {
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
             if !key.decrypt_audio_in_place(
-                &header_14,
+                &header_16,
                 &header,
                 &salt,
                 &mut datagram[HEADER_LEN..payload_end],
@@ -458,16 +533,13 @@ pub fn pack_datagram_with_key(
     let mac_extra = if header.encrypted { MAC_TAG_LEN } else { 0 };
     let total_len = HEADER_LEN + primary.len() + fec_n1.len() + fec_n2.len() + mac_extra;
 
-    if total_len > MAX_SAFE_UDP_PAYLOAD
-        || fec_n1.len() > u8::MAX as usize
-        || fec_n2.len() > u8::MAX as usize
-    {
+    if total_len > MAX_SAFE_UDP_PAYLOAD {
         return Err(WireError::PacketExceedsMtu);
     }
 
     header.primary_len = primary.len() as u16;
-    header.fec_n1_len = fec_n1.len() as u8;
-    header.fec_n2_len = fec_n2.len() as u8;
+    header.fec_n1_len = fec_n1.len() as u16;
+    header.fec_n2_len = fec_n2.len() as u16;
 
     let mut hdr_bytes = [0u8; HEADER_LEN];
     header.encode(&mut hdr_bytes);
@@ -484,11 +556,11 @@ pub fn pack_datagram_with_key(
     cursor += fec_n2.len();
 
     if let Some(key) = session_key {
-        let header_14: [u8; 14] = hdr_bytes[..14]
+        let header_16: [u8; HEADER_AAD_LEN] = hdr_bytes[..HEADER_AAD_LEN]
             .try_into()
-            .expect("14-byte wire header prefix");
+            .expect("16-byte wire header prefix");
         let (salt, tag) =
-            key.encrypt_audio_in_place(&header_14, &header, &mut out_buf[HEADER_LEN..cursor]);
+            key.encrypt_audio_in_place(&header_16, &header, &mut out_buf[HEADER_LEN..cursor]);
         out_buf[cursor..cursor + NONCE_SALT_LEN].copy_from_slice(&salt);
         out_buf[cursor + NONCE_SALT_LEN..cursor + MAC_TAG_LEN].copy_from_slice(&tag);
         cursor += MAC_TAG_LEN;
@@ -522,8 +594,10 @@ mod tests {
         };
 
         let primary = [0xAAu8; 100];
-        let fec1 = [0xBBu8; 124];
-        let len = pack_datagram_with_key(hdr, &primary, &fec1, &[], Some(&key), &mut buf).unwrap();
+        let fec1 = [0xBBu8; 320]; // > 255 B proves u16 FEC length works
+        let fec2 = [0xCCu8; 280];
+        let len =
+            pack_datagram_with_key(hdr, &primary, &fec1, &fec2, Some(&key), &mut buf).unwrap();
 
         // Wrong key must fail authentication
         let mut copy_wrong = buf;
@@ -536,6 +610,58 @@ mod tests {
         let parsed = ParsedPacket::parse_and_decrypt(&mut buf[..len], Some(&key)).unwrap();
         assert_eq!(parsed.primary_payload, &primary);
         assert_eq!(parsed.fec_n1_payload, &fec1);
+        assert_eq!(parsed.fec_n2_payload, &fec2);
+        assert_eq!(parsed.header.fec_n1_len, 320);
+        assert_eq!(parsed.header.fec_n2_len, 280);
+    }
+
+    #[test]
+    fn test_mtu_boundary_1380_pass_and_1381_reject() {
+        let key = SessionKey::from_pin("4829");
+        let hdr = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 2,
+            encrypted: true,
+            sequence: 10,
+            tx_timestamp_us: 5000,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        assert_eq!(HEADER_LEN, 18);
+        assert_eq!(MAX_ENCRYPTED_PAYLOAD_LEN, 1342);
+
+        // Exact 1380 B encrypted datagram (18 + 642 + 350 + 350 + 20 = 1380) must pass.
+        let primary = vec![0x11u8; 642];
+        let fec1 = vec![0x22u8; 350];
+        let fec2 = vec![0x33u8; 350];
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let len =
+            pack_datagram_with_key(hdr, &primary, &fec1, &fec2, Some(&key), &mut buf).unwrap();
+        assert_eq!(len, MAX_SAFE_UDP_PAYLOAD);
+        let mut rx = buf;
+        let parsed = ParsedPacket::parse_and_decrypt(&mut rx[..len], Some(&key)).unwrap();
+        assert_eq!(parsed.primary_payload.len(), 642);
+        assert_eq!(parsed.fec_n1_payload.len(), 350);
+        assert_eq!(parsed.fec_n2_payload.len(), 350);
+
+        // 1381 B encrypted datagram must be rejected on pack.
+        let primary_over = vec![0x11u8; 643];
+        assert_eq!(
+            pack_datagram_with_key(hdr, &primary_over, &fec1, &fec2, Some(&key), &mut buf).err(),
+            Some(WireError::PacketExceedsMtu)
+        );
+
+        // 1381 B slice must be rejected on decode.
+        let mut over_buf = vec![0u8; MAX_SAFE_UDP_PAYLOAD + 1];
+        over_buf[..MAX_SAFE_UDP_PAYLOAD].copy_from_slice(&buf);
+        assert_eq!(
+            WireHeader::decode(&over_buf).err(),
+            Some(WireError::PacketExceedsMtu)
+        );
     }
 
     #[test]
@@ -556,25 +682,18 @@ mod tests {
         };
         let primary = [0x5Au8; 64];
         let mut packed = [0u8; MAX_SAFE_UDP_PAYLOAD];
-        let len = pack_datagram_with_key(
-            hdr,
-            &primary,
-            &[],
-            &[],
-            Some(&key),
-            &mut packed,
-        )
-        .unwrap();
+        let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut packed).unwrap();
 
         // The CRC is deliberately unkeyed, so an attacker can rewrite any
-        // header byte and repair bytes 14..16. Fields that influence playback
+        // header byte and repair bytes 16..18. Fields that influence playback
         // must still be covered by the keyed MAC.
-        for (offset, tampered) in [(12usize, 5u8), (13, 9)] {
+        for (offset, tampered) in [(14usize, 5u8), (15, 9)] {
             let mut copy = packed;
             copy[offset] = tampered;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
 
             assert_eq!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).err(),
@@ -651,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn test_feedback_authentication_rejects_forgery_and_tampering() {
+    fn test_feedback_v3_roundtrip_and_hmac_tamper_rejection() {
         let key = SessionKey::from_pin("4829");
         let wrong_key = SessionKey::from_pin("0000");
         let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
@@ -662,18 +781,29 @@ mod tests {
             client_volume: 76,
             requested_mode: 20,
             feedback_seq: 1,
+            true_loss_permille: 12,
+            late_drop_permille: 5,
+            jitter_p95_us: 4_850,
+            owd_gradient_ms_x10: -35,
+            echo_tx_timestamp_us: 0xDEAD_BEEF,
             auth_tag: [0u8; AEAD_TAG_LEN],
         };
 
+        assert_eq!(CONTROL_FEEDBACK_LEN, 48);
         packet.encode_signed(Some(&key), &mut buf);
         let decoded =
             ClientFeedbackPacket::decode_verified(&buf, Some(&key)).expect("signed feedback");
         assert_eq!(decoded.fec_rate_permille, 37);
         assert_eq!(decoded.requested_mode, 20);
         assert_eq!(decoded.bluetooth_delay_ms, 142);
+        assert_eq!(decoded.hardware_delay_ms, 21);
+        assert_eq!(decoded.true_loss_permille, 12);
+        assert_eq!(decoded.late_drop_permille, 5);
+        assert_eq!(decoded.jitter_p95_us, 4_850);
+        assert_eq!(decoded.owd_gradient_ms_x10, -35);
+        assert_eq!(decoded.echo_tx_timestamp_us, 0xDEAD_BEEF);
 
-        // Wrong key, unsigned legacy packet, and a tampered command must all
-        // be rejected while a key is configured.
+        // Wrong key and unsigned packets must be rejected while a key is configured.
         assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&wrong_key)).is_none());
         let unsigned = ClientFeedbackPacket {
             auth_tag: [0u8; AEAD_TAG_LEN],
@@ -682,13 +812,23 @@ mod tests {
         unsigned.encode(&mut buf);
         assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&key)).is_none());
 
+        // Flipping ANY single byte in the 48-byte signed feedback packet must fail verification.
         packet.encode_signed(Some(&key), &mut buf);
-        buf[13] = 21; // swap the codec backend command after signing
-        assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&key)).is_none());
+        for offset in 0..CONTROL_FEEDBACK_LEN {
+            let mut tampered = buf;
+            tampered[offset] ^= 0x01;
+            assert!(
+                ClientFeedbackPacket::decode_verified(&tampered, Some(&key)).is_none(),
+                "tampered feedback byte {offset} must fail HMAC-SHA256 verification"
+            );
+        }
 
         // Without a key the control plane remains backward compatible.
         packet.encode_signed(None, &mut buf);
-        assert_eq!(&buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_eq!(
+            &buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(ClientFeedbackPacket::decode_verified(&buf, None).is_some());
     }
 
@@ -702,11 +842,14 @@ mod tests {
             client_volume: 76,
             requested_mode: 20,
             feedback_seq: 1,
-            auth_tag: [0u8; AEAD_TAG_LEN],
+            ..Default::default()
         };
         let mut signed_buf = [0u8; CONTROL_FEEDBACK_LEN];
         packet.encode_signed(Some(&key), &mut signed_buf);
-        assert_ne!(&signed_buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_ne!(
+            &signed_buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(
             ClientFeedbackPacket::decode_verified(&signed_buf, None).is_none(),
             "unencrypted host must reject PIN-encrypted feedback"
@@ -715,7 +858,10 @@ mod tests {
         // A genuinely unencrypted client (zeroed tag) must still be admitted.
         let mut unsigned_buf = [0u8; CONTROL_FEEDBACK_LEN];
         packet.encode_signed(None, &mut unsigned_buf);
-        assert_eq!(&unsigned_buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_eq!(
+            &unsigned_buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(ClientFeedbackPacket::decode_verified(&unsigned_buf, None).is_some());
     }
 
@@ -739,28 +885,30 @@ mod tests {
         let mut packed = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut packed).unwrap();
 
-        // Header AAD bytes 0..14: repair the unkeyed CRC so decode succeeds,
+        // Header AAD bytes 0..16: repair the unkeyed CRC so decode succeeds,
         // proving the AEAD tag (not the CRC) binds those fields.
-        // 8..12 are the length fields: changing them alters framing and is
+        // 8..14 are the length fields: changing them alters framing and is
         // rejected structurally before the AEAD step (still a hard failure).
-        for offset in [1usize, 2, 3, 4, 5, 6, 7, 12, 13] {
+        for offset in [1usize, 2, 3, 4, 5, 6, 7, 14, 15] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
             assert_eq!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).err(),
                 Some(WireError::AuthenticationFailed),
                 "header byte {offset} must be AEAD-authenticated"
             );
         }
-        for offset in [8usize, 9, 10, 11] {
+        for offset in [8usize, 9, 10, 11, 12, 13] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
             assert!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).is_err(),
                 "tampered length byte {offset} must be rejected"
@@ -768,7 +916,12 @@ mod tests {
         }
         // Salt, ciphertext and tag bits.
         let payload_start = HEADER_LEN + primary.len();
-        for offset in [payload_start, payload_start + NONCE_SALT_LEN, payload_start + MAC_TAG_LEN - 1, HEADER_LEN] {
+        for offset in [
+            payload_start,
+            payload_start + NONCE_SALT_LEN,
+            payload_start + MAC_TAG_LEN - 1,
+            HEADER_LEN,
+        ] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
             assert_eq!(
@@ -781,12 +934,9 @@ mod tests {
 
     #[test]
     fn test_authenticated_feedback_replay_is_rejected() {
-        // Acceptance: replaying a captured authenticated packet with
-        // feedback_seq <= last_feedback_seq is rejected; a fresh seq passes.
         assert!(feedback_is_replay(true, 5, 5));
         assert!(feedback_is_replay(true, 4, 5));
         assert!(!feedback_is_replay(true, 6, 5));
-        // Unencrypted LAN/party feedback is intentionally not replay-checked.
         assert!(!feedback_is_replay(false, 1, 5));
     }
 
@@ -799,9 +949,11 @@ mod tests {
             assert!(w.check_and_accept(true, seq), "fresh seq {seq} must pass");
         }
         assert_eq!(w.max_seq, 4);
-        // Replays of any already-seen sequence are rejected, including the max.
         for seq in [4, 3, 2, 1] {
-            assert!(!w.check_and_accept(true, seq), "duplicate seq {seq} must fail");
+            assert!(
+                !w.check_and_accept(true, seq),
+                "duplicate seq {seq} must fail"
+            );
         }
         assert_eq!(w.max_seq, 4, "rejects must not move the window");
     }
@@ -810,16 +962,13 @@ mod tests {
     fn test_feedback_replay_window_reorder_within_63() {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 100));
-        // 100 - 37 == 63: the oldest sequence still inside the window.
         assert!(w.check_and_accept(true, 37));
-        // Everything between is out of order but still fresh.
         for seq in (38..100).rev() {
             assert!(
                 w.check_and_accept(true, seq),
                 "reordered in-window seq {seq} must pass"
             );
         }
-        // Once seen, each is a duplicate.
         for seq in [50, 37, 100] {
             assert!(!w.check_and_accept(true, seq), "seen seq {seq} must fail");
         }
@@ -830,9 +979,7 @@ mod tests {
     fn test_feedback_replay_window_rejects_older_than_63() {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 100));
-        // 100 - 36 == 64: outside the 63-slot history.
         assert!(!w.check_and_accept(true, 36));
-        // Rejecting a too-old packet must not disturb state.
         assert!(w.check_and_accept(true, 101));
         assert!(!w.check_and_accept(true, 100), "101's predecessor was seen");
     }
@@ -842,7 +989,6 @@ mod tests {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 10));
         assert!(w.check_and_accept(true, 20));
-        // A jump >= 64 zeroes the bitmap, so old sequences are fully forgotten.
         assert!(w.check_and_accept(true, 200));
         assert_eq!(w.max_seq, 200);
         assert_eq!(w.bitmap, 1);
@@ -853,12 +999,10 @@ mod tests {
     #[test]
     fn test_feedback_replay_window_unauthenticated_bypasses_and_zero_rejected() {
         let mut w = FeedbackReplayWindow::default();
-        // Unauthenticated feedback is never checked: even seq 0 and repeats.
         for seq in [0, 42, 42, 7] {
             assert!(w.check_and_accept(false, seq), "unauth seq {seq} must pass");
         }
         assert_eq!(w.max_seq, 0, "unauthenticated packets must not move state");
-        // Authenticated seq 0 is always rejected and does not advance state.
         assert!(!w.check_and_accept(true, 0));
         assert_eq!(w.max_seq, 0);
         assert!(w.check_and_accept(true, 1));
@@ -867,10 +1011,34 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_magic_rejects_legacy_peers() {
-        assert_eq!(WIRE_MAGIC, 0xA4);
-        assert_eq!(CONTROL_FEEDBACK_MAGIC, b"ASULCTR2");
-        let mut buf = [0u8; HEADER_LEN];
+    fn test_v3_magic_rejects_and_detects_legacy_v2_peers() {
+        assert_eq!(WIRE_MAGIC, 0xA5);
+        assert_eq!(WIRE_MAGIC_V2, 0xA4);
+        assert_eq!(CONTROL_FEEDBACK_MAGIC, b"ASULCTR3");
+        assert_eq!(CONTROL_FEEDBACK_MAGIC_V2, b"ASULCTR2");
+
+        // Construct a genuine legacy v2 header (16 B: 0xA4 + 13 B + 2 B CRC-16).
+        let mut v2_pkt = [0u8; 32];
+        v2_pkt[0] = WIRE_MAGIC_V2;
+        v2_pkt[1] = 0x08; // mode=0, subframe_count=1
+        let v2_crc = WireHeader::compute_crc16_slice(&v2_pkt[..14]).to_be_bytes();
+        v2_pkt[14] = v2_crc[0];
+        v2_pkt[15] = v2_crc[1];
+
+        assert_eq!(
+            WireHeader::decode(&v2_pkt).err(),
+            Some(WireError::InvalidMagic)
+        );
+        assert!(is_legacy_v2_packet(&v2_pkt));
+
+        // Corrupt v2 CRC must not trigger false-positive v2 banner.
+        let mut bad_v2 = v2_pkt;
+        bad_v2[15] ^= 0xFF;
+        assert!(!is_legacy_v2_packet(&bad_v2));
+        assert!(!is_legacy_v2_packet(&v2_pkt[..15]));
+
+        // Genuine v3 packet is not legacy v2.
+        let mut v3_hdr = [0u8; HEADER_LEN];
         let hdr = WireHeader {
             mode: CodecMode::StudioLosslessLpc,
             subframe_count: 1,
@@ -884,18 +1052,26 @@ mod tests {
             stream_id: 0,
             header_crc16: 0,
         };
-        hdr.encode(&mut buf);
-        buf[0] = 0xA3; // legacy v1 magic
-        let crc = WireHeader::compute_crc16(buf[..14].try_into().unwrap()).to_be_bytes();
-        buf[14] = crc[0];
-        buf[15] = crc[1];
-        assert_eq!(WireHeader::decode(&buf).err(), Some(WireError::InvalidMagic));
+        hdr.encode(&mut v3_hdr);
+        assert!(!is_legacy_v2_packet(&v3_hdr));
+
+        // Legacy v2 feedback detection (`ASULCTR2`, 36 B).
+        let mut v2_fb = [0u8; 36];
+        v2_fb[0..8].copy_from_slice(CONTROL_FEEDBACK_MAGIC_V2);
+        assert!(is_legacy_v2_feedback(&v2_fb));
+        assert!(ClientFeedbackPacket::decode(&v2_fb).is_none());
+        assert!(!is_legacy_v2_feedback(&v2_fb[..35]));
+
+        let mut v3_fb = [0u8; CONTROL_FEEDBACK_LEN];
+        ClientFeedbackPacket::default().encode(&mut v3_fb);
+        assert!(!is_legacy_v2_feedback(&v3_fb));
     }
 
     #[test]
     fn test_crc16_lut_equivalence() {
-        let bytes: [u8; 14] = [
-            0x41, 0x53, 0x01, 0x00, 0x2A, 0x00, 0x01, 0xE2, 0x40, 0x00, 0x78, 0x00, 0x64, 0x01,
+        let bytes: [u8; HEADER_AAD_LEN] = [
+            0xA5, 0x53, 0x01, 0x00, 0x2A, 0x00, 0x01, 0xE2, 0x40, 0x00, 0x78, 0x01, 0x00, 0x90,
+            0x64, 0x01,
         ];
         // Bit-by-bit reference calculation
         let mut ref_crc: u16 = 0xFFFF;
@@ -912,7 +1088,7 @@ mod tests {
         let lut_crc = WireHeader::compute_crc16(&bytes);
         assert_eq!(
             lut_crc, ref_crc,
-            "Nibble LUT CRC must match bitwise CRC-16-CCITT exactly"
+            "Byte LUT CRC must match bitwise CRC-16-CCITT exactly"
         );
     }
 }

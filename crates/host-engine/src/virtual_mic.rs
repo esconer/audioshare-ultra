@@ -12,17 +12,19 @@ use audioshare_protocol::dsp::{BurstDecouplerRing, ClockDriftResampler, TruePeak
 use audioshare_protocol::latency::DESKTOP_OUTPUT_BUFFER_MS;
 use audioshare_protocol::lpc_lossless::{
     decode_fec_subframe_to_f32, decode_lossless_pcm24_to_f32, decode_lossless_subframe,
-    decode_vbr_subframe_to_f32, ADPCM_FEC_BYTES, TAG_VBR_BFP,
+    decode_lpc_red_to_f32, decode_vbr_subframe_to_f32, ADPCM_FEC_BYTES, TAG_LPC_RED, TAG_VBR_BFP,
 };
 use audioshare_protocol::opus_codec::{
-    unpack_opus_red_blob, OpusStreamDecoder, MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
+    unpack_opus_red_blob, OpusStreamDecoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+    OPUS_FRAME_10MS_STEREO_SAMPLES, TAG_OPUS_RED, TAG_OPUS_RLD,
 };
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
-    ClientFeedbackPacket, CodecMode, ParsedPacket, CONTROL_FEEDBACK_LEN,
+    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, ParsedPacket,
+    CONTROL_FEEDBACK_LEN,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 
@@ -109,6 +111,7 @@ fn build_pc_feedback(
         hardware_delay_ms,
         feedback_seq,
         auth_tag: [0u8; 16],
+        ..Default::default()
     };
     packet.encode_signed(key, out);
 }
@@ -233,6 +236,16 @@ fn heal_fec_field(
     first_back: u16,
     step: u16,
 ) {
+    if payload.first() == Some(&TAG_LPC_RED) {
+        let seq = base_seq.wrapping_sub(first_back);
+        if !(seq.wrapping_sub(next_seq) as i16).is_negative() && sequencer.is_slot_missing(seq) {
+            let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            if decode_lpc_red_to_f32(payload, &mut pcm_f32) {
+                sequencer.try_heal_with_fec(seq, &pcm_f32);
+            }
+        }
+        return;
+    }
     let mut remaining = payload;
     let mut back = first_back;
     while remaining.len() >= ADPCM_FEC_BYTES {
@@ -267,11 +280,42 @@ fn heal_packet_fec(
 /// Raw Opus payload buffered by sequence number. Decoding happens at playhead
 /// pop time so a reordered Wi-Fi packet is never fed out of order into the
 /// stateful CELT MDCT/PLC predictor (mirrors the client engine's `opus_ring`).
+/// Inspect a tagged `[TAG_OPUS_RLD][toc...]` payload's RFC 6716 CELT TOC byte
+/// and return how many 2.5 ms subframe quanta it spans (`1` = 2.5 ms,
+/// `2` = 5.0 ms, `4` = 10.0 ms).
+#[inline]
+fn opus_tagged_subframe_span(payload: &[u8]) -> u8 {
+    if payload.len() < 2 || payload[0] != TAG_OPUS_RLD {
+        return 1;
+    }
+    let toc = payload[1];
+    let config = toc >> 3;
+    let code = toc & 0x03;
+    if config >= 16 && code == 0 {
+        match config & 0x03 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 1,
+        }
+    } else {
+        1
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OpusPacketSlot {
     seq: Option<u16>,
     len: u16,
-    data: [u8; MAX_OPUS_SUBFRAME_BYTES],
+    /// Number of 2.5 ms subframe quanta spanned by this Opus frame (`1`, `2`,
+    /// or `4`). `0` marks a continuation slot owned by an earlier native 5 ms
+    /// or 10 ms head frame.
+    span: u8,
+    /// True once the head native 5 ms / 10 ms frame has decoded this
+    /// continuation slot's PCM into `continuation_pcm`.
+    continuation_ready: bool,
+    continuation_pcm: [f32; SUBFRAME_STEREO_SAMPLES],
+    data: [u8; MAX_OPUS_NATIVE_FRAME_BYTES],
     /// True when this payload was recovered from an Opus RED redundancy blob
     /// instead of arriving as a primary subframe. The playhead counts these as
     /// FEC-healed, never as primary audio.
@@ -282,9 +326,21 @@ impl OpusPacketSlot {
     const EMPTY: Self = Self {
         seq: None,
         len: 0,
-        data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+        span: 0,
+        continuation_ready: false,
+        continuation_pcm: [0.0f32; SUBFRAME_STEREO_SAMPLES],
+        data: [0u8; MAX_OPUS_NATIVE_FRAME_BYTES],
         from_red: false,
     };
+
+    #[inline]
+    fn clear(&mut self) {
+        self.seq = None;
+        self.len = 0;
+        self.span = 0;
+        self.continuation_ready = false;
+        self.from_red = false;
+    }
 }
 
 /// Status for a successfully decoded Opus slot at the playhead.
@@ -323,24 +379,43 @@ fn heal_opus_red_slots(
         return;
     }
     let _ = unpack_opus_red_blob(red_blob, |red_seq, red_payload| {
+        let span = opus_tagged_subframe_span(red_payload);
         let delta = red_seq.wrapping_sub(next_seq) as i16;
         if delta < 0
-            || delta >= RING_SLOTS as i16
-            || red_payload.len() > MAX_OPUS_SUBFRAME_BYTES
+            || i32::from(delta) + i32::from(span) > RING_SLOTS as i32
+            || red_payload.len() > MAX_OPUS_NATIVE_FRAME_BYTES
         {
             return;
         }
-        let slot = &mut opus_ring[(red_seq as usize) & (RING_SLOTS - 1)];
+        let head_idx = (red_seq as usize) & (RING_SLOTS - 1);
         // A primary copy (or an earlier RED heal) already in the slot always
         // wins: never overwrite it or count the same recovery twice.
-        if slot.seq == Some(red_seq) || sequencer.has_primary(red_seq) {
+        if opus_ring[head_idx].seq == Some(red_seq) || sequencer.has_primary(red_seq) {
             return;
         }
         let len = red_payload.len();
-        slot.data[..len].copy_from_slice(red_payload);
-        slot.len = len as u16;
-        slot.seq = Some(red_seq);
-        slot.from_red = true;
+        {
+            let slot = &mut opus_ring[head_idx];
+            slot.data[..len].copy_from_slice(red_payload);
+            slot.len = len as u16;
+            slot.span = span;
+            slot.continuation_ready = false;
+            slot.seq = Some(red_seq);
+            slot.from_red = true;
+        }
+        for k in 1..span {
+            let cont_seq = red_seq.wrapping_add(k as u16);
+            let cidx = (cont_seq as usize) & (RING_SLOTS - 1);
+            if opus_ring[cidx].seq == Some(cont_seq) || sequencer.has_primary(cont_seq) {
+                continue;
+            }
+            let cslot = &mut opus_ring[cidx];
+            cslot.seq = Some(cont_seq);
+            cslot.len = 0;
+            cslot.span = 0;
+            cslot.continuation_ready = false;
+            cslot.from_red = true;
+        }
     });
 }
 
@@ -426,12 +501,33 @@ fn decode_primary_bundle(
                 if decoder_slot.is_none() {
                     *decoder_slot = OpusStreamDecoder::new();
                 }
-                decoder_slot
-                    .as_mut()
-                    .map(|decoder| {
-                        decoder.decode_subframe_with_plc(seq, payload, &mut pcm_f32, &mut on_plc)
-                    })
-                    .unwrap_or(false)
+                if opus_tagged_subframe_span(payload) > 1 {
+                    let mut native_pcm = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+                    let frames_opt = decoder_slot
+                        .as_mut()
+                        .and_then(|decoder| decoder.decode_frame_at_seq(seq, payload, &mut native_pcm));
+                    if let Some(frames) = frames_opt {
+                        let subframes = frames / SUBFRAME_FRAMES;
+                        for k in 0..subframes {
+                            let start = k * SUBFRAME_STEREO_SAMPLES;
+                            pcm_f32.copy_from_slice(
+                                &native_pcm[start..start + SUBFRAME_STEREO_SAMPLES],
+                            );
+                            on_subframe(sub_idx + k, &pcm_f32);
+                            decoded += 1;
+                        }
+                        cursor += sub_len;
+                        continue;
+                    }
+                    false
+                } else {
+                    decoder_slot
+                        .as_mut()
+                        .map(|decoder| {
+                            decoder.decode_subframe_with_plc(seq, payload, &mut pcm_f32, &mut on_plc)
+                        })
+                        .unwrap_or(false)
+                }
             } else {
                 false
             }
@@ -495,32 +591,90 @@ fn push_one_subframe(
     let status = if has_opus_slot {
         // Strict in-order decode at the playhead. Raw payloads were buffered
         // on arrival, so the stateful CELT decoder never sees a reordered or
-        // duplicate frame.
-        let slot = &mut opus_ring[opus_idx];
-        let len = slot.len as usize;
-        let from_red = slot.from_red;
-        slot.seq = None;
-        slot.from_red = false; // clear so a future primary reusing this slot is not mis-tallied
-        if opus_decoder.is_none() {
-            *opus_decoder = OpusStreamDecoder::new();
-        }
-        let decoded_ok = opus_decoder
-            .as_mut()
-            .map(|decoder| decoder.decode_subframe_at_seq(play_seq, &slot.data[..len], &mut frame))
-            .unwrap_or(false);
-        let switching_to_opus = !*opus_stream_active;
-        *opus_stream_active = true;
-        if decoded_ok {
+        // duplicate frame. Native 5 ms (span=2) and 10 ms (span=4) frames
+        // decode once at their head sequence and populate continuation slots
+        // for the remaining 2.5 ms quanta.
+        let slot_span = opus_ring[opus_idx].span;
+        let from_red = opus_ring[opus_idx].from_red;
+        let cont_ready = opus_ring[opus_idx].continuation_ready;
+        if slot_span == 0 && cont_ready {
+            frame.copy_from_slice(&opus_ring[opus_idx].continuation_pcm);
+            opus_ring[opus_idx].clear();
+            *opus_stream_active = true;
             note_pcm_level(&frame, peak, chirp);
-            if switching_to_opus {
-                sequencer.arm_declick();
-            }
-            // Splice with the sequencer's predictor/history so a following
-            // WSOLA or FEC frame does not click at the codec boundary.
             sequencer.finalize_external_frame(&mut frame, false);
             opus_pop_status(from_red)
+        } else if slot_span == 0 {
+            // Orphaned continuation slot (e.g. playhead trimmed past its head):
+            // clear and fall back to CELT PLC / sequencer without dropping Opus.
+            opus_ring[opus_idx].clear();
+            let plc_ok = opus_decoder
+                .as_mut()
+                .map(|decoder| decoder.decode_plc(play_seq, &mut frame))
+                .unwrap_or(false);
+            if plc_ok {
+                note_pcm_level(&frame, peak, chirp);
+                sequencer.finalize_external_frame(&mut frame, true);
+                STATUS_EMPTY
+            } else {
+                sequencer.pop_next(play_seq, &mut frame)
+            }
         } else {
-            sequencer.pop_next(play_seq, &mut frame)
+            let len = (opus_ring[opus_idx].len as usize).min(MAX_OPUS_NATIVE_FRAME_BYTES);
+            let mut raw_buf = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+            raw_buf[..len].copy_from_slice(&opus_ring[opus_idx].data[..len]);
+            opus_ring[opus_idx].clear();
+            if opus_decoder.is_none() {
+                *opus_decoder = OpusStreamDecoder::new();
+            }
+            let decoded_ok = if slot_span > 1 {
+                let mut native_pcm = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+                if let Some(frames) = opus_decoder
+                    .as_mut()
+                    .and_then(|decoder| decoder.decode_frame_at_seq(play_seq, &raw_buf[..len], &mut native_pcm))
+                {
+                    let subframes = (frames / SUBFRAME_FRAMES).max(1);
+                    frame.copy_from_slice(&native_pcm[..SUBFRAME_STEREO_SAMPLES]);
+                    for k in 1..subframes {
+                        let cont_seq = play_seq.wrapping_add(k as u16);
+                        let cidx = (cont_seq as usize) & (RING_SLOTS - 1);
+                        let start = k * SUBFRAME_STEREO_SAMPLES;
+                        let cslot = &mut opus_ring[cidx];
+                        cslot.seq = Some(cont_seq);
+                        cslot.len = 0;
+                        cslot.span = 0;
+                        cslot.from_red = from_red;
+                        cslot.continuation_ready = true;
+                        cslot
+                            .continuation_pcm
+                            .copy_from_slice(&native_pcm[start..start + SUBFRAME_STEREO_SAMPLES]);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                opus_decoder
+                    .as_mut()
+                    .map(|decoder| {
+                        decoder.decode_subframe_at_seq(play_seq, &raw_buf[..len], &mut frame)
+                    })
+                    .unwrap_or(false)
+            };
+            let switching_to_opus = !*opus_stream_active;
+            *opus_stream_active = true;
+            if decoded_ok {
+                note_pcm_level(&frame, peak, chirp);
+                if switching_to_opus {
+                    sequencer.arm_declick();
+                }
+                // Splice with the sequencer's predictor/history so a following
+                // WSOLA or FEC frame does not click at the codec boundary.
+                sequencer.finalize_external_frame(&mut frame, false);
+                opus_pop_status(from_red)
+            } else {
+                sequencer.pop_next(play_seq, &mut frame)
+            }
         }
     } else if *opus_stream_active
         && sequencer.is_slot_missing(play_seq)
@@ -780,10 +934,14 @@ pub struct PhoneMicReceiver {
     pub mic_packets_received: Arc<AtomicU64>,
     pub mic_peak_level_pct: Arc<AtomicU64>,
     pub last_chirp_rx_timestamp_us: Arc<AtomicU64>,
-    /// Incremented whenever an `ASULTRA2` packet fails PIN/AEAD verification
+    /// Incremented whenever a wire v3 packet fails PIN/AEAD verification
     /// so the Desktop GUI can surface a clear PIN mismatch warning instead of
     /// silently displaying `0 pkts`.
     pub auth_failures: Arc<AtomicU64>,
+    /// Incremented whenever a legacy protocol v2 (`0xA4` / `ASULCTR2`) packet
+    /// arrives on the phone-mic receiver so Desktop GUI can render the v2/v3
+    /// version-mismatch banner.
+    pub legacy_v2_mismatch_packets: Arc<AtomicU64>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -953,6 +1111,7 @@ impl PhoneMicReceiver {
         let mic_peak_level_pct = Arc::new(AtomicU64::new(0));
         let last_chirp_rx_timestamp_us = Arc::new(AtomicU64::new(0));
         let auth_failures = Arc::new(AtomicU64::new(0));
+        let legacy_v2_mismatch_packets = Arc::new(AtomicU64::new(0));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -966,6 +1125,7 @@ impl PhoneMicReceiver {
         let peak_clone = Arc::clone(&mic_peak_level_pct);
         let chirp_clone = Arc::clone(&last_chirp_rx_timestamp_us);
         let auth_fail_clone = Arc::clone(&auth_failures);
+        let v2_mismatch_clone = Arc::clone(&legacy_v2_mismatch_packets);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -1204,7 +1364,14 @@ impl PhoneMicReceiver {
                                     auth_fail_clone.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                Err(_) => continue,
+                                Err(_) => {
+                                    if is_legacy_v2_packet(&recv_buf[..len])
+                                        || is_legacy_v2_feedback(&recv_buf[..len])
+                                    {
+                                        v2_mismatch_clone.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    continue;
+                                }
                             };
                         {
                             last_sender_addr = Some(src_addr);
@@ -1245,7 +1412,7 @@ impl PhoneMicReceiver {
                                 sequencer.reset();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {
-                                    slot.seq = None;
+                                    slot.clear();
                                 }
                                 opus_stream_active = false;
                                 peak_clone.store(0, Ordering::Relaxed);
@@ -1281,8 +1448,7 @@ impl PhoneMicReceiver {
                                 resampler.reset_clock_window();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {
-                                    slot.seq = None;
-                                    slot.from_red = false;
+                                    slot.clear();
                                 }
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
@@ -1317,8 +1483,7 @@ impl PhoneMicReceiver {
                                     let s = base_seq.wrapping_add(sub_idx as u16);
                                     if (s.wrapping_sub(next_seq) as i16) >= 0 {
                                         let idx = (s as usize) & (RING_SLOTS - 1);
-                                        opus_ring[idx].seq = None;
-                                        opus_ring[idx].from_red = false;
+                                        opus_ring[idx].clear();
                                     }
                                 }
                             }
@@ -1358,24 +1523,48 @@ impl PhoneMicReceiver {
                                 |s, payload| {
                                     // Buffer raw Opus payloads by sequence for
                                     // strict in-order decode at the playhead.
-                                    // A late packet must never rewind the CELT
-                                    // predictor, so drop it here.
+                                    // Native 5 ms (sf=2) and 10 ms (sf=4) frames
+                                    // carry a single length-prefixed payload at
+                                    // `base_seq` and reserve `span - 1`
+                                    // continuation slots so playhead advance,
+                                    // buffer depth, and RED healing stay aligned.
+                                    let span = opus_tagged_subframe_span(payload);
                                     if (s.wrapping_sub(next_seq) as i16) >= 0
-                                        && payload.len() <= MAX_OPUS_SUBFRAME_BYTES
+                                        && payload.len() <= MAX_OPUS_NATIVE_FRAME_BYTES
                                     {
-                                        let slot = &mut opus_ring[(s as usize) & (RING_SLOTS - 1)];
-                                        if slot.seq != Some(s) || slot.from_red {
+                                        let head_idx = (s as usize) & (RING_SLOTS - 1);
+                                        let overwrite_head = opus_ring[head_idx].seq != Some(s)
+                                            || opus_ring[head_idx].from_red
+                                            || opus_ring[head_idx].span != span;
+                                        if overwrite_head {
                                             let len = payload.len();
-                                            slot.data[..len].copy_from_slice(&payload[..len]);
-                                            slot.len = len as u16;
-                                            slot.seq = Some(s);
-                                            // A primary always wins over any RED
-                                            // heal that previously occupied the slot.
-                                            slot.from_red = false;
+                                            {
+                                                let slot = &mut opus_ring[head_idx];
+                                                slot.data[..len].copy_from_slice(&payload[..len]);
+                                                slot.len = len as u16;
+                                                slot.span = span;
+                                                slot.continuation_ready = false;
+                                                slot.seq = Some(s);
+                                                // A primary always wins over any RED
+                                                // heal that previously occupied the slot.
+                                                slot.from_red = false;
+                                            }
                                             sequencer.clear_slot(s);
+                                            for k in 1..span {
+                                                let cont_seq = s.wrapping_add(k as u16);
+                                                let cidx = (cont_seq as usize) & (RING_SLOTS - 1);
+                                                let cslot = &mut opus_ring[cidx];
+                                                cslot.seq = Some(cont_seq);
+                                                cslot.len = 0;
+                                                cslot.span = 0;
+                                                cslot.continuation_ready = false;
+                                                cslot.from_red = false;
+                                                sequencer.clear_slot(cont_seq);
+                                            }
                                         }
-                                        if (s.wrapping_sub(opus_latest) as i16) > 0 {
-                                            opus_latest = s;
+                                        let end_seq = s.wrapping_add(span.saturating_sub(1) as u16);
+                                        if (end_seq.wrapping_sub(opus_latest) as i16) > 0 {
+                                            opus_latest = end_seq;
                                         }
                                     }
                                     // Opus is always handled here (buffered or
@@ -1427,8 +1616,7 @@ impl PhoneMicReceiver {
                                     sequencer.clear_slot(s);
                                     let idx = (s as usize) & (RING_SLOTS - 1);
                                     if opus_ring[idx].seq == Some(s) {
-                                        opus_ring[idx].seq = None;
-                                        opus_ring[idx].from_red = false;
+                                        opus_ring[idx].clear();
                                     }
                                     s = s.wrapping_add(1);
                                 }
@@ -1547,8 +1735,7 @@ impl PhoneMicReceiver {
                         opus_decoder = None;
                         opus_stream_active = false;
                         for slot in &mut opus_ring {
-                            slot.seq = None;
-                            slot.from_red = false;
+                            slot.clear();
                         }
                         resampler = ClockDriftResampler::new();
                     }
@@ -1848,6 +2035,7 @@ impl PhoneMicReceiver {
             mic_peak_level_pct,
             last_chirp_rx_timestamp_us,
             auth_failures,
+            legacy_v2_mismatch_packets,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -1863,6 +2051,17 @@ impl PhoneMicReceiver {
     /// Update the PIN used to decrypt phone-mic datagrams. The RX thread
     /// snapshots this value every tick, so toggling encryption takes effect
     /// within one subframe without restarting the receiver.
+    /// Count of legacy protocol v2 (`0xA4` / `ASULCTR2`) packets detected on
+    /// this phone-mic receiver.
+    pub fn legacy_v2_mismatch_count(&self) -> u64 {
+        self.legacy_v2_mismatch_packets.load(Ordering::Relaxed)
+    }
+
+    /// True once at least one legacy protocol v2 packet has been detected.
+    pub fn has_legacy_v2_mismatch(&self) -> bool {
+        self.legacy_v2_mismatch_count() > 0
+    }
+
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
         self.set_session_key(session_key_from_pin(pin));
     }
@@ -2022,15 +2221,15 @@ mod tests {
         assert_eq!(parsed_before.header.sequence, 100);
 
         // 2. Prove rotation via the public encrypt API (session_salt is private).
-        let mut hdr_bytes = [0u8; 16]; // HEADER_LEN
+        let mut hdr_bytes = [0u8; audioshare_protocol::wire::HEADER_LEN];
         hdr_before.encode(&mut hdr_bytes);
-        let mut hdr14 = [0u8; 14];
-        hdr14.copy_from_slice(&hdr_bytes[..14]);
+        let mut hdr16 = [0u8; audioshare_protocol::wire::HEADER_AAD_LEN];
+        hdr16.copy_from_slice(&hdr_bytes[..audioshare_protocol::wire::HEADER_AAD_LEN]);
         let mut probe = [0x5Au8; 8];
-        let (salt_before, _) = tx_key.encrypt_audio_in_place(&hdr14, &hdr_before, &mut probe);
+        let (salt_before, _) = tx_key.encrypt_audio_in_place(&hdr16, &hdr_before, &mut probe);
         tx_key.rotate_session_salt();
         probe = [0x5Au8; 8];
-        let (salt_after, _) = tx_key.encrypt_audio_in_place(&hdr14, &hdr_before, &mut probe);
+        let (salt_after, _) = tx_key.encrypt_audio_in_place(&hdr16, &hdr_before, &mut probe);
         assert_ne!(salt_before, salt_after, "rotation must change the session salt");
 
         // 3. Post-rotation datagram must decrypt with the SAME receiver key.
@@ -2935,6 +3134,176 @@ mod tests {
         assert_eq!(
             vbcable_output_match_priority("Speakers (2- High Definition Audio Device)"),
             None
+        );
+    }
+
+    #[test]
+    fn test_w1a_virtual_mic_native_5ms_and_10ms_continuation_slots() {
+        use audioshare_protocol::opus_codec::{
+            pack_opus_red_blob, OpusFrameSize, OpusStreamEncoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+            MAX_OPUS_RED_BYTES, OPUS_FRAME_10MS_STEREO_SAMPLES,
+        };
+
+        for frame_size in [OpusFrameSize::Ms5, OpusFrameSize::Ms10] {
+            let span = frame_size.subframe_count();
+            let samples = frame_size.stereo_samples();
+            let mut encoder = OpusStreamEncoder::new(160).expect("opus encoder");
+
+            // Generate 3 consecutive native 5 ms or 10 ms frames of 440 Hz tone.
+            let mut frames_encoded = Vec::new();
+            for pkt_idx in 0..3usize {
+                let mut pcm = [0i16; OPUS_FRAME_10MS_STEREO_SAMPLES];
+                for i in 0..frame_size.frames_per_channel() {
+                    let t = ((pkt_idx * frame_size.frames_per_channel() + i) as f32)
+                        / (SAMPLE_RATE as f32);
+                    let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 14_000.0) as i16;
+                    pcm[i * 2] = v;
+                    pcm[i * 2 + 1] = v;
+                }
+                let mut enc = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+                let len = encoder
+                    .encode_frame(&pcm[..samples], frame_size, 160, &mut enc)
+                    .expect("encode native frame");
+                assert_eq!(opus_tagged_subframe_span(&enc[..len]), span);
+                frames_encoded.push(enc[..len].to_vec());
+            }
+
+            // Buffer packet 0 (primary) and recover packet 1 via RED blob.
+            let mut sequencer = ZeroJitterSequencer::new();
+            let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+            let base_seq = 100u16;
+            let mut next_seq = base_seq;
+
+            // Simulate primary arrival of packet 0 (seq 100..100+span).
+            let raw0 = &frames_encoded[0];
+            let span0 = opus_tagged_subframe_span(raw0);
+            let idx0 = (base_seq as usize) & (RING_SLOTS - 1);
+            opus_ring[idx0].data[..raw0.len()].copy_from_slice(raw0);
+            opus_ring[idx0].len = raw0.len() as u16;
+            opus_ring[idx0].span = span0;
+            opus_ring[idx0].seq = Some(base_seq);
+            opus_ring[idx0].from_red = false;
+            for k in 1..span0 {
+                let cs = base_seq.wrapping_add(k as u16);
+                let cidx = (cs as usize) & (RING_SLOTS - 1);
+                opus_ring[cidx].seq = Some(cs);
+                opus_ring[cidx].span = 0;
+                opus_ring[cidx].continuation_ready = false;
+                opus_ring[cidx].from_red = false;
+            }
+
+            // Recover packet 1 (seq 100+span..100+2*span) via u16 TAG_OPUS_RED blob.
+            let seq1 = base_seq.wrapping_add(span as u16);
+            let mut red_blob = [0u8; MAX_OPUS_RED_BYTES];
+            let red_len =
+                pack_opus_red_blob(seq1, &[&frames_encoded[1]], &mut red_blob).expect("pack RED");
+            heal_opus_red_slots(&red_blob[..red_len], next_seq, &sequencer, &mut opus_ring);
+            let latest_seq = seq1.wrapping_add((span - 1) as u16);
+
+            // Pop all 2*span subframes through push_one_subframe: zero drops,
+            // opus_decoder stays alive across all continuation slots, packet 0
+            // reports STATUS_PRIMARY_LOSSLESS and packet 1 reports STATUS_HEALED_BY_FEC.
+            let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+            let mut limiter = TruePeakLimiter::new(0.0);
+            let mut resampler = ClockDriftResampler::new();
+            let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+            let mic_fifo = BurstDecouplerRing::new();
+            let mut opus_decoder: Option<OpusStreamDecoder> = None;
+            let mut opus_stream_active = false;
+            let peak = AtomicU64::new(0);
+            let chirp = AtomicU64::new(0);
+
+            for step in 0..(2 * span as usize) {
+                let st = push_one_subframe(
+                    &mut next_seq,
+                    latest_seq,
+                    PhoneRxRoutingMode::PlayOnPcSpeakers,
+                    &mut sequencer,
+                    &mut mic_gate,
+                    &mut limiter,
+                    &mut resampler,
+                    &mut resampled_out,
+                    &mic_fifo,
+                    &mut opus_decoder,
+                    &mut opus_ring,
+                    &mut opus_stream_active,
+                    &peak,
+                    &chirp,
+                );
+                let expected_status = if step < span as usize {
+                    STATUS_PRIMARY_LOSSLESS
+                } else {
+                    STATUS_HEALED_BY_FEC
+                };
+                assert_eq!(
+                    st, expected_status,
+                    "span={span} step={step}: unexpected status"
+                );
+                assert!(
+                    opus_stream_active && opus_decoder.is_some(),
+                    "span={span} step={step}: continuation slot must not reset opus_decoder"
+                );
+            }
+            assert_eq!(next_seq, base_seq.wrapping_add((2 * span) as u16));
+        }
+    }
+
+    #[test]
+    fn test_w1a_heal_packet_fec_decodes_stateless_lpc_red() {
+        use audioshare_protocol::lpc_lossless::{encode_lpc_red_subframe, MAX_LPC_RED_BYTES};
+
+        let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let v = ((t * 660.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+        let mut red = [0u8; MAX_LPC_RED_BYTES];
+        let red_len = encode_lpc_red_subframe(&pcm, None, 340, &mut red).expect("lpc-red");
+
+        let mut sequencer = ZeroJitterSequencer::new();
+        heal_packet_fec(50, 48, &red[..red_len], &red[..red_len], &sequencer);
+        for seq in [48u16, 49u16] {
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(sequencer.pop_next(seq, &mut out), STATUS_HEALED_BY_FEC);
+            let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            assert!(peak > 0.1, "LPC-RED healed slot {seq} must be audible");
+        }
+    }
+
+    #[test]
+    fn test_w1a_heal_opus_red_rejects_delta_near_i16_max_without_overflow() {
+        use audioshare_protocol::opus_codec::{
+            pack_opus_red_blob, OpusFrameSize, OpusStreamEncoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+            MAX_OPUS_RED_BYTES, OPUS_FRAME_10MS_STEREO_SAMPLES,
+        };
+
+        let next_seq: u16 = 100;
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut encoder = OpusStreamEncoder::new(160).expect("opus encoder");
+        let pcm = [0.1f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+
+        for frame_size in [OpusFrameSize::Ms2_5, OpusFrameSize::Ms5, OpusFrameSize::Ms10] {
+            let mut encoded = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+            let enc_len = encoder
+                .encode_frame_f32(&pcm[..frame_size.stereo_samples()], frame_size, 160, &mut encoded)
+                .expect("encode opus frame");
+            let payload = &encoded[..enc_len];
+            assert_eq!(opus_tagged_subframe_span(payload), frame_size.subframe_count());
+
+            for delta in (i16::MAX - 3)..=i16::MAX {
+                let red_seq = next_seq.wrapping_add(delta as u16);
+                let mut red_blob = [0u8; MAX_OPUS_RED_BYTES];
+                let red_len = pack_opus_red_blob(red_seq, &[payload], &mut red_blob)
+                    .expect("pack opus RED");
+                heal_opus_red_slots(&red_blob[..red_len], next_seq, &sequencer, &mut opus_ring);
+            }
+        }
+        assert!(
+            opus_ring.iter().all(|slot| slot.seq.is_none()),
+            "out-of-window RED payloads near i16::MAX must never populate opus_ring"
         );
     }
 }

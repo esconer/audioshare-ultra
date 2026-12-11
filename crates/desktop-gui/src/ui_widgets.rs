@@ -405,6 +405,42 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::C
         });
 }
 
+/// Prominent, dismissible warning banner styled to match the studio palette.
+/// Returns `true` when the user clicks the Dismiss button.
+pub fn dismissible_warning_banner(ui: &mut egui::Ui, dark_mode: bool, text: &str) -> bool {
+    let p = Palette::for_mode(dark_mode);
+    let mut dismissed = false;
+    egui::Frame::NONE
+        .fill(p.warn_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.warn_fg.linear_multiply(0.55)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 78.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .color(p.warn_fg)
+                                .size(12.0)
+                                .strong(),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        dismissed = true;
+                    }
+                });
+            });
+        });
+    dismissed
+}
+
 pub fn metric_tile(ui: &mut egui::Ui, dark_mode: bool, label: &str, value: &str) {
     let p = Palette::for_mode(dark_mode);
     egui::Frame::NONE

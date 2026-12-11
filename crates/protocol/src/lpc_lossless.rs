@@ -14,8 +14,14 @@ pub const ADPCM_FEC_BYTES: usize = 124;
 
 const TAG_RAW_PCM16: u8 = 0x00;
 const TAG_LPC_PACKED: u8 = 0x01;
+/// Wire v3 adaptive 0/1/2-order LPC with nibble-packed bit-width table.
+pub const TAG_LPC_ADAPTIVE: u8 = 0x02;
 /// True 24-bit lossless: compressed upper 16 bits + exact 8-bit LSB plane.
 const TAG_LPC_PCM24: u8 = 0x03;
+/// Wire v3 stateless Hybrid Exact-LPC (`shift=0`) / 9-bit LPC-RED (`shift=7`).
+pub const TAG_LPC_RED: u8 = 0xF2;
+/// Maximum encoded size of an LPC-RED backup subframe (2-byte header + lossless payload).
+pub const MAX_LPC_RED_BYTES: usize = 2 + MAX_LOSSLESS_SUBFRAME_BYTES;
 
 /// Tag for a variable-bitrate compressed subframe (quality-profile byte follows).
 ///
@@ -837,30 +843,121 @@ fn zigzag_decode(zz: u32) -> i32 {
     ((zz >> 1) as i32) ^ -((zz & 1) as i32)
 }
 
-/// Encode 2.5ms (240 interleaved stereo i16 samples) with 0.0ms lookahead and 100% bit-exact lossless reconstruction.
+#[inline(always)]
+fn encode_channel_lpc_zz(
+    samples: &[i32; SUBFRAME_FRAMES],
+    order: u8,
+    out_zz: &mut [u32; SUBFRAME_FRAMES],
+) {
+    match order {
+        0 => {
+            for i in 0..SUBFRAME_FRAMES {
+                out_zz[i] = zigzag_encode(samples[i]);
+            }
+        }
+        1 => {
+            // Peel i = 0 so 1..SUBFRAME_FRAMES is completely branchless.
+            out_zz[0] = zigzag_encode(samples[0]);
+            let mut prev = samples[0];
+            for i in 1..SUBFRAME_FRAMES {
+                let cur = samples[i];
+                out_zz[i] = zigzag_encode(cur - prev);
+                prev = cur;
+            }
+        }
+        _ => {
+            // Peel i = 0, 1 so 2..SUBFRAME_FRAMES is completely branchless.
+            let x0 = samples[0];
+            let x1 = samples[1];
+            out_zz[0] = zigzag_encode(x0);
+            out_zz[1] = zigzag_encode(x1 - x0);
+            let mut prev2 = x0;
+            let mut prev1 = x1;
+            for i in 2..SUBFRAME_FRAMES {
+                let cur = samples[i];
+                let pred = (prev1 << 1) - prev2;
+                out_zz[i] = zigzag_encode(cur - pred);
+                prev2 = prev1;
+                prev1 = cur;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_channel_lpc(
+    zz: &[u32; SUBFRAME_FRAMES],
+    order: u8,
+    out: &mut [i32; SUBFRAME_FRAMES],
+) {
+    match order {
+        0 => {
+            for i in 0..SUBFRAME_FRAMES {
+                out[i] = zigzag_decode(zz[i]);
+            }
+        }
+        1 => {
+            let x0 = zigzag_decode(zz[0]);
+            out[0] = x0;
+            let mut prev = x0;
+            for i in 1..SUBFRAME_FRAMES {
+                let cur = prev.wrapping_add(zigzag_decode(zz[i]));
+                out[i] = cur;
+                prev = cur;
+            }
+        }
+        _ => {
+            let x0 = zigzag_decode(zz[0]);
+            let x1 = x0.wrapping_add(zigzag_decode(zz[1]));
+            out[0] = x0;
+            out[1] = x1;
+            let mut prev2 = x0;
+            let mut prev1 = x1;
+            for i in 2..SUBFRAME_FRAMES {
+                let pred = prev1.wrapping_shl(1).wrapping_sub(prev2);
+                let cur = pred.wrapping_add(zigzag_decode(zz[i]));
+                out[i] = cur;
+                prev2 = prev1;
+                prev1 = cur;
+            }
+        }
+    }
+}
+
+/// Encode 2.5ms (240 interleaved stereo i16 samples) with 0.0ms lookahead and
+/// 100% bit-exact lossless reconstruction using adaptive 0/1/2-order LPC and
+/// nibble-packed block bit-widths (`TAG_LPC_ADAPTIVE`).
 pub fn encode_lossless_subframe(
     pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
     out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
 ) -> usize {
-    let mut mid_zz = [0u32; SUBFRAME_FRAMES];
-    let mut side_zz = [0u32; SUBFRAME_FRAMES];
+    let mut mid_buf = [0i32; SUBFRAME_FRAMES];
+    let mut side_buf = [0i32; SUBFRAME_FRAMES];
 
-    // 1. Reversible Mid-Side Decorrelation + 2nd-Order Causal LPC Prediction
-    // Peel i = 0 and i = 1 so the hot loop 2..SUBFRAME_FRAMES is completely branchless.
+    // 1. Reversible Mid-Side Decorrelation + single-pass L1 energy estimation
+    // for orders 0, 1, and 2 (peel i = 0, 1 so 2..SUBFRAME_FRAMES is branchless).
     let s0 = (pcm_stereo[0] as i32) - (pcm_stereo[1] as i32);
     let m0 = (pcm_stereo[1] as i32) + (s0 >> 1);
-    mid_zz[0] = zigzag_encode(m0);
-    side_zz[0] = zigzag_encode(s0);
+    mid_buf[0] = m0;
+    side_buf[0] = s0;
 
     let s1 = (pcm_stereo[2] as i32) - (pcm_stereo[3] as i32);
     let m1 = (pcm_stereo[3] as i32) + (s1 >> 1);
-    mid_zz[1] = zigzag_encode(m1 - m0);
-    side_zz[1] = zigzag_encode(s1 - s0);
+    mid_buf[1] = m1;
+    side_buf[1] = s1;
 
-    let mut m_prev2: i32 = m0;
-    let mut m_prev1: i32 = m1;
-    let mut s_prev2: i32 = s0;
-    let mut s_prev1: i32 = s1;
+    let mut m_d1_prev = m1 - m0;
+    let mut s_d1_prev = s1 - s0;
+    let mut m_prev = m1;
+    let mut s_prev = s1;
+
+    let mut m_e0: u32 = m0.unsigned_abs() + m1.unsigned_abs();
+    let mut m_e1: u32 = m0.unsigned_abs() + m_d1_prev.unsigned_abs();
+    let mut m_e2: u32 = m_e1;
+
+    let mut s_e0: u32 = s0.unsigned_abs() + s1.unsigned_abs();
+    let mut s_e1: u32 = s0.unsigned_abs() + s_d1_prev.unsigned_abs();
+    let mut s_e2: u32 = s_e1;
 
     for i in 2..SUBFRAME_FRAMES {
         let l = pcm_stereo[i * 2] as i32;
@@ -868,34 +965,64 @@ pub fn encode_lossless_subframe(
 
         let side = l - r;
         let mid = r + (side >> 1);
+        mid_buf[i] = mid;
+        side_buf[i] = side;
 
-        let m_pred = (m_prev1 << 1) - m_prev2;
-        let s_pred = (s_prev1 << 1) - s_prev2;
+        let m_d1 = mid - m_prev;
+        let m_d2 = m_d1 - m_d1_prev;
+        m_e0 += mid.unsigned_abs();
+        m_e1 += m_d1.unsigned_abs();
+        m_e2 += m_d2.unsigned_abs();
+        m_prev = mid;
+        m_d1_prev = m_d1;
 
-        mid_zz[i] = zigzag_encode(mid - m_pred);
-        side_zz[i] = zigzag_encode(side - s_pred);
-
-        m_prev2 = m_prev1;
-        m_prev1 = mid;
-        s_prev2 = s_prev1;
-        s_prev1 = side;
+        let s_d1 = side - s_prev;
+        let s_d2 = s_d1 - s_d1_prev;
+        s_e0 += side.unsigned_abs();
+        s_e1 += s_d1.unsigned_abs();
+        s_e2 += s_d2.unsigned_abs();
+        s_prev = side;
+        s_d1_prev = s_d1;
     }
 
-    // 2. Pack into 8-sample micro-blocks (15 blocks for Mid + 15 blocks for Side = 30 blocks)
-    // If packed size >= 480 bytes (e.g., white noise), automatically fall back to raw PCM copy.
-    out[0] = TAG_LPC_PACKED;
-    let mut cursor = 1usize;
+    let m_order: u8 = if m_e2 <= m_e1 && m_e2 <= m_e0 {
+        2
+    } else if m_e1 <= m_e0 {
+        1
+    } else {
+        0
+    };
+    let s_order: u8 = if s_e2 <= s_e1 && s_e2 <= s_e0 {
+        2
+    } else if s_e1 <= s_e0 {
+        1
+    } else {
+        0
+    };
+
+    let mut mid_zz = [0u32; SUBFRAME_FRAMES];
+    let mut side_zz = [0u32; SUBFRAME_FRAMES];
+    encode_channel_lpc_zz(&mid_buf, m_order, &mut mid_zz);
+    encode_channel_lpc_zz(&side_buf, s_order, &mut side_zz);
+
+    // 2. Pack into 30 x 8-sample micro-blocks with 15-byte nibble-packed widths.
+    // Header layout: [TAG_LPC_ADAPTIVE, (s_order << 2) | m_order, widths[15]] (17 bytes).
+    // Nibble values 0..=14 denote literal bit-widths; nibble 15 denotes 16-bit width.
+    out[0] = TAG_LPC_ADAPTIVE;
+    out[1] = m_order | (s_order << 2);
+    let mut cursor = 17usize;
+    let mut block_idx = 0usize;
 
     for channel_zz in [&mid_zz, &side_zz] {
         for block in channel_zz.as_chunks::<8>().0 {
-            let or_v = block[0] | block[1] | block[2] | block[3] | block[4] | block[5] | block[6] | block[7];
-            let bit_width = (32 - or_v.leading_zeros()) as u8;
+            let or_v =
+                block[0] | block[1] | block[2] | block[3] | block[4] | block[5] | block[6] | block[7];
+            let raw_bw = (32 - or_v.leading_zeros()) as u8;
+            let bit_width = if raw_bw == 15 { 16 } else { raw_bw };
+            let block_bytes = bit_width as usize;
 
-            let block_bytes = bit_width as usize; // 8 samples * bit_width bits / 8 = bit_width bytes!
-                                                  // The u128 block accumulator holds at most 8 * 16 = 128 bits. Any
-                                                  // wider residual block must use the raw PCM16 fallback.
-            if bit_width > 16 || cursor + 1 + block_bytes >= 480 {
-                // Incompressible noise: fall back to uncompressed raw PCM16 (481 bytes total)
+            if bit_width > 16 || cursor + block_bytes >= 480 {
+                // Incompressible noise: fall back to uncompressed raw PCM16 (481 bytes total).
                 out[0] = TAG_RAW_PCM16;
                 for (idx, &sample) in pcm_stereo.iter().enumerate() {
                     let le = sample.to_le_bytes();
@@ -905,8 +1032,14 @@ pub fn encode_lossless_subframe(
                 return 481;
             }
 
-            out[cursor] = bit_width;
-            cursor += 1;
+            let nib = if bit_width == 16 { 15 } else { bit_width };
+            let w_off = 2 + (block_idx >> 1);
+            if (block_idx & 1) == 0 {
+                out[w_off] = nib;
+            } else {
+                out[w_off] |= nib << 4;
+            }
+            block_idx += 1;
 
             if bit_width > 0 {
                 let mut bit_acc: u128 = 0;
@@ -923,7 +1056,8 @@ pub fn encode_lossless_subframe(
     cursor
 }
 
-/// Decode a lossless subframe back into 240 bit-exact stereo i16 samples.
+/// Decode a lossless subframe (`TAG_RAW_PCM16`, `TAG_LPC_PACKED`, or
+/// `TAG_LPC_ADAPTIVE`) back into 240 bit-exact stereo i16 samples.
 pub fn decode_lossless_subframe(
     encoded: &[u8],
     out_pcm: &mut [i16; SUBFRAME_STEREO_SAMPLES],
@@ -944,83 +1078,107 @@ pub fn decode_lossless_subframe(
         return Ok(());
     }
 
-    if encoded[0] != TAG_LPC_PACKED {
-        return Err("Unknown lossless subframe tag");
-    }
-
     let mut mid_zz = [0u32; SUBFRAME_FRAMES];
     let mut side_zz = [0u32; SUBFRAME_FRAMES];
-    let mut cursor = 1usize;
-
-    for channel_zz in [&mut mid_zz, &mut side_zz] {
-        for block in channel_zz.as_chunks_mut::<8>().0 {
-            if cursor >= encoded.len() {
-                return Err("Truncated LPC block header");
+    let (m_order, s_order) = match encoded[0] {
+        TAG_LPC_ADAPTIVE => {
+            if encoded.len() < 17 {
+                return Err("Truncated adaptive LPC header");
             }
-            let bit_width = encoded[cursor];
-            cursor += 1;
+            let orders = encoded[1];
+            if (orders & 0xF0) != 0 {
+                return Err("Invalid adaptive LPC order flags");
+            }
+            let m_ord = orders & 0x03;
+            let s_ord = (orders >> 2) & 0x03;
+            if m_ord > 2 || s_ord > 2 {
+                return Err("Invalid adaptive LPC predictor order");
+            }
 
-            if bit_width == 0 {
-                block.fill(0);
-            } else {
-                let block_bytes = bit_width as usize;
-                if cursor + block_bytes > encoded.len() || block_bytes > 16 {
-                    return Err("Truncated or invalid LPC block payload");
-                }
-                let mut raw16 = [0u8; 16];
-                raw16[..block_bytes].copy_from_slice(&encoded[cursor..cursor + block_bytes]);
-                cursor += block_bytes;
+            let mut cursor = 17usize;
+            let mut block_idx = 0usize;
+            for channel_zz in [&mut mid_zz, &mut side_zz] {
+                for block in channel_zz.as_chunks_mut::<8>().0 {
+                    let packed_w = encoded[2 + (block_idx >> 1)];
+                    let nib = if (block_idx & 1) == 0 {
+                        packed_w & 0x0F
+                    } else {
+                        packed_w >> 4
+                    };
+                    block_idx += 1;
 
-                let bit_acc = u128::from_le_bytes(raw16);
-                let mask = (1u128 << bit_width) - 1;
-                for (k, dst) in block.iter_mut().enumerate() {
-                    *dst = ((bit_acc >> (k * (bit_width as usize))) & mask) as u32;
+                    let bit_width = if nib == 15 { 16 } else { nib };
+                    if bit_width == 0 {
+                        block.fill(0);
+                    } else {
+                        let block_bytes = bit_width as usize;
+                        if cursor + block_bytes > encoded.len() {
+                            return Err("Truncated adaptive LPC block payload");
+                        }
+                        let mut raw16 = [0u8; 16];
+                        raw16[..block_bytes]
+                            .copy_from_slice(&encoded[cursor..cursor + block_bytes]);
+                        cursor += block_bytes;
+
+                        let bit_acc = u128::from_le_bytes(raw16);
+                        let mask = (1u128 << bit_width) - 1;
+                        for (k, dst) in block.iter_mut().enumerate() {
+                            *dst = ((bit_acc >> (k * (bit_width as usize))) & mask) as u32;
+                        }
+                    }
                 }
             }
+            if cursor != encoded.len() {
+                return Err("Trailing bytes after adaptive LPC subframe");
+            }
+            (m_ord, s_ord)
         }
-    }
+        TAG_LPC_PACKED => {
+            let mut cursor = 1usize;
+            for channel_zz in [&mut mid_zz, &mut side_zz] {
+                for block in channel_zz.as_chunks_mut::<8>().0 {
+                    if cursor >= encoded.len() {
+                        return Err("Truncated LPC block header");
+                    }
+                    let bit_width = encoded[cursor];
+                    cursor += 1;
 
-    // A packed subframe must end exactly where the block parser stopped;
-    // trailing bytes would otherwise be silently ignored.
-    if cursor != encoded.len() {
-        return Err("Trailing bytes after LPC subframe");
-    }
+                    if bit_width == 0 {
+                        block.fill(0);
+                    } else {
+                        let block_bytes = bit_width as usize;
+                        if cursor + block_bytes > encoded.len() || block_bytes > 16 {
+                            return Err("Truncated or invalid LPC block payload");
+                        }
+                        let mut raw16 = [0u8; 16];
+                        raw16[..block_bytes]
+                            .copy_from_slice(&encoded[cursor..cursor + block_bytes]);
+                        cursor += block_bytes;
 
-    // Reconstruct 2nd-Order LPC and inverse Mid-Side transform (peel i = 0, 1).
-    let m0 = zigzag_decode(mid_zz[0]);
-    let s0 = zigzag_decode(side_zz[0]);
-    let r0 = m0 - (s0 >> 1);
-    let l0 = r0 + s0;
-    if ((l0 + 32_768) | (r0 + 32_768)) as u32 > 65_535 {
-        return Err("Corrupt LPC residual out of i16 range");
-    }
-    out_pcm[0] = l0 as i16;
-    out_pcm[1] = r0 as i16;
+                        let bit_acc = u128::from_le_bytes(raw16);
+                        let mask = (1u128 << bit_width) - 1;
+                        for (k, dst) in block.iter_mut().enumerate() {
+                            *dst = ((bit_acc >> (k * (bit_width as usize))) & mask) as u32;
+                        }
+                    }
+                }
+            }
+            if cursor != encoded.len() {
+                return Err("Trailing bytes after LPC subframe");
+            }
+            (2u8, 2u8)
+        }
+        _ => return Err("Unknown lossless subframe tag"),
+    };
 
-    let m1 = m0 + zigzag_decode(mid_zz[1]);
-    let s1 = s0 + zigzag_decode(side_zz[1]);
-    let r1 = m1 - (s1 >> 1);
-    let l1 = r1 + s1;
-    if ((l1 + 32_768) | (r1 + 32_768)) as u32 > 65_535 {
-        return Err("Corrupt LPC residual out of i16 range");
-    }
-    out_pcm[2] = l1 as i16;
-    out_pcm[3] = r1 as i16;
+    let mut mid_buf = [0i32; SUBFRAME_FRAMES];
+    let mut side_buf = [0i32; SUBFRAME_FRAMES];
+    decode_channel_lpc(&mid_zz, m_order, &mut mid_buf);
+    decode_channel_lpc(&side_zz, s_order, &mut side_buf);
 
-    let mut m_prev2: i32 = m0;
-    let mut m_prev1: i32 = m1;
-    let mut s_prev2: i32 = s0;
-    let mut s_prev1: i32 = s1;
-
-    for i in 2..SUBFRAME_FRAMES {
-        let mid = ((m_prev1 << 1) - m_prev2) + zigzag_decode(mid_zz[i]);
-        let side = ((s_prev1 << 1) - s_prev2) + zigzag_decode(side_zz[i]);
-
-        m_prev2 = m_prev1;
-        m_prev1 = mid;
-        s_prev2 = s_prev1;
-        s_prev1 = side;
-
+    for i in 0..SUBFRAME_FRAMES {
+        let mid = mid_buf[i];
+        let side = side_buf[i];
         let r = mid - (side >> 1);
         let l = r + side;
 
@@ -1034,6 +1192,88 @@ pub fn decode_lossless_subframe(
     }
 
     Ok(())
+}
+
+/// Encode a stateless Hybrid Exact-LPC (`shift=0`) / 9-bit LPC-RED (`shift=7`)
+/// backup subframe into `out`.
+///
+/// Layout: `[TAG_LPC_RED, shift, <lossless subframe payload>]`.
+/// - When `exact_encoded` (or a fresh lossless encode of `pcm_stereo`) fits
+///   within `max_bytes` (including the 2-byte header), emits `shift = 0` for
+///   100% bit-exact lossless recovery.
+/// - Otherwise right-shifts every sample by `shift = 7` (rounded 9-bit signed
+///   PCM, ~54 dB SNR, completely stateless across subframes) and encodes via
+///   [`encode_lossless_subframe`].
+pub fn encode_lpc_red_subframe(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    exact_encoded: Option<&[u8]>,
+    max_bytes: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let limit = max_bytes.min(out.len());
+    if limit < 3 {
+        return None;
+    }
+
+    let mut tmp = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+    let exact_slice = if let Some(pre) = exact_encoded {
+        pre
+    } else {
+        let len = encode_lossless_subframe(pcm_stereo, &mut tmp);
+        &tmp[..len]
+    };
+
+    if !exact_slice.is_empty() && 2 + exact_slice.len() <= limit {
+        out[0] = TAG_LPC_RED;
+        out[1] = 0;
+        out[2..2 + exact_slice.len()].copy_from_slice(exact_slice);
+        return Some(2 + exact_slice.len());
+    }
+
+    // Stateless 9-bit fallback (`shift = 7`): rounded quantization to [-256, 255].
+    let mut shifted = [0i16; SUBFRAME_STEREO_SAMPLES];
+    for (dst, &s) in shifted.iter_mut().zip(pcm_stereo.iter()) {
+        *dst = ((s as i32 + 64) >> 7).clamp(-256, 255) as i16;
+    }
+    let q_len = encode_lossless_subframe(&shifted, &mut tmp);
+    if 2 + q_len <= limit {
+        out[0] = TAG_LPC_RED;
+        out[1] = 7;
+        out[2..2 + q_len].copy_from_slice(&tmp[..q_len]);
+        Some(2 + q_len)
+    } else {
+        None
+    }
+}
+
+/// Decode a stateless Hybrid Exact-LPC / 9-bit LPC-RED backup subframe into
+/// normalized `f32` stereo samples.
+pub fn decode_lpc_red_to_f32(
+    encoded: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    if encoded.len() < 3 || encoded[0] != TAG_LPC_RED {
+        return false;
+    }
+    let shift = encoded[1];
+    if shift > 7 {
+        return false;
+    }
+    let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+    if decode_lossless_subframe(&encoded[2..], &mut pcm).is_err() {
+        return false;
+    }
+    if shift == 0 {
+        for (dst, &s) in out_f32.iter_mut().zip(pcm.iter()) {
+            *dst = (s as f32) * (1.0 / 32_768.0);
+        }
+    } else {
+        for (dst, &s) in out_f32.iter_mut().zip(pcm.iter()) {
+            let s16 = ((s as i32) << shift).clamp(-32_768, 32_767);
+            *dst = (s16 as f32) * (1.0 / 32_768.0);
+        }
+    }
+    true
 }
 
 // =============================================================================
@@ -2324,5 +2564,173 @@ mod tests {
         assert!(decode_vbr_subframe_to_f32(&enc[..len], &mut dec));
         let end_tail_lsb = dec[200..].iter().fold(0.0f32, |m, s| m.max(s.abs())) * 32_768.0;
         assert!(end_tail_lsb < 16.0, "post-transient tail noise too high: {end_tail_lsb:.1} LSB");
+    }
+
+    #[test]
+    fn test_lpc_adaptive_100_percent_bit_exact_fuzz() {
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 32) as u32
+        };
+
+        let mut seen_orders = [false; 3];
+        let mut encoded = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let mut decoded = [0i16; SUBFRAME_STEREO_SAMPLES];
+
+        for case in 0..2_000usize {
+            let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+            match case % 8 {
+                0 => {
+                    // Digital silence
+                }
+                1 => {
+                    // Smooth low-frequency sine (favors order 2)
+                    let freq = 220.0 + ((case % 17) as f32) * 55.0;
+                    for i in 0..SUBFRAME_FRAMES {
+                        let t = (i as f32) * std::f32::consts::TAU * freq / 48_000.0;
+                        pcm[i * 2] = (t.sin() * 24_000.0) as i16;
+                        pcm[i * 2 + 1] = ((t + 0.15).sin() * 24_000.0) as i16;
+                    }
+                }
+                2 => {
+                    // Piecewise constant / square steps (favors order 1)
+                    let mut val_l = ((next_u32() as i16) / 4).clamp(-8000, 8000);
+                    let mut val_r = ((next_u32() as i16) / 4).clamp(-8000, 8000);
+                    for i in 0..SUBFRAME_FRAMES {
+                        if i % 16 == 0 {
+                            val_l = val_l.wrapping_add(((next_u32() & 0x3FF) as i16) - 512);
+                            val_r = val_r.wrapping_add(((next_u32() & 0x3FF) as i16) - 512);
+                        }
+                        pcm[i * 2] = val_l;
+                        pcm[i * 2 + 1] = val_r;
+                    }
+                }
+                3 => {
+                    // Moderate-amplitude white noise (favors order 0)
+                    for s in &mut pcm {
+                        *s = ((next_u32() as i32) >> 22) as i16;
+                    }
+                }
+                4 => {
+                    // Full-scale white noise (triggers raw PCM16 fallback cleanly)
+                    for s in &mut pcm {
+                        *s = next_u32() as i16;
+                    }
+                }
+                5 => {
+                    // Hard-panned extreme edges
+                    for i in 0..SUBFRAME_FRAMES {
+                        pcm[i * 2] = if (i + case) % 2 == 0 { i16::MIN } else { i16::MAX };
+                        pcm[i * 2 + 1] = 0;
+                    }
+                }
+                6 => {
+                    // Impulse + decay
+                    let pos = (next_u32() as usize) % SUBFRAME_FRAMES;
+                    pcm[pos * 2] = 32_767;
+                    pcm[pos * 2 + 1] = -32_768;
+                }
+                _ => {
+                    // Random mixed amplitude / correlation
+                    let shift = 16 + (next_u32() % 14);
+                    for i in 0..SUBFRAME_FRAMES {
+                        let base = ((next_u32() as i32) >> shift) as i16;
+                        let diff = ((next_u32() as i32) >> (shift + 2)) as i16;
+                        pcm[i * 2] = base;
+                        pcm[i * 2 + 1] = base.saturating_add(diff);
+                    }
+                }
+            }
+
+            let len = encode_lossless_subframe(&pcm, &mut encoded);
+            assert!(len <= MAX_LOSSLESS_SUBFRAME_BYTES);
+            if encoded[0] == TAG_LPC_ADAPTIVE {
+                let m_ord = (encoded[1] & 0x03) as usize;
+                let s_ord = ((encoded[1] >> 2) & 0x03) as usize;
+                seen_orders[m_ord] = true;
+                seen_orders[s_ord] = true;
+            }
+            decode_lossless_subframe(&encoded[..len], &mut decoded)
+                .unwrap_or_else(|e| panic!("case {case} decode failed: {e}"));
+            assert_eq!(pcm, decoded, "case {case} must be 100% bit-exact");
+        }
+
+        assert!(
+            seen_orders.iter().all(|&s| s),
+            "adaptive LPC must exercise all three predictor orders (0, 1, 2): {seen_orders:?}"
+        );
+    }
+
+    #[test]
+    fn test_lpc_red_hybrid_exact_and_9bit_roundtrip() {
+        let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let phase = (i as f32) * std::f32::consts::TAU * 880.0 / 48_000.0;
+            pcm[i * 2] = (phase.sin() * 26_000.0) as i16;
+            pcm[i * 2 + 1] = ((phase + 0.35).cos() * 22_000.0) as i16;
+        }
+
+        // 1. Exact-copy path (shift = 0) when budget allows.
+        let mut exact_buf = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let exact_len = encode_lossless_subframe(&pcm, &mut exact_buf);
+        let mut red_buf = [0u8; MAX_LPC_RED_BYTES];
+        let red_exact_len = encode_lpc_red_subframe(
+            &pcm,
+            Some(&exact_buf[..exact_len]),
+            MAX_LPC_RED_BYTES,
+            &mut red_buf,
+        )
+        .expect("exact LPC-RED");
+        assert_eq!(red_buf[0], TAG_LPC_RED);
+        assert_eq!(red_buf[1], 0, "must choose shift=0 exact-copy when it fits");
+
+        let mut out_exact = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_lpc_red_to_f32(&red_buf[..red_exact_len], &mut out_exact));
+        for i in 0..SUBFRAME_STEREO_SAMPLES {
+            let expected = (pcm[i] as f32) / 32_768.0;
+            assert!(
+                (out_exact[i] - expected).abs() < 1e-6,
+                "exact LPC-RED mismatch at {i}"
+            );
+        }
+
+        // 2. Tight budget forces stateless 9-bit fallback (shift = 7).
+        let tight_budget = exact_len; // 2 B shorter than exact_len + 2
+        let red_9bit_len = encode_lpc_red_subframe(
+            &pcm,
+            Some(&exact_buf[..exact_len]),
+            tight_budget,
+            &mut red_buf,
+        )
+        .expect("9-bit LPC-RED fallback");
+        assert_eq!(red_buf[0], TAG_LPC_RED);
+        assert_eq!(red_buf[1], 7, "must fall back to shift=7 9-bit LPC-RED");
+        assert!(red_9bit_len <= tight_budget);
+
+        let mut out_9bit = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_lpc_red_to_f32(&red_buf[..red_9bit_len], &mut out_9bit));
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for i in 0..SUBFRAME_STEREO_SAMPLES {
+            let s = (pcm[i] as f64) / 32_768.0;
+            let d = out_9bit[i] as f64;
+            sig += s * s;
+            err += (d - s) * (d - s);
+        }
+        let snr_db = 10.0 * (sig / err.max(f64::EPSILON)).log10();
+        assert!(
+            snr_db > 50.0,
+            "9-bit LPC-RED SNR must exceed 50 dB, got {snr_db:.2} dB"
+        );
+
+        // 3. Reject invalid tags, shifts > 7, and truncated payloads.
+        assert!(!decode_lpc_red_to_f32(&[], &mut out_9bit));
+        let mut bad_shift = red_buf[..red_9bit_len].to_vec();
+        bad_shift[1] = 8;
+        assert!(!decode_lpc_red_to_f32(&bad_shift, &mut out_9bit));
+        assert!(!decode_lpc_red_to_f32(&red_buf[..red_9bit_len - 1], &mut out_9bit));
     }
 }

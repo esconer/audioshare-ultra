@@ -1256,6 +1256,149 @@ pub fn build_qr_connect_uri(host_ip: &str, port: u16, pin: Option<&str>) -> Stri
     }
 }
 
+
+/// 11. Phase-Continuous 1 kHz Hann-Enveloped Role Ping Chime Generator
+///
+/// Generates a 180 ms 1 kHz acoustic identification ping capped at -6 dBFS
+/// (`<= 0.50` peak) so it never clips, honoring [`ChannelRole`] routing
+/// (`LeftMono` leaves Right strictly `0.0`, `RightMono` leaves Left strictly
+/// `0.0`, `SurroundAmbient` emits anti-phase `(+L, -R)`). Uses quadrature
+/// phasor rotation in `f64` for zero trig calls and zero allocations on the
+/// real-time audio path.
+pub const PING_CHIME_FREQ_HZ: f64 = 1_000.0;
+pub const PING_CHIME_DURATION_MS: usize = 180;
+pub const PING_CHIME_FRAMES: usize =
+    (crate::SAMPLE_RATE as usize * PING_CHIME_DURATION_MS) / 1_000;
+
+pub struct PingChimeGenerator {
+    osc_re: f64,
+    osc_im: f64,
+    osc_cos: f64,
+    osc_sin: f64,
+    env_re: f64,
+    env_im: f64,
+    env_cos: f64,
+    env_sin: f64,
+    remaining_frames: usize,
+    role: ChannelRole,
+}
+
+impl PingChimeGenerator {
+    pub fn new() -> Self {
+        let w_osc = std::f64::consts::TAU * PING_CHIME_FREQ_HZ / (crate::SAMPLE_RATE as f64);
+        let w_env = std::f64::consts::TAU / ((PING_CHIME_FRAMES - 1) as f64);
+        Self {
+            osc_re: 1.0,
+            osc_im: 0.0,
+            osc_cos: w_osc.cos(),
+            osc_sin: w_osc.sin(),
+            env_re: 1.0,
+            env_im: 0.0,
+            env_cos: w_env.cos(),
+            env_sin: w_env.sin(),
+            remaining_frames: 0,
+            role: ChannelRole::Stereo,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.remaining_frames > 0
+    }
+
+    /// Trigger (or re-trigger) a 180 ms 1 kHz Hann-enveloped ping chime for `role`.
+    /// Re-triggering while active keeps the 1 kHz carrier phase continuous.
+    #[inline]
+    pub fn trigger(&mut self, role: ChannelRole) {
+        self.role = role;
+        if self.remaining_frames == 0 {
+            self.osc_re = 1.0;
+            self.osc_im = 0.0;
+        } else {
+            let inv_norm = (self.osc_re * self.osc_re + self.osc_im * self.osc_im)
+                .sqrt()
+                .recip();
+            if inv_norm.is_finite() {
+                self.osc_re *= inv_norm;
+                self.osc_im *= inv_norm;
+            } else {
+                self.osc_re = 1.0;
+                self.osc_im = 0.0;
+            }
+        }
+        self.env_re = 1.0;
+        self.env_im = 0.0;
+        self.remaining_frames = PING_CHIME_FRAMES;
+    }
+
+    #[inline(always)]
+    fn role_gains(role: ChannelRole) -> (f32, f32) {
+        match role {
+            ChannelRole::Stereo | ChannelRole::CenterDialogue => (1.0, 1.0),
+            ChannelRole::LeftMono => (1.0, 0.0),
+            ChannelRole::RightMono => (0.0, 1.0),
+            ChannelRole::SurroundAmbient => (1.0, -1.0),
+        }
+    }
+
+    /// Mix the active ping chime into one 2.5 ms interleaved stereo subframe.
+    /// No-op when idle. Peak chime amplitude is strictly `<= 0.50` (-6 dBFS).
+    #[inline]
+    pub fn mix_into_subframe(&mut self, out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES]) {
+        if self.remaining_frames == 0 {
+            return;
+        }
+        const PEAK_GAIN: f64 = 0.50; // -6.02 dBFS ceiling (<= 0.50 peak)
+
+        let frames_to_gen = self.remaining_frames.min(crate::SUBFRAME_FRAMES);
+        let (gain_l, gain_r) = Self::role_gains(self.role);
+
+        let mut osc_re = self.osc_re;
+        let mut osc_im = self.osc_im;
+        let osc_cos = self.osc_cos;
+        let osc_sin = self.osc_sin;
+
+        let mut env_re = self.env_re;
+        let mut env_im = self.env_im;
+        let env_cos = self.env_cos;
+        let env_sin = self.env_sin;
+
+        for frame in out.as_chunks_mut::<2>().0.iter_mut().take(frames_to_gen) {
+            let env = (0.5 * (1.0 - env_re)).clamp(0.0, 1.0);
+            let tone = (osc_im * env * PEAK_GAIN).clamp(-PEAK_GAIN, PEAK_GAIN) as f32;
+
+            if gain_l != 0.0 {
+                frame[0] = (frame[0] + tone * gain_l).clamp(-1.0, 1.0);
+            }
+            if gain_r != 0.0 {
+                frame[1] = (frame[1] + tone * gain_r).clamp(-1.0, 1.0);
+            }
+
+            let next_osc_re = osc_re * osc_cos - osc_im * osc_sin;
+            let next_osc_im = osc_re * osc_sin + osc_im * osc_cos;
+            osc_re = next_osc_re;
+            osc_im = next_osc_im;
+
+            let next_env_re = env_re * env_cos - env_im * env_sin;
+            let next_env_im = env_re * env_sin + env_im * env_cos;
+            env_re = next_env_re;
+            env_im = next_env_im;
+        }
+
+        self.osc_re = osc_re;
+        self.osc_im = osc_im;
+        self.env_re = env_re;
+        self.env_im = env_im;
+        self.remaining_frames -= frames_to_gen;
+    }
+}
+
+impl Default for PingChimeGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2167,6 +2310,135 @@ mod tests {
         assert_eq!(
             build_qr_connect_uri("192.168.1.50&evil=1", 65530, None),
             "asultra://connect?host=192.168.1.50%26evil%3D1:65530"
+        );
+    }
+
+    #[test]
+    fn test_ping_chime_channel_isolation_peak_ceiling_and_spectrum() {
+        let mut chime = PingChimeGenerator::new();
+        assert!(!chime.is_active());
+
+        // Idle mix must be a strict no-op
+        let mut idle_buf = [0.123f32; crate::SUBFRAME_STEREO_SAMPLES];
+        chime.mix_into_subframe(&mut idle_buf);
+        assert!(idle_buf.iter().all(|&s| s == 0.123));
+
+        let roles = [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ];
+        let subframes = PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES; // 72 subframes = 180 ms
+
+        for role in roles {
+            chime.trigger(role);
+            assert!(chime.is_active());
+
+            let mut left = Vec::with_capacity(PING_CHIME_FRAMES);
+            let mut right = Vec::with_capacity(PING_CHIME_FRAMES);
+            let mut max_l = 0.0f32;
+            let mut max_r = 0.0f32;
+            let mut max_step = 0.0f32;
+            let mut prev = 0.0f32;
+
+            for _ in 0..subframes {
+                let mut buf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                chime.mix_into_subframe(&mut buf);
+                for frame in buf.as_chunks::<2>().0 {
+                    assert!(frame[0].is_finite() && frame[1].is_finite());
+                    max_l = max_l.max(frame[0].abs());
+                    max_r = max_r.max(frame[1].abs());
+                    left.push(frame[0]);
+                    right.push(frame[1]);
+                    let active_sample = if role == ChannelRole::RightMono {
+                        frame[1]
+                    } else {
+                        frame[0]
+                    };
+                    max_step = max_step.max((active_sample - prev).abs());
+                    prev = active_sample;
+                }
+            }
+            assert!(!chime.is_active(), "chime must auto-stop after 180 ms");
+            assert!(max_l <= 0.50 + 1e-6, "role {role:?} Left exceeded -6 dBFS: {max_l}");
+            assert!(max_r <= 0.50 + 1e-6, "role {role:?} Right exceeded -6 dBFS: {max_r}");
+            // Phase continuity: max 1 kHz derivative at 0.50 peak is 2*pi*1000/48000*0.50 ~= 0.0655
+            assert!(
+                max_step < 0.075,
+                "role {role:?} phase discontinuity step {max_step:.4}"
+            );
+
+            match role {
+                ChannelRole::Stereo | ChannelRole::CenterDialogue => {
+                    assert!(max_l > 0.48 && max_r > 0.48);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l - r).abs() < 1e-6));
+                }
+                ChannelRole::LeftMono => {
+                    assert!(max_l > 0.48);
+                    assert_eq!(max_r, 0.0, "LeftMono must have exact 0.0 on Right");
+                }
+                ChannelRole::RightMono => {
+                    assert_eq!(max_l, 0.0, "RightMono must have exact 0.0 on Left");
+                    assert!(max_r > 0.48);
+                }
+                ChannelRole::SurroundAmbient => {
+                    assert!(max_l > 0.48 && max_r > 0.48);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l + r).abs() < 1e-6));
+                }
+            }
+
+            // Verify 1 kHz spectral peak dominates off-frequency bins
+            let probe = if role == ChannelRole::RightMono { &right } else { &left };
+            let amp_1k = tone_amplitude(probe, 1_000.0);
+            let amp_500 = tone_amplitude(probe, 500.0);
+            let amp_2k = tone_amplitude(probe, 2_000.0);
+            assert!(
+                amp_1k > 0.20 && amp_1k > amp_500 * 20.0 && amp_1k > amp_2k * 20.0,
+                "role {role:?} spectrum mismatch: 1k={amp_1k:.4}, 500={amp_500:.4}, 2k={amp_2k:.4}"
+            );
+        }
+
+        // Additive mix over hot audio must never clip past [-1.0, 1.0]
+        chime.trigger(ChannelRole::Stereo);
+        for _ in 0..36 {
+            let mut hot = [0.85f32; crate::SUBFRAME_STEREO_SAMPLES];
+            chime.mix_into_subframe(&mut hot);
+            assert!(hot.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        }
+    }
+
+    #[test]
+    fn bench_ping_chime_mix_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut chime = PingChimeGenerator::new();
+        let mut buf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for i in 0..ITERS {
+                if i % 64 == 0 {
+                    chime.trigger(ChannelRole::Stereo);
+                }
+                buf.fill(0.0);
+                chime.mix_into_subframe(black_box(&mut buf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&buf);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let median = samples[TRIALS / 2];
+
+        println!(
+            "[BENCH EXP-FEAT-03] PingChimeGenerator::mix_into_subframe median = {:.1} ns/sf",
+            median
         );
     }
 }

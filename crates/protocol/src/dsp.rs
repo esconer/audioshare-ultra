@@ -1322,6 +1322,160 @@ pub fn push_mono_mic_chunk(
     }
 }
 
+
+/// 6. Stereo Peak VU Meter (Packed L/R Percentages 0..=100)
+///
+/// Computes true stereo Left & Right peak percentages in `0..=100` packed as
+/// `((left as u16) << 8) | (right as u16)`. Non-finite samples (`NaN`, `±Inf`)
+/// are ignored (treated as `0.0`) so glitches never poison the meter.
+/// Zero-allocation and auto-vectorizable via IEEE-754 order-preserving `u32`
+/// magnitude reduction.
+#[inline]
+pub fn vu_peak_lr_packed(samples: &[f32]) -> u16 {
+    const ABS_MASK: u32 = 0x7FFF_FFFF;
+    const EXP_INF: u32 = 0x7F80_0000;
+
+    let mut max_l_bits: u32 = 0;
+    let mut max_r_bits: u32 = 0;
+
+    let (frames, remainder) = samples.as_chunks::<2>();
+    for &[l, r] in frames {
+        let lb = l.to_bits() & ABS_MASK;
+        let rb = r.to_bits() & ABS_MASK;
+        let fl = if lb < EXP_INF { lb } else { 0 };
+        let fr = if rb < EXP_INF { rb } else { 0 };
+        max_l_bits = max_l_bits.max(fl);
+        max_r_bits = max_r_bits.max(fr);
+    }
+    if let Some(&l) = remainder.first() {
+        let lb = l.to_bits() & ABS_MASK;
+        if lb < EXP_INF {
+            max_l_bits = max_l_bits.max(lb);
+        }
+    }
+
+    let l_pct = (f32::from_bits(max_l_bits).min(1.0) * 100.0).round() as u8;
+    let r_pct = (f32::from_bits(max_r_bits).min(1.0) * 100.0).round() as u8;
+    ((l_pct as u16) << 8) | (r_pct as u16)
+}
+
+/// Unpack a stereo VU peak word produced by [`vu_peak_lr_packed`] into `(left_pct, right_pct)`.
+#[inline]
+pub const fn unpack_vu_lr(packed: u16) -> (u8, u8) {
+    ((packed >> 8) as u8, (packed & 0xFF) as u8)
+}
+
+/// 7. Pre-Allocated 30-Second Rolling Stereo PCM16 Audio Snapshot Ring
+///
+/// Heap-allocates a fixed 5.76 MB (`48_000 * 30 * 2` `i16`) buffer once at
+/// initialization. `push_subframe` performs zero allocations and writes
+/// contiguously without mid-subframe wrap checks because `SNAPSHOT_RING_SAMPLES`
+/// is an exact multiple (`12_000x`) of `SUBFRAME_STEREO_SAMPLES`.
+pub const SNAPSHOT_DURATION_SECS: usize = 30;
+pub const SNAPSHOT_RING_SAMPLES: usize =
+    crate::SAMPLE_RATE as usize * SNAPSHOT_DURATION_SECS * crate::CHANNELS;
+
+pub struct AudioSnapshotRing {
+    buf: Box<[i16]>,
+    write_pos: usize,
+    filled: usize,
+}
+
+impl AudioSnapshotRing {
+    pub fn new() -> Self {
+        const _: () = assert!(SNAPSHOT_RING_SAMPLES.is_multiple_of(crate::SUBFRAME_STEREO_SAMPLES));
+        Self {
+            buf: vec![0i16; SNAPSHOT_RING_SAMPLES].into_boxed_slice(),
+            write_pos: 0,
+            filled: 0,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.write_pos = 0;
+        self.filled = 0;
+    }
+
+    #[inline]
+    pub fn len_samples(&self) -> usize {
+        self.filled
+    }
+
+    #[inline]
+    pub fn capacity_samples(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Quantize and append one 2.5 ms stereo subframe (`240` `f32` samples) with
+    /// zero heap allocations. Non-finite samples are sanitized to `0`.
+    #[inline]
+    pub fn push_subframe(&mut self, stereo_f32: &[f32; crate::SUBFRAME_STEREO_SAMPLES]) {
+        let start = self.write_pos;
+        let dst = &mut self.buf[start..start + crate::SUBFRAME_STEREO_SAMPLES];
+        for (slot, &s) in dst.iter_mut().zip(stereo_f32.iter()) {
+            let finite = if s.is_finite() { s } else { 0.0 };
+            *slot = (finite.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        }
+        let next = start + crate::SUBFRAME_STEREO_SAMPLES;
+        self.write_pos = if next >= SNAPSHOT_RING_SAMPLES { 0 } else { next };
+        if self.filled < SNAPSHOT_RING_SAMPLES {
+            self.filled = (self.filled + crate::SUBFRAME_STEREO_SAMPLES).min(SNAPSHOT_RING_SAMPLES);
+        }
+    }
+
+    /// Write a valid 44-byte RIFF/WAVE PCM16 header followed by all buffered
+    /// stereo samples in chronological order (oldest to newest).
+    pub fn export_wav(&self, out: &mut Vec<u8>) {
+        let data_bytes = (self.filled * 2) as u32;
+        let riff_chunk_size = 36u32.saturating_add(data_bytes);
+        let num_channels = crate::CHANNELS as u16;
+        let sample_rate = crate::SAMPLE_RATE;
+        let bits_per_sample: u16 = 16;
+        let block_align = num_channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * (block_align as u32);
+
+        out.clear();
+        out.reserve(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_chunk_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&num_channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+
+        if self.filled == 0 {
+            return;
+        }
+
+        if self.filled < self.buf.len() {
+            for &s in &self.buf[..self.filled] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        } else {
+            for &s in &self.buf[self.write_pos..] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            for &s in &self.buf[..self.write_pos] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
+}
+
+impl Default for AudioSnapshotRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2556,5 +2710,184 @@ mod tests {
             out.iter().all(|s| s.is_finite()),
             "f32::MAX glitch must not NaN-poison downsampling AA biquads"
         );
+    }
+
+    #[test]
+    fn test_vu_peak_lr_packed_accuracy_and_nan_inf_safety() {
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&[])), (0, 0));
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&[0.0f32; 240])), (0, 0));
+
+        // Asymmetric stereo peaks including negative full-scale and >1.0 overdrive
+        let mut buf = [0.0f32; 240];
+        buf[10] = -0.50; // Left = 50%
+        buf[11] = 0.25; // Right = 25%
+        buf[20] = 0.73; // Left = 73%
+        buf[21] = -1.45; // Right clamped to 100%
+        let packed = vu_peak_lr_packed(&buf);
+        assert_eq!(packed, (73u16 << 8) | 100u16);
+        assert_eq!(unpack_vu_lr(packed), (73, 100));
+
+        // NaN, +Inf, -Inf must never poison either channel
+        let bad = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -0.35,
+            0.80,
+        ];
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&bad)), (35, 80));
+
+        // Pure non-finite input yields (0, 0)
+        let all_bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&all_bad)), (0, 0));
+
+        // Odd-length trailing sample updates Left without panicking
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&[0.10, 0.20, -0.60])), (60, 20));
+    }
+
+    #[test]
+    fn test_audio_snapshot_ring_wav_header_partial_and_wraparound() {
+        let mut ring = AudioSnapshotRing::new();
+        assert_eq!(ring.capacity_samples(), 48_000 * 30 * 2);
+        assert_eq!(ring.len_samples(), 0);
+
+        // 1. Empty export produces a valid 44-byte WAV header with data_bytes = 0
+        let mut wav = Vec::new();
+        ring.export_wav(&mut wav);
+        assert_eq!(wav.len(), 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2); // Stereo
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 192_000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 0);
+
+        // 2. Partial fill (2 subframes = 480 samples = 960 PCM bytes) + NaN/Inf sanitization
+        let mut sf0 = [0.5f32; crate::SUBFRAME_STEREO_SAMPLES];
+        sf0[0] = f32::NAN;
+        sf0[1] = f32::INFINITY;
+        sf0[2] = 1.5; // clamps to +32767
+        sf0[3] = -1.5; // clamps to -32767
+        let sf1 = [-0.25f32; crate::SUBFRAME_STEREO_SAMPLES];
+        ring.push_subframe(&sf0);
+        ring.push_subframe(&sf1);
+        assert_eq!(ring.len_samples(), 480);
+
+        ring.export_wav(&mut wav);
+        assert_eq!(wav.len(), 44 + 480 * 2);
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 960);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 960);
+        let s0 = i16::from_le_bytes(wav[44..46].try_into().unwrap());
+        let s1 = i16::from_le_bytes(wav[46..48].try_into().unwrap());
+        let s2 = i16::from_le_bytes(wav[48..50].try_into().unwrap());
+        let s3 = i16::from_le_bytes(wav[50..52].try_into().unwrap());
+        let s_sf1 = i16::from_le_bytes(wav[44 + 240 * 2..44 + 240 * 2 + 2].try_into().unwrap());
+        assert_eq!((s0, s1, s2, s3), (0, 0, 32_767, -32_767));
+        assert_eq!(s_sf1, (-0.25f32 * 32_767.0) as i16);
+
+        // 3. Wrap-around past 30 seconds (12_000 subframes + 5 extra subframes)
+        ring.clear();
+        let total_subframes = SNAPSHOT_RING_SAMPLES / crate::SUBFRAME_STEREO_SAMPLES;
+        let extra = 5usize;
+        let mut sf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for idx in 0..(total_subframes + extra) {
+            // Encode subframe index monotonically in [-0.9, +0.9]
+            let val = ((idx as f32) / ((total_subframes + extra) as f32)) * 0.9;
+            sf.fill(val);
+            ring.push_subframe(&sf);
+        }
+        assert_eq!(ring.len_samples(), SNAPSHOT_RING_SAMPLES);
+        ring.export_wav(&mut wav);
+        let expected_data_bytes = (SNAPSHOT_RING_SAMPLES * 2) as u32;
+        assert_eq!(wav.len(), 44 + expected_data_bytes as usize);
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+            expected_data_bytes
+        );
+
+        // First exported sample must correspond to subframe `extra` (oldest retained),
+        // and last exported sample must correspond to `total_subframes + extra - 1`.
+        let expected_oldest =
+            (((extra as f32) / ((total_subframes + extra) as f32)) * 0.9 * 32_767.0) as i16;
+        let expected_newest = ((((total_subframes + extra - 1) as f32)
+            / ((total_subframes + extra) as f32))
+            * 0.9
+            * 32_767.0) as i16;
+        let got_oldest = i16::from_le_bytes(wav[44..46].try_into().unwrap());
+        let got_newest = i16::from_le_bytes(wav[wav.len() - 2..].try_into().unwrap());
+        assert_eq!(got_oldest, expected_oldest);
+        assert_eq!(got_newest, expected_newest);
+        assert!(got_newest > got_oldest);
+    }
+
+    #[test]
+    fn bench_studio_dsp_primitives_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut sf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for i in 0..crate::SUBFRAME_FRAMES {
+            let t = i as f32 * std::f32::consts::TAU * 1_000.0 / 48_000.0;
+            sf[i * 2] = t.sin() * 0.7;
+            sf[i * 2 + 1] = (t * 0.5).cos() * 0.4;
+        }
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+
+        // Warmup & measure vu_peak_lr_packed
+        let mut vu_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            let mut acc = 0u32;
+            for _ in 0..ITERS {
+                acc = acc.wrapping_add(vu_peak_lr_packed(black_box(&sf)) as u32);
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(acc);
+            vu_samples.push(ns);
+        }
+        vu_samples.sort_by(|a, b| a.total_cmp(b));
+        let vu_median = vu_samples[TRIALS / 2];
+
+        // Warmup & measure AudioSnapshotRing::push_subframe
+        let mut ring = AudioSnapshotRing::new();
+        let mut ring_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                black_box(&mut ring).push_subframe(black_box(&sf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&ring.buf[..]);
+            ring_samples.push(ns);
+        }
+        ring_samples.sort_by(|a, b| a.total_cmp(b));
+        let ring_median = ring_samples[TRIALS / 2];
+
+        println!(
+            "[BENCH EXP-FEAT-03] vu_peak_lr_packed median = {:.1} ns/sf | AudioSnapshotRing::push_subframe median = {:.1} ns/sf",
+            vu_median, ring_median
+        );
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                vu_median < 150.0,
+                "vu_peak_lr_packed exceeded 150 ns/sf budget: {vu_median:.1} ns/sf"
+            );
+            assert!(
+                ring_median < 400.0,
+                "AudioSnapshotRing::push_subframe exceeded 400 ns/sf budget: {ring_median:.1} ns/sf"
+            );
+        }
     }
 }
