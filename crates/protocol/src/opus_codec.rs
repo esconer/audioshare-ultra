@@ -632,6 +632,126 @@ impl OpusStreamEncoder {
     }
 }
 
+/// Parse an RFC 6716 §3.2 Opus packet frame length field (1 or 2 bytes).
+#[inline]
+fn parse_opus_frame_len(data: &[u8]) -> Option<(usize, usize)> {
+    let b0 = *data.first()? as usize;
+    if b0 < 252 {
+        Some((b0, 1))
+    } else {
+        let b1 = *data.get(1)? as usize;
+        Some((b1 * 4 + b0, 2))
+    }
+}
+
+/// Per-frame sample count at 48 kHz implied by the RFC 6716 §3.1 TOC byte.
+#[inline]
+fn opus_toc_frame_samples_48k(toc: u8) -> usize {
+    let config = toc >> 3;
+    if config < 12 {
+        match config & 0x03 {
+            0 => 480,
+            1 => 960,
+            2 => 1920,
+            _ => 2880,
+        }
+    } else if config < 16 {
+        if (config & 0x01) == 0 {
+            480
+        } else {
+            960
+        }
+    } else {
+        match config & 0x03 {
+            0 => 120,
+            1 => 240,
+            2 => 480,
+            _ => 960,
+        }
+    }
+}
+
+/// Validate RFC 6716 §3.2 Opus packet framing without mutating decoder state,
+/// returning the total decoded frames per channel at 48 kHz.
+fn validated_opus_packet_frames(opus_pkt: &[u8]) -> Option<usize> {
+    let toc = *opus_pkt.first()?;
+    let per_frame = opus_toc_frame_samples_48k(toc);
+    let code = toc & 0x03;
+
+    // A 1-byte TOC-only packet is a valid RFC 6716 code-0 DTX frame; codes
+    // 1..=3 require additional framing/payload bytes.
+    if opus_pkt.len() == 1 {
+        return (code == 0).then_some(per_frame);
+    }
+
+    let frame_count = match code {
+        0 => 1usize,
+        1 => {
+            let data_len = opus_pkt.len() - 1;
+            if data_len == 0 || !data_len.is_multiple_of(2) {
+                return None;
+            }
+            2
+        }
+        2 => {
+            let data = &opus_pkt[1..];
+            let (first_len, hdr_len) = parse_opus_frame_len(data)?;
+            if hdr_len + first_len > data.len() {
+                return None;
+            }
+            2
+        }
+        3 => {
+            let count_byte = *opus_pkt.get(1)?;
+            let n_frames = (count_byte & 0x3F) as usize;
+            if !(1..=48).contains(&n_frames) {
+                return None;
+            }
+            let padding_flag = (count_byte & 0x40) != 0;
+            let vbr = (count_byte & 0x80) != 0;
+            let mut ptr = 2usize;
+            let mut pad_len = 0usize;
+            if padding_flag {
+                loop {
+                    let p = *opus_pkt.get(ptr)? as usize;
+                    ptr += 1;
+                    if p == 255 {
+                        pad_len = pad_len.checked_add(254)?;
+                    } else {
+                        pad_len = pad_len.checked_add(p)?;
+                        break;
+                    }
+                }
+            }
+            if ptr.checked_add(pad_len)? > opus_pkt.len() {
+                return None;
+            }
+            let payload = &opus_pkt[ptr..opus_pkt.len() - pad_len];
+            if n_frames > 1 {
+                if vbr {
+                    let mut cursor = 0usize;
+                    let mut frame_bytes = 0usize;
+                    for _ in 0..n_frames - 1 {
+                        let (frame_len, hdr_len) =
+                            parse_opus_frame_len(payload.get(cursor..)?)?;
+                        cursor += hdr_len;
+                        frame_bytes = frame_bytes.checked_add(frame_len)?;
+                    }
+                    if frame_bytes > payload.len().checked_sub(cursor)? {
+                        return None;
+                    }
+                } else if !payload.len().is_multiple_of(n_frames) {
+                    return None;
+                }
+            }
+            n_frames
+        }
+        _ => unreachable!(),
+    };
+
+    per_frame.checked_mul(frame_count)
+}
+
 /// Stateful Opus decoder for one compressed stream.
 ///
 /// Create one per client RX thread and drop it when the host switches away
@@ -740,6 +860,7 @@ impl OpusStreamDecoder {
         if encoded.len() < 2
             || encoded[0] != TAG_OPUS_RLD
             || encoded.len() - 1 > MAX_OPUS_PACKET_BYTES
+            || validated_opus_packet_frames(&encoded[1..]) != Some(SUBFRAME_FRAMES)
         {
             return false;
         }
@@ -750,7 +871,17 @@ impl OpusStreamDecoder {
                 return false;
             }
             if delta > 24 {
-                let _ = self.reset();
+                // Decode on a fresh decoder first so a failing payload cannot
+                // wipe the live CELT state or `last_seq`.
+                let Some(mut fresh) = Self::new() else {
+                    return false;
+                };
+                if fresh.decode_subframe(encoded, out_f32) {
+                    fresh.last_seq = Some(seq);
+                    *self = fresh;
+                    return true;
+                }
+                return false;
             } else if delta > 1 {
                 let missed = ((delta - 1) as usize).min(4);
                 let start_miss_seq = seq.wrapping_sub(missed as u16);
@@ -852,13 +983,24 @@ impl OpusStreamDecoder {
         if max_frames < SUBFRAME_FRAMES {
             return None;
         }
+        let expected_frames = validated_opus_packet_frames(&encoded[1..])?;
+        if expected_frames > max_frames || OpusFrameSize::from_frames(expected_frames).is_none() {
+            return None;
+        }
         if let Some(previous) = self.last_seq {
             let delta = seq.wrapping_sub(previous) as i16;
             if delta <= 0 {
                 return None;
             }
             if delta > 24 {
-                let _ = self.reset();
+                // Decode on a fresh decoder first so a failing payload cannot
+                // wipe the live CELT state or `last_seq`.
+                let mut fresh = Self::new()?;
+                let frames = fresh.decode_frame(encoded, out_f32)?;
+                let subframes = frames / SUBFRAME_FRAMES;
+                fresh.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
+                *self = fresh;
+                return Some(frames);
             } else if delta > 1 {
                 let missed = ((delta - 1) as usize).min(4);
                 let start_miss_seq = seq.wrapping_sub(missed as u16);
@@ -1273,20 +1415,22 @@ mod tests {
             .expect("need one header-valid packet that Opus rejects");
         assert!(corrupt.len() >= 2 && corrupt[0] == TAG_OPUS_RLD);
 
-        // Gap 10 -> 13 conceals slots 11 and 12, then the corrupt payload
-        // fails. The concealed slots must still advance `last_seq`.
+        // Gap 10 -> 13 with a corrupt/mismatched payload must be rejected
+        // before generating PLC or advancing `last_seq`.
         let mut gap_plc = Vec::new();
         assert!(!decoder.decode_subframe_with_plc(13, &corrupt, &mut out, |seq, _| gap_plc
             .push(seq)));
-        assert_eq!(gap_plc, vec![11, 12]);
+        assert!(
+            gap_plc.is_empty(),
+            "corrupt payload must not emit PLC frames before validation"
+        );
         assert_eq!(
             decoder.last_seq,
-            Some(12),
-            "concealed slots must advance last_seq even when the final payload fails"
+            Some(10),
+            "corrupt payload must not advance last_seq"
         );
 
-        // A valid packet at 14 must conceal only the genuinely still-missing
-        // slot 13, not replay 11/12 through the stateful CELT decoder.
+        // A valid packet at 14 must then conceal the true missing slots 11..=13.
         let second = tone_frame(1);
         let second_len = encoder.encode_subframe(&second, 128, &mut payload).unwrap();
         let mut recovered_plc = Vec::new();
@@ -1296,7 +1440,7 @@ mod tests {
             &mut out,
             |seq, _| recovered_plc.push(seq),
         ));
-        assert_eq!(recovered_plc, vec![13]);
+        assert_eq!(recovered_plc, vec![11, 12, 13]);
     }
 
     #[test]
@@ -1641,6 +1785,111 @@ mod tests {
             dec.decode_plc(seq, &mut plc_out),
             "decode_plc must not lock out after 32,768 subframes of native 5ms frames"
         );
+    }
+
+    #[test]
+    fn test_decode_subframe_with_plc_corrupt_payload_preserves_state_on_gap_and_jump() {
+        let mut encoder = OpusStreamEncoder::new(128).expect("create Opus encoder");
+        let mut decoder = OpusStreamDecoder::new().expect("create Opus decoder");
+        let mut payload = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        let first = tone_frame(0);
+        let len = encoder.encode_subframe(&first, 128, &mut payload).unwrap();
+        assert!(decoder.decode_subframe_at_seq(10, &payload[..len], &mut out));
+        assert_eq!(decoder.last_seq, Some(10));
+
+        // Corrupt payloads that pass the outer tag/length check:
+        // 1) 5 ms CELT TOC (0x88) instead of 2.5 ms subframe
+        // 2) Code 1 (2 equal CBR frames) with odd payload length
+        // 3) Code 3 with invalid frame count 0
+        let corrupt_cases: [&[u8]; 3] = [
+            &[TAG_OPUS_RLD, 0x88, 0xFF, 0xFF, 0xFF, 0xFF],
+            &[TAG_OPUS_RLD, 0x81, 0xAA, 0xBB, 0xCC],
+            &[TAG_OPUS_RLD, 0x83, 0x00, 0xAA, 0xBB],
+        ];
+
+        for corrupt in corrupt_cases {
+            // Small gap (delta = 3): must not emit PLC or advance last_seq.
+            let mut gap_plc = Vec::new();
+            assert!(!decoder.decode_subframe_with_plc(13, corrupt, &mut out, |seq, _| {
+                gap_plc.push(seq);
+            }));
+            assert!(gap_plc.is_empty(), "corrupt payload must not trigger PLC");
+            assert_eq!(decoder.last_seq, Some(10), "corrupt payload must not advance last_seq");
+
+            // Large jump (delta = 90 > 24): must not reset decoder or clear last_seq.
+            let mut jump_plc = Vec::new();
+            assert!(!decoder.decode_subframe_with_plc(100, corrupt, &mut out, |seq, _| {
+                jump_plc.push(seq);
+            }));
+            assert!(jump_plc.is_empty(), "corrupt jump payload must not trigger PLC");
+            assert_eq!(
+                decoder.last_seq,
+                Some(10),
+                "corrupt jump payload must not reset last_seq to None"
+            );
+        }
+
+        // Duplicate seq 10 must still be rejected (proving last_seq was not wiped),
+        // and seq 11 must decode cleanly with zero PLC frames.
+        assert!(!decoder.decode_subframe_at_seq(10, &payload[..len], &mut out));
+        let second = tone_frame(1);
+        let second_len = encoder.encode_subframe(&second, 128, &mut payload).unwrap();
+        let mut next_plc = Vec::new();
+        assert!(decoder.decode_subframe_with_plc(11, &payload[..second_len], &mut out, |s, _| {
+            next_plc.push(s);
+        }));
+        assert!(next_plc.is_empty());
+        assert_eq!(decoder.last_seq, Some(11));
+    }
+
+    #[test]
+    fn test_decode_frame_at_seq_corrupt_payload_preserves_state_on_gap_and_jump() {
+        let mut encoder = OpusStreamEncoder::new(192).expect("create Opus encoder");
+        let mut decoder = OpusStreamDecoder::new().expect("create Opus decoder");
+        let mut pkt = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+        let pcm = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+        let len = encoder
+            .encode_frame_f32(&pcm, OpusFrameSize::Ms5, 192, &mut pkt)
+            .expect("encode 5ms frame");
+
+        let mut out_5ms = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+        assert_eq!(
+            decoder.decode_frame_at_seq(10, &pkt[..len], &mut out_5ms),
+            Some(OpusFrameSize::Ms5.frames_per_channel())
+        );
+        assert_eq!(decoder.last_seq, Some(11));
+
+        // Corrupt / oversized payloads for a 5 ms output buffer:
+        // 1) 20 ms CELT TOC (0x98 -> 960 frames, unsupported + exceeds out_5ms)
+        // 2) 10 ms CELT TOC (0x90 -> 480 frames, exceeds 5 ms output buffer)
+        // 3) Code 2 with truncated VBR frame length
+        // 4) Code 3 with padding overflow
+        let corrupt_cases: [&[u8]; 4] = [
+            &[TAG_OPUS_RLD, 0x98, 0xFF, 0xFF, 0xFF],
+            &[TAG_OPUS_RLD, 0x90, 0xFF, 0xFF, 0xFF],
+            &[TAG_OPUS_RLD, 0x82, 0xFC, 0x05, 0xAA],
+            &[TAG_OPUS_RLD, 0x83, 0x41, 0x10, 0xAA],
+        ];
+
+        for corrupt in corrupt_cases {
+            // Small gap (delta = 3): must not advance PLC or last_seq.
+            assert_eq!(decoder.decode_frame_at_seq(14, corrupt, &mut out_5ms), None);
+            assert_eq!(decoder.last_seq, Some(11));
+
+            // Large jump (delta = 89 > 24): must not reset decoder or clear last_seq.
+            assert_eq!(decoder.decode_frame_at_seq(100, corrupt, &mut out_5ms), None);
+            assert_eq!(decoder.last_seq, Some(11));
+        }
+
+        // Duplicate seq 11 must still be rejected and next valid frame at seq 12 must succeed.
+        assert_eq!(decoder.decode_frame_at_seq(11, &pkt[..len], &mut out_5ms), None);
+        assert_eq!(
+            decoder.decode_frame_at_seq(12, &pkt[..len], &mut out_5ms),
+            Some(OpusFrameSize::Ms5.frames_per_channel())
+        );
+        assert_eq!(decoder.last_seq, Some(13));
     }
 }
 

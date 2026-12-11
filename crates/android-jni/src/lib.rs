@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use audioshare_client_engine::android_aaudio::AAudioInputGuard;
-use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
+use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry};
 use audioshare_host_engine::discovery_and_os::{DiscoveryBeacon, DiscoveryScanner};
 use audioshare_host_engine::virtual_mic::PHONE_MIC_PORT;
 use audioshare_host_engine::{
     configure_realtime_udp_socket, list_valid_host_interfaces, promote_thread_realtime,
     DEFAULT_PORT,
 };
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::ZeroizingSessionKey;
 use audioshare_protocol::diagnostics;
 use audioshare_protocol::dsp::{unpack_vu_lr, BurstDecouplerRing};
 use audioshare_protocol::latency::codec_mode_name;
@@ -750,6 +750,12 @@ impl Drop for AdbMicTcpSender {
     }
 }
 
+fn derive_phone_mic_session_key(pin: Option<&str>) -> Option<ZeroizingSessionKey> {
+    pin.map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ZeroizingSessionKey::from_pin)
+}
+
 impl PhoneMicTransmitter {
     pub fn start(target_hosts: &str, use_hardware_mic: bool) -> Result<Self, String> {
         Self::start_with_pin(target_hosts, use_hardware_mic, None)
@@ -809,10 +815,7 @@ impl PhoneMicTransmitter {
             bound_port,
             rt_thread_tid: AtomicI32::new(0),
         });
-        let mut session_key = pin
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(SessionKey::from_pin);
+        let mut session_key = derive_phone_mic_session_key(pin);
         // The PIN is applied at transmitter start on Android, so seed the
         // shared flag from the session key before launching the Party beacon.
         // There is no live PIN-apply path in this crate: a PIN change requires
@@ -989,7 +992,7 @@ impl PhoneMicTransmitter {
                             } else if len >= 8 && &ctrl_buf[..8] == CONTROL_FEEDBACK_MAGIC {
                                 if let Some(fb) = ClientFeedbackPacket::decode_verified(
                                     &ctrl_buf[..len],
-                                    session_key.as_ref(),
+                                    session_key.as_deref(),
                                 ) {
                                     // Align the fixed downstream delay (A2DP or
                                     // measured DAC), never the adaptive network
@@ -1413,7 +1416,7 @@ impl PhoneMicTransmitter {
                             primary,
                             f1,
                             f2,
-                            session_key.as_ref(),
+                            session_key.as_deref(),
                             &mut dgram,
                         )
                         .or_else(|_| {
@@ -1426,7 +1429,7 @@ impl PhoneMicTransmitter {
                                 primary,
                                 &[],
                                 &[],
-                                session_key.as_ref(),
+                                session_key.as_deref(),
                                 &mut dgram,
                             )
                         });
@@ -1521,7 +1524,7 @@ impl PhoneMicTransmitter {
                                     &[],
                                     &[],
                                     &[],
-                                    session_key.as_ref(),
+                                    session_key.as_deref(),
                                     &mut dgram,
                                 ) {
                                     for target in peers.keys() {
@@ -1767,27 +1770,35 @@ pub fn android_report_bt_delay_ms(delay_ms: u16) {
     }
 }
 
+fn apply_media_command(telemetry: &ClientTelemetry, cmd_code: u8) {
+    // Quality/media, compressed bitrate, codec-backend, and gaming-lock
+    // commands each have their own slot so a startup restore or mode toggle
+    // cannot overwrite a command that has not reached the host yet.
+    if cmd_code == 20 || cmd_code == 21 {
+        telemetry
+            .pending_codec_backend_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else if (30..=34).contains(&cmd_code) {
+        telemetry
+            .pending_bitrate_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else if cmd_code == 40 || cmd_code == 41 {
+        telemetry
+            .gaming_mode_hard_lock
+            .store(cmd_code == 41, Ordering::Relaxed);
+        telemetry
+            .pending_gaming_lock_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else {
+        telemetry
+            .pending_media_command
+            .store(cmd_code, Ordering::Relaxed);
+    }
+}
+
 pub fn android_send_media_command(cmd_code: u8) {
     if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        // Quality/media, compressed bitrate and codec-backend commands each
-        // have their own slot so a startup restore cannot overwrite a command
-        // that has not reached the host yet.
-        if cmd_code == 20 || cmd_code == 21 {
-            client
-                .telemetry
-                .pending_codec_backend_command
-                .store(cmd_code, Ordering::Relaxed);
-        } else if (30..=34).contains(&cmd_code) {
-            client
-                .telemetry
-                .pending_bitrate_command
-                .store(cmd_code, Ordering::Relaxed);
-        } else {
-            client
-                .telemetry
-                .pending_media_command
-                .store(cmd_code, Ordering::Relaxed);
-        }
+        apply_media_command(&client.telemetry, cmd_code);
     }
 }
 
@@ -1982,16 +1993,22 @@ pub mod android_native {
     use jni::sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jstring};
     use jni::JNIEnv;
 
+    fn jstring_or_null(env: &JNIEnv, value: String) -> jstring {
+        match env.new_string(value) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHosts(
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        let csv = android_get_discovered_hosts_csv();
-        match env.new_string(csv) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        jstring_or_null(&env, android_get_discovered_hosts_csv())
     }
 
     /// Pause or resume UDP discovery scanning (e.g. while switching networks).
@@ -2290,10 +2307,12 @@ pub mod android_native {
             }
         }
         let Ok(arr) = env.new_int_array(tids.len() as i32) else {
+            let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        if !tids.is_empty() {
-            let _ = env.set_int_array_region(&arr, 0, &tids);
+        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+            let _ = env.exception_clear();
+            return std::ptr::null_mut();
         }
         arr.into_raw()
     }
@@ -2356,10 +2375,7 @@ pub mod android_native {
             ));
         }
         let report = diagnostics::export_report(&summary);
-        match env.new_string(report) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        jstring_or_null(&env, report)
     }
 
     /// Export the rolling 30-second packet-arrival trace as a `sim_probe --trace-in`
@@ -2376,10 +2392,7 @@ pub mod android_native {
         } else {
             String::from("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n")
         };
-        match env.new_string(csv) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        jstring_or_null(&env, csv)
     }
 
     /// Return the current client authentication failure count so Android UI
@@ -3309,5 +3322,52 @@ mod tests {
         assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_LEFT], 0);
         assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_RIGHT], 0);
         assert_eq!(idle[TELEMETRY_IDX_PROTOCOL_MISMATCH], 0);
+    }
+
+    #[test]
+    fn test_derive_phone_mic_session_key_wraps_zeroizing_key() {
+        assert!(derive_phone_mic_session_key(None).is_none());
+        assert!(derive_phone_mic_session_key(Some("")).is_none());
+        assert!(derive_phone_mic_session_key(Some("   	
+ ")).is_none());
+
+        let key = derive_phone_mic_session_key(Some(" 4829 "))
+            .expect("non-empty PIN must yield a ZeroizingSessionKey");
+        assert_eq!(key, ZeroizingSessionKey::from_pin("4829"));
+        assert_eq!(format!("{key:?}"), "ZeroizingSessionKey(<redacted>)");
+    }
+
+    #[test]
+    fn test_apply_media_command_routes_gaming_lock_without_clobbering_media() {
+        let telemetry = ClientTelemetry::default();
+        apply_media_command(&telemetry, 10); // media command
+        apply_media_command(&telemetry, 21); // codec backend
+        apply_media_command(&telemetry, 32); // bitrate
+
+        // Enable gaming hard-lock (41) without clobbering any other slot.
+        apply_media_command(&telemetry, 41);
+        assert!(telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Relaxed),
+            41
+        );
+        assert_eq!(telemetry.pending_media_command.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            telemetry.pending_codec_backend_command.load(Ordering::Relaxed),
+            21
+        );
+        assert_eq!(
+            telemetry.pending_bitrate_command.load(Ordering::Relaxed),
+            32
+        );
+
+        // Disable gaming hard-lock (40) without clobbering media command.
+        apply_media_command(&telemetry, 40);
+        assert!(!telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Relaxed),
+            40
+        );
+        assert_eq!(telemetry.pending_media_command.load(Ordering::Relaxed), 10);
     }
 }
