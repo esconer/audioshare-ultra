@@ -11,7 +11,7 @@ android {
         applicationId = "com.audioshare.ultra"
         minSdk = 26 // Android 8.0+ (Native AAudio support)
         targetSdk = 37
-        versionCode = 24
+        versionCode = 25
         versionName = "1.1.0-dev"
 
         ndk {

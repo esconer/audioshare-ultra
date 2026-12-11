@@ -1168,7 +1168,7 @@ private fun MasterVolumeTransportCard(
                 color = tokens.textSecondary
             )
             Text(
-                text = if (isLocallyMuted) "MUTED" else "${gainPct}% · %+.1f dB".format(safePreamp),
+                text = if (isLocallyMuted) "MUTED" else "$gainPct% · ${"%+.1f".format(safePreamp)} dB",
                 style = MaterialTheme.typography.labelLarge,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
