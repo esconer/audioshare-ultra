@@ -89,6 +89,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_REMOTE_PLAY_PAUSE = "ACTION_REMOTE_PLAY_PAUSE"
         const val EXTRA_PHONE_MIC_ERROR = "PHONE_MIC_ERROR"
 
+        // Single source of truth for BT Lip-Sync calibration override bounds
+        // shared across TelemetrySheet, MainScreen, and reportBluetoothRoute().
+        const val BT_DELAY_OVERRIDE_AUTO_MS = 0
+        const val BT_DELAY_OVERRIDE_MIN_MS = 5
+        const val BT_DELAY_OVERRIDE_MAX_MS = 450
+
+        fun sanitizeBtDelayOverrideMs(rawMs: Int): Int {
+            if (rawMs <= BT_DELAY_OVERRIDE_AUTO_MS) return BT_DELAY_OVERRIDE_AUTO_MS
+            return rawMs.coerceIn(BT_DELAY_OVERRIDE_MIN_MS, BT_DELAY_OVERRIDE_MAX_MS)
+        }
+
+        fun isLoopbackHost(addr: String): Boolean {
+            val trimmed = addr.trim().lowercase()
+            return trimmed == "127.0.0.1" ||
+                trimmed.startsWith("127.0.0.1:") ||
+                trimmed == "[::1]" ||
+                trimmed.startsWith("[::1]:") ||
+                trimmed == "::1" ||
+                trimmed == "localhost" ||
+                trimmed.startsWith("localhost:")
+        }
+
         @Volatile
         var isPartyCasting: Boolean = false
             private set
@@ -872,6 +894,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 focusAttenuated = false
                 val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
                 val savedGain = prefs.getFloat("gain_db", currentGainDb)
+                currentGainDb = savedGain
                 nativeSetGainDb(savedGain)
                 if (isStreaming) {
                     val hadFocusLoss = lostAudioFocus
@@ -956,6 +979,21 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 isUsbHost(hostAddr)
             }
         } ?: isUsbHost(hostAddr)
+        val isLoopback = isLoopbackHost(hostAddr) || MainActivity.isLoopbackAddress(hostAddr)
+        if (!isLoopback &&
+            Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+            !MainActivity.hasLocalNetworkPermission(this)
+        ) {
+            val errMsg = "Local Network permission is required for Wi-Fi streaming."
+            if (!isPartyCasting && !projectionActive && !micCaptureActive) {
+                ensureForegroundBeforeStop()
+                stopStreamAndService()
+                broadcastStreamState(false, errMsg)
+                return START_NOT_STICKY
+            }
+            broadcastStreamState(false, errMsg)
+            return START_STICKY
+        }
         val gainDb = intent?.getFloatExtra("GAIN_DB", prefs.getFloat("gain_db", 0.0f)) ?: 0.0f
         val pin = intent?.getStringExtra("PIN") ?: HostPinStore.getPin(prefs, hostAddr)
         dolbyEffects = prefs.getBoolean("dolby_fx", false)
@@ -1300,8 +1338,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         val reportedDelayMs = if (fallbackBtDelayMs > 0) {
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-            val manualOverride = prefs.getInt("bt_delay_override_ms", 0)
-            if (manualOverride in 40..450) {
+            val manualOverride = sanitizeBtDelayOverrideMs(
+                prefs.getInt("bt_delay_override_ms", BT_DELAY_OVERRIDE_AUTO_MS)
+            )
+            if (manualOverride in BT_DELAY_OVERRIDE_MIN_MS..BT_DELAY_OVERRIDE_MAX_MS) {
                 // Live BT Lip-Sync Calibration slider value wins over the
                 // estimate for any active Bluetooth route (A2DP, BLE Audio, SCO).
                 manualOverride
@@ -1481,9 +1521,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun isUsbHost(hostAddr: String): Boolean {
-        if (hostAddr.startsWith("127.0.0.1") ||
-            hostAddr.startsWith("[::1]") ||
-            hostAddr.startsWith("192.168.42.")
+        if (isLoopbackHost(hostAddr) ||
+            hostAddr.trim().startsWith("192.168.42.")
         ) {
             return true
         }

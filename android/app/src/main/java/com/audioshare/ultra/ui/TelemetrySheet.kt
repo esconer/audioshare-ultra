@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.audioshare.ultra.service.AudioEngineService
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
@@ -84,7 +85,7 @@ fun TelemetrySheet(
     } else {
         estMs.toFloat()
     }
-    val activeBtMs = t.btMs.toInt().coerceIn(0, 450)
+    val activeBtMs = t.btMs.toInt().coerceIn(0, AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS)
     val fillPct = if (t.targetFifoUs > 0L) {
         ((t.bufferedUs.toDouble() / t.targetFifoUs) * 100.0).coerceIn(0.0, 100.0)
     } else 0.0
@@ -265,10 +266,13 @@ fun TelemetrySheet(
                         }
                     }
                     Slider(
-                        value = btDelayOverrideMs.toFloat().coerceIn(0f, 350f),
-                        onValueChange = { onBtOverrideChanged((it / 5f).roundToInt() * 5) },
+                        value = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs).toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = (raw / 5f).roundToInt() * 5
+                            onBtOverrideChanged(AudioEngineService.sanitizeBtDelayOverrideMs(snapped))
+                        },
                         onValueChangeFinished = onBtOverrideFinished,
-                        valueRange = 0f..350f,
+                        valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat(),
                         colors = SliderDefaults.colors(
                             thumbColor = tokens.textPrimary,
                             activeTrackColor = tokens.accent,

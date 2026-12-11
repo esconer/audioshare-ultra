@@ -207,7 +207,6 @@ private fun MainScreenContent(
 
     var lastHandledAuthFailures by remember { mutableLongStateOf(0L) }
     var connectAttemptId by remember { mutableIntStateOf(0) }
-    var lastConnectIsUsb by remember { mutableStateOf<Boolean?>(null) }
     var promptedSilentRejectAttempt by remember { mutableIntStateOf(-1) }
     var awaitingConnectResult by remember { mutableStateOf(false) }
 
@@ -345,7 +344,6 @@ private fun MainScreenContent(
         val cleanPin = pin.trim()
         hostAddress = addr
         pinCode = cleanPin
-        lastConnectIsUsb = isUsb
         awaitingConnectResult = true
         connectAttemptId += 1
         lastHandledAuthFailures = 0L
@@ -444,7 +442,9 @@ private fun MainScreenContent(
     }
 
     fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
-        val isLocalLoopbackOrUsb = isUsb == true || MainActivity.isLoopbackAddress(addr)
+        val isLocalLoopbackOrUsb = isUsb == true ||
+            MainActivity.isLoopbackAddress(addr) ||
+            AudioEngineService.isLoopbackHost(addr)
         if (!isLocalLoopbackOrUsb &&
             Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
             !MainActivity.hasLocalNetworkPermission(context)
@@ -707,7 +707,9 @@ private fun MainScreenContent(
                 bassDb = prof.bassDb
                 vocalDb = prof.vocalDb
                 trebleDb = prof.trebleDb
-                syncAndSaveDsp(updatePreamp = true)
+                // Preserve local/safety mute (e.g. headphone unplug) while still
+                // persisting the route preamp and applying EQ bands to native.
+                syncAndSaveDsp(updatePreamp = false)
             }
         }
     }
@@ -1169,11 +1171,16 @@ private fun MainScreenContent(
             latencyHistoryFlow = vm.latencyHistory,
             btDelayOverrideMs = btDelayOverrideMs,
             onBtOverrideChanged = { v ->
-                btDelayOverrideMs = v
-                AudioEngineService.nativeReportBluetoothDelayMs(v)
+                val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(v)
+                btDelayOverrideMs = sanitized
+                if (sanitized > AudioEngineService.BT_DELAY_OVERRIDE_AUTO_MS) {
+                    AudioEngineService.nativeReportBluetoothDelayMs(sanitized)
+                }
             },
             onBtOverrideFinished = {
-                prefs.edit().putInt("bt_delay_override_ms", btDelayOverrideMs).apply()
+                val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs)
+                btDelayOverrideMs = sanitized
+                prefs.edit().putInt("bt_delay_override_ms", sanitized).apply()
                 sendServiceAction(
                     context,
                     Intent(context, AudioEngineService::class.java).apply {
@@ -1297,7 +1304,9 @@ private fun MainScreenContent(
             onConnect = { host, pin ->
                 activeSheet = ActiveSheet.NONE
                 manualAuthError = null
-                connectToHost(host, lastConnectIsUsb, pin)
+                val cleanHost = host.trim()
+                val derivedIsUsb = if (AudioEngineService.isLoopbackHost(cleanHost)) true else null
+                connectToHost(cleanHost, derivedIsUsb, pin)
             },
             onScanQr = { launchQrScanner() },
             onDismiss = {
