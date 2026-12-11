@@ -269,6 +269,9 @@ enum BgTaskResult {
         receiver: PhoneMicReceiver,
         msg: String,
     },
+    SnapshotExport {
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 struct AudioShareApp {
@@ -297,6 +300,7 @@ struct AudioShareApp {
     audio_apps_task_in_flight: bool,
     app_route_task_in_flight: bool,
     phone_mic_task_in_flight: bool,
+    snapshot_export_in_flight: bool,
     /// Set once by `shutdown_resources()` (called from `on_exit` and `Drop`) so
     /// in-flight workers tear down any newly created `PhoneMicReceiver` instead
     /// of leaking threads after the UI exits.
@@ -637,6 +641,87 @@ fn effective_client_pin(use_pin: bool, encryption_enabled: bool, pin: &str) -> O
     }
 }
 
+/// Resolve the preferred output directory for 30s WAV snapshots:
+/// `~/Downloads` (or `%USERPROFILE%\Downloads`) when present, falling back to
+/// the user's home directory, and finally the OS temporary directory.
+fn snapshot_export_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let base = std::path::PathBuf::from(profile);
+        let downloads = base.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if base.is_dir() {
+            return base;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let base = std::path::PathBuf::from(home);
+        let downloads = base.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if base.is_dir() {
+            return base;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Build a sanitized, timestamped `.wav` filename for a 30s audio snapshot.
+fn build_snapshot_wav_filename(unix_secs: u64) -> String {
+    format!("audioshare-snapshot-{unix_secs}.wav")
+}
+
+/// Validate and write RIFF/WAVE snapshot bytes to a timestamped file in `dir`.
+/// Rejects empty or header-only (<= 44 byte) payloads cleanly without writing.
+fn write_snapshot_wav_to_dir(
+    dir: &std::path::Path,
+    wav_bytes: &[u8],
+    unix_secs: u64,
+) -> Result<std::path::PathBuf, String> {
+    const WAV_HEADER_LEN: usize = 44;
+    if wav_bytes.len() <= WAV_HEADER_LEN {
+        return Err(
+            "No audio captured yet — wait for playback before saving a 30s WAV snapshot."
+                .to_string(),
+        );
+    }
+    if &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return Err("Invalid WAV snapshot header.".to_string());
+    }
+    let path = dir.join(build_snapshot_wav_filename(unix_secs));
+    std::fs::write(&path, wav_bytes).map_err(|e| format!("Failed to write WAV snapshot: {e}"))?;
+    Ok(path)
+}
+
+/// Status feedback text for the 1 kHz speaker role-identification ping chime.
+fn format_ping_chime_status(role: ChannelRole) -> String {
+    let role_label = match role {
+        ChannelRole::Stereo => "Stereo",
+        ChannelRole::LeftMono => "Left Speaker",
+        ChannelRole::RightMono => "Right Speaker",
+        ChannelRole::CenterDialogue => "Center Dialogue",
+        ChannelRole::SurroundAmbient => "Rear Surround",
+    };
+    format!("1 kHz speaker ping triggered ({role_label}).")
+}
+
+/// Status feedback text for a completed or failed 30s WAV snapshot export.
+fn format_snapshot_export_status(result: &Result<std::path::PathBuf, String>) -> String {
+    match result {
+        Ok(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audioshare-snapshot.wav");
+            format!("Saved 30s WAV snapshot: {name}")
+        }
+        Err(err) => format!("WAV snapshot failed: {err}"),
+    }
+}
+
 impl AudioShareApp {
     /// Side-effect-free construction shared by `new()` and the config unit
     /// tests. Deliberately does **not** enumerate NICs, bind the discovery UDP
@@ -662,6 +747,7 @@ impl AudioShareApp {
             audio_apps_task_in_flight: false,
             app_route_task_in_flight: false,
             phone_mic_task_in_flight: false,
+            snapshot_export_in_flight: false,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             windows_firewall_ok: true,
@@ -1255,6 +1341,38 @@ impl AudioShareApp {
             || self.audio_apps_task_in_flight
             || self.app_route_task_in_flight
             || self.phone_mic_task_in_flight
+            || self.snapshot_export_in_flight
+    }
+
+    fn trigger_client_ping_chime(&mut self) -> bool {
+        let Some(ref client) = self.client_engine else {
+            return false;
+        };
+        client.trigger_ping_chime();
+        let msg = format_ping_chime_status(self.channel_role);
+        self.client_status_msg = msg.clone();
+        self.show_toast(msg);
+        true
+    }
+
+    fn dispatch_snapshot_wav_export(&mut self, wav_bytes: Vec<u8>, ctx: &egui::Context) {
+        if self.snapshot_export_in_flight {
+            return;
+        }
+        self.snapshot_export_in_flight = true;
+        self.client_status_msg = "Saving 30s WAV snapshot…".into();
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let dir = snapshot_export_dir();
+            let unix_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let result = write_snapshot_wav_to_dir(&dir, &wav_bytes, unix_secs);
+            let _ = tx.send(BgTaskResult::SnapshotExport { result });
+            ctx_clone.request_repaint();
+        });
     }
 
     fn dispatch_refresh_audio_apps(&mut self, ctx: &egui::Context) {
@@ -1581,6 +1699,13 @@ impl AudioShareApp {
                 }
                 false
             }
+            BgTaskResult::SnapshotExport { result } => {
+                self.snapshot_export_in_flight = false;
+                let msg = format_snapshot_export_status(&result);
+                self.client_status_msg = msg.clone();
+                self.show_toast(msg);
+                false
+            }
         }
     }
 
@@ -1613,6 +1738,7 @@ impl AudioShareApp {
         self.audio_apps_task_in_flight = false;
         self.app_route_task_in_flight = false;
         self.phone_mic_task_in_flight = false;
+        self.snapshot_export_in_flight = false;
 
         if self.last_applied_bt_delay != 0 {
             // Synchronous reset: a detached thread would be killed by process
@@ -3592,8 +3718,10 @@ impl AudioShareApp {
         });
 
         // =========================================================================
-        // 1b. REMOTE HOST CONTROL STRIP (feature parity with the Android Connect tab)
+        // 1b. REMOTE HOST CONTROL & STUDIO ACTIONS (feature parity with v1.1 Client)
         // =========================================================================
+        let mut ping_clicked = false;
+        let mut snapshot_wav: Option<Vec<u8>> = None;
         if let Some(ref client) = self.client_engine {
             ui.add_space(8.0);
             uw::studio_card(ui, dark, |ui| {
@@ -3640,7 +3768,44 @@ impl AudioShareApp {
                         }
                     }
                 });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Client Tools:")
+                            .size(13.0)
+                            .strong(),
+                    );
+                    if ui
+                        .button("Ping Speaker (1 kHz)")
+                        .on_hover_text(
+                            "Play a 180 ms 1 kHz acoustic chime on this receiver's active speaker role",
+                        )
+                        .clicked()
+                    {
+                        ping_clicked = true;
+                    }
+                    let save_lbl = if self.snapshot_export_in_flight {
+                        "Saving WAV…"
+                    } else {
+                        "Save 30s WAV"
+                    };
+                    if ui
+                        .add_enabled(!self.snapshot_export_in_flight, egui::Button::new(save_lbl))
+                        .on_hover_text(
+                            "Export the rolling 30-second 48 kHz stereo PCM audio buffer to a timestamped WAV file",
+                        )
+                        .clicked()
+                    {
+                        snapshot_wav = Some(client.export_snapshot_wav());
+                    }
+                });
             });
+        }
+        if ping_clicked {
+            self.trigger_client_ping_chime();
+        }
+        if let Some(wav) = snapshot_wav {
+            self.dispatch_snapshot_wav_export(wav, ui.ctx());
         }
 
         ui.add_space(8.0);
@@ -4805,5 +4970,123 @@ pairing_pin=482910
             format_client_v3_telemetry(0, 0, 0, -12),
             "True Loss 0.0% • Late Drop 0.0% • Jitter p95 0.0 ms • OWD -1.2 ms"
         );
+    }
+
+    #[test]
+    fn test_snapshot_wav_filename_is_sanitized_and_timestamped() {
+        let name = build_snapshot_wav_filename(1_734_567_890);
+        assert_eq!(name, "audioshare-snapshot-1734567890.wav");
+        assert!(name.ends_with(".wav"));
+        assert!(!name.contains('/'));
+        assert!(!name.contains('\\'));
+        assert!(!name.contains(' '));
+        assert!(name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+    }
+
+    #[test]
+    fn test_write_snapshot_wav_writes_valid_riff_and_rejects_empty_or_invalid() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "audioshare-wav-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+        // 1. Empty slice rejected cleanly with no file created.
+        let empty_err = write_snapshot_wav_to_dir(&tmp_dir, &[], 1_700_000_001)
+            .expect_err("empty WAV must be rejected");
+        assert!(empty_err.to_lowercase().contains("no audio"));
+        assert!(!tmp_dir
+            .join(build_snapshot_wav_filename(1_700_000_001))
+            .exists());
+
+        // 2. Header-only (44 bytes, 0 PCM payload) rejected cleanly.
+        let mut header_only = vec![0u8; 44];
+        header_only[0..4].copy_from_slice(b"RIFF");
+        header_only[4..8].copy_from_slice(&36u32.to_le_bytes());
+        header_only[8..12].copy_from_slice(b"WAVE");
+        let hdr_err = write_snapshot_wav_to_dir(&tmp_dir, &header_only, 1_700_000_002)
+            .expect_err("header-only WAV must be rejected");
+        assert!(hdr_err.to_lowercase().contains("no audio"));
+        assert!(!tmp_dir
+            .join(build_snapshot_wav_filename(1_700_000_002))
+            .exists());
+
+        // 3. Non-RIFF payload rejected cleanly.
+        let bogus = vec![0x42u8; 64];
+        let bogus_err = write_snapshot_wav_to_dir(&tmp_dir, &bogus, 1_700_000_003)
+            .expect_err("non-RIFF payload must be rejected");
+        assert!(bogus_err.to_lowercase().contains("invalid wav"));
+
+        // 4. Valid RIFF/WAVE bytes with PCM samples written verbatim.
+        let mut valid_wav = header_only;
+        valid_wav[4..8].copy_from_slice(&44u32.to_le_bytes());
+        valid_wav.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        let saved_path = write_snapshot_wav_to_dir(&tmp_dir, &valid_wav, 1_700_000_004)
+            .expect("valid RIFF/WAVE must succeed");
+        assert_eq!(
+            saved_path.file_name().and_then(|n| n.to_str()),
+            Some("audioshare-snapshot-1700000004.wav")
+        );
+        let on_disk = std::fs::read(&saved_path).expect("read saved WAV");
+        assert_eq!(on_disk, valid_wav);
+        assert_eq!(&on_disk[0..4], b"RIFF");
+        assert_eq!(&on_disk[8..12], b"WAVE");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ping_and_snapshot_state_helpers_and_bg_task_machine() {
+        assert!(format_ping_chime_status(ChannelRole::Stereo).contains("1 kHz"));
+        assert!(format_ping_chime_status(ChannelRole::LeftMono).contains("Left"));
+        assert!(format_ping_chime_status(ChannelRole::RightMono).contains("Right"));
+        assert!(format_ping_chime_status(ChannelRole::CenterDialogue).contains("Center"));
+        assert!(format_ping_chime_status(ChannelRole::SurroundAmbient).contains("Surround"));
+
+        let ok_msg = format_snapshot_export_status(&Ok(std::path::PathBuf::from(
+            "/tmp/audioshare-snapshot-12345.wav",
+        )));
+        assert!(ok_msg.contains("audioshare-snapshot-12345.wav"));
+        let err_msg = format_snapshot_export_status(&Err("disk full".into()));
+        assert!(err_msg.contains("disk full"));
+
+        // Triggering ping when disconnected is a safe no-op returning false.
+        let mut app = AudioShareApp::test_instance();
+        assert!(!app.trigger_client_ping_chime());
+
+        // SnapshotExport background task completion clears busy flag and updates status + toast.
+        app.snapshot_export_in_flight = true;
+        assert!(app.has_bg_task_in_flight());
+        assert!(!app.apply_bg_task_result(BgTaskResult::SnapshotExport {
+            result: Ok(std::path::PathBuf::from(
+                "/tmp/audioshare-snapshot-99999.wav",
+            )),
+        }));
+        assert!(!app.snapshot_export_in_flight);
+        assert!(!app.has_bg_task_in_flight());
+        assert!(app
+            .client_status_msg
+            .contains("audioshare-snapshot-99999.wav"));
+        assert!(app
+            .toast
+            .as_ref()
+            .map(|(m, _)| m.contains("audioshare-snapshot-99999.wav"))
+            .unwrap_or(false));
+
+        // SnapshotExport error also clears busy flag and surfaces error in status + toast.
+        app.snapshot_export_in_flight = true;
+        assert!(!app.apply_bg_task_result(BgTaskResult::SnapshotExport {
+            result: Err("No audio captured yet".into()),
+        }));
+        assert!(!app.snapshot_export_in_flight);
+        assert!(app.client_status_msg.contains("No audio captured yet"));
+
+        // shutdown_resources clears snapshot_export_in_flight.
+        app.snapshot_export_in_flight = true;
+        app.shutdown_resources();
+        assert!(!app.snapshot_export_in_flight);
     }
 }
