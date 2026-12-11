@@ -775,6 +775,27 @@ pub(crate) fn effective_client_loss_permille(
         .min(1000)
 }
 
+/// Worst effective loss across unmuted peers with fresh feedback (< 3 s),
+/// preventing a crashed/disconnecting peer from poisoning `LossGovernor`
+/// while awaiting the 10 s client expiry sweep.
+pub(crate) fn worst_active_client_loss_permille<'a>(
+    clients: impl IntoIterator<Item = &'a ConnectedClient>,
+    now: Instant,
+) -> u16 {
+    clients
+        .into_iter()
+        .filter(|c| !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3))
+        .map(|c| {
+            effective_client_loss_permille(
+                c.fec_rate_permille,
+                c.true_loss_permille,
+                c.late_drop_permille,
+            )
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Encode one stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC subframe for
 /// lossless mode, falling back to 124 B ADPCM only if even 9-bit LPC exceeds
 /// `budget` so a lossless side-FEC slot is never left blank.
@@ -2382,7 +2403,7 @@ impl HostTelemetry {
             "Host: profile={:?} codec={} opus={} bitrate={}kbps \
              pkt_interval={:.2}ms subframes={} dtx={} smart_dtx={} \
              packets_sent={} bytes_sent={} send_err={} \
-             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}              true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={} bt_10ms_gate={}",
+             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={} true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={} bt_10ms_gate={}",
             profile,
             codec,
             self.prefer_opus.load(Ordering::Relaxed),
@@ -4576,18 +4597,8 @@ impl HostEngine {
                         // recreate the Opus encoder every 500 ms. Muted
                         // clients do not receive audio, so they cannot drive
                         // the governor.
-                        let raw_worst = map
-                            .values()
-                            .filter(|c| !c.muted)
-                            .map(|c| {
-                                effective_client_loss_permille(
-                                    c.fec_rate_permille,
-                                    c.true_loss_permille,
-                                    c.late_drop_permille,
-                                )
-                            })
-                            .max()
-                            .unwrap_or(0);
+                        let now_fb = Instant::now();
+                        let raw_worst = worst_active_client_loss_permille(map.values(), now_fb);
                         Self::refresh_client_delay_telemetry(&map, &telemetry);
                         Self::refresh_gaming_lock_telemetry(&map, &telemetry);
 
@@ -4598,7 +4609,6 @@ impl HostEngine {
                             }
                         }
                         cached_all_usb = Self::all_active_targets_are_usb(&map);
-                        let now_fb = Instant::now();
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -4770,20 +4780,7 @@ impl HostEngine {
                         // Only include clients with fresh feedback (< 3 s) so a
                         // crashed/disconnecting lossy peer cannot re-arm a 90 s
                         // hold for 9 seconds while waiting for the 10 s expiry.
-                        let raw_worst = map
-                            .values()
-                            .filter(|c| {
-                                !c.muted && c.last_seen.elapsed() < Duration::from_secs(3)
-                            })
-                            .map(|c| {
-                                effective_client_loss_permille(
-                                    c.fec_rate_permille,
-                                    c.true_loss_permille,
-                                    c.late_drop_permille,
-                                )
-                            })
-                            .max()
-                            .unwrap_or(0);
+                        let raw_worst = worst_active_client_loss_permille(map.values(), now_sweep);
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -9655,5 +9652,53 @@ mod tests {
         // Re-arm and confirm BT disconnect disarms immediately without waiting for hold.
         assert!(gate.update(true, 25, last_hit + Duration::from_secs(20)));
         assert!(!gate.update(false, 25, last_hit + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn test_host_diagnostics_summary_has_single_space_before_true_loss() {
+        let t = HostTelemetry::new();
+        let summary = t.diagnostics_summary();
+        assert!(
+            summary.contains("rej_hs=0 true_loss=0pm"),
+            "expected single space before true_loss, got: {summary}"
+        );
+        assert!(
+            !summary.contains("  true_loss="),
+            "unexpected extra spaces before true_loss: {summary}"
+        );
+    }
+
+    #[test]
+    fn test_worst_active_client_loss_ignores_stale_crashed_peer() {
+        let now = Instant::now();
+        let make_client = |port: u16, age_secs: u64, loss_pm: u16, muted: bool| ConnectedClient {
+            addr: SocketAddr::from(([192, 168, 1, 10], port)),
+            last_seen: now.checked_sub(Duration::from_secs(age_secs)).unwrap(),
+            is_usb: false,
+            muted,
+            fec_rate_permille: loss_pm,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 0,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        };
+        let healthy = make_client(5001, 0, 0, false);
+        let stale_crashed = make_client(5002, 4, 250, false);
+        let muted_lossy = make_client(5003, 0, 180, true);
+        let clients = [healthy, stale_crashed, muted_lossy];
+        assert_eq!(
+            worst_active_client_loss_permille(clients.iter(), now),
+            0,
+            "stale (>=3s) or muted peer must not poison LossGovernor"
+        );
+        let fresh_lossy = make_client(5004, 2, 45, false);
+        let clients2 = [clients[0].clone(), clients[1].clone(), fresh_lossy];
+        assert_eq!(worst_active_client_loss_permille(clients2.iter(), now), 45);
     }
 }

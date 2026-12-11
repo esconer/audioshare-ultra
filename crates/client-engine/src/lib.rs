@@ -183,12 +183,22 @@ fn hal_burst_margin_subframes(hal_burst_sf: f32) -> f32 {
 /// Wi-Fi hiccup and then took ~90 s to decay back (170 ms -> 70 ms of audible
 /// lag after every connect or signal dip).
 #[inline]
-fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
+fn spike_cushion_subframes_with_hal(
+    initial_floor: f32,
+    raw_transit_delta_us: f32,
+    hal_burst_sf: f32,
+    ceiling: f32,
+) -> f32 {
     if raw_transit_delta_us < 18_000.0 {
         return initial_floor;
     }
-    let needed_sf = raw_transit_delta_us.min(100_000.0) / 2500.0 + 1.0;
+    let needed_sf = raw_transit_delta_us.min(100_000.0) / 2500.0 + 1.0 + hal_burst_sf.max(0.0);
     needed_sf.clamp(initial_floor, ceiling.max(initial_floor))
+}
+
+#[inline]
+fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
+    spike_cushion_subframes_with_hal(initial_floor, raw_transit_delta_us, 0.0, ceiling)
 }
 
 /// Maximum playhead-behind distance (in 2.5 ms subframes = 50 ms) treated as a
@@ -479,6 +489,56 @@ fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
     } else {
         Duration::from_millis(wifi_ms)
     }
+}
+
+/// Computes the cushion hold duration for a `>= 18 ms` arrival spike.
+/// Isolated spikes keep a 3 s Wi-Fi hold for fast clean recovery; repeat
+/// `>= 18 ms` spikes within 10 s extend the hold to 6 s so periodic Wi-Fi/BT
+/// stalls do not let the cushion collapse between stalls.
+#[inline]
+fn spike_hold_duration(
+    usb_link: bool,
+    now: Instant,
+    last_spike_instant: &mut Option<Instant>,
+) -> Duration {
+    let is_repeat = last_spike_instant
+        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(10));
+    *last_spike_instant = Some(now);
+    let wifi_ms = if is_repeat { 6_000 } else { 3_000 };
+    adaptive_hold_duration(usb_link, wifi_ms)
+}
+
+/// Returns `true` when the clock-drift controller should pause and reset its
+/// observation window instead of updating `integral_err`:
+/// - `fifo_subframes > wm_subframes + 2.0`: a shrunken cushion is draining.
+/// - `radio_stalled`: Wi-Fi packet arrival is stalled.
+/// - Post-stall AP clump: `net_subframes > pkt + 2.0` AND total buffered depth
+///   `fifo_subframes + net_subframes > wm_subframes + pkt + 2.0` (distinguishing
+///   true post-stall clump overflow from a single delayed/reordered packet where
+///   `fifo_subframes` drained by the same amount that `net_subframes` grew).
+#[inline]
+fn should_pause_clock_loop(
+    fifo_subframes: f32,
+    wm_subframes: f32,
+    net_subframes: f32,
+    pkt_subframes: u8,
+    radio_stalled: bool,
+) -> bool {
+    let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+    let ap_clump = net_subframes > clump_limit
+        && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+    fifo_subframes > wm_subframes + 2.0 || radio_stalled || ap_clump
+}
+
+/// Reports scan-shield as active both during the hold window and while the
+/// shield cushion is still decaying (`scan_shield_subframes > 0.0`).
+#[inline]
+fn is_scan_shield_reported_active(
+    scan_shield_until: Option<Instant>,
+    scan_shield_subframes: f32,
+    now: Instant,
+) -> bool {
+    scan_shield_until.is_some_and(|until| now < until) || scan_shield_subframes > 0.0
 }
 
 /// Observation fed to the clock-drift controller.
@@ -1857,6 +1917,47 @@ pub mod sim_internals {
         super::spike_cushion_subframes(initial_floor, raw_transit_delta_us, ceiling)
     }
 
+    #[inline]
+    pub fn spike_cushion_subframes_with_hal(
+        initial_floor: f32,
+        raw_transit_delta_us: f32,
+        hal_burst_sf: f32,
+        ceiling: f32,
+    ) -> f32 {
+        super::spike_cushion_subframes_with_hal(
+            initial_floor,
+            raw_transit_delta_us,
+            hal_burst_sf,
+            ceiling,
+        )
+    }
+
+    #[inline]
+    pub fn spike_hold_duration(
+        usb_link: bool,
+        now: Instant,
+        last_spike_instant: &mut Option<Instant>,
+    ) -> Duration {
+        super::spike_hold_duration(usb_link, now, last_spike_instant)
+    }
+
+    #[inline]
+    pub fn should_pause_clock_loop(
+        fifo_subframes: f32,
+        wm_subframes: f32,
+        net_subframes: f32,
+        pkt_subframes: u8,
+        radio_stalled: bool,
+    ) -> bool {
+        super::should_pause_clock_loop(
+            fifo_subframes,
+            wm_subframes,
+            net_subframes,
+            pkt_subframes,
+            radio_stalled,
+        )
+    }
+
     pub use super::LateDropCushionTracker;
 
     #[inline]
@@ -2818,6 +2919,8 @@ impl LivePacketTraceTracker {
     ) {
         let step_sf = subframes.max(1);
         let Some(high_seq) = self.highest_seq else {
+            let arrival_unwrapped = (arrival_ms.max(0.0) / 2.5).round() as i64;
+            self.highest_unwrapped = self.highest_unwrapped.max(arrival_unwrapped);
             self.highest_seq = Some(base_seq);
             self.highest_subframes = if codec_mode == CodecMode::SilenceHeartbeat {
                 0
@@ -4013,6 +4116,7 @@ impl ClientEngine {
         // or a ring underrun, so Wi-Fi never oscillates back into crackles
         // seconds after recovering while latency still decays promptly.
         let mut cushion_hold_until = Instant::now();
+        let mut last_spike_instant: Option<Instant> = None;
         // Created lazily on the first Opus packet. Dropped on DTX/resync and
         // whenever the host switches back to VBR.
         let mut opus_decoder: Option<OpusStreamDecoder> = None;
@@ -4814,6 +4918,7 @@ impl ClientEngine {
                             // starves on the first jitter bump.
                             scan_shield_until = None;
                             scan_shield_subframes = 0.0;
+                            last_spike_instant = None;
                             medium_blackout_relock_until = None;
                             medium_blackout_relock_cooldown_until = None;
                             pre_blackout_scan_shield_active = false;
@@ -5067,9 +5172,10 @@ impl ClientEngine {
                             let proactive_floor = ((jitter_estimate_us / 2500.0) * 2.6)
                                 .clamp(initial_wifi_floor, wifi_ceiling);
                             let spike_floor = if raw_spike_us >= 18_000.0 {
-                                spike_cushion_subframes(
+                                spike_cushion_subframes_with_hal(
                                     initial_wifi_floor.max(hal_floor_now),
                                     raw_spike_us,
+                                    last_hal_burst_sf,
                                     wifi_ceiling,
                                 )
                             } else {
@@ -5095,9 +5201,10 @@ impl ClientEngine {
                                         adaptive_wifi_subframes.max(scan_shield_subframes);
                                 }
                             }
-                            if spike_floor > adaptive_wifi_subframes + 0.1 {
-                                cushion_hold_until =
-                                    now_rx + adaptive_hold_duration(usb_link, 3_000);
+                            if raw_spike_us >= 18_000.0 {
+                                let hold_dur =
+                                    spike_hold_duration(usb_link, now_rx, &mut last_spike_instant);
+                                cushion_hold_until = cushion_hold_until.max(now_rx + hold_dur);
                             }
                             adaptive_wifi_subframes = adaptive_wifi_subframes
                                 .max(proactive_floor)
@@ -5821,6 +5928,7 @@ impl ClientEngine {
                     hal_burst_sf,
                 ) {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
+                    resampler.reset_clock_window();
                     opus_tail.clear();
                     clear_skipped_playhead_slots(
                         old_play_seq,
@@ -6364,6 +6472,7 @@ impl ClientEngine {
                     hal_burst_sf,
                 ) {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
+                    resampler.reset_clock_window();
                     // Invalidate every skipped slot in `sequencer`, `opus_ring`,
                     // `opus_tail`, and `slot_codec_mode`, and warm/reset `opus_decoder`.
                     opus_tail.clear();
@@ -6431,7 +6540,13 @@ impl ClientEngine {
                     // Pause clock updates while a shrunken cushion drains to the
                     // new watermark OR while Wi-Fi packet arrival is stalled so
                     // emptying FIFO during a scan never winds integral error negative.
-                    if fifo_subframes > wm_subframes + 2.0 || radio_stalled {
+                    if should_pause_clock_loop(
+                        fifo_subframes,
+                        wm_subframes,
+                        net_subframes,
+                        last_pkt_subframe_count,
+                        radio_stalled,
+                    ) {
                         resampler.reset_clock_window();
                     } else {
                         let burst_subframes = resampler.samples_to_subframes(hal_burst_samples);
@@ -6475,7 +6590,11 @@ impl ClientEngine {
             );
             let now_tel = Instant::now();
             telemetry.scan_shield_active.store(
-                scan_shield_until.is_some_and(|until| now_tel < until),
+                is_scan_shield_reported_active(
+                    scan_shield_until,
+                    scan_shield_subframes,
+                    now_tel,
+                ),
                 Ordering::Relaxed,
             );
             telemetry.scan_shield_us.store(
@@ -10440,6 +10559,103 @@ mod tests {
         }
         assert!((45..=50).contains(&max_l), "left chime peak={max_l}");
         assert_eq!(max_r, 0, "LeftMono chime must leave right channel silent");
+    }
+
+    #[test]
+    fn test_should_pause_clock_loop_pauses_on_ap_clump_but_allows_reordered_packet_and_drift() {
+        // Normal steady-state updates without pausing.
+        assert!(!should_pause_clock_loop(8.0, 8.0, 2.0, 4, false));
+        assert!(!should_pause_clock_loop(8.0, 8.0, 6.0, 4, false));
+        // Reordered/delayed single packet: fifo drained while net grew, total <= wm + pkt + 2.0 -> do NOT pause.
+        assert!(!should_pause_clock_loop(10.6, 28.0, 12.0, 2, false));
+        // Post-stall AP clump: fifo near wm AND net > pkt + 2.0 -> MUST pause & reset window.
+        assert!(should_pause_clock_loop(8.0, 8.0, 6.5, 4, false));
+        assert!(should_pause_clock_loop(28.0, 28.0, 10.0, 2, false));
+        // Existing pause conditions remain active.
+        assert!(should_pause_clock_loop(10.5, 8.0, 1.0, 4, false));
+        assert!(should_pause_clock_loop(8.0, 8.0, 1.0, 4, true));
+    }
+
+    #[test]
+    fn test_spike_cushion_with_hal_adds_headroom_only_above_18ms() {
+        assert_eq!(spike_cushion_subframes_with_hal(8.0, 10_000.0, 8.0, 48.0), 8.0);
+        assert_eq!(spike_cushion_subframes_with_hal(8.0, 17_999.0, 8.0, 48.0), 8.0);
+        let bt_30ms = spike_cushion_subframes_with_hal(12.0, 30_000.0, 8.0, 48.0);
+        assert!((bt_30ms - 21.0).abs() < 1e-4, "expected 21.0 sf, got {bt_30ms}");
+        assert_eq!(spike_cushion_subframes_with_hal(12.0, 100_000.0, 8.0, 40.0), 40.0);
+    }
+
+    #[test]
+    fn test_spike_hold_duration_extends_on_repeat_spikes_and_keeps_isolated_short() {
+        let t0 = Instant::now();
+        let mut last_spike: Option<Instant> = None;
+        assert_eq!(
+            spike_hold_duration(false, t0, &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        let t1 = t0 + Duration::from_millis(2_500);
+        assert_eq!(
+            spike_hold_duration(false, t1, &mut last_spike),
+            Duration::from_millis(6_000)
+        );
+        let t2 = t1 + Duration::from_secs(11);
+        assert_eq!(
+            spike_hold_duration(false, t2, &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            spike_hold_duration(true, t2 + Duration::from_secs(1), &mut last_spike),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    #[test]
+    fn test_scan_shield_reported_active_during_decay_tail() {
+        let now = Instant::now();
+        let expired = now.checked_sub(Duration::from_secs(1));
+        let active_until = Some(now + Duration::from_secs(5));
+        assert!(is_scan_shield_reported_active(active_until, 0.0, now));
+        assert!(is_scan_shield_reported_active(expired, 4.0, now));
+        assert!(is_scan_shield_reported_active(None, 2.5, now));
+        assert!(!is_scan_shield_reported_active(expired, 0.0, now));
+        assert!(!is_scan_shield_reported_active(None, 0.0, now));
+    }
+
+    #[test]
+    fn test_live_packet_trace_tracker_advances_send_ms_across_dtx_heartbeats() {
+        let mut ring = PacketTraceRing::with_capacity(16);
+        let mut tracker = LivePacketTraceTracker::default();
+
+        tracker.record_packet(Some(&mut ring), 100, 4, CodecMode::OpusRld, 0.0);
+        tracker.record_packet(Some(&mut ring), 104, 4, CodecMode::OpusRld, 10.0);
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 210.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 410.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 610.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 4, CodecMode::OpusRld, 700.0);
+        tracker.record_packet(Some(&mut ring), 112, 4, CodecMode::OpusRld, 710.0);
+
+        let entries: Vec<PacketTraceEntry> = ring.iter().copied().collect();
+        assert_eq!(entries.len(), 7);
+        assert!(
+            entries[3].send_ms >= 400.0,
+            "second heartbeat send_ms froze: {}",
+            entries[3].send_ms
+        );
+        assert!(
+            entries[4].send_ms > entries[3].send_ms,
+            "third heartbeat send_ms did not advance: {} vs {}",
+            entries[4].send_ms,
+            entries[3].send_ms
+        );
+        assert!(
+            entries[5].send_ms >= 690.0 && entries[6].send_ms > entries[5].send_ms,
+            "resumed audio send_ms did not advance: {} -> {}",
+            entries[5].send_ms,
+            entries[6].send_ms
+        );
     }
 }
 

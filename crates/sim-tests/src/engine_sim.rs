@@ -17,7 +17,8 @@ use audioshare_client_engine::sim_internals::{
     resync_ahead_subframes, resync_behind_subframes,
     medium_blackout_relock_cushion, should_advance_client_playhead,
     should_arm_medium_blackout_relock, should_hold_missing_slot, should_jump_live_edge_blackout,
-    should_relock_medium_blackout, spike_cushion_subframes, trim_post_stall_backlog_with_hal,
+    should_pause_clock_loop, should_relock_medium_blackout, spike_cushion_subframes_with_hal,
+    spike_hold_duration, trim_post_stall_backlog_with_hal,
     late_drop_cushion_lift_subframes, update_pkt_subframe_count, update_scan_shield,
     wifi_floor_for_packet, ClientTelemetry, LateDropCushionTracker,
     ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
@@ -1628,6 +1629,7 @@ pub(crate) struct ClientRxState {
     medium_blackout_relock_cooldown_until: Option<Instant>,
     pre_blackout_scan_shield_active: bool,
     cushion_hold_until: Instant,
+    last_spike_instant: Option<Instant>,
     prev_clock_target_subframes: usize,
     last_rx_packet_ms: Option<f64>,
     last_audio_rx_instant: Option<Instant>,
@@ -1686,6 +1688,7 @@ impl ClientRxState {
             medium_blackout_relock_cooldown_until: None,
             pre_blackout_scan_shield_active: false,
             cushion_hold_until: t0,
+            last_spike_instant: None,
             prev_clock_target_subframes: fifo_target_subframes(floor),
             last_rx_packet_ms: None,
             last_audio_rx_instant: None,
@@ -1854,6 +1857,7 @@ pub(crate) fn ingest_arrived_packets(
                 rx.consecutive_empty_ticks = 0;
                 rx.scan_shield_until = None;
                 rx.scan_shield_subframes = 0.0;
+                rx.last_spike_instant = None;
                 rx.medium_blackout_relock_until = None;
                 rx.medium_blackout_relock_cooldown_until = None;
                 rx.pre_blackout_scan_shield_active = false;
@@ -2160,9 +2164,10 @@ pub(crate) fn ingest_arrived_packets(
         let proactive_floor = ((rx.jitter_estimate_us / 2500.0) * 2.6)
             .clamp(rx.initial_wifi_floor, ceiling);
         let spike_floor = if summary.raw_arrival_spike_us >= 18_000.0 {
-            spike_cushion_subframes(
+            spike_cushion_subframes_with_hal(
                 rx.initial_wifi_floor.max(hal_burst_sf + hal_margin_sf),
                 summary.raw_arrival_spike_us,
+                hal_burst_sf,
                 ceiling,
             )
         } else {
@@ -2176,8 +2181,9 @@ pub(crate) fn ingest_arrived_packets(
                     rx.adaptive_wifi_subframes.max(rx.scan_shield_subframes);
             }
         }
-        if spike_floor > rx.adaptive_wifi_subframes + 0.1 {
-            rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 3_000);
+        if summary.raw_arrival_spike_us >= 18_000.0 {
+            let hold_dur = spike_hold_duration(usb_link, now, &mut rx.last_spike_instant);
+            rx.cushion_hold_until = rx.cushion_hold_until.max(now + hold_dur);
         }
         rx.adaptive_wifi_subframes = rx
             .adaptive_wifi_subframes
@@ -2427,6 +2433,7 @@ pub(crate) fn refill_rx_fifo(
             hal_burst_sf,
         ) {
             counters.backlog_trims += 1;
+            rx.resampler.reset_clock_window();
             let skipped = rx.next_play_seq.wrapping_sub(old_play) as i16;
             events.push(SimEvent {
                 time_ms: t_ms,
@@ -2801,6 +2808,16 @@ pub(crate) fn step_rx_clock_sample(
         let base_wm_sf = fifo_target_subframes(cur_base) as f32;
         let base_setpoint = (base_wm_sf - 0.5 * hal_burst_sf_fixed).max(1.0);
         let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
+        if should_pause_clock_loop(
+            fifo_subframes,
+            cur_wm_sf,
+            net_subframes,
+            rx.last_pkt_subframe_count,
+            rx.consecutive_empty_ticks > 0,
+        ) {
+            rx.resampler.reset_clock_window();
+            return;
+        }
         let raw_setpoint = (cur_wm_sf - 0.5 * hal_burst_sf_fixed).max(1.0);
         let obs = clock_loop_observation(net_subframes, fifo_subframes);
         if let Some(target_sp) = rx.clock_anchor.update(
