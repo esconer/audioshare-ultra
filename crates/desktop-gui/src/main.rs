@@ -5,7 +5,7 @@ mod ui_widgets;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
@@ -29,6 +29,7 @@ use audioshare_host_engine::{
     DEFAULT_PORT,
 };
 use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::dsp::AudioSnapshotRing;
 use audioshare_protocol::latency::{codec_mode_name, DESKTOP_OUTPUT_BUFFER_MS, SUBFRAME_MS};
 use audioshare_protocol::lpc_lossless::QualityProfile;
 use audioshare_protocol::sync_and_eq::{build_qr_connect_uri, ChannelRole};
@@ -674,14 +675,30 @@ fn build_snapshot_wav_filename(unix_secs: u64) -> String {
     format!("audioshare-snapshot-{unix_secs}.wav")
 }
 
-/// Validate and write RIFF/WAVE snapshot bytes to a timestamped file in `dir`.
+/// Build a sanitized, timestamped `.wav` filename with an optional collision
+/// suffix (`0` => base name, `1..=999` => `-1`, `-2`, ...).
+fn build_snapshot_wav_filename_with_suffix(unix_secs: u64, suffix: u32) -> String {
+    if suffix == 0 {
+        build_snapshot_wav_filename(unix_secs)
+    } else {
+        format!("audioshare-snapshot-{unix_secs}-{suffix}.wav")
+    }
+}
+
+/// Validate and atomically write RIFF/WAVE snapshot bytes to a timestamped file
+/// in `dir`, appending a bounded collision suffix (`-1`..=`-999`) so back-to-back
+/// exports within the same second never silently overwrite an earlier snapshot.
 /// Rejects empty or header-only (<= 44 byte) payloads cleanly without writing.
 fn write_snapshot_wav_to_dir(
     dir: &std::path::Path,
     wav_bytes: &[u8],
     unix_secs: u64,
 ) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+
     const WAV_HEADER_LEN: usize = 44;
+    const MAX_COLLISION_SUFFIX: u32 = 999;
+
     if wav_bytes.len() <= WAV_HEADER_LEN {
         return Err(
             "No audio captured yet — wait for playback before saving a 30s WAV snapshot."
@@ -691,9 +708,29 @@ fn write_snapshot_wav_to_dir(
     if &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
         return Err("Invalid WAV snapshot header.".to_string());
     }
-    let path = dir.join(build_snapshot_wav_filename(unix_secs));
-    std::fs::write(&path, wav_bytes).map_err(|e| format!("Failed to write WAV snapshot: {e}"))?;
-    Ok(path)
+
+    for suffix in 0..=MAX_COLLISION_SUFFIX {
+        let path = dir.join(build_snapshot_wav_filename_with_suffix(unix_secs, suffix));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(wav_bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("Failed to write WAV snapshot: {e}"));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to write WAV snapshot: {e}")),
+        }
+    }
+
+    Err(format!(
+        "Failed to write WAV snapshot: too many snapshot files for timestamp {unix_secs}."
+    ))
 }
 
 /// Status feedback text for the 1 kHz speaker role-identification ping chime.
@@ -709,14 +746,21 @@ fn format_ping_chime_status(role: ChannelRole) -> String {
 }
 
 /// Status feedback text for a completed or failed 30s WAV snapshot export.
+/// Includes the parent directory (`parent/filename`, or full path fallback) so
+/// fallback saves to home or temp directories are clearly visible.
 fn format_snapshot_export_status(result: &Result<std::path::PathBuf, String>) -> String {
     match result {
         Ok(path) => {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("audioshare-snapshot.wav");
-            format!("Saved 30s WAV snapshot: {name}")
+            let display = match (
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str()),
+                path.file_name().and_then(|n| n.to_str()),
+            ) {
+                (Some(parent), Some(name)) if !parent.is_empty() => format!("{parent}/{name}"),
+                _ => path.display().to_string(),
+            };
+            format!("Saved 30s WAV snapshot: {display}")
         }
         Err(err) => format!("WAV snapshot failed: {err}"),
     }
@@ -1355,7 +1399,28 @@ impl AudioShareApp {
         true
     }
 
-    fn dispatch_snapshot_wav_export(&mut self, wav_bytes: Vec<u8>, ctx: &egui::Context) {
+    fn dispatch_snapshot_wav_export(
+        &mut self,
+        ring: Arc<Mutex<AudioSnapshotRing>>,
+        ctx: &egui::Context,
+    ) {
+        struct SnapshotExportGuard {
+            tx: mpsc::Sender<BgTaskResult>,
+            ctx: egui::Context,
+            completed: bool,
+        }
+
+        impl Drop for SnapshotExportGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.tx.send(BgTaskResult::SnapshotExport {
+                        result: Err("WAV snapshot export worker panicked.".to_string()),
+                    });
+                    self.ctx.request_repaint();
+                }
+            }
+        }
+
         if self.snapshot_export_in_flight {
             return;
         }
@@ -1363,16 +1428,38 @@ impl AudioShareApp {
         self.client_status_msg = "Saving 30s WAV snapshot…".into();
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
-            let dir = snapshot_export_dir();
-            let unix_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let result = write_snapshot_wav_to_dir(&dir, &wav_bytes, unix_secs);
-            let _ = tx.send(BgTaskResult::SnapshotExport { result });
-            ctx_clone.request_repaint();
-        });
+        let spawn_res = std::thread::Builder::new()
+            .name("as-snapshot-export".into())
+            .spawn(move || {
+                let mut guard = SnapshotExportGuard {
+                    tx: tx.clone(),
+                    ctx: ctx_clone.clone(),
+                    completed: false,
+                };
+                let mut wav = Vec::new();
+                ring.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .export_wav(&mut wav);
+                let dir = snapshot_export_dir();
+                let unix_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let result = write_snapshot_wav_to_dir(&dir, &wav, unix_secs);
+                let _ = tx.send(BgTaskResult::SnapshotExport { result });
+                ctx_clone.request_repaint();
+                guard.completed = true;
+            });
+        if let Err(e) = spawn_res {
+            self.snapshot_export_in_flight = false;
+            let msg = format_snapshot_export_status(&Err(format!(
+                "Failed to spawn export worker: {e}"
+            )));
+            if self.client_engine.is_some() {
+                self.client_status_msg = msg.clone();
+            }
+            self.show_toast(msg);
+        }
     }
 
     fn dispatch_refresh_audio_apps(&mut self, ctx: &egui::Context) {
@@ -1702,7 +1789,9 @@ impl AudioShareApp {
             BgTaskResult::SnapshotExport { result } => {
                 self.snapshot_export_in_flight = false;
                 let msg = format_snapshot_export_status(&result);
-                self.client_status_msg = msg.clone();
+                if self.client_engine.is_some() {
+                    self.client_status_msg = msg.clone();
+                }
                 self.show_toast(msg);
                 false
             }
@@ -3721,7 +3810,7 @@ impl AudioShareApp {
         // 1b. REMOTE HOST CONTROL & STUDIO ACTIONS (feature parity with v1.1 Client)
         // =========================================================================
         let mut ping_clicked = false;
-        let mut snapshot_wav: Option<Vec<u8>> = None;
+        let mut snapshot_ring: Option<Arc<Mutex<AudioSnapshotRing>>> = None;
         if let Some(ref client) = self.client_engine {
             ui.add_space(8.0);
             uw::studio_card(ui, dark, |ui| {
@@ -3796,7 +3885,7 @@ impl AudioShareApp {
                         )
                         .clicked()
                     {
-                        snapshot_wav = Some(client.export_snapshot_wav());
+                        snapshot_ring = Some(client.snapshot_ring_handle());
                     }
                 });
             });
@@ -3804,8 +3893,8 @@ impl AudioShareApp {
         if ping_clicked {
             self.trigger_client_ping_chime();
         }
-        if let Some(wav) = snapshot_wav {
-            self.dispatch_snapshot_wav_export(wav, ui.ctx());
+        if let Some(ring) = snapshot_ring {
+            self.dispatch_snapshot_wav_export(ring, ui.ctx());
         }
 
         ui.add_space(8.0);
@@ -5049,7 +5138,7 @@ pairing_pin=482910
         let ok_msg = format_snapshot_export_status(&Ok(std::path::PathBuf::from(
             "/tmp/audioshare-snapshot-12345.wav",
         )));
-        assert!(ok_msg.contains("audioshare-snapshot-12345.wav"));
+        assert!(ok_msg.contains("tmp/audioshare-snapshot-12345.wav"));
         let err_msg = format_snapshot_export_status(&Err("disk full".into()));
         assert!(err_msg.contains("disk full"));
 
@@ -5057,7 +5146,9 @@ pairing_pin=482910
         let mut app = AudioShareApp::test_instance();
         assert!(!app.trigger_client_ping_chime());
 
-        // SnapshotExport background task completion clears busy flag and updates status + toast.
+        // When disconnected (client_engine is None), SnapshotExport clears the busy flag
+        // and displays the toast, without clobbering client_status_msg.
+        app.client_status_msg = "Disconnected.".into();
         app.snapshot_export_in_flight = true;
         assert!(app.has_bg_task_in_flight());
         assert!(!app.apply_bg_task_result(BgTaskResult::SnapshotExport {
@@ -5067,26 +5158,80 @@ pairing_pin=482910
         }));
         assert!(!app.snapshot_export_in_flight);
         assert!(!app.has_bg_task_in_flight());
-        assert!(app
-            .client_status_msg
-            .contains("audioshare-snapshot-99999.wav"));
+        assert_eq!(app.client_status_msg, "Disconnected.");
         assert!(app
             .toast
             .as_ref()
-            .map(|(m, _)| m.contains("audioshare-snapshot-99999.wav"))
+            .map(|(m, _)| m.contains("tmp/audioshare-snapshot-99999.wav"))
             .unwrap_or(false));
 
-        // SnapshotExport error also clears busy flag and surfaces error in status + toast.
+        // SnapshotExport error after disconnect also clears busy flag and shows toast
+        // without clobbering client_status_msg.
         app.snapshot_export_in_flight = true;
         assert!(!app.apply_bg_task_result(BgTaskResult::SnapshotExport {
             result: Err("No audio captured yet".into()),
         }));
         assert!(!app.snapshot_export_in_flight);
-        assert!(app.client_status_msg.contains("No audio captured yet"));
+        assert_eq!(app.client_status_msg, "Disconnected.");
+        assert!(app
+            .toast
+            .as_ref()
+            .map(|(m, _)| m.contains("No audio captured yet"))
+            .unwrap_or(false));
 
         // shutdown_resources clears snapshot_export_in_flight.
         app.snapshot_export_in_flight = true;
         app.shutdown_resources();
         assert!(!app.snapshot_export_in_flight);
+    }
+
+    #[test]
+    fn test_write_snapshot_wav_avoids_same_second_filename_collisions() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "audioshare-wav-collision-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp collision test dir");
+
+        let make_wav = |payload: &[u8]| -> Vec<u8> {
+            let mut wav = vec![0u8; 44];
+            wav[0..4].copy_from_slice(b"RIFF");
+            wav[4..8].copy_from_slice(&((36 + payload.len()) as u32).to_le_bytes());
+            wav[8..12].copy_from_slice(b"WAVE");
+            wav.extend_from_slice(payload);
+            wav
+        };
+
+        let ts = 1_734_567_899;
+        let wav1 = make_wav(&[0x11, 0x22, 0x33, 0x44]);
+        let wav2 = make_wav(&[0x55, 0x66, 0x77, 0x88]);
+        let wav3 = make_wav(&[0x99, 0xAA, 0xBB, 0xCC]);
+
+        let p1 = write_snapshot_wav_to_dir(&tmp_dir, &wav1, ts).expect("first write succeeds");
+        let p2 = write_snapshot_wav_to_dir(&tmp_dir, &wav2, ts).expect("second write succeeds");
+        let p3 = write_snapshot_wav_to_dir(&tmp_dir, &wav3, ts).expect("third write succeeds");
+
+        assert_ne!(p1, p2);
+        assert_ne!(p2, p3);
+        assert_ne!(p1, p3);
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("audioshare-snapshot-1734567899.wav")
+        );
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("audioshare-snapshot-1734567899-1.wav")
+        );
+        assert_eq!(
+            p3.file_name().and_then(|n| n.to_str()),
+            Some("audioshare-snapshot-1734567899-2.wav")
+        );
+
+        assert_eq!(std::fs::read(&p1).expect("read p1"), wav1);
+        assert_eq!(std::fs::read(&p2).expect("read p2"), wav2);
+        assert_eq!(std::fs::read(&p3).expect("read p3"), wav3);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
