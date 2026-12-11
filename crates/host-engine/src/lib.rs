@@ -2308,6 +2308,8 @@ pub struct HostTelemetry {
     /// Count of rejected legacy protocol v2 (`0xA4` / `ASULCTR2`) packets so
     /// Desktop GUI can render a v2/v3 version-mismatch banner.
     pub legacy_v2_mismatch_packets: AtomicU64,
+    /// Whether the Bluetooth 2.4 GHz coex 10 ms (`sf=4`) hysteresis gate is active.
+    pub bt_10ms_gate_active: AtomicBool,
     /// Test-only instrumentation: Opus encoders created by this host's TX loop.
     /// Used by the zero-client idle-allocation regression test.
     #[cfg(test)]
@@ -2354,6 +2356,7 @@ impl Default for HostTelemetry {
             max_client_jitter_p95_us: AtomicU16::new(0),
             max_client_owd_gradient_ms_x10: AtomicI16::new(0),
             legacy_v2_mismatch_packets: AtomicU64::new(0),
+            bt_10ms_gate_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         }
@@ -2379,7 +2382,7 @@ impl HostTelemetry {
             "Host: profile={:?} codec={} opus={} bitrate={}kbps \
              pkt_interval={:.2}ms subframes={} dtx={} smart_dtx={} \
              packets_sent={} bytes_sent={} send_err={} \
-             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}              true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={}",
+             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}              true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={} bt_10ms_gate={}",
             profile,
             codec,
             self.prefer_opus.load(Ordering::Relaxed),
@@ -2404,6 +2407,7 @@ impl HostTelemetry {
             self.max_client_jitter_p95_us.load(Ordering::Relaxed),
             self.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
             self.legacy_v2_mismatch_packets.load(Ordering::Relaxed),
+            self.bt_10ms_gate_active.load(Ordering::Relaxed),
         )
     }
 
@@ -2765,6 +2769,7 @@ impl HostEngine {
             max_client_jitter_p95_us: AtomicU16::new(0),
             max_client_owd_gradient_ms_x10: AtomicI16::new(0),
             legacy_v2_mismatch_packets: AtomicU64::new(0),
+            bt_10ms_gate_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         });
@@ -4147,6 +4152,7 @@ impl HostEngine {
                         loss_governor = LossGovernor::new(Instant::now());
                         high_loss_gate = HighLossWindowGate::new();
                         bt_coex_10ms_gate.reset();
+                        telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                         reset_probe_gate(&mut probe_gate, "no_clients");
                     } else if cached_all_usb {
                         reset_probe_gate(&mut probe_gate, "all_usb");
@@ -4699,6 +4705,7 @@ impl HostEngine {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
                             bt_coex_10ms_gate.reset();
+                            telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                             reset_probe_gate(&mut probe_gate, "no_clients");
                         } else if cached_all_usb {
                             reset_probe_gate(&mut probe_gate, "all_usb");
@@ -4840,6 +4847,9 @@ impl HostEngine {
                 bt_coex_10ms_gate.reset();
                 false
             };
+            telemetry
+                .bt_10ms_gate_active
+                .store(bt_coex_10ms_active, Ordering::Relaxed);
             (dynamic_codec_mode, subframes_per_pkt, tx_bitrate_kbps) = select_tx_profile(
                 profile,
                 telemetry.configured_subframes_per_packet.load(Ordering::Relaxed),
@@ -6490,6 +6500,17 @@ mod tests {
         assert!(summary.contains("send_err=9 "), "{summary}");
         assert!(summary.contains("rebinds=2"), "{summary}");
         assert!(summary.contains("rej_hs=4"), "{summary}");
+    }
+
+    #[test]
+    fn test_host_diagnostics_summary_includes_bt_10ms_gate() {
+        let t = HostTelemetry::new();
+        let baseline = t.diagnostics_summary();
+        assert!(baseline.contains("bt_10ms_gate=false"), "{baseline}");
+
+        t.bt_10ms_gate_active.store(true, Ordering::Relaxed);
+        let active = t.diagnostics_summary();
+        assert!(active.contains("bt_10ms_gate=true"), "{active}");
     }
 
     #[test]

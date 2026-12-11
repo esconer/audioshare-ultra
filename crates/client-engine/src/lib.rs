@@ -191,6 +191,119 @@ fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceilin
     needed_sf.clamp(initial_floor, ceiling.max(initial_floor))
 }
 
+/// Maximum playhead-behind distance (in 2.5 ms subframes = 50 ms) treated as a
+/// moderate Wi-Fi jitter-tail late arrival rather than a stale post-roam or
+/// post-blackout burst.
+const LATE_DROP_MAX_JITTER_SUBFRAMES: u16 = 20;
+
+/// Bounded per-packet adaptive cushion lift (in 2.5 ms subframes) when a
+/// genuinely missed primary subframe arrives inside the jitter-tail window.
+///
+/// Returns `0.0` on USB links or for stale bursts beyond
+/// [`LATE_DROP_MAX_JITTER_SUBFRAMES`], and clamps Wi-Fi lifts to `[0.5, 1.0]`
+/// subframes (+1.25 ms to +2.5 ms per late packet) so the cushion converges
+/// smoothly above the jitter tail without resetting `ClockAnchor` warmup.
+#[inline]
+fn late_drop_cushion_lift_subframes(late_sf: u16, usb_link: bool) -> f32 {
+    if usb_link || late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+        return 0.0;
+    }
+    ((late_sf as f32) * 0.5).clamp(0.5, 1.0)
+}
+
+/// Maximum pending physical cushion expansion budget (in 2.5 ms subframes = 15 ms)
+/// credited from confirmed jitter-tail late arrivals.
+const LATE_DROP_MAX_EXPAND_BUDGET_SF: u8 = 6;
+
+/// Zero-allocation 32-slot ring tracking recently concealed (FEC/RED/PLC)
+/// sequence numbers so late-arrival cushion lifts distinguish genuine
+/// jitter-tail misses from late duplicates (Party-mode / dual-path / reorder
+/// storms) and stale post-roam bursts.
+pub struct LateDropCushionTracker {
+    missed_ring: [u32; 32],
+    pending_expand_sf: u8,
+}
+
+impl Default for LateDropCushionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LateDropCushionTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            missed_ring: [u32::MAX; 32],
+            pending_expand_sf: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.missed_ring.fill(u32::MAX);
+        self.pending_expand_sf = 0;
+    }
+
+    #[inline]
+    pub fn record_played_primary(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = u32::MAX;
+    }
+
+    #[inline]
+    pub fn record_played_concealed(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = seq as u32;
+    }
+
+    /// Returns `Some(late_sf)` if `seq` arrived `1..=LATE_DROP_MAX_JITTER_SUBFRAMES`
+    /// behind `next_play_seq` AND was genuinely missed (concealed) at playout.
+    /// Clears the slot so a duplicate copy cannot double-count.
+    #[inline]
+    pub fn consume_missed_late_arrival(&mut self, seq: u16, next_play_seq: u16) -> Option<u16> {
+        let delta = seq.wrapping_sub(next_play_seq) as i16;
+        if delta >= 0 {
+            return None;
+        }
+        let late_sf = (-delta) as u16;
+        if late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+            return None;
+        }
+        let slot = &mut self.missed_ring[(seq as usize) & 31];
+        if *slot == seq as u32 {
+            *slot = u32::MAX;
+            Some(late_sf)
+        } else {
+            None
+        }
+    }
+
+    /// Credit physical cushion expansion budget when a packet arrives late
+    /// inside the jitter-tail window on Wi-Fi.
+    #[inline]
+    pub fn credit_expand_from_late_packet(&mut self, max_late_sf: u16, usb_link: bool) {
+        if !usb_link && max_late_sf > 0 && max_late_sf <= LATE_DROP_MAX_JITTER_SUBFRAMES {
+            self.pending_expand_sf = self
+                .pending_expand_sf
+                .saturating_add(1)
+                .min(LATE_DROP_MAX_EXPAND_BUDGET_SF);
+        }
+    }
+
+    /// Consume 1 subframe of physical cushion expansion budget when actual
+    /// `fifo_sf` is still below `adaptive_wifi_subframes`, letting the refill
+    /// loop insert one smooth WSOLA hold frame instead of prematurely popping
+    /// lossy ADPCM FEC.
+    #[inline]
+    pub fn take_expand_step(&mut self, fifo_sf: f32, adaptive_wifi_subframes: f32) -> bool {
+        if self.pending_expand_sf > 0 && fifo_sf + 1.0 < adaptive_wifi_subframes {
+            self.pending_expand_sf -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Floor that covers one sender packet plus one subframe of margin.
 ///
 /// Tracking the current framing instead of ratcheting upward lets the client
@@ -1744,6 +1857,13 @@ pub mod sim_internals {
         super::spike_cushion_subframes(initial_floor, raw_transit_delta_us, ceiling)
     }
 
+    pub use super::LateDropCushionTracker;
+
+    #[inline]
+    pub fn late_drop_cushion_lift_subframes(late_sf: u16, usb_link: bool) -> f32 {
+        super::late_drop_cushion_lift_subframes(late_sf, usb_link)
+    }
+
     #[inline]
     pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
         super::in_flight_wait_subframes(pkt_subframes)
@@ -2882,6 +3002,10 @@ pub struct ClientTelemetry {
     pub protocol_mismatch: AtomicBool,
     /// One-shot atomic trigger for the 1 kHz role-identification ping chime.
     pub ping_chime_trigger: AtomicBool,
+    /// Whether the Wi-Fi background-scan shield hold timer is currently active.
+    pub scan_shield_active: AtomicBool,
+    /// Current scan-shield ceiling in microseconds (`scan_shield_subframes * 2500`).
+    pub scan_shield_us: AtomicU32,
 }
 
 impl ClientTelemetry {
@@ -2928,7 +3052,8 @@ impl ClientTelemetry {
              output_buffer_ms={:.2} codec_lookahead_ms={:.2} prebuffer_ready={} \
              codec_mode={} ({}) estimated_one_way_ms={:.1}\n\
              Client Stream: late_subframes_dropped={} stream_resyncs={} trims={} \
-             max_consecutive_plc={} subframes ({:.1}ms) aaudio_xrun_count={}\n\
+             max_consecutive_plc={} subframes ({:.1}ms) aaudio_xrun_count={} \
+             scan_shield_active={} scan_shield_ms={:.1}\n\
              Client Recovery: fec_healed_frames={} plc_extrapolated_frames={} \
              plc_live={} plc_gap={} clock_drift_ppm={} auth_failures={}",
             snap.packet_interval_ms,
@@ -2951,6 +3076,8 @@ impl ClientTelemetry {
             max_plc,
             max_plc as f32 * 2.5,
             self.aaudio_xrun_count.load(Ordering::Relaxed),
+            self.scan_shield_active.load(Ordering::Relaxed),
+            self.scan_shield_us.load(Ordering::Relaxed) as f32 / 1000.0,
             self.fec_healed_frames.load(Ordering::Relaxed),
             self.plc_extrapolated_frames.load(Ordering::Relaxed),
             self.plc_live_frames.load(Ordering::Relaxed),
@@ -3474,6 +3601,8 @@ impl ClientEngine {
             legacy_v2_packets: AtomicU64::new(0),
             protocol_mismatch: AtomicBool::new(false),
             ping_chime_trigger: AtomicBool::new(false),
+            scan_shield_active: AtomicBool::new(false),
+            scan_shield_us: AtomicU32::new(0),
         });
 
         let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
@@ -3953,6 +4082,7 @@ impl ClientEngine {
             !usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0,
         );
         let mut adaptive_wifi_subframes = initial_wifi_floor;
+        let mut late_drop_tracker = LateDropCushionTracker::new();
         let mut last_pkt_subframe_count: u8 = 1;
         let mut smaller_pkt_run: u8 = 0;
         // The refill loop targets this watermark. Keeping the last value lets
@@ -4694,6 +4824,7 @@ impl ClientEngine {
                             consecutive_empty_ticks = 0;
                             backwards_resync_candidate = None;
                             consecutive_fec_heals = 0;
+                            late_drop_tracker.reset();
                             last_played_codec_mode = None;
                             clock_anchor.reset();
                             trace_tracker.reset_sequence_epoch();
@@ -4991,6 +5122,7 @@ impl ClientEngine {
                         }
 
                         let mut cursor = 0usize;
+                        let mut pkt_max_late_sf = 0u16;
                         let prim = parsed.primary_payload;
                         for sub_idx in 0..(parsed.header.subframe_count as u16) {
                             if cursor + 2 > prim.len() {
@@ -5014,6 +5146,11 @@ impl ClientEngine {
                                 telemetry
                                     .late_subframes_dropped
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Some(late_sf) =
+                                    late_drop_tracker.consume_missed_late_arrival(s, next_play_seq)
+                                {
+                                    pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
+                                }
                                 cursor += sub_len;
                                 continue;
                             }
@@ -5169,6 +5306,31 @@ impl ClientEngine {
                         // intentionally deferred to pop time below: counting
                         // at insertion AND at pop would double-count, and
                         // pop-time matches the ADPCM FEC path exactly.
+                        let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
+                        if late_lift > 0.0 {
+                            late_drop_tracker.credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
+                            let now_late = Instant::now();
+                            let bt_late =
+                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            let hal_margin_late =
+                                hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
+                            let late_ceiling = effective_link_ceiling(
+                                usb_link,
+                                bt_late,
+                                last_pkt_subframe_count,
+                                now_late,
+                                &mut scan_shield_until,
+                                &mut scan_shield_subframes,
+                                last_hal_burst_sf,
+                                hal_margin_late,
+                            )
+                            .max(initial_wifi_floor);
+                            adaptive_wifi_subframes =
+                                (adaptive_wifi_subframes + late_lift).min(late_ceiling);
+                            cushion_hold_until = cushion_hold_until
+                                .max(now_late + adaptive_hold_duration(usb_link, 4_000));
+                        }
+
                         if parsed.header.mode == CodecMode::OpusRld {
                             for red_blob in
                                 [parsed.fec_n1_payload, parsed.fec_n2_payload]
@@ -5296,6 +5458,7 @@ impl ClientEngine {
                             scan_shield_until = None;
                             scan_shield_subframes = 0.0;
                             adaptive_wifi_subframes = relock_cushion;
+                            late_drop_tracker.reset();
                             cushion_hold_until = now_jump + adaptive_hold_duration(usb_link, 2_000);
                             medium_blackout_relock_until = None;
                             medium_blackout_relock_cooldown_until =
@@ -5684,7 +5847,18 @@ impl ClientEngine {
                 let has_opus_tail = opus_tail.has_seq(next_play_seq);
                 let has_opus_ring = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
                 let has_opus_slot = has_opus_tail || has_opus_ring;
-                let has_primary_slot = sequencer.has_primary(next_play_seq) || has_opus_slot;
+                // Outside an active scan-shield storm, wait for an in-flight
+                // primary Opus packet while the FIFO has headroom instead of
+                // prematurely consuming Opus RED and dropping the arriving
+                // primary as a late arrival. During an active scan-shield storm
+                // (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so the
+                // FIFO keeps maximum shock-absorber depth.
+                let hold_opus_red = !has_opus_tail
+                    && has_opus_ring
+                    && opus_ring[opus_slot_idx].from_red
+                    && owd_tracker.last_owd_gradient_ms_x10() <= 20;
+                let has_primary_slot =
+                    sequencer.has_primary(next_play_seq) || (has_opus_slot && !hold_opus_red);
                 let slot_missing = sequencer.is_slot_missing(next_play_seq) && !has_opus_slot;
                 let live_edge_miss = slot_missing && missing_delta < 0;
                 // A concealed live-edge subframe buys exactly one 2.5 ms DAC
@@ -5814,23 +5988,55 @@ impl ClientEngine {
                         sequencer.pop_next(next_play_seq, &mut raw_subframe)
                     }
                 } else {
-                    let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
-                    if st != STATUS_EMPTY {
-                        // Leaving Opus for Lossless/VBR: drop stale Opus state so a
-                        // later switch back after >82s cannot hit 16-bit wrap lockout.
+                    let fifo_sf_now =
+                        resampler.samples_to_subframes(burst_fifo.available_samples());
+                    let plc_probe_seq = next_play_seq.wrapping_add(128);
+                    let expand_hold = !usb_link
+                        && !has_primary_slot
+                        && !slot_missing
+                        && missing_delta < in_flight_wait
+                        && sequencer.is_slot_missing(plc_probe_seq)
+                        && late_drop_tracker
+                            .take_expand_step(fifo_sf_now, adaptive_wifi_subframes);
+                    let st = if expand_hold {
+                        // Insert 1 smooth WSOLA hold frame without advancing
+                        // `next_play_seq` so the physical FIFO grows above the
+                        // jitter tail instead of staying trapped in ADPCM FEC.
+                        sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
                         opus_decoder = None;
                         opus_tail.clear();
+                        STATUS_PRIMARY_LOSSLESS
+                    } else {
+                        let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
+                        if st != STATUS_EMPTY {
+                            // Leaving Opus for Lossless/VBR: drop stale Opus state so a
+                            // later switch back after >82s cannot hit 16-bit wrap lockout.
+                            opus_decoder = None;
+                            opus_tail.clear();
+                        }
+                        st
+                    };
+                    if expand_hold {
+                        // Mark via sentinel so playout match skips advancing `next_play_seq`.
+                        u32::MAX
+                    } else {
+                        st
                     }
-                    st
                 };
 
                 let mut was_live_edge = false;
                 match status {
                     STATUS_PRIMARY_LOSSLESS => {
+                        let played_seq = next_play_seq;
                         if consecutive_empty_ticks > 0 {
                             resampler.reset_clock_window();
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
+                        if played_from_red {
+                            late_drop_tracker.record_played_concealed(played_seq);
+                        } else {
+                            late_drop_tracker.record_played_primary(played_seq);
+                        }
                         consecutive_empty_ticks = 0;
                         pre_blackout_scan_shield_active = false;
                         last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
@@ -5868,10 +6074,12 @@ impl ClientEngine {
                         }
                     }
                     STATUS_HEALED_BY_FEC => {
+                        let played_seq = next_play_seq;
                         if consecutive_empty_ticks > 0 {
                             resampler.reset_clock_window();
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
+                        late_drop_tracker.record_played_concealed(played_seq);
                         consecutive_empty_ticks = 0;
                         pre_blackout_scan_shield_active = false;
                         last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
@@ -5902,6 +6110,7 @@ impl ClientEngine {
                             latest_rx_seq,
                             next_play_seq,
                         ) {
+                            late_drop_tracker.record_played_concealed(next_play_seq);
                             next_play_seq = next_play_seq.wrapping_add(1);
                         } else {
                             was_live_edge = true;
@@ -6010,6 +6219,7 @@ impl ClientEngine {
                             consecutive_empty_ticks = 0;
                             medium_blackout_relock_until = None;
                             pre_blackout_scan_shield_active = false;
+                            late_drop_tracker.reset();
                             trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,
@@ -6022,6 +6232,11 @@ impl ClientEngine {
                                 &mut slot_codec_mode,
                             );
                         }
+                    }
+                    u32::MAX => {
+                        // Cushion-expansion WSOLA hold frame: keep `next_play_seq`
+                        // parked so the delayed primary arrives into the grown FIFO.
+                        last_plc_emit = Some(Instant::now());
                     }
                     _ => {
                         next_play_seq = next_play_seq.wrapping_add(1);
@@ -6247,6 +6462,15 @@ impl ClientEngine {
             // debug views. The audio path itself never reads these atomics.
             telemetry.adaptive_buffer_us.store(
                 (adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
+                Ordering::Relaxed,
+            );
+            let now_tel = Instant::now();
+            telemetry.scan_shield_active.store(
+                scan_shield_until.is_some_and(|until| now_tel < until),
+                Ordering::Relaxed,
+            );
+            telemetry.scan_shield_us.store(
+                (scan_shield_subframes.max(0.0) * 2500.0) as u32,
                 Ordering::Relaxed,
             );
             telemetry
@@ -8622,6 +8846,64 @@ mod tests {
         assert!(summary.contains("output_buffer_ms=5.00"), "{summary}");
         assert!(summary.contains("estimated_one_way_ms="), "{summary}");
         client.stop();
+    }
+
+    #[test]
+    fn test_client_diagnostics_summary_includes_scan_shield_fields() {
+        let mut client = ClientEngine::connect_with_pin(
+            ClientConfig {
+                server_addr: SocketAddr::from(([127, 0, 0, 1], 9)),
+                target_buffer_subframes: 4.0,
+                preamp_gain_db: 0.0,
+                dolby_effects: false,
+            },
+            Some("1234"),
+        )
+        .expect("connect client for scan shield diagnostics test");
+
+        let baseline = client.telemetry.diagnostics_summary(5.0);
+        assert!(baseline.contains("scan_shield_active=false"), "{baseline}");
+        assert!(baseline.contains("scan_shield_ms=0.0"), "{baseline}");
+
+        client
+            .telemetry
+            .scan_shield_active
+            .store(true, Ordering::Relaxed);
+        client
+            .telemetry
+            .scan_shield_us
+            .store(120_000, Ordering::Relaxed);
+        let active = client.telemetry.diagnostics_summary(5.0);
+        assert!(active.contains("scan_shield_active=true"), "{active}");
+        assert!(active.contains("scan_shield_ms=120.0"), "{active}");
+        client.stop();
+    }
+
+    #[test]
+    fn test_late_drop_tracker_lifts_for_missed_jitter_tail_and_ignores_duplicates_and_stale_bursts() {
+        let mut tracker = LateDropCushionTracker::new();
+        // Primary played cleanly: late duplicate arrival must NOT trigger a lift.
+        tracker.record_played_primary(100);
+        assert_eq!(tracker.consume_missed_late_arrival(100, 104), None);
+
+        // Concealed via FEC/RED/PLC: late arrival 4 sf behind playhead triggers bounded lift.
+        tracker.record_played_concealed(101);
+        assert_eq!(tracker.consume_missed_late_arrival(101, 105), Some(4));
+        // Second duplicate of same seq must NOT double-count.
+        assert_eq!(tracker.consume_missed_late_arrival(101, 105), None);
+
+        // Stale post-roam/blackout packet (> LATE_DROP_MAX_JITTER_SUBFRAMES behind) is ignored.
+        tracker.record_played_concealed(110);
+        assert_eq!(tracker.consume_missed_late_arrival(110, 145), None);
+
+        // Bounded lift helper: 0 on USB or out-of-range, bounded [0.5, 2.0] on Wi-Fi.
+        assert_eq!(late_drop_cushion_lift_subframes(4, true), 0.0);
+        assert_eq!(late_drop_cushion_lift_subframes(0, false), 0.0);
+        assert_eq!(late_drop_cushion_lift_subframes(25, false), 0.0);
+        assert!((late_drop_cushion_lift_subframes(1, false) - 0.5).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(2, false) - 1.0).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(4, false) - 1.0).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(16, false) - 1.0).abs() < 1e-6);
     }
 
     #[test]

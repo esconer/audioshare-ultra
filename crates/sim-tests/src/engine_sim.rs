@@ -18,7 +18,8 @@ use audioshare_client_engine::sim_internals::{
     medium_blackout_relock_cushion, should_advance_client_playhead,
     should_arm_medium_blackout_relock, should_hold_missing_slot, should_jump_live_edge_blackout,
     should_relock_medium_blackout, spike_cushion_subframes, trim_post_stall_backlog_with_hal,
-    update_pkt_subframe_count, update_scan_shield, wifi_floor_for_packet, ClientTelemetry,
+    late_drop_cushion_lift_subframes, update_pkt_subframe_count, update_scan_shield,
+    wifi_floor_for_packet, ClientTelemetry, LateDropCushionTracker,
     ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
     ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
     MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
@@ -1643,6 +1644,7 @@ pub(crate) struct ClientRxState {
     last_plc_emit_ms: Option<f64>,
     consecutive_fec_heals: u16,
     loss_window: LossWindow,
+    late_drop_tracker: LateDropCushionTracker,
     owd_tracker: OwdTracker,
     dither_rng: u32,
 }
@@ -1700,6 +1702,7 @@ impl ClientRxState {
             last_plc_emit_ms: None,
             consecutive_fec_heals: 0,
             loss_window: LossWindow::default(),
+            late_drop_tracker: LateDropCushionTracker::new(),
             owd_tracker: OwdTracker::new(),
             dither_rng: 1,
         }
@@ -1985,6 +1988,7 @@ pub(crate) fn ingest_arrived_packets(
                 rx.last_audio_rx_instant = None;
                 rx.last_plc_emit_ms = None;
                 rx.backwards_resync_candidate = None;
+                rx.late_drop_tracker.reset();
             }
         }
 
@@ -2022,6 +2026,7 @@ pub(crate) fn ingest_arrived_packets(
         }
 
         let mut cursor = 0usize;
+        let mut pkt_max_late_sf = 0u16;
         let prim = parsed.primary_payload;
         for sub_idx in 0..(parsed.header.subframe_count as u16) {
             if cursor + 2 > prim.len() {
@@ -2035,10 +2040,16 @@ pub(crate) fn ingest_arrived_packets(
             let s = base_seq.wrapping_add(sub_idx);
             let delta_play = s.wrapping_sub(rx.next_play_seq) as i16;
             if delta_play < 0 {
+                rx.loss_window.record_late_drop(1);
                 counters.late_dropped_subframes += 1;
                 let late_ms = (-delta_play) as f64 * 2.5;
                 if late_ms > counters.late_arrival_max_ms {
                     counters.late_arrival_max_ms = late_ms;
+                }
+                if let Some(late_sf) =
+                    rx.late_drop_tracker.consume_missed_late_arrival(s, rx.next_play_seq)
+                {
+                    pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
                 }
                 cursor += sub_len;
                 continue;
@@ -2083,6 +2094,28 @@ pub(crate) fn ingest_arrived_packets(
                 }
             }
             cursor += sub_len;
+        }
+
+        let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
+        if late_lift > 0.0 {
+            rx.late_drop_tracker
+                .credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
+            let late_ceiling = effective_link_ceiling(
+                usb_link,
+                bt_active,
+                rx.last_pkt_subframe_count,
+                now,
+                &mut rx.scan_shield_until,
+                &mut rx.scan_shield_subframes,
+                hal_burst_sf,
+                hal_margin_sf,
+            )
+            .max(rx.initial_wifi_floor);
+            rx.adaptive_wifi_subframes =
+                (rx.adaptive_wifi_subframes + late_lift).min(late_ceiling);
+            rx.cushion_hold_until = rx
+                .cushion_hold_until
+                .max(now + adaptive_hold_duration(usb_link, 4_000));
         }
 
         if parsed.header.mode == CodecMode::OpusRld {
@@ -2201,6 +2234,7 @@ pub(crate) fn ingest_arrived_packets(
                     rx.scan_shield_until = None;
                     rx.scan_shield_subframes = 0.0;
                     rx.adaptive_wifi_subframes = relock_cushion;
+                    rx.late_drop_tracker.reset();
                     rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 2_000);
                     rx.medium_blackout_relock_until = None;
                     rx.medium_blackout_relock_cooldown_until =
@@ -2268,6 +2302,7 @@ pub(crate) fn ingest_arrived_packets(
                     rx.consecutive_empty_ticks = 0;
                     rx.medium_blackout_relock_until = None;
                     rx.pre_blackout_scan_shield_active = false;
+                    rx.late_drop_tracker.reset();
                     rx.last_plc_emit_ms = None;
                     rx.resampler.reset_clock_window();
                 }
@@ -2428,7 +2463,11 @@ pub(crate) fn refill_rx_fifo(
             in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes);
         let opus_slot_idx = (rx.next_play_seq as usize) & (RING_SLOTS - 1);
         let has_opus_slot = rx.opus_ring[opus_slot_idx].seq == Some(rx.next_play_seq);
-        let has_primary_slot = rx.sequencer.has_primary(rx.next_play_seq) || has_opus_slot;
+        let hold_opus_red = has_opus_slot
+            && rx.opus_ring[opus_slot_idx].from_red
+            && rx.owd_tracker.last_owd_gradient_ms_x10() <= 20;
+        let has_primary_slot =
+            rx.sequencer.has_primary(rx.next_play_seq) || (has_opus_slot && !hold_opus_red);
         let slot_missing = rx.sequencer.is_slot_missing(rx.next_play_seq) && !has_opus_slot;
         let live_edge_miss = slot_missing && missing_delta < 0;
         let plc_pace_ok = rx
@@ -2524,16 +2563,34 @@ pub(crate) fn refill_rx_fifo(
                 rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe)
             }
         } else {
-            let st = rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe);
-            if st != STATUS_EMPTY {
+            let fifo_sf_now =
+                rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples());
+            let plc_probe_seq = rx.next_play_seq.wrapping_add(128);
+            let expand_hold = !usb_link
+                && !has_primary_slot
+                && !slot_missing
+                && missing_delta < in_flight_wait
+                && rx.sequencer.is_slot_missing(plc_probe_seq)
+                && rx
+                    .late_drop_tracker
+                    .take_expand_step(fifo_sf_now, rx.adaptive_wifi_subframes);
+            if expand_hold {
+                rx.sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
                 rx.opus_decoder = None;
+                u32::MAX
+            } else {
+                let st = rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe);
+                if st != STATUS_EMPTY {
+                    rx.opus_decoder = None;
+                }
+                st
             }
-            st
         };
 
         let mut was_live_edge = false;
         match status {
             STATUS_PRIMARY_LOSSLESS | STATUS_HEALED_BY_FEC => {
+                let played_seq = rx.next_play_seq;
                 if rx.consecutive_empty_ticks > 0 {
                     rx.resampler.reset_clock_window();
                 }
@@ -2542,6 +2599,11 @@ pub(crate) fn refill_rx_fifo(
                 rx.pre_blackout_scan_shield_active = false;
                 rx.last_plc_emit_ms = None;
                 let healed = status == STATUS_HEALED_BY_FEC || played_from_red;
+                if healed {
+                    rx.late_drop_tracker.record_played_concealed(played_seq);
+                } else {
+                    rx.late_drop_tracker.record_played_primary(played_seq);
+                }
                 if healed {
                     rx.loss_window.record_fec();
                     rx.consecutive_fec_heals = rx.consecutive_fec_heals.saturating_add(1);
@@ -2576,6 +2638,7 @@ pub(crate) fn refill_rx_fifo(
             STATUS_EMPTY => {
                 if should_advance_client_playhead(STATUS_EMPTY, rx.latest_rx_seq, rx.next_play_seq)
                 {
+                    rx.late_drop_tracker.record_played_concealed(rx.next_play_seq);
                     rx.next_play_seq = rx.next_play_seq.wrapping_add(1);
                 } else {
                     was_live_edge = true;
@@ -2679,6 +2742,9 @@ pub(crate) fn refill_rx_fifo(
                     rx.shadow_phase = 0.0;
                     break;
                 }
+            }
+            u32::MAX => {
+                rx.last_plc_emit_ms = Some(t_ms);
             }
             _ => {}
         }
