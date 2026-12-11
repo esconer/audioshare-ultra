@@ -12,14 +12,15 @@ use audioshare_client_engine::sim_internals::{
     effective_link_ceiling, fifo_target_subframes, hal_burst_margin_for_link,
     heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
     is_link_jittering, is_usb_link, needs_stream_resync, plc_emergency_watermark_samples,
-    primary_is_opus, reset_on_plc_burst_resync, resync_ahead_subframes, resync_behind_subframes,
-    medium_blackout_relock_cushion, should_advance_client_playhead, should_hold_missing_slot,
-    should_jump_live_edge_blackout, should_relock_medium_blackout, spike_cushion_subframes,
-    trim_post_stall_backlog_with_hal, update_pkt_subframe_count, update_scan_shield,
-    wifi_floor_for_packet, ClientTelemetry, ClockAnchorSample, ClockSetpointAnchor, LossWindow,
-    OpusRingSlot, OpusStreamDecoder, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
-    MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS, MEDIUM_BLACKOUT_RELOCK_WINDOW,
-    PLC_EMERGENCY_WATERMARK_SUBFRAMES,
+    opus_post_plc_rail_blowup, primary_is_opus, reset_on_plc_burst_resync,
+    resync_ahead_subframes, resync_behind_subframes,
+    medium_blackout_relock_cushion, should_advance_client_playhead,
+    should_arm_medium_blackout_relock, should_hold_missing_slot, should_jump_live_edge_blackout,
+    should_relock_medium_blackout, spike_cushion_subframes, trim_post_stall_backlog_with_hal,
+    update_pkt_subframe_count, update_scan_shield, wifi_floor_for_packet, ClientTelemetry,
+    ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
+    ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
+    MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
@@ -1607,9 +1608,12 @@ pub(crate) struct ClientRxState {
     scan_shield_until: Option<Instant>,
     scan_shield_subframes: f32,
     medium_blackout_relock_until: Option<Instant>,
+    medium_blackout_relock_cooldown_until: Option<Instant>,
+    pre_blackout_scan_shield_active: bool,
     cushion_hold_until: Instant,
     prev_clock_target_subframes: usize,
     last_rx_packet_ms: Option<f64>,
+    last_audio_rx_instant: Option<Instant>,
     clock_anchor: ClockSetpointAnchor,
     backwards_resync_candidate: Option<(u16, u16)>,
     stream_initialized: bool,
@@ -1661,9 +1665,12 @@ impl ClientRxState {
             scan_shield_until: None,
             scan_shield_subframes: 0.0,
             medium_blackout_relock_until: None,
+            medium_blackout_relock_cooldown_until: None,
+            pre_blackout_scan_shield_active: false,
             cushion_hold_until: t0,
             prev_clock_target_subframes: fifo_target_subframes(floor),
             last_rx_packet_ms: None,
+            last_audio_rx_instant: None,
             clock_anchor: ClockSetpointAnchor::default(),
             backwards_resync_candidate: None,
             stream_initialized: false,
@@ -1793,6 +1800,7 @@ pub(crate) fn ingest_arrived_packets(
     let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
     let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
     let pre_batch_latest = rx.latest_rx_seq;
+    let pre_batch_audio_rx_instant = rx.last_audio_rx_instant;
 
     for raw in arrived.iter_mut() {
         let Ok(parsed) = ParsedPacket::parse_and_decrypt(raw, key) else {
@@ -1825,6 +1833,10 @@ pub(crate) fn ingest_arrived_packets(
                 rx.clock_anchor.reset();
                 rx.shadow_phase = 0.0;
                 rx.consecutive_empty_ticks = 0;
+                rx.medium_blackout_relock_until = None;
+                rx.medium_blackout_relock_cooldown_until = None;
+                rx.pre_blackout_scan_shield_active = false;
+                rx.last_audio_rx_instant = None;
                 rx.last_plc_emit_ms = None;
                 rx.prev_rx_us = None;
                 rx.owd_tracker.reset();
@@ -1951,6 +1963,8 @@ pub(crate) fn ingest_arrived_packets(
                 rx.shadow_phase = 0.0;
                 rx.consecutive_empty_ticks = 0;
                 rx.medium_blackout_relock_until = None;
+                rx.pre_blackout_scan_shield_active = false;
+                rx.last_audio_rx_instant = None;
                 rx.last_plc_emit_ms = None;
                 rx.backwards_resync_candidate = None;
             }
@@ -1965,6 +1979,7 @@ pub(crate) fn ingest_arrived_packets(
         let rx_now_us = ((t_ms * 1000.0) as u32).wrapping_add(rx.rx_ts_offset_us);
         let tx_now_us = parsed.header.tx_timestamp_us;
         rx.last_rx_packet_ms = Some(t_ms);
+        rx.last_audio_rx_instant = Some(now);
         if let Some(prx) = rx.prev_rx_us {
             let rx_d = rx_now_us.wrapping_sub(prx) as i32;
             let tx_d = tx_now_us.wrapping_sub(rx.prev_tx_us) as i32;
@@ -2139,9 +2154,17 @@ pub(crate) fn ingest_arrived_packets(
             let ahead = resync_ahead_subframes(fifo_now_sf);
             let d_min = summary.min_seq.wrapping_sub(rx.next_play_seq) as i16;
             let d_max = summary.max_end_seq.wrapping_sub(rx.next_play_seq) as i16;
+            let pre_batch_rx_silence = pre_batch_audio_rx_instant
+                .map_or(Duration::ZERO, |rx_at| now.saturating_duration_since(rx_at));
+            let relock_cooldown_active = rx
+                .medium_blackout_relock_cooldown_until
+                .is_some_and(|u| now < u);
             let medium_relock = should_relock_medium_blackout(
                 pre_empty,
+                pre_batch_rx_silence,
                 relock_window_active,
+                rx.pre_blackout_scan_shield_active,
+                relock_cooldown_active,
                 d_max,
                 relock_target_sf,
                 ahead,
@@ -2162,6 +2185,9 @@ pub(crate) fn ingest_arrived_packets(
                     rx.adaptive_wifi_subframes = relock_cushion;
                     rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 2_000);
                     rx.medium_blackout_relock_until = None;
+                    rx.medium_blackout_relock_cooldown_until =
+                        Some(now + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
+                    rx.pre_blackout_scan_shield_active = false;
                 } else if !usb_link {
                     let stall_span = pre_empty.max(d_max.max(0) as u16);
                     if try_arm_scan_shield(bt_active, stall_span, t_ms, now, rx, events) {
@@ -2223,6 +2249,7 @@ pub(crate) fn ingest_arrived_packets(
                     rx.sequencer.arm_declick();
                     rx.consecutive_empty_ticks = 0;
                     rx.medium_blackout_relock_until = None;
+                    rx.pre_blackout_scan_shield_active = false;
                     rx.last_plc_emit_ms = None;
                     rx.resampler.reset_clock_window();
                 }
@@ -2428,13 +2455,33 @@ pub(crate) fn refill_rx_fifo(
             if rx.opus_decoder.is_none() {
                 rx.opus_decoder = OpusStreamDecoder::new();
             }
-            let decoded_ok = rx
+            let mut decoded_ok = rx
                 .opus_decoder
                 .as_mut()
                 .map(|d| {
                     d.decode_subframe_at_seq(rx.next_play_seq, &slot.data[..len], &mut raw_subframe)
                 })
                 .unwrap_or(false);
+            if decoded_ok
+                && rx.consecutive_empty_ticks > 0
+                && opus_post_plc_rail_blowup(&raw_subframe)
+            {
+                if let Some(d) = rx.opus_decoder.as_mut() {
+                    let _ = d.reset();
+                    decoded_ok = d.decode_subframe_at_seq(
+                        rx.next_play_seq,
+                        &slot.data[..len],
+                        &mut raw_subframe,
+                    );
+                    if decoded_ok && opus_post_plc_rail_blowup(&raw_subframe) {
+                        let _ = d.reset();
+                        decoded_ok = false;
+                    }
+                    if decoded_ok {
+                        rx.sequencer.arm_declick();
+                    }
+                }
+            }
             if decoded_ok {
                 played_from_red = from_red;
                 rx.sequencer.finalize_external_frame(&mut raw_subframe, false);
@@ -2474,6 +2521,7 @@ pub(crate) fn refill_rx_fifo(
                 }
                 rx.next_play_seq = rx.next_play_seq.wrapping_add(1);
                 rx.consecutive_empty_ticks = 0;
+                rx.pre_blackout_scan_shield_active = false;
                 rx.last_plc_emit_ms = None;
                 let healed = status == STATUS_HEALED_BY_FEC || played_from_red;
                 if healed {
@@ -2520,7 +2568,22 @@ pub(crate) fn refill_rx_fifo(
                 rx.last_plc_emit_ms = if was_live_edge { Some(t_ms) } else { None };
                 rx.loss_window.record_fec();
                 rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 4_000);
-                if rx.consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS {
+                if rx.consecutive_empty_ticks == 1 {
+                    rx.pre_blackout_scan_shield_active =
+                        rx.scan_shield_until.is_some_and(|u| now < u);
+                }
+                let rx_silence = rx
+                    .last_audio_rx_instant
+                    .map_or(Duration::ZERO, |rx_at| now.saturating_duration_since(rx_at));
+                let relock_cooldown_active = rx
+                    .medium_blackout_relock_cooldown_until
+                    .is_some_and(|u| now < u);
+                if should_arm_medium_blackout_relock(
+                    rx.consecutive_empty_ticks,
+                    rx_silence,
+                    rx.pre_blackout_scan_shield_active,
+                    relock_cooldown_active,
+                ) {
                     rx.medium_blackout_relock_until = Some(now + MEDIUM_BLACKOUT_RELOCK_WINDOW);
                 }
                 let shield_armed = if usb_link {
@@ -2589,6 +2652,9 @@ pub(crate) fn refill_rx_fifo(
                     rx.stream_initialized = false;
                     rx.prebuffer_ready = false;
                     rx.consecutive_empty_ticks = 0;
+                    rx.medium_blackout_relock_until = None;
+                    rx.pre_blackout_scan_shield_active = false;
+                    rx.last_audio_rx_instant = None;
                     rx.last_plc_emit_ms = None;
                     rx.last_played_codec_mode = None;
                     rx.fifo_ts.clear();

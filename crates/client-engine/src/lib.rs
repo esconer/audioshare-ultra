@@ -1161,9 +1161,18 @@ fn should_jump_live_edge_blackout(
 /// window) that classify an outage as a medium Wi-Fi roaming blackout rather
 /// than a brief jitter stall.
 const MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS: u16 = 80;
+/// Minimum wall-clock RX packet silence required to classify a blackout as a
+/// genuine isolated AP roam (zero audio packets arriving), distinguishing it
+/// from sustained extreme Wi-Fi loss where late/bursty packets keep trickling
+/// in while the playhead starves.
+const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = Duration::from_millis(280);
 /// Short post-blackout window so a fresh live-edge clump arriving right after
 /// a stale AP flush burst can still snap cleanly to the live edge.
 const MEDIUM_BLACKOUT_RELOCK_WINDOW: Duration = Duration::from_millis(250);
+/// Minimum cooldown after a medium-blackout relock before another relock may
+/// arm, preventing repeated cushion collapses during sustained storms or
+/// periodic OS Wi-Fi scans.
+const MEDIUM_BLACKOUT_RELOCK_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Modest post-roam cushion target (subframes) restored when a medium blackout
 /// re-locks to the fresh live edge, clearing 275 ms scan-shield inflation.
@@ -1176,20 +1185,47 @@ fn medium_blackout_relock_cushion(
     (initial_wifi_floor + 4.0).max(hal_burst_sf + hal_margin_sf)
 }
 
-/// Returns `true` when recovering from a medium (`>= 200 ms`, already silent)
-/// Wi-Fi roaming blackout and a fresh arrival clump sits substantially ahead
-/// of the post-roam target cushion. Bypasses `scan_shield` suppression so the
-/// playhead re-locks cleanly to live instead of staying pinned ~290 ms behind.
+/// Returns `true` when an empty-tick stall qualifies as a genuine isolated AP
+/// roam blackout (both `>= 200 ms` playhead starvation and `>= 280 ms` total
+/// RX packet silence, not already inside an active storm `scan_shield`, and
+/// outside the post-relock cooldown).
+#[inline]
+fn should_arm_medium_blackout_relock(
+    consecutive_empty_ticks: u16,
+    rx_silence: Duration,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
+) -> bool {
+    !pre_blackout_scan_shield_active
+        && !relock_cooldown_active
+        && consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE
+}
+
+/// Returns `true` when recovering from a genuine isolated medium Wi-Fi roaming
+/// blackout (`>= 200 ms` empty ticks AND `>= 280 ms` total RX silence, with no
+/// pre-existing storm `scan_shield` and outside the post-relock cooldown) and
+/// a fresh arrival clump sits substantially ahead of the post-roam target
+/// cushion. Bypasses the roam-induced `scan_shield` so the playhead re-locks
+/// cleanly to live instead of staying pinned ~290 ms behind.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn should_relock_medium_blackout(
     pre_batch_empty_ticks: u16,
+    pre_batch_rx_silence: Duration,
     relock_window_active: bool,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
     seq_delta_max: i16,
     relock_target_subframes: i16,
     resync_ahead: i16,
 ) -> bool {
-    let blackout_armed =
-        pre_batch_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS || relock_window_active;
+    if pre_blackout_scan_shield_active || relock_cooldown_active {
+        return false;
+    }
+    let blackout_armed = (pre_batch_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && pre_batch_rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE)
+        || relock_window_active;
     blackout_armed
         && seq_delta_max > relock_target_subframes.saturating_add(8)
         && seq_delta_max <= resync_ahead
@@ -1364,6 +1400,24 @@ fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMP
         return true;
     }
     false
+}
+
+/// Detects a CELT inter-frame band-energy (`oldBandE`) runaway right after
+/// consecutive PLC frames (where a channel hard-rails at `>= 0.999` across
+/// `>= 4` samples in a single 2.5 ms subframe).
+#[inline]
+fn opus_post_plc_rail_blowup(subframe: &[f32]) -> bool {
+    let mut clipped_l = 0usize;
+    let mut clipped_r = 0usize;
+    for pair in subframe.as_chunks::<2>().0 {
+        if pair[0].abs() >= 0.999 {
+            clipped_l += 1;
+        }
+        if pair[1].abs() >= 0.999 {
+            clipped_r += 1;
+        }
+    }
+    clipped_l >= 4 || clipped_r >= 4
 }
 
 /// True when a compressed packet's primary payload is Opus RLD.
@@ -1762,7 +1816,9 @@ pub mod sim_internals {
 
     pub const MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS: u16 =
         super::MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS;
+    pub const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = super::MEDIUM_BLACKOUT_MIN_RX_SILENCE;
     pub const MEDIUM_BLACKOUT_RELOCK_WINDOW: Duration = super::MEDIUM_BLACKOUT_RELOCK_WINDOW;
+    pub const MEDIUM_BLACKOUT_RELOCK_COOLDOWN: Duration = super::MEDIUM_BLACKOUT_RELOCK_COOLDOWN;
 
     pub fn medium_blackout_relock_cushion(
         initial_wifi_floor: f32,
@@ -1772,16 +1828,37 @@ pub mod sim_internals {
         super::medium_blackout_relock_cushion(initial_wifi_floor, hal_burst_sf, hal_margin_sf)
     }
 
+    pub fn should_arm_medium_blackout_relock(
+        consecutive_empty_ticks: u16,
+        rx_silence: Duration,
+        pre_blackout_scan_shield_active: bool,
+        relock_cooldown_active: bool,
+    ) -> bool {
+        super::should_arm_medium_blackout_relock(
+            consecutive_empty_ticks,
+            rx_silence,
+            pre_blackout_scan_shield_active,
+            relock_cooldown_active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn should_relock_medium_blackout(
         pre_batch_empty_ticks: u16,
+        pre_batch_rx_silence: Duration,
         relock_window_active: bool,
+        pre_blackout_scan_shield_active: bool,
+        relock_cooldown_active: bool,
         seq_delta_max: i16,
         relock_target_subframes: i16,
         resync_ahead: i16,
     ) -> bool {
         super::should_relock_medium_blackout(
             pre_batch_empty_ticks,
+            pre_batch_rx_silence,
             relock_window_active,
+            pre_blackout_scan_shield_active,
+            relock_cooldown_active,
             seq_delta_max,
             relock_target_subframes,
             resync_ahead,
@@ -1904,6 +1981,10 @@ pub mod sim_internals {
     }
 
     #[inline]
+    pub fn opus_post_plc_rail_blowup(subframe: &[f32]) -> bool {
+        super::opus_post_plc_rail_blowup(subframe)
+    }
+
     pub fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
         super::primary_is_opus(mode, primary_payload)
     }
@@ -3359,7 +3440,7 @@ impl ClientEngine {
         }
 
         // Only send the bare unauthenticated HELLO when no PIN is active. With
-        // a PIN, the RX loop immediately sends a signed ASULCTR2 feedback
+        // a PIN, the RX loop immediately sends a signed ASULCTR3 feedback
         // packet on its first pass (last_gaming_lock_state = None), so a bare
         // HELLO would be rejected by the host and bump `rejected_handshakes`
         // on every legitimate encrypted connection.
@@ -3816,6 +3897,8 @@ impl ClientEngine {
         let mut scan_shield_until: Option<Instant> = None;
         let mut scan_shield_subframes: f32 = 0.0;
         let mut medium_blackout_relock_until: Option<Instant> = None;
+        let mut medium_blackout_relock_cooldown_until: Option<Instant> = None;
+        let mut pre_blackout_scan_shield_active = false;
         let mut smoothed_host_vol: f32 = 1.0;
         let mut last_aligned_target_subframes: usize = fifo_target_subframes(initial_wifi_floor);
         let mut prev_clock_target_subframes: usize = last_aligned_target_subframes;
@@ -4414,6 +4497,7 @@ impl ClientEngine {
             let mut audio_packets_drained = 0u8;
             let pre_batch_empty_ticks = consecutive_empty_ticks;
             let pre_batch_latest_rx_seq = latest_rx_seq;
+            let pre_batch_audio_rx_instant = last_audio_rx_instant;
             let mut batch_packets = 0usize;
             let mut batch_was_dtx = false;
             let mut batch_min_seq: u16 = 0;
@@ -4506,6 +4590,8 @@ impl ClientEngine {
                             scan_shield_until = None;
                             scan_shield_subframes = 0.0;
                             medium_blackout_relock_until = None;
+                            medium_blackout_relock_cooldown_until = None;
+                            pre_blackout_scan_shield_active = false;
                             prebuffer_ready = false;
                             telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
                             last_observed_ring_underruns = current_ring_underruns!();
@@ -4649,6 +4735,8 @@ impl ClientEngine {
                             telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
                             last_plc_emit = None;
                             consecutive_empty_ticks = 0;
+                            medium_blackout_relock_until = None;
+                            pre_blackout_scan_shield_active = false;
                             backwards_resync_candidate = None;
                             consecutive_fec_heals = 0;
                             owd_tracker.reset();
@@ -5093,9 +5181,18 @@ impl ClientEngine {
                     let resync_ahead = resync_ahead_subframes(fifo_now_subframes);
                     let seq_delta_min = batch_min_seq.wrapping_sub(next_play_seq) as i16;
                     let seq_delta_max = batch_max_end_seq.wrapping_sub(next_play_seq) as i16;
+                    let pre_batch_rx_silence = pre_batch_audio_rx_instant
+                        .map_or(Duration::ZERO, |rx_at| {
+                            now_jump.saturating_duration_since(rx_at)
+                        });
+                    let relock_cooldown_active =
+                        medium_blackout_relock_cooldown_until.is_some_and(|until| now_jump < until);
                     let medium_relock = should_relock_medium_blackout(
                         pre_batch_empty_ticks,
+                        pre_batch_rx_silence,
                         relock_window_active,
+                        pre_blackout_scan_shield_active,
+                        relock_cooldown_active,
                         seq_delta_max,
                         relock_target_sf,
                         resync_ahead,
@@ -5116,6 +5213,9 @@ impl ClientEngine {
                             adaptive_wifi_subframes = relock_cushion;
                             cushion_hold_until = now_jump + adaptive_hold_duration(usb_link, 2_000);
                             medium_blackout_relock_until = None;
+                            medium_blackout_relock_cooldown_until =
+                                Some(now_jump + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
+                            pre_blackout_scan_shield_active = false;
                         } else if !usb_link {
                             let bt_now =
                                 telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
@@ -5178,6 +5278,7 @@ impl ClientEngine {
                             next_play_seq = target;
                             sequencer.arm_declick();
                             consecutive_empty_ticks = 0;
+                            pre_blackout_scan_shield_active = false;
                             last_plc_emit = None;
                             resampler.reset_clock_window();
                         }
@@ -5557,7 +5658,7 @@ impl ClientEngine {
                     if opus_decoder.is_none() {
                         opus_decoder = OpusStreamDecoder::new();
                     }
-                    let decoded_ok = opus_decoder
+                    let mut decoded_ok = opus_decoder
                         .as_mut()
                         .map(|d| {
                             decode_opus_ring_slot(
@@ -5570,6 +5671,34 @@ impl ClientEngine {
                             )
                         })
                         .unwrap_or(false);
+                    if decoded_ok
+                        && consecutive_empty_ticks > 0
+                        && opus_post_plc_rail_blowup(&raw_subframe)
+                    {
+                        if let Some(d) = opus_decoder.as_mut() {
+                            let _ = d.reset();
+                            opus_tail.clear();
+                            decoded_ok = decode_opus_ring_slot(
+                                d,
+                                next_play_seq,
+                                &slot.data[..len],
+                                from_red,
+                                &mut opus_tail,
+                                &mut raw_subframe,
+                            );
+                            if decoded_ok && opus_post_plc_rail_blowup(&raw_subframe) {
+                                // Inter-frame delta energy still rails on a fresh decoder;
+                                // reset again so poisoned oldBandE does not cascade into
+                                // subsequent frames, and conceal this 2.5 ms slot smoothly.
+                                let _ = d.reset();
+                                opus_tail.clear();
+                                decoded_ok = false;
+                            }
+                            if decoded_ok {
+                                sequencer.arm_declick();
+                            }
+                        }
+                    }
                     if decoded_ok {
                         played_from_red = from_red;
                         sequencer.finalize_external_frame(&mut raw_subframe, false);
@@ -5618,6 +5747,7 @@ impl ClientEngine {
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
                         consecutive_empty_ticks = 0;
+                        pre_blackout_scan_shield_active = false;
                         last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
                             Some(Instant::now())
                         } else {
@@ -5658,6 +5788,7 @@ impl ClientEngine {
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
                         consecutive_empty_ticks = 0;
+                        pre_blackout_scan_shield_active = false;
                         last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
                             Some(Instant::now())
                         } else {
@@ -5711,7 +5842,22 @@ impl ClientEngine {
                             && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                         let now_empty = Instant::now();
                         cushion_hold_until = now_empty + adaptive_hold_duration(usb_link, 4_000);
-                        if consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS {
+                        if consecutive_empty_ticks == 1 {
+                            pre_blackout_scan_shield_active =
+                                scan_shield_until.is_some_and(|until| now_empty < until);
+                        }
+                        let rx_silence = last_audio_rx_instant
+                            .map_or(Duration::ZERO, |rx_at| {
+                                now_empty.saturating_duration_since(rx_at)
+                            });
+                        let relock_cooldown_active = medium_blackout_relock_cooldown_until
+                            .is_some_and(|until| now_empty < until);
+                        if should_arm_medium_blackout_relock(
+                            consecutive_empty_ticks,
+                            rx_silence,
+                            pre_blackout_scan_shield_active,
+                            relock_cooldown_active,
+                        ) {
                             medium_blackout_relock_until =
                                 Some(now_empty + MEDIUM_BLACKOUT_RELOCK_WINDOW);
                         }
@@ -5778,6 +5924,7 @@ impl ClientEngine {
                             last_played_codec_mode = None;
                             consecutive_empty_ticks = 0;
                             medium_blackout_relock_until = None;
+                            pre_blackout_scan_shield_active = false;
                             trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,
@@ -9375,19 +9522,169 @@ mod tests {
 
     #[test]
     fn test_medium_blackout_relock_and_bt_coex_floor() {
-        // Medium blackout (>= 80 empty ticks / 200 ms) re-locks even when scan_shield
-        // would have blocked the standard short-blackout jump.
-        assert!(should_relock_medium_blackout(80, false, 128, 12, 180));
-        // Also fires during the 250 ms post-blackout window after a stale burst.
-        assert!(should_relock_medium_blackout(0, true, 128, 12, 180));
-        // Suppressed below 80 ticks without active window, or when backlog is small.
-        assert!(!should_relock_medium_blackout(79, false, 128, 12, 180));
-        assert!(!should_relock_medium_blackout(80, false, 20, 12, 180));
-        assert!(!should_relock_medium_blackout(80, false, 181, 12, 180));
+        let roam_silence = Duration::from_millis(320);
+        // True isolated roam blackout (>= 80 empty ticks AND >= 280 ms total RX silence)
+        // arms and re-locks even after roam-induced scan_shield inflated.
+        assert!(should_arm_medium_blackout_relock(
+            80,
+            roam_silence,
+            false,
+            false
+        ));
+        assert!(should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        // Also fires during the 250 ms post-blackout window after a stale AP flush burst.
+        assert!(should_relock_medium_blackout(
+            0,
+            Duration::from_millis(10),
+            true,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        // Suppressed below 80 ticks without active window, or when backlog is small / above resync_ahead.
+        assert!(!should_relock_medium_blackout(
+            79,
+            roam_silence,
+            false,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        assert!(!should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            20,
+            12,
+            180
+        ));
+        assert!(!should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            181,
+            12,
+            180
+        ));
 
         // BT coex floor lifts to 12.0 sf (30 ms) only when BT is active; non-BT unchanged.
         assert_eq!(bt_coex_floor_for_link(6.0, true), 12.0);
         assert_eq!(bt_coex_floor_for_link(6.0, false), 6.0);
+    }
+
+    #[test]
+    fn test_opus_post_plc_rail_blowup_detector() {
+        let mut clean = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for pair in clean.as_chunks_mut::<2>().0 {
+            pair[0] = 0.985;
+            pair[1] = -0.985;
+        }
+        assert!(!opus_post_plc_rail_blowup(&clean));
+
+        // Brief 3-sample peak stays below the 4-sample hard-rail threshold.
+        for i in 0..3 {
+            clean[i * 2 + 1] = 1.0;
+        }
+        assert!(!opus_post_plc_rail_blowup(&clean));
+
+        // Sustained >= 4 full-scale rail samples on either channel triggers blowup detection.
+        clean[3 * 2 + 1] = -1.0;
+        assert!(opus_post_plc_rail_blowup(&clean));
+    }
+
+    #[test]
+    fn test_medium_blackout_relock_blocks_mid_storm_extreme_loss_allows_isolated_roam() {
+        // Mid-storm 28% Wi-Fi loss: playhead starves >= 80 empty ticks while late/bursty
+        // packets keep trickling in (RX silence < 280 ms) -> must NOT arm or relock.
+        let trickle_silence = Duration::from_millis(140);
+        assert!(!should_arm_medium_blackout_relock(
+            96,
+            trickle_silence,
+            false,
+            false
+        ));
+        assert!(!should_relock_medium_blackout(
+            96,
+            trickle_silence,
+            false,
+            false,
+            false,
+            120,
+            12,
+            180
+        ));
+
+        // Mid-storm with pre-existing scan_shield already active before the stall:
+        // even a >= 300 ms silence gap must NOT collapse scan_shield or relock.
+        let deep_silence = Duration::from_millis(360);
+        assert!(!should_arm_medium_blackout_relock(
+            120,
+            deep_silence,
+            true,
+            false
+        ));
+        assert!(!should_relock_medium_blackout(
+            120,
+            deep_silence,
+            true,
+            true,
+            false,
+            128,
+            12,
+            180
+        ));
+
+        // Post-relock cooldown blocks repeated mid-storm relocks.
+        assert!(!should_arm_medium_blackout_relock(
+            120,
+            deep_silence,
+            false,
+            true
+        ));
+        assert!(!should_relock_medium_blackout(
+            120,
+            deep_silence,
+            true,
+            false,
+            true,
+            128,
+            12,
+            180
+        ));
+
+        // Genuine isolated 300-420 ms AP roam blackout (zero RX packets, no pre-blackout
+        // scan_shield, outside cooldown) arms and relocks cleanly.
+        for roam_ms in [300u64, 420u64] {
+            let silence = Duration::from_millis(roam_ms);
+            assert!(should_arm_medium_blackout_relock(100, silence, false, false));
+            assert!(should_relock_medium_blackout(
+                100,
+                silence,
+                false,
+                false,
+                false,
+                128,
+                12,
+                180
+            ));
+        }
     }
     #[test]
     fn test_owd_tracker_wrap_safe_u32_rollover_and_jitter_p95() {
