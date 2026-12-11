@@ -39,8 +39,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Adjust
 import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
@@ -51,7 +51,7 @@ import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material.icons.rounded.SurroundSound
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -668,9 +669,22 @@ private fun SpaceRailTab(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
+    val tabShape = RoundedCornerShape(16.dp)
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .then(
+                if (selected) {
+                    Modifier.shadow(
+                        elevation = 8.dp,
+                        shape = tabShape,
+                        ambientColor = tokens.accentGlow,
+                        spotColor = tokens.accentGlow
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(tabShape)
             .background(if (selected) tokens.accent else Color.Transparent)
             .clickable { onClick() }
             .padding(vertical = 8.dp),
@@ -1144,7 +1158,7 @@ private fun MasterVolumeTransportCard(
             onValueChangeFinished = onPreampFinished,
             valueRange = -12f..24f,
             colors = SliderDefaults.colors(
-                thumbColor = tokens.textPrimary,
+                thumbColor = Color.White,
                 activeTrackColor = tokens.accent,
                 inactiveTrackColor = tokens.surface3
             )
@@ -1220,15 +1234,28 @@ private fun TransportIconButton(
     onClick: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
+    val btnShape = RoundedCornerShape(12.dp)
     Box(
         modifier = Modifier
             .size(width = if (primary) 44.dp else 38.dp, height = 38.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .then(
+                if (primary) {
+                    Modifier.shadow(
+                        elevation = 8.dp,
+                        shape = btnShape,
+                        ambientColor = tokens.accentGlow,
+                        spotColor = tokens.accentGlow
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(btnShape)
             .background(if (primary) tokens.accent else tokens.surface2)
             .border(
                 1.dp,
                 if (primary) tokens.accent else tokens.borderHair,
-                RoundedCornerShape(12.dp)
+                btnShape
             )
             .clickable { onClick() },
         contentAlignment = Alignment.Center
@@ -1865,14 +1892,14 @@ private fun QuickActionDock(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             DockActionItem(
-                icon = Icons.Rounded.SurroundSound,
+                icon = Icons.Rounded.Adjust,
                 label = "Room 3D",
                 tint = tokens.accent,
                 onClick = onOpenSpatial,
                 modifier = Modifier.weight(1f)
             )
             DockActionItem(
-                icon = Icons.Rounded.Equalizer,
+                icon = Icons.Rounded.Tune,
                 label = "Tune & EQ",
                 tint = tokens.accent2,
                 onClick = onOpenEq,

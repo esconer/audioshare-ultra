@@ -338,8 +338,8 @@ fun FlagshipCard(
             .background(
                 Brush.verticalGradient(
                     listOf(
-                        tokens.surface2.copy(alpha = 0.42f),
-                        tokens.surface1
+                        tokens.surface1,
+                        tokens.phoneBg.copy(alpha = 0.92f)
                     )
                 )
             )

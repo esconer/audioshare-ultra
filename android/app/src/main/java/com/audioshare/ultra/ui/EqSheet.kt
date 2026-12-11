@@ -504,7 +504,7 @@ private fun EqBandSliderRow(
             onValueChangeFinished = onValueChangeFinished,
             valueRange = range,
             colors = SliderDefaults.colors(
-                thumbColor = tokens.textPrimary,
+                thumbColor = Color.White,
                 activeTrackColor = tokens.accent,
                 inactiveTrackColor = tokens.surface3
             )

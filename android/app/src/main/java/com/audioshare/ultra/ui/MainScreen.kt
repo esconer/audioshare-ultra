@@ -689,6 +689,11 @@ private fun MainScreenContent(
         containerColor = tokens.phoneBg,
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
+        val topAuraColor = if (isLiveStage && activeSpace == 1) {
+            tokens.party.copy(alpha = 0.07f)
+        } else {
+            tokens.accent.copy(alpha = 0.08f)
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -697,7 +702,7 @@ private fun MainScreenContent(
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                tokens.accentGlow.copy(alpha = 0.24f),
+                                topAuraColor,
                                 Color.Transparent
                             ),
                             center = Offset(size.width * 0.5f, 0f),

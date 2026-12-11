@@ -182,10 +182,10 @@ fun SpatialStageSheet(
                         val cy = size.height * 0.5f
                         val minDim = minOf(size.width, size.height)
 
-                        // Concentric room sweet-spot rings
+                        // 3 crisp concentric radar rings
                         listOf(0.20f, 0.36f, 0.50f).forEach { frac ->
                             drawCircle(
-                                color = Color.White.copy(alpha = 0.07f),
+                                color = tokens.borderHair,
                                 radius = minDim * frac,
                                 center = Offset(cx, cy),
                                 style = Stroke(width = 1.dp.toPx())
@@ -199,15 +199,26 @@ fun SpatialStageSheet(
                             center = Offset(cx, cy)
                         )
 
-                        // Active speaker highlight ring
+                        // Double-ring emerald glow around active speaker node
                         val activeNode = SPATIAL_ROLE_NODES.firstOrNull { it.roleIdx == channelRole }
                             ?: SPATIAL_ROLE_NODES.first()
                         val activeCenter = Offset(activeNode.normX * size.width, activeNode.normY * size.height)
                         drawCircle(
+                            color = tokens.accentGlow.copy(alpha = 0.32f),
+                            radius = 28.dp.toPx(),
+                            center = activeCenter
+                        )
+                        drawCircle(
                             color = tokens.accent.copy(alpha = 0.38f),
-                            radius = 24.dp.toPx(),
+                            radius = 25.dp.toPx(),
                             center = activeCenter,
-                            style = Stroke(width = 2.dp.toPx())
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+                        drawCircle(
+                            color = tokens.accent.copy(alpha = 0.72f),
+                            radius = 21.dp.toPx(),
+                            center = activeCenter,
+                            style = Stroke(width = 1.5.dp.toPx())
                         )
 
                         val labelPaint = android.graphics.Paint().apply {
