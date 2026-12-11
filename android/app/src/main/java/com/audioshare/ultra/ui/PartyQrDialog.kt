@@ -118,8 +118,9 @@ fun PartyQrDialog(
         value = withContext(Dispatchers.Default) { uri?.let { renderQrBitmap(it) } }
     }
 
+    val tokens = LocalStudioTokens.current
     Dialog(onDismissRequest = onDismiss) {
-        StudioCard {
+        FlagshipCard(contentPadding = 18.dp, contentSpacing = 12.dp) {
             Text(
                 "Join Party via QR Code",
                 style = MaterialTheme.typography.titleMedium,
@@ -128,7 +129,7 @@ fun PartyQrDialog(
             Text(
                 "Friends can scan this from AudioShare Ultra even on routers that block discovery beacons.",
                 style = MaterialTheme.typography.bodySmall,
-                color = StudioColors.Muted
+                color = tokens.textSecondary
             )
             if (endpoints.size > 1) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -178,14 +179,14 @@ fun PartyQrDialog(
                     uri,
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.labelSmall,
-                    color = StudioColors.AccentSoft
+                    color = tokens.accent
                 )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                OutlinedButton(
+                FlagshipSecondaryButton(
                     onClick = {
                         uri?.let {
                             clipboard.setText(AnnotatedString(it))
@@ -196,7 +197,7 @@ fun PartyQrDialog(
                 ) {
                     Icon(Icons.Rounded.ContentCopy, null, Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Copy Link")
+                    Text("Copy Link", fontWeight = FontWeight.SemiBold)
                 }
                 TextButton(onClick = onDismiss) { Text("Done") }
             }

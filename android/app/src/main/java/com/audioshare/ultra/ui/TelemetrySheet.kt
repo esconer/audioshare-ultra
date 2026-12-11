@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,16 +24,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -90,20 +85,9 @@ fun TelemetrySheet(
         ((t.bufferedUs.toDouble() / t.targetFifoUs) * 100.0).coerceIn(0.0, 100.0)
     } else 0.0
 
-    ModalBottomSheet(
+    FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = tokens.surface1,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 8.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(tokens.borderStrong)
-            )
-        }
+        sheetState = sheetState
     ) {
         Column(
             modifier = Modifier
@@ -265,19 +249,14 @@ fun TelemetrySheet(
                             }
                         }
                     }
-                    Slider(
+                    StudioSlider(
                         value = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs).toFloat(),
                         onValueChange = { raw ->
                             val snapped = (raw / 5f).roundToInt() * 5
                             onBtOverrideChanged(AudioEngineService.sanitizeBtDelayOverrideMs(snapped))
                         },
                         onValueChangeFinished = onBtOverrideFinished,
-                        valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = tokens.textPrimary,
-                            activeTrackColor = tokens.accent,
-                            inactiveTrackColor = tokens.surface3
-                        )
+                        valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat()
                     )
                 }
 
@@ -321,21 +300,17 @@ fun TelemetrySheet(
                     CompactKpiTile("Auth Err", "${t.authErrors}", Modifier.weight(1f))
                 }
 
-                // Export Trace (.csv) + Copy / Share Diag
+                // Export Trace (.csv) + Copy / Share Diag — prototype primary + secondary surfaces
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(
+                    FlagshipPrimaryButton(
                         onClick = onExportTraceCsv,
                         modifier = Modifier
                             .weight(1f)
                             .height(44.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = tokens.accent,
-                            contentColor = tokens.onAccent
-                        )
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))
@@ -347,12 +322,12 @@ fun TelemetrySheet(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    OutlinedButton(
+                    FlagshipSecondaryButton(
                         onClick = onCopyDiagnostics,
                         modifier = Modifier
                             .weight(1f)
                             .height(44.dp),
-                        shape = RoundedCornerShape(14.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))

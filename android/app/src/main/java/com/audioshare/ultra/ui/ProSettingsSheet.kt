@@ -11,11 +11,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,10 +24,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -78,20 +73,9 @@ fun ProSettingsSheet(
     val bitrateChoices = if (stabilityMode) listOf(96, 160) else listOf(96, 160, 256, 320, 510)
     val effectiveBitrate = if (stabilityMode) compressedBitrateKbps.coerceIn(96, 160) else compressedBitrateKbps
 
-    ModalBottomSheet(
+    FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = tokens.surface1,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 8.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(tokens.borderStrong)
-            )
-        }
+        sheetState = sheetState
     ) {
         Column(
             modifier = Modifier
@@ -175,13 +159,9 @@ fun ProSettingsSheet(
                                 color = tokens.textSecondary
                             )
                         }
-                        Switch(
+                        StudioToggleSwitch(
                             checked = useMaterialYou,
-                            onCheckedChange = onToggleMaterialYou,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = tokens.onAccent,
-                                checkedTrackColor = tokens.accent
-                            )
+                            onCheckedChange = onToggleMaterialYou
                         )
                     }
 
@@ -226,7 +206,7 @@ fun ProSettingsSheet(
                                         .fillMaxWidth()
                                         .clickable { onSelectM3ColorSeed(MaterialYouSeed.KEY_SYSTEM) },
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (isSystem) tokens.accentSoft else tokens.surface3,
+                                    color = if (isSystem) tokens.accentSoft else tokens.unselectedPill,
                                     border = BorderStroke(
                                         1.dp,
                                         if (isSystem) tokens.accent.copy(alpha = 0.65f) else tokens.borderHair
@@ -339,7 +319,7 @@ fun ProSettingsSheet(
                                         .weight(1f)
                                         .clickable { onSelectBitrate(kbps, idx) },
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) tokens.accentSoft else tokens.surface3,
+                                    color = if (selected) tokens.accentSoft else tokens.unselectedPill,
                                     border = BorderStroke(
                                         1.dp,
                                         if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
@@ -475,7 +455,7 @@ private fun CodecModePill(
     Surface(
         modifier = modifier.clickable { onClick() },
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) tokens.accentSoft else tokens.surface3,
+        color = if (selected) tokens.accentSoft else tokens.unselectedPill,
         border = BorderStroke(
             1.dp,
             if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
@@ -528,13 +508,9 @@ private fun SafeguardToggleCard(
                     color = tokens.textSecondary
                 )
             }
-            Switch(
+            StudioToggleSwitch(
                 checked = checked,
-                onCheckedChange = onCheckedChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = tokens.onAccent,
-                    checkedTrackColor = tokens.accent
-                )
+                onCheckedChange = onCheckedChange
             )
         }
     }

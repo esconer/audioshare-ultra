@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,12 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -43,7 +37,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -109,20 +102,9 @@ fun EqSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var activeDragBand by remember { mutableIntStateOf(-1) }
 
-    ModalBottomSheet(
+    FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = tokens.surface1,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 8.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(tokens.borderStrong)
-            )
-        }
+        sheetState = sheetState
     ) {
         Column(
             modifier = Modifier
@@ -288,9 +270,7 @@ fun EqSheet(
 
                         drawPath(
                             path = fillPath,
-                            brush = Brush.verticalGradient(
-                                listOf(tokens.accent.copy(alpha = 0.28f), Color.Transparent)
-                            )
+                            color = tokens.accent.copy(alpha = 0.16f)
                         )
                         drawPath(
                             path = strokePath,
@@ -303,10 +283,10 @@ fun EqSheet(
                             val nx = EQ_NODE_X[i] * w
                             val ny = midY - (evalDb(EQ_NODE_X[i]) / 15f) * (h * 0.42f)
                             val dragging = activeDragBand == i
-                            val r = if (dragging) 9.dp.toPx() else 7.dp.toPx()
+                            val r = if (dragging) 8.dp.toPx() else 6.dp.toPx()
                             drawCircle(
                                 color = tokens.accentGlow,
-                                radius = r + 5.dp.toPx(),
+                                radius = r + 4.dp.toPx(),
                                 center = Offset(nx, ny)
                             )
                             drawCircle(
@@ -318,7 +298,7 @@ fun EqSheet(
                                 color = tokens.accent,
                                 radius = r,
                                 center = Offset(nx, ny),
-                                style = Stroke(width = 2.5.dp.toPx())
+                                style = Stroke(width = 2.dp.toPx())
                             )
                         }
                     }
@@ -475,7 +455,7 @@ private fun EqBandSliderRow(
     onValueChangeFinished: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    Column {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -498,16 +478,11 @@ private fun EqBandSliderRow(
                 }
             )
         }
-        Slider(
+        StudioSlider(
             value = valueDb,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
-            valueRange = range,
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = tokens.accent,
-                inactiveTrackColor = tokens.surface3
-            )
+            valueRange = range
         )
     }
 }
@@ -532,7 +507,7 @@ private fun CompactDspToggleCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 9.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -543,15 +518,13 @@ private fun CompactDspToggleCard(
                 color = tokens.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 6.dp)
             )
-            Switch(
+            StudioToggleSwitch(
                 checked = checked,
-                onCheckedChange = onCheckedChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = tokens.onAccent,
-                    checkedTrackColor = tokens.accent
-                )
+                onCheckedChange = onCheckedChange
             )
         }
     }

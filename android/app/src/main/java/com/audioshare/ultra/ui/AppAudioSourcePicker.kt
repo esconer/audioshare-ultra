@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -139,8 +140,13 @@ fun AppAudioSourcePickerDialog(
         }
     }
 
+    val tokens = LocalStudioTokens.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = tokens.surface1,
+        titleContentColor = tokens.textPrimary,
+        textContentColor = tokens.textSecondary,
+        shape = RoundedCornerShape(24.dp),
         title = {
             Text(
                 text = "Select Apps to Capture",
@@ -185,7 +191,7 @@ fun AppAudioSourcePickerDialog(
                         }
                     }
                 }
-                HorizontalDivider(color = Color(0xFF243047))
+                HorizontalDivider(color = tokens.borderHair)
                 if (loading) {
                     Text(
                         text = "Loading installed apps...",

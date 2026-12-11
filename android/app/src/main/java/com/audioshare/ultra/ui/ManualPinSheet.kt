@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,16 +23,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -66,20 +64,21 @@ fun ManualPinSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showPinPlain by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = tokens.surface2,
+        unfocusedContainerColor = tokens.surface2,
+        focusedBorderColor = tokens.accent,
+        unfocusedBorderColor = tokens.borderStrong,
+        focusedTextColor = tokens.textPrimary,
+        unfocusedTextColor = tokens.textPrimary,
+        cursorColor = tokens.accent,
+        focusedPlaceholderColor = tokens.textMuted,
+        unfocusedPlaceholderColor = tokens.textMuted
+    )
+
+    FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = tokens.surface1,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 8.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(tokens.borderStrong)
-            )
-        }
+        sheetState = sheetState
     ) {
         Column(
             modifier = Modifier
@@ -148,38 +147,57 @@ fun ManualPinSheet(
                     }
                 }
 
-                OutlinedTextField(
-                    value = hostAddress,
-                    onValueChange = onHostAddressChange,
-                    label = { Text("Host IP:Port (Wi-Fi or 127.0.0.1:65530)") },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        text = "Host IP:Port (Wi-Fi or 127.0.0.1:65530)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = hostAddress,
+                        onValueChange = onHostAddressChange,
+                        placeholder = { Text("192.168.1.42:65530", fontFamily = FontFamily.Monospace) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = fieldColors,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
-                OutlinedTextField(
-                    value = pinCode,
-                    onValueChange = onPinCodeChange,
-                    label = { Text("Host PIN (leave blank if unencrypted)") },
-                    singleLine = true,
-                    visualTransformation = if (showPinPlain) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPinPlain = !showPinPlain }) {
-                            Icon(
-                                imageVector = if (showPinPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showPinPlain) "Hide PIN" else "Show PIN"
-                            )
-                        }
-                    },
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        text = "Host PIN (leave blank if unencrypted)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = pinCode,
+                        onValueChange = onPinCodeChange,
+                        placeholder = { Text("Optional pairing PIN", fontFamily = FontFamily.Monospace) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = fieldColors,
+                        visualTransformation = if (showPinPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPinPlain = !showPinPlain }) {
+                                Icon(
+                                    imageVector = if (showPinPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showPinPlain) "Hide PIN" else "Show PIN",
+                                    tint = tokens.textSecondary
+                                )
+                            }
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedButton(
+                    FlagshipSecondaryButton(
                         onClick = {
                             onDismiss()
                             onScanQr()
@@ -187,23 +205,19 @@ fun ManualPinSheet(
                         modifier = Modifier
                             .weight(1f)
                             .height(46.dp),
-                        shape = RoundedCornerShape(14.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Scan QR", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Button(
+                    FlagshipPrimaryButton(
                         onClick = { onConnect(hostAddress.trim(), pinCode.trim()) },
                         enabled = hostAddress.isNotBlank(),
                         modifier = Modifier
                             .weight(1.2f)
                             .height(46.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = tokens.accent,
-                            contentColor = tokens.onAccent
-                        )
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Text("Save & Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }

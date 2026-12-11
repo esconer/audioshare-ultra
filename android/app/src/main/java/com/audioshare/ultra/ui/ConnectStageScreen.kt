@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -130,9 +131,7 @@ fun ConnectStageScreen(
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .clip(CircleShape)
-                        .background(tokens.surface1)
-                        .border(1.dp, tokens.borderHair, CircleShape)
+                        .flagshipSurface(shape = CircleShape, elevation = 4.dp)
                         .clickable { onOpenProSettings() },
                     contentAlignment = Alignment.Center
                 ) {
@@ -487,21 +486,17 @@ private fun HostsAndWolSection(
                     }
                 }
 
-                Button(
+                FlagshipPrimaryButton(
                     onClick = { onConnectDiscovered(host) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = tokens.accent,
-                        contentColor = tokens.onAccent
-                    )
+                        .height(44.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Text(
                         text = "1-Tap Stream Audio",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.ExtraBold
                     )
                 }
             }
@@ -523,31 +518,28 @@ private fun HostsAndWolSection(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
+                FlagshipPrimaryButton(
                     onClick = onConnectUsbDirect,
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = tokens.accent,
-                        contentColor = tokens.onAccent
-                    )
+                        .height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("USB Direct", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
-                OutlinedButton(
+                FlagshipSecondaryButton(
                     onClick = onConnectLastHost,
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(12.dp)
+                        .height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = "Last: ${lastHostAddress.substringBefore(":")}",
                         fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -705,20 +697,20 @@ private fun ConnectActionButtonsRow(
     onOpenManualPin: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
+    val btnShape = RoundedCornerShape(16.dp)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Surface(
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .clickable { onScanQr() },
-            shape = RoundedCornerShape(16.dp),
-            color = tokens.surface1,
-            border = BorderStroke(1.dp, tokens.borderHair)
+                .flagshipSurface(shape = btnShape, elevation = 4.dp)
+                .clickable { onScanQr() }
+                .padding(vertical = 12.dp, horizontal = 10.dp),
+            contentAlignment = Alignment.Center
         ) {
             Row(
-                modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -738,16 +730,15 @@ private fun ConnectActionButtonsRow(
             }
         }
 
-        Surface(
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .clickable { onOpenManualPin() },
-            shape = RoundedCornerShape(16.dp),
-            color = tokens.surface1,
-            border = BorderStroke(1.dp, tokens.borderHair)
+                .flagshipSurface(shape = btnShape, elevation = 4.dp)
+                .clickable { onOpenManualPin() }
+                .padding(vertical = 12.dp, horizontal = 10.dp),
+            contentAlignment = Alignment.Center
         ) {
             Row(
-                modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -780,8 +771,13 @@ private fun AddWolHostDialog(
     var ipInput by remember { mutableStateOf(defaultIp) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
+    val tokens = LocalStudioTokens.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = tokens.surface1,
+        titleContentColor = tokens.textPrimary,
+        textContentColor = tokens.textSecondary,
+        shape = RoundedCornerShape(24.dp),
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

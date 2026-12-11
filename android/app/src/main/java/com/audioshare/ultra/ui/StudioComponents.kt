@@ -319,14 +319,29 @@ fun PulsingStatusDot(active: Boolean, color: Color) {
         val transition = rememberInfiniteTransition(label = "liveDot")
         val a by transition.animateFloat(
             initialValue = 1.0f,
-            targetValue = 0.35f,
+            targetValue = 0.45f,
             animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
             label = "dotAlpha"
         )
         a
     } else 1.0f
-    Canvas(modifier = Modifier.size(9.dp)) {
-        drawCircle(color = color.copy(alpha = alpha))
+    Canvas(modifier = Modifier.size(12.dp)) {
+        // Soft radial glow matching prototype `box-shadow: 0 0 8px var(--accent)`
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    color.copy(alpha = 0.55f * alpha),
+                    Color.Transparent
+                ),
+                center = center,
+                radius = size.minDimension / 2f
+            ),
+            radius = size.minDimension / 2f
+        )
+        drawCircle(
+            color = color.copy(alpha = alpha),
+            radius = 3.75.dp.toPx()
+        )
     }
 }
 

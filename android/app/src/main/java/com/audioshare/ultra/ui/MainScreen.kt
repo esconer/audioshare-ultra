@@ -19,6 +19,11 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -731,13 +736,39 @@ private fun MainScreenContent(
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         containerColor = tokens.phoneBg,
-        snackbarHost = { SnackbarHost(snackbarHostState) }
-    ) { innerPadding ->
-        val topAuraColor = if (isLiveStage && activeSpace == 1) {
-            tokens.party.copy(alpha = 0.07f)
-        } else {
-            tokens.accent.copy(alpha = 0.08f)
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .shadow(
+                                elevation = 10.dp,
+                                shape = CircleShape,
+                                ambientColor = Color.Black.copy(alpha = 0.45f),
+                                spotColor = Color.Black.copy(alpha = 0.45f)
+                            )
+                            .clip(CircleShape)
+                            .background(tokens.surface3)
+                            .border(1.dp, tokens.borderStrong, CircleShape)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = data.visuals.message,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = tokens.textPrimary
+                        )
+                    }
+                }
+            }
         }
+    ) { innerPadding ->
+        val topAuraBase = if (isLiveStage && activeSpace == 1) tokens.party else tokens.accent
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -747,11 +778,12 @@ private fun MainScreenContent(
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                topAuraColor,
+                                topAuraBase.copy(alpha = 0.18f),
+                                topAuraBase.copy(alpha = 0.05f),
                                 Color.Transparent
                             ),
-                            center = Offset(size.width * 0.5f, 0f),
-                            radius = (size.width * 0.85f).coerceAtLeast(1f)
+                            center = Offset(size.width * 0.5f, 20.dp.toPx()),
+                            radius = (size.width * 0.88f).coerceAtLeast(1f)
                         )
                     )
                 }
@@ -1362,6 +1394,10 @@ private fun MainScreenContent(
         val savedProf = vm.loadRouteProfile(route)
         AlertDialog(
             onDismissRequest = { showRouteProfileDialog = false },
+            containerColor = tokens.surface1,
+            titleContentColor = tokens.textPrimary,
+            textContentColor = tokens.textSecondary,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("Output Route · $route") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1398,13 +1434,9 @@ private fun MainScreenContent(
                                 color = tokens.textSecondary
                             )
                         }
-                        Switch(
+                        StudioToggleSwitch(
                             checked = state.perRouteProfilesEnabled,
-                            onCheckedChange = { vm.setPerRouteProfilesEnabled(it) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = tokens.onAccent,
-                                checkedTrackColor = tokens.accent
-                            )
+                            onCheckedChange = { vm.setPerRouteProfilesEnabled(it) }
                         )
                     }
                 }
@@ -1437,6 +1469,10 @@ private fun MainScreenContent(
     pendingEncryptedHost?.let { host ->
         AlertDialog(
             onDismissRequest = { pendingEncryptedHost = null },
+            containerColor = tokens.surface1,
+            titleContentColor = tokens.textPrimary,
+            textContentColor = tokens.textSecondary,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("Encrypted Host") },
             text = {
                 Column {

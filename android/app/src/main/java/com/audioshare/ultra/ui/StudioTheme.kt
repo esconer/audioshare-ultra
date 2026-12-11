@@ -1,31 +1,71 @@
 package com.audioshare.ultra.ui
 
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 /**
  * Design tokens faithfully matching the AudioShare Ultra flagship prototype:
@@ -58,7 +98,11 @@ data class StudioThemeTokens(
     val dangerText: Color,
     val cardRadius: Dp,
     val innerRadius: Dp
-)
+) {
+    /** Translucent unselected pill fill (`bg-white/5`) inside elevated cards. */
+    val unselectedPill: Color
+        get() = Color.White.copy(alpha = 0.05f)
+}
 
 enum class MaterialYouSeed(
     val key: String,
@@ -132,7 +176,7 @@ private val M3SageTokens = StudioThemeTokens(
     dangerSoft = Color(0x26F43F5E),
     dangerText = Color(0xFFFDA4AF),
     cardRadius = 28.dp,
-    innerRadius = 18.dp
+    innerRadius = 22.dp
 )
 
 private val M3CobaltTokens = StudioThemeTokens(
@@ -160,7 +204,7 @@ private val M3CobaltTokens = StudioThemeTokens(
     dangerSoft = Color(0x26F43F5E),
     dangerText = Color(0xFFFDA4AF),
     cardRadius = 28.dp,
-    innerRadius = 18.dp
+    innerRadius = 22.dp
 )
 
 private val M3ClayTokens = StudioThemeTokens(
@@ -188,7 +232,7 @@ private val M3ClayTokens = StudioThemeTokens(
     dangerSoft = Color(0x26F43F5E),
     dangerText = Color(0xFFFDA4AF),
     cardRadius = 28.dp,
-    innerRadius = 18.dp
+    innerRadius = 22.dp
 )
 
 private val M3VioletTokens = StudioThemeTokens(
@@ -216,7 +260,7 @@ private val M3VioletTokens = StudioThemeTokens(
     dangerSoft = Color(0x26F43F5E),
     dangerText = Color(0xFFFDA4AF),
     cardRadius = 28.dp,
-    innerRadius = 18.dp
+    innerRadius = 22.dp
 )
 
 private fun colorSchemeFromTokens(t: StudioThemeTokens): ColorScheme = darkColorScheme(
@@ -275,7 +319,7 @@ private fun tokensFromDynamicScheme(scheme: ColorScheme): StudioThemeTokens = St
     dangerSoft = scheme.error.copy(alpha = 0.16f),
     dangerText = Color(0xFFFDA4AF),
     cardRadius = 28.dp,
-    innerRadius = 18.dp
+    innerRadius = 22.dp
 )
 
 val LocalStudioTokens = staticCompositionLocalOf { StudioObsidianTokens }
@@ -313,8 +357,44 @@ fun AudioShareStudioTheme(
 }
 
 /**
+ * Shared `.card-surface` modifier matching the prototype:
+ * `linear-gradient(180deg, color-mix(in srgb, var(--surface-1) 96%, white 4%), var(--surface-1))`,
+ * top specular rim, hairline border, and soft ambient drop shadow.
+ */
+@Composable
+fun Modifier.flagshipSurface(
+    shape: Shape,
+    borderColor: Color? = null,
+    elevation: Dp = 6.dp
+): Modifier {
+    val tokens = LocalStudioTokens.current
+    val topSheen = lerp(tokens.surface1, Color.White, 0.04f)
+    val rimBrush = if (borderColor == null) {
+        Brush.verticalGradient(listOf(tokens.specular, tokens.borderHair))
+    } else {
+        Brush.verticalGradient(listOf(borderColor, borderColor.copy(alpha = 0.25f)))
+    }
+    return this
+        .then(
+            if (elevation > 0.dp) {
+                Modifier.shadow(
+                    elevation = elevation,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = 0.35f),
+                    spotColor = Color.Black.copy(alpha = 0.35f)
+                )
+            } else {
+                Modifier
+            }
+        )
+        .clip(shape)
+        .background(Brush.verticalGradient(listOf(topSheen, tokens.surface1)))
+        .border(1.dp, rimBrush, shape)
+}
+
+/**
  * Elevated glass-rim card surface matching `.card-surface` in the prototype:
- * subtle top-down tonal sheen + hairline specular border.
+ * subtle top-down 4% white sheen + hairline specular border + ambient shadow.
  */
 @Composable
 fun FlagshipCard(
@@ -326,24 +406,10 @@ fun FlagshipCard(
 ) {
     val tokens = LocalStudioTokens.current
     val shape = RoundedCornerShape(tokens.cardRadius)
-    val rimBrush = if (borderColor == null) {
-        Brush.verticalGradient(listOf(tokens.specular, tokens.borderHair))
-    } else {
-        Brush.verticalGradient(listOf(borderColor, borderColor.copy(alpha = 0.25f)))
-    }
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        tokens.surface1,
-                        tokens.phoneBg.copy(alpha = 0.92f)
-                    )
-                )
-            )
-            .border(1.dp, rimBrush, shape)
+            .flagshipSurface(shape = shape, borderColor = borderColor, elevation = 8.dp)
     ) {
         Column(
             modifier = Modifier.padding(contentPadding),
@@ -376,5 +442,365 @@ fun FlagshipSubCard(
             verticalArrangement = Arrangement.spacedBy(contentSpacing),
             content = content
         )
+    }
+}
+
+/**
+ * Custom 42x24dp studio toggle switch matching `.toggle-switch` in the prototype.
+ */
+@Composable
+fun StudioToggleSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    checkedTrackColor: Color? = null,
+    checkedThumbColor: Color? = null
+) {
+    val tokens = LocalStudioTokens.current
+    val activeTrack = checkedTrackColor ?: tokens.accent
+    val activeThumb = checkedThumbColor ?: tokens.onAccent
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) activeTrack else tokens.surface3,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "toggleTrack"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (checked) activeTrack else tokens.borderStrong,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "toggleBorder"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) activeThumb else Color.White,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "toggleThumb"
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 2.dp,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "toggleOffset"
+    )
+
+    Box(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .width(42.dp)
+            .height(24.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .border(1.dp, borderColor, CircleShape)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(18.dp)
+                .shadow(2.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f))
+                .clip(CircleShape)
+                .background(thumbColor)
+        )
+    }
+}
+
+/**
+ * Custom studio slider matching `.studio-slider` in the prototype:
+ * 8dp pill track (`--surface-3` + `1dp --border-hair`) and 20dp circular thumb
+ * (`--text-primary` fill, 3dp `--accent` ring, soft shadow & `--accent-glow` halo).
+ */
+@Composable
+fun StudioSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null,
+    accentColor: Color? = null,
+    glowColor: Color? = null
+) {
+    val tokens = LocalStudioTokens.current
+    val ringColor = accentColor ?: tokens.accent
+    val haloColor = glowColor ?: tokens.accentGlow
+    val rangeSpan = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
+    val coercedFraction = ((value - valueRange.start) / rangeSpan).coerceIn(0f, 1f)
+
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
+    val currentRange by rememberUpdatedState(valueRange)
+    val currentSteps by rememberUpdatedState(steps)
+    val insetPx = with(LocalDensity.current) { 13.dp.toPx() }
+
+    fun mapXToValue(x: Float, width: Float): Float {
+        val trackW = (width - 2f * insetPx).coerceAtLeast(1f)
+        val rawFrac = ((x - insetPx) / trackW).coerceIn(0f, 1f)
+        val snappedFrac = if (currentSteps > 0) {
+            (rawFrac * (currentSteps + 1)).roundToInt().toFloat() / (currentSteps + 1)
+        } else {
+            rawFrac
+        }
+        return currentRange.start + snappedFrac * (currentRange.endInclusive - currentRange.start)
+    }
+
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .semantics {
+                setProgress { target ->
+                    if (!enabled) return@setProgress false
+                    val clamped = target.coerceIn(currentRange.start, currentRange.endInclusive)
+                    currentOnValueChange(clamped)
+                    currentOnFinished?.invoke()
+                    true
+                }
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectTapGestures(
+                    onTap = { offset ->
+                        currentOnValueChange(mapXToValue(offset.x, size.width.toFloat()))
+                        currentOnFinished?.invoke()
+                    }
+                )
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                var dragX = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragX = offset.x
+                        currentOnValueChange(mapXToValue(dragX, size.width.toFloat()))
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        dragX += dragAmount
+                        currentOnValueChange(mapXToValue(dragX, size.width.toFloat()))
+                    },
+                    onDragEnd = { currentOnFinished?.invoke() },
+                    onDragCancel = { currentOnFinished?.invoke() }
+                )
+            }
+    ) {
+        val cy = size.height / 2f
+        val trackH = 8.dp.toPx()
+        val trackStart = insetPx
+        val trackEnd = (size.width - insetPx).coerceAtLeast(trackStart + 1f)
+        val trackW = trackEnd - trackStart
+        val corner = CornerRadius(trackH / 2f, trackH / 2f)
+
+        // Base track (`--surface-3`)
+        drawRoundRect(
+            color = tokens.surface3,
+            topLeft = Offset(trackStart, cy - trackH / 2f),
+            size = Size(trackW, trackH),
+            cornerRadius = corner
+        )
+
+        val thumbX = trackStart + coercedFraction * trackW
+
+        // Subtle filled segment up to thumb
+        val activeW = (thumbX - trackStart).coerceAtLeast(0f)
+        if (activeW > 1f) {
+            drawRoundRect(
+                color = ringColor.copy(alpha = 0.28f),
+                topLeft = Offset(trackStart, cy - trackH / 2f),
+                size = Size(activeW, trackH),
+                cornerRadius = corner
+            )
+        }
+
+        // Hairline track border (`--border-hair`)
+        drawRoundRect(
+            color = tokens.borderHair,
+            topLeft = Offset(trackStart, cy - trackH / 2f),
+            size = Size(trackW, trackH),
+            cornerRadius = corner,
+            style = Stroke(width = 1.dp.toPx())
+        )
+
+        // Outer accent glow halo (`0 0 0 3px var(--accent-glow)`)
+        val thumbRadius = 10.dp.toPx()
+        drawCircle(
+            color = haloColor,
+            radius = thumbRadius + 3.dp.toPx(),
+            center = Offset(thumbX, cy)
+        )
+        // Soft drop shadow (`0 2px 8px rgba(0, 0, 0, 0.45)`)
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.42f),
+            radius = thumbRadius,
+            center = Offset(thumbX, cy + 1.5.dp.toPx())
+        )
+        // Main thumb fill (`--text-primary`)
+        drawCircle(
+            color = tokens.textPrimary,
+            radius = thumbRadius,
+            center = Offset(thumbX, cy)
+        )
+        // 3dp accent border ring (`3px solid var(--accent)`)
+        val ringStroke = 3.dp.toPx()
+        drawCircle(
+            color = ringColor,
+            radius = thumbRadius - ringStroke / 2f,
+            center = Offset(thumbX, cy),
+            style = Stroke(width = ringStroke)
+        )
+    }
+}
+
+/**
+ * Glowing primary CTA button matching `.primary-btn` in the prototype (`rounded-2xl`,
+ * `--accent` fill, `--on-accent` text, `--accent-glow` drop shadow).
+ */
+@Composable
+fun FlagshipPrimaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    glowColor: Color? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val bg = containerColor ?: tokens.accent
+    val fg = contentColor ?: tokens.onAccent
+    val glow = glowColor ?: tokens.accentGlow
+    val shape = RoundedCornerShape(16.dp)
+
+    Box(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.48f)
+            .then(
+                if (enabled) {
+                    Modifier.shadow(
+                        elevation = 10.dp,
+                        shape = shape,
+                        ambientColor = glow,
+                        spotColor = glow
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(shape)
+            .background(bg)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 44.dp)
+            .padding(contentPadding),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(LocalContentColor provides fg) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                content = content
+            )
+        }
+    }
+}
+
+/**
+ * Secondary surface button matching `.card-surface-2` action buttons in the prototype
+ * (`--surface-2` fill, `1dp --border-hair` border, `--text-primary` content, `rounded-2xl`).
+ */
+@Composable
+fun FlagshipSecondaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    borderColor: Color? = null,
+    contentColor: Color? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val shape = RoundedCornerShape(16.dp)
+    val fg = contentColor ?: tokens.textPrimary
+
+    Box(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.48f)
+            .clip(shape)
+            .background(tokens.surface2)
+            .border(1.dp, borderColor ?: tokens.borderHair, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 42.dp)
+            .padding(contentPadding),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(LocalContentColor provides fg) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                content = content
+            )
+        }
+    }
+}
+
+val FlagshipSheetShape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
+val FlagshipSheetScrim = Color.Black.copy(alpha = 0.65f)
+
+/**
+ * Unified prototype `.bottom-sheet` wrapper:
+ * `30dp` top radius, `1dp` top `--border-strong` rim, `rgba(0, 0, 0, 0.65)` scrim,
+ * and centered `40x4dp` `bg-white/20` drag handle.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FlagshipModalBottomSheet(
+    onDismissRequest: () -> Unit,
+    sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        sheetState = sheetState,
+        shape = FlagshipSheetShape,
+        containerColor = tokens.surface1,
+        contentColor = tokens.textPrimary,
+        scrimColor = FlagshipSheetScrim,
+        dragHandle = null
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(
+                    width = 1.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(tokens.borderStrong, Color.Transparent)
+                    ),
+                    shape = FlagshipSheetShape
+                )
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(40.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.20f))
+                    )
+                }
+                content()
+            }
+        }
     }
 }
