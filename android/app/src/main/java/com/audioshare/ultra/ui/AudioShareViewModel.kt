@@ -297,10 +297,10 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val key = routeKey(route)
         if (!prefs.getBoolean("route_prof_${key}_saved", false)) return null
         return RouteDspProfile(
-            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f),
-            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f),
-            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f),
-            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f)
+            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f }
         )
     }
 

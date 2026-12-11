@@ -707,6 +707,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                 }
             }
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             return START_STICKY
         }
         if (intent?.action == ACTION_APPLY_SAFEGUARDS) {
@@ -870,8 +874,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val savedGain = prefs.getFloat("gain_db", currentGainDb)
                 nativeSetGainDb(savedGain)
                 if (isStreaming) {
+                    val hadFocusLoss = lostAudioFocus
                     requestAudioFocus(dolbyEffects)
-                    if (lostAudioFocus && !dolbyEffects) {
+                    if (hadFocusLoss && !dolbyEffects) {
                         lostAudioFocus = false
                         runCatching { nativeRequestExclusiveMmapReclaim() }
                     }
@@ -912,10 +917,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             nativeSetGainDb(if (isLocallyMuted) -96.0f else savedGain)
             if (!isLocallyMuted && isStreaming) {
                 focusAttenuated = false
+                val hadFocusLoss = lostAudioFocus
                 // Re-claim audio focus so the app that stole it pauses instead
                 // of playing over us after the user unmutes.
                 requestAudioFocus(dolbyEffects)
-                if (lostAudioFocus && !dolbyEffects) {
+                if (hadFocusLoss && !dolbyEffects) {
                     lostAudioFocus = false
                     runCatching { nativeRequestExclusiveMmapReclaim() }
                 }
@@ -957,6 +963,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         currentHostAddr = hostAddr
         currentIsUsb = isUsb
         isLocallyMuted = false
+        lostAudioFocus = false
+        focusAttenuated = false
         resetProtocolMismatchState()
 
         setupHardwareBluetoothMediaSession()
@@ -1333,6 +1341,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         // Reconnects call onStartCommand again; abandon the previous request
         // instead of overwriting it and leaking focus ownership.
+        val hadPriorFocus = focusRequest != null
         focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
         focusRequest = null
         audioManager = am
@@ -1351,6 +1360,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             lostAudioFocus = false
             focusAttenuated = false
             return
+        }
+        if (hadPriorFocus) {
+            lostAudioFocus = false
+            focusAttenuated = false
         }
         // Always request MEDIA/MUSIC focus to match the AAudio USAGE_MEDIA /
         // CONTENT_TYPE_MUSIC stream attributes. Using GAME/SONIFICATION caused
@@ -2061,6 +2074,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
         ) {
             lostAudioFocus = true
+        }
+        if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            focusAttenuated = false
         }
         if (isLocallyMuted) {
             // Never unmute a user-muted or headphone-unplugged stream when a

@@ -1447,7 +1447,7 @@ private fun WirelessMicCard(
                                     tryAwaitRelease()
                                 } finally {
                                     isPttLive = false
-                                    if (wasMuted) {
+                                    if (pttUnmutedOnPress) {
                                         pttUnmutedOnPress = false
                                         latestOnSetMicMuted(true)
                                     }

@@ -1010,12 +1010,11 @@ private fun MainScreenContent(
                         }
                     },
                     onDjDuckEnd = {
-                        djSavedPreamp?.let { prev ->
-                            preampGainDb = prev
-                            if (!AudioEngineService.isLocallyMutedState) {
-                                AudioEngineService.nativeSetGainDb(prev)
-                            }
+                        if (djSavedPreamp != null) {
                             djSavedPreamp = null
+                            if (!AudioEngineService.isLocallyMutedState) {
+                                AudioEngineService.nativeSetGainDb(preampGainDb)
+                            }
                         }
                         if (djSavedMicMuted == true) {
                             djSavedMicMuted = null
