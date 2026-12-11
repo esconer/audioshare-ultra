@@ -264,7 +264,7 @@ impl LateDropCushionTracker {
         if delta >= 0 {
             return None;
         }
-        let late_sf = (-delta) as u16;
+        let late_sf = delta.unsigned_abs();
         if late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
             return None;
         }
@@ -8896,7 +8896,16 @@ mod tests {
         tracker.record_played_concealed(110);
         assert_eq!(tracker.consume_missed_late_arrival(110, 145), None);
 
-        // Bounded lift helper: 0 on USB or out-of-range, bounded [0.5, 2.0] on Wi-Fi.
+        // i16::MIN boundary (delta == -32768) must not overflow/panic in debug builds.
+        tracker.record_played_concealed(0);
+        assert_eq!(tracker.consume_missed_late_arrival(0, 32_768), None);
+
+        // u16 sequence wraparound: seq 65535 arriving when playhead is at 2 is 3 subframes late.
+        tracker.record_played_concealed(65_535);
+        assert_eq!(tracker.consume_missed_late_arrival(65_535, 2), Some(3));
+        assert_eq!(tracker.consume_missed_late_arrival(65_535, 2), None);
+
+        // Bounded lift helper: 0 on USB or out-of-range, bounded [0.5, 1.0] on Wi-Fi.
         assert_eq!(late_drop_cushion_lift_subframes(4, true), 0.0);
         assert_eq!(late_drop_cushion_lift_subframes(0, false), 0.0);
         assert_eq!(late_drop_cushion_lift_subframes(25, false), 0.0);
