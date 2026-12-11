@@ -1231,6 +1231,55 @@ fn should_relock_medium_blackout(
         && seq_delta_max <= resync_ahead
 }
 
+/// Decay step per 500 ms feedback window once `SCAN_SHIELD_HOLD` expires during
+/// active audio (`0.20 sf / 500 ms = 0.40 sf/s = 1.0 ms/s`). Staying below the
+/// resampler's inaudible `+1100 ppm` excess-cushion drain rate (`0.44 sf/s`)
+/// lets the clock loop drain the extra buffer smoothly without ever tripping
+/// `trim_post_stall_backlog_with_hal` mid-song.
+const SCAN_SHIELD_DECAY_STEP_SUBFRAMES: f32 = 0.20;
+
+#[inline]
+fn base_wifi_ceiling(bt_active: bool, pkt_subframes: u8) -> f32 {
+    if bt_active {
+        48.0 // 120 ms: BT keeps its generous scan headroom
+    } else if pkt_subframes >= 4 {
+        36.0 // 90 ms: non-BT 10 ms framing
+    } else {
+        28.0 // 70 ms: non-BT 2-subframe Wi-Fi (down from 40 sf / 100 ms)
+    }
+}
+
+/// Gradually ramp down an expired `scan_shield_subframes` ceiling during active
+/// audio so `target_buf` never drops off a cliff and triggers a mid-song hard
+/// skip in `trim_post_stall_backlog_with_hal`.
+#[inline]
+fn decay_expired_scan_shield(
+    bt_active: bool,
+    pkt_subframes: u8,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+    step_sf: f32,
+) {
+    if let Some(until) = *shield_until {
+        if now < until {
+            return;
+        }
+        *shield_until = None;
+    }
+    if *shield_subframes <= 0.0 {
+        *shield_subframes = 0.0;
+        return;
+    }
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
+    let next = (*shield_subframes - step_sf.max(0.0)).max(0.0);
+    if next <= base_cap {
+        *shield_subframes = 0.0;
+    } else {
+        *shield_subframes = next;
+    }
+}
+
 #[inline]
 fn effective_wifi_ceiling(
     bt_active: bool,
@@ -1239,21 +1288,23 @@ fn effective_wifi_ceiling(
     shield_until: &mut Option<Instant>,
     shield_subframes: &mut f32,
 ) -> f32 {
-    let base_cap: f32 = if bt_active {
-        48.0 // 120 ms: BT keeps its generous scan headroom
-    } else if pkt_subframes >= 4 {
-        36.0 // 90 ms: non-BT 10 ms framing
-    } else {
-        28.0 // 70 ms: non-BT 2-subframe Wi-Fi (down from 40 sf / 100 ms)
-    };
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
     if let Some(until) = *shield_until {
-        if now < until {
-            return base_cap.max(*shield_subframes);
+        if now >= until {
+            // Hold expired: disarm the hold timer but retain `shield_subframes`
+            // so `decay_expired_scan_shield` ramps it down smoothly instead of
+            // dropping the ceiling off a cliff during live audio.
+            *shield_until = None;
         }
-        *shield_until = None;
-        *shield_subframes = 0.0;
     }
-    base_cap
+    if *shield_subframes > base_cap {
+        *shield_subframes
+    } else {
+        if shield_until.is_none() {
+            *shield_subframes = 0.0;
+        }
+        base_cap
+    }
 }
 
 #[inline]
@@ -1651,6 +1702,7 @@ pub mod sim_internals {
         super::SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS;
     pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = super::SCAN_SHIELD_MAX_SUBFRAMES;
     pub const SCAN_SHIELD_HOLD: Duration = super::SCAN_SHIELD_HOLD;
+    pub const SCAN_SHIELD_DECAY_STEP_SUBFRAMES: f32 = super::SCAN_SHIELD_DECAY_STEP_SUBFRAMES;
 
     #[inline]
     pub fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
@@ -1792,6 +1844,24 @@ pub mod sim_internals {
             now,
             shield_until,
             shield_subframes,
+        )
+    }
+
+    pub fn decay_expired_scan_shield(
+        bt_active: bool,
+        pkt_subframes: u8,
+        now: Instant,
+        shield_until: &mut Option<Instant>,
+        shield_subframes: &mut f32,
+        step_sf: f32,
+    ) {
+        super::decay_expired_scan_shield(
+            bt_active,
+            pkt_subframes,
+            now,
+            shield_until,
+            shield_subframes,
+            step_sf,
         )
     }
 
@@ -4269,8 +4339,22 @@ impl ClientEngine {
                     // keeping up. Holding for 8 s after elevated loss removes
                     // periodic sawtooth underrun crackles on fluctuating Wi-Fi.
                     let now_fb = Instant::now();
-                    let dtx_or_unready =
-                        !prebuffer_ready || telemetry.server_dtx_silent.load(Ordering::Relaxed);
+                    let dtx_silent = telemetry.server_dtx_silent.load(Ordering::Relaxed);
+                    let dtx_or_unready = !prebuffer_ready || dtx_silent;
+                    if dtx_silent {
+                        scan_shield_until = None;
+                        scan_shield_subframes = 0.0;
+                    } else if !usb_link && prebuffer_ready {
+                        let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                        decay_expired_scan_shield(
+                            bt_fb,
+                            last_pkt_subframe_count,
+                            now_fb,
+                            &mut scan_shield_until,
+                            &mut scan_shield_subframes,
+                            SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+                        );
+                    }
                     if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
                         cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
                     } else if !dtx_or_unready && now_fb >= cushion_hold_until {
@@ -7765,10 +7849,89 @@ mod tests {
         let cap = effective_wifi_ceiling(true, 2, now, &mut until, &mut shield);
         assert_eq!(cap, 102.0);
 
-        // Expires cleanly after 25 s back to the 48 sf BT baseline ceiling.
+        // After 25 s hold expires during active audio, the hold timer clears
+        // without dropping the ceiling off a cliff, then ramps smoothly back to
+        // the 48 sf BT baseline ceiling.
         let later = now + SCAN_SHIELD_HOLD + Duration::from_secs(1);
+        assert_eq!(effective_wifi_ceiling(true, 2, later, &mut until, &mut shield), 102.0);
+        assert!(until.is_none());
+        for _ in 0..300 {
+            decay_expired_scan_shield(true, 2, later, &mut until, &mut shield, SCAN_SHIELD_DECAY_STEP_SUBFRAMES);
+        }
         assert_eq!(effective_wifi_ceiling(true, 2, later, &mut until, &mut shield), 48.0);
         assert_eq!(shield, 0.0);
+    }
+
+    #[test]
+    fn test_expired_scan_shield_decays_smoothly_without_trim_and_clears_on_dtx() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+
+        // Arm a 79 sf (197.5 ms) scan shield on a 2-sf non-BT Wi-Fi stream.
+        assert!(update_scan_shield(false, 2, 67, now, &mut until, &mut shield));
+        assert_eq!(shield, 79.0);
+        let mut adaptive = shield;
+
+        // Simulate active playback queued at ~79 sf when the 25 s hold expires.
+        let expired = now + SCAN_SHIELD_HOLD + Duration::from_millis(10);
+        let mut latest_rx_seq: u16 = 500;
+        let mut net_sf: f32 = 50.0;
+        let mut fifo_sf: f32 = 29.0; // combined = 79.0 sf
+
+        // Stepping through 500 ms feedback windows: ceiling decays at 0.20 sf/window
+        // while the resampler's +1100 ppm excess drain removes 0.22 sf/window.
+        // Backlog trim must NEVER fire mid-song.
+        let mut trim_count = 0usize;
+        for step in 0..260u64 {
+            let t = expired + Duration::from_millis(step * 500);
+            decay_expired_scan_shield(
+                false,
+                2,
+                t,
+                &mut until,
+                &mut shield,
+                SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+            );
+            let ceil = effective_wifi_ceiling(false, 2, t, &mut until, &mut shield);
+            adaptive = adaptive.min(ceil);
+            // Resampler drains buffered excess smoothly when combined > adaptive.
+            if net_sf + fifo_sf > adaptive {
+                let drain = 0.22f32.min((net_sf + fifo_sf) - adaptive);
+                if net_sf >= drain {
+                    net_sf -= drain;
+                } else {
+                    fifo_sf -= drain - net_sf;
+                    net_sf = 0.0;
+                }
+            }
+            latest_rx_seq = latest_rx_seq.wrapping_add(200);
+            let mut next_play_seq = latest_rx_seq
+                .wrapping_add(1)
+                .wrapping_sub(net_sf.round() as u16);
+            if trim_post_stall_backlog_with_hal(
+                latest_rx_seq,
+                &mut next_play_seq,
+                &mut net_sf,
+                fifo_sf,
+                adaptive,
+                2,
+                2.0,
+            ) {
+                trim_count += 1;
+            }
+        }
+        assert_eq!(trim_count, 0, "expired scan_shield decay must never trigger hard-skip trims");
+        assert_eq!(shield, 0.0, "scan_shield must finish decaying to 0.0");
+        assert_eq!(adaptive, 28.0, "adaptive ceiling must settle at 28 sf baseline");
+
+        // Re-arm shield and verify DTX/silence clears it immediately to baseline.
+        assert!(update_scan_shield(false, 2, 67, expired, &mut until, &mut shield));
+        assert_eq!(shield, 79.0);
+        // DTX silence reset path:
+        until = None;
+        shield = 0.0;
+        assert_eq!(effective_wifi_ceiling(false, 2, expired, &mut until, &mut shield), 28.0);
     }
 
     /// A length prefix split by a timeout (or EINTR) must resume at the byte

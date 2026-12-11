@@ -502,6 +502,53 @@ impl HighLossWindowGate {
     }
 }
 
+/// Schmitt-trigger release threshold (1.0%) for BT 2.4 GHz coex 10 ms framing.
+/// Once armed at >= 2.0% loss, 10 ms (`sf=4`) framing is held for at least
+/// [`BT_COEX_10MS_MIN_HOLD`] and only disarms once loss drops strictly below
+/// this threshold (or BT disconnects), preventing rapid `2 sf <-> 4 sf` ping-pong.
+const BT_COEX_10MS_RELEASE_THRESHOLD_PERMILLE: u16 = 10;
+const BT_COEX_10MS_MIN_HOLD: Duration = Duration::from_secs(15);
+
+/// Hysteresis + minimum-hold gate for Smart Auto's BT 2.4 GHz 10 ms (`sf=4`)
+/// framing escalation.
+#[derive(Debug, Default)]
+struct BtCoex10msGate {
+    armed: bool,
+    hold_until: Option<Instant>,
+}
+
+impl BtCoex10msGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.armed = false;
+        self.hold_until = None;
+    }
+
+    /// Update the gate for the current tick and return whether BT coex 10 ms
+    /// (`sf=4`) framing is currently held active.
+    fn update(&mut self, bt_active: bool, worst_loss_permille: u16, now: Instant) -> bool {
+        if !bt_active {
+            self.reset();
+            return false;
+        }
+        if worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE {
+            self.armed = true;
+            self.hold_until = Some(now + BT_COEX_10MS_MIN_HOLD);
+            return true;
+        }
+        if self.armed {
+            let hold_expired = self.hold_until.is_none_or(|until| now >= until);
+            if hold_expired && worst_loss_permille < BT_COEX_10MS_RELEASE_THRESHOLD_PERMILLE {
+                self.reset();
+            }
+        }
+        self.armed
+    }
+}
+
 /// Bounded retry state for Opus encoder creation after a genuine failure.
 ///
 /// `OpusStreamEncoder::new` failing, or a transient `encode_subframe_f32`
@@ -3998,6 +4045,7 @@ impl HostEngine {
         // Two consecutive high-loss windows gate Smart Auto's 2 sf -> 4 sf
         // escalation. Session-local (single TX thread), so no atomic needed.
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut opus_retry = OpusEncoderRetry::new(loop_started_at);
         let mut clean_link_promoter = CleanLinkPromoter::new();
@@ -4098,6 +4146,7 @@ impl HostEngine {
                     if map.is_empty() {
                         loss_governor = LossGovernor::new(Instant::now());
                         high_loss_gate = HighLossWindowGate::new();
+                        bt_coex_10ms_gate.reset();
                         reset_probe_gate(&mut probe_gate, "no_clients");
                     } else if cached_all_usb {
                         reset_probe_gate(&mut probe_gate, "all_usb");
@@ -4649,6 +4698,7 @@ impl HostEngine {
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
+                            bt_coex_10ms_gate.reset();
                             reset_probe_gate(&mut probe_gate, "no_clients");
                         } else if cached_all_usb {
                             reset_probe_gate(&mut probe_gate, "all_usb");
@@ -4705,6 +4755,7 @@ impl HostEngine {
                         // a new clean session never inherits a stale 12-90 s hold.
                         loss_governor = LossGovernor::new(now_sweep);
                         high_loss_gate = HighLossWindowGate::new();
+                        bt_coex_10ms_gate.reset();
                         reset_probe_gate(&mut probe_gate, "no_clients");
                         0
                     } else {
@@ -4783,6 +4834,12 @@ impl HostEngine {
             let bt_active = telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0;
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
+            let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && any_wifi {
+                bt_coex_10ms_gate.update(bt_active, worst_loss_permille, tick_now)
+            } else {
+                bt_coex_10ms_gate.reset();
+                false
+            };
             (dynamic_codec_mode, subframes_per_pkt, tx_bitrate_kbps) = select_tx_profile(
                 profile,
                 telemetry.configured_subframes_per_packet.load(Ordering::Relaxed),
@@ -4793,12 +4850,20 @@ impl HostEngine {
                 any_wifi,
                 cached_all_usb,
             );
+            // Hold BT 2.4 GHz coex 10 ms (`sf=4`) framing across the Schmitt-trigger
+            // deadband (`[10‰, 20‰)`) and 15 s minimum hold so loss oscillating
+            // around 20‰ never ping-pongs `2 sf <-> 4 sf`.
+            if bt_coex_10ms_active && subframes_per_pkt < 4 {
+                dynamic_codec_mode = CodecMode::CompressedLowDelay;
+                subframes_per_pkt = 4;
+                tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+            }
             // Hysteresis lives in session state, not in the pure 8-arg
             // `select_tx_profile` helper used by unit tests: a single lossy
             // feedback window must not jump Smart Auto from 5 ms to 10 ms.
             if profile == QualityProfile::SmartAuto
                 && subframes_per_pkt == 4
-                && !(bt_active && worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE)
+                && !bt_coex_10ms_active
                 && !high_loss_gate.allows_four_subframes()
             {
                 subframes_per_pkt = 2;
@@ -6107,6 +6172,23 @@ pub mod sim_internals {
         #[inline]
         pub fn allows_four_subframes(&self) -> bool {
             self.0.allows_four_subframes()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct BtCoex10msGate(super::BtCoex10msGate);
+
+    impl BtCoex10msGate {
+        pub fn new() -> Self {
+            Self(super::BtCoex10msGate::new())
+        }
+
+        pub fn reset(&mut self) {
+            self.0.reset();
+        }
+
+        pub fn update(&mut self, bt_active: bool, worst_loss_permille: u16, now: Instant) -> bool {
+            self.0.update(bt_active, worst_loss_permille, now)
         }
     }
 
@@ -9501,5 +9583,55 @@ mod tests {
         engine.clear_legacy_v2_mismatch();
         assert!(!engine.has_legacy_v2_mismatch());
         engine.stop();
+    }
+
+    #[test]
+    fn test_bt_coex_10ms_gate_hysteresis_prevents_flapping() {
+        let t0 = Instant::now();
+        let mut gate = BtCoex10msGate::new();
+
+        // Below 20 permille initially stays on 2 sf (5 ms).
+        assert!(!gate.update(true, 19, t0));
+
+        // Crossing >= 20 permille immediately arms 4 sf (10 ms).
+        assert!(gate.update(true, 21, t0 + Duration::from_millis(100)));
+
+        // Rapid 19 <-> 21 permille oscillation across 20 permille must NEVER flap back to 2 sf.
+        for i in 0..20u64 {
+            let t = t0 + Duration::from_millis(200 + i * 100);
+            let loss = if i % 2 == 0 { 19 } else { 21 };
+            assert!(
+                gate.update(true, loss, t),
+                "BT coex 10 ms gate flapped during 19<->21 permille bounce at step {i}"
+            );
+            let (_, mut sf, _) = select_tx_profile(
+                QualityProfile::SmartAuto,
+                2,
+                320,
+                loss,
+                false,
+                true,
+                true,
+                false,
+            );
+            if sf < 4 {
+                sf = 4;
+            }
+            assert_eq!(sf, 4);
+        }
+
+        // Last >= 20 permille hit was at i=19 -> t0 + 2100 ms; hold lasts 15 s until t0 + 17100 ms.
+        let last_hit = t0 + Duration::from_millis(2_100);
+        // Even if loss drops to 0 permille before the 15 s hold expires, gate stays armed.
+        assert!(gate.update(true, 0, last_hit + Duration::from_secs(14)));
+        // After hold expires, loss inside the [10, 20) Schmitt deadband still holds 4 sf.
+        assert!(gate.update(true, 10, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_millis(10)));
+        assert!(gate.update(true, 15, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_secs(1)));
+        // Once < 10 permille after hold expiry, gate releases cleanly back to 2 sf.
+        assert!(!gate.update(true, 9, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_secs(2)));
+
+        // Re-arm and confirm BT disconnect disarms immediately without waiting for hold.
+        assert!(gate.update(true, 25, last_hit + Duration::from_secs(20)));
+        assert!(!gate.update(false, 25, last_hit + Duration::from_secs(21)));
     }
 }

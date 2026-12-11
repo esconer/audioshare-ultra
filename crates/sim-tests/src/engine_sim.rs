@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use audioshare_client_engine::sim_internals::{
     adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots, OwdTracker,
     clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_for_link,
+    decay_expired_scan_shield,
     decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
     effective_link_ceiling, fifo_target_subframes, hal_burst_margin_for_link,
     heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
@@ -21,16 +22,17 @@ use audioshare_client_engine::sim_internals::{
     ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
     ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
     MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
+    SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
     encode_lossless_subframe, encode_vbr_subframe, is_subframe_audio_active,
     opus_red_strides_for_link_with_bt, pack_fec_history, plan_datagram_with_fec, select_tx_profile,
-    split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
+    split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
     MAX_OPUS_SUBFRAME_BYTES, OPUS_WARM_IDLE_COOLDOWN,
-    BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE, SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES,
+    SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES,
     TAG_OPUS_RED, TAG_OPUS_RLD,
 };
 use audioshare_protocol::crypto::SessionKey;
@@ -1439,6 +1441,7 @@ struct HostTxState {
     apply_overflow_fade_in: bool,
     loss_governor: LossGovernor,
     high_loss_gate: HighLossWindowGate,
+    bt_coex_10ms_gate: BtCoex10msGate,
     probe_gate: SmartAutoProbeGate,
     clean_link_promoter: CleanLinkPromoter,
     feedback_permille: u16,
@@ -1486,6 +1489,7 @@ impl HostTxState {
             apply_overflow_fade_in: false,
             loss_governor: LossGovernor::new(t0),
             high_loss_gate: HighLossWindowGate::new(),
+            bt_coex_10ms_gate: BtCoex10msGate::new(),
             probe_gate: SmartAutoProbeGate::new(),
             clean_link_promoter: CleanLinkPromoter::new(),
             feedback_permille: 0,
@@ -1527,7 +1531,14 @@ impl HostTxState {
             CodecChoice::Vbr(k) | CodecChoice::OpusRld(k) => k,
             _ => 320,
         };
-        let (base_mode, mut cand_sf, cand_kbps) = select_tx_profile(
+        let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && !is_usb {
+            self.bt_coex_10ms_gate
+                .update(bt_active, self.loss_governor.value(), now)
+        } else {
+            self.bt_coex_10ms_gate.reset();
+            false
+        };
+        let (mut base_mode, mut cand_sf, mut cand_kbps) = select_tx_profile(
             profile,
             config.subframes_per_pkt,
             selected_kbps,
@@ -1537,13 +1548,18 @@ impl HostTxState {
             !is_usb,
             is_usb,
         );
+        if bt_coex_10ms_active && cand_sf < 4 {
+            base_mode = CodecMode::CompressedLowDelay;
+            cand_sf = 4;
+            cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+        }
         if profile == QualityProfile::SmartAuto
             && cand_sf == 4
-            && !(bt_active
-                && self.loss_governor.value() >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE)
+            && !bt_coex_10ms_active
             && !self.high_loss_gate.allows_four_subframes()
         {
             cand_sf = 2;
+            cand_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
         }
         let codec = match config.codec {
             CodecChoice::Lossless16 => ActiveTxCodec::Lossless16,
@@ -1833,6 +1849,8 @@ pub(crate) fn ingest_arrived_packets(
                 rx.clock_anchor.reset();
                 rx.shadow_phase = 0.0;
                 rx.consecutive_empty_ticks = 0;
+                rx.scan_shield_until = None;
+                rx.scan_shield_subframes = 0.0;
                 rx.medium_blackout_relock_until = None;
                 rx.medium_blackout_relock_cooldown_until = None;
                 rx.pre_blackout_scan_shield_active = false;
@@ -2743,6 +2761,19 @@ pub(crate) fn step_rx_feedback_window(
 ) -> u16 {
     let raw = rx.loss_window.close();
     rx.owd_tracker.close_window();
+    if rx.server_dtx_silent {
+        rx.scan_shield_until = None;
+        rx.scan_shield_subframes = 0.0;
+    } else if !usb_link && rx.prebuffer_ready {
+        decay_expired_scan_shield(
+            bt_active,
+            rx.last_pkt_subframe_count,
+            now,
+            &mut rx.scan_shield_until,
+            &mut rx.scan_shield_subframes,
+            SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+        );
+    }
     if rx.adaptive_wifi_subframes > rx.initial_wifi_floor
         && now >= rx.cushion_hold_until
         && raw <= ADAPTIVE_DECAY_MAX_FEC_PERMILLE
