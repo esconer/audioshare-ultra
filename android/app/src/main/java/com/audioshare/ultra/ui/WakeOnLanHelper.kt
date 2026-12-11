@@ -59,9 +59,40 @@ object WakeOnLanHelper {
         return packet
     }
 
-    /** Sends a UDP Wake-on-LAN magic packet on [Dispatchers.IO]. */
+    /**
+     * Derives a `/24` subnet-directed IPv4 broadcast address from [lastIp]
+     * (e.g. `"192.168.1.42"` or `"192.168.1.42:65530"` -> `"192.168.1.255"`).
+     * Returns `null` for blank, IPv6, loopback, unspecified, multicast, or invalid strings.
+     */
+    fun deriveSubnetBroadcast(lastIp: String): String? {
+        val trimmed = lastIp.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("[")) return null
+        val colonCount = trimmed.count { it == ':' }
+        if (colonCount > 1) return null // Reject IPv6
+        val host = if (colonCount == 1) trimmed.substringBefore(':') else trimmed
+        val parts = host.split(".")
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it.isDigit() }) return null
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            octets[i] = v
+        }
+        // Reject unspecified (0.x.x.x), loopback (127.x.x.x), multicast/reserved (>=224.x.x.x)
+        if (octets[0] == 0 || octets[0] == 127 || octets[0] >= 224) return null
+        return "${octets[0]}.${octets[1]}.${octets[2]}.255"
+    }
+
+    /**
+     * Sends a UDP Wake-on-LAN magic packet on [Dispatchers.IO] to both the derived
+     * `/24` subnet-directed broadcast address (when [lastIp] is a valid IPv4 host)
+     * and the [broadcastAddress] (`255.255.255.255`) fallback.
+     */
     suspend fun sendMagicPacket(
         mac: String,
+        lastIp: String = "",
         broadcastAddress: String = "255.255.255.255",
         port: Int = 9
     ): Result<Unit> = withContext(Dispatchers.IO) {
@@ -69,11 +100,32 @@ object WakeOnLanHelper {
             val macBytes = parseMacBytes(mac)
                 ?: throw IllegalArgumentException("Invalid MAC address: $mac")
             val payload = buildMagicPacket(macBytes)
-            val target = InetAddress.getByName(broadcastAddress)
+            val targets = buildList {
+                deriveSubnetBroadcast(lastIp)?.let { add(it) }
+                if (broadcastAddress.isNotBlank() && !contains(broadcastAddress)) {
+                    add(broadcastAddress)
+                }
+            }
+            if (targets.isEmpty()) {
+                throw IllegalArgumentException("No valid broadcast target address")
+            }
+            var sentAny = false
+            var lastError: Throwable? = null
             DatagramSocket().use { socket ->
                 socket.broadcast = true
-                val datagram = DatagramPacket(payload, payload.size, target, port)
-                socket.send(datagram)
+                for (addrStr in targets) {
+                    runCatching {
+                        val target = InetAddress.getByName(addrStr)
+                        val datagram = DatagramPacket(payload, payload.size, target, port)
+                        socket.send(datagram)
+                        sentAny = true
+                    }.onFailure { err ->
+                        lastError = err
+                    }
+                }
+            }
+            if (!sentAny) {
+                throw (lastError ?: IllegalStateException("Failed to send Wake-on-LAN packet"))
             }
         }
     }

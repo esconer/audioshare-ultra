@@ -2,6 +2,7 @@ package com.audioshare.ultra.service
 
 import android.app.*
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -22,12 +23,14 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PerformanceHintManager
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
@@ -302,10 +305,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         /**
          * Exports the last 30 seconds of rolling PCM16 stereo audio from the active
-         * native client ring buffer to [outputPath], returning [outputPath] on
-         * success or `null` when no active audio buffer is available.
+         * native client ring buffer to `Music/AudioShareUltra/audioshare_replay_<ts>.wav`
+         * via MediaStore on Android 10+ (API 29+), or to app-specific external Music
+         * storage (falling back to cacheDir) on older API levels.
+         *
+         * Returns a user-friendly display path on success, or `null` when no active
+         * audio buffer is available or export fails.
          */
-        fun exportSnapshotWav(outputPath: String): String? {
+        fun exportSnapshotWav(context: Context): String? {
             return runCatching {
                 val wavBytes = nativeExportSnapshotWav()
                 if (wavBytes.isEmpty()) {
@@ -314,13 +321,49 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                     return null
                 }
-                val outFile = java.io.File(outputPath)
-                outFile.parentFile?.mkdirs()
-                outFile.writeBytes(wavBytes)
-                runCatching {
-                    nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> ${outFile.absolutePath}")
+                val fileName = "audioshare_replay_${System.currentTimeMillis()}.wav"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val resolver = context.contentResolver
+                    val relativePath = "${Environment.DIRECTORY_MUSIC}/AudioShareUltra"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
+                        put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                    }
+                    val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw java.io.IOException("MediaStore insert returned null")
+                    try {
+                        val outStream = resolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("Failed to open MediaStore output stream")
+                        outStream.use { stream ->
+                            stream.write(wavBytes)
+                            stream.flush()
+                        }
+                        val publishValues = ContentValues().apply {
+                            put(MediaStore.Audio.Media.IS_PENDING, 0)
+                        }
+                        resolver.update(uri, publishValues, null, null)
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw e
+                    }
+                    val displayPath = "Music/AudioShareUltra/$fileName"
+                    runCatching {
+                        nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> $displayPath")
+                    }
+                    displayPath
+                } else {
+                    val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.cacheDir
+                    val outDir = java.io.File(baseDir, "AudioShareUltra")
+                    outDir.mkdirs()
+                    val outFile = java.io.File(outDir, fileName)
+                    outFile.writeBytes(wavBytes)
+                    runCatching {
+                        nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> ${outFile.absolutePath}")
+                    }
+                    outFile.absolutePath
                 }
-                outFile.absolutePath
             }.onFailure { err ->
                 runCatching {
                     nativeLogEvent(1, "snapshot-wav", "30s replay snapshot export failed: ${err.message}")

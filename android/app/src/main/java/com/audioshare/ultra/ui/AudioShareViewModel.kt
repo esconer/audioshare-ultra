@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.io.File
 
 @Immutable
 data class DiscoveredHostItem(
@@ -153,7 +152,6 @@ data class AudioShareUiState(
     val dolbyEffects: Boolean = false,
     val latencyDebug: Boolean = false,
     val channelRole: Int = 0,
-    val acousticGroupDelayMs: Int = 0,
     val qualityMode: Int = 0,
     val compressedBitrateKbps: Int = 256,
     val btDelayOverrideMs: Int = 0,
@@ -216,7 +214,6 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             dolbyEffects = prefs.getBoolean("dolby_fx", false),
             latencyDebug = hud,
             channelRole = prefs.getInt("channel_role", 0),
-            acousticGroupDelayMs = prefs.getInt("acoustic_group_delay_ms", 0).coerceIn(0, 150),
             qualityMode = prefs.getInt("quality_mode", 0),
             compressedBitrateKbps = savedBitrate,
             btDelayOverrideMs = prefs.getInt("bt_delay_override_ms", 0),
@@ -254,11 +251,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     /** v1.1 hook: plays a 1 kHz speaker identification chime. */
     fun triggerPingChime(): Boolean = AudioEngineService.triggerPingChime()
 
-    /** v1.1 hook: exports a 30s rolling audio snapshot WAV (safe fallback until Wave 1B JNI binds). */
-    fun exportSnapshotWav(context: Context): String? {
-        val outFile = File(context.cacheDir, "audioshare_snapshot_${System.currentTimeMillis()}.wav")
-        return AudioEngineService.exportSnapshotWav(outFile.absolutePath)
-    }
+    /** Exports a 30s rolling audio snapshot WAV to Music/AudioShareUltra (MediaStore on Q+). */
+    fun exportSnapshotWav(context: Context): String? =
+        AudioEngineService.exportSnapshotWav(context)
 
     /**
      * JNI CSV rows are `name|addr|USB|enc` — the 4th field is the beacon's

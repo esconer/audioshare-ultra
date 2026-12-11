@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -39,12 +41,10 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SurroundSound
 import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -1102,7 +1102,7 @@ private fun MasterVolumeTransportCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
-                        imageVector = if (isLocallyMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        imageVector = if (isLocallyMuted) Icons.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = null,
                         tint = if (isLocallyMuted) tokens.dangerText else tokens.textSecondary,
                         modifier = Modifier.size(16.dp)
@@ -1672,7 +1672,7 @@ private fun QuickActionDock(
                 modifier = Modifier.weight(1f)
             )
             DockActionItem(
-                icon = Icons.Rounded.ShowChart,
+                icon = Icons.AutoMirrored.Rounded.ShowChart,
                 label = "Telemetry",
                 tint = tokens.warn,
                 onClick = onOpenTelemetry,

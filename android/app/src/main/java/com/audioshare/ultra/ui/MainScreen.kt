@@ -159,6 +159,7 @@ private fun MainScreenContent(
     var hasLocalNetworkPerm by remember { mutableStateOf(MainActivity.hasLocalNetworkPermission(context)) }
     var localNetworkPermDenied by remember { mutableStateOf(false) }
     var pendingLanConnect by remember { mutableStateOf<Triple<String, Boolean?, String>?>(null) }
+    var pendingWolHost by remember { mutableStateOf<WolHostEntry?>(null) }
     var pendingEncryptedHost by remember { mutableStateOf<DiscoveredHostItem?>(null) }
     var promptPinInput by remember { mutableStateOf("") }
 
@@ -336,6 +337,20 @@ private fun MainScreenContent(
         }
     }
 
+    fun sendWolToHost(wolHost: WolHostEntry) {
+        scope.launch {
+            val res = WakeOnLanHelper.sendMagicPacket(wolHost.mac, wolHost.lastIp)
+            if (res.isSuccess) {
+                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
+                if (wolHost.lastIp.isNotBlank()) {
+                    hostAddress = wolHost.lastIp
+                }
+            } else {
+                snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
+            }
+        }
+    }
+
     val localNetworkPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -343,16 +358,24 @@ private fun MainScreenContent(
         localNetworkPermDenied = !hasLocalNetworkPerm
         val queued = pendingLanConnect
         pendingLanConnect = null
+        val queuedWol = pendingWolHost
+        pendingWolHost = null
         if (hasLocalNetworkPerm) {
             AudioEngineService.nativeSetScannerPaused(false)
             if (queued != null) {
                 launchConnectToHost(queued.first, queued.second, queued.third)
             }
+            if (queuedWol != null) {
+                sendWolToHost(queuedWol)
+            }
         } else {
             scope.launch {
-                snackbarHostState.showSnackbar(
+                val deniedMsg = if (queuedWol != null) {
+                    "Local Network permission is required to send Wake-on-LAN packets."
+                } else {
                     "Local Network permission is needed for Wi-Fi streaming. USB (127.0.0.1) still works."
-                )
+                }
+                snackbarHostState.showSnackbar(deniedMsg)
             }
         }
     }
@@ -677,16 +700,19 @@ private fun MainScreenContent(
                         connectToHost(hostAddress, null, pinCode)
                     },
                     onWakeWolHost = { wolHost ->
-                        scope.launch {
-                            val res = WakeOnLanHelper.sendMagicPacket(wolHost.mac)
-                            if (res.isSuccess) {
-                                snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
-                                if (wolHost.lastIp.isNotBlank()) {
-                                    hostAddress = wolHost.lastIp
-                                }
-                            } else {
-                                snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
+                        if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                            !MainActivity.hasLocalNetworkPermission(context)
+                        ) {
+                            hasLocalNetworkPerm = false
+                            pendingWolHost = wolHost
+                            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    "Local Network permission is required to send Wake-on-LAN packets."
+                                )
                             }
+                        } else {
+                            sendWolToHost(wolHost)
                         }
                     },
                     onSaveWolHost = { name, mac, lastIp -> vm.saveWolHost(name, mac, lastIp) },
@@ -732,7 +758,7 @@ private fun MainScreenContent(
                         scope.launch {
                             val savedPath = withContext(Dispatchers.IO) { vm.exportSnapshotWav(context) }
                             val msg = if (savedPath != null) {
-                                "Saved 30s audio snapshot: $savedPath"
+                                "Saved 30s replay to $savedPath"
                             } else {
                                 "No audio buffered yet — stream audio first to export a 30s WAV replay"
                             }
