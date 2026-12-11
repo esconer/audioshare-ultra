@@ -1163,9 +1163,10 @@ fn should_jump_live_edge_blackout(
 const MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS: u16 = 80;
 /// Minimum wall-clock RX packet silence required to classify a blackout as a
 /// genuine isolated AP roam (zero audio packets arriving), distinguishing it
-/// from sustained extreme Wi-Fi loss where late/bursty packets keep trickling
-/// in while the playhead starves.
-const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = Duration::from_millis(280);
+/// from both sustained extreme Wi-Fi loss (where late/bursty packets keep
+/// trickling in) and periodic off-channel OS Wi-Fi scans (which stall up to
+/// ~250-390 ms and re-arm scan_shield immediately on recovery).
+const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = Duration::from_millis(400);
 /// Short post-blackout window so a fresh live-edge clump arriving right after
 /// a stale AP flush burst can still snap cleanly to the live edge.
 const MEDIUM_BLACKOUT_RELOCK_WINDOW: Duration = Duration::from_millis(250);
@@ -1186,7 +1187,7 @@ fn medium_blackout_relock_cushion(
 }
 
 /// Returns `true` when an empty-tick stall qualifies as a genuine isolated AP
-/// roam blackout (both `>= 200 ms` playhead starvation and `>= 280 ms` total
+/// roam blackout (both `>= 200 ms` playhead starvation and `>= 400 ms` total
 /// RX packet silence, not already inside an active storm `scan_shield`, and
 /// outside the post-relock cooldown).
 #[inline]
@@ -1203,7 +1204,7 @@ fn should_arm_medium_blackout_relock(
 }
 
 /// Returns `true` when recovering from a genuine isolated medium Wi-Fi roaming
-/// blackout (`>= 200 ms` empty ticks AND `>= 280 ms` total RX silence, with no
+/// blackout (`>= 200 ms` empty ticks AND `>= 400 ms` total RX silence, with no
 /// pre-existing storm `scan_shield` and outside the post-relock cooldown) and
 /// a fresh arrival clump sits substantially ahead of the post-roam target
 /// cushion. Bypasses the roam-induced `scan_shield` so the playhead re-locks
@@ -9685,8 +9686,8 @@ mod tests {
 
     #[test]
     fn test_medium_blackout_relock_and_bt_coex_floor() {
-        let roam_silence = Duration::from_millis(320);
-        // True isolated roam blackout (>= 80 empty ticks AND >= 280 ms total RX silence)
+        let roam_silence = Duration::from_millis(420);
+        // True isolated roam blackout (>= 80 empty ticks AND >= 400 ms total RX silence)
         // arms and re-locks even after roam-induced scan_shield inflated.
         assert!(should_arm_medium_blackout_relock(
             80,
@@ -9774,9 +9775,9 @@ mod tests {
 
     #[test]
     fn test_medium_blackout_relock_blocks_mid_storm_extreme_loss_allows_isolated_roam() {
-        // Mid-storm 28% Wi-Fi loss: playhead starves >= 80 empty ticks while late/bursty
-        // packets keep trickling in (RX silence < 280 ms) -> must NOT arm or relock.
-        let trickle_silence = Duration::from_millis(140);
+        // Mid-storm 28% Wi-Fi loss or periodic OS Wi-Fi scan (<= 390 ms stall):
+        // RX silence < 400 ms -> must NOT arm or relock.
+        let trickle_silence = Duration::from_millis(390);
         assert!(!should_arm_medium_blackout_relock(
             96,
             trickle_silence,
@@ -9795,8 +9796,8 @@ mod tests {
         ));
 
         // Mid-storm with pre-existing scan_shield already active before the stall:
-        // even a >= 300 ms silence gap must NOT collapse scan_shield or relock.
-        let deep_silence = Duration::from_millis(360);
+        // even a >= 420 ms silence gap must NOT collapse scan_shield or relock.
+        let deep_silence = Duration::from_millis(420);
         assert!(!should_arm_medium_blackout_relock(
             120,
             deep_silence,
@@ -9832,9 +9833,9 @@ mod tests {
             180
         ));
 
-        // Genuine isolated 300-420 ms AP roam blackout (zero RX packets, no pre-blackout
+        // Genuine isolated >= 400 ms AP roam blackout (zero RX packets, no pre-blackout
         // scan_shield, outside cooldown) arms and relocks cleanly.
-        for roam_ms in [300u64, 420u64] {
+        for roam_ms in [400u64, 420u64] {
             let silence = Duration::from_millis(roam_ms);
             assert!(should_arm_medium_blackout_relock(100, silence, false, false));
             assert!(should_relock_medium_blackout(
