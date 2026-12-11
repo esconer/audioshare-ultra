@@ -353,7 +353,7 @@ private fun RadarStatusBanner(
                     1.dp,
                     if (isBatteryUnrestricted) tokens.accent.copy(alpha = 0.35f) else tokens.warn.copy(alpha = 0.45f)
                 ),
-                modifier = Modifier.clickable(enabled = !isBatteryUnrestricted) {
+                modifier = Modifier.clickable {
                     onRequestBatteryExemption()
                 }
             ) {
@@ -408,7 +408,11 @@ private fun HostsAndWolSection(
 
     if (discoveredHosts.isNotEmpty()) {
         discoveredHosts.forEach { host ->
-            FlagshipCard(contentPadding = 14.dp, contentSpacing = 12.dp) {
+            FlagshipCard(
+                modifier = Modifier.clickable { onConnectDiscovered(host) },
+                contentPadding = 14.dp,
+                contentSpacing = 12.dp
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -472,7 +476,7 @@ private fun HostsAndWolSection(
                         border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.32f))
                     ) {
                         Text(
-                            text = if (host.isUsb) "USB Direct" else "Wi-Fi",
+                            text = if (host.isUsb) "USB Direct · 2.5ms" else "Wi-Fi · LAN",
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,

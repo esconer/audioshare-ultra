@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -17,8 +19,10 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,6 +33,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -49,7 +56,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -111,10 +121,36 @@ private fun buildAndroidDiagnosticsReport(context: Context): String? {
     return header + nativeDiag + crashTail
 }
 
+private fun detectActiveOutputRoute(context: Context, btMs: Long): String {
+    if (btMs > 0L) return "Bluetooth"
+    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "Speaker"
+    val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return "Speaker"
+    val hasBt = outputs.any { d ->
+        d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+    }
+    if (hasBt) return "Bluetooth"
+    val hasUsb = outputs.any { d ->
+        d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+    }
+    if (hasUsb) return "USB"
+    val hasWired = outputs.any { d ->
+        d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+    }
+    if (hasWired) return "Wired"
+    return "Speaker"
+}
+
 @Composable
 fun MainScreen(vm: AudioShareViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
-    AudioShareStudioTheme(useMaterialYou = state.useMaterialYou) {
+    AudioShareStudioTheme(
+        useMaterialYou = state.useMaterialYou,
+        m3ColorSeed = state.m3ColorSeed
+    ) {
         MainScreenContent(vm = vm, state = state)
     }
 }
@@ -154,7 +190,11 @@ private fun MainScreenContent(
     var showQrScanner by remember { mutableStateOf(false) }
     var showPartyQrDialog by remember { mutableStateOf(false) }
     var showAppSourcePicker by remember { mutableStateOf(false) }
+    var showRouteProfileDialog by remember { mutableStateOf(false) }
     var manualAuthError by remember { mutableStateOf<String?>(null) }
+    var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
+    var djSavedMicMuted by remember { mutableStateOf<Boolean?>(null) }
+    var lastObservedRoute by remember { mutableStateOf<String?>(null) }
 
     var hasLocalNetworkPerm by remember { mutableStateOf(MainActivity.hasLocalNetworkPermission(context)) }
     var localNetworkPermDenied by remember { mutableStateOf(false) }
@@ -562,6 +602,7 @@ private fun MainScreenContent(
                     runCatching { AudioEngineService.nativeGetDiscoveredHosts() }.getOrDefault("")
                 }
                 discoveredHosts = vm.parseDiscoveredCsv(csv)
+                vm.setActiveOutputRoute(detectActiveOutputRoute(context, vm.telemetry.value.btMs))
                 delay(2000)
             }
         }
@@ -613,6 +654,25 @@ private fun MainScreenContent(
                     }
                 }
                 delay(if (isConnected) 60 else 250)
+            }
+        }
+    }
+
+    LaunchedEffect(state.btEarbudsDetected) {
+        vm.setActiveOutputRoute(detectActiveOutputRoute(context, vm.telemetry.value.btMs))
+    }
+
+    LaunchedEffect(state.activeOutputRoute, state.perRouteProfilesEnabled) {
+        val currentRoute = state.activeOutputRoute
+        val previousRoute = lastObservedRoute
+        lastObservedRoute = currentRoute
+        if (previousRoute != null && previousRoute != currentRoute && state.perRouteProfilesEnabled) {
+            vm.loadRouteProfile(currentRoute)?.let { prof ->
+                preampGainDb = prof.preampGainDb
+                bassDb = prof.bassDb
+                vocalDb = prof.vocalDb
+                trebleDb = prof.trebleDb
+                syncAndSaveDsp(updatePreamp = true)
             }
         }
     }
@@ -744,6 +804,7 @@ private fun MainScreenContent(
                     qualityMode = qualityMode,
                     preampGainDb = preampGainDb,
                     dolbyEffects = dolbyEffects,
+                    activeOutputRoute = state.activeOutputRoute,
                     sharePhoneMic = sharePhoneMic,
                     isMicMuted = isMicMuted,
                     castPhoneInternalAudio = castPhoneInternalAudio,
@@ -840,6 +901,7 @@ private fun MainScreenContent(
                     },
                     onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
                     onSelectQuickQuality = { mode, cmd -> selectHostQualityMode(mode, cmd) },
+                    onOpenRouteProfile = { showRouteProfileDialog = true },
                     onTogglePhoneMic = { enabled ->
                         if (!enabled) {
                             sendServiceAction(
@@ -870,6 +932,47 @@ private fun MainScreenContent(
                                 action = AudioEngineService.ACTION_TOGGLE_MIC_MUTE
                             }
                         )
+                    },
+                    onSetMicMuted = { muted ->
+                        sendServiceAction(
+                            context,
+                            Intent(context, AudioEngineService::class.java).apply {
+                                action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                putExtra("MIC_MUTED", muted)
+                            }
+                        )
+                    },
+                    onDjDuckStart = {
+                        val saved = djSavedPreamp ?: preampGainDb.also { djSavedPreamp = it }
+                        preampGainDb = (saved - 12f).coerceAtLeast(-12f)
+                        applyDspLive(updatePreamp = true)
+                        if (sharePhoneMic && isMicMuted) {
+                            djSavedMicMuted = true
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                    putExtra("MIC_MUTED", false)
+                                }
+                            )
+                        }
+                    },
+                    onDjDuckEnd = {
+                        djSavedPreamp?.let { prev ->
+                            preampGainDb = prev
+                            applyDspLive(updatePreamp = true)
+                            djSavedPreamp = null
+                        }
+                        if (djSavedMicMuted == true) {
+                            djSavedMicMuted = null
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                    putExtra("MIC_MUTED", true)
+                                }
+                            )
+                        }
                     },
                     onTogglePartyCast = { enabled ->
                         if (enabled) {
@@ -978,11 +1081,12 @@ private fun MainScreenContent(
                 applyDspLive()
             },
             onBandFinished = { syncAndSaveDsp() },
-            onApplyPreset = { b, v, tr ->
+            onApplyPreset = { p, b, v, tr ->
+                preampGainDb = p
                 bassDb = b
                 vocalDb = v
                 trebleDb = tr
-                syncAndSaveDsp()
+                syncAndSaveDsp(updatePreamp = true)
             },
             onResetAll = {
                 preampGainDb = 0f
@@ -1062,7 +1166,15 @@ private fun MainScreenContent(
                 } else {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
-                    scope.launch { snackbarHostState.showSnackbar("Diagnostics copied (${diag.length} chars)") }
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
+                        putExtra(Intent.EXTRA_TEXT, diag)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
+                    }
+                    scope.launch { snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)") }
                 }
             },
             onDismiss = { activeSheet = ActiveSheet.NONE }
@@ -1070,11 +1182,16 @@ private fun MainScreenContent(
 
         ActiveSheet.PRO -> ProSettingsSheet(
             useMaterialYou = state.useMaterialYou,
+            m3ColorSeed = state.m3ColorSeed,
             qualityMode = qualityMode,
             compressedBitrateKbps = compressedBitrateKbps,
             isConnected = isConnected,
+            exclusiveAudioFocus = state.exclusiveAudioFocus,
+            stopOnDisconnect = state.stopOnDisconnect,
+            mediaStyleNotification = state.mediaStyleNotification,
             appVersion = remember(context) { appVersionLabel(context) },
             onToggleMaterialYou = { enabled -> vm.setMaterialYouEnabled(enabled) },
+            onSelectM3ColorSeed = { seed -> vm.setM3ColorSeed(seed) },
             onSelectQualityMode = { mode, cmd -> selectHostQualityMode(mode, cmd) },
             onSelectBitrate = { kbps, idx ->
                 if (!isConnected) {
@@ -1083,6 +1200,29 @@ private fun MainScreenContent(
                     compressedBitrateKbps = kbps
                     prefs.edit().putInt("target_bitrate_kbps", kbps).apply()
                     AudioEngineService.nativeSendMediaCommand(30 + idx)
+                }
+            },
+            onToggleExclusiveAudioFocus = { enabled ->
+                vm.setExclusiveAudioFocus(enabled)
+                if (isConnected) {
+                    sendServiceAction(
+                        context,
+                        Intent(context, AudioEngineService::class.java).apply {
+                            action = AudioEngineService.ACTION_APPLY_SAFEGUARDS
+                        }
+                    )
+                }
+            },
+            onToggleStopOnDisconnect = { enabled -> vm.setStopOnDisconnect(enabled) },
+            onToggleMediaStyleNotification = { enabled ->
+                vm.setMediaStyleNotification(enabled)
+                if (isConnected) {
+                    sendServiceAction(
+                        context,
+                        Intent(context, AudioEngineService::class.java).apply {
+                            action = AudioEngineService.ACTION_APPLY_SAFEGUARDS
+                        }
+                    )
                 }
             },
             onDismiss = { activeSheet = ActiveSheet.NONE }
@@ -1152,6 +1292,83 @@ private fun MainScreenContent(
             pinCode = if (castPhoneInternalAudio) AudioEngineService.activePartyPin else pinCode,
             onDismiss = { showPartyQrDialog = false },
             onCopied = { scope.launch { snackbarHostState.showSnackbar("Party link copied") } }
+        )
+    }
+
+    if (showRouteProfileDialog) {
+        val route = state.activeOutputRoute
+        val savedProf = vm.loadRouteProfile(route)
+        AlertDialog(
+            onDismissRequest = { showRouteProfileDialog = false },
+            title = { Text("Output Route · $route") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (savedProf != null) {
+                            "Saved DSP: Pre %+.1f · Bass %+.1f · Mid %+.1f · Treble %+.1f dB".format(
+                                savedProf.preampGainDb,
+                                savedProf.bassDb,
+                                savedProf.vocalDb,
+                                savedProf.trebleDb
+                            )
+                        } else {
+                            "No custom EQ/Pre-Amp profile saved for $route yet."
+                        },
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = tokens.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Restore Per-Route EQ",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Remembers EQ + Pre-Amp for Speaker, Wired, USB & BT",
+                                fontSize = 11.sp,
+                                color = tokens.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = state.perRouteProfilesEnabled,
+                            onCheckedChange = { vm.setPerRouteProfilesEnabled(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = tokens.onAccent,
+                                checkedTrackColor = tokens.accent
+                            )
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.saveRouteProfile(route, preampGainDb, bassDb, vocalDb, trebleDb)
+                    showRouteProfileDialog = false
+                    scope.launch { snackbarHostState.showSnackbar("Saved EQ + Pre-Amp profile for $route") }
+                }) { Text("Save Current EQ") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        vm.resetRouteProfile(route)
+                        preampGainDb = 0f
+                        bassDb = 0f
+                        vocalDb = 0f
+                        trebleDb = 0f
+                        syncAndSaveDsp(updatePreamp = true)
+                        showRouteProfileDialog = false
+                        scope.launch { snackbarHostState.showSnackbar("Reset $route profile to Flat Studio") }
+                    }) { Text("Reset Route") }
+                    TextButton(onClick = { showRouteProfileDialog = false }) { Text("Close") }
+                }
+            }
         )
     }
 

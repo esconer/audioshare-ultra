@@ -61,16 +61,20 @@ import kotlin.math.exp
 
 private data class EqPreset(
     val label: String,
+    val preamp: Float,
     val bass: Float,
     val vocal: Float,
     val treble: Float
 )
 
+// Exact preset values from flagship prototype EQ_PRESETS:
+// flat: [0, 0, 0, 0], bass: [-1.5, 7.5, -1.0, 1.5],
+// vocal: [0.5, -2.5, 5.5, 2.0], fps: [1.0, -3.5, 4.5, 6.0]
 private val EQ_PRESETS = listOf(
-    EqPreset("Flat Studio", 0f, 0f, 0f),
-    EqPreset("Bass Boost", 6.5f, 0f, 1.5f),
-    EqPreset("Vocal Clarity", -2f, 5.5f, 2f),
-    EqPreset("FPS Steps", -3f, 6f, 4.5f)
+    EqPreset("Flat Studio", preamp = 0f, bass = 0f, vocal = 0f, treble = 0f),
+    EqPreset("Bass Boost", preamp = -1.5f, bass = 7.5f, vocal = -1.0f, treble = 1.5f),
+    EqPreset("Vocal Clarity", preamp = 0.5f, bass = -2.5f, vocal = 5.5f, treble = 2.0f),
+    EqPreset("FPS Steps", preamp = 1.0f, bass = -3.5f, vocal = 4.5f, treble = 6.0f)
 )
 
 private val EQ_NODE_X = floatArrayOf(0.18f, 0.62f, 0.88f) // 90Hz, 2.5kHz, 10kHz
@@ -92,7 +96,7 @@ fun EqSheet(
     onVocalChanged: (Float) -> Unit,
     onTrebleChanged: (Float) -> Unit,
     onBandFinished: () -> Unit,
-    onApplyPreset: (bass: Float, vocal: Float, treble: Float) -> Unit,
+    onApplyPreset: (preamp: Float, bass: Float, vocal: Float, treble: Float) -> Unit,
     onResetAll: () -> Unit,
     onNightModeChanged: (Boolean) -> Unit,
     onCrossfeedChanged: (Boolean) -> Unit,
@@ -171,7 +175,7 @@ fun EqSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Interactive Direct-Drag 3-Band EQ Canvas
                 FlagshipSubCard(contentPadding = 10.dp) {
@@ -259,8 +263,8 @@ fun EqSheet(
                             val vocalD = (t - 0.62f) / 0.16f
                             val vocalW = exp((-vocalD * vocalD).toDouble()).toFloat()
                             val trebleW = 1f / (1f + exp((-(t - 0.78f) * 14f).toDouble()).toFloat())
-                            return (bassDb * bassW + vocalDb * vocalW + trebleDb * trebleW)
-                                .coerceIn(-13f, 13f)
+                            return (preampGainDb * 0.55f + bassDb * bassW + vocalDb * vocalW + trebleDb * trebleW)
+                                .coerceIn(-14f, 14f)
                         }
 
                         val steps = 64
@@ -269,7 +273,7 @@ fun EqSheet(
                         for (i in 0..steps) {
                             val t = i.toFloat() / steps
                             val x = t * w
-                            val y = midY - (evalDb(t) / 13f) * (h * 0.42f)
+                            val y = midY - (evalDb(t) / 15f) * (h * 0.42f)
                             if (i == 0) {
                                 strokePath.moveTo(x, y)
                                 fillPath.moveTo(x, midY)
@@ -294,11 +298,10 @@ fun EqSheet(
                             style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
                         )
 
-                        // Draw the 3 draggable band handles
-                        val bandValues = floatArrayOf(bassDb, vocalDb, trebleDb)
+                        // Draw the 3 draggable band handles directly on the composite curve
                         for (i in EQ_NODE_X.indices) {
                             val nx = EQ_NODE_X[i] * w
-                            val ny = midY - (bandValues[i].coerceIn(-12f, 12f) / 13f) * (h * 0.42f)
+                            val ny = midY - (evalDb(EQ_NODE_X[i]) / 15f) * (h * 0.42f)
                             val dragging = activeDragBand == i
                             val r = if (dragging) 9.dp.toPx() else 7.dp.toPx()
                             drawCircle(
@@ -350,7 +353,8 @@ fun EqSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     EQ_PRESETS.forEach { preset ->
-                        val selected = abs(bassDb - preset.bass) < 0.05f &&
+                        val selected = abs(preampGainDb - preset.preamp) < 0.05f &&
+                            abs(bassDb - preset.bass) < 0.05f &&
                             abs(vocalDb - preset.vocal) < 0.05f &&
                             abs(trebleDb - preset.treble) < 0.05f
                         Surface(
@@ -358,7 +362,7 @@ fun EqSheet(
                                 .weight(1f)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onApplyPreset(preset.bass, preset.vocal, preset.treble)
+                                    onApplyPreset(preset.preamp, preset.bass, preset.vocal, preset.treble)
                                 },
                             shape = RoundedCornerShape(12.dp),
                             color = if (selected) tokens.accentSoft else tokens.surface2,
@@ -384,8 +388,8 @@ fun EqSheet(
                     }
                 }
 
-                // Precision Sliders (Pre-Amp + 3 Parametric Bands)
-                FlagshipSubCard(contentSpacing = 6.dp) {
+                // Precision Sliders — each in its own FlagshipSubCard matching prototype
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
                     EqBandSliderRow(
                         label = "Studio Pre-Amp (True-Peak Limited)",
                         valueDb = preampGainDb,
@@ -393,6 +397,8 @@ fun EqSheet(
                         onValueChange = onPreampChanged,
                         onValueChangeFinished = onPreampFinished
                     )
+                }
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
                     EqBandSliderRow(
                         label = "Sub-Bass · 90 Hz",
                         valueDb = bassDb,
@@ -400,6 +406,8 @@ fun EqSheet(
                         onValueChange = onBassChanged,
                         onValueChangeFinished = onBandFinished
                     )
+                }
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
                     EqBandSliderRow(
                         label = "Vocal Presence · 2.5 kHz",
                         valueDb = vocalDb,
@@ -407,6 +415,8 @@ fun EqSheet(
                         onValueChange = onVocalChanged,
                         onValueChangeFinished = onBandFinished
                     )
+                }
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
                     EqBandSliderRow(
                         label = "Treble Air · 10 kHz",
                         valueDb = trebleDb,

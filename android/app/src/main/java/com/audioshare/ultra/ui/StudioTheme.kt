@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Design tokens faithfully matching the AudioShare Ultra flagship prototype:
- * Studio Obsidian default + Material You Dynamic Color expressive mode.
+ * Studio Obsidian default + Material You (4 selectable dark seeds + optional Android 12+ System).
  */
 @Immutable
 data class StudioThemeTokens(
@@ -60,12 +60,31 @@ data class StudioThemeTokens(
     val innerRadius: Dp
 )
 
+enum class MaterialYouSeed(
+    val key: String,
+    val label: String,
+    val swatchBg: Color,
+    val swatchAccent: Color
+) {
+    SAGE("m3-sage", "Sage", Color(0xFF171F19), Color(0xFF7DDC9B)),
+    COBALT("m3-cobalt", "Cobalt", Color(0xFF161C2B), Color(0xFF8AB4FF)),
+    CLAY("m3-terracotta", "Clay", Color(0xFF211816), Color(0xFFFFB49A)),
+    VIOLET("m3-amethyst", "Violet", Color(0xFF1D1627), Color(0xFFD2AAFF));
+
+    companion object {
+        const val KEY_SYSTEM = "system"
+
+        fun fromKey(key: String?): MaterialYouSeed =
+            entries.firstOrNull { it.key == key } ?: SAGE
+    }
+}
+
 val StudioObsidianTokens = StudioThemeTokens(
     phoneBg = Color(0xFF080B10),
     surface1 = Color(0xFF10151E),
     surface2 = Color(0xFF171E2B),
     surface3 = Color(0xFF20293A),
-    borderHair = Color(0x14FFFFFF),
+    borderHair = Color(0x13FFFFFF),
     borderStrong = Color(0x29FFFFFF),
     specular = Color(0x24FFFFFF),
     textPrimary = Color(0xFFF5F8FC),
@@ -88,58 +107,157 @@ val StudioObsidianTokens = StudioThemeTokens(
     innerRadius = 16.dp
 )
 
-private val StudioObsidianColorScheme = darkColorScheme(
-    primary = Color(0xFF10B981),
-    onPrimary = Color(0xFF05100B),
-    primaryContainer = Color(0xFF064E3B),
-    onPrimaryContainer = Color(0xFFD1FAE5),
-    secondary = Color(0xFF38BDF8),
-    onSecondary = Color(0xFF061520),
-    secondaryContainer = Color(0xFF171E2B),
-    onSecondaryContainer = Color(0xFFE0F2FE),
-    tertiary = Color(0xFFA855F7),
+private val M3SageTokens = StudioThemeTokens(
+    phoneBg = Color(0xFF0E130F),
+    surface1 = Color(0xFF171F19),
+    surface2 = Color(0xFF212C24),
+    surface3 = Color(0xFF2C3A30),
+    borderHair = Color(0x1FBAF0C6),
+    borderStrong = Color(0x40BAF0C6),
+    specular = Color(0x2ED2FFDC),
+    textPrimary = Color(0xFFEEF6EF),
+    textSecondary = Color(0xFFA8BBAE),
+    textMuted = Color(0xFF738878),
+    accent = Color(0xFF7DDC9B),
+    onAccent = Color(0xFF072110),
+    accentSoft = Color(0x2E7DDC9B),
+    accentGlow = Color(0x577DDC9B),
+    accent2 = Color(0xFFA8EBD0),
+    party = Color(0xFFA855F7),
+    partySoft = Color(0x29A855F7),
+    partyText = Color(0xFFD8B4FE),
+    warn = Color(0xFFF59E0B),
+    warnSoft = Color(0x26F59E0B),
+    danger = Color(0xFFF43F5E),
+    dangerSoft = Color(0x26F43F5E),
+    dangerText = Color(0xFFFDA4AF),
+    cardRadius = 28.dp,
+    innerRadius = 18.dp
+)
+
+private val M3CobaltTokens = StudioThemeTokens(
+    phoneBg = Color(0xFF0D111A),
+    surface1 = Color(0xFF161C2B),
+    surface2 = Color(0xFF20293E),
+    surface3 = Color(0xFF2A3652),
+    borderHair = Color(0x1FADC8FF),
+    borderStrong = Color(0x40ADC8FF),
+    specular = Color(0x2ECDDEFF),
+    textPrimary = Color(0xFFEEF3FF),
+    textSecondary = Color(0xFFA7B6D6),
+    textMuted = Color(0xFF7080A4),
+    accent = Color(0xFF8AB4FF),
+    onAccent = Color(0xFF071936),
+    accentSoft = Color(0x2E8AB4FF),
+    accentGlow = Color(0x5C8AB4FF),
+    accent2 = Color(0xFFC6D9FF),
+    party = Color(0xFFA855F7),
+    partySoft = Color(0x29A855F7),
+    partyText = Color(0xFFD8B4FE),
+    warn = Color(0xFFF59E0B),
+    warnSoft = Color(0x26F59E0B),
+    danger = Color(0xFFF43F5E),
+    dangerSoft = Color(0x26F43F5E),
+    dangerText = Color(0xFFFDA4AF),
+    cardRadius = 28.dp,
+    innerRadius = 18.dp
+)
+
+private val M3ClayTokens = StudioThemeTokens(
+    phoneBg = Color(0xFF15100F),
+    surface1 = Color(0xFF211816),
+    surface2 = Color(0xFF2E221E),
+    surface3 = Color(0xFF3D2D28),
+    borderHair = Color(0x1FFFC4AD),
+    borderStrong = Color(0x40FFC4AD),
+    specular = Color(0x2EFFDACA),
+    textPrimary = Color(0xFFFCF1ED),
+    textSecondary = Color(0xFFCBAAA0),
+    textMuted = Color(0xFF96776E),
+    accent = Color(0xFFFFB49A),
+    onAccent = Color(0xFF2B1208),
+    accentSoft = Color(0x2EFFB49A),
+    accentGlow = Color(0x5CFFB49A),
+    accent2 = Color(0xFFFFD7C7),
+    party = Color(0xFFA855F7),
+    partySoft = Color(0x29A855F7),
+    partyText = Color(0xFFD8B4FE),
+    warn = Color(0xFFF59E0B),
+    warnSoft = Color(0x26F59E0B),
+    danger = Color(0xFFF43F5E),
+    dangerSoft = Color(0x26F43F5E),
+    dangerText = Color(0xFFFDA4AF),
+    cardRadius = 28.dp,
+    innerRadius = 18.dp
+)
+
+private val M3VioletTokens = StudioThemeTokens(
+    phoneBg = Color(0xFF120E18),
+    surface1 = Color(0xFF1D1627),
+    surface2 = Color(0xFF281F36),
+    surface3 = Color(0xFF352947),
+    borderHair = Color(0x1FDBBCFF),
+    borderStrong = Color(0x40DBBCFF),
+    specular = Color(0x2EEBD4FF),
+    textPrimary = Color(0xFFF7F0FD),
+    textSecondary = Color(0xFFBAA9CE),
+    textMuted = Color(0xFF84729B),
+    accent = Color(0xFFD2AAFF),
+    onAccent = Color(0xFF1E0B33),
+    accentSoft = Color(0x2ED2AAFF),
+    accentGlow = Color(0x5CD2AAFF),
+    accent2 = Color(0xFFEAD6FF),
+    party = Color(0xFFA855F7),
+    partySoft = Color(0x29A855F7),
+    partyText = Color(0xFFD8B4FE),
+    warn = Color(0xFFF59E0B),
+    warnSoft = Color(0x26F59E0B),
+    danger = Color(0xFFF43F5E),
+    dangerSoft = Color(0x26F43F5E),
+    dangerText = Color(0xFFFDA4AF),
+    cardRadius = 28.dp,
+    innerRadius = 18.dp
+)
+
+private fun colorSchemeFromTokens(t: StudioThemeTokens): ColorScheme = darkColorScheme(
+    primary = t.accent,
+    onPrimary = t.onAccent,
+    primaryContainer = t.surface3,
+    onPrimaryContainer = t.textPrimary,
+    secondary = t.accent2,
+    onSecondary = t.onAccent,
+    secondaryContainer = t.surface2,
+    onSecondaryContainer = t.textPrimary,
+    tertiary = t.party,
     onTertiary = Color(0xFF1C0A2E),
-    background = Color(0xFF080B10),
-    onBackground = Color(0xFFF5F8FC),
-    surface = Color(0xFF10151E),
-    onSurface = Color(0xFFF5F8FC),
-    surfaceVariant = Color(0xFF171E2B),
-    onSurfaceVariant = Color(0xFF9AA7BD),
-    outline = Color(0x29FFFFFF),
-    error = Color(0xFFF43F5E),
+    background = t.phoneBg,
+    onBackground = t.textPrimary,
+    surface = t.surface1,
+    onSurface = t.textPrimary,
+    surfaceVariant = t.surface2,
+    onSurfaceVariant = t.textSecondary,
+    outline = t.borderStrong,
+    error = t.danger,
     onError = Color(0xFFFFFFFF)
 )
 
-/** Graceful fallback palette when Material You is toggled on Android < 12. */
-private val MaterialYouFallbackColorScheme = darkColorScheme(
-    primary = Color(0xFF7DDC9B),
-    onPrimary = Color(0xFF072110),
-    primaryContainer = Color(0xFF1B3B25),
-    onPrimaryContainer = Color(0xFFC8F7D6),
-    secondary = Color(0xFFA8EBD0),
-    onSecondary = Color(0xFF082118),
-    secondaryContainer = Color(0xFF212C24),
-    onSecondaryContainer = Color(0xFFEEF6EF),
-    tertiary = Color(0xFFD2AAFF),
-    background = Color(0xFF0E130F),
-    onBackground = Color(0xFFEEF6EF),
-    surface = Color(0xFF171F19),
-    onSurface = Color(0xFFEEF6EF),
-    surfaceVariant = Color(0xFF212C24),
-    onSurfaceVariant = Color(0xFFA8BBAE),
-    outline = Color(0x40BAF0C6),
-    error = Color(0xFFF43F5E),
-    onError = Color(0xFFFFFFFF)
-)
+private val StudioObsidianColorScheme = colorSchemeFromTokens(StudioObsidianTokens)
+
+private fun seedTokens(seedKey: String): StudioThemeTokens = when (MaterialYouSeed.fromKey(seedKey)) {
+    MaterialYouSeed.SAGE -> M3SageTokens
+    MaterialYouSeed.COBALT -> M3CobaltTokens
+    MaterialYouSeed.CLAY -> M3ClayTokens
+    MaterialYouSeed.VIOLET -> M3VioletTokens
+}
 
 private fun tokensFromDynamicScheme(scheme: ColorScheme): StudioThemeTokens = StudioThemeTokens(
     phoneBg = scheme.background,
     surface1 = scheme.surface,
     surface2 = scheme.surfaceVariant,
     surface3 = scheme.secondaryContainer,
-    borderHair = scheme.onSurface.copy(alpha = 0.10f),
-    borderStrong = scheme.onSurface.copy(alpha = 0.22f),
-    specular = scheme.primary.copy(alpha = 0.16f),
+    borderHair = scheme.onSurface.copy(alpha = 0.12f),
+    borderStrong = scheme.onSurface.copy(alpha = 0.25f),
+    specular = scheme.primary.copy(alpha = 0.18f),
     textPrimary = scheme.onSurface,
     textSecondary = scheme.onSurfaceVariant,
     textMuted = scheme.onSurfaceVariant.copy(alpha = 0.72f),
@@ -156,7 +274,7 @@ private fun tokensFromDynamicScheme(scheme: ColorScheme): StudioThemeTokens = St
     danger = scheme.error,
     dangerSoft = scheme.error.copy(alpha = 0.16f),
     dangerText = Color(0xFFFDA4AF),
-    cardRadius = 26.dp,
+    cardRadius = 28.dp,
     innerRadius = 18.dp
 )
 
@@ -165,23 +283,27 @@ val LocalStudioTokens = staticCompositionLocalOf { StudioObsidianTokens }
 @Composable
 fun AudioShareStudioTheme(
     useMaterialYou: Boolean = false,
+    m3ColorSeed: String = MaterialYouSeed.SAGE.key,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val colorScheme = if (useMaterialYou) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            dynamicDarkColorScheme(context)
-        } else {
-            MaterialYouFallbackColorScheme
-        }
+    val useSystemDynamic = useMaterialYou &&
+        m3ColorSeed == MaterialYouSeed.KEY_SYSTEM &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    val colorScheme: ColorScheme
+    val tokens: StudioThemeTokens
+    if (!useMaterialYou) {
+        tokens = StudioObsidianTokens
+        colorScheme = StudioObsidianColorScheme
+    } else if (useSystemDynamic) {
+        colorScheme = dynamicDarkColorScheme(context)
+        tokens = tokensFromDynamicScheme(colorScheme)
     } else {
-        StudioObsidianColorScheme
+        tokens = seedTokens(m3ColorSeed)
+        colorScheme = colorSchemeFromTokens(tokens)
     }
-    val tokens = if (useMaterialYou) {
-        tokensFromDynamicScheme(colorScheme)
-    } else {
-        StudioObsidianTokens
-    }
+
     CompositionLocalProvider(LocalStudioTokens provides tokens) {
         MaterialTheme(
             colorScheme = colorScheme,

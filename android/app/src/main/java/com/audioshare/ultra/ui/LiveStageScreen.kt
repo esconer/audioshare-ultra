@@ -1,10 +1,17 @@
 package com.audioshare.ultra.ui
 
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -30,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ShowChart
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Equalizer
@@ -44,7 +52,6 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SurroundSound
-import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,17 +66,19 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -77,6 +86,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -85,7 +95,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 internal fun liveCodecModeName(mode: Long): String = when (mode.toInt()) {
     0 -> "LOSSLESS LPC"
@@ -118,6 +133,7 @@ fun LiveStageScreen(
     qualityMode: Int,
     preampGainDb: Float,
     dolbyEffects: Boolean,
+    activeOutputRoute: String,
     sharePhoneMic: Boolean,
     isMicMuted: Boolean,
     castPhoneInternalAudio: Boolean,
@@ -140,8 +156,12 @@ fun LiveStageScreen(
     onPreampChanged: (Float) -> Unit,
     onPreampFinished: () -> Unit,
     onSelectQuickQuality: (mode: Int, mediaCmd: Int) -> Unit,
+    onOpenRouteProfile: () -> Unit,
     onTogglePhoneMic: (Boolean) -> Unit,
     onToggleMicMute: () -> Unit,
+    onSetMicMuted: (Boolean) -> Unit,
+    onDjDuckStart: () -> Unit,
+    onDjDuckEnd: () -> Unit,
     onTogglePartyCast: (Boolean) -> Unit,
     onPartySilenceWarning: (Boolean) -> Unit,
     onOpenAppPicker: () -> Unit,
@@ -278,11 +298,13 @@ fun LiveStageScreen(
                                     isConnected = isConnected,
                                     isLocallyMuted = isLocallyMuted,
                                     dolbyEffects = dolbyEffects,
+                                    activeOutputRoute = activeOutputRoute,
                                     channelRole = channelRole,
                                     onDoubleTapMute = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         onToggleMute()
                                     },
+                                    onOpenRouteProfile = onOpenRouteProfile,
                                     onOpenSpatial = onOpenSpatialSheet,
                                     onClearLocalMute = onClearLocalMute
                                 )
@@ -315,11 +337,13 @@ fun LiveStageScreen(
                             isConnected = isConnected,
                             isLocallyMuted = isLocallyMuted,
                             dolbyEffects = dolbyEffects,
+                            activeOutputRoute = activeOutputRoute,
                             channelRole = channelRole,
                             onDoubleTapMute = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onToggleMute()
                             },
+                            onOpenRouteProfile = onOpenRouteProfile,
                             onOpenSpatial = onOpenSpatialSheet,
                             onClearLocalMute = onClearLocalMute
                         )
@@ -356,6 +380,7 @@ fun LiveStageScreen(
                                 enabled = !castPhoneInternalAudio,
                                 onTogglePhoneMic = onTogglePhoneMic,
                                 onToggleMicMute = onToggleMicMute,
+                                onSetMicMuted = onSetMicMuted,
                                 modifier = Modifier.weight(1f)
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -373,6 +398,8 @@ fun LiveStageScreen(
                                     onPartySilenceWarning = onPartySilenceWarning,
                                     onOpenAppPicker = onOpenAppPicker,
                                     onShowPartyQr = onShowPartyQr,
+                                    onDjDuckStart = onDjDuckStart,
+                                    onDjDuckEnd = onDjDuckEnd,
                                     onSelectPartyCodec = onSelectPartyCodec,
                                     onSelectPartyBitrate = onSelectPartyBitrate,
                                     onToggleForwardPartyPc = onToggleForwardPartyPc,
@@ -389,7 +416,8 @@ fun LiveStageScreen(
                             isMicMuted = isMicMuted,
                             enabled = !castPhoneInternalAudio,
                             onTogglePhoneMic = onTogglePhoneMic,
-                            onToggleMicMute = onToggleMicMute
+                            onToggleMicMute = onToggleMicMute,
+                            onSetMicMuted = onSetMicMuted
                         )
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             PartyBroadcastCard(
@@ -406,6 +434,8 @@ fun LiveStageScreen(
                                 onPartySilenceWarning = onPartySilenceWarning,
                                 onOpenAppPicker = onOpenAppPicker,
                                 onShowPartyQr = onShowPartyQr,
+                                onDjDuckStart = onDjDuckStart,
+                                onDjDuckEnd = onDjDuckEnd,
                                 onSelectPartyCodec = onSelectPartyCodec,
                                 onSelectPartyBitrate = onSelectPartyBitrate,
                                 onToggleForwardPartyPc = onToggleForwardPartyPc,
@@ -661,8 +691,10 @@ private fun HeroAudioHaloCard(
     isConnected: Boolean,
     isLocallyMuted: Boolean,
     dolbyEffects: Boolean,
+    activeOutputRoute: String,
     channelRole: Int,
     onDoubleTapMute: () -> Unit,
+    onOpenRouteProfile: () -> Unit,
     onOpenSpatial: () -> Unit,
     onClearLocalMute: () -> Unit
 ) {
@@ -693,18 +725,39 @@ private fun HeroAudioHaloCard(
         label = "vuR"
     )
 
+    val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
+    val haloPhase by phaseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "haloPhaseAngle"
+    )
+
     val estMs = t.estimatedLatencyTenthsMs / 10.0
     val routeLabel = when {
         t.btMs > 0L -> "BT A2DP (+${t.btMs}ms)"
-        dolbyEffects -> "Dolby Shared"
-        else -> "Wired / DAC"
+        dolbyEffects -> "$activeOutputRoute · Dolby"
+        activeOutputRoute == "USB" -> "USB DAC"
+        else -> activeOutputRoute
+    }
+    val totalFrames = (t.rxPackets + t.wsolaPlc).coerceAtLeast(1L)
+    val lossPct = if (t.rxPackets == 0L) 0.0 else (t.wsolaPlc.toDouble() / totalFrames.toDouble()) * 100.0
+    val lossText = if (lossPct < 0.05) "0%" else "${"%.1f".format(lossPct)}%"
+    val codecTag = when (t.codecMode.toInt()) {
+        0, 1 -> "BIT-PERFECT"
+        2, 4 -> "OPUS"
+        3 -> "DTX STANDBY"
+        else -> "WIRE V3"
     }
     val subStatus = when {
         !isConnected -> "STANDBY"
         isLocallyMuted -> "LOCAL MUTED"
         t.authErrors > 5L -> "PIN REJECTED"
-        t.dtxSilent == 1L -> "DTX STANDBY"
-        else -> "48 kHz · VOL ${t.hostVolumePct}%"
+        t.dtxSilent == 1L || t.codecMode == 3L -> "DTX STANDBY"
+        else -> "$codecTag · $lossText"
     }
     val haloColor = when {
         !isConnected -> tokens.textMuted
@@ -720,7 +773,7 @@ private fun HeroAudioHaloCard(
         contentPadding = 14.dp,
         contentSpacing = 10.dp
     ) {
-        // Top Route + Spatial Pill + Codec Badge
+        // Top Route Chip (clickable) + Spatial Pill + Codec Badge
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -729,10 +782,11 @@ private fun HeroAudioHaloCard(
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = tokens.surface2,
-                border = BorderStroke(1.dp, tokens.borderHair)
+                border = BorderStroke(1.dp, tokens.borderHair),
+                modifier = Modifier.clickable { onOpenRouteProfile() }
             ) {
                 Text(
-                    text = routeLabel,
+                    text = "$routeLabel ▾",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.textPrimary,
@@ -751,7 +805,7 @@ private fun HeroAudioHaloCard(
                     modifier = Modifier.clickable { onOpenSpatial() }
                 ) {
                     Text(
-                        text = channelRoleCode(channelRole),
+                        text = "${channelRoleCode(channelRole)} · ${t.groupDelayMs}ms",
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
@@ -776,17 +830,19 @@ private fun HeroAudioHaloCard(
             }
         }
 
-        // Reactive Audio Halo Ring
+        // Reactive 52-Bar Radial Spectrum Halo
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(148.dp),
+                .height(162.dp),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.size(144.dp)) {
+            Canvas(modifier = Modifier.size(160.dp)) {
                 val center = Offset(size.width / 2f, size.height / 2f)
-                val baseRadius = size.minDimension * 0.41f
-                val pulseRadius = baseRadius + smoothEnergy * 10.dp.toPx()
+                val innerOrbRadius = size.minDimension * 0.34f
+                val barStartRadius = size.minDimension * 0.38f
+                val maxBarLen = size.minDimension * 0.115f
+                val activePhase = if (isConnected && !isLocallyMuted) haloPhase else 0f
 
                 // Ambient glow
                 drawCircle(
@@ -802,37 +858,52 @@ private fun HeroAudioHaloCard(
                     center = center
                 )
 
-                // Base track ring
+                // Subtle outer guide ring
                 drawCircle(
-                    color = tokens.surface3,
-                    radius = baseRadius,
+                    color = Color.White.copy(alpha = 0.06f),
+                    radius = barStartRadius,
                     center = center,
-                    style = Stroke(width = 6.dp.toPx())
+                    style = Stroke(width = 1.dp.toPx())
                 )
 
-                // Reactive energy arc
-                val sweep = (36f + smoothEnergy * 324f).coerceIn(36f, 360f)
-                drawArc(
-                    brush = Brush.sweepGradient(
-                        colors = listOf(haloColor, tokens.accent2, haloColor)
-                    ),
-                    startAngle = -90f,
-                    sweepAngle = if (isConnected) sweep else 90f,
-                    useCenter = false,
-                    topLeft = Offset(center.x - baseRadius, center.y - baseRadius),
-                    size = Size(baseRadius * 2f, baseRadius * 2f),
-                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // Outer breathing pulse ring
-                if (isConnected && smoothEnergy > 0.04f) {
-                    drawCircle(
-                        color = haloColor.copy(alpha = 0.28f * smoothEnergy),
-                        radius = pulseRadius,
-                        center = center,
-                        style = Stroke(width = 1.5.dp.toPx())
+                // 52 radial spectrum bars alternating accent / accent2 driven by real L/R VU
+                val bars = 52
+                val twoPi = (2.0 * PI).toFloat()
+                val halfPi = (PI / 2.0).toFloat()
+                val minBarPx = 2.5.dp.toPx()
+                val barStrokePx = 2.2.dp.toPx()
+                for (i in 0 until bars) {
+                    val angle = (i.toFloat() / bars) * twoPi - halfPi
+                    val cosA = cos(angle)
+                    val sinA = sin(angle)
+                    val channelEnergy = if (cosA < 0f) {
+                        (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+                    } else {
+                        (smoothR * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+                    }
+                    val wave = 0.5f + 0.5f *
+                        sin(activePhase * 2.5f + i * 0.42f) *
+                        cos(activePhase * 1.4f - i * 0.19f)
+                    val mag = minBarPx + wave * maxBarLen * if (isConnected && !isLocallyMuted) channelEnergy else 0.08f
+                    val r0 = barStartRadius
+                    val r1 = barStartRadius + mag
+                    val barColor = if (i % 2 == 0) haloColor else tokens.accent2
+                    drawLine(
+                        color = barColor.copy(alpha = (0.28f + 0.72f * wave).coerceIn(0f, 1f)),
+                        start = Offset(center.x + cosA * r0, center.y + sinA * r0),
+                        end = Offset(center.x + cosA * r1, center.y + sinA * r1),
+                        strokeWidth = barStrokePx,
+                        cap = StrokeCap.Round
                     )
                 }
+
+                // Inner accent ring pulsing with VU level
+                drawCircle(
+                    color = haloColor.copy(alpha = (0.28f + 0.35f * smoothL).coerceIn(0f, 1f)),
+                    radius = innerOrbRadius,
+                    center = center,
+                    style = Stroke(width = 2.dp.toPx())
+                )
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1051,14 +1122,15 @@ private fun MasterVolumeTransportCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val gainPct = (10.0.pow(preampGainDb / 20.0) * 100.0).roundToInt().coerceIn(0, 1600)
             Text(
-                text = "Studio Pre-Amp",
+                text = "Master Volume",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = tokens.textSecondary
             )
             Text(
-                text = if (isLocallyMuted) "MUTED" else "%+.1f dB".format(preampGainDb),
+                text = if (isLocallyMuted) "MUTED" else "${gainPct}% · %+.1f dB".format(preampGainDb),
                 style = MaterialTheme.typography.labelLarge,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -1102,7 +1174,7 @@ private fun MasterVolumeTransportCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
-                        imageVector = if (isLocallyMuted) Icons.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        imageVector = if (isLocallyMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = null,
                         tint = if (isLocallyMuted) tokens.dangerText else tokens.textSecondary,
                         modifier = Modifier.size(16.dp)
@@ -1179,9 +1251,11 @@ private fun WirelessMicCard(
     enabled: Boolean,
     onTogglePhoneMic: (Boolean) -> Unit,
     onToggleMicMute: () -> Unit,
+    onSetMicMuted: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
+    val haptic = LocalHapticFeedback.current
     val t by telemetryFlow.collectAsState()
     val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
     val smoothMic by animateFloatAsState(
@@ -1189,6 +1263,17 @@ private fun WirelessMicCard(
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "micVu"
     )
+    var isPttLive by remember { mutableStateOf(false) }
+    val latestOnSetMicMuted by rememberUpdatedState(onSetMicMuted)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isPttLive) {
+                isPttLive = false
+                latestOnSetMicMuted(true)
+            }
+        }
+    }
 
     FlagshipCard(modifier = modifier, contentPadding = 14.dp, contentSpacing = 10.dp) {
         Row(
@@ -1243,49 +1328,84 @@ private fun WirelessMicCard(
             )
         }
 
-        AnimatedVisibility(visible = sharePhoneMic) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(if (sharePhoneMic) 1f else 0.45f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(tokens.surface3)
                 ) {
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .height(8.dp)
+                            .fillMaxHeight()
+                            .fillMaxWidth(smoothMic)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(tokens.surface3)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(smoothMic)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (isMicMuted) tokens.warn else tokens.accent)
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isMicMuted) tokens.warnSoft else tokens.surface2,
-                        border = BorderStroke(1.dp, if (isMicMuted) tokens.warn else tokens.borderHair),
-                        modifier = Modifier.clickable { onToggleMicMute() }
-                    ) {
-                        Text(
-                            text = if (isMicMuted) "Unmute" else "Mute",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isMicMuted) tokens.warn else tokens.textPrimary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
-                    }
+                            .background(if (isMicMuted) tokens.warn else tokens.accent)
+                    )
                 }
-                Text(
-                    text = "On PC: start Phone Receiver and select Virtual Cable as your mic in Discord/Zoom/OBS.",
-                    fontSize = 10.sp,
-                    color = tokens.textMuted
-                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isMicMuted) tokens.warnSoft else tokens.surface2,
+                    border = BorderStroke(1.dp, if (isMicMuted) tokens.warn else tokens.borderHair),
+                    modifier = Modifier.clickable(enabled = sharePhoneMic) { onToggleMicMute() }
+                ) {
+                    Text(
+                        text = if (isMicMuted) "Unmute" else "Mute",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isMicMuted) tokens.warn else tokens.textPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isPttLive) tokens.accent else tokens.surface2,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPttLive) tokens.accent else tokens.borderHair
+                    ),
+                    modifier = Modifier.pointerInput(sharePhoneMic) {
+                        if (!sharePhoneMic) return@pointerInput
+                        detectTapGestures(
+                            onPress = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                isPttLive = true
+                                latestOnSetMicMuted(false)
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    isPttLive = false
+                                    latestOnSetMicMuted(true)
+                                }
+                            }
+                        )
+                    }
+                ) {
+                    Text(
+                        text = if (isPttLive) "PTT LIVE" else "Hold PTT",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isPttLive) tokens.onAccent else tokens.textPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
+            Text(
+                text = "On PC: start Phone Receiver and select Virtual Cable as your mic in Discord/Zoom/OBS.",
+                fontSize = 10.sp,
+                color = tokens.textMuted
+            )
         }
     }
 }
@@ -1305,6 +1425,8 @@ private fun PartyBroadcastCard(
     onPartySilenceWarning: (Boolean) -> Unit,
     onOpenAppPicker: () -> Unit,
     onShowPartyQr: () -> Unit,
+    onDjDuckStart: () -> Unit,
+    onDjDuckEnd: () -> Unit,
     onSelectPartyCodec: (profile: Int) -> Unit,
     onSelectPartyBitrate: (kbps: Int) -> Unit,
     onToggleForwardPartyPc: (Boolean) -> Unit,
@@ -1312,8 +1434,45 @@ private fun PartyBroadcastCard(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val t by telemetryFlow.collectAsState()
     var codecDrawerOpen by remember { mutableStateOf(false) }
+    var isDjDucking by remember { mutableStateOf(false) }
+    val latestOnDjDuckStart by rememberUpdatedState(onDjDuckStart)
+    val latestOnDjDuckEnd by rememberUpdatedState(onDjDuckEnd)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDjDucking) {
+                isDjDucking = false
+                latestOnDjDuckEnd()
+            }
+        }
+    }
+
+    val resolvedAppSourceLabel = remember(partyCapturePackages) {
+        if (partyCapturePackages.isEmpty()) {
+            "All Apps (Full Device Audio)"
+        } else {
+            val pm = context.packageManager
+            val names = partyCapturePackages.sorted().map { pkg ->
+                runCatching {
+                    val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getApplicationInfo(pkg, 0)
+                    }
+                    pm.getApplicationLabel(ai).toString().ifBlank { pkg.substringAfterLast('.') }
+                }.getOrElse { pkg.substringAfterLast('.') }
+            }
+            when {
+                names.size <= 3 -> names.joinToString(" + ")
+                else -> "${names.take(2).joinToString(" + ")} + ${names.size - 2} more"
+            }
+        }
+    }
 
     val partyPacked = t.partyPacked
     val partyListeners = (partyPacked and 0xFFL).toInt()
@@ -1407,14 +1566,12 @@ private fun PartyBroadcastCard(
                         color = tokens.textMuted
                     )
                     Text(
-                        text = if (partyCapturePackages.isEmpty()) {
-                            "All Apps (Full Device Audio)"
-                        } else {
-                            "${partyCapturePackages.size} selected app(s)"
-                        },
+                        text = resolvedAppSourceLabel,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Surface(
@@ -1434,7 +1591,7 @@ private fun PartyBroadcastCard(
             }
         }
 
-        // Active Party Telemetry + QR Button
+        // Active Party Telemetry
         AnimatedVisibility(visible = castPhoneInternalAudio) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FluidAudioVisualizer(vuPct = partyVu, isLive = partyVu > 0)
@@ -1453,15 +1610,65 @@ private fun PartyBroadcastCard(
                         )
                     }
                 }
-                FilledTonalButton(
-                    onClick = onShowPartyQr,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Rounded.QrCode, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Show Party QR Code (Port $partyPort)", fontSize = 12.sp)
+            }
+        }
+
+        // Always-Visible Party QR Code + Real Hold DJ Announce (-12 dB)
+        FilledTonalButton(
+            onClick = onShowPartyQr,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Icon(Icons.Rounded.QrCode, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Show Party QR Code (Port $partyPort)", fontSize = 12.sp)
+        }
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (isDjDucking) tokens.warn else tokens.partySoft,
+            border = BorderStroke(
+                1.dp,
+                if (isDjDucking) tokens.warn else tokens.party.copy(alpha = 0.45f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onPress = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            isDjDucking = true
+                            latestOnDjDuckStart()
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                isDjDucking = false
+                                latestOnDjDuckEnd()
+                            }
+                        }
+                    )
                 }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = null,
+                    tint = if (isDjDucking) Color(0xFF1A1000) else tokens.partyText,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (isDjDucking) "DJ LIVE (-12 dB Ducked)" else "Hold DJ Announce (-12 dB)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isDjDucking) Color(0xFF1A1000) else tokens.partyText
+                )
             }
         }
 
@@ -1659,7 +1866,7 @@ private fun QuickActionDock(
         ) {
             DockActionItem(
                 icon = Icons.Rounded.SurroundSound,
-                label = "Room 2D",
+                label = "Room 3D",
                 tint = tokens.accent,
                 onClick = onOpenSpatial,
                 modifier = Modifier.weight(1f)

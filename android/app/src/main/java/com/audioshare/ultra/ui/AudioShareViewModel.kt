@@ -18,6 +18,14 @@ data class DiscoveredHostItem(
     val encrypted: Boolean
 )
 
+@Immutable
+data class RouteDspProfile(
+    val preampGainDb: Float,
+    val bassDb: Float,
+    val vocalDb: Float,
+    val trebleDb: Float
+)
+
 /**
  * Immutable, Compose-friendly view of the 25-slot JNI telemetry array plus
  * v1.1 extended hooks (`stereoVuLeft`, `stereoVuRight`, `wireProtocolMismatch`).
@@ -161,6 +169,12 @@ data class AudioShareUiState(
     val partyBitrateKbps: Int = 256,
     val partyCapturePackages: Set<String> = emptySet(),
     val useMaterialYou: Boolean = false,
+    val m3ColorSeed: String = MaterialYouSeed.SAGE.key,
+    val exclusiveAudioFocus: Boolean = true,
+    val stopOnDisconnect: Boolean = true,
+    val mediaStyleNotification: Boolean = true,
+    val perRouteProfilesEnabled: Boolean = true,
+    val activeOutputRoute: String = "Speaker",
     val showLiveStageOverride: Boolean = false,
     val wireProtocolMismatch: Boolean = false,
     val savedWolHosts: List<WolHostEntry> = emptyList(),
@@ -197,6 +211,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val hud = prefs.getBoolean("latency_debug", false)
         val savedHost =
             prefs.getString("last_host_addr", "192.168.42.129:65530") ?: "192.168.42.129:65530"
+        val savedSeed = prefs.getString("m3_color_seed", MaterialYouSeed.SAGE.key)
+            ?: MaterialYouSeed.SAGE.key
         return AudioShareUiState(
             hostAddress = savedHost,
             pinCode = HostPinStore.getPin(prefs, savedHost),
@@ -223,6 +239,11 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             partyBitrateKbps = savedPartyBitrate,
             partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet(),
             useMaterialYou = prefs.getBoolean("material_you_enabled", false),
+            m3ColorSeed = savedSeed,
+            exclusiveAudioFocus = prefs.getBoolean("exclusive_audio_focus", true),
+            stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true),
+            mediaStyleNotification = prefs.getBoolean("media_style_notification", true),
+            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", true),
             savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
         )
     }
@@ -234,6 +255,75 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun setMaterialYouEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("material_you_enabled", enabled).apply()
         _uiState.update { it.copy(useMaterialYou = enabled) }
+    }
+
+    fun setM3ColorSeed(seed: String) {
+        prefs.edit().putString("m3_color_seed", seed).apply()
+        _uiState.update { it.copy(m3ColorSeed = seed) }
+    }
+
+    fun setExclusiveAudioFocus(enabled: Boolean) {
+        prefs.edit().putBoolean("exclusive_audio_focus", enabled).apply()
+        _uiState.update { it.copy(exclusiveAudioFocus = enabled) }
+    }
+
+    fun setStopOnDisconnect(enabled: Boolean) {
+        prefs.edit().putBoolean("stop_on_disconnect", enabled).apply()
+        _uiState.update { it.copy(stopOnDisconnect = enabled) }
+    }
+
+    fun setMediaStyleNotification(enabled: Boolean) {
+        prefs.edit().putBoolean("media_style_notification", enabled).apply()
+        _uiState.update { it.copy(mediaStyleNotification = enabled) }
+    }
+
+    fun setPerRouteProfilesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
+        _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
+    }
+
+    fun setActiveOutputRoute(route: String) {
+        if (_uiState.value.activeOutputRoute != route) {
+            _uiState.update { it.copy(activeOutputRoute = route) }
+        }
+    }
+
+    private fun routeKey(route: String): String = when (route) {
+        "Wired", "USB", "Bluetooth", "Speaker" -> route
+        else -> "Speaker"
+    }
+
+    fun loadRouteProfile(route: String): RouteDspProfile? {
+        val key = routeKey(route)
+        if (!prefs.getBoolean("route_prof_${key}_saved", false)) return null
+        return RouteDspProfile(
+            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f),
+            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f),
+            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f),
+            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f)
+        )
+    }
+
+    fun saveRouteProfile(route: String, preamp: Float, bass: Float, vocal: Float, treble: Float) {
+        val key = routeKey(route)
+        prefs.edit()
+            .putBoolean("route_prof_${key}_saved", true)
+            .putFloat("route_prof_${key}_preamp", preamp)
+            .putFloat("route_prof_${key}_bass", bass)
+            .putFloat("route_prof_${key}_vocal", vocal)
+            .putFloat("route_prof_${key}_treble", treble)
+            .apply()
+    }
+
+    fun resetRouteProfile(route: String) {
+        val key = routeKey(route)
+        prefs.edit()
+            .remove("route_prof_${key}_saved")
+            .remove("route_prof_${key}_preamp")
+            .remove("route_prof_${key}_bass")
+            .remove("route_prof_${key}_vocal")
+            .remove("route_prof_${key}_treble")
+            .apply()
     }
 
     fun saveWolHost(name: String, mac: String, lastIp: String = ""): Boolean {

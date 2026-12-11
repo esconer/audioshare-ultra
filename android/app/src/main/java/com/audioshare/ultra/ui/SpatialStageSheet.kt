@@ -9,8 +9,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,6 +46,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.hypot
@@ -72,7 +71,7 @@ internal val SPATIAL_ROLE_NODES = listOf(
 internal fun channelRoleCode(roleIdx: Int): String =
     SPATIAL_ROLE_NODES.firstOrNull { it.roleIdx == roleIdx }?.code ?: "ST"
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpatialStageSheet(
     channelRole: Int,
@@ -253,33 +252,50 @@ fun SpatialStageSheet(
                     }
                 }
 
-                // 5 Existing ChannelRole Pills
-                FlowRow(
+                // Aligned 3-Column Grid for the 5 native ChannelRole modes
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    SPATIAL_ROLE_NODES.forEach { node ->
-                        val selected = channelRole == node.roleIdx
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selected) tokens.accentSoft else tokens.surface2,
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) tokens.accent.copy(alpha = 0.55f) else tokens.borderHair
-                            ),
-                            modifier = Modifier.clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelectRole(node.roleIdx)
-                            }
+                    SPATIAL_ROLE_NODES.chunked(3).forEach { rowNodes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = node.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) tokens.accent else tokens.textSecondary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                            )
+                            rowNodes.forEach { node ->
+                                val selected = channelRole == node.roleIdx
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelectRole(node.roleIdx)
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) tokens.accentSoft else tokens.surface2,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) tokens.accent.copy(alpha = 0.55f) else tokens.borderHair
+                                    )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = node.label,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) tokens.accent else tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            repeat(3 - rowNodes.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }

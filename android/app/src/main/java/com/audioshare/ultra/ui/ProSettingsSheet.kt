@@ -1,6 +1,7 @@
 package com.audioshare.ultra.ui
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,8 +9,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,22 +36,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProSettingsSheet(
     useMaterialYou: Boolean,
+    m3ColorSeed: String,
     qualityMode: Int,
     compressedBitrateKbps: Int,
     isConnected: Boolean,
+    exclusiveAudioFocus: Boolean,
+    stopOnDisconnect: Boolean,
+    mediaStyleNotification: Boolean,
     appVersion: String,
     onToggleMaterialYou: (Boolean) -> Unit,
+    onSelectM3ColorSeed: (String) -> Unit,
     onSelectQualityMode: (mode: Int, mediaCmd: Int) -> Unit,
     onSelectBitrate: (kbps: Int, cmdIdx: Int) -> Unit,
+    onToggleExclusiveAudioFocus: (Boolean) -> Unit,
+    onToggleStopOnDisconnect: (Boolean) -> Unit,
+    onToggleMediaStyleNotification: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
@@ -99,13 +108,13 @@ fun ProSettingsSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Pro Engine & Theme",
+                        text = "Pro Engine & Safeguards",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = tokens.textPrimary
                     )
                     Text(
-                        text = "Material You, Host Codec & Wire v3",
+                        text = "Codec Quality, Wire v3, Player Focus & Theme",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary
                     )
@@ -134,10 +143,10 @@ fun ProSettingsSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Material You Dynamic Color Toggle
-                FlagshipSubCard {
+                // Material You Dynamic Color Toggle + 4 Seed Swatches (+ System on Android 12+)
+                FlagshipSubCard(contentSpacing = 10.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -155,10 +164,12 @@ fun ProSettingsSheet(
                                 color = tokens.textPrimary
                             )
                             Text(
-                                text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                    "Off = Studio Obsidian · On = System wallpaper palette"
+                                text = if (!useMaterialYou) {
+                                    "Off = Minimal Studio Obsidian"
+                                } else if (m3ColorSeed == MaterialYouSeed.KEY_SYSTEM && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    "Material You · System Wallpaper"
                                 } else {
-                                    "Off = Studio Obsidian · On = Expressive Sage palette"
+                                    "Material You · ${MaterialYouSeed.fromKey(m3ColorSeed).label}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = tokens.textSecondary
@@ -173,9 +184,74 @@ fun ProSettingsSheet(
                             )
                         )
                     }
+
+                    AnimatedVisibility(visible = useMaterialYou) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                MaterialYouSeed.entries.forEach { seed ->
+                                    val selected = m3ColorSeed == seed.key
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onSelectM3ColorSeed(seed.key) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = seed.swatchBg,
+                                        border = BorderStroke(
+                                            width = if (selected) 1.5.dp else 1.dp,
+                                            color = if (selected) Color.White.copy(alpha = 0.78f) else seed.swatchAccent.copy(alpha = 0.30f)
+                                        )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = seed.label,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = seed.swatchAccent,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val isSystem = m3ColorSeed == MaterialYouSeed.KEY_SYSTEM
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onSelectM3ColorSeed(MaterialYouSeed.KEY_SYSTEM) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSystem) tokens.accentSoft else tokens.surface3,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSystem) tokens.accent.copy(alpha = 0.65f) else tokens.borderHair
+                                    )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "System Wallpaper Dynamic Color (Android 12+)",
+                                            fontSize = 10.sp,
+                                            fontWeight = if (isSystem) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSystem) tokens.accent else tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // Host Codec & Bitrate (96k - 510k)
+                // Host Codec & Bitrate (96k - 510k) — Aligned 3-Column Grid matching prototype
                 FlagshipSubCard(contentSpacing = 10.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -205,38 +281,49 @@ fun ProSettingsSheet(
                         )
                     }
 
-                    FlowRow(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(
-                            0 to "Smart Auto",
-                            1 to "16-Bit",
-                            4 to "24-Bit Master",
-                            2 to "Opus 5 ms",
-                            3 to "10ms 2.4G Max Range"
-                        ).forEach { (idx, label) ->
-                            val selected = qualityMode == idx
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) tokens.accentSoft else tokens.surface3,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
-                                ),
-                                modifier = Modifier.clickable {
-                                    onSelectQualityMode(idx, idx + 1)
-                                }
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) tokens.accent else tokens.textSecondary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                                )
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CodecModePill(
+                                label = "Smart Auto",
+                                selected = qualityMode == 0,
+                                onClick = { onSelectQualityMode(0, 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            CodecModePill(
+                                label = "16-Bit",
+                                selected = qualityMode == 1,
+                                onClick = { onSelectQualityMode(1, 2) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            CodecModePill(
+                                label = "24-Bit Master",
+                                selected = qualityMode == 4,
+                                onClick = { onSelectQualityMode(4, 5) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CodecModePill(
+                                label = "Opus 5 ms",
+                                selected = qualityMode == 2,
+                                onClick = { onSelectQualityMode(2, 3) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            CodecModePill(
+                                label = "10ms 2.4G Max Range",
+                                selected = qualityMode == 3,
+                                onClick = { onSelectQualityMode(3, 4) },
+                                modifier = Modifier.weight(2f)
+                            )
                         }
                     }
 
@@ -276,48 +363,179 @@ fun ProSettingsSheet(
                     }
                 }
 
-                // Wire v3 Protocol Engine Status Indicator
-                FlagshipSubCard(contentSpacing = 4.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Wire v3 Protocol Engine",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = tokens.accentSoft,
-                            border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
-                        ) {
-                            Text(
-                                text = "0xA5 · ACTIVE",
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = tokens.accent,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = "ASULCTR3 48B HMAC · Native 5/10 ms Opus CELT · Adaptive LPC & Hybrid LPC-RED · Smart DTX",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary
-                    )
-                }
+                // Honest Read-Only Wire v3 Engine Capability Status Rows
+                EngineCapabilityStatusRow(
+                    title = "Native 5ms Opus CELT + u16 RED",
+                    subtitle = "2.5 ms lookahead · -25% CPU"
+                )
+                EngineCapabilityStatusRow(
+                    title = "Stateless Hybrid LPC-RED",
+                    subtitle = "Bit-exact backup + 9-bit fallback"
+                )
+                EngineCapabilityStatusRow(
+                    title = "Smart DTX Silence Sleep",
+                    subtitle = "Sleeps radio when PC audio is silent"
+                )
+
+                // Player Behavior & Safeguards (3 real AudioEngineService-backed toggles)
+                Text(
+                    text = "PLAYER BEHAVIOR & SAFEGUARDS",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp,
+                    color = tokens.textMuted,
+                    modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                )
+
+                SafeguardToggleCard(
+                    title = "Exclusive Audio Focus",
+                    subtitle = "Off = Mix with other phone apps",
+                    checked = exclusiveAudioFocus,
+                    onCheckedChange = onToggleExclusiveAudioFocus
+                )
+                SafeguardToggleCard(
+                    title = "Stop on Headset / BT Disconnect",
+                    subtitle = "Prevents sudden speaker blast",
+                    checked = stopOnDisconnect,
+                    onCheckedChange = onToggleStopOnDisconnect
+                )
+                SafeguardToggleCard(
+                    title = "Media Style Notification",
+                    subtitle = "Lock-screen & Bluetooth media controls",
+                    checked = mediaStyleNotification,
+                    onCheckedChange = onToggleMediaStyleNotification
+                )
 
                 Text(
-                    text = "AudioShare Ultra $appVersion",
+                    text = "AudioShare Ultra $appVersion · wire v3 (0xA5)",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = tokens.textMuted
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun EngineCapabilityStatusRow(
+    title: String,
+    subtitle: String
+) {
+    val tokens = LocalStudioTokens.current
+    FlagshipSubCard(contentPadding = 11.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = tokens.accentSoft,
+                border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
+            ) {
+                Text(
+                    text = "Active · Wire v3",
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.accent,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodecModePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = LocalStudioTokens.current
+    Surface(
+        modifier = modifier.clickable { onClick() },
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) tokens.accentSoft else tokens.surface3,
+        border = BorderStroke(
+            1.dp,
+            if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
+        )
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) tokens.accent else tokens.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SafeguardToggleCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    FlagshipSubCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = tokens.onAccent,
+                    checkedTrackColor = tokens.accent
+                )
+            )
         }
     }
 }

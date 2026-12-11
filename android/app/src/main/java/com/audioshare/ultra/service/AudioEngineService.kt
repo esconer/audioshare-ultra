@@ -65,6 +65,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_START_PHONE_MIC = "ACTION_START_PHONE_MIC"
         const val ACTION_STOP_PHONE_MIC = "ACTION_STOP_PHONE_MIC"
         const val ACTION_TOGGLE_MIC_MUTE = "ACTION_TOGGLE_MIC_MUTE"
+        const val ACTION_SET_MIC_MUTE = "ACTION_SET_MIC_MUTE"
+        const val ACTION_APPLY_SAFEGUARDS = "ACTION_APPLY_SAFEGUARDS"
         const val ACTION_PHONE_MIC_STATE = "ACTION_PHONE_MIC_STATE"
         const val EXTRA_PHONE_MIC_ACTIVE = "PHONE_MIC_ACTIVE"
         const val ACTION_SET_BT_OFFSET = "ACTION_SET_BT_OFFSET"
@@ -553,6 +555,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !serviceStopped && isStreaming) {
+                val stopOnDisconnect = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("stop_on_disconnect", true)
+                if (!stopOnDisconnect) return
                 runCatching {
                     nativeLogEvent(1, "audio-noisy", "Audio becoming noisy - output auto-muted")
                 }
@@ -652,6 +657,41 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (foregroundStarted) {
                     startForegroundNotification(currentHostAddr, currentIsUsb, includeMicType = true)
                 }
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_SET_MIC_MUTE) {
+            if (micCaptureActive) {
+                val targetMuted = intent.getBooleanExtra("MIC_MUTED", false)
+                if (isMicMuted != targetMuted) {
+                    isMicMuted = targetMuted
+                    runCatching { nativeSetPartyCastMuted(isMicMuted) }
+                    if (foregroundStarted) {
+                        startForegroundNotification(currentHostAddr, currentIsUsb, includeMicType = true)
+                    }
+                }
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_APPLY_SAFEGUARDS) {
+            if (isStreaming) {
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                val exclusiveFocus = prefs.getBoolean("exclusive_audio_focus", true)
+                if (exclusiveFocus && !isLocallyMuted) {
+                    requestAudioFocus(dolbyEffects)
+                } else if (!exclusiveFocus) {
+                    focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+                    focusRequest = null
+                    lostAudioFocus = false
+                }
+                setupHardwareBluetoothMediaSession()
+                if (foregroundStarted) {
+                    startForegroundNotification(currentHostAddr, currentIsUsb)
+                }
+            }
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
             }
             return START_STICKY
         }
@@ -997,6 +1037,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun setupHardwareBluetoothMediaSession() {
+        val mediaStyleEnabled = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            .getBoolean("media_style_notification", true)
+        if (!mediaStyleEnabled) {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+            mediaSession = null
+            return
+        }
         if (mediaSession != null) return
         mediaSession = MediaSession(this, "AudioShareUltraMediaSession").apply {
             setMetadata(
@@ -1224,7 +1272,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // Reconnects call onStartCommand again; abandon the previous request
         // instead of overwriting it and leaking focus ownership.
         focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        focusRequest = null
         audioManager = am
+        val exclusiveFocus = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            .getBoolean("exclusive_audio_focus", true)
+        if (!exclusiveFocus) {
+            lostAudioFocus = false
+            return
+        }
         // Always request MEDIA/MUSIC focus to match the AAudio USAGE_MEDIA /
         // CONTENT_TYPE_MUSIC stream attributes. Using GAME/SONIFICATION caused
         // OEM audio HALs (ColorOS/MIUI/OneUI) to apply quieter UI/game volume
