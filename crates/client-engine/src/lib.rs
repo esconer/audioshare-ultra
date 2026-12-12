@@ -2725,7 +2725,8 @@ fn heal_fec_slot(
     payload: &[u8],
     slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
 ) {
-    if (seq.wrapping_sub(next_play_seq) as i16).is_negative() || !sequencer.is_slot_missing(seq) {
+    let delta = seq.wrapping_sub(next_play_seq) as i16;
+    if delta < 0 || delta >= RING_SLOTS as i16 || !sequencer.is_slot_missing(seq) {
         return;
     }
     let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -6838,6 +6839,7 @@ impl ClientEngine {
                                 &mut opus_ring,
                                 &mut slot_codec_mode,
                             );
+                            break;
                         }
                     }
                     u32::MAX => {
@@ -11327,6 +11329,44 @@ mod tests {
             entries[5].send_ms,
             entries[6].send_ms
         );
+    }
+
+    #[test]
+    fn test_bug01_heal_fec_slot_rejects_ring_slot_alias_beyond_window() {
+        let mut sequencer = ZeroJitterSequencer::new();
+        let next_play_seq: u16 = 10;
+        let primary = [0.42f32; SUBFRAME_STEREO_SAMPLES];
+        sequencer.push_primary(next_play_seq, &primary);
+
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let idx = (next_play_seq as usize) & (RING_SLOTS - 1);
+        slot_codec_mode[idx] = Some((next_play_seq, CodecMode::StudioLosslessLpc));
+
+        // Construct a valid 124-byte ADPCM FEC payload (all zeros decodes cleanly)
+        // for an aliased sequence exactly RING_SLOTS ahead of next_play_seq.
+        let aliased_seq = next_play_seq.wrapping_add(RING_SLOTS as u16);
+        let fec_payload = [0u8; 124];
+        heal_fec_slot(
+            &sequencer,
+            aliased_seq,
+            next_play_seq,
+            &fec_payload,
+            Some(&mut slot_codec_mode),
+        );
+
+        assert!(
+            sequencer.has_primary(next_play_seq),
+            "heal_fec_slot must not clobber primary audio via RING_SLOTS aliasing"
+        );
+        assert_eq!(
+            slot_codec_mode[idx],
+            Some((next_play_seq, CodecMode::StudioLosslessLpc)),
+            "heal_fec_slot must not overwrite slot_codec_mode via RING_SLOTS aliasing"
+        );
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let status = sequencer.pop_next(next_play_seq, &mut out);
+        assert_eq!(status, STATUS_PRIMARY_LOSSLESS);
+        assert!((out[SUBFRAME_STEREO_SAMPLES - 1] - 0.42).abs() < 1e-4);
     }
 }
 

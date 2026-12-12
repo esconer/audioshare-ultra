@@ -1519,6 +1519,8 @@ struct HostTxState {
     probe_gate: SmartAutoProbeGate,
     clean_link_promoter: CleanLinkPromoter,
     feedback_permille: u16,
+    true_loss_permille: u16,
+    late_drop_permille: u16,
     jitter_p95_us: u16,
     owd_gradient_ms_x10: i16,
     last_feedback_rx_ms: f64,
@@ -1567,6 +1569,8 @@ impl HostTxState {
             probe_gate: SmartAutoProbeGate::new(),
             clean_link_promoter: CleanLinkPromoter::new(),
             feedback_permille: 0,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
             jitter_p95_us: 0,
             owd_gradient_ms_x10: 0,
             last_feedback_rx_ms: 0.0,
@@ -1692,8 +1696,6 @@ pub(crate) struct ClientRxState {
     last_pkt_subframe_count: u8,
     smaller_pkt_run: u8,
     jitter_estimate_us: f32,
-    prev_rx_us: Option<u32>,
-    prev_tx_us: u32,
     rx_ts_offset_us: u32,
     scan_shield_until: Option<Instant>,
     scan_shield_subframes: f32,
@@ -1755,8 +1757,6 @@ impl ClientRxState {
             last_pkt_subframe_count: 1,
             smaller_pkt_run: 0,
             jitter_estimate_us: 0.0,
-            prev_rx_us: None,
-            prev_tx_us: 0,
             rx_ts_offset_us: 0,
             scan_shield_until: None,
             scan_shield_subframes: 0.0,
@@ -1899,6 +1899,7 @@ pub(crate) fn ingest_arrived_packets(
     events: &mut Vec<SimEvent>,
 ) -> BatchSummary {
     let mut summary = BatchSummary::default();
+    let mut audio_packets_drained: u32 = 0;
     let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
     let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
     let pre_batch_latest = rx.latest_rx_seq;
@@ -1943,7 +1944,6 @@ pub(crate) fn ingest_arrived_packets(
                 rx.pre_blackout_scan_shield_active = false;
                 rx.last_audio_rx_instant = None;
                 rx.last_plc_emit_ms = None;
-                rx.prev_rx_us = None;
                 rx.owd_tracker.reset();
             }
             rx.last_rx_packet_ms = Some(t_ms);
@@ -1953,19 +1953,6 @@ pub(crate) fn ingest_arrived_packets(
         summary.was_dtx = false;
         let base_seq = parsed.header.sequence;
         let end_seq = base_seq.wrapping_add((parsed.header.subframe_count as u16).saturating_sub(1));
-        if summary.packets == 0 {
-            summary.min_seq = base_seq;
-            summary.max_end_seq = end_seq;
-        } else {
-            if (base_seq.wrapping_sub(summary.min_seq) as i16) < 0 {
-                summary.min_seq = base_seq;
-            }
-            if (end_seq.wrapping_sub(summary.max_end_seq) as i16) > 0 {
-                summary.max_end_seq = end_seq;
-            }
-        }
-        summary.packets += 1;
-        summary.latest_seq = end_seq;
 
         let mut just_woke_dtx = false;
         if rx.server_dtx_silent {
@@ -2011,34 +1998,45 @@ pub(crate) fn ingest_arrived_packets(
             let fifo_now_sf = rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples()) as i16;
             let ahead = resync_ahead_subframes(fifo_now_sf);
             let behind = resync_behind_subframes(rx.adaptive_wifi_subframes, rx.consecutive_empty_ticks);
+            let backwards_out_of_window = !just_woke_dtx && seq_delta < behind;
+            let mut trigger_backwards_resync = false;
+            if backwards_out_of_window {
+                if rx.consecutive_empty_ticks >= 40 {
+                    trigger_backwards_resync = true;
+                } else {
+                    let next_streak = match rx.backwards_resync_candidate {
+                        Some((prev_b, count))
+                            if (base_seq.wrapping_sub(prev_b) as i16) > 0
+                                && (base_seq.wrapping_sub(prev_b) as i16) <= 16 =>
+                        {
+                            count.saturating_add(1)
+                        }
+                        _ => 1,
+                    };
+                    rx.backwards_resync_candidate = Some((base_seq, next_streak));
+                    let since_live_rx = rx
+                        .last_audio_rx_instant
+                        .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
+                    if next_streak >= 2 && since_live_rx >= Duration::from_millis(20) {
+                        trigger_backwards_resync = true;
+                    } else {
+                        let dropped = parsed.header.subframe_count as u32;
+                        rx.loss_window.record_late_drop(dropped);
+                        counters.late_dropped_subframes += dropped as u64;
+                        continue;
+                    }
+                }
+            } else {
+                rx.backwards_resync_candidate = None;
+            }
             let same_wave = is_contiguous_clump_continuation(
                 summary.packets,
                 summary.max_end_seq,
                 base_seq,
                 seq_delta,
             );
-            let mut need_resync =
-                needs_stream_resync(seq_delta) && (seq_delta > ahead || seq_delta < behind) && !same_wave;
-            if seq_delta < 0 && need_resync {
-                if let Some((prev_base, count)) = rx.backwards_resync_candidate {
-                    if (base_seq.wrapping_sub(prev_base) as i16).abs() <= 16 {
-                        if count >= 2 {
-                            rx.backwards_resync_candidate = None;
-                        } else {
-                            rx.backwards_resync_candidate = Some((base_seq, count + 1));
-                            need_resync = false;
-                        }
-                    } else {
-                        rx.backwards_resync_candidate = Some((base_seq, 1));
-                        need_resync = false;
-                    }
-                } else {
-                    rx.backwards_resync_candidate = Some((base_seq, 1));
-                    need_resync = false;
-                }
-            } else if seq_delta >= 0 {
-                rx.backwards_resync_candidate = None;
-            }
+            let need_resync = (needs_stream_resync(seq_delta) && seq_delta > ahead && !same_wave)
+                || trigger_backwards_resync;
 
             if need_resync {
                 counters.resync_stops += 1;
@@ -2050,6 +2048,7 @@ pub(crate) fn ingest_arrived_packets(
                     seq: base_seq,
                     kind: SimEventKind::StreamResync { seq_delta },
                 });
+                summary.packets = 0;
                 rx.sequencer.reset();
                 rx.opus_decoder = None;
                 for slot in rx.opus_ring.iter_mut() {
@@ -2072,9 +2071,34 @@ pub(crate) fn ingest_arrived_packets(
                 rx.last_audio_rx_instant = None;
                 rx.last_plc_emit_ms = None;
                 rx.backwards_resync_candidate = None;
+                rx.owd_tracker.reset();
                 rx.late_drop_tracker.reset();
             }
         }
+
+        let pkt_is_late = (end_seq.wrapping_sub(rx.next_play_seq) as i16) < 0;
+        if !pkt_is_late {
+            if summary.packets == 0 {
+                summary.min_seq = base_seq;
+                summary.max_end_seq = end_seq;
+            } else {
+                if (base_seq.wrapping_sub(summary.min_seq) as i16) < 0 {
+                    summary.min_seq = base_seq;
+                }
+                if (end_seq.wrapping_sub(summary.max_end_seq) as i16) > 0 {
+                    summary.max_end_seq = end_seq;
+                }
+            }
+            summary.packets += 1;
+            summary.latest_seq = end_seq;
+        }
+        let pkt_is_duplicate = !pkt_is_late && {
+            let base_idx = (base_seq as usize) & (RING_SLOTS - 1);
+            rx.sequencer.has_primary(base_seq)
+                || (rx.opus_ring[base_idx].seq == Some(base_seq)
+                    && !rx.opus_ring[base_idx].from_red)
+        };
+
 
         update_pkt_subframe_count(
             &mut rx.last_pkt_subframe_count,
@@ -2086,16 +2110,20 @@ pub(crate) fn ingest_arrived_packets(
         let tx_now_us = parsed.header.tx_timestamp_us;
         rx.last_rx_packet_ms = Some(t_ms);
         rx.last_audio_rx_instant = Some(now);
-        if let Some(prx) = rx.prev_rx_us {
-            let rx_d = rx_now_us.wrapping_sub(prx) as i32;
-            let tx_d = tx_now_us.wrapping_sub(rx.prev_tx_us) as i32;
-            let raw_d = (rx_d - tx_d) as f32;
-            summary.raw_arrival_spike_us = summary.raw_arrival_spike_us.max(raw_d);
-            rx.jitter_estimate_us += (raw_d.abs() - rx.jitter_estimate_us) / 16.0;
+        if !pkt_is_duplicate {
+            audio_packets_drained = audio_packets_drained.saturating_add(1);
+            if let Some(raw_delta) = rx.owd_tracker.observe(
+                rx_now_us,
+                tx_now_us,
+                audio_packets_drained == 1,
+            ) {
+                summary.raw_arrival_spike_us =
+                    summary.raw_arrival_spike_us.max(raw_delta.min(150_000) as f32);
+                let transit_delta = raw_delta.min(50_000) as f32;
+                rx.jitter_estimate_us +=
+                    (transit_delta - rx.jitter_estimate_us) * (1.0 / 16.0);
+            }
         }
-        rx.prev_rx_us = Some(rx_now_us);
-        rx.prev_tx_us = tx_now_us;
-        let _ = rx.owd_tracker.observe(rx_now_us, tx_now_us, summary.packets == 1);
 
         let opus_primary = primary_is_opus(parsed.header.mode, parsed.primary_payload);
         if !opus_primary {
@@ -2219,6 +2247,7 @@ pub(crate) fn ingest_arrived_packets(
                                 slot.len = red_payload.len() as u16;
                                 slot.seq = Some(red_seq);
                                 slot.from_red = true;
+                                rx.slot_codec_mode[ring_idx] = Some((red_seq, CodecMode::OpusRld));
                             }
                         }
                     });
@@ -2759,7 +2788,7 @@ pub(crate) fn refill_rx_fifo(
                 counters.max_consecutive_plc =
                     counters.max_consecutive_plc.max(rx.consecutive_empty_ticks);
                 rx.last_plc_emit_ms = if was_live_edge { Some(t_ms) } else { None };
-                rx.loss_window.record_fec();
+                rx.loss_window.record_plc();
                 rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 4_000);
                 if rx.consecutive_empty_ticks == 1 {
                     rx.pre_blackout_scan_shield_active =
@@ -2821,7 +2850,7 @@ pub(crate) fn refill_rx_fifo(
                     counters.plc_gap_frames += 1;
                 }
 
-                if rx.consecutive_empty_ticks > 400 {
+                if rx.consecutive_empty_ticks >= 400 {
                     let empty_ticks = rx.consecutive_empty_ticks;
                     counters.resync_stops += 1;
                     counters.resync_plc_400 += 1;
@@ -2861,6 +2890,7 @@ pub(crate) fn refill_rx_fifo(
             _ => {}
         }
 
+        rx.limiter.process_in_place(&mut raw_subframe);
         let resamp_in_frames = SUBFRAME_FRAMES;
         let out_frames_n = rx.resampler.process(&raw_subframe, &mut resampled_out);
         if out_frames_n > 0 {
@@ -3024,7 +3054,6 @@ pub(crate) fn step_rx_hal_output(
         let _ = rx
             .burst_fifo
             .pop_exact_or_dither(hal_out, &mut rx.dither_rng);
-        rx.limiter.process_in_place(hal_out);
         for f in 0..partial_frames {
             let ts_opt = rx.fifo_ts.pop_front().flatten();
             let out_t = hal_end_ms - ((hal_frames - 1 - f) as f64) * dt_out_ms;
@@ -3074,7 +3103,6 @@ pub(crate) fn step_rx_hal_output(
                     counters.post_hal_below_burst += 1;
                 }
             }
-            rx.limiter.process_in_place(hal_out);
             for f in 0..hal_frames {
                 let ts_opt = rx.fifo_ts.pop_front().flatten();
                 let out_t = hal_end_ms - ((hal_frames - 1 - f) as f64) * dt_out_ms;
@@ -3092,6 +3120,8 @@ pub(crate) fn step_rx_hal_output(
 #[derive(Clone, Copy)]
 struct UplinkFeedbackSample {
     raw_permille: u16,
+    true_loss_permille: u16,
+    late_drop_permille: u16,
     jitter_p95_us: u16,
     owd_gradient_ms_x10: i16,
 }
@@ -3307,6 +3337,8 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 let stale = (t_ms - host.last_feedback_rx_ms) > 2_000.0;
                 if stale {
                     host.feedback_permille = 0;
+                    host.true_loss_permille = 0;
+                    host.late_drop_permille = 0;
                     update_smart_auto_governor(
                         0,
                         config.codec.as_profile(),
@@ -3918,6 +3950,8 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                 t_ms,
                 UplinkFeedbackSample {
                     raw_permille: raw,
+                    true_loss_permille: rx.loss_window.last_true_loss_permille(),
+                    late_drop_permille: rx.loss_window.last_late_drop_permille(),
                     jitter_p95_us: rx.owd_tracker.last_jitter_p95_us(),
                     owd_gradient_ms_x10: rx.owd_tracker.last_owd_gradient_ms_x10(),
                 },
@@ -3926,20 +3960,26 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
 
         // 5b. Host receives delayed uplink feedback
         while let Some(fb) = uplink_fb.pop_ready(t_ms) {
-            let raw = fb.raw_permille;
-            host.feedback_permille = raw;
+            let effective_loss = fb
+                .raw_permille
+                .max(fb.true_loss_permille.saturating_add(fb.late_drop_permille))
+                .min(1000);
+            host.feedback_permille = effective_loss;
+            host.true_loss_permille = fb.true_loss_permille;
+            host.late_drop_permille = fb.late_drop_permille;
             host.jitter_p95_us = fb.jitter_p95_us;
             host.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
             host.last_feedback_rx_ms = t_ms;
             update_smart_auto_governor(
-                raw,
+                effective_loss,
                 config.codec.as_profile(),
                 is_usb,
                 &mut host.loss_governor,
                 &mut host.probe_gate,
                 now,
             );
-            host.high_loss_gate.observe(raw, host.loss_governor.value(), now);
+            host.high_loss_gate
+                .observe(effective_loss, host.loss_governor.value(), now);
             host.high_loss_gate.sync_governor(host.loss_governor.value());
         }
 
@@ -3995,5 +4035,399 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
         report,
         events,
         wavs,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pcm16_packet(seq: u16, tx_ts_us: u32, sample_val: i16) -> Vec<u8> {
+        let mut prim = Vec::with_capacity(2 + SUBFRAME_STEREO_SAMPLES * 2);
+        let raw_len = (SUBFRAME_STEREO_SAMPLES * 2) as u16;
+        prim.extend_from_slice(&raw_len.to_be_bytes());
+        for _ in 0..SUBFRAME_STEREO_SAMPLES {
+            prim.extend_from_slice(&sample_val.to_le_bytes());
+        }
+        let hdr = WireHeader {
+            mode: CodecMode::RawPcm16,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: seq,
+            tx_timestamp_us: tx_ts_us,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let n = pack_datagram_with_key(hdr, &prim, &[], &[], None, &mut dgram).unwrap();
+        dgram[..n].to_vec()
+    }
+
+    #[test]
+    fn test_bug02_seq_delta_181_to_252_triggers_stream_resync() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+        let hal_burst_samples = 480;
+
+        // First packet initializes stream at seq = 100.
+        let mut arrived = vec![make_pcm16_packet(100, 0, 1000)];
+        ingest_arrived_packets(
+            &mut arrived,
+            None,
+            0.0,
+            t0,
+            false,
+            false,
+            3.5,
+            hal_burst_samples,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert!(rx.stream_initialized);
+        assert_eq!(rx.next_play_seq, 100);
+        assert_eq!(counters.resync_stops, 0);
+
+        // Second batch jumps +200 subframes (inside 181..=252, > resync_ahead).
+        // Must trigger stream resync, NOT be suppressed as a contiguous clump continuation.
+        let mut arrived2 = vec![make_pcm16_packet(300, 500_000, 1000)];
+        ingest_arrived_packets(
+            &mut arrived2,
+            None,
+            500.0,
+            t0 + Duration::from_millis(500),
+            false,
+            false,
+            3.5,
+            hal_burst_samples,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(
+            counters.resync_stops, 1,
+            "BUG-02: seq_delta=200 must trigger stream resync"
+        );
+        assert_eq!(counters.resync_seq_ahead, 1);
+        assert_eq!(rx.next_play_seq, 300);
+    }
+
+    #[test]
+    fn test_bug03_plc_records_true_loss_permille() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 0;
+        rx.latest_rx_seq = 10;
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+        let cap_ts = vec![0.0; 65_536];
+        let lookahead = vec![0.0; 65_536];
+
+        refill_rx_fifo(
+            10.0,
+            t0 + Duration::from_millis(10),
+            false,
+            false,
+            480,
+            &cap_ts,
+            &lookahead,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert!(counters.plc_frames > 0, "expected PLC frames on empty sequencer");
+
+        let _raw = step_rx_feedback_window(&mut rx, t0 + Duration::from_millis(500), false, false, 3.5);
+        assert!(
+            rx.loss_window.last_true_loss_permille() > 0,
+            "BUG-03: STATUS_EMPTY must call record_plc() so last_true_loss_permille() > 0"
+        );
+    }
+
+    #[test]
+    fn test_bug05_backwards_resync_drops_single_packet_and_resyncs_on_second() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+
+        let mut init = vec![make_pcm16_packet(500, 10_000, 1000)];
+        ingest_arrived_packets(
+            &mut init,
+            None,
+            10.0,
+            t0 + Duration::from_millis(10),
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        let prev_rx_ms = rx.last_rx_packet_ms;
+
+        // First backwards out-of-window packet (seq=100, delta=-400) must be dropped via `continue`.
+        let mut back1 = vec![make_pcm16_packet(100, 30_000, 1000)];
+        ingest_arrived_packets(
+            &mut back1,
+            None,
+            30.0,
+            t0 + Duration::from_millis(30),
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(counters.resync_stops, 0);
+        assert_eq!(
+            rx.last_rx_packet_ms, prev_rx_ms,
+            "BUG-05: rejected backwards packet must `continue` and not fall through to update RX state"
+        );
+        assert_eq!(counters.late_dropped_subframes, 1);
+
+        // Second consecutive forward-advancing packet from new epoch (seq=101, >= 20ms since live rx) triggers resync.
+        let mut back2 = vec![make_pcm16_packet(101, 32_500, 1000)];
+        ingest_arrived_packets(
+            &mut back2,
+            None,
+            32.5,
+            t0 + Duration::from_micros(32_500),
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(
+            counters.resync_stops, 1,
+            "BUG-05: 2 consecutive forward-advancing backwards packets after live silence must trigger resync"
+        );
+        assert_eq!(rx.next_play_seq, 101);
+    }
+
+    #[test]
+    fn test_bug05_duplicate_packet_does_not_corrupt_owd_jitter() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+
+        for i in 0..4u16 {
+            let t_ms = i as f64 * 2.5;
+            let mut arrived = vec![make_pcm16_packet(i, (i as u32) * 2_500, 500)];
+            ingest_arrived_packets(
+                &mut arrived,
+                None,
+                t_ms,
+                t0 + Duration::from_micros((t_ms * 1000.0) as u64),
+                false,
+                false,
+                3.5,
+                480,
+                &mut rx,
+                &mut counters,
+                &mut events,
+            );
+        }
+        let jitter_before = rx.jitter_estimate_us;
+        assert!(jitter_before < 10.0, "clean link jitter should be near zero");
+
+        // Duplicate of seq=3 arriving 80 ms later must not inflate jitter_estimate_us.
+        let mut dup = vec![make_pcm16_packet(3, 3 * 2_500, 500)];
+        ingest_arrived_packets(
+            &mut dup,
+            None,
+            87.5,
+            t0 + Duration::from_micros(87_500),
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(
+            rx.jitter_estimate_us, jitter_before,
+            "BUG-05: duplicate packet must not corrupt jitter_estimate_us"
+        );
+    }
+
+    #[test]
+    fn test_bug05_opus_red_records_slot_codec_mode() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+
+        // Initialize stream at seq = 5.
+        let mut init = vec![make_pcm16_packet(5, 0, 500)];
+        ingest_arrived_packets(
+            &mut init,
+            None,
+            0.0,
+            t0,
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        // Clear seq=5 from sequencer so RED for seq=5 is accepted into opus_ring.
+        rx.sequencer.clear_slot(5);
+        rx.slot_codec_mode[5] = None;
+
+        // Encode two Opus subframes (seq 5 and seq 6) and pack seq 5 into RED blob on seq 6 packet.
+        let mut enc = OpusStreamEncoder::new(192).expect("opus encoder");
+        let pcm = [0.2f32; SUBFRAME_STEREO_SAMPLES];
+        let mut enc5 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let len5 = enc.encode_subframe_f32(&pcm, 192, &mut enc5).unwrap();
+        let mut enc6 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let len6 = enc.encode_subframe_f32(&pcm, 192, &mut enc6).unwrap();
+
+        let mut red_hist = OpusRedHistory::new();
+        red_hist.push_packet(5, &[&enc5[..len5]]);
+        let (red_n1, _red_n2) = red_hist.fec_slices_with_strides(1, 2);
+        assert!(!red_n1.is_empty());
+
+        let mut prim = Vec::with_capacity(2 + len6);
+        prim.extend_from_slice(&(len6 as u16).to_be_bytes());
+        prim.extend_from_slice(&enc6[..len6]);
+        let hdr = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 6,
+            tx_timestamp_us: 2_500,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let n = pack_datagram_with_key(hdr, &prim, red_n1, &[], None, &mut dgram)
+            .unwrap();
+
+        let mut arrived = vec![dgram[..n].to_vec()];
+        ingest_arrived_packets(
+            &mut arrived,
+            None,
+            2.5,
+            t0 + Duration::from_micros(2_500),
+            false,
+            false,
+            3.5,
+            480,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(
+            rx.slot_codec_mode[5],
+            Some((5, CodecMode::OpusRld)),
+            "BUG-05: Opus RED unpack must record slot_codec_mode"
+        );
+    }
+
+    #[test]
+    fn test_bug05_pre_resample_limiter_runs_before_burst_fifo() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(44_100, 3.5, false, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 0;
+        rx.latest_rx_seq = 2;
+
+        // Push hot +6 dBFS (2.0) primary subframes.
+        let hot = [2.0f32; SUBFRAME_STEREO_SAMPLES];
+        rx.sequencer.push_primary(0, &hot);
+        rx.sequencer.push_primary(1, &hot);
+        rx.sequencer.push_primary(2, &hot);
+
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+        let cap_ts = vec![0.0; 65_536];
+        let lookahead = vec![0.0; 65_536];
+        refill_rx_fifo(
+            10.0,
+            t0 + Duration::from_millis(10),
+            false,
+            false,
+            441 * 2,
+            &cap_ts,
+            &lookahead,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+
+        let avail = rx.burst_fifo.available_samples();
+        assert!(avail >= 200, "expected resampled samples in burst_fifo");
+        let mut popped = vec![0.0f32; avail];
+        let mut rng = 1u32;
+        assert!(rx.burst_fifo.pop_exact_or_dither(&mut popped, &mut rng));
+        // TruePeakLimiter UNITY_CEILING is 0.995, whereas soft_limit_post_resample
+        // alone has an asymptotic ceiling of 0.999 (~0.9989 on 2.0 input).
+        let tail_peak = popped[avail / 2..]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            tail_peak <= 0.995,
+            "BUG-05: pre-resample TruePeakLimiter must cap steady-state peak <= 0.995 before burst_fifo (got {tail_peak:.4})"
+        );
+    }
+
+    #[test]
+    fn test_bug05_plc_burst_resync_triggers_at_exactly_400_ticks() {
+        let t0 = Instant::now();
+        let mut rx = ClientRxState::new(48_000, 3.5, false, t0);
+        rx.stream_initialized = true;
+        rx.prebuffer_ready = true;
+        rx.next_play_seq = 10;
+        rx.latest_rx_seq = 9;
+        rx.consecutive_empty_ticks = 399;
+
+        let mut counters = SimCounters::default();
+        let mut events = Vec::new();
+        let cap_ts = vec![0.0; 65_536];
+        let lookahead = vec![0.0; 65_536];
+
+        refill_rx_fifo(
+            1_000.0,
+            t0 + Duration::from_millis(1_000),
+            false,
+            false,
+            480,
+            &cap_ts,
+            &lookahead,
+            &mut rx,
+            &mut counters,
+            &mut events,
+        );
+        assert_eq!(
+            counters.resync_plc_400, 1,
+            "BUG-05: PLC burst resync must trigger at consecutive_empty_ticks >= 400 (matching production)"
+        );
+        assert!(!rx.stream_initialized);
+        assert!(!rx.prebuffer_ready);
     }
 }

@@ -823,3 +823,74 @@ fn gate_gaming_vs_balanced_wifi_moderate() {
         balanced.counters.target_buf_max_ms
     );
 }
+
+#[test]
+fn gate_plc_burst_resync_400_ticks_recovers_cleanly() {
+    use audioshare_sim_tests::engine_sim::SimEventKind;
+    use audioshare_sim_tests::signals::SignalKind;
+    use audioshare_sim_tests::trace_replay::{
+        replay_trace, ReplayConfig, TraceCodecMode, TracePacketRecord,
+    };
+
+    // 0..2000 ms clean -> 2000..3500 ms complete blackout (1500 ms, >= 400 PLC ticks)
+    // -> 3500..6500 ms clean recovery.
+    let mut trace = Vec::with_capacity(1300);
+    let mut seq = 0u16;
+    for i in 0..1300u32 {
+        let send_ms = (i as f64) * 5.0;
+        let lost = (2_000.0..3_500.0).contains(&send_ms);
+        trace.push(TracePacketRecord {
+            seq,
+            send_ms,
+            arrival_ms: send_ms + 1.5,
+            lost,
+            subframes: 2,
+            codec_mode: TraceCodecMode::Lossless16,
+        });
+        seq = seq.wrapping_add(2);
+    }
+
+    let outcome = replay_trace(
+        &trace,
+        &ReplayConfig {
+            signal: SignalKind::SlowHighDuo,
+            out_rate_hz: 48_000,
+            hal_period_ms: 5.0,
+            is_usb: false,
+            bt_coex: false,
+            encrypted: true,
+            capture_wavs: false,
+        },
+    );
+    let r = &outcome.report;
+
+    assert_eq!(
+        r.counters.resync_plc_400, 1,
+        "1500 ms blackout must trigger exactly 1 >= 400-tick PLC burst resync (got {})",
+        r.counters.resync_plc_400
+    );
+    let plc_resync_event = outcome.events.iter().find_map(|ev| match ev.kind {
+        SimEventKind::PlcBurstResync { consecutive_plc } => Some(consecutive_plc),
+        _ => None,
+    });
+    assert_eq!(
+        plc_resync_event,
+        Some(400),
+        "PlcBurstResync must fire at exactly 400 consecutive empty ticks"
+    );
+    assert_eq!(
+        r.counters.resync_stops, 1,
+        "recovery after PLC burst resync must not cascade into extra resyncs (resync_stops={})",
+        r.counters.resync_stops
+    );
+    assert_eq!(
+        r.clipped_samples, 0,
+        "PLC burst resync recovery must not clip (clipped={})",
+        r.clipped_samples
+    );
+    assert!(
+        r.lat_tail_p50_ms <= 45.0,
+        "tail latency failed to recover after 1500 ms blackout: tail_p50={:.2} ms",
+        r.lat_tail_p50_ms
+    );
+}
