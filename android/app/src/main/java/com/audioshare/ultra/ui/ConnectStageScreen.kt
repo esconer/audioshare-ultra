@@ -56,11 +56,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,7 +99,7 @@ fun ConnectStageScreen(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
-    var showAddWolDialog by remember { mutableStateOf(false) }
+    var showAddWolDialog by rememberSaveable { mutableStateOf(false) }
 
     BoxWithConstraints(
         modifier = modifier
@@ -785,110 +788,128 @@ private fun SendFromPhoneCard(onClick: () -> Unit) {
 }
 
 @Composable
+private fun ConnectActionButton(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    fontWeight: FontWeight,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    borderColor: Color? = null
+) {
+    val btnShape = RoundedCornerShape(16.dp)
+    val surfaceMod = if (borderColor != null) {
+        modifier
+            .heightIn(min = 48.dp)
+            .flagshipSurface(shape = btnShape, borderColor = borderColor, elevation = 4.dp)
+    } else {
+        modifier
+            .heightIn(min = 48.dp)
+            .flagshipSurface(shape = btnShape, elevation = 4.dp)
+    }
+    Box(
+        modifier = surfaceMod
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = fontWeight,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun ConnectActionButtonsRow(
     onConnectUsbDirect: () -> Unit,
     onScanQr: () -> Unit,
     onOpenManualPin: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val btnShape = RoundedCornerShape(16.dp)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .flagshipSurface(
-                    shape = btnShape,
-                    borderColor = tokens.accent.copy(alpha = 0.35f),
-                    elevation = 4.dp
-                )
-                .clickable { onConnectUsbDirect() }
-                .padding(vertical = 10.dp, horizontal = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        if (maxWidth < 320.dp) {
+            // Narrow tablet right pane (600-720 dp): 1+2 stacked layout avoids label truncation
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Usb,
-                    contentDescription = null,
+                ConnectActionButton(
+                    icon = Icons.Rounded.Usb,
+                    label = "USB Direct",
                     tint = tokens.accent,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "USB Direct",
-                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = tokens.accent,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    borderColor = tokens.accent.copy(alpha = 0.35f),
+                    onClick = onConnectUsbDirect,
+                    modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ConnectActionButton(
+                        icon = Icons.Rounded.QrCodeScanner,
+                        label = "Scan QR",
+                        tint = tokens.textSecondary,
+                        fontWeight = FontWeight.Medium,
+                        onClick = onScanQr,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ConnectActionButton(
+                        icon = Icons.Rounded.Lock,
+                        label = "Manual IP",
+                        tint = tokens.textSecondary,
+                        fontWeight = FontWeight.Medium,
+                        onClick = onOpenManualPin,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .flagshipSurface(shape = btnShape, elevation = 4.dp)
-                .clickable { onScanQr() }
-                .padding(vertical = 10.dp, horizontal = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
+        } else {
             Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.QrCodeScanner,
-                    contentDescription = null,
+                ConnectActionButton(
+                    icon = Icons.Rounded.Usb,
+                    label = "USB Direct",
+                    tint = tokens.accent,
+                    fontWeight = FontWeight.Bold,
+                    borderColor = tokens.accent.copy(alpha = 0.35f),
+                    onClick = onConnectUsbDirect,
+                    modifier = Modifier.weight(1f)
+                )
+                ConnectActionButton(
+                    icon = Icons.Rounded.QrCodeScanner,
+                    label = "Scan QR",
                     tint = tokens.textSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "Scan QR",
-                    fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    color = tokens.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    onClick = onScanQr,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .flagshipSurface(shape = btnShape, elevation = 4.dp)
-                .clickable { onOpenManualPin() }
-                .padding(vertical = 10.dp, horizontal = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
+                ConnectActionButton(
+                    icon = Icons.Rounded.Lock,
+                    label = "Manual IP",
                     tint = tokens.textSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "Manual IP",
-                    fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    color = tokens.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    onClick = onOpenManualPin,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -901,10 +922,10 @@ private fun AddWolHostDialog(
     onSave: (name: String, mac: String, lastIp: String) -> Boolean,
     onDismiss: () -> Unit
 ) {
-    var pcName by remember { mutableStateOf("STUDIO-RIG") }
-    var macInput by remember { mutableStateOf("") }
-    var ipInput by remember { mutableStateOf(defaultIp) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var pcName by rememberSaveable { mutableStateOf("STUDIO-RIG") }
+    var macInput by rememberSaveable { mutableStateOf("") }
+    var ipInput by rememberSaveable { mutableStateOf(defaultIp) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     val tokens = LocalStudioTokens.current
     AlertDialog(

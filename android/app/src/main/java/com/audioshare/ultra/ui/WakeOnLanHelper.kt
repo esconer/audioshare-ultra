@@ -145,10 +145,19 @@ object WakeOnLanHelper {
             }
     }
 
+    internal fun sanitizeName(name: String): String =
+        name.replace(Regex("[|\\p{Cntrl}]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifEmpty { "Studio PC" }
+
+    internal fun sanitizeIp(lastIp: String): String =
+        lastIp.replace(Regex("[|\\p{Cntrl}\\s]+"), "")
+
     fun saveHost(prefs: SharedPreferences, name: String, mac: String, lastIp: String = ""): List<WolHostEntry> {
         val normMac = normalizeMac(mac) ?: return loadSavedHosts(prefs)
-        val cleanName = name.trim().replace("|", " ").ifEmpty { "Studio PC" }
-        val cleanIp = lastIp.trim().replace("|", "")
+        val cleanName = sanitizeName(name)
+        val cleanIp = sanitizeIp(lastIp)
         val current = loadSavedHosts(prefs).filterNot { it.mac.equals(normMac, ignoreCase = true) }
         val updated = listOf(WolHostEntry(cleanName, normMac, cleanIp)) + current
         persistHosts(prefs, updated)

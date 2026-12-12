@@ -57,11 +57,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,17 +91,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
-
-private enum class ActiveSheet {
-    NONE, SPATIAL, EQ, TELEMETRY, PRO, MANUAL_PIN
-}
-
-private sealed interface PendingLocalNetworkAction {
-    data class Connect(val addr: String, val isUsb: Boolean?, val pin: String) : PendingLocalNetworkAction
-    data class WakeWol(val host: WolHostEntry) : PendingLocalNetworkAction
-    data object PhoneMic : PendingLocalNetworkAction
-    data object PartyCast : PendingLocalNetworkAction
-}
 
 private fun sendServiceAction(context: Context, intent: Intent) {
     runCatching { context.startService(intent) }
@@ -205,34 +193,20 @@ private fun MainScreenContent(
     val prefs = remember { context.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE) }
     val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
 
-    var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
-    var showQrScanner by remember { mutableStateOf(false) }
-    var showPartyQrDialog by remember { mutableStateOf(false) }
-    var showAppSourcePicker by remember { mutableStateOf(false) }
-    var showRouteProfileDialog by remember { mutableStateOf(false) }
-    var manualAuthError by remember { mutableStateOf<String?>(null) }
-    var manualAuthInfo by remember { mutableStateOf<String?>(null) }
-    var pendingAuthFailureAbort by remember { mutableStateOf(false) }
-    var manualPinTargetOnly by remember { mutableStateOf(false) }
-    var manualPinUserEdited by remember { mutableStateOf(false) }
-    LaunchedEffect(activeSheet) {
-        if (activeSheet != ActiveSheet.MANUAL_PIN) {
-            manualPinUserEdited = false
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showPartyQrDialog by rememberSaveable { mutableStateOf(false) }
+    var showAppSourcePicker by rememberSaveable { mutableStateOf(false) }
+    var showRouteProfileDialog by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.activeSheet) {
+        if (state.activeSheet != ActiveSheet.MANUAL_PIN && vm.uiState.value.manualPinUserEdited) {
+            vm.update { it.copy(manualPinUserEdited = false) }
         }
     }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
     var djSavedMicMuted by remember { mutableStateOf<Boolean?>(null) }
-    var protocolMismatchDismissed by remember { mutableStateOf(false) }
-    var lastObservedRoute by remember { mutableStateOf<String?>(null) }
 
     var hasLocalNetworkPerm by remember { mutableStateOf(MainActivity.hasLocalNetworkPermission(context)) }
-    var localNetworkPermDenied by remember { mutableStateOf(false) }
-    var pendingLocalNetworkAction by remember { mutableStateOf<PendingLocalNetworkAction?>(null) }
-
-    var lastHandledAuthFailures by remember { mutableLongStateOf(0L) }
-    var connectAttemptId by remember { mutableIntStateOf(0) }
-    var promptedSilentRejectAttempt by remember { mutableIntStateOf(-1) }
-    var awaitingConnectResult by remember { mutableStateOf(false) }
+    var localNetworkPermDenied by rememberSaveable { mutableStateOf(false) }
 
     var isBatteryUnrestricted by remember {
         mutableStateOf(
@@ -354,20 +328,40 @@ private fun MainScreenContent(
     }
 
     fun selectHostQualityMode(mode: Int, mediaCmd: Int) {
-        if (!vm.uiState.value.isConnected) {
+        val prev = vm.uiState.value
+        if (!prev.isConnected) {
             scope.launch { snackbarHostState.showSnackbar("Connect to a host to control host mode") }
             return
         }
-        val nextPreset = when (vm.uiState.value.streamPreset) {
+        val prevPreset = prev.streamPreset
+        val nextPreset = when (prevPreset) {
             1 -> if (mode == 2) 1 else 0
             2 -> if (mode == 1) 2 else 0
             else -> 0
         }
-        vm.update { it.copy(streamPreset = nextPreset, qualityMode = mode) }
+        val presetChanged = nextPreset != prevPreset
+        val nextGamingLock = if (presetChanged) (nextPreset == 1) else prev.gamingLock
+        vm.update {
+            it.copy(
+                streamPreset = nextPreset,
+                qualityMode = mode,
+                gamingLock = nextGamingLock
+            )
+        }
         prefs.edit()
             .putInt("stream_preset", nextPreset)
             .putInt("quality_mode", mode)
+            .apply {
+                if (presetChanged) putBoolean("gaming_lock", nextGamingLock)
+            }
             .apply()
+        if (presetChanged) {
+            runCatching { AudioEngineService.nativeSetStreamPreset(nextPreset) }
+            // Keep pending_gaming_lock_command scoped to gaming lock off (40) rather than
+            // REQUESTED_MODE_PRESET_BALANCED (42) so the host honors the explicit mediaCmd below.
+            AudioEngineService.nativeSendMediaCommand(if (nextGamingLock) 41 else 40)
+            applyDspLive()
+        }
         AudioEngineService.nativeSendMediaCommand(mediaCmd)
         runCatching {
             AudioEngineService.nativeSetStartupPreferences(
@@ -413,15 +407,21 @@ private fun MainScreenContent(
     fun launchConnectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
         val cleanPin = pin.trim()
         val snapBefore = vm.uiState.value
-        vm.update { it.copy(hostAddress = addr, pinCode = cleanPin, selectedTab = 0) }
-        awaitingConnectResult = true
-        connectAttemptId += 1
-        lastHandledAuthFailures = 0L
-        manualAuthError = null
-        manualAuthInfo = null
-        pendingAuthFailureAbort = false
-        manualPinTargetOnly = false
-        protocolMismatchDismissed = false
+        vm.update {
+            it.copy(
+                hostAddress = addr,
+                pinCode = cleanPin,
+                selectedTab = 0,
+                awaitingConnectResult = true,
+                connectAttemptId = it.connectAttemptId + 1,
+                lastHandledAuthFailures = 0L,
+                manualAuthError = null,
+                manualAuthInfo = null,
+                pendingAuthFailureAbort = false,
+                manualPinTargetOnly = false,
+                protocolMismatchDismissed = false
+            )
+        }
         AudioEngineService.resetProtocolMismatchState()
         vm.resetTelemetry()
         prefs.edit().putString("last_host_addr", addr).apply()
@@ -439,7 +439,7 @@ private fun MainScreenContent(
                 context.startService(intent)
             }
         }.onFailure { err ->
-            awaitingConnectResult = false
+            vm.update { it.copy(awaitingConnectResult = false) }
             scope.launch {
                 snackbarHostState.showSnackbar(
                     "Unable to start audio service: ${err.message ?: err.javaClass.simpleName}"
@@ -476,7 +476,8 @@ private fun MainScreenContent(
             if (res.isSuccess) {
                 snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
                 if (wolHost.lastIp.isNotBlank()) {
-                    vm.update { it.copy(hostAddress = wolHost.lastIp) }
+                    val targetPin = HostPinStore.getPin(prefs, wolHost.lastIp)
+                    vm.update { it.copy(hostAddress = wolHost.lastIp, pinCode = targetPin) }
                 }
             } else {
                 snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
@@ -616,8 +617,8 @@ private fun MainScreenContent(
     ) { granted ->
         hasLocalNetworkPerm = granted || MainActivity.hasLocalNetworkPermission(context)
         localNetworkPermDenied = !hasLocalNetworkPerm
-        val queued = pendingLocalNetworkAction
-        pendingLocalNetworkAction = null
+        val queued = vm.uiState.value.pendingLocalNetworkAction
+        vm.update { it.copy(pendingLocalNetworkAction = null) }
         if (hasLocalNetworkPerm) {
             AudioEngineService.nativeSetScannerPaused(false)
             when (queued) {
@@ -665,7 +666,7 @@ private fun MainScreenContent(
             !MainActivity.hasLocalNetworkPermission(context)
         ) {
             hasLocalNetworkPerm = false
-            pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(addr, isUsb, pin)
+            vm.update { it.copy(pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(addr, isUsb, pin)) }
             localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
             return
         }
@@ -681,7 +682,7 @@ private fun MainScreenContent(
             !MainActivity.hasLocalNetworkPermission(context)
         ) {
             hasLocalNetworkPerm = false
-            pendingLocalNetworkAction = PendingLocalNetworkAction.PhoneMic
+            vm.update { it.copy(pendingLocalNetworkAction = PendingLocalNetworkAction.PhoneMic) }
             localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
             return false
         }
@@ -718,7 +719,7 @@ private fun MainScreenContent(
     }
 
     fun exportTraceCsvAction() {
-        activeSheet = ActiveSheet.NONE
+        vm.update { it.copy(activeSheet = ActiveSheet.NONE) }
         scope.launch {
             val csv = withContext(Dispatchers.IO) {
                 runCatching { AudioEngineService.nativeExportTraceCsv() }.getOrNull()
@@ -739,7 +740,7 @@ private fun MainScreenContent(
     }
 
     fun copyAndShareDiagnosticsAction() {
-        activeSheet = ActiveSheet.NONE
+        vm.update { it.copy(activeSheet = ActiveSheet.NONE) }
         scope.launch {
             val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
             if (diag == null) {
@@ -785,9 +786,13 @@ private fun MainScreenContent(
                     }
                     AudioEngineService.ACTION_STREAM_STATE -> {
                         val active = intent.getBooleanExtra(AudioEngineService.EXTRA_STREAM_ACTIVE, false)
-                        vm.update { it.copy(isConnected = active) }
-                        awaitingConnectResult = false
-                        lastHandledAuthFailures = 0L
+                        vm.update {
+                            it.copy(
+                                isConnected = active,
+                                awaitingConnectResult = false,
+                                lastHandledAuthFailures = 0L
+                            )
+                        }
                         intent.getStringExtra(AudioEngineService.EXTRA_STREAM_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
                         }
@@ -817,52 +822,64 @@ private fun MainScreenContent(
         val (linkedHost, linkedPin) = link
         MainActivity.clearPendingDeepLink(link)
         if (linkedHost.isNotEmpty()) {
-            manualAuthError = null
-            manualAuthInfo = null
-            pendingAuthFailureAbort = false
-            manualPinTargetOnly = false
-            protocolMismatchDismissed = false
-            lastHandledAuthFailures = 0L
-            if (activeSheet == ActiveSheet.MANUAL_PIN) {
-                activeSheet = ActiveSheet.NONE
-            }
-            vm.update { it.copy(hostAddress = linkedHost, pinCode = linkedPin) }
-            if (!MainActivity.isLoopbackAddress(linkedHost) &&
+            val needsLocalNetPerm = !MainActivity.isLoopbackAddress(linkedHost) &&
                 Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
                 !MainActivity.hasLocalNetworkPermission(context)
-            ) {
+            vm.update { cur ->
+                cur.copy(
+                    hostAddress = linkedHost,
+                    pinCode = linkedPin,
+                    manualAuthError = null,
+                    manualAuthInfo = null,
+                    pendingAuthFailureAbort = false,
+                    manualPinTargetOnly = false,
+                    protocolMismatchDismissed = false,
+                    lastHandledAuthFailures = 0L,
+                    activeSheet = if (cur.activeSheet == ActiveSheet.MANUAL_PIN) ActiveSheet.NONE else cur.activeSheet,
+                    pendingLocalNetworkAction = if (needsLocalNetPerm) {
+                        PendingLocalNetworkAction.Connect(linkedHost, null, linkedPin)
+                    } else {
+                        cur.pendingLocalNetworkAction
+                    },
+                    awaitingConnectResult = if (needsLocalNetPerm) cur.awaitingConnectResult else !AudioEngineService.isStreaming,
+                    connectAttemptId = if (needsLocalNetPerm) cur.connectAttemptId else cur.connectAttemptId + 1
+                )
+            }
+            if (needsLocalNetPerm) {
                 hasLocalNetworkPerm = false
-                pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(linkedHost, null, linkedPin)
                 localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
             } else {
-                awaitingConnectResult = !AudioEngineService.isStreaming
-                connectAttemptId += 1
                 vm.resetTelemetry()
             }
         }
     }
 
     // Safety timeout so awaitingConnectResult cannot remain stuck if a service broadcast is missed
-    LaunchedEffect(awaitingConnectResult, connectAttemptId) {
-        if (!awaitingConnectResult) return@LaunchedEffect
+    LaunchedEffect(state.awaitingConnectResult, state.connectAttemptId) {
+        if (!state.awaitingConnectResult) return@LaunchedEffect
         delay(10_000)
         if (!AudioEngineService.isStreaming) {
-            awaitingConnectResult = false
+            vm.update { it.copy(awaitingConnectResult = false) }
         }
     }
 
     // Reset auth failure state on external disconnect
     LaunchedEffect(state.isConnected) {
         if (!state.isConnected) {
-            lastHandledAuthFailures = 0L
-            if (pendingAuthFailureAbort || manualAuthError != null) {
-                pendingAuthFailureAbort = false
-                manualAuthError = null
-                manualAuthInfo = null
-                manualPinTargetOnly = false
-                if (activeSheet == ActiveSheet.MANUAL_PIN) {
-                    activeSheet = ActiveSheet.NONE
-                }
+            vm.update { cur ->
+                val clearAuthSheet = cur.pendingAuthFailureAbort || cur.manualAuthError != null
+                cur.copy(
+                    lastHandledAuthFailures = 0L,
+                    pendingAuthFailureAbort = if (clearAuthSheet) false else cur.pendingAuthFailureAbort,
+                    manualAuthError = if (clearAuthSheet) null else cur.manualAuthError,
+                    manualAuthInfo = if (clearAuthSheet) null else cur.manualAuthInfo,
+                    manualPinTargetOnly = if (clearAuthSheet) false else cur.manualPinTargetOnly,
+                    activeSheet = if (clearAuthSheet && cur.activeSheet == ActiveSheet.MANUAL_PIN) {
+                        ActiveSheet.NONE
+                    } else {
+                        cur.activeSheet
+                    }
+                )
             }
         }
     }
@@ -874,8 +891,8 @@ private fun MainScreenContent(
                 hasLocalNetworkPerm = MainActivity.hasLocalNetworkPermission(context)
                 if (hasLocalNetworkPerm) localNetworkPermDenied = false
                 val streamingNow = AudioEngineService.isStreaming
-                if (streamingNow && awaitingConnectResult) {
-                    awaitingConnectResult = false
+                if (streamingNow && vm.uiState.value.awaitingConnectResult) {
+                    vm.update { it.copy(awaitingConnectResult = false) }
                 }
                 val partyNow = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
                 val micNow = AudioEngineService.isPhoneMicActive
@@ -914,12 +931,12 @@ private fun MainScreenContent(
     }
 
     // Silent auth-rejection watchdog (encrypted host drops unverified packets)
-    LaunchedEffect(state.isConnected, awaitingConnectResult, state.hostAddress, connectAttemptId) {
-        if (!state.isConnected || awaitingConnectResult) return@LaunchedEffect
-        val attempt = connectAttemptId
+    LaunchedEffect(state.isConnected, state.awaitingConnectResult, state.hostAddress, state.connectAttemptId) {
+        if (!state.isConnected || state.awaitingConnectResult) return@LaunchedEffect
+        val attempt = state.connectAttemptId
         delay(3500)
         val snap = vm.uiState.value
-        if (!snap.isConnected || activeSheet == ActiveSheet.MANUAL_PIN || promptedSilentRejectAttempt == attempt) {
+        if (!snap.isConnected || snap.activeSheet == ActiveSheet.MANUAL_PIN || snap.promptedSilentRejectAttempt == attempt) {
             return@LaunchedEffect
         }
         val targetNorm = HostPinStore.normalizeHost(snap.hostAddress)
@@ -931,12 +948,16 @@ private fun MainScreenContent(
         val anyEncrypted = snap.discoveredHosts.any { it.encrypted }
         val shouldPrompt = targetEncrypted || snap.pinCode.isNotEmpty() || (matched == null && anyEncrypted)
         if (shouldPrompt && vm.telemetry.value.rxPackets == 0L) {
-            promptedSilentRejectAttempt = attempt
-            pendingAuthFailureAbort = true
-            manualPinTargetOnly = false
-            manualAuthInfo = null
-            manualAuthError = "Invalid Host PIN: Host rejected HMAC handshake. Re-scan QR or enter the Desktop PIN."
-            activeSheet = ActiveSheet.MANUAL_PIN
+            vm.update {
+                it.copy(
+                    promptedSilentRejectAttempt = attempt,
+                    pendingAuthFailureAbort = true,
+                    manualPinTargetOnly = false,
+                    manualAuthInfo = null,
+                    manualAuthError = "Invalid Host PIN: Host rejected HMAC handshake. Re-scan QR or enter the Desktop PIN.",
+                    activeSheet = ActiveSheet.MANUAL_PIN
+                )
+            }
         }
     }
 
@@ -950,25 +971,29 @@ private fun MainScreenContent(
                 if (vm.uiState.value.isConnected && !AudioEngineService.isStreaming) {
                     vm.update { it.copy(isConnected = false) }
                 }
-                val pollAttempt = connectAttemptId
+                val pollAttempt = vm.uiState.value.connectAttemptId
                 val raw = withContext(Dispatchers.IO) {
                     runCatching { AudioEngineService.nativeGetTelemetry() }.getOrNull()
                 }
-                if (raw == null || pollAttempt != connectAttemptId || awaitingConnectResult) {
+                val snapNow = vm.uiState.value
+                if (raw == null || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
                     delay(60)
                     continue
                 }
                 AudioEngineService.updateProtocolMismatchFromTelemetry(raw)
                 vm.updateTelemetry(raw)
                 val authErrs = raw.getOrElse(5) { 0L }
-                if (vm.uiState.value.isConnected && !awaitingConnectResult && authErrs > lastHandledAuthFailures) {
-                    lastHandledAuthFailures = authErrs
-                    pendingAuthFailureAbort = true
-                    manualPinTargetOnly = false
-                    manualAuthInfo = null
-                    manualAuthError = "Invalid Host PIN ($authErrs rejected): Check the Desktop PIN or re-scan QR."
-                    if (activeSheet != ActiveSheet.MANUAL_PIN) {
-                        activeSheet = ActiveSheet.MANUAL_PIN
+                val afterSnap = vm.uiState.value
+                if (afterSnap.isConnected && !afterSnap.awaitingConnectResult && authErrs > afterSnap.lastHandledAuthFailures) {
+                    vm.update {
+                        it.copy(
+                            lastHandledAuthFailures = authErrs,
+                            pendingAuthFailureAbort = true,
+                            manualPinTargetOnly = false,
+                            manualAuthInfo = null,
+                            manualAuthError = "Invalid Host PIN ($authErrs rejected): Check the Desktop PIN or re-scan QR.",
+                            activeSheet = ActiveSheet.MANUAL_PIN
+                        )
                     }
                 }
                 delay(if (vm.uiState.value.isConnected) 60 else 250)
@@ -983,8 +1008,10 @@ private fun MainScreenContent(
 
     LaunchedEffect(state.activeOutputRoute, state.perRouteProfilesEnabled) {
         val currentRoute = state.activeOutputRoute
-        val previousRoute = lastObservedRoute
-        lastObservedRoute = currentRoute
+        val previousRoute = vm.uiState.value.lastObservedRoute
+        if (previousRoute != currentRoute) {
+            vm.update { it.copy(lastObservedRoute = currentRoute) }
+        }
         if (previousRoute != null && previousRoute != currentRoute && state.perRouteProfilesEnabled) {
             vm.loadRouteProfile(currentRoute)?.let { prof ->
                 vm.update {
@@ -1003,9 +1030,9 @@ private fun MainScreenContent(
     }
 
     val wireProtocolMismatchActive = state.isConnected && (state.wireProtocolMismatch || serviceLegacyV2Mismatch)
-    LaunchedEffect(connectAttemptId, wireProtocolMismatchActive) {
-        if (!wireProtocolMismatchActive) {
-            protocolMismatchDismissed = false
+    LaunchedEffect(state.connectAttemptId, wireProtocolMismatchActive) {
+        if (!wireProtocolMismatchActive && vm.uiState.value.protocolMismatchDismissed) {
+            vm.update { it.copy(protocolMismatchDismissed = false) }
         }
     }
 
@@ -1093,17 +1120,16 @@ private fun MainScreenContent(
                         isBatteryUnrestricted = isBatteryUnrestricted,
                         hasLocalNetworkPerm = hasLocalNetworkPerm,
                         localNetworkPermDenied = localNetworkPermDenied,
-                        awaitingConnectResult = awaitingConnectResult,
+                        awaitingConnectResult = state.awaitingConnectResult,
                         connectingHostAddr = state.hostAddress,
                         onCancelConnect = {
-                            awaitingConnectResult = false
                             sendServiceAction(
                                 context,
                                 Intent(context, AudioEngineService::class.java).apply {
                                     action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
                                 }
                             )
-                            vm.update { it.copy(isConnected = false) }
+                            vm.update { it.copy(awaitingConnectResult = false, isConnected = false) }
                         },
                         onRequestLocalNetworkPerm = {
                             localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
@@ -1137,12 +1163,17 @@ private fun MainScreenContent(
                             val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
                             if (host.encrypted && savedPin.isNullOrBlank()) {
                                 // Unified encrypted host PIN entry via ManualPinSheet (neutral info prompt)
-                                vm.update { it.copy(hostAddress = host.addr, pinCode = "") }
-                                manualAuthError = null
-                                manualAuthInfo = "Enter the pairing PIN for ${host.name} (${host.addr})."
-                                pendingAuthFailureAbort = false
-                                manualPinTargetOnly = false
-                                activeSheet = ActiveSheet.MANUAL_PIN
+                                vm.update {
+                                    it.copy(
+                                        hostAddress = host.addr,
+                                        pinCode = "",
+                                        manualAuthError = null,
+                                        manualAuthInfo = "Enter the pairing PIN for ${host.name} (${host.addr}).",
+                                        pendingAuthFailureAbort = false,
+                                        manualPinTargetOnly = false,
+                                        activeSheet = ActiveSheet.MANUAL_PIN
+                                    )
+                                }
                             } else {
                                 connectToHost(host.addr, host.isUsb, if (host.encrypted) savedPin.orEmpty() else "")
                             }
@@ -1159,7 +1190,7 @@ private fun MainScreenContent(
                                 !MainActivity.hasLocalNetworkPermission(context)
                             ) {
                                 hasLocalNetworkPerm = false
-                                pendingLocalNetworkAction = PendingLocalNetworkAction.WakeWol(wolHost)
+                                vm.update { it.copy(pendingLocalNetworkAction = PendingLocalNetworkAction.WakeWol(wolHost)) }
                                 localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
@@ -1177,13 +1208,17 @@ private fun MainScreenContent(
                         },
                         onScanQr = { launchQrScanner() },
                         onOpenManualPin = {
-                            manualAuthError = null
-                            manualAuthInfo = null
-                            pendingAuthFailureAbort = false
-                            manualPinTargetOnly = false
-                            activeSheet = ActiveSheet.MANUAL_PIN
+                            vm.update {
+                                it.copy(
+                                    manualAuthError = null,
+                                    manualAuthInfo = null,
+                                    pendingAuthFailureAbort = false,
+                                    manualPinTargetOnly = false,
+                                    activeSheet = ActiveSheet.MANUAL_PIN
+                                )
+                            }
                         },
-                        onOpenProSettings = { activeSheet = ActiveSheet.PRO }
+                        onOpenProSettings = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } }
                     )
                 } else {
                     LiveStageScreen(
@@ -1194,8 +1229,8 @@ private fun MainScreenContent(
                         isConnected = state.isConnected,
                         isLocallyMuted = isLocallyMuted,
                         isRemotePlaying = isRemotePlaying,
-                        wireProtocolMismatch = wireProtocolMismatchActive && !protocolMismatchDismissed,
-                        onDismissProtocolMismatch = { protocolMismatchDismissed = true },
+                        wireProtocolMismatch = wireProtocolMismatchActive && !state.protocolMismatchDismissed,
+                        onDismissProtocolMismatch = { vm.update { it.copy(protocolMismatchDismissed = true) } },
                         latencyDebug = state.latencyDebug,
                         sleepRemainingMins = state.sleepRemainingMins,
                         activeSpace = state.selectedTab.coerceIn(0, 1),
@@ -1238,18 +1273,26 @@ private fun MainScreenContent(
                             connectToHost(usbAddr, true, HostPinStore.getPin(prefs, usbAddr))
                         },
                         onOpenManualPin = {
-                            manualAuthError = null
-                            manualAuthInfo = null
-                            pendingAuthFailureAbort = false
-                            manualPinTargetOnly = false
-                            activeSheet = ActiveSheet.MANUAL_PIN
+                            vm.update {
+                                it.copy(
+                                    manualAuthError = null,
+                                    manualAuthInfo = null,
+                                    pendingAuthFailureAbort = false,
+                                    manualPinTargetOnly = false,
+                                    activeSheet = ActiveSheet.MANUAL_PIN
+                                )
+                            }
                         },
                         onOpenTargetPin = {
-                            manualAuthError = null
-                            manualAuthInfo = null
-                            pendingAuthFailureAbort = false
-                            manualPinTargetOnly = true
-                            activeSheet = ActiveSheet.MANUAL_PIN
+                            vm.update {
+                                it.copy(
+                                    manualAuthError = null,
+                                    manualAuthInfo = null,
+                                    pendingAuthFailureAbort = false,
+                                    manualPinTargetOnly = true,
+                                    activeSheet = ActiveSheet.MANUAL_PIN
+                                )
+                            }
                         },
                         onExportSnapshotWav = {
                             scope.launch {
@@ -1309,17 +1352,17 @@ private fun MainScreenContent(
                                     }
                                 )
                             }
-                            awaitingConnectResult = false
-                            pendingAuthFailureAbort = false
-                            manualAuthError = null
-                            manualAuthInfo = null
-                            lastHandledAuthFailures = 0L
                             vm.update {
                                 it.copy(
                                     isConnected = false,
                                     castPhoneInternalAudio = false,
                                     sharePhoneMic = false,
-                                    showLiveStageOverride = false
+                                    showLiveStageOverride = false,
+                                    awaitingConnectResult = false,
+                                    pendingAuthFailureAbort = false,
+                                    manualAuthError = null,
+                                    manualAuthInfo = null,
+                                    lastHandledAuthFailures = 0L
                                 )
                             }
                         },
@@ -1438,7 +1481,7 @@ private fun MainScreenContent(
                                     !MainActivity.hasLocalNetworkPermission(context)
                                 ) {
                                     hasLocalNetworkPerm = false
-                                    pendingLocalNetworkAction = PendingLocalNetworkAction.PartyCast
+                                    vm.update { it.copy(pendingLocalNetworkAction = PendingLocalNetworkAction.PartyCast) }
                                     localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
                                 } else {
                                     launchPartyCastAfterLocalNet()
@@ -1488,10 +1531,10 @@ private fun MainScreenContent(
                                 )
                             }
                         },
-                        onOpenSpatialSheet = { activeSheet = ActiveSheet.SPATIAL },
-                        onOpenEqSheet = { activeSheet = ActiveSheet.EQ },
-                        onOpenTelemetrySheet = { activeSheet = ActiveSheet.TELEMETRY },
-                        onOpenProSheet = { activeSheet = ActiveSheet.PRO }
+                        onOpenSpatialSheet = { vm.update { it.copy(activeSheet = ActiveSheet.SPATIAL) } },
+                        onOpenEqSheet = { vm.update { it.copy(activeSheet = ActiveSheet.EQ) } },
+                        onOpenTelemetrySheet = { vm.update { it.copy(activeSheet = ActiveSheet.TELEMETRY) } },
+                        onOpenProSheet = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } }
                     )
                 }
             }
@@ -1500,7 +1543,7 @@ private fun MainScreenContent(
 
     // ==================== MODULAR BOTTOM SHEETS ====================
 
-    when (activeSheet) {
+    when (state.activeSheet) {
         ActiveSheet.SPATIAL -> SpatialStageSheet(
             channelRole = state.channelRole,
             onSelectRole = { role ->
@@ -1515,7 +1558,7 @@ private fun MainScreenContent(
                     )
                 }
             },
-            onDismiss = { activeSheet = ActiveSheet.NONE }
+            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } }
         )
 
         ActiveSheet.EQ -> EqSheet(
@@ -1562,11 +1605,26 @@ private fun MainScreenContent(
                 syncAndSaveDsp()
             },
             onGamingLockChanged = { v ->
-                vm.update { it.copy(gamingLock = v) }
+                val demoteGamingPreset = !v && vm.uiState.value.streamPreset == 1
+                val nextPreset = if (demoteGamingPreset) 0 else vm.uiState.value.streamPreset
+                vm.update { it.copy(gamingLock = v, streamPreset = nextPreset) }
+                if (demoteGamingPreset) {
+                    prefs.edit().putInt("stream_preset", nextPreset).apply()
+                    runCatching { AudioEngineService.nativeSetStreamPreset(nextPreset) }
+                    AudioEngineService.nativeSendMediaCommand(40)
+                    runCatching {
+                        val snap = vm.uiState.value
+                        AudioEngineService.nativeSetStartupPreferences(
+                            nextPreset,
+                            AudioEngineService.qualityModeToMediaCmd(snap.qualityMode),
+                            AudioEngineService.bitrateKbpsToMediaCmd(snap.compressedBitrateKbps)
+                        )
+                    }
+                }
                 syncAndSaveDsp()
             },
             onDolbyEffectsChanged = { setDolbyEffects(it) },
-            onDismiss = { activeSheet = ActiveSheet.NONE }
+            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } }
         )
 
         ActiveSheet.TELEMETRY -> TelemetrySheet(
@@ -1580,7 +1638,7 @@ private fun MainScreenContent(
             onBtAuto = { resetBtOverrideAuto() },
             onExportTraceCsv = { exportTraceCsvAction() },
             onCopyDiagnostics = { copyAndShareDiagnosticsAction() },
-            onDismiss = { activeSheet = ActiveSheet.NONE }
+            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } }
         )
 
         ActiveSheet.PRO -> ProSettingsSheet(
@@ -1639,73 +1697,94 @@ private fun MainScreenContent(
             },
             onExportTraceCsv = { exportTraceCsvAction() },
             onCopyDiagnostics = { copyAndShareDiagnosticsAction() },
-            onDismiss = { activeSheet = ActiveSheet.NONE }
+            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } }
         )
 
         ActiveSheet.MANUAL_PIN -> ManualPinSheet(
             hostAddress = state.hostAddress,
             pinCode = state.pinCode,
-            authErrorMessage = manualAuthError,
-            authInfoMessage = manualAuthInfo,
-            targetOnlyMode = manualPinTargetOnly,
+            authErrorMessage = state.manualAuthError,
+            authInfoMessage = state.manualAuthInfo,
+            targetOnlyMode = state.manualPinTargetOnly,
             onSaveTarget = { host, pin ->
-                activeSheet = ActiveSheet.NONE
-                manualAuthError = null
-                manualAuthInfo = null
-                manualPinTargetOnly = false
+                vm.update {
+                    it.copy(
+                        activeSheet = ActiveSheet.NONE,
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        manualPinTargetOnly = false
+                    )
+                }
                 saveTargetHost(host, pin)
             },
             onHostAddressChange = { nextAddr ->
                 val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
                 vm.update { current ->
-                    val nextPin = if (savedPin.isNotEmpty() && (!manualPinUserEdited || current.pinCode.isEmpty())) {
+                    val nextPin = if (savedPin.isNotEmpty() && (!current.manualPinUserEdited || current.pinCode.isEmpty())) {
                         savedPin
                     } else {
                         current.pinCode
                     }
-                    current.copy(hostAddress = nextAddr, pinCode = nextPin)
+                    current.copy(
+                        hostAddress = nextAddr,
+                        pinCode = nextPin,
+                        manualAuthError = null,
+                        manualAuthInfo = null
+                    )
                 }
-                manualAuthError = null
-                manualAuthInfo = null
             },
             onPinCodeChange = { nextPin ->
-                manualPinUserEdited = nextPin.isNotEmpty()
-                vm.update { it.copy(pinCode = nextPin) }
-                manualAuthError = null
-                manualAuthInfo = null
+                vm.update {
+                    it.copy(
+                        pinCode = nextPin,
+                        manualPinUserEdited = nextPin.isNotEmpty(),
+                        manualAuthError = null,
+                        manualAuthInfo = null
+                    )
+                }
             },
             onConnect = { host, pin ->
-                activeSheet = ActiveSheet.NONE
-                manualAuthError = null
-                manualAuthInfo = null
-                pendingAuthFailureAbort = false
-                manualPinTargetOnly = false
+                vm.update {
+                    it.copy(
+                        activeSheet = ActiveSheet.NONE,
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        pendingAuthFailureAbort = false,
+                        manualPinTargetOnly = false
+                    )
+                }
                 val cleanHost = host.trim()
                 val derivedIsUsb = if (AudioEngineService.isLoopbackHost(cleanHost)) true else null
                 connectToHost(cleanHost, derivedIsUsb, pin)
             },
             onScanQr = {
-                activeSheet = ActiveSheet.NONE
+                vm.update { it.copy(activeSheet = ActiveSheet.NONE) }
                 launchQrScanner()
             },
             onDismiss = {
-                val hadAuthFailure = pendingAuthFailureAbort || manualAuthError != null
-                pendingAuthFailureAbort = false
-                activeSheet = ActiveSheet.NONE
-                manualAuthError = null
-                manualAuthInfo = null
-                manualPinTargetOnly = false
+                val cur = vm.uiState.value
+                val hadAuthFailure = cur.pendingAuthFailureAbort || cur.manualAuthError != null
+                val stopFailingStream = hadAuthFailure && cur.isConnected
+                vm.update {
+                    it.copy(
+                        pendingAuthFailureAbort = false,
+                        activeSheet = ActiveSheet.NONE,
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        manualPinTargetOnly = false,
+                        awaitingConnectResult = if (stopFailingStream) false else it.awaitingConnectResult,
+                        lastHandledAuthFailures = if (stopFailingStream) 0L else it.lastHandledAuthFailures,
+                        isConnected = if (stopFailingStream) false else it.isConnected
+                    )
+                }
                 // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
-                if (hadAuthFailure && vm.uiState.value.isConnected) {
+                if (stopFailingStream) {
                     sendServiceAction(
                         context,
                         Intent(context, AudioEngineService::class.java).apply {
                             action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
                         }
                     )
-                    awaitingConnectResult = false
-                    lastHandledAuthFailures = 0L
-                    vm.update { it.copy(isConnected = false) }
                 }
             }
         )
@@ -1744,11 +1823,15 @@ private fun MainScreenContent(
             },
             onEnterManually = {
                 showQrScanner = false
-                manualAuthError = null
-                manualAuthInfo = null
-                pendingAuthFailureAbort = false
-                manualPinTargetOnly = false
-                activeSheet = ActiveSheet.MANUAL_PIN
+                vm.update {
+                    it.copy(
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        pendingAuthFailureAbort = false,
+                        manualPinTargetOnly = false,
+                        activeSheet = ActiveSheet.MANUAL_PIN
+                    )
+                }
             }
         )
     }

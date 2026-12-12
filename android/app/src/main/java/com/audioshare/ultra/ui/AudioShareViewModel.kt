@@ -27,6 +27,20 @@ data class RouteDspProfile(
     val trebleDb: Float
 )
 
+enum class ActiveSheet {
+    NONE, SPATIAL, EQ, TELEMETRY, PRO, MANUAL_PIN
+}
+
+@Immutable
+sealed interface PendingLocalNetworkAction {
+    @Immutable
+    data class Connect(val addr: String, val isUsb: Boolean?, val pin: String) : PendingLocalNetworkAction
+    @Immutable
+    data class WakeWol(val host: WolHostEntry) : PendingLocalNetworkAction
+    data object PhoneMic : PendingLocalNetworkAction
+    data object PartyCast : PendingLocalNetworkAction
+}
+
 /**
  * Immutable, Compose-friendly view of the 25-slot JNI telemetry array plus
  * v1.1 extended hooks (`stereoVuLeft`, `stereoVuRight`, `wireProtocolMismatch`).
@@ -184,7 +198,21 @@ data class AudioShareUiState(
     val discoveredHosts: List<DiscoveredHostItem> = emptyList(),
     val btEarbudsDetected: Boolean = false,
     val pendingInternalAudioCast: Boolean = false,
-    val partySilenceWarning: Boolean = false
+    val partySilenceWarning: Boolean = false,
+    // Hoisted rotation-safe UI workflow state (survives configuration changes)
+    val activeSheet: ActiveSheet = ActiveSheet.NONE,
+    val awaitingConnectResult: Boolean = false,
+    val connectAttemptId: Int = 0,
+    val lastHandledAuthFailures: Long = 0L,
+    val promptedSilentRejectAttempt: Int = -1,
+    val pendingAuthFailureAbort: Boolean = false,
+    val manualAuthError: String? = null,
+    val manualAuthInfo: String? = null,
+    val manualPinTargetOnly: Boolean = false,
+    val manualPinUserEdited: Boolean = false,
+    val protocolMismatchDismissed: Boolean = false,
+    val pendingLocalNetworkAction: PendingLocalNetworkAction? = null,
+    val lastObservedRoute: String? = null
 )
 
 /** Rotation-safe state holder for the modular Compose UI. */

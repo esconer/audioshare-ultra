@@ -87,11 +87,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -215,7 +217,7 @@ fun LiveStageScreen(
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
-    var showTargetPcPicker by remember { mutableStateOf(false) }
+    var showTargetPcPicker by rememberSaveable { mutableStateOf(false) }
 
     val hasAnyActiveStream = isConnected || castPhoneInternalAudio || sharePhoneMic
 
@@ -1472,80 +1474,89 @@ private fun HeroHaloCanvas(
     leftProvider: () -> Float,
     rightProvider: () -> Float
 ) {
-    val glowBrush = remember(haloColor) {
-        Brush.radialGradient(
-            0.0f to haloColor,
-            0.50f to haloColor.copy(alpha = haloColor.alpha * 0.45f),
-            1.0f to Color.Transparent
-        )
-    }
-    Canvas(modifier = Modifier.size(160.dp)) {
-        if (size.minDimension <= 0f) return@Canvas
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val innerOrbRadius = size.minDimension * 0.29f
-        val barStartRadius = size.minDimension * 0.325f
-        val outerGuideRadius = size.minDimension * 0.40f
-        val maxBarLen = size.minDimension * 0.145f
+    Spacer(
+        modifier = Modifier
+            .size(160.dp)
+            .drawWithCache {
+                if (size.minDimension <= 0f) {
+                    return@drawWithCache onDrawBehind {}
+                }
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val innerOrbRadius = size.minDimension * 0.29f
+                val barStartRadius = size.minDimension * 0.325f
+                val outerGuideRadius = size.minDimension * 0.40f
+                val maxBarLen = size.minDimension * 0.145f
+                val glowRadius = (size.minDimension * 0.68f).coerceAtLeast(1f)
+                val glowBrush = Brush.radialGradient(
+                    0.0f to haloColor,
+                    0.50f to haloColor.copy(alpha = haloColor.alpha * 0.45f),
+                    1.0f to Color.Transparent,
+                    center = center,
+                    radius = glowRadius
+                )
+                val outerGuideStroke = Stroke(width = 1.dp.toPx())
+                val innerOrbStroke = Stroke(width = 2.dp.toPx())
+                val minBarPx = 2.5.dp.toPx()
+                val barStrokePx = 2.2.dp.toPx()
 
-        val activePhase = if (isConnected && !isLocallyMuted) phaseProvider() else 0f
-        val smoothEnergy = energyProvider()
-        val smoothL = leftProvider()
-        val smoothR = rightProvider()
+                onDrawBehind {
+                    val activePhase = if (isConnected && !isLocallyMuted) phaseProvider() else 0f
+                    val smoothEnergy = energyProvider()
+                    val smoothL = leftProvider()
+                    val smoothR = rightProvider()
+                    val glowAlpha = (0.32f + 0.38f * smoothEnergy).coerceIn(0f, 0.85f)
 
-        val glowRadius = (size.minDimension * 0.68f).coerceAtLeast(1f)
-        val glowAlpha = (0.32f + 0.38f * smoothEnergy).coerceIn(0f, 0.85f)
+                    // Ambient glow
+                    drawCircle(
+                        brush = glowBrush,
+                        radius = glowRadius,
+                        center = center,
+                        alpha = glowAlpha
+                    )
 
-        // Ambient glow
-        drawCircle(
-            brush = glowBrush,
-            radius = glowRadius,
-            center = center,
-            alpha = glowAlpha
-        )
+                    // Subtle outer guide ring
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.06f),
+                        radius = outerGuideRadius,
+                        center = center,
+                        style = outerGuideStroke
+                    )
 
-        // Subtle outer guide ring
-        drawCircle(
-            color = Color.White.copy(alpha = 0.06f),
-            radius = outerGuideRadius,
-            center = center,
-            style = Stroke(width = 1.dp.toPx())
-        )
+                    // 52 radial spectrum bars driven by real L/R VU
+                    for (i in 0 until HALO_BAR_COUNT) {
+                        val cosA = HALO_COS[i]
+                        val sinA = HALO_SIN[i]
+                        val channelEnergy = if (cosA < 0f) {
+                            (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+                        } else {
+                            (smoothR * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+                        }
+                        val wave = 0.5f + 0.5f *
+                            sin(activePhase * 2.5f + i * 0.42f) *
+                            cos(activePhase * 1.4f - i * 0.19f)
+                        val mag = minBarPx + wave * maxBarLen * if (isConnected && !isLocallyMuted) channelEnergy else 0.08f
+                        val r0 = barStartRadius
+                        val r1 = barStartRadius + mag
+                        val barColor = if (i % 2 == 0) haloColor else accent2
+                        drawLine(
+                            color = barColor.copy(alpha = (0.28f + 0.72f * wave).coerceIn(0f, 1f)),
+                            start = Offset(center.x + cosA * r0, center.y + sinA * r0),
+                            end = Offset(center.x + cosA * r1, center.y + sinA * r1),
+                            strokeWidth = barStrokePx,
+                            cap = StrokeCap.Round
+                        )
+                    }
 
-        // 52 radial spectrum bars driven by real L/R VU
-        val minBarPx = 2.5.dp.toPx()
-        val barStrokePx = 2.2.dp.toPx()
-        for (i in 0 until HALO_BAR_COUNT) {
-            val cosA = HALO_COS[i]
-            val sinA = HALO_SIN[i]
-            val channelEnergy = if (cosA < 0f) {
-                (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
-            } else {
-                (smoothR * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+                    // Inner accent ring pulsing with VU level
+                    drawCircle(
+                        color = haloColor.copy(alpha = (0.28f + 0.35f * smoothL).coerceIn(0f, 1f)),
+                        radius = innerOrbRadius,
+                        center = center,
+                        style = innerOrbStroke
+                    )
+                }
             }
-            val wave = 0.5f + 0.5f *
-                sin(activePhase * 2.5f + i * 0.42f) *
-                cos(activePhase * 1.4f - i * 0.19f)
-            val mag = minBarPx + wave * maxBarLen * if (isConnected && !isLocallyMuted) channelEnergy else 0.08f
-            val r0 = barStartRadius
-            val r1 = barStartRadius + mag
-            val barColor = if (i % 2 == 0) haloColor else accent2
-            drawLine(
-                color = barColor.copy(alpha = (0.28f + 0.72f * wave).coerceIn(0f, 1f)),
-                start = Offset(center.x + cosA * r0, center.y + sinA * r0),
-                end = Offset(center.x + cosA * r1, center.y + sinA * r1),
-                strokeWidth = barStrokePx,
-                cap = StrokeCap.Round
-            )
-        }
-
-        // Inner accent ring pulsing with VU level
-        drawCircle(
-            color = haloColor.copy(alpha = (0.28f + 0.35f * smoothL).coerceIn(0f, 1f)),
-            radius = innerOrbRadius,
-            center = center,
-            style = Stroke(width = 2.dp.toPx())
-        )
-    }
+    )
 }
 
 @Composable

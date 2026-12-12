@@ -310,14 +310,25 @@ fun QrScannerDialog(
                                             proxy.close()
                                         }
                                     }
+                                    val cameraSelector = when {
+                                        provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) ->
+                                            CameraSelector.DEFAULT_BACK_CAMERA
+                                        provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) ->
+                                            CameraSelector.DEFAULT_FRONT_CAMERA
+                                        else -> throw IllegalStateException("No available camera found on this device.")
+                                    }
                                     provider.unbindAll()
                                     boundCamera = provider.bindToLifecycle(
                                         lifecycleOwner,
-                                        CameraSelector.DEFAULT_BACK_CAMERA,
+                                        cameraSelector,
                                         preview,
                                         analysis
                                     )
                                 }.onFailure { err ->
+                                    runCatching { boundAnalysis?.clearAnalyzer() }
+                                    boundCamera = null
+                                    boundPreview = null
+                                    boundAnalysis = null
                                     if (!disposed.get()) {
                                         cameraError = err.localizedMessage?.takeIf { it.isNotBlank() }
                                             ?: "Could not initialize camera for QR scanning."
