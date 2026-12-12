@@ -1290,12 +1290,92 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-/// Returns `true` if Windows Defender Firewall already has the inbound
-/// `AudioShare_Ultra_UDP` allow rule (does not require Administrator rights).
+/// Normalize a Windows executable path for firewall rule matching by stripping
+/// any verbatim `\\?\` prefix and surrounding whitespace.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_windows_exe_path(raw: &str) -> String {
+    raw.trim().trim_start_matches(r"\\?\").to_string()
+}
+
+/// Escape a string for safe embedding inside a PowerShell single-quoted literal.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn escape_powershell_single_quoted(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Build the PowerShell probe script that verifies:
+/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled, AND
+/// 2. No enabled inbound `Block` rule exists for the current executable
+///    (Windows Firewall always evaluates explicit per-executable Block rules
+///    before port Allow rules — e.g. when `audioshare-gui.exe` was dismissed
+///    in the Windows Security Alert while `as-ultra.exe` was allowed).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_probe_script(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "$udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
+         Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' } | \
+         Select-Object -First 1)\n\
+         $exeBlocked = $false\n",
+    );
+    if !norm.is_empty() {
+        let escaped = escape_powershell_single_quoted(&norm);
+        script.push_str(&format!(
+            "$exe = '{escaped}'\n\
+             $exeBlocked = [bool](Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Program -and ($_.Program -ieq $exe) }} | \
+             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Block' }} | \
+             Select-Object -First 1)\n"
+        ));
+    }
+    script.push_str("if ($udpOk -and -not $exeBlocked) { 'OK' }\n");
+    script
+}
+
+/// Build the elevated PowerShell script that:
+/// 1. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
+/// 2. Purges any Windows auto-generated inbound `Block` rules bound to the
+///    current executable (since Block overrides Allow in Windows Firewall), and
+/// 3. Adds inbound `Allow` rules for UDP 65530-65532 and `current_exe()` across
+///    `profile=any` (Private + Public/Hotspot + Domain).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_open_script(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
+         netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n",
+    );
+    if !norm.is_empty() {
+        let escaped = escape_powershell_single_quoted(&norm);
+        script.push_str(&format!(
+            "$exe = '{escaped}'\n\
+             Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Program -and ($_.Program -ieq $exe) }} | \
+             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block' }} | \
+             Remove-NetFirewallRule -ErrorAction SilentlyContinue\n\
+             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
+        ));
+    }
+    script.push_str(
+        "netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
+    );
+    script
+}
+
+/// Returns `true` if Windows Defender Firewall has the inbound
+/// `AudioShare_Ultra_UDP` allow rule AND no enabled inbound `Block` rule on
+/// the current executable (does not require Administrator rights).
 /// Always returns `true` on non-Windows platforms.
 pub fn is_windows_firewall_configured() -> bool {
     #[cfg(target_os = "windows")]
     {
+        let exe_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let probe_script = build_windows_firewall_probe_script(&exe_path);
+        let encoded = encode_powershell_utf16le_base64(&probe_script);
         // Prefer structured PowerShell NetSecurity properties (`Enabled == True`,
         // `Action == Allow`) because `netsh advfirewall` localizes field names
         // and values on non-English Windows installs.
@@ -1303,8 +1383,8 @@ pub fn is_windows_firewall_configured() -> bool {
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                "if (Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' } | Select-Object -First 1) { 'OK' }",
+                "-EncodedCommand",
+                &encoded,
             ])
             .output()
         {
@@ -1358,30 +1438,15 @@ pub fn open_os_firewall_ports() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        // PowerShell single-quoted strings only treat '' as an escaped quote;
-        // `$`, backticks and double quotes stay literal. Doubling `'` keeps a
-        // path with quotes from terminating the literal and expanding code.
         let exe_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         // Add BOTH a port rule AND a program allow rule across `profile=any`
         // (Public/Hotspot + Private + Domain), deleting any duplicate rules
+        // AND any Windows auto-generated inbound Block rules for `current_exe()`
         // first. Uses `Start-Process -Verb RunAs` to trigger a standard Windows
-        // UAC prompt instead of failing silently as a standard user. The inner
-        // script is passed as UTF-16LE Base64 via `-EncodedCommand`, so paths
-        // with spaces or Unicode need no nested-quote escaping.
-        let mut script = String::from(
-            "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
-             netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n\
-             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
-        );
-        if !exe_path.is_empty() {
-            // `$exe` is assigned with a single-quoted literal (see above) and
-            // expanded by PowerShell into the quoted netsh `program=` value.
-            script.push_str(&format!(
-                "$exe = '{exe_path}'; netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
-            ));
-        }
+        // UAC prompt instead of failing silently as a standard user.
+        let script = build_windows_firewall_open_script(&exe_path);
         let encoded = encode_powershell_utf16le_base64(&script);
         let elevated = silent_command("powershell")
             .args([
@@ -2326,6 +2391,30 @@ mod tests {
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
         // Non-ASCII: "é" (U+00E9) -> UTF-16LE `E9 00` -> base64.
         assert_eq!(encode_powershell_utf16le_base64("é"), "6QA=");
+    }
+
+    #[test]
+    fn test_windows_firewall_scripts_handle_per_exe_block_rules_and_quoting() {
+        let exe = r"\\?\C:\Users\O'Brien\AudioShare\audioshare-gui.exe";
+        assert_eq!(
+            normalize_windows_exe_path(exe),
+            r"C:\Users\O'Brien\AudioShare\audioshare-gui.exe"
+        );
+
+        let probe = build_windows_firewall_probe_script(exe);
+        assert!(probe.contains("AudioShare_Ultra_UDP"));
+        assert!(probe.contains("O''Brien"));
+        assert!(!probe.contains(r"\\?\"));
+        assert!(probe.contains("$_.Action.ToString() -eq 'Block'"));
+        assert!(probe.contains("if ($udpOk -and -not $exeBlocked) { 'OK' }"));
+
+        let open = build_windows_firewall_open_script(exe);
+        assert!(open.contains("O''Brien"));
+        assert!(open.contains("Remove-NetFirewallRule"));
+        assert!(open.contains("$_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block'"));
+        assert!(open.contains("AudioShare_Ultra_App"));
+        assert!(open.contains("AudioShare_Ultra_UDP"));
+        assert!(open.contains("profile=any"));
     }
 
     #[test]

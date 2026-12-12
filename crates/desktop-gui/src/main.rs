@@ -1270,6 +1270,14 @@ impl AudioShareApp {
                     self.host_engine = Some(engine);
                     self.host_status_msg =
                         "Broadcasting 48 kHz Studio Audio + [N-1]/[N-2] FEC".into();
+                    #[cfg(target_os = "windows")]
+                    {
+                        let tx = self.bg_task_tx.clone();
+                        std::thread::spawn(move || {
+                            let firewall_ok = is_windows_firewall_configured();
+                            let _ = tx.send(BgTaskResult::FirewallProbe { firewall_ok });
+                        });
+                    }
                 }
                 Err(e) => {
                     self.host_status_msg = format!("Error: {}", e);
