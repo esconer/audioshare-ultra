@@ -13,7 +13,7 @@ class QuickConnectTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        syncTileState(AudioEngineService.isStreaming)
+        syncTileState(AudioEngineService.isStreaming || AudioEngineService.isClientConnecting)
     }
 
     override fun onClick() {
@@ -22,7 +22,7 @@ class QuickConnectTileService : TileService() {
         val lastHost = prefs.getString("last_host_addr", "")?.trim().orEmpty()
 
         val intent = Intent(this, AudioEngineService::class.java)
-        if (AudioEngineService.isStreaming) {
+        if (AudioEngineService.isStreaming || AudioEngineService.isClientConnecting) {
             intent.action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
             runCatching { startService(intent) }
             syncTileState(false)

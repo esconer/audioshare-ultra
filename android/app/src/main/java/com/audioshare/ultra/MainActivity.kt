@@ -34,10 +34,8 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
         }
 
-        fun isLoopbackAddress(addr: String): Boolean {
-            val trimmed = addr.trim()
-            return trimmed.startsWith("127.0.0.1") || trimmed.startsWith("[::1]")
-        }
+        fun isLoopbackAddress(addr: String): Boolean =
+            AudioEngineService.isLoopbackHost(addr)
 
         private val _pendingDeepLink = MutableStateFlow<Pair<String, String>?>(null)
         val pendingDeepLink: StateFlow<Pair<String, String>?> = _pendingDeepLink.asStateFlow()
@@ -142,10 +140,16 @@ class MainActivity : ComponentActivity() {
                     scannedHost.matches(Regex("^[0-9a-fA-F.:\\[\\]]+$"))
                 ) {
                     val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-                    val effectivePin = (uri.getQueryParameter("pin") ?: "").trim()
+                    val rawPinParam = uri.getQueryParameter("pin")
+                    val effectivePin = if (rawPinParam != null) {
+                        val trimmedPin = rawPinParam.trim()
+                        HostPinStore.savePin(prefs, scannedHost, trimmedPin)
+                        trimmedPin
+                    } else {
+                        HostPinStore.getPin(prefs, scannedHost)
+                    }
 
                     prefs.edit().putString("last_host_addr", scannedHost).apply()
-                    HostPinStore.savePin(prefs, scannedHost, effectivePin)
 
                     _pendingDeepLink.value = scannedHost to effectivePin
 

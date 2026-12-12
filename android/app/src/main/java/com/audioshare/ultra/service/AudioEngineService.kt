@@ -60,6 +60,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         var isStreaming: Boolean = false
             private set
 
+        @Volatile
+        var isClientConnecting: Boolean = false
+            private set
+
         // Party Mode (internal-audio cast) is owned by this service, not the
         // Compose UI: the MediaProjection consent token is one-shot and must
         // be redeemed only after startForeground(...MEDIA_PROJECTION).
@@ -266,7 +270,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeSetGainDb(gainDb: Float)
 
         @JvmStatic
-        external fun nativeGetTelemetry(): LongArray
+        external fun nativeGetTelemetry(): LongArray?
 
         @JvmStatic
         external fun nativeReportBluetoothDelayMs(delayMs: Int)
@@ -337,10 +341,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeTakePartyMediaCommand(): Int
 
         @JvmStatic
-        external fun nativeGetDiscoveredHosts(): String
+        private external fun nativeGetDiscoveredHostsNullable(): String?
 
         @JvmStatic
-        external fun nativeGetRealtimeTids(): IntArray
+        fun nativeGetDiscoveredHosts(): String = nativeGetDiscoveredHostsNullable().orEmpty()
+
+        @JvmStatic
+        external fun nativeGetRealtimeTids(): IntArray?
 
         @JvmStatic
         external fun nativeGetDiagnostics(): String?
@@ -364,7 +371,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeTriggerPingChime(): Boolean
 
         @JvmStatic
-        external fun nativeExportSnapshotWav(): ByteArray
+        external fun nativeExportSnapshotWav(): ByteArray?
 
         // =========================================================================
         // v1.1 Studio DSP & Snapshot Hooks (Rust JNI wired with safe fallbacks)
@@ -454,6 +461,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         fun exportSnapshotWav(context: Context): SnapshotExportResult {
             return try {
                 val wavBytes = nativeExportSnapshotWav()
+                if (wavBytes == null) {
+                    runCatching {
+                        nativeLogEvent(2, "snapshot-wav", "30s replay snapshot export failed (native allocation returned null)")
+                    }
+                    return SnapshotExportResult.Error("Out of memory while exporting 30s WAV snapshot")
+                }
                 if (wavBytes.isEmpty()) {
                     runCatching {
                         nativeLogEvent(0, "snapshot-wav", "30s replay snapshot skipped (no active stream or empty buffer)")
@@ -542,6 +555,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var wakeLock: PowerManager.WakeLock? = null
     private var perfHintSession: PerformanceHintManager.Session? = null
     private var thermalStatusListener: PowerManager.OnThermalStatusChangedListener? = null
+    @Volatile
     private var thermalThrottled: Boolean = false
     private var lastAdpfPlcCount: Long = -1L
     private var audioManager: AudioManager? = null
@@ -576,7 +590,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var lastReportedBtDelayMs: Int = -1
     private var lastReportedBtRouteMode: String = ""
     private var currentHostAddr: String = ""
+    @Volatile
     private var currentIsUsb: Boolean = false
+    private var micTargetAddr: String = ""
+    @Volatile
+    private var micIsUsb: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
     private var screenWakeReceiverRegistered: Boolean = false
     private var lastWakeRebindElapsedMs: Long = 0L
@@ -675,7 +693,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
             if (serviceDestroyed || serviceStopped || thermalThrottled) return
             val session = perfHintSession ?: return
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 closeAdpfHintSession()
                 return
             }
@@ -765,7 +783,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // is nothing to reconnect, so tearing down here avoids falling through
         // to the auto-connect path with the default host.
         if (intent == null) {
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -784,6 +802,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // active Party Mode session does not route peer media keys right
             // back into our own dead MediaSession.
             releaseClientPlaybackResources()
+            isClientConnecting = false
             isStreaming = false
             isLocallyMuted = false
             remoteMediaPlaying = true
@@ -802,6 +821,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (!isPartyCasting && !projectionActive && !micCaptureActive) {
                         stopStreamAndService()
                     } else {
+                        releaseWifiLockIfUnused()
                         startForegroundNotification(currentHostAddr, currentIsUsb)
                         refreshAdpfHintSession()
                     }
@@ -813,7 +833,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             dolbyEffects = intent.getBooleanExtra("DOLBY_ENABLED", dolbyEffects)
             prefs.edit().putBoolean("dolby_fx", dolbyEffects).apply()
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -845,7 +865,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 runCatching { nativeSetPartyCastMuted(isPartyCastMuted) }
                 if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -855,7 +875,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (isPartyCasting || projectionActive) {
                 applyLocalPartySpeakerMute(intent.getBooleanExtra("MUTE_LOCAL", false))
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -869,7 +889,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     startForegroundNotification(currentHostAddr, currentIsUsb, includeMicType = true)
                 }
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -886,7 +906,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                 }
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -919,7 +939,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     startForegroundNotification(currentHostAddr, currentIsUsb)
                 }
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -933,7 +953,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) {
                 broadcastPhoneMicState(false, "Microphone permission is required to share phone mic")
-                if (!isStreaming && !isPartyCasting && !projectionActive) {
+                if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     return START_NOT_STICKY
@@ -947,7 +967,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 !MainActivity.hasLocalNetworkPermission(this)
             ) {
                 val errMsg = "Local Network permission is required for Wi-Fi phone mic."
-                if (!isStreaming && !isPartyCasting && !projectionActive) {
+                if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     broadcastPhoneMicState(false, errMsg)
@@ -969,9 +989,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             previousCaster?.stopCastingAsync()
             broadcastPartyCastState(false)
             val pin = intent.getStringExtra("PIN").orEmpty().trim()
-            if (!isStreaming) {
-                currentHostAddr = target.ifEmpty { "PC Video-Call Mic" }
-                currentIsUsb = isUsbHost(target)
+            micTargetAddr = target.ifEmpty { "PC Video-Call Mic" }
+            micIsUsb = isUsbHost(target)
+            if (!isStreaming && !isClientConnecting) {
+                currentHostAddr = micTargetAddr
+                currentIsUsb = micIsUsb
             }
             // Phone mic always starts unmuted (decoupled from PC speaker mute).
             isMicMuted = false
@@ -989,13 +1011,31 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 )
             ) {
                 micCaptureActive = false
+                micTargetAddr = ""
+                micIsUsb = false
                 val errMsg = "Unable to start microphone foreground service (Android background or permission restriction)"
-                if (!isStreaming && !isPartyCasting && !projectionActive) {
+                if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     broadcastPhoneMicState(false, errMsg)
                     return START_NOT_STICKY
                 }
+                runOnEngine {
+                    previousCaster?.stopCasting()
+                    if (gen == micGen.get()) {
+                        nativeStopPhoneMic()
+                    }
+                }
+                runCatching {
+                    startForegroundNotification(
+                        currentHostAddr,
+                        currentIsUsb,
+                        includeMicType = false,
+                        includeProjectionType = false
+                    )
+                }
+                releaseWifiLockIfUnused()
+                refreshAdpfHintSession()
                 broadcastPhoneMicState(false, errMsg)
                 return START_STICKY
             }
@@ -1011,18 +1051,22 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (serviceDestroyed || gen != micGen.get()) return@post
                     if (!started) {
                         micCaptureActive = false
+                        micTargetAddr = ""
+                        micIsUsb = false
                         broadcastPhoneMicState(
                             false,
                             "Unable to start phone mic for '$target' — select a valid PC host IP or USB first"
                         )
-                        if (!isStreaming && !isPartyCasting && !projectionActive) {
+                        if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                             stopStreamAndService()
                         } else {
+                            releaseWifiLockIfUnused()
                             startForegroundNotification(
                                 currentHostAddr,
                                 currentIsUsb,
                                 includeMicType = false
                             )
+                            refreshAdpfHintSession()
                         }
                         return@post
                     }
@@ -1034,10 +1078,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             // A mic-only session has no peer to reconnect to after process
             // death, so do not request a sticky restart for it.
-            return if (isStreaming) START_STICKY else START_NOT_STICKY
+            return if (isStreaming || isClientConnecting) START_STICKY else START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP_PHONE_MIC) {
-            val keepAlive = isStreaming || isPartyCasting || projectionActive
+            val keepAlive = isStreaming || isClientConnecting || isPartyCasting || projectionActive
             val gen = micGen.incrementAndGet()
             isMicMuted = false
             runOnEngine {
@@ -1047,10 +1091,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 mainHandler.post {
                     if (serviceDestroyed || gen != micGen.get()) return@post
                     micCaptureActive = false
+                    micTargetAddr = ""
+                    micIsUsb = false
                     broadcastPhoneMicState(false)
-                    if (!isStreaming && !isPartyCasting && !projectionActive) {
+                    if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                         stopStreamAndService()
                     } else {
+                        releaseWifiLockIfUnused()
                         startForegroundNotification(
                             currentHostAddr,
                             currentIsUsb,
@@ -1064,7 +1111,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         if (intent?.action == ACTION_SET_BT_OFFSET) {
             reportBluetoothRoute()
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -1090,7 +1137,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
             }
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -1106,7 +1153,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } else {
                 sleepDeadlineElapsedMs = 0L
                 broadcastSleepTimer(0)
-                if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -1114,7 +1161,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return START_STICKY
         }
         if (intent?.action == ACTION_TOGGLE_MUTE) {
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -1137,7 +1184,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return START_STICKY
         }
         if (intent?.action == ACTION_REMOTE_PLAY_PAUSE) {
-            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 ensureForegroundBeforeStop()
                 stopSelf()
                 return START_NOT_STICKY
@@ -1188,9 +1235,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         lostAudioFocus = false
         focusAttenuated = false
         resetProtocolMismatchState()
+        isClientConnecting = true
 
         setupHardwareBluetoothMediaSession()
         if (!startForegroundNotification(hostAddr, isUsb)) {
+            isClientConnecting = false
             val errMsg = "Unable to start foreground audio service (Android background restriction)"
             mediaSession?.isActive = false
             mediaSession?.release()
@@ -1297,6 +1346,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private fun handleClientStartResult(started: Boolean, hostAddr: String, gen: Long) {
         // A teardown or a newer connect may have happened while JNI was blocking.
         if (serviceDestroyed || gen != connectGen.get()) return
+        isClientConnecting = false
         isStreaming = started
         if (!started) {
             // Stop any previously-running ClientEngine (e.g. if the user tried
@@ -1739,9 +1789,21 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
     }
 
+    private fun needsWifiLock(): Boolean =
+        ((isStreaming || isClientConnecting) && !currentIsUsb) ||
+            isPartyCasting ||
+            projectionActive ||
+            (micCaptureActive && !micIsUsb)
+
+    private fun releaseWifiLockIfUnused() {
+        if (!needsWifiLock()) {
+            runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+            runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+        }
+    }
+
     private fun acquireRealtimeHardwareLocks() {
-        val needsWifiLock = !currentIsUsb || isPartyCasting || projectionActive || (micCaptureActive && !currentIsUsb)
-        if (needsWifiLock) {
+        if (needsWifiLock()) {
             // onStartCommand can run again for a host switch or a cast-guard
             // restart. Reuse the existing locks instead of overwriting the only
             // reference to an acquired lock.
@@ -1874,11 +1936,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         closeAdpfHintSession()
         if (thermalThrottled) return
-        if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) return
+        if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) return
         try {
             val hintMgr = getSystemService(PerformanceHintManager::class.java)
-            val nativeTids = runCatching { nativeGetRealtimeTids() }
-                .getOrDefault(IntArray(0))
+            val nativeTids = (runCatching { nativeGetRealtimeTids() }.getOrNull() ?: IntArray(0))
                 .distinct()
                 .toIntArray()
             if (nativeTids.isEmpty()) return
@@ -1986,7 +2047,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private fun startPartyCast(intent: Intent): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             broadcastPartyCastState(false)
-            if (isStreaming) return START_STICKY
+            if (isStreaming || isClientConnecting) return START_STICKY
             ensureForegroundBeforeStop()
             stopStreamAndService()
             return START_NOT_STICKY
@@ -2004,7 +2065,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         if (resultCode != Activity.RESULT_OK || resultData == null) {
             broadcastPartyCastState(false)
-            if (isStreaming) return START_STICKY
+            if (isStreaming || isClientConnecting) return START_STICKY
             ensureForegroundBeforeStop()
             stopStreamAndService()
             return START_NOT_STICKY
@@ -2013,7 +2074,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             !MainActivity.hasLocalNetworkPermission(this)
         ) {
             val errMsg = "Local Network permission is required for Party Mode."
-            if (isStreaming || micCaptureActive) {
+            if (isStreaming || isClientConnecting || micCaptureActive) {
                 broadcastPartyCastState(false, errMsg)
                 return START_STICKY
             }
@@ -2042,7 +2103,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
-        if (!isStreaming) {
+        if (!isStreaming && !isClientConnecting) {
             currentHostAddr = "Party Audio Broadcast"
             currentIsUsb = false
         }
@@ -2168,7 +2229,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // A projection token cannot be resumed after process death, so a
             // party-cast-only service must not be sticky. A concurrent PC
             // stream keeps its normal sticky restart behavior.
-            return if (isStreaming) START_STICKY else START_NOT_STICKY
+            return if (isStreaming || isClientConnecting) START_STICKY else START_NOT_STICKY
         } catch (e: Exception) {
             runCatching { projection?.stop() }
             Log.e("AudioEngineService", "Unable to start party cast", e)
@@ -2196,7 +2257,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             caster?.stopCasting()
             if (gen == micGen.get()) nativeStopPhoneMic()
         }
-        if (isStreaming) {
+        if (isStreaming || isClientConnecting) {
             broadcastPartyCastState(false, reason)
             runCatching {
                 startForegroundNotification(
@@ -2205,6 +2266,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     includeProjectionType = false
                 )
             }
+            releaseWifiLockIfUnused()
+            refreshAdpfHintSession()
             return START_STICKY
         }
         stopStreamAndService()
@@ -2231,7 +2294,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (gen == micGen.get()) nativeStopPhoneMic()
         }
         broadcastPartyCastState(false)
-        if (isStreaming) {
+        if (isStreaming || isClientConnecting) {
             runCatching {
                 startForegroundNotification(
                     currentHostAddr,
@@ -2239,10 +2302,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     includeProjectionType = false
                 )
             }
-            if (currentIsUsb && !isPartyCasting && !projectionActive && !micCaptureActive) {
-                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
-                runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
-            }
+            releaseWifiLockIfUnused()
             refreshAdpfHintSession()
             scheduleAdpfRefresh()
             return START_STICKY
@@ -2266,7 +2326,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (gen == micGen.get()) nativeStopPhoneMic()
         }
         broadcastPartyCastState(false)
-        if (isStreaming && foregroundStarted) {
+        if ((isStreaming || isClientConnecting) && foregroundStarted) {
             runCatching {
                 startForegroundNotification(
                     currentHostAddr,
@@ -2274,10 +2334,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     includeProjectionType = false
                 )
             }
-            if (currentIsUsb && !isPartyCasting && !projectionActive && !micCaptureActive) {
-                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
-                runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
-            }
+            releaseWifiLockIfUnused()
             refreshAdpfHintSession()
             scheduleAdpfRefresh()
         } else {
@@ -2427,7 +2484,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
 
-        if (isPartyCasting && !isStreaming) {
+        if (isPartyCasting && !isStreaming && !isClientConnecting) {
             // Pause PC / gain Mute are no-ops for a pure Party Host. Expose
             // actions that actually control the phone-hosted broadcast.
             val partyMuteIntent = Intent(this, AudioEngineService::class.java).apply {
@@ -2460,7 +2517,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     "Stop Party",
                     stopPartyPending
                 )
-        } else if (micCaptureActive && !isStreaming) {
+        } else if (micCaptureActive && !isStreaming && !isClientConnecting) {
             val muteMicIntent = Intent(this, AudioEngineService::class.java).apply {
                 action = ACTION_TOGGLE_MIC_MUTE
             }
@@ -2475,11 +2532,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 this, 6, stopMicIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val micLabel = micTargetAddr.ifBlank { hostAddr }
             builder
                 .setContentTitle("AudioShare Ultra • Wireless Mic")
                 .setContentText(
-                    if (isMicMuted) "MIC MUTED • $hostAddr (Port 65532)"
-                    else "MIC LIVE -> $hostAddr (Port 65532)"
+                    if (isMicMuted) "MIC MUTED • $micLabel (Port 65532)"
+                    else "MIC LIVE -> $micLabel (Port 65532)"
                 )
                 .addAction(
                     android.R.drawable.ic_lock_silent_mode,
@@ -2725,6 +2783,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (mGen == micGen.get()) nativeStopPhoneMic()
             if (cGen == connectGen.get()) nativeStopClient()
         }
+        isClientConnecting = false
         isStreaming = false
         sleepDeadlineElapsedMs = 0L
         sleepHandler.removeCallbacks(sleepTickRunnable)
@@ -2732,6 +2791,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         broadcastSleepTimer(0)
         broadcastStreamState(false, null)
         micCaptureActive = false
+        micTargetAddr = ""
+        micIsUsb = false
         broadcastPartyCastState(false)
         broadcastPhoneMicState(false)
         foregroundStarted = false

@@ -58,6 +58,20 @@ pub fn get_or_start_scanner() -> &'static DiscoveryScanner {
     GLOBAL_SCANNER.get_or_init(DiscoveryScanner::start)
 }
 
+fn set_scanner_paused_in(slot: &OnceLock<DiscoveryScanner>, paused: bool) {
+    if paused {
+        if let Some(scanner) = slot.get() {
+            scanner.set_paused(true);
+        }
+    } else {
+        slot.get_or_init(DiscoveryScanner::start).set_paused(false);
+    }
+}
+
+pub fn android_set_scanner_paused(paused: bool) {
+    set_scanner_paused_in(&GLOBAL_SCANNER, paused);
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartyCodecProfile {
@@ -1281,6 +1295,11 @@ impl PhoneMicTransmitter {
                             // No listener means no Opus chain to continue.
                             opus_red.clear();
                         } else {
+                            if last_vu_update.elapsed() >= Duration::from_millis(250) {
+                                party_telem_clone
+                                    .capture_vu_peak_pct
+                                    .store(0, Ordering::Relaxed);
+                            }
                             std::thread::park_timeout(Duration::from_millis(20));
                         }
                         continue;
@@ -2113,7 +2132,10 @@ pub fn android_configure_dsp(
 
 /// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
 pub fn android_get_discovered_hosts_csv() -> String {
-    let hosts = get_or_start_scanner().discovered_hosts();
+    let Some(scanner) = GLOBAL_SCANNER.get() else {
+        return String::new();
+    };
+    let hosts = scanner.discovered_hosts();
     if hosts.is_empty() {
         return String::new();
     }
@@ -2268,7 +2290,7 @@ pub mod android_native {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHosts(
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHostsNullable(
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
@@ -2283,7 +2305,7 @@ pub mod android_native {
         _class: JClass,
         paused: jboolean,
     ) {
-        get_or_start_scanner().set_paused(paused != 0);
+        android_set_scanner_paused(paused != 0);
     }
 
     #[no_mangle]
@@ -3755,6 +3777,77 @@ mod tests {
         assert_eq!(
             telemetry.force_rebind_seq.load(Ordering::Relaxed),
             before + 2
+        );
+    }
+
+    #[test]
+    fn test_and01_pause_scanner_does_not_initialize_unstarted_scanner() {
+        let slot: OnceLock<DiscoveryScanner> = OnceLock::new();
+        set_scanner_paused_in(&slot, true);
+        assert!(
+            slot.get().is_none(),
+            "AND-01: pausing an uninitialized scanner must not call get_or_init"
+        );
+        android_set_scanner_paused(true);
+        assert!(
+            GLOBAL_SCANNER.get().is_none(),
+            "AND-01: android_set_scanner_paused(true) must not initialize GLOBAL_SCANNER"
+        );
+    }
+
+    #[test]
+    fn test_and01_discovered_hosts_query_does_not_start_uninitialized_scanner() {
+        // Precondition: no test has started GLOBAL_SCANNER.
+        let csv = android_get_discovered_hosts_csv();
+        assert!(csv.is_empty());
+        assert!(
+            GLOBAL_SCANNER.get().is_none(),
+            "AND-01: querying discovered hosts before consent must not initialize GLOBAL_SCANNER"
+        );
+    }
+
+    #[test]
+    fn test_and04_zero_peer_party_zeroes_capture_vu_after_stall() {
+        let mut tx = PhoneMicTransmitter::start("", false).expect("start zero-peer Party host");
+        let samples = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+        let rise_deadline = Instant::now() + Duration::from_secs(2);
+        while tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed)
+            == 0
+            && Instant::now() < rise_deadline
+        {
+            tx.mic_input_ring.push_samples(&samples);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            tx.party_telemetry
+                .capture_vu_peak_pct
+                .load(Ordering::Relaxed)
+                > 0,
+            "expected non-zero VU after pushing audio"
+        );
+
+        // Stop feeding audio; 250 ms dry-ring timeout must zero capture_vu_peak_pct.
+        let decay_deadline = Instant::now() + Duration::from_millis(600);
+        while tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed)
+            > 0
+            && Instant::now() < decay_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let final_vu = tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed);
+        tx.stop();
+        assert_eq!(
+            final_vu, 0,
+            "AND-04: zero-peer Party fast path must zero capture_vu_peak_pct after 250 ms stall"
         );
     }
 }
