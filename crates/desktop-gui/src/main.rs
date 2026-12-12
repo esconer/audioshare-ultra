@@ -91,6 +91,7 @@ const ICON_WHITE: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 
 /// Supersampling factor for the 64x64 window icon.
 const ICON_SUPERSAMPLE: usize = 4;
+const DEFAULT_GROUP_SYNC_TRIM_MS: u16 = 0;
 
 /// Rasterizes the primary "Bidirectional Studio Bridge" mark (PC <-> Phone) as
 /// RGBA data for the window and taskbar icon. The 512-unit master artwork is
@@ -340,6 +341,14 @@ fn is_vbcable_missing_or_open_error(status: &str) -> bool {
     mentions_vbcable && mentions_missing_or_open
 }
 
+/// Show the one-click Windows VB-Cable fallback banner whenever the receiver is
+/// idle after a VB-Cable missing/open error, even if `phone_rx_mode` reverted
+/// to `PlayOnPcSpeakers` from an idle prior state.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_show_vbcable_fallback_banner(phone_rx_live: bool, phone_rx_status: &str) -> bool {
+    !phone_rx_live && is_vbcable_missing_or_open_error(phone_rx_status)
+}
+
 /// Human-readable Host codec label using protocol `codec_mode_name(...)`,
 /// distinguishing 24-bit Lossless Studio Master when `mode == 0`.
 fn host_codec_display_name(codec_mode: u8, quality_profile: QualityProfile) -> &'static str {
@@ -390,6 +399,7 @@ enum BgTaskResult {
         apps: Vec<AudioAppEntry>,
     },
     AppRoute {
+        session_gen: u64,
         app_id: u32,
         app_pid: u32,
         result: Result<String, String>,
@@ -448,8 +458,10 @@ struct AudioShareApp {
     hotspot_task_in_flight: bool,
     audio_apps_task_in_flight: bool,
     app_route_task_in_flight: bool,
+    app_route_session_gen: u64,
     pending_restore_all_apps: bool,
     pending_restore_deferred_module: Option<String>,
+    in_flight_restore_deferred_module: Arc<std::sync::Mutex<Option<String>>>,
     phone_mic_task_in_flight: bool,
     snapshot_export_in_flight: bool,
     /// Set once by `shutdown_resources()` (called from `on_exit` and `Drop`) so
@@ -1047,8 +1059,10 @@ impl AudioShareApp {
             hotspot_task_in_flight: false,
             audio_apps_task_in_flight: false,
             app_route_task_in_flight: false,
+            app_route_session_gen: 0,
             pending_restore_all_apps: false,
             pending_restore_deferred_module: None,
+            in_flight_restore_deferred_module: Arc::new(std::sync::Mutex::new(None)),
             phone_mic_task_in_flight: false,
             snapshot_export_in_flight: false,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -1076,7 +1090,7 @@ impl AudioShareApp {
             auto_bt_video_lipsync: true,
             manual_lipsync_trim_ms: 0,
             enable_group_sync: true,
-            group_sync_trim_ms: 0,
+            group_sync_trim_ms: DEFAULT_GROUP_SYNC_TRIM_MS,
             lipsync_tracker: LipsyncSessionTracker::new(),
             broadcast_zero_peers_since: None,
             listen_zero_hosts_since: None,
@@ -1201,7 +1215,7 @@ impl AudioShareApp {
         std::path::PathBuf::from(".audioshare-ultra.conf")
     }
 
-    fn save_persistent_config(&self) {
+    fn format_persistent_config(&self) -> String {
         // Strip CR/LF from free-text fields so a pasted newline cannot inject
         // additional config keys when the file is read back.
         let clean = |s: &str| s.replace(['\r', '\n'], "");
@@ -1209,7 +1223,7 @@ impl AudioShareApp {
         let pass = clean(&self.hotspot_pass);
         let pin = clean(&self.pairing_pin);
         let manual_ip = clean(&self.manual_server_ip);
-        let content = format!(
+        format!(
             "dark_mode={}\n\
              minimize_on_close={}\n\
              autostart_stream_on_launch={}\n\
@@ -1236,7 +1250,6 @@ impl AudioShareApp {
              channel_role={}\n\
              binaural_crossfeed={}\n\
              night_mode_drc={}\n\
-             latency_debug={}\n\
              gaming_hard_lock={}\n\
              phone_rx_mode={}\n\
              stream_preset={}\n\
@@ -1267,12 +1280,15 @@ impl AudioShareApp {
             self.channel_role as u8,
             self.binaural_crossfeed,
             self.night_mode_drc,
-            self.latency_debug,
             self.gaming_hard_lock,
             self.phone_rx_mode as u8,
             self.stream_preset.as_u8(),
             self.manual_lipsync_trim_ms,
-        );
+        )
+    }
+
+    fn save_persistent_config(&self) {
+        let content = self.format_persistent_config();
         // Write to a temp file then rename so a crash cannot truncate the live
         // config, and keep the secrets owner-only on Unix.
         let path = Self::config_file_path();
@@ -1383,7 +1399,8 @@ impl AudioShareApp {
                     }
                     "binaural_crossfeed" => self.binaural_crossfeed = v.trim() == "true",
                     "night_mode_drc" => self.night_mode_drc = v.trim() == "true",
-                    "latency_debug" => self.latency_debug = v.trim() == "true",
+                    // Transient modal flag: never restored from config on startup.
+                    "latency_debug" => {}
                     "gaming_hard_lock" => self.gaming_hard_lock = v.trim() == "true",
                     "phone_rx_mode" => {
                         if v.trim() == "1" || v.trim().eq_ignore_ascii_case("speakers") {
@@ -1432,7 +1449,8 @@ impl AudioShareApp {
                 apply_automatic_video_lipsync_offset_ms(0);
             }
             self.broadcast_zero_peers_since = None;
-            if self.selected_app_idx.is_some() {
+            self.app_route_session_gen = self.app_route_session_gen.wrapping_add(1);
+            if self.selected_app_idx.is_some() || self.app_route_task_in_flight {
                 let deferred_module = self
                     .os_guard
                     .as_mut()
@@ -1588,7 +1606,12 @@ impl AudioShareApp {
             enable_binaural_crossfeed: !self.dsp_bypass && self.binaural_crossfeed,
             enable_night_mode: !self.dsp_bypass && self.night_mode_drc,
             gaming_mode_hard_lock: self.gaming_hard_lock,
-            latency_preset: self.stream_preset,
+            latency_preset: if self.stream_preset == StreamPreset::Gaming && !self.gaming_hard_lock
+            {
+                StreamPreset::Balanced
+            } else {
+                self.stream_preset
+            },
             ..ClientStartupOptions::default()
         }
     }
@@ -1649,6 +1672,53 @@ impl AudioShareApp {
         if let Some(ref client) = self.client_engine {
             client.set_stream_preset(preset);
             self.last_remote_mode_cmd = Some(preset.to_requested_mode());
+        }
+    }
+
+    /// Keep `stream_preset` (and 1-subframe pacing / gaming lock) synchronized
+    /// when `QualityProfile` changes locally or via remote host telemetry.
+    fn sync_stream_preset_from_quality_profile(&mut self, profile: QualityProfile) {
+        let prev = self.stream_preset;
+        let next = match profile {
+            QualityProfile::SmartAuto | QualityProfile::MaxStability24Ghz => StreamPreset::Balanced,
+            QualityProfile::StudioLossless | QualityProfile::StudioLossless24Bit => {
+                StreamPreset::Audiophile
+            }
+            QualityProfile::LowLatencyCompressed => {
+                if self.gaming_hard_lock || self.usb_low_latency_pacing {
+                    StreamPreset::Gaming
+                } else {
+                    StreamPreset::Balanced
+                }
+            }
+        };
+        self.stream_preset = next;
+        if prev == StreamPreset::Gaming && next != StreamPreset::Gaming {
+            self.gaming_hard_lock = false;
+            self.usb_low_latency_pacing = false;
+            if let Some(ref host) = self.host_engine {
+                host.telemetry
+                    .configured_subframes_per_packet
+                    .store(2, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Demote `StreamPreset::Gaming` when the user explicitly toggles Gaming
+    /// Hard Lock OFF so reconnecting does not silently re-enable it.
+    fn on_gaming_hard_lock_toggled(&mut self) {
+        if !self.gaming_hard_lock && self.stream_preset == StreamPreset::Gaming {
+            self.stream_preset = StreamPreset::Balanced;
+            self.usb_low_latency_pacing = false;
+            if let Some(ref host) = self.host_engine {
+                host.telemetry
+                    .configured_subframes_per_packet
+                    .store(2, Ordering::Relaxed);
+            }
+            if let Some(ref client) = self.client_engine {
+                client.set_stream_preset(StreamPreset::Balanced);
+                self.last_remote_mode_cmd = Some(StreamPreset::Balanced.to_requested_mode());
+            }
         }
     }
 
@@ -1880,7 +1950,11 @@ impl AudioShareApp {
         if self.app_route_task_in_flight {
             return;
         }
+        if let Some(ref mut guard) = self.os_guard {
+            guard.deactivate();
+        }
         self.app_route_task_in_flight = true;
+        let session_gen = self.app_route_session_gen;
         self.app_route_status = format!("Routing {}…", app.name);
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
@@ -1889,6 +1963,7 @@ impl AudioShareApp {
             let app_pid = app.pid;
             let result = route_single_app_to_audioshare(&app);
             let _ = tx.send(BgTaskResult::AppRoute {
+                session_gen,
                 app_id,
                 app_pid,
                 result,
@@ -1922,13 +1997,20 @@ impl AudioShareApp {
         self.pending_restore_all_apps = false;
         let module_to_unload =
             deferred_null_sink_module.or_else(|| self.pending_restore_deferred_module.take());
+        if let Some(module_id) = module_to_unload {
+            if let Ok(mut guard) = self.in_flight_restore_deferred_module.lock() {
+                *guard = Some(module_id);
+            }
+        }
         self.app_route_task_in_flight = true;
         self.app_route_status = "Restoring full system audio…".into();
+        let shared_deferred = Arc::clone(&self.in_flight_restore_deferred_module);
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.cloned();
         std::thread::spawn(move || {
             let msg = restore_all_apps_to_default_sink();
-            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(module_to_unload);
+            let mod_id = shared_deferred.lock().ok().and_then(|mut g| g.take());
+            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(mod_id);
             let _ = tx.send(BgTaskResult::AppRestore { msg });
             if let Some(c) = ctx_clone {
                 c.request_repaint();
@@ -2123,6 +2205,7 @@ impl AudioShareApp {
                 prev_selected.is_some() && self.selected_app_idx.is_none()
             }
             BgTaskResult::AppRoute {
+                session_gen,
                 app_id,
                 app_pid,
                 result,
@@ -2133,6 +2216,13 @@ impl AudioShareApp {
                     // flight: keep `selected_app_idx` cleared and drain now.
                     self.selected_app_idx = None;
                     return true;
+                }
+                if session_gen != self.app_route_session_gen {
+                    // Stale completion from a prior host session: never select
+                    // the app on a stopped/restarted host, and restore if it
+                    // succeeded so the app is not stranded on an orphaned sink.
+                    self.selected_app_idx = None;
+                    return result.is_ok();
                 }
                 match result {
                     Ok(msg) => {
@@ -2250,7 +2340,12 @@ impl AudioShareApp {
     /// module ID so `shutdown_resources()` restores apps first and then unloads the
     /// detached null-sink module without leaking it.
     fn take_shutdown_app_restore_plan(&mut self) -> (bool, Option<String>) {
-        let deferred_module = self.pending_restore_deferred_module.take();
+        let deferred_module = self.pending_restore_deferred_module.take().or_else(|| {
+            self.in_flight_restore_deferred_module
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+        });
         let restore_apps = self.selected_app_idx.is_some()
             || self.app_route_task_in_flight
             || self.pending_restore_all_apps
@@ -2500,8 +2595,35 @@ impl eframe::App for AudioShareApp {
 
             let client_count = host.telemetry.active_clients_count.load(Ordering::Relaxed);
             self.host_master_volume = host.telemetry.host_volume.load(Ordering::Relaxed);
-            self.quality_profile =
+            let telemetry_profile =
                 QualityProfile::from_u8(host.telemetry.quality_profile.load(Ordering::Relaxed));
+            if telemetry_profile != self.quality_profile {
+                self.quality_profile = telemetry_profile;
+                let prev = self.stream_preset;
+                let next = match telemetry_profile {
+                    QualityProfile::SmartAuto | QualityProfile::MaxStability24Ghz => {
+                        StreamPreset::Balanced
+                    }
+                    QualityProfile::StudioLossless | QualityProfile::StudioLossless24Bit => {
+                        StreamPreset::Audiophile
+                    }
+                    QualityProfile::LowLatencyCompressed => {
+                        if self.gaming_hard_lock || self.usb_low_latency_pacing {
+                            StreamPreset::Gaming
+                        } else {
+                            StreamPreset::Balanced
+                        }
+                    }
+                };
+                self.stream_preset = next;
+                if prev == StreamPreset::Gaming && next != StreamPreset::Gaming {
+                    self.gaming_hard_lock = false;
+                    self.usb_low_latency_pacing = false;
+                    host.telemetry
+                        .configured_subframes_per_packet
+                        .store(2, Ordering::Relaxed);
+                }
+            }
             self.target_bitrate_kbps = host
                 .telemetry
                 .target_bitrate_kbps
@@ -4043,6 +4165,7 @@ impl AudioShareApp {
                     _ => QualityProfile::MaxStability24Ghz,
                 };
                 self.quality_profile = next_profile;
+                self.sync_stream_preset_from_quality_profile(next_profile);
                 if let Some(ref host) = self.host_engine {
                     host.telemetry
                         .quality_profile
@@ -4277,8 +4400,14 @@ impl AudioShareApp {
                                 .color(p.sig_cyan),
                         );
                     });
-                    let trim_resp =
-                        uw::machined_fader(ui, dark, &mut trim_f, 0.0..=120.0, 25.0, p.sig_cyan);
+                    let trim_resp = uw::machined_fader(
+                        ui,
+                        dark,
+                        &mut trim_f,
+                        0.0..=120.0,
+                        f32::from(DEFAULT_GROUP_SYNC_TRIM_MS),
+                        p.sig_cyan,
+                    );
                     if trim_resp.changed {
                         self.group_sync_trim_ms = trim_f.round().clamp(0.0, 120.0) as u16;
                         if let Some(ref host) = self.host_engine {
@@ -5115,6 +5244,7 @@ impl AudioShareApp {
                 "Pin jitter cushion to minimum for competitive play (requires clean Wi-Fi/USB)",
                 &mut self.gaming_hard_lock,
             ) {
+                self.on_gaming_hard_lock_toggled();
                 dsp_changed = true;
                 dsp_committed = true;
             }
@@ -5329,9 +5459,10 @@ impl AudioShareApp {
 
         // Windows VB-Cable missing CTA to switch to Phone -> Speakers
         #[cfg(target_os = "windows")]
-        if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls
-            && is_vbcable_missing_or_open_error(&self.phone_rx_status)
-        {
+        if should_show_vbcable_fallback_banner(
+            self.phone_mic_receiver.is_some(),
+            &self.phone_rx_status,
+        ) {
             egui::Frame::new()
                 .fill(p.warn_bg)
                 .stroke(egui::Stroke::new(1.0, p.sig_amber))
@@ -6583,7 +6714,7 @@ phone_rx_mode=1
         assert_eq!(app.channel_role, ChannelRole::LeftMono);
         assert!(app.binaural_crossfeed);
         assert!(app.night_mode_drc);
-        assert!(app.latency_debug);
+        assert!(!app.latency_debug);
         assert!(app.gaming_hard_lock);
         assert_eq!(app.phone_rx_mode, PhoneRxRoutingMode::PlayOnPcSpeakers);
     }
@@ -6843,6 +6974,7 @@ pairing_pin=482910
         // 3. Per-app route completion selects app and clears busy flag.
         app.app_route_task_in_flight = true;
         assert!(!app.apply_bg_task_result(BgTaskResult::AppRoute {
+            session_gen: app.app_route_session_gen,
             app_id: 20,
             app_pid: 2002,
             result: Ok("Isolated Spotify".into()),
@@ -6854,6 +6986,7 @@ pairing_pin=482910
         // 4. Per-app route failure preserves previous selection and clears busy flag.
         app.app_route_task_in_flight = true;
         assert!(!app.apply_bg_task_result(BgTaskResult::AppRoute {
+            session_gen: app.app_route_session_gen,
             app_id: 10,
             app_pid: 1001,
             result: Err("pactl failed".into()),
@@ -7716,6 +7849,7 @@ pairing_pin=482910
         // When the in-flight AppRoute completes, it must NOT re-select the app
         // and must signal `drain_bg_tasks` (`true`) to dispatch the queued restore.
         let needs_restore = app.apply_bg_task_result(BgTaskResult::AppRoute {
+            session_gen: app.app_route_session_gen,
             app_id: 42,
             app_pid: 4242,
             result: Ok("Isolated Firefox".into()),
@@ -7791,5 +7925,155 @@ manual_lipsync_trim_ms=999
 
         // Second call is idempotent and returns no further work.
         assert_eq!(app.take_shutdown_app_restore_plan(), (false, None));
+    }
+
+    #[test]
+    fn test_gaming_hard_lock_off_prevents_gaming_preset_override_on_reconnect() {
+        let mut app = AudioShareApp::test_instance();
+        app.apply_stream_preset(StreamPreset::Gaming);
+        assert!(app.gaming_hard_lock);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+
+        // User toggles Gaming Hard Lock OFF in Listen tab.
+        app.gaming_hard_lock = false;
+        let opts = app.build_client_startup_options();
+        assert!(!opts.gaming_mode_hard_lock);
+        assert!(
+            !opts.latency_preset.enables_gaming_lock(),
+            "latency_preset {:?} would silently re-enable gaming_mode_hard_lock on reconnect",
+            opts.latency_preset
+        );
+    }
+
+    #[test]
+    fn test_stream_preset_syncs_on_gaming_lock_off_and_quality_profile_change() {
+        let mut app = AudioShareApp::test_instance();
+        app.apply_stream_preset(StreamPreset::Gaming);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert!(app.gaming_hard_lock);
+        assert!(app.usb_low_latency_pacing);
+
+        // Toggling Gaming Hard Lock OFF demotes Gaming preset to Balanced.
+        app.gaming_hard_lock = false;
+        app.on_gaming_hard_lock_toggled();
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert!(!app.usb_low_latency_pacing);
+
+        // Switching QualityProfile from Gaming -> StudioLossless updates preset to Audiophile.
+        app.apply_stream_preset(StreamPreset::Gaming);
+        app.quality_profile = QualityProfile::StudioLossless;
+        app.sync_stream_preset_from_quality_profile(QualityProfile::StudioLossless);
+        assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+        assert!(!app.gaming_hard_lock);
+        assert!(!app.usb_low_latency_pacing);
+
+        // Switching QualityProfile to SmartAuto updates preset to Balanced.
+        app.quality_profile = QualityProfile::SmartAuto;
+        app.sync_stream_preset_from_quality_profile(QualityProfile::SmartAuto);
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+    }
+
+    #[test]
+    fn test_latency_debug_modal_flag_not_restored_from_config() {
+        let mut app = AudioShareApp::test_instance();
+        app.latency_debug = true;
+        let serialized = app.format_persistent_config();
+        assert!(
+            !serialized.contains("latency_debug="),
+            "transient latency_debug modal flag must not be persisted to config"
+        );
+
+        let mut loaded = AudioShareApp::test_instance();
+        loaded.parse_config_string("latency_debug=true\n");
+        assert!(
+            !loaded.latency_debug,
+            "transient latency_debug modal flag must never be restored on startup"
+        );
+    }
+
+    #[test]
+    fn test_vbcable_fallback_banner_visible_from_idle_speakers() {
+        let mut app = AudioShareApp::test_instance();
+        app.phone_rx_mode = PhoneRxRoutingMode::PlayOnPcSpeakers;
+        app.apply_bg_task_result(BgTaskResult::PhoneMicStart {
+            requested_mode: PhoneRxRoutingMode::VirtualMicForCalls,
+            fallback_mode: PhoneRxRoutingMode::PlayOnPcSpeakers,
+            result: Err("VB-Cable output device not found".into()),
+        });
+        assert_eq!(app.phone_rx_mode, PhoneRxRoutingMode::PlayOnPcSpeakers);
+        assert!(
+            should_show_vbcable_fallback_banner(
+                app.phone_mic_receiver.is_some(),
+                &app.phone_rx_status,
+            ),
+            "VB-Cable fallback banner must stay visible after reverting to idle PlayOnPcSpeakers"
+        );
+        // Must not show when receiver is already live or on non-VB-Cable errors.
+        assert!(!should_show_vbcable_fallback_banner(
+            true,
+            &app.phone_rx_status,
+        ));
+        assert!(!should_show_vbcable_fallback_banner(
+            false,
+            "Error: Invalid pairing PIN",
+        ));
+    }
+
+    #[test]
+    fn test_stale_app_route_generation_does_not_reselect_app_after_host_stop() {
+        let mut app = AudioShareApp::test_instance();
+        app.audio_apps = vec![AudioAppEntry {
+            id: 42,
+            pid: 4242,
+            name: "Firefox".into(),
+        }];
+        let old_gen = app.app_route_session_gen;
+        app.app_route_task_in_flight = true;
+
+        // Host stops while route worker is still in flight -> generation advances.
+        app.app_route_session_gen = app.app_route_session_gen.wrapping_add(1);
+
+        // Stale completion arrives from the old generation.
+        let needs_restore = app.apply_bg_task_result(BgTaskResult::AppRoute {
+            session_gen: old_gen,
+            app_id: 42,
+            app_pid: 4242,
+            result: Ok("Isolated Firefox".into()),
+        });
+        assert!(
+            needs_restore,
+            "stale successful AppRoute must trigger restore so app is not stranded"
+        );
+        assert!(!app.app_route_task_in_flight);
+        assert_eq!(
+            app.selected_app_idx, None,
+            "stale AppRoute must not mark app selected on a stopped/restarted host"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_app_restore_plan_unloads_in_flight_deferred_module() {
+        let mut app = AudioShareApp::test_instance();
+        app.app_route_task_in_flight = true;
+        *app.in_flight_restore_deferred_module.lock().unwrap() = Some("88".into());
+
+        // Immediate Quit while restore worker is still running must still take
+        // the detached null-sink module ID so shutdown_resources() unloads it.
+        let (restore_apps, deferred_module) = app.take_shutdown_app_restore_plan();
+        assert!(restore_apps);
+        assert_eq!(deferred_module.as_deref(), Some("88"));
+        assert_eq!(
+            *app.in_flight_restore_deferred_module.lock().unwrap(),
+            None,
+            "shared deferred module must be taken atomically so worker does not double-unload"
+        );
+        assert_eq!(app.take_shutdown_app_restore_plan(), (false, None));
+    }
+
+    #[test]
+    fn test_group_sync_trim_default_is_zero_ms() {
+        let app = AudioShareApp::test_instance();
+        assert_eq!(DEFAULT_GROUP_SYNC_TRIM_MS, 0);
+        assert_eq!(app.group_sync_trim_ms, DEFAULT_GROUP_SYNC_TRIM_MS);
     }
 }

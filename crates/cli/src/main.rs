@@ -134,18 +134,27 @@ fn latency_debug_enabled(args: &[String]) -> bool {
 /// missing PIN such as `--pin --test-tone` cannot become a bogus secret.
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let eq_prefix = format!("{flag}=");
-    for a in args {
+    let mut found: Option<&'a str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if let Some(rest) = a.strip_prefix(&eq_prefix) {
             let trimmed = rest.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("--") && trimmed != "-h" {
-                return Some(trimmed);
+                found = Some(trimmed);
+            }
+        } else if a == flag {
+            if let Some(next) = args.get(i + 1) {
+                let trimmed = next.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("--") && trimmed != "-h" {
+                    found = Some(trimmed);
+                    i += 1;
+                }
             }
         }
+        i += 1;
     }
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].trim())
-        .filter(|v| !v.is_empty() && !v.starts_with("--") && *v != "-h")
+    found
 }
 
 /// True if any `--pin` or `--pin=` occurrence on the command line lacks a valid
@@ -687,16 +696,23 @@ fn run_opus_benchmark_pass(total_subframes: u16) -> Result<OpusBenchStats, Strin
 /// Automated Torture Benchmark: Simulates 1,000 subframes (2.5 seconds of 48kHz stereo audio)
 /// over a harsh Wi-Fi link with 12% random & burst packet drops and measures codec speed + recovery rate.
 fn run_wifi_torture_benchmark(args: &[String]) {
+    let code = run_wifi_torture_benchmark_with_stop(args, &CLI_STOP);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
     if has_help_flag(args) {
         print_usage();
-        return;
+        return 0;
     }
     let bench_args = match parse_benchmark_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("Error: {}", e);
             print_usage();
-            std::process::exit(2);
+            return 2;
         }
     };
     println!("================================================================");
@@ -721,8 +737,9 @@ fn run_wifi_torture_benchmark(args: &[String]) {
     let mut next_play_seq: u16 = 0;
 
     for seq in 0..total_subframes {
-        if CLI_STOP.load(Ordering::Acquire) {
-            return;
+        if stop.load(Ordering::Acquire) {
+            eprintln!("\n[*] Benchmark interrupted.");
+            return 130;
         }
         // Generate stereo harmonic audio signal
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
@@ -853,12 +870,12 @@ fn run_wifi_torture_benchmark(args: &[String]) {
                         "Benchmark failed: Opus decoded only {}/{} frames",
                         stats.decoded_frames, stats.subframes
                     );
-                    std::process::exit(1);
+                    return 1;
                 }
             }
             Err(e) => {
                 eprintln!("Opus benchmark failed: {}", e);
-                std::process::exit(1);
+                return 1;
             }
         }
     }
@@ -868,9 +885,10 @@ fn run_wifi_torture_benchmark(args: &[String]) {
             "  [FAIL] Zero audible dropouts SLA violated: {} unrecovered dropouts.",
             unrecovered_drops
         );
-        std::process::exit(1);
+        return 1;
     }
     println!("  [PASS] All Hard Real-Time & Zero-Jitter SLAs Verified!");
+    0
 }
 
 struct SoakReport {
@@ -885,11 +903,22 @@ struct SoakReport {
 /// LPC/Opus codec, ZeroJitterSequencer, bidirectional ClockDriftResampler,
 /// BurstDecouplerRing (192-frame Android HAL pulls), and TruePeakLimiter under
 /// crystal drift + bursty Wi-Fi jitter + packet drops.
+#[cfg(test)]
 fn execute_network_soak(
     duration_secs: u32,
     drift_ppm: i32,
     loss_pct: u32,
     use_opus: bool,
+) -> SoakReport {
+    execute_network_soak_with_stop(duration_secs, drift_ppm, loss_pct, use_opus, &CLI_STOP)
+}
+
+fn execute_network_soak_with_stop(
+    duration_secs: u32,
+    drift_ppm: i32,
+    loss_pct: u32,
+    use_opus: bool,
+    stop: &AtomicBool,
 ) -> SoakReport {
     let key = SessionKey::from_pin("4829");
     let mut sequencer = ZeroJitterSequencer::new();
@@ -946,7 +975,7 @@ fn execute_network_soak(
     };
 
     let end_ms = (duration_secs as f64) * 1000.0;
-    while t < end_ms && !CLI_STOP.load(Ordering::Acquire) {
+    while t < end_ms && !stop.load(Ordering::Acquire) {
         let next_arr = in_flight.iter().map(|(at, _)| *at).fold(f64::MAX, f64::min);
         t = next_tx.min(next_hal).min(next_clock_tick).min(next_arr);
 
@@ -1222,22 +1251,35 @@ fn parse_soak_args(args: &[String]) -> Result<SoakArgs, String> {
 }
 
 fn run_soak_cli(args: &[String]) {
+    let code = run_soak_cli_with_stop(args, &CLI_STOP);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run_soak_cli_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
     if has_help_flag(args) {
         print_usage();
-        return;
+        return 0;
     }
     let soak = match parse_soak_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("Error: {}", e);
             print_usage();
-            std::process::exit(2);
+            return 2;
         }
     };
-    let r = execute_network_soak(soak.seconds, soak.drift_ppm, soak.loss_pct, soak.use_opus);
-    if CLI_STOP.load(Ordering::Acquire) {
-        println!("\n[*] Soak test interrupted.");
-        return;
+    let r = execute_network_soak_with_stop(
+        soak.seconds,
+        soak.drift_ppm,
+        soak.loss_pct,
+        soak.use_opus,
+        stop,
+    );
+    if stop.load(Ordering::Acquire) {
+        eprintln!("\n[*] Soak test interrupted.");
+        return 130;
     }
     println!(
         "[SOAK {}s | drift {:+}ppm | loss {}% | {}] played={} | PLC={} | resync_stops={} | dac_underruns={} | locked={:+}ppm",
@@ -1246,8 +1288,9 @@ fn run_soak_cli(args: &[String]) {
     );
     if let Some(reason) = soak_sla_failure(&r) {
         eprintln!("[FAIL] Soak SLA violated: {}", reason);
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
 
 fn soak_sla_failure(r: &SoakReport) -> Option<String> {
@@ -1576,6 +1619,33 @@ mod tests {
             "Opus RLD must compress below Raw PCM16 ({} >= {})",
             stats.encoded_bytes,
             stats.raw_bytes
+        );
+    }
+
+    #[test]
+    fn test_flag_value_uses_last_flag_wins_precedence() {
+        assert_eq!(
+            flag_value(&args(&["--pin=1111", "--pin", "2222"]), "--pin"),
+            Some("2222")
+        );
+        assert_eq!(
+            flag_value(&args(&["--pin", "1111", "--pin", "2222"]), "--pin"),
+            Some("2222")
+        );
+        assert_eq!(
+            flag_value(&args(&["--pin", "1111", "--pin=2222"]), "--pin"),
+            Some("2222")
+        );
+    }
+
+
+    #[test]
+    fn test_benchmark_and_soak_return_130_when_stop_flag_set() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(run_wifi_torture_benchmark_with_stop(&[], &stop), 130);
+        assert_eq!(
+            run_soak_cli_with_stop(&args(&["--seconds", "60"]), &stop),
+            130
         );
     }
 }

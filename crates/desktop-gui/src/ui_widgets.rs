@@ -1107,6 +1107,8 @@ fn quantize_fader_db(t: f32, min: f32, max: f32) -> f32 {
     (((min + t.clamp(0.0, 1.0) * span) * 2.0).round() * 0.5).clamp(min, max)
 }
 
+const FADER_FINE_DRAG_SCALE: f32 = 0.2;
+
 fn quantize_fader_fine(t: f32, min: f32, max: f32, fine: bool) -> f32 {
     let span = (max - min).max(1e-4);
     let raw = min + t.clamp(0.0, 1.0) * span;
@@ -1115,6 +1117,18 @@ fn quantize_fader_fine(t: f32, min: f32, max: f32, fine: bool) -> f32 {
     } else {
         quantize_fader_db(t, min, max)
     }
+}
+
+fn apply_fine_drag_delta(
+    current: f32,
+    drag_delta_x: f32,
+    rail_width: f32,
+    min: f32,
+    max: f32,
+) -> f32 {
+    let span = (max - min).max(1e-4);
+    let dt = (drag_delta_x / rail_width.max(1.0)) * FADER_FINE_DRAG_SCALE;
+    (current + dt * span).clamp(min, max)
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,22 +1164,43 @@ pub fn machined_fader(
         ui.allocate_exact_size(egui::vec2(track_w, 22.0), egui::Sense::click_and_drag());
 
     let fine = ui.input(|i| i.modifiers.shift);
+    let fine_acc_id = resp.id.with("fine_drag_acc");
+    let rail_width = (rect.width() - 16.0).max(1.0);
     if resp.double_clicked() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(fine_acc_id));
         let clamped_def = default_val.clamp(min, max);
         if (clamped_def - *value).abs() > 1e-4 {
             *value = clamped_def;
             changed = true;
         }
+    } else if resp.dragged() && fine {
+        // Real 0.2x relative pointer-delta fine trim. Persist the unrounded
+        // fractional accumulator in egui temp memory so 1 px Shift+drag frames
+        // still accumulate cleanly on integer-backed faders (e.g. Gain, Trim).
+        let base = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(fine_acc_id))
+            .filter(|&acc| (acc - *value).abs() <= 1.0)
+            .unwrap_or(*value);
+        let next_acc = apply_fine_drag_delta(base, resp.drag_delta().x, rail_width, min, max);
+        ui.ctx().data_mut(|d| d.insert_temp(fine_acc_id, next_acc));
+        let next = ((next_acc * 10.0).round() * 0.1).clamp(min, max);
+        if (next - *value).abs() > 1e-4 {
+            *value = next;
+            changed = true;
+        }
     } else if resp.dragged() || resp.clicked() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(fine_acc_id));
         if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - (rect.left() + 8.0)) / (rect.width() - 16.0).max(1.0))
-                .clamp(0.0, 1.0);
+            let t = ((pos.x - (rect.left() + 8.0)) / rail_width).clamp(0.0, 1.0);
             let next = quantize_fader_fine(t, min, max, fine);
             if (next - *value).abs() > 1e-4 {
                 *value = next;
                 changed = true;
             }
         }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<f32>(fine_acc_id));
     }
 
     let painter = ui.painter();
@@ -2127,5 +2162,25 @@ mod tests {
         // Edge cases
         assert_eq!(truncate_schematic_label("Hello", 1), "…");
         assert_eq!(truncate_schematic_label("Hello", 0), "");
+    }
+
+    #[test]
+    fn test_shift_drag_fine_delta_applies_0_2x_scaling_for_integer_faders() {
+        // On a 200px track spanning 0..=100 (e.g. Master Gain), a +20px drag
+        // normally moves +10 units, so 0.2x Shift+drag must move +2.0 units.
+        let mut val = 50.0_f32;
+        for _ in 0..20 {
+            val = apply_fine_drag_delta(val, 1.0, 200.0, 0.0, 100.0);
+        }
+        assert!(
+            (val - 52.0).abs() < 1e-4,
+            "expected +2.0 units (0.2x of +10), got {}",
+            val
+        );
+        assert_eq!(val.round() as u8, 52);
+
+        // Bipolar integer range (-100..=100, Lip-Sync Trim) clamps cleanly.
+        let low = apply_fine_drag_delta(-99.5, -50.0, 200.0, -100.0, 100.0);
+        assert!((low - (-100.0)).abs() < 1e-4);
     }
 }
