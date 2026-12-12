@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::io::BufRead;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Child;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -167,12 +167,15 @@ impl DiscoveryBeacon {
                 // per-interface (local_ip, broadcast_addr) pairs and refresh only every 5 s.
                 let mut iface_targets: Vec<(Ipv4Addr, SocketAddr)> = Vec::new();
                 let mut last_iface_scan: Option<Instant> = None;
+                let mut last_encrypted: Option<bool> = None;
+                let mut cached_payload = String::new();
                 while run_clone.load(Ordering::Relaxed) {
-                    let payload = beacon_payload(
-                        &host_label,
-                        stream_port,
-                        encrypted.load(Ordering::Relaxed),
-                    );
+                    let enc = encrypted.load(Ordering::Relaxed);
+                    if last_encrypted != Some(enc) {
+                        cached_payload = beacon_payload(&host_label, stream_port, enc);
+                        last_encrypted = Some(enc);
+                    }
+                    let payload = cached_payload.as_str();
                     let _ = sock.send_to(
                         payload.as_bytes(),
                         SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)),
@@ -296,6 +299,7 @@ impl DiscoveryScanner {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
                 let mut buf = [0u8; 256];
                 let mut last_mcast_refresh = Instant::now();
+                let mut last_prune = Instant::now();
 
                 while run_clone.load(Ordering::Relaxed) {
                     // While paused (e.g. the app is in the background or a
@@ -333,6 +337,7 @@ impl DiscoveryScanner {
                             }
                         }
                     }
+                    let mut pruned_in_insert = false;
                     if let Ok((len, src)) = sock.recv_from(&mut buf) {
                         // The thread may have been blocked inside recv_from when
                         // a pause was requested, so re-check before processing.
@@ -371,14 +376,24 @@ impl DiscoveryScanner {
                                             last_seen: Instant::now(),
                                         },
                                     );
+                                    if last_prune.elapsed() >= Duration::from_secs(1) {
+                                        hosts.retain(|_, v| {
+                                            v.last_seen.elapsed() < Duration::from_secs(4)
+                                        });
+                                        last_prune = Instant::now();
+                                        pruned_in_insert = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    hosts_clone
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                    if !pruned_in_insert && last_prune.elapsed() >= Duration::from_secs(1) {
+                        hosts_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                        last_prune = Instant::now();
+                    }
                 }
             })
             .ok();
@@ -560,21 +575,29 @@ impl AdbUsbWatcher {
                             let targets = adb_reverse_targets(&serials, &armed_serials, periodic);
                             if !targets.is_empty() {
                                 let port_spec = format!("tcp:{}", port);
+                                let mut any_armed = false;
                                 for serial in targets {
                                     if watcher_sessions.load(Ordering::Acquire) > 0
                                         || !run_clone.load(Ordering::Relaxed)
                                     {
                                         break;
                                     }
-                                    let _ = run_adb_interruptible(
+                                    let armed_ok = run_adb_interruptible(
                                         &["-s", serial, "reverse", &port_spec, &port_spec],
                                         &run_clone,
                                         Duration::from_secs(3),
                                         false,
-                                    );
-                                    armed_serials.insert(serial.to_string());
+                                    )
+                                    .map(|o| o.status.success())
+                                    .unwrap_or(false);
+                                    if armed_ok {
+                                        armed_serials.insert(serial.to_string());
+                                        any_armed = true;
+                                    }
                                 }
-                                last_reverse = Some(Instant::now());
+                                if any_armed {
+                                    last_reverse = Some(Instant::now());
+                                }
                             }
                         } else {
                             armed_serials.clear();
@@ -917,6 +940,21 @@ fn spawn_host_adb_tcp_session(
     // backpressure (`WSAEWOULDBLOCK`). Explicitly restore blocking mode!
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let quickack: libc::c_int = 1;
+        // Eliminate 40 ms Linux delayed-ACK stalls on small `ASULCTR3` control packets.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                &quickack as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&quickack) as libc::socklen_t,
+            );
+        }
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     {
@@ -1094,6 +1132,28 @@ impl Drop for AdbUsbWatcher {
     }
 }
 
+/// Dedicated NetworkManager connection profile name used on Linux so
+/// `stop_direct_hotspot()` tears down our hotspot cleanly without touching
+/// unrelated system profiles.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINUX_HOTSPOT_CON_NAME: &str = "AudioShare-Ultra-Hotspot";
+
+/// Validate Linux `nmcli` hotspot credentials before invoking `nmcli`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_linux_hotspot_credentials(ssid: &str, password: &str) -> Result<(), String> {
+    let trimmed = ssid.trim();
+    if trimmed.is_empty() {
+        return Err("Hotspot SSID cannot be empty".into());
+    }
+    if ssid.starts_with('-') || trimmed.starts_with('-') {
+        return Err("Hotspot SSID cannot start with '-'".into());
+    }
+    if password.len() < 8 {
+        return Err("Hotspot password must be at least 8 characters".into());
+    }
+    Ok(())
+}
+
 /// Validate Windows Wi-Fi Direct SoftAP credentials before stopping any active
 /// hotspot or spawning PowerShell.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1105,6 +1165,19 @@ fn validate_windows_softap_credentials(ssid: &str, password: &str) -> Result<(),
         return Err("Wi-Fi Direct SoftAP password must be at least 8 characters".into());
     }
     Ok(())
+}
+
+/// Build the Windows WinRT Wi-Fi Direct SoftAP holder script with a parent-PID
+/// watchdog so the hidden PowerShell process exits automatically if the host
+/// process crashes or is killed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_softap_script(ssid: &str, password: &str, parent_pid: u32) -> String {
+    let safe_ssid = ssid.replace('\'', "''");
+    let safe_pass = password.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop';          $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new();          $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive;          $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true;          $legacy = $pub.Advertisement.LegacySettings;          $legacy.IsEnabled = $true;          $legacy.Ssid = '{}';          $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new();          $cred.Password = '{}';          $legacy.Passphrase = $cred;          $pub.Start();          for ($i = 0; $i -lt 40; $i++) {{              $st = $pub.Status.ToString();              if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }}              if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }}              Start-Sleep -Milliseconds 100          }};          if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }};          while (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 5 }}",
+        safe_ssid, safe_pass, parent_pid
+    )
 }
 
 /// 1-Hop Wi-Fi Direct / SoftAP Hotspot Controller (Bypasses congested or AP-isolated routers)
@@ -1120,9 +1193,20 @@ impl DirectHotspotController {
     pub fn start_direct_5ghz_hotspot(ssid: &str, password: &str) -> Result<String, String> {
         #[cfg(target_os = "linux")]
         {
+            validate_linux_hotspot_credentials(ssid, password)?;
             let output = Command::new("nmcli")
                 .args([
-                    "device", "wifi", "hotspot", "ssid", ssid, "password", password, "band", "a",
+                    "device",
+                    "wifi",
+                    "hotspot",
+                    "con-name",
+                    LINUX_HOTSPOT_CON_NAME,
+                    "ssid",
+                    ssid,
+                    "password",
+                    password,
+                    "band",
+                    "a",
                 ])
                 .output()
                 .map_err(|e| format!("Failed to invoke nmcli: {}", e))?;
@@ -1141,34 +1225,12 @@ impl DirectHotspotController {
         {
             validate_windows_softap_credentials(ssid, password)?;
             Self::stop_direct_hotspot();
-            let safe_ssid = ssid.replace('\'', "''");
-            let safe_pass = password.replace('\'', "''");
             // Modern Windows 10/11 Wi-Fi Direct Legacy SoftAP (works without
             // an internet connection and on WDI Wi-Fi 6/6E/7 drivers where
             // `netsh wlan start hostednetwork` was removed). The SoftAP stays
-            // active for the lifetime of this hidden holder process.
-            let script = format!(
-                "$ErrorActionPreference = 'Stop'; \
-                 $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new(); \
-                 $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive; \
-                 $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true; \
-                 $legacy = $pub.Advertisement.LegacySettings; \
-                 $legacy.IsEnabled = $true; \
-                 $legacy.Ssid = '{}'; \
-                 $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new(); \
-                 $cred.Password = '{}'; \
-                 $legacy.Passphrase = $cred; \
-                 $pub.Start(); \
-                 for ($i = 0; $i -lt 40; $i++) {{ \
-                     $st = $pub.Status.ToString(); \
-                     if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }} \
-                     if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }} \
-                     Start-Sleep -Milliseconds 100 \
-                 }}; \
-                 if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }}; \
-                 while ($true) {{ Start-Sleep -Seconds 3600 }}",
-                safe_ssid, safe_pass
-            );
+            // active for the lifetime of this hidden holder process (and exits
+            // within 5 s if our parent PID terminates unexpectedly).
+            let script = build_windows_softap_script(ssid, password, std::process::id());
             let encoded = encode_powershell_utf16le_base64(&script);
             let mut child = silent_command("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
@@ -1254,7 +1316,7 @@ impl DirectHotspotController {
         #[cfg(target_os = "linux")]
         {
             let _ = Command::new("nmcli")
-                .args(["connection", "down", "Hotspot"])
+                .args(["connection", "down", LINUX_HOTSPOT_CON_NAME])
                 .output();
         }
         #[cfg(target_os = "windows")]
@@ -1582,21 +1644,38 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
 /// real-time audio TX loop.
 pub struct HostVolumeMonitor {
     running: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    subscribe_child: Arc<Mutex<Option<Child>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HostVolumeMonitor {
     pub fn start(telemetry: Arc<HostTelemetry>) -> Self {
         let running = Arc::new(AtomicBool::new(true));
-        let run_clone = Arc::clone(&running);
 
-        let handle = std::thread::Builder::new()
-            .name("as-ultra-volume-monitor".into())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
+        #[cfg(target_os = "windows")]
+        {
+            // On Windows, keep `host_volume` at full 100% digital unity
+            // (0 dBFS) unless the user adjusts the AudioShare Ultra Master
+            // Volume slider. Skip spawning a dead-end monitor thread.
+            let _ = telemetry;
+            return Self {
+                running,
+                handle: None,
+            };
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let run_clone = Arc::clone(&running);
+            let subscribe_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let child_slot = Arc::clone(&subscribe_child);
+
+            let handle = std::thread::Builder::new()
+                .name("as-ultra-volume-monitor".into())
+                .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
-                    while run_clone.load(Ordering::Relaxed) {
+                    let mut sync_volume = || {
                         if let Some(volume) = read_linux_master_volume() {
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
@@ -1607,29 +1686,57 @@ impl HostVolumeMonitor {
                                 last_os_volume = Some(volume);
                             }
                         }
-                        for _ in 0..10 {
-                            if !run_clone.load(Ordering::Relaxed) {
-                                break;
+                    };
+                    sync_volume();
+
+                    let spawned = pactl_command()
+                        .arg("subscribe")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn();
+
+                    if let Ok(mut child) = spawned {
+                        let stdout = child.stdout.take();
+                        {
+                            let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if !run_clone.load(Ordering::Acquire) {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return;
                             }
-                            std::thread::sleep(Duration::from_millis(50));
+                            *guard = Some(child);
                         }
+                        if let Some(pipe) = stdout {
+                            let mut reader = BufReader::new(pipe);
+                            let mut line = String::new();
+                            while run_clone.load(Ordering::Relaxed) {
+                                line.clear();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if !run_clone.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if line.contains("Event 'change' on sink")
+                                            || line.contains("server")
+                                        {
+                                            sync_volume();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(mut c) =
+                            child_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        return;
                     }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    // On Windows, keep `host_volume` at full 100% digital unity
-                    // (0 dBFS) unless the user adjusts the AudioShare Ultra
-                    // Master Volume slider. Mirroring Windows physical speaker
-                    // endpoint volume halved/muted phone audio whenever the user
-                    // turned down laptop speakers to avoid echo, and doubled
-                    // attenuation on APO endpoints where WASAPI loopback already
-                    // reflects software volume.
-                    let _ = telemetry;
-                    let _ = run_clone;
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                {
-                    let _ = telemetry;
+
+                    // Fallback to 500 ms poll only if `pactl subscribe` failed to spawn.
                     while run_clone.load(Ordering::Relaxed) {
                         for _ in 0..10 {
                             if !run_clone.load(Ordering::Relaxed) {
@@ -1637,18 +1744,45 @@ impl HostVolumeMonitor {
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }
+                        if !run_clone.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        sync_volume();
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
 
-        Self { running, handle }
+            Self {
+                running,
+                subscribe_child,
+                handle,
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = telemetry;
+            Self {
+                running,
+                handle: None,
+            }
+        }
     }
 }
 
 impl Drop for HostVolumeMonitor {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(mut child) = self
+            .subscribe_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1879,6 +2013,37 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     }
 }
 
+/// RAII guard for low-latency Wi-Fi radio mode.
+///
+/// On Windows, keeps an open `WlanOpenHandle` with
+/// `wlan_intf_opcode_media_streaming_mode = 1` so `Wlansvc` suppresses
+/// 60-second background Wi-Fi channel scans for the lifetime of the guard.
+/// On Linux, disables Wi-Fi power save across all `wl*` interfaces.
+pub struct RadioLowLatencyGuard {
+    #[cfg(target_os = "windows")]
+    _wlan_streaming_guard: Option<WindowsWlanMediaStreamingGuard>,
+}
+
+impl RadioLowLatencyGuard {
+    pub fn acquire() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            disable_wifi_power_save();
+            Self {}
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                _wlan_streaming_guard: WindowsWlanMediaStreamingGuard::acquire(),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Self {}
+        }
+    }
+}
+
 /// Virtual Speaker & OS Wi-Fi Scan Suppressor Guard.
 ///
 /// `acquire()` loads/registers the virtual endpoint but leaves the user's
@@ -1900,11 +2065,9 @@ pub struct VirtualSpeakerAndRadioGuard {
     prev_default_sink_id: Option<Vec<u16>>,
     #[cfg(target_os = "windows")]
     virtual_sink_id: Option<Vec<u16>>,
-    /// Keeps the `WlanOpenHandle` session open so Windows `Wlansvc` actually
-    /// holds `wlan_intf_opcode_media_streaming_mode = 1` for the duration of
-    /// the stream (closing the handle immediately reverts the setting!).
-    #[cfg(target_os = "windows")]
-    wlan_streaming_guard: Option<WindowsWlanMediaStreamingGuard>,
+    /// Keeps the OS Wi-Fi low-latency mode active for the lifetime of the guard
+    /// (unchanged when toggling virtual speaker in place).
+    _radio_guard: RadioLowLatencyGuard,
 }
 
 #[cfg(target_os = "linux")]
@@ -2020,7 +2183,7 @@ impl VirtualSpeakerAndRadioGuard {
             } else {
                 false
             };
-            disable_wifi_power_save();
+            let _radio_guard = RadioLowLatencyGuard::acquire();
 
             Self {
                 enabled: sink_ready,
@@ -2028,6 +2191,7 @@ impl VirtualSpeakerAndRadioGuard {
                 pactl_module_id,
                 prev_default_sink,
                 prev_default_source,
+                _radio_guard,
             }
         }
 
@@ -2035,7 +2199,7 @@ impl VirtualSpeakerAndRadioGuard {
         {
             // Keep the WlanOpenHandle alive until Drop so Windows actually
             // suppresses 60-second background Wi-Fi channel scans.
-            let wlan_streaming_guard = WindowsWlanMediaStreamingGuard::acquire();
+            let _radio_guard = RadioLowLatencyGuard::acquire();
             let virtual_sink_id = if enable_virtual_speaker {
                 crate::app_routing::windows_endpoint_switch::find_virtual_playback_id()
             } else {
@@ -2052,7 +2216,7 @@ impl VirtualSpeakerAndRadioGuard {
                 active: false,
                 prev_default_sink_id,
                 virtual_sink_id,
-                wlan_streaming_guard,
+                _radio_guard,
             }
         }
 
@@ -2062,6 +2226,7 @@ impl VirtualSpeakerAndRadioGuard {
             Self {
                 enabled: false,
                 active: false,
+                _radio_guard: RadioLowLatencyGuard::acquire(),
             }
         }
     }
@@ -2080,6 +2245,17 @@ impl VirtualSpeakerAndRadioGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            // Re-snapshot the user's current default sink/source right before
+            // switching so plugging in headphones between Start and client
+            // connect restores the headphones on disconnect rather than stale speakers.
+            if let Some(sink) = pactl_get_default("sink").filter(|s| s != "AudioShare_Ultra") {
+                self.prev_default_sink = Some(sink);
+            }
+            if let Some(source) =
+                pactl_get_default("source").filter(|s| s != "AudioShare_Ultra.monitor")
+            {
+                self.prev_default_source = Some(source);
+            }
             pactl_set_default("sink", "AudioShare_Ultra");
             pactl_set_default("source", "AudioShare_Ultra.monitor");
             self.active = true;
@@ -2243,10 +2419,7 @@ impl Drop for VirtualSpeakerAndRadioGuard {
             let _ = pactl_command().args(["unload-module", id]).output();
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            let _ = self.wlan_streaming_guard.take();
-        }
+        // `_radio_guard` drops automatically right after `Drop::drop` returns.
     }
 }
 
@@ -2590,6 +2763,33 @@ mod tests {
         assert!(validate_windows_softap_credentials("AudioShare_5G", "short").is_err());
         assert!(validate_windows_softap_credentials("AudioShare_5G", "1234567").is_err());
         assert!(validate_windows_softap_credentials("AudioShare_5G", "audioshare88").is_ok());
+    }
+
+    #[test]
+    fn test_linux_hotspot_credentials_validation() {
+        assert!(validate_linux_hotspot_credentials("", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("   ", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("-bad-flag", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("  -leading-dash", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "short").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "1234567").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "12345678").is_ok());
+        assert!(validate_linux_hotspot_credentials("AudioShare-5G", "audioshare88").is_ok());
+    }
+
+    #[test]
+    fn test_windows_softap_script_uses_parent_pid_watchdog() {
+        let script = build_windows_softap_script("Audio'Share_5G", "pass'1234", 42424);
+        assert!(
+            script.contains("while (Get-Process -Id 42424 -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }"),
+            "SoftAP script must watch parent PID instead of sleeping forever: {script}"
+        );
+        assert!(
+            !script.contains("while ($true)"),
+            "SoftAP script must not contain infinite while ($true) loop: {script}"
+        );
+        assert!(script.contains("$legacy.Ssid = 'Audio''Share_5G';"));
+        assert!(script.contains("$cred.Password = 'pass''1234';"));
     }
 
     #[cfg(target_os = "windows")]

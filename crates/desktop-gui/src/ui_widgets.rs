@@ -905,6 +905,11 @@ impl PpmMeterState {
             "  -∞ dBFS".to_string()
         }
     }
+
+    /// True while either the live needle or the peak-hold tick is above the noise floor.
+    pub fn has_motion(&self) -> bool {
+        self.current_db > -59.5 || self.peak_hold_db > -59.5
+    }
 }
 
 /// Calibrated logarithmic mono `-48..0 dBFS` PPM meter in a dark recessed hardware well,
@@ -914,6 +919,7 @@ pub fn draw_calibrated_ppm_meter(
     dark_mode: bool,
     state: &mut PpmMeterState,
     active: bool,
+    dbfs_label: &str,
 ) {
     let p = Palette::for_mode(dark_mode);
     ui.horizontal(|ui| {
@@ -1017,9 +1023,9 @@ pub fn draw_calibrated_ppm_meter(
             );
         }
 
-        // Compact dBFS readout
+        // Compact dBFS readout (preformatted once per frame by caller)
         ui.label(
-            egui::RichText::new(state.formatted_dbfs(active))
+            egui::RichText::new(dbfs_label)
                 .monospace()
                 .size(10.5)
                 .color(if active { p.ink_primary } else { p.muted_text }),
@@ -1390,7 +1396,25 @@ pub fn truncate_schematic_label(label: &str, max_chars: usize) -> String {
 const EQ_BAND_X: [f32; 3] = [0.16, 0.54, 0.84];
 const EQ_BAND_LABELS: [&str; 3] = ["90 Hz", "2.5 kHz", "10 kHz"];
 const EQ_BAND_SIGMAS: [f32; 3] = [0.14, 0.15, 0.14];
+const EQ_CURVE_STEPS: usize = 64;
 pub const EQ_HIT_RADIUS_PT: f32 = 22.0;
+
+/// Precomputed 65-point Gaussian weights for the 3 EQ bands (eliminates 195 `exp()` calls/frame).
+fn eq_curve_weights() -> &'static [[f32; 3]; EQ_CURVE_STEPS + 1] {
+    static WEIGHTS: std::sync::OnceLock<[[f32; 3]; EQ_CURVE_STEPS + 1]> =
+        std::sync::OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        let mut table = [[0.0_f32; 3]; EQ_CURVE_STEPS + 1];
+        for (i, row) in table.iter_mut().enumerate() {
+            let u = i as f32 / EQ_CURVE_STEPS as f32;
+            for (b, weight) in row.iter_mut().enumerate() {
+                let d = (u - EQ_BAND_X[b]) / EQ_BAND_SIGMAS[b];
+                *weight = (-0.5 * d * d).exp();
+            }
+        }
+        table
+    })
+}
 
 /// Evaluate the smooth 3-band EQ transfer curve in dB at normalized log-freq `u in 0..=1`.
 pub fn eval_eq_curve(u: f32, bands_db: [f32; 3], bypass: bool) -> f32 {
@@ -1514,8 +1538,8 @@ pub fn draw_parametric_eq(
         egui::StrokeKind::Inside,
     );
 
-    // Horizontal dB Grid (+12, +6, 0, -6, -12)
-    for db in [12, 6, 0, -6, -12] {
+    // Horizontal dB Grid (+12, +6, 0, -6, -12) — static labels, zero per-frame format!
+    for (db, lbl) in [(12, "+12"), (6, "+6"), (0, "0"), (-6, "-6"), (-12, "-12")] {
         let y = db_to_y(db as f32);
         let col = if db == 0 {
             egui::Color32::from_rgb(0x32, 0x38, 0x44)
@@ -1529,7 +1553,6 @@ pub fn draw_parametric_eq(
             ],
             egui::Stroke::new(if db == 0 { 1.2 } else { 0.8 }, col),
         );
-        let lbl = if db > 0 { format!("+{db}") } else { format!("{db}") };
         painter.text(
             egui::pos2(rect.left() + pad_l - 4.0, y),
             egui::Align2::RIGHT_CENTER,
@@ -1592,7 +1615,6 @@ pub fn draw_parametric_eq(
 
     // Smooth EQ transfer curve + translucent cyan fill under curve (zero fake FFT)
     let zero_y = db_to_y(0.0);
-    let steps = 64usize;
     let curve_col = if bypass {
         egui::Color32::from_rgb(0x60, 0x68, 0x76)
     } else {
@@ -1604,11 +1626,17 @@ pub fn draw_parametric_eq(
         egui::Color32::from_rgba_unmultiplied(0x29, 0xB6, 0xF6, 30)
     };
 
-    let mut curve_pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let u = i as f32 / steps as f32;
+    let weights = eq_curve_weights();
+    let mut curve_pts = Vec::with_capacity(EQ_CURVE_STEPS + 1);
+    for (i, w) in weights.iter().enumerate() {
+        let u = i as f32 / EQ_CURVE_STEPS as f32;
         let x = rect.left() + pad_l + u * plot_w;
-        let y = db_to_y(eval_eq_curve(u, bands, bypass));
+        let db = if bypass {
+            0.0
+        } else {
+            (bands[0] * w[0] + bands[1] * w[1] + bands[2] * w[2]).clamp(-14.0, 14.0)
+        };
+        let y = db_to_y(db);
         curve_pts.push(egui::pos2(x, y));
     }
     // Vertical translucent fill strips between curve and 0 dB line

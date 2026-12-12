@@ -18,7 +18,8 @@ use audioshare_host_engine::bt_optimization::{
 };
 use audioshare_host_engine::discovery_and_os::{
     open_os_firewall_ports_with_status, set_os_boot_autostart, AdbUsbWatcher,
-    DirectHotspotController, DiscoveryBeacon, DiscoveryScanner, VirtualSpeakerAndRadioGuard,
+    DirectHotspotController, DiscoveryBeacon, DiscoveryScanner, RadioLowLatencyGuard,
+    VirtualSpeakerAndRadioGuard,
 };
 // Added by the Windows firewall lane (L4); gated so Linux check stays valid here.
 #[cfg(target_os = "windows")]
@@ -471,6 +472,7 @@ struct AudioShareApp {
     beacon_encrypted: Arc<AtomicBool>,
     adb_watcher: Option<AdbUsbWatcher>,
     os_guard: Option<VirtualSpeakerAndRadioGuard>,
+    radio_guard: Option<RadioLowLatencyGuard>,
     quality_profile: QualityProfile,
     prefer_opus: bool,
     target_bitrate_kbps: u16,
@@ -796,6 +798,43 @@ fn live_client_session_key_update(
     client_connected_with_pin.then_some(key)
 }
 
+/// Compute the adaptive repaint interval in milliseconds (or `None` for 0 Hz idle).
+/// Requests `60 ms` only when the visible tab has active meter motion
+/// (`current_db > -59.5 || peak_hold_db > -59.5`) or `Listen` has an active
+/// `client_engine`; otherwise throttles to `500 ms` while streaming.
+#[allow(clippy::too_many_arguments)]
+fn adaptive_repaint_interval_ms(
+    tab: WorkspaceTab,
+    is_minimized: bool,
+    host_active: bool,
+    client_active: bool,
+    phone_active: bool,
+    host_meter_moving: bool,
+    phone_meter_moving: bool,
+    has_toast_or_bg_task: bool,
+) -> Option<u64> {
+    let streaming_active = host_active || client_active || phone_active;
+    if streaming_active {
+        if is_minimized {
+            return Some(500);
+        }
+        let needs_fast_repaint = match tab {
+            WorkspaceTab::Broadcast => host_active && host_meter_moving,
+            WorkspaceTab::Listen => client_active,
+            WorkspaceTab::PhoneToPc => phone_active && phone_meter_moving,
+            WorkspaceTab::Network => false,
+        };
+        return Some(if needs_fast_repaint { 60 } else { 500 });
+    }
+    if tab == WorkspaceTab::Listen && !is_minimized {
+        Some(1000)
+    } else if has_toast_or_bg_task {
+        Some(250)
+    } else {
+        None
+    }
+}
+
 /// Format a single connected peer line for the host diagnostics clipboard report.
 /// `c.hardware_delay_ms` carries the client's effective unaligned delay on the
 /// wire, so display it as `eff_delay={}ms` rather than `hw={}ms`.
@@ -989,6 +1028,7 @@ impl AudioShareApp {
             beacon: None,
             adb_watcher: None,
             os_guard: None,
+            radio_guard: None,
             quality_profile: QualityProfile::SmartAuto,
             prefer_opus: true,
             target_bitrate_kbps: 256,
@@ -1418,6 +1458,9 @@ impl AudioShareApp {
                     ));
                     self.adb_watcher = Some(AdbUsbWatcher::start(DEFAULT_PORT));
                     self.host_engine = Some(engine);
+                    self.prev_bytes_sent = 0;
+                    self.prev_pkts_sent = 0;
+                    self.last_rate_calc = Instant::now();
                     self.host_status_msg =
                         "Broadcasting 48 kHz Studio Audio + [N-1]/[N-2] FEC".into();
                     #[cfg(target_os = "windows")]
@@ -1438,6 +1481,7 @@ impl AudioShareApp {
         }
         self.client_connected_with_pin = false;
         self.client_connected_addr = None;
+        self.last_remote_mode_cmd = None;
         self.client_ppm.reset();
     }
 
@@ -1458,7 +1502,7 @@ impl AudioShareApp {
         match ClientEngine::connect_with_options(cfg, pin_opt, 0, startup_options) {
             Ok(engine) => {
                 self.client_engine = Some(engine);
-                self.client_connected_with_pin = use_pin;
+                self.client_connected_with_pin = pin_opt.is_some();
                 self.client_connected_addr = Some(addr);
                 self.last_client_addr = Some((addr, use_pin));
                 self.client_status_msg = format!("Connected to {} (Zero-Jitter Lock Active)", addr);
@@ -1580,11 +1624,16 @@ impl AudioShareApp {
         self.hotspot_task_in_flight = true;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
+        let shutdown = Arc::clone(&self.shutdown_requested);
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let ssid = clean(&self.hotspot_ssid);
         let pass = clean(&self.hotspot_pass);
         std::thread::spawn(move || {
             let result = DirectHotspotController::start_direct_5ghz_hotspot(&ssid, &pass);
+            if shutdown.load(Ordering::Acquire) {
+                DirectHotspotController::stop_direct_hotspot();
+                return;
+            }
             let _ = tx.send(BgTaskResult::HotspotStart { result });
             ctx_clone.request_repaint();
         });
@@ -2008,6 +2057,7 @@ impl AudioShareApp {
                         if let Some(mut old) = self.phone_mic_receiver.replace(rx) {
                             old.stop();
                         }
+                        self.save_persistent_config();
                     }
                     Err(e) => {
                         self.phone_rx_mode = fallback_mode;
@@ -2077,6 +2127,7 @@ impl AudioShareApp {
             return;
         }
         let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
+        let restore_apps = self.selected_app_idx.is_some() || self.app_route_task_in_flight;
         self.firewall_task_in_flight = false;
         self.firewall_probe_in_flight = false;
         self.hotspot_task_in_flight = false;
@@ -2098,7 +2149,7 @@ impl AudioShareApp {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
         }
-        if self.selected_app_idx.is_some() {
+        if restore_apps {
             let _ = restore_all_apps_to_default_sink();
             self.selected_app_idx = None;
         }
@@ -2119,6 +2170,7 @@ impl AudioShareApp {
         self.beacon = None;
         self.adb_watcher = None;
         self.os_guard = None;
+        self.radio_guard = None;
     }
 
     /// Push the current PIN setting into every live engine at once.
@@ -2217,16 +2269,16 @@ impl eframe::App for AudioShareApp {
         if let Some(ref scanner) = self.scanner {
             scanner.set_paused(self.tab != WorkspaceTab::Listen || is_minimized);
         }
-        let streaming_active = self.host_engine.is_some()
-            || self.client_engine.is_some()
-            || self.phone_mic_receiver.is_some();
-        if streaming_active {
-            let interval_ms = if is_minimized { 500 } else { 60 };
-            ctx.request_repaint_after(Duration::from_millis(interval_ms));
-        } else if self.tab == WorkspaceTab::Listen && !is_minimized {
-            ctx.request_repaint_after(Duration::from_millis(1000));
-        } else if self.toast.is_some() || self.has_bg_task_in_flight() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        // Hold low-latency Wi-Fi radio guard during Listen / Phone -> PC when
+        // Host `os_guard` is not already holding it; release when idle.
+        let need_radio_guard = self.os_guard.is_none()
+            && (self.client_engine.is_some() || self.phone_mic_receiver.is_some());
+        if need_radio_guard {
+            if self.radio_guard.is_none() {
+                self.radio_guard = Some(RadioLowLatencyGuard::acquire());
+            }
+        } else {
+            self.radio_guard = None;
         }
 
         // Drive all 3 calibrated PPM meters from live engine VU atomics
@@ -2249,6 +2301,19 @@ impl eframe::App for AudioShareApp {
             self.phone_ppm.update(vu, true, dt_secs);
         } else {
             self.phone_ppm.update(0, false, dt_secs);
+        }
+
+        if let Some(interval_ms) = adaptive_repaint_interval_ms(
+            self.tab,
+            is_minimized,
+            self.host_engine.is_some(),
+            self.client_engine.is_some(),
+            self.phone_mic_receiver.is_some(),
+            self.host_ppm.has_motion(),
+            self.phone_ppm.has_motion(),
+            self.toast.is_some() || self.has_bg_task_in_flight(),
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
         // Sample the clock-drift scope on a fixed 100 ms cadence in logic()
@@ -2629,7 +2694,6 @@ impl AudioShareApp {
         } else {
             let prev = self.phone_rx_mode;
             self.phone_rx_mode = target;
-            self.save_persistent_config();
             let existing = self.phone_mic_receiver.take();
             self.dispatch_phone_mic_start(target, prev, existing, ctx);
         }
@@ -3058,7 +3122,7 @@ impl AudioShareApp {
         let mut host_dtx_sleeping = false;
 
         if let Some(ref host) = self.host_engine {
-            let peers = host.connected_clients().len();
+            let peers = host.telemetry.active_clients_count.load(Ordering::Relaxed);
             let dtx = host.telemetry.dtx_silent_mode.load(Ordering::Relaxed);
             let mode_id = host.telemetry.active_codec_mode.load(Ordering::Relaxed);
             let kb = host.telemetry.bytes_sent.load(Ordering::Relaxed) / 1024;
@@ -3536,6 +3600,7 @@ impl AudioShareApp {
         let p = uw::Palette::for_mode(dark);
 
         // 1. Hero Broadcast Stage: Macro 30px dBFS + Tactile Switch + PPM Meter + Master Fader
+        let host_dbfs = self.host_ppm.formatted_dbfs(host_live);
         uw::hero_stage_card(ui, dark, host_live, 0, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -3546,7 +3611,7 @@ impl AudioShareApp {
                             .color(p.ink_meta),
                     );
                     ui.label(
-                        egui::RichText::new(self.host_ppm.formatted_dbfs(host_live))
+                        egui::RichText::new(&host_dbfs)
                             .size(30.0)
                             .strong()
                             .monospace()
@@ -3623,7 +3688,7 @@ impl AudioShareApp {
             });
 
             ui.add_space(6.0);
-            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.host_ppm, host_live);
+            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.host_ppm, host_live, &host_dbfs);
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -4268,6 +4333,7 @@ impl AudioShareApp {
                 }
             }
 
+            let client_dbfs = self.client_ppm.formatted_dbfs(client_live);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -4278,7 +4344,7 @@ impl AudioShareApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(self.client_ppm.formatted_dbfs(client_live))
+                        egui::RichText::new(&client_dbfs)
                             .size(13.0)
                             .strong()
                             .monospace()
@@ -4286,7 +4352,7 @@ impl AudioShareApp {
                     );
                 });
             });
-            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.client_ppm, client_live);
+            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.client_ppm, client_live, &client_dbfs);
 
             ui.add_space(6.0);
             let mut ping_clicked = false;
@@ -4509,6 +4575,7 @@ impl AudioShareApp {
                         match parsed {
                             Ok(addr) => {
                                 self.usb_buffer_mode = is_usb_subnet_ip(addr.ip());
+                                self.save_persistent_config();
                                 self.connect_client(addr, self.enable_pin_encryption);
                             }
                             Err(_) => {
@@ -4996,16 +5063,17 @@ impl AudioShareApp {
                     }
                 });
             });
+            let phone_dbfs = self.phone_ppm.formatted_dbfs(phone_live);
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(self.phone_ppm.formatted_dbfs(phone_live))
+                egui::RichText::new(&phone_dbfs)
                     .size(22.0)
                     .strong()
                     .monospace()
                     .color(if phone_live { p.ink_primary } else { p.ink_meta }),
             );
             ui.add_space(4.0);
-            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.phone_ppm, phone_live);
+            uw::draw_calibrated_ppm_meter(ui, dark, &mut self.phone_ppm, phone_live, &phone_dbfs);
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(&self.phone_rx_status)
@@ -7074,6 +7142,147 @@ pairing_pin=482910
         assert!(!is_vbcable_missing_or_open_error(
             "Listening (UDP/USB 65532) -> CABLE Input (VB-Audio Virtual Cable)"
         ));
+    }
+
+    #[test]
+    fn test_adaptive_repaint_interval_throttles_when_silent_or_hidden() {
+        // Active Broadcast with meter motion -> 60 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Broadcast,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(60)
+        );
+        // Active Broadcast but silent meter -> 500 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Broadcast,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(500)
+        );
+        // Active Broadcast on Settings tab -> 500 ms even if meter is moving
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Network,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(500)
+        );
+        // Active Listen with client_engine -> 60 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Listen,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(60)
+        );
+        // Active PhoneToPc with meter motion -> 60 ms; silent -> 500 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::PhoneToPc,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            Some(60)
+        );
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::PhoneToPc,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            Some(500)
+        );
+        // Minimized while streaming -> 500 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Broadcast,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false
+            ),
+            Some(500)
+        );
+        // Idle Listen tab -> 1000 ms; idle Broadcast -> 0 Hz (None); idle with toast/bg -> 250 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Listen,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(1000)
+        );
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Broadcast,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Broadcast,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            Some(250)
+        );
     }
 
     #[test]
