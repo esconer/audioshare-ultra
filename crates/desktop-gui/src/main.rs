@@ -17,8 +17,8 @@ use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, reset_video_lipsync_offset_blocking,
 };
 use audioshare_host_engine::discovery_and_os::{
-    open_os_firewall_ports, set_os_boot_autostart, AdbUsbWatcher, DirectHotspotController,
-    DiscoveryBeacon, DiscoveryScanner, VirtualSpeakerAndRadioGuard,
+    open_os_firewall_ports_with_status, set_os_boot_autostart, AdbUsbWatcher,
+    DirectHotspotController, DiscoveryBeacon, DiscoveryScanner, VirtualSpeakerAndRadioGuard,
 };
 // Added by the Windows firewall lane (L4); gated so Linux check stays valid here.
 #[cfg(target_os = "windows")]
@@ -64,7 +64,7 @@ fn main() -> eframe::Result<()> {
         "AudioShare Ultra",
         options,
         Box::new(|cc| {
-            let app = AudioShareApp::new();
+            let app = AudioShareApp::new(&cc.egui_ctx);
             uw::apply_studio_theme(&cc.egui_ctx, app.dark_mode);
             Ok(Box::new(app))
         }),
@@ -258,7 +258,7 @@ fn is_virtual_speaker_paused(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VirtualSpeakerToggleAction {
     restore_linux_apps: bool,
-    reacquire_os_guard: bool,
+    update_os_guard_in_place: bool,
     guard_virtual_speaker: bool,
 }
 
@@ -270,9 +270,71 @@ fn plan_virtual_speaker_toggle(
 ) -> VirtualSpeakerToggleAction {
     VirtualSpeakerToggleAction {
         restore_linux_apps: is_linux && !enabled && app_isolated,
-        reacquire_os_guard: host_running,
+        update_os_guard_in_place: host_running,
         guard_virtual_speaker: enabled,
     }
+}
+
+/// Raw global keyboard shortcut triggers captured from `egui::InputState`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GlobalShortcuts {
+    esc: bool,
+    ctrl_1: bool,
+    ctrl_2: bool,
+    ctrl_3: bool,
+    ctrl_4: bool,
+    ctrl_m: bool,
+    ctrl_comma: bool,
+    toggle_hud: bool,
+}
+
+/// Gate global shortcuts against focused text inputs and the quit confirmation
+/// modal:
+/// - While any text input wants keyboard input, suppress all global shortcuts
+///   (including `Esc` so typing/editing in a `TextEdit` does not hijack modals).
+/// - While `show_quit_confirm_modal` is open (and no text input has focus),
+///   only `Esc` passes through so the user can dismiss the quit modal; all
+///   `Ctrl+*` shortcuts and `F12` / `toggle_hud` are blocked.
+fn gate_global_shortcuts(
+    raw: GlobalShortcuts,
+    wants_keyboard_input: bool,
+    show_quit_confirm_modal: bool,
+) -> GlobalShortcuts {
+    if wants_keyboard_input {
+        return GlobalShortcuts::default();
+    }
+    if show_quit_confirm_modal {
+        return GlobalShortcuts {
+            esc: raw.esc,
+            ..GlobalShortcuts::default()
+        };
+    }
+    raw
+}
+
+/// Returns `true` only when `phone_rx_status` reports a Windows VB-Cable /
+/// virtual-cable missing device or device-open failure, so generic errors
+/// (wrong PIN, UDP bind failure, network timeout) do not trigger the VB-Cable
+/// fallback banner.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_vbcable_missing_or_open_error(status: &str) -> bool {
+    let trimmed = status.trim();
+    if !trimmed.starts_with("Error:") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mentions_vbcable = lower.contains("vb-cable")
+        || lower.contains("vbcable")
+        || lower.contains("vb-audio")
+        || lower.contains("virtual cable")
+        || lower.contains("cable input")
+        || lower.contains("cable in 16 ch");
+    let mentions_missing_or_open = lower.contains("not found")
+        || lower.contains("missing")
+        || lower.contains("failed to open")
+        || lower.contains("timed out opening")
+        || lower.contains("output device");
+    mentions_vbcable && mentions_missing_or_open
 }
 
 /// Human-readable Host codec label using protocol `codec_mode_name(...)`,
@@ -379,6 +441,7 @@ struct AudioShareApp {
     bg_task_tx: mpsc::Sender<BgTaskResult>,
     bg_task_rx: mpsc::Receiver<BgTaskResult>,
     firewall_task_in_flight: bool,
+    firewall_probe_in_flight: bool,
     hotspot_task_in_flight: bool,
     audio_apps_task_in_flight: bool,
     app_route_task_in_flight: bool,
@@ -906,6 +969,7 @@ impl AudioShareApp {
             bg_task_tx,
             bg_task_rx,
             firewall_task_in_flight: false,
+            firewall_probe_in_flight: false,
             hotspot_task_in_flight: false,
             audio_apps_task_in_flight: false,
             app_route_task_in_flight: false,
@@ -979,27 +1043,25 @@ impl AudioShareApp {
         }
     }
 
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let mut app = Self::blank();
         app.interfaces = list_valid_host_interfaces();
         app.selected_qr_iface_idx = default_qr_iface_index(&app.interfaces);
         {
             app.audio_apps_task_in_flight = true;
             let tx = app.bg_task_tx.clone();
+            let ctx_clone = ctx.clone();
             std::thread::spawn(move || {
                 let apps = list_active_audio_apps();
                 let _ = tx.send(BgTaskResult::AudioApps { apps });
+                ctx_clone.request_repaint();
             });
         }
         app.scanner = Some(DiscoveryScanner::start());
         #[cfg(target_os = "windows")]
         {
             // Probe PowerShell/netsh off the UI thread so cold launch stays <50 ms.
-            let tx = app.bg_task_tx.clone();
-            std::thread::spawn(move || {
-                let firewall_ok = is_windows_firewall_configured();
-                let _ = tx.send(BgTaskResult::FirewallProbe { firewall_ok });
-            });
+            app.dispatch_firewall_probe(Some(ctx));
         }
         if Self::config_file_path().exists() {
             app.load_persistent_config();
@@ -1008,7 +1070,7 @@ impl AudioShareApp {
         }
         let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
         if app.autostart_stream_on_launch || launched_via_autostart {
-            app.toggle_host();
+            app.toggle_host(Some(ctx));
         }
         app
     }
@@ -1267,7 +1329,7 @@ impl AudioShareApp {
         );
     }
 
-    fn toggle_host(&mut self) {
+    fn toggle_host(&mut self, ctx: Option<&egui::Context>) {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
             if self.last_applied_bt_delay != 0 {
@@ -1275,7 +1337,11 @@ impl AudioShareApp {
                 self.last_applied_bt_delay = 0;
             }
             if self.selected_app_idx.is_some() {
-                self.dispatch_restore_all_apps(None);
+                let deferred_module = self
+                    .os_guard
+                    .as_mut()
+                    .and_then(|g| g.disable_virtual_speaker_deferred_unload());
+                self.dispatch_restore_all_apps_then_unload(ctx, deferred_module);
             }
             self.measured_sonar_ms = None;
             self.measured_sonar_at = None;
@@ -1355,13 +1421,9 @@ impl AudioShareApp {
                     self.host_status_msg =
                         "Broadcasting 48 kHz Studio Audio + [N-1]/[N-2] FEC".into();
                     #[cfg(target_os = "windows")]
-                    {
-                        let tx = self.bg_task_tx.clone();
-                        std::thread::spawn(move || {
-                            let firewall_ok = is_windows_firewall_configured();
-                            let _ = tx.send(BgTaskResult::FirewallProbe { firewall_ok });
-                        });
-                    }
+                    self.dispatch_firewall_probe(ctx);
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = ctx;
                 }
                 Err(e) => {
                     self.host_status_msg = format!("Error: {}", e);
@@ -1479,6 +1541,23 @@ impl AudioShareApp {
     // applied in `logic()` (see `drain_bg_tasks`).
     // ---------------------------------------------------------------------
 
+    #[cfg(target_os = "windows")]
+    fn dispatch_firewall_probe(&mut self, ctx: Option<&egui::Context>) {
+        if self.firewall_probe_in_flight {
+            return;
+        }
+        self.firewall_probe_in_flight = true;
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.cloned();
+        std::thread::spawn(move || {
+            let firewall_ok = is_windows_firewall_configured();
+            let _ = tx.send(BgTaskResult::FirewallProbe { firewall_ok });
+            if let Some(c) = ctx_clone {
+                c.request_repaint();
+            }
+        });
+    }
+
     fn dispatch_open_firewall(&mut self, ctx: &egui::Context) {
         if self.firewall_task_in_flight {
             return;
@@ -1487,11 +1566,7 @@ impl AudioShareApp {
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let msg = open_os_firewall_ports();
-            #[cfg(target_os = "windows")]
-            let firewall_ok = is_windows_firewall_configured();
-            #[cfg(not(target_os = "windows"))]
-            let firewall_ok = true;
+            let (msg, firewall_ok) = open_os_firewall_ports_with_status();
             let _ = tx.send(BgTaskResult::Firewall { msg, firewall_ok });
             ctx_clone.request_repaint();
         });
@@ -1533,6 +1608,7 @@ impl AudioShareApp {
 
     fn has_bg_task_in_flight(&self) -> bool {
         self.firewall_task_in_flight
+            || self.firewall_probe_in_flight
             || self.hotspot_task_in_flight
             || self.audio_apps_task_in_flight
             || self.app_route_task_in_flight
@@ -1650,7 +1726,29 @@ impl AudioShareApp {
     }
 
     fn dispatch_restore_all_apps(&mut self, ctx: Option<&egui::Context>) {
+        self.dispatch_restore_all_apps_then_unload(ctx, None);
+    }
+
+    /// Restore all isolated apps back to the default sink on a background
+    /// worker, and only AFTER restoration finishes unload any detached Linux
+    /// `AudioShare_Ultra` null-sink module so the sink is never torn down
+    /// mid-restore.
+    fn dispatch_restore_all_apps_then_unload(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        deferred_null_sink_module: Option<String>,
+    ) {
         if self.app_route_task_in_flight {
+            if deferred_null_sink_module.is_some() {
+                // Ensure a detached module ID is still unloaded after restore
+                // completes even if another app-route task is already in flight.
+                std::thread::spawn(move || {
+                    let _ = restore_all_apps_to_default_sink();
+                    VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(
+                        deferred_null_sink_module,
+                    );
+                });
+            }
             return;
         }
         self.app_route_task_in_flight = true;
@@ -1660,6 +1758,9 @@ impl AudioShareApp {
         let ctx_clone = ctx.cloned();
         std::thread::spawn(move || {
             let msg = restore_all_apps_to_default_sink();
+            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(
+                deferred_null_sink_module,
+            );
             let _ = tx.send(BgTaskResult::AppRestore { msg });
             if let Some(c) = ctx_clone {
                 c.request_repaint();
@@ -1800,6 +1901,7 @@ impl AudioShareApp {
                 false
             }
             BgTaskResult::FirewallProbe { firewall_ok } => {
+                self.firewall_probe_in_flight = false;
                 #[cfg(target_os = "windows")]
                 {
                     self.windows_firewall_ok = firewall_ok;
@@ -1976,6 +2078,7 @@ impl AudioShareApp {
         }
         let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
         self.firewall_task_in_flight = false;
+        self.firewall_probe_in_flight = false;
         self.hotspot_task_in_flight = false;
         self.audio_apps_task_in_flight = false;
         self.app_route_task_in_flight = false;
@@ -2246,31 +2349,27 @@ impl eframe::App for AudioShareApp {
         // -----------------------------------------------------------------
         // Global Keyboard Shortcuts
         // -----------------------------------------------------------------
-        let (
-            esc_pressed,
-            ctrl_1,
-            ctrl_2,
-            ctrl_3,
-            ctrl_4,
-            ctrl_m,
-            ctrl_comma,
-            toggle_hud,
-        ) = ctx.input(|i| {
+        let raw_shortcuts = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
-            (
-                i.key_pressed(egui::Key::Escape),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num1),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num2),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num3),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num4),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::M),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Comma),
-                i.key_pressed(egui::Key::F12)
+            GlobalShortcuts {
+                esc: i.key_pressed(egui::Key::Escape),
+                ctrl_1: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num1),
+                ctrl_2: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num2),
+                ctrl_3: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num3),
+                ctrl_4: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Num4),
+                ctrl_m: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::M),
+                ctrl_comma: cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Comma),
+                toggle_hud: i.key_pressed(egui::Key::F12)
                     || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::L)),
-            )
+            }
         });
+        let shortcuts = gate_global_shortcuts(
+            raw_shortcuts,
+            ctx.egui_wants_keyboard_input(),
+            self.show_quit_confirm_modal,
+        );
 
-        if esc_pressed {
+        if shortcuts.esc {
             if self.show_quit_confirm_modal {
                 self.show_quit_confirm_modal = false;
             } else if self.show_settings_modal {
@@ -2283,26 +2382,26 @@ impl eframe::App for AudioShareApp {
                 self.show_source_picker = false;
             }
         }
-        if ctrl_1 {
+        if shortcuts.ctrl_1 {
             self.switch_tab(WorkspaceTab::Broadcast);
-        } else if ctrl_2 {
+        } else if shortcuts.ctrl_2 {
             self.switch_tab(WorkspaceTab::Listen);
-        } else if ctrl_3 {
+        } else if shortcuts.ctrl_3 {
             self.switch_tab(WorkspaceTab::PhoneToPc);
-        } else if ctrl_4 {
+        } else if shortcuts.ctrl_4 {
             self.switch_tab(WorkspaceTab::Network);
         }
-        if ctrl_m {
+        if shortcuts.ctrl_m {
             self.set_virtual_speaker_enabled(!self.enable_virtual_speaker, Some(&ctx));
         }
-        if ctrl_comma {
+        if shortcuts.ctrl_comma {
             if self.show_settings_modal {
                 self.close_settings_modal();
             } else {
                 self.open_exclusive_modal(ActiveModal::Settings);
             }
         }
-        if toggle_hud {
+        if shortcuts.toggle_hud {
             if self.latency_debug {
                 self.latency_debug = false;
             } else {
@@ -2484,13 +2583,18 @@ impl AudioShareApp {
             self.host_engine.is_some(),
         );
         if action.restore_linux_apps {
-            self.dispatch_restore_all_apps(ctx);
-        }
-        if action.reacquire_os_guard {
-            let _ = self.os_guard.take();
-            self.os_guard = Some(VirtualSpeakerAndRadioGuard::acquire(
-                action.guard_virtual_speaker,
-            ));
+            let deferred_module = if action.update_os_guard_in_place {
+                self.os_guard
+                    .as_mut()
+                    .and_then(|g| g.disable_virtual_speaker_deferred_unload())
+            } else {
+                None
+            };
+            self.dispatch_restore_all_apps_then_unload(ctx, deferred_module);
+        } else if action.update_os_guard_in_place {
+            if let Some(ref mut guard) = self.os_guard {
+                guard.set_virtual_speaker_enabled(action.guard_virtual_speaker);
+            }
         }
         self.save_persistent_config();
     }
@@ -2592,7 +2696,7 @@ impl AudioShareApp {
                 .on_hover_text("Toggle Host Broadcast Server (UDP 65530)")
                 .clicked()
             {
-                self.toggle_host();
+                self.toggle_host(Some(ctx));
             }
 
             // Mute PC Speakers button (Amber state-truth when paused!)
@@ -2949,7 +3053,8 @@ impl AudioShareApp {
     // ---------------------------------------------------------------------
     fn render_bottom_footer(&mut self, ui: &mut egui::Ui) {
         let p = uw::Palette::for_mode(self.dark_mode);
-        let mut streams: Vec<(String, egui::Color32)> = Vec::new();
+        let narrow = ui.available_width() < 860.0;
+        let mut streams: Vec<(String, String, egui::Color32)> = Vec::new();
         let mut host_dtx_sleeping = false;
 
         if let Some(ref host) = self.host_engine {
@@ -2971,88 +3076,134 @@ impl AudioShareApp {
             } else {
                 host_codec_display_name(mode_id, self.quality_profile).to_string()
             };
-            streams.push((
+            let full = format!(
+                "TX {} {} · {} · {} kbps · {} pps · Sent {} KB",
+                peers,
+                if peers == 1 { "peer" } else { "peers" },
+                codec_label,
+                self.live_kbps,
+                self.live_pps,
+                kb
+            );
+            let compact = if narrow {
+                let short_codec = if dtx {
+                    "0.6k".to_string()
+                } else if mode_id == 4 {
+                    format!("Opus {display_kbps}k")
+                } else if mode_id == 2 {
+                    format!("VBR {display_kbps}k")
+                } else {
+                    host_codec_display_name(mode_id, self.quality_profile).to_string()
+                };
                 format!(
-                    "TX {} {} · {} · {} kbps · {} pps · Sent {} KB",
-                    peers,
-                    if peers == 1 { "peer" } else { "peers" },
-                    codec_label,
-                    self.live_kbps,
-                    self.live_pps,
-                    kb
-                ),
-                p.sig_emerald,
-            ));
+                    "TX {peers}p · {short_codec} · {}k · {}pps · {kb}KB",
+                    self.live_kbps, self.live_pps
+                )
+            } else {
+                full.clone()
+            };
+            streams.push((compact, full, p.sig_emerald));
         }
         if let Some(ref client) = self.client_engine {
             let snap = client.telemetry.latency_snapshot(DESKTOP_OUTPUT_BUFFER_MS);
-            streams.push((
-                format!("RX ~{:.0} ms ({})", snap.estimated_one_way_ms(), snap.codec_name()),
-                p.sig_cyan,
-            ));
+            let full = format!(
+                "RX ~{:.0} ms ({})",
+                snap.estimated_one_way_ms(),
+                snap.codec_name()
+            );
+            let compact = if narrow {
+                format!("RX ~{:.0}ms", snap.estimated_one_way_ms())
+            } else {
+                full.clone()
+            };
+            streams.push((compact, full, p.sig_cyan));
         }
         if let Some(ref mic) = self.phone_mic_receiver {
             let pkts = mic.mic_packets_received.load(Ordering::Relaxed);
-            let lbl = match self.phone_rx_mode {
+            let full = match self.phone_rx_mode {
                 PhoneRxRoutingMode::VirtualMicForCalls => format!("Phone Mic · {pkts} pkts"),
                 PhoneRxRoutingMode::PlayOnPcSpeakers => format!("Phone → Spk · {pkts} pkts"),
             };
-            streams.push((lbl, p.sig_violet));
+            let compact = if narrow {
+                match self.phone_rx_mode {
+                    PhoneRxRoutingMode::VirtualMicForCalls => format!("Mic {pkts}p"),
+                    PhoneRxRoutingMode::PlayOnPcSpeakers => format!("Spk {pkts}p"),
+                }
+            } else {
+                full.clone()
+            };
+            streams.push((compact, full, p.sig_violet));
         }
 
-        ui.horizontal_centered(|ui| {
-            if streams.is_empty() {
-                ui.label(
-                    egui::RichText::new("IDLE · 0 Hz repaint")
-                        .size(10.5)
-                        .monospace()
-                        .color(p.ink_meta),
-                );
+        // Allocate the right-hand HUD toggle FIRST so it never clips at 760px,
+        // then budget the remaining width on the left for telemetry streams.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if narrow { 5.0 } else { 6.0 };
+            let hud_lbl = match (self.latency_debug, narrow) {
+                (true, true) => "HUD · ON",
+                (true, false) => "Latency HUD · ON",
+                (false, true) => "HUD · F12",
+                (false, false) => "Latency HUD · F12",
+            };
+            let hud_col = if self.latency_debug {
+                p.sig_cyan
             } else {
-                if host_dtx_sleeping {
-                    uw::status_pill(ui, "Smart DTX Sleep", p.ok_bg, p.ok_fg);
-                }
-                for (idx, (text, col)) in streams.iter().enumerate() {
-                    if idx > 0 {
-                        ui.label(egui::RichText::new("│").size(10.5).color(p.seam_strong));
-                    }
-                    ui.label(
-                        egui::RichText::new(text)
+                p.muted_text
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(hud_lbl)
                             .size(10.5)
                             .monospace()
-                            .strong()
-                            .color(*col),
-                    );
+                            .color(hud_col),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Toggle Latency HUD (F12)")
+                .clicked()
+            {
+                if self.latency_debug {
+                    self.latency_debug = false;
+                } else {
+                    self.open_exclusive_modal(ActiveModal::LatencyHud);
                 }
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hud_lbl = if self.latency_debug {
-                    "Latency HUD · ON"
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 6.0 };
+                if streams.is_empty() {
+                    ui.label(
+                        egui::RichText::new("IDLE · 0 Hz repaint")
+                            .size(10.5)
+                            .monospace()
+                            .color(p.ink_meta),
+                    );
                 } else {
-                    "Latency HUD · F12"
-                };
-                let hud_col = if self.latency_debug {
-                    p.sig_cyan
-                } else {
-                    p.muted_text
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new(hud_lbl)
+                    if host_dtx_sleeping {
+                        let dtx_lbl = if narrow { "DTX" } else { "Smart DTX Sleep" };
+                        uw::status_pill(ui, dtx_lbl, p.ok_bg, p.ok_fg);
+                    }
+                    let count = streams.len();
+                    let sep_reserve = (count.saturating_sub(1) as f32) * 16.0;
+                    let avail = (ui.available_width() - sep_reserve).max(60.0);
+                    let total_chars = ((avail / 6.3).floor() as usize).max(12);
+                    let per_stream_budget = (total_chars / count.max(1)).max(8);
+                    for (idx, (text, full, col)) in streams.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(egui::RichText::new("│").size(10.5).color(p.seam_strong));
+                        }
+                        let shown = uw::truncate_schematic_label(text, per_stream_budget);
+                        let resp = ui.label(
+                            egui::RichText::new(shown)
                                 .size(10.5)
                                 .monospace()
-                                .color(hud_col),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    if self.latency_debug {
-                        self.latency_debug = false;
-                    } else {
-                        self.open_exclusive_modal(ActiveModal::LatencyHud);
+                                .strong()
+                                .color(*col),
+                        );
+                        if narrow || text != full {
+                            resp.on_hover_text(full);
+                        }
                     }
                 }
             });
@@ -3415,7 +3566,8 @@ impl AudioShareApp {
                         "START BROADCAST",
                         "STOP BROADCAST",
                     ) {
-                        self.toggle_host();
+                        let ctx = ui.ctx().clone();
+                        self.toggle_host(Some(&ctx));
                     }
                 });
             });
@@ -3492,13 +3644,17 @@ impl AudioShareApp {
                 });
             });
             let mut vol_f = f32::from(self.host_master_volume);
-            if uw::machined_fader(ui, dark, &mut vol_f, 0.0..=100.0, 100.0, p.sig_emerald) {
+            let vol_resp =
+                uw::machined_fader(ui, dark, &mut vol_f, 0.0..=100.0, 100.0, p.sig_emerald);
+            if vol_resp.changed {
                 self.host_master_volume = vol_f.round().clamp(0.0, 100.0) as u8;
                 if let Some(ref host) = self.host_engine {
                     host.telemetry
                         .host_volume
                         .store(self.host_master_volume, Ordering::Relaxed);
                 }
+            }
+            if vol_resp.committed {
                 self.save_persistent_config();
             }
         });
@@ -3569,7 +3725,7 @@ impl AudioShareApp {
                 }
                 QualityProfile::StudioLossless | QualityProfile::StudioLossless24Bit => {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("PCM Bit Depth:")
                                 .size(11.5)
@@ -3739,13 +3895,17 @@ impl AudioShareApp {
                                 .color(p.sig_cyan),
                         );
                     });
-                    if uw::machined_fader(ui, dark, &mut trim_f, 0.0..=120.0, 25.0, p.sig_cyan) {
+                    let trim_resp =
+                        uw::machined_fader(ui, dark, &mut trim_f, 0.0..=120.0, 25.0, p.sig_cyan);
+                    if trim_resp.changed {
                         self.group_sync_trim_ms = trim_f.round().clamp(0.0, 120.0) as u16;
                         if let Some(ref host) = self.host_engine {
                             host.telemetry
                                 .manual_group_sync_trim_ms
                                 .store(self.group_sync_trim_ms, Ordering::Relaxed);
                         }
+                    }
+                    if trim_resp.committed {
                         self.save_persistent_config();
                     }
                 }
@@ -3805,79 +3965,128 @@ impl AudioShareApp {
                             .corner_radius(egui::CornerRadius::same(5))
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    // Link-health dot: green (<1% loss), amber (1-5%), red (>5%).
-                                    let (dot_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(10.0, 10.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let eff_loss = c.fec_rate_permille.max(
-                                        c.true_loss_permille
-                                            .saturating_add(c.late_drop_permille),
-                                    );
-                                    let health_col = if eff_loss < 10 {
-                                        egui::Color32::from_rgb(16, 185, 129)
-                                    } else if eff_loss < 50 {
-                                        egui::Color32::from_rgb(245, 158, 11)
-                                    } else {
-                                        egui::Color32::from_rgb(239, 68, 68)
-                                    };
-                                    ui.painter()
-                                        .circle_filled(dot_rect.center(), 4.0, health_col);
+                                let eff_loss = c.fec_rate_permille.max(
+                                    c.true_loss_permille
+                                        .saturating_add(c.late_drop_permille),
+                                );
+                                let health_col = if eff_loss < 10 {
+                                    egui::Color32::from_rgb(16, 185, 129)
+                                } else if eff_loss < 50 {
+                                    egui::Color32::from_rgb(245, 158, 11)
+                                } else {
+                                    egui::Color32::from_rgb(239, 68, 68)
+                                };
+                                let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
+                                let badge_bg = egui::Color32::from_rgba_unmultiplied(
+                                    p.sig_cyan.r(),
+                                    p.sig_cyan.g(),
+                                    p.sig_cyan.b(),
+                                    30,
+                                );
+                                let m_lbl = if c.muted { "M · MUTED" } else { "M" };
+                                let tight_strip = ui.available_width() < 360.0;
 
-                                    let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
-                                    uw::status_pill(
-                                        ui,
-                                        badge,
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            p.sig_cyan.r(),
-                                            p.sig_cyan.g(),
-                                            p.sig_cyan.b(),
-                                            30,
-                                        ),
-                                        p.sig_cyan,
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(c.addr.to_string())
-                                            .size(12.0)
-                                            .monospace()
-                                            .strong()
-                                            .color(p.ink_primary),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button(
-                                                    egui::RichText::new("×").color(p.danger),
-                                                )
-                                                .on_hover_text("Disconnect receiver")
-                                                .clicked()
-                                            {
-                                                kick_addr = Some(c.addr);
-                                            }
-                                            let m_lbl = if c.muted { "M · MUTED" } else { "M" };
-                                            if uw::pill_choice_colored(
-                                                ui,
-                                                dark,
-                                                c.muted,
-                                                m_lbl,
-                                                Some(p.sig_amber),
-                                            ) {
-                                                mute_toggle = Some((c.addr, !c.muted));
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Vol {}%",
-                                                    c.client_volume
-                                                ))
-                                                .size(10.5)
+                                if tight_strip {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(10.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter()
+                                            .circle_filled(dot_rect.center(), 4.0, health_col);
+                                        uw::status_pill(ui, badge, badge_bg, p.sig_cyan);
+                                        ui.label(
+                                            egui::RichText::new(c.addr.to_string())
+                                                .size(11.5)
                                                 .monospace()
-                                                .color(p.muted_text),
-                                            );
-                                        },
-                                    );
-                                });
+                                                .strong()
+                                                .color(p.ink_primary),
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Vol {}%",
+                                                c.client_volume
+                                            ))
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(p.muted_text),
+                                        );
+                                        if uw::pill_choice_colored(
+                                            ui,
+                                            dark,
+                                            c.muted,
+                                            m_lbl,
+                                            Some(p.sig_amber),
+                                        ) {
+                                            mute_toggle = Some((c.addr, !c.muted));
+                                        }
+                                        if ui
+                                            .small_button(
+                                                egui::RichText::new("×").color(p.danger),
+                                            )
+                                            .on_hover_text("Disconnect receiver")
+                                            .clicked()
+                                        {
+                                            kick_addr = Some(c.addr);
+                                        }
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        // Link-health dot: green (<1% loss), amber (1-5%), red (>5%).
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(10.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter()
+                                            .circle_filled(dot_rect.center(), 4.0, health_col);
+                                        uw::status_pill(ui, badge, badge_bg, p.sig_cyan);
+                                        ui.label(
+                                            egui::RichText::new(c.addr.to_string())
+                                                .size(12.0)
+                                                .monospace()
+                                                .strong()
+                                                .color(p.ink_primary),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new("×").color(p.danger),
+                                                    )
+                                                    .on_hover_text("Disconnect receiver")
+                                                    .clicked()
+                                                {
+                                                    kick_addr = Some(c.addr);
+                                                }
+                                                if uw::pill_choice_colored(
+                                                    ui,
+                                                    dark,
+                                                    c.muted,
+                                                    m_lbl,
+                                                    Some(p.sig_amber),
+                                                ) {
+                                                    mute_toggle = Some((c.addr, !c.muted));
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Vol {}%",
+                                                        c.client_volume
+                                                    ))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(p.muted_text),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
                                 ui.add_space(3.0);
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -4359,7 +4568,7 @@ impl AudioShareApp {
             });
 
             ui.add_space(6.0);
-            let eq_changed = uw::draw_parametric_eq(
+            let eq_resp = uw::draw_parametric_eq(
                 ui,
                 dark,
                 &mut self.eq_bass_db,
@@ -4369,15 +4578,18 @@ impl AudioShareApp {
                 self.dsp_bypass,
                 &mut self.eq_drag_band,
             );
-            if eq_changed {
+            if eq_resp.changed {
                 if let Some(ref c) = self.client_engine {
                     self.sync_client_dsp_atomics(c);
                 }
+            }
+            if eq_resp.committed {
                 self.save_persistent_config();
             }
 
             ui.add_space(6.0);
             let mut dsp_changed = false;
+            let mut dsp_committed = false;
             // 5 Sound Profile presets (100% parity with v1.1 Studio DSP)
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -4401,21 +4613,22 @@ impl AudioShareApp {
                         self.eq_presence_db = pr;
                         self.eq_treble_db = t;
                         dsp_changed = true;
+                        dsp_committed = true;
                     }
                 }
             });
 
             ui.add_space(6.0);
-            if uw::studio_fader_row(
+            let preamp_resp = uw::studio_fader_row(
                 ui,
                 dark,
                 "Pre-Amp Gain",
                 "True-Peak Limited",
                 &mut self.preamp_gain_db,
                 -12.0..=24.0,
-            ) {
-                dsp_changed = true;
-            }
+            );
+            dsp_changed |= preamp_resp.changed;
+            dsp_committed |= preamp_resp.committed;
             if self.preamp_gain_db > 6.0 {
                 uw::status_pill(
                     ui,
@@ -4425,36 +4638,36 @@ impl AudioShareApp {
                 );
                 ui.add_space(4.0);
             }
-            if uw::studio_fader_row(
+            let bass_resp = uw::studio_fader_row(
                 ui,
                 dark,
                 "Sub-Bass",
                 "90 Hz",
                 &mut self.eq_bass_db,
                 -12.0..=12.0,
-            ) {
-                dsp_changed = true;
-            }
-            if uw::studio_fader_row(
+            );
+            dsp_changed |= bass_resp.changed;
+            dsp_committed |= bass_resp.committed;
+            let pres_resp = uw::studio_fader_row(
                 ui,
                 dark,
                 "Vocal Presence",
                 "2.5 kHz",
                 &mut self.eq_presence_db,
                 -12.0..=12.0,
-            ) {
-                dsp_changed = true;
-            }
-            if uw::studio_fader_row(
+            );
+            dsp_changed |= pres_resp.changed;
+            dsp_committed |= pres_resp.committed;
+            let treb_resp = uw::studio_fader_row(
                 ui,
                 dark,
                 "Treble Air",
                 "10 kHz",
                 &mut self.eq_treble_db,
                 -12.0..=12.0,
-            ) {
-                dsp_changed = true;
-            }
+            );
+            dsp_changed |= treb_resp.changed;
+            dsp_committed |= treb_resp.committed;
             if uw::setting_switch_row(
                 ui,
                 dark,
@@ -4463,6 +4676,7 @@ impl AudioShareApp {
                 &mut self.binaural_crossfeed,
             ) {
                 dsp_changed = true;
+                dsp_committed = true;
             }
             if uw::setting_switch_row(
                 ui,
@@ -4472,6 +4686,7 @@ impl AudioShareApp {
                 &mut self.night_mode_drc,
             ) {
                 dsp_changed = true;
+                dsp_committed = true;
             }
             if uw::setting_switch_row(
                 ui,
@@ -4481,11 +4696,14 @@ impl AudioShareApp {
                 &mut self.gaming_hard_lock,
             ) {
                 dsp_changed = true;
+                dsp_committed = true;
             }
             if dsp_changed {
                 if let Some(ref c) = self.client_engine {
                     self.sync_client_dsp_atomics(c);
                 }
+            }
+            if dsp_committed {
                 self.save_persistent_config();
             }
         });
@@ -4692,7 +4910,7 @@ impl AudioShareApp {
         // Windows VB-Cable missing CTA to switch to Phone -> Speakers
         #[cfg(target_os = "windows")]
         if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls
-            && self.phone_rx_status.starts_with("Error:")
+            && is_vbcable_missing_or_open_error(&self.phone_rx_status)
         {
             egui::Frame::new()
                 .fill(p.warn_bg)
@@ -5044,15 +5262,18 @@ impl AudioShareApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("SSID:").size(11.5).color(p.muted_text));
-                ui.add_sized(
+                let ssid_resp = ui.add_sized(
                     [150.0, 24.0],
                     egui::TextEdit::singleline(&mut self.hotspot_ssid),
                 );
                 ui.label(egui::RichText::new("Pass:").size(11.5).color(p.muted_text));
-                ui.add_sized(
+                let pass_resp = ui.add_sized(
                     [130.0, 24.0],
                     egui::TextEdit::singleline(&mut self.hotspot_pass),
                 );
+                if ssid_resp.changed() || pass_resp.changed() {
+                    self.save_persistent_config();
+                }
             });
             ui.add_space(4.0);
             ui.label(
@@ -6751,41 +6972,127 @@ pairing_pin=482910
 
     #[test]
     fn test_plan_virtual_speaker_toggle_rules() {
-        // Enabling while hosting reacquires os_guard with virtual speaker enabled, never restores Linux apps.
+        // Enabling while hosting updates os_guard in place with virtual speaker enabled, never restores Linux apps.
         assert_eq!(
             plan_virtual_speaker_toggle(true, true, true, true),
             VirtualSpeakerToggleAction {
                 restore_linux_apps: false,
-                reacquire_os_guard: true,
+                update_os_guard_in_place: true,
                 guard_virtual_speaker: true,
             }
         );
-        // Disabling while hosting on Linux with isolated app restores Linux apps AND reacquires guard(false).
+        // Disabling while hosting on Linux with isolated app restores Linux apps AND updates guard(false) in place.
         assert_eq!(
             plan_virtual_speaker_toggle(true, false, true, true),
             VirtualSpeakerToggleAction {
                 restore_linux_apps: true,
-                reacquire_os_guard: true,
+                update_os_guard_in_place: true,
                 guard_virtual_speaker: false,
             }
         );
-        // Disabling on Windows does not trigger Linux app restore, but still swaps live guard(false).
+        // Disabling on Windows does not trigger Linux app restore, and updates live guard(false) in place without dropping WLAN handle.
         assert_eq!(
             plan_virtual_speaker_toggle(false, false, true, true),
             VirtualSpeakerToggleAction {
                 restore_linux_apps: false,
-                reacquire_os_guard: true,
+                update_os_guard_in_place: true,
                 guard_virtual_speaker: false,
             }
         );
-        // Toggling while idle (not hosting) does not acquire an os_guard.
+        // Toggling while idle (not hosting) does not touch os_guard.
         assert_eq!(
             plan_virtual_speaker_toggle(true, true, false, false),
             VirtualSpeakerToggleAction {
                 restore_linux_apps: false,
-                reacquire_os_guard: false,
+                update_os_guard_in_place: false,
                 guard_virtual_speaker: true,
             }
         );
+    }
+
+    #[test]
+    fn test_gate_global_shortcuts_respects_keyboard_focus_and_quit_modal() {
+        let all = GlobalShortcuts {
+            esc: true,
+            ctrl_1: true,
+            ctrl_2: true,
+            ctrl_3: true,
+            ctrl_4: true,
+            ctrl_m: true,
+            ctrl_comma: true,
+            toggle_hud: true,
+        };
+
+        // Normal state: all shortcuts pass through.
+        assert_eq!(gate_global_shortcuts(all, false, false), all);
+
+        // Text input focused: every shortcut (including Esc) is suppressed.
+        assert_eq!(
+            gate_global_shortcuts(all, true, false),
+            GlobalShortcuts::default()
+        );
+        assert_eq!(
+            gate_global_shortcuts(all, true, true),
+            GlobalShortcuts::default()
+        );
+
+        // Quit confirmation modal open (without text focus): only Esc passes through.
+        assert_eq!(
+            gate_global_shortcuts(all, false, true),
+            GlobalShortcuts {
+                esc: true,
+                ..GlobalShortcuts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_is_vbcable_missing_or_open_error_gating() {
+        assert!(is_vbcable_missing_or_open_error(
+            "Error: VB-Cable output device not found. Install VB-Audio Virtual Cable for Virtual Mic mode, or switch to 'Play on PC Speakers'."
+        ));
+        assert!(is_vbcable_missing_or_open_error(
+            "Error: VB-Cable not found — kept 'Play on PC Speakers' active."
+        ));
+        assert!(is_vbcable_missing_or_open_error(
+            "Error: Failed to open output device 'CABLE Input (VB-Audio Virtual Cable)': Device in use"
+        ));
+        assert!(is_vbcable_missing_or_open_error(
+            "Error: Timed out opening output device 'Speakers (VB-Audio Virtual Cable)'"
+        ));
+
+        // Generic errors (PIN, UDP port, network) and non-errors must NOT trigger VB-Cable CTA.
+        assert!(!is_vbcable_missing_or_open_error(
+            "Error: PIN mismatch — authentication failed"
+        ));
+        assert!(!is_vbcable_missing_or_open_error(
+            "Error: Failed to bind UDP port 65532: Address already in use"
+        ));
+        assert!(!is_vbcable_missing_or_open_error(
+            "Error: Network timeout waiting for phone"
+        ));
+        assert!(!is_vbcable_missing_or_open_error(
+            "Listening (UDP/USB 65532) -> CABLE Input (VB-Audio Virtual Cable)"
+        ));
+    }
+
+    #[test]
+    fn test_firewall_probe_in_flight_lifecycle() {
+        let mut app = AudioShareApp::test_instance();
+        assert!(!app.firewall_probe_in_flight);
+        assert!(!app.has_bg_task_in_flight());
+
+        app.firewall_probe_in_flight = true;
+        assert!(app.has_bg_task_in_flight());
+
+        assert!(!app.apply_bg_task_result(BgTaskResult::FirewallProbe {
+            firewall_ok: false,
+        }));
+        assert!(!app.firewall_probe_in_flight);
+        assert!(!app.has_bg_task_in_flight());
+
+        app.firewall_probe_in_flight = true;
+        app.shutdown_resources();
+        assert!(!app.firewall_probe_in_flight);
     }
 }

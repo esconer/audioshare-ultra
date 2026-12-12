@@ -1290,11 +1290,22 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-/// Normalize a Windows executable path for firewall rule matching by stripping
-/// any verbatim `\\?\` prefix and surrounding whitespace.
+/// Normalize a Windows executable path for firewall rule matching by mapping
+/// verbatim UNC prefixes (`\\?\UNC\` / `\\?\unc\`) to `\\`, stripping any
+/// remaining `\\?\` prefix, normalizing `/` to `\`, and trimming whitespace.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn normalize_windows_exe_path(raw: &str) -> String {
-    raw.trim().trim_start_matches(r"\\?\").to_string()
+    let normalized = raw.trim().replace('/', r"\");
+    if normalized
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &normalized[8..])
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
 }
 
 /// Escape a string for safe embedding inside a PowerShell single-quoted literal.
@@ -1304,7 +1315,8 @@ fn escape_powershell_single_quoted(s: &str) -> String {
 }
 
 /// Build the PowerShell probe script that verifies:
-/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled, AND
+/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled and covers
+///    `Any` or `Public` profiles (not `Private`-only), AND
 /// 2. No enabled inbound `Block` rule exists for the current executable
 ///    (Windows Firewall always evaluates explicit per-executable Block rules
 ///    before port Allow rules — e.g. when `audioshare-gui.exe` was dismissed
@@ -1314,7 +1326,7 @@ fn build_windows_firewall_probe_script(exe_path: &str) -> String {
     let norm = normalize_windows_exe_path(exe_path);
     let mut script = String::from(
         "$udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' } | \
+         Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') } | \
          Select-Object -First 1)\n\
          $exeBlocked = $false\n",
     );
@@ -1323,7 +1335,7 @@ fn build_windows_firewall_probe_script(exe_path: &str) -> String {
         script.push_str(&format!(
             "$exe = '{escaped}'\n\
              $exeBlocked = [bool](Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Program -and ($_.Program -ieq $exe) }} | \
+             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
              Get-NetFirewallRule -ErrorAction SilentlyContinue | \
              Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Block' }} | \
              Select-Object -First 1)\n"
@@ -1351,7 +1363,7 @@ fn build_windows_firewall_open_script(exe_path: &str) -> String {
         script.push_str(&format!(
             "$exe = '{escaped}'\n\
              Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Program -and ($_.Program -ieq $exe) }} | \
+             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
              Get-NetFirewallRule -ErrorAction SilentlyContinue | \
              Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block' }} | \
              Remove-NetFirewallRule -ErrorAction SilentlyContinue\n\
@@ -1426,14 +1438,22 @@ pub fn is_windows_firewall_configured() -> bool {
     }
 }
 
-/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender Firewall
-pub fn open_os_firewall_ports() -> String {
+/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
+/// Firewall and returns `(status_message, firewall_configured)` so callers can
+/// reuse the post-UAC verification result without running PowerShell twice.
+pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
         let cmd = "ufw allow 65530:65532/udp || (firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent)";
         match Command::new("pkexec").args(["sh", "-c", cmd]).status() {
-            Ok(s) if s.success() => "Firewall ports 65530-65532/UDP opened successfully!".into(),
-            _ => "Firewall rule skipped or no active firewall detected.".into(),
+            Ok(s) if s.success() => (
+                "Firewall ports 65530-65532/UDP opened successfully!".into(),
+                true,
+            ),
+            _ => (
+                "Firewall rule skipped or no active firewall detected.".into(),
+                true,
+            ),
         }
     }
     #[cfg(target_os = "windows")]
@@ -1458,16 +1478,29 @@ pub fn open_os_firewall_ports() -> String {
                 ),
             ])
             .status();
-        if elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured() {
-            "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into()
+        let configured =
+            elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured();
+        if configured {
+            (
+                "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
+                true,
+            )
         } else {
-            "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into()
+            (
+                "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
+                false,
+            )
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        "Unsupported OS".into()
+        ("Unsupported OS".into(), true)
     }
+}
+
+/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender Firewall
+pub fn open_os_firewall_ports() -> String {
+    open_os_firewall_ports_with_status().0
 }
 
 /// Configures or removes OS Boot Auto-Start (Solves Issue #170 on Linux XDG & Windows Registry)
@@ -2095,6 +2128,110 @@ impl VirtualSpeakerAndRadioGuard {
         }
         self.active = false;
     }
+
+    /// Enable or disable the virtual speaker endpoint in place without
+    /// dropping the guard or reopening the Windows `WlanOpenHandle` mid-stream.
+    pub fn set_virtual_speaker_enabled(&mut self, enable: bool) {
+        if enable {
+            if self.enabled {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if self.prev_default_sink.is_none() {
+                    self.prev_default_sink =
+                        pactl_get_default("sink").filter(|s| s != "AudioShare_Ultra");
+                }
+                if self.prev_default_source.is_none() {
+                    self.prev_default_source =
+                        pactl_get_default("source").filter(|s| s != "AudioShare_Ultra.monitor");
+                }
+                let sink_ready = if pactl_sink_exists("AudioShare_Ultra") {
+                    if self.pactl_module_id.is_none() {
+                        self.pactl_module_id = crate::app_routing::take_created_sink_module_id();
+                    }
+                    true
+                } else {
+                    if let Ok(output) = pactl_command()
+                        .args([
+                            "load-module",
+                            "module-null-sink",
+                            "sink_name=AudioShare_Ultra",
+                            "sink_properties=device.description=AudioShare_Wireless_Speaker",
+                        ])
+                        .output()
+                    {
+                        if output.status.success() {
+                            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                            if !id.is_empty() {
+                                self.pactl_module_id = Some(id);
+                            }
+                        }
+                    }
+                    self.pactl_module_id.is_some()
+                };
+                self.enabled = sink_ready;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let virtual_sink_id =
+                    crate::app_routing::windows_endpoint_switch::find_virtual_playback_id();
+                let prev_default_sink_id = if virtual_sink_id.is_some() {
+                    crate::app_routing::windows_endpoint_switch::default_playback_id()
+                        .filter(|id| Some(id) != virtual_sink_id.as_ref())
+                } else {
+                    None
+                };
+                self.enabled = virtual_sink_id.is_some();
+                self.virtual_sink_id = virtual_sink_id;
+                self.prev_default_sink_id = prev_default_sink_id;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                self.enabled = false;
+            }
+        } else {
+            let detached = self.disable_virtual_speaker_deferred_unload();
+            Self::unload_detached_virtual_speaker_module(detached);
+        }
+    }
+
+    /// Deactivate virtual speaker routing in place and detach any owned Linux
+    /// `AudioShare_Ultra` null-sink module ID so the caller can unload it AFTER
+    /// asynchronous per-app restoration finishes (preventing a UI-thread race
+    /// that tears down `AudioShare_Ultra` while apps are being moved back).
+    ///
+    /// On Windows, this deactivates virtual speaker in place while keeping
+    /// `wlan_streaming_guard` open, and always returns `None`.
+    pub fn disable_virtual_speaker_deferred_unload(&mut self) -> Option<String> {
+        self.deactivate();
+        self.enabled = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.pactl_module_id.take()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.virtual_sink_id = None;
+            self.prev_default_sink_id = None;
+            None
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    /// Unload a detached Linux `module-null-sink` ID previously returned by
+    /// [`Self::disable_virtual_speaker_deferred_unload`]. No-op on non-Linux.
+    pub fn unload_detached_virtual_speaker_module(module_id: Option<String>) {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = module_id {
+            let _ = pactl_command().args(["unload-module", &id]).output();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = module_id;
+    }
 }
 
 impl Drop for VirtualSpeakerAndRadioGuard {
@@ -2394,8 +2531,32 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_windows_exe_path_handles_unc_verbatim_and_slashes() {
+        assert_eq!(
+            normalize_windows_exe_path(r"\\?\UNC\server\share\app.exe"),
+            r"\\server\share\app.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"  \\?\unc\filesrv\builds/audioshare-gui.exe  "),
+            r"\\filesrv\builds\audioshare-gui.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"\\?\C:\dir/app.exe"),
+            r"C:\dir\app.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"C:/Program Files/AudioShare/audioshare-gui.exe"),
+            r"C:\Program Files\AudioShare\audioshare-gui.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"  \\server\share\app.exe "),
+            r"\\server\share\app.exe"
+        );
+    }
+
+    #[test]
     fn test_windows_firewall_scripts_handle_per_exe_block_rules_and_quoting() {
-        let exe = r"\\?\C:\Users\O'Brien\AudioShare\audioshare-gui.exe";
+        let exe = r"\\?\C:\Users\O'Brien\AudioShare/audioshare-gui.exe";
         assert_eq!(
             normalize_windows_exe_path(exe),
             r"C:\Users\O'Brien\AudioShare\audioshare-gui.exe"
@@ -2405,11 +2566,16 @@ mod tests {
         assert!(probe.contains("AudioShare_Ultra_UDP"));
         assert!(probe.contains("O''Brien"));
         assert!(!probe.contains(r"\\?\"));
+        assert!(probe.contains("$_.Profile.ToString() -match 'Any|Public'"));
+        assert!(probe.contains("-not [string]::IsNullOrEmpty($_.Program)"));
+        assert!(probe.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
         assert!(probe.contains("$_.Action.ToString() -eq 'Block'"));
         assert!(probe.contains("if ($udpOk -and -not $exeBlocked) { 'OK' }"));
 
         let open = build_windows_firewall_open_script(exe);
         assert!(open.contains("O''Brien"));
+        assert!(open.contains("-not [string]::IsNullOrEmpty($_.Program)"));
+        assert!(open.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
         assert!(open.contains("Remove-NetFirewallRule"));
         assert!(open.contains("$_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block'"));
         assert!(open.contains("AudioShare_Ultra_App"));

@@ -1091,6 +1091,15 @@ fn quantize_fader_fine(t: f32, min: f32, max: f32, fine: bool) -> f32 {
 // Machined Console Fader (Rectangular Cap, Active/Bipolar Fill, 0 dB Detent)
 // ---------------------------------------------------------------------------
 
+/// Interaction state returned by console faders and the parametric EQ so callers
+/// can push live audio atomics immediately on `changed` while persisting config
+/// to disk only on `committed` (drag release or discrete click/double-click).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FaderResponse {
+    pub changed: bool,
+    pub committed: bool,
+}
+
 /// Machined horizontal console fader (`egui::Painter`).
 /// Double-click resets to `default_val`; Shift+drag enables `0.1` fine trim.
 pub fn machined_fader(
@@ -1100,7 +1109,7 @@ pub fn machined_fader(
     range: RangeInclusive<f32>,
     default_val: f32,
     accent: egui::Color32,
-) -> bool {
+) -> FaderResponse {
     let p = Palette::for_mode(dark_mode);
     let mut changed = false;
     let min = *range.start();
@@ -1198,7 +1207,8 @@ pub fn machined_fader(
         egui::Stroke::new(1.5, p.fader_cap_line),
     );
 
-    changed
+    let committed = resp.drag_stopped() || (changed && !resp.dragged());
+    FaderResponse { changed, committed }
 }
 
 pub fn studio_fader_row(
@@ -1208,9 +1218,10 @@ pub fn studio_fader_row(
     freq_badge: &str,
     value: &mut f32,
     range: RangeInclusive<f32>,
-) -> bool {
+) -> FaderResponse {
     let p = Palette::for_mode(dark_mode);
     let mut changed = false;
+    let mut committed = false;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
@@ -1250,13 +1261,16 @@ pub fn studio_fader_row(
                 {
                     *value = 0.0;
                     changed = true;
+                    committed = true;
                 }
             });
         });
-        changed |= machined_fader(ui, dark_mode, value, range, 0.0, p.sig_cyan);
+        let fader = machined_fader(ui, dark_mode, value, range, 0.0, p.sig_cyan);
+        changed |= fader.changed;
+        committed |= fader.committed;
     });
     ui.add_space(2.0);
-    changed
+    FaderResponse { changed, committed }
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,9 +1429,10 @@ pub fn draw_parametric_eq(
     preamp_db: f32,
     bypass: bool,
     active_drag_band: &mut Option<usize>,
-) -> bool {
+) -> FaderResponse {
     let p = Palette::for_mode(dark_mode);
     let mut changed = false;
+    let mut committed = false;
     let width = ui.available_width().max(240.0);
     let height = 152.0_f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
@@ -1464,6 +1479,7 @@ pub fn draw_parametric_eq(
                 }
             }
         }
+        let was_dragging_band = active_drag_band.is_some();
         if (resp.drag_stopped() || !resp.dragged()) && !resp.is_pointer_button_down_on() {
             *active_drag_band = None;
         }
@@ -1472,8 +1488,12 @@ pub fn draw_parametric_eq(
                 if let Some(idx) = eq_hit_test(pos, node_positions, EQ_HIT_RADIUS_PT) {
                     bands[idx] = 0.0;
                     changed = true;
+                    committed = true;
                 }
             }
+        }
+        if (was_dragging_band && resp.drag_stopped()) || (changed && !resp.dragged()) {
+            committed = true;
         }
     } else {
         *active_drag_band = None;
@@ -1658,7 +1678,7 @@ pub fn draw_parametric_eq(
         }
     }
 
-    changed
+    FaderResponse { changed, committed }
 }
 
 // ---------------------------------------------------------------------------
