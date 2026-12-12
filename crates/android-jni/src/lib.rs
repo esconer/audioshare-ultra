@@ -87,12 +87,34 @@ pub struct PartyHostTelemetry {
     pub rt_thread_tid: AtomicI32,
 }
 
+/// Maximum incoming Party control/feedback UDP packets drained per socket per tick.
+const MAX_PARTY_CTRL_PACKETS_PER_TICK: usize = 64;
+
+/// Peak amplitude threshold corresponding to `max_abs > 3` on 16-bit PCM
+/// (`3.5 / 32768.0`), allowing DTX silence detection without running the
+/// noise-shaped i16 quantizer on Opus or silent frames.
+const PARTY_SILENCE_PEAK_THRESHOLD: f32 = 3.5 / 32768.0;
+
 pub struct PhoneMicTransmitter {
     running: Arc<AtomicBool>,
     pub mic_input_ring: Arc<BurstDecouplerRing>,
     pub party_telemetry: Arc<PartyHostTelemetry>,
+    tx_wake_threshold_samples: Arc<AtomicUsize>,
     _party_beacon: Option<DiscoveryBeacon>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PhoneMicTransmitter {
+    #[inline]
+    pub fn unpark_tx_if_ready(&self) {
+        if self.mic_input_ring.available_samples()
+            >= self.tx_wake_threshold_samples.load(Ordering::Relaxed)
+        {
+            if let Some(ref h) = self.handle {
+                h.thread().unpark();
+            }
+        }
+    }
 }
 
 /// Anti-burst gaps for the phone-mic transmitter, mirroring the host capture
@@ -555,6 +577,73 @@ fn expire_party_peers(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drain_party_ctrl_socket(
+    socket: &UdpSocket,
+    ctrl_buf: &mut [u8; 64],
+    local_ips: &[IpAddr],
+    session_key: &Option<ZeroizingSessionKey>,
+    peers: &mut HashMap<SocketAddr, PartyPeerState>,
+    static_targets: &[SocketAddr],
+    party_telem: &PartyHostTelemetry,
+) -> bool {
+    let mut peers_changed = false;
+    let mut processed = 0usize;
+    while processed < MAX_PARTY_CTRL_PACKETS_PER_TICK {
+        let Ok((len, src_addr)) = socket.recv_from(ctrl_buf) else {
+            break;
+        };
+        processed += 1;
+        // A phone that receives its own beacon/feedback must never register
+        // itself as a listener.
+        if local_ips.contains(&src_addr.ip()) || src_addr.ip().is_loopback() {
+            continue;
+        }
+        if len >= 8 && &ctrl_buf[..8] == b"ASULTRA1" {
+            // A bare HELLO carries no PIN/MAC. With a PIN active, only
+            // authenticated feedback may add a peer; configured static targets
+            // still work.
+            if session_key.is_some() {
+                continue;
+            }
+            let was_new = !peers.contains_key(&src_addr);
+            register_party_peer(peers, src_addr, static_targets, Instant::now());
+            if was_new && peers.contains_key(&src_addr) {
+                peers_changed = true;
+            }
+        } else if len >= 8 && &ctrl_buf[..8] == CONTROL_FEEDBACK_MAGIC {
+            if let Some(fb) =
+                ClientFeedbackPacket::decode_verified(&ctrl_buf[..len], session_key.as_deref())
+            {
+                let was_new = !peers.contains_key(&src_addr);
+                // Align the fixed downstream delay (A2DP or measured DAC),
+                // never the adaptive network jitter buffer.
+                let accepted = update_party_peer_feedback(
+                    peers,
+                    src_addr,
+                    fb.bluetooth_delay_ms.max(fb.hardware_delay_ms),
+                    fb.fec_rate_permille,
+                    fb.feedback_seq,
+                    session_key.is_some(),
+                    static_targets,
+                    Instant::now(),
+                );
+                if accepted {
+                    if was_new {
+                        peers_changed = true;
+                    }
+                    if (10..=12).contains(&fb.requested_mode) {
+                        party_telem
+                            .pending_remote_media_cmd
+                            .store(fb.requested_mode, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    peers_changed
+}
+
 fn party_dtx_active(packet_is_silent: bool, silent_subframes: u32) -> bool {
     packet_is_silent && silent_subframes > PARTY_DTX_SILENT_SUBFRAMES
 }
@@ -835,9 +924,11 @@ impl PhoneMicTransmitter {
             )
         });
 
+        let tx_wake_threshold_samples = Arc::new(AtomicUsize::new(SUBFRAME_STEREO_SAMPLES));
         let run_clone = Arc::clone(&running);
         let ring_clone = Arc::clone(&mic_input_ring);
         let party_telem_clone = Arc::clone(&party_telemetry);
+        let wake_threshold_clone = Arc::clone(&tx_wake_threshold_samples);
         let mut local_ips: Vec<IpAddr> = list_valid_host_interfaces()
             .into_iter()
             .map(|iface| iface.ip)
@@ -851,9 +942,30 @@ impl PhoneMicTransmitter {
                 unsafe {
                     party_telem_clone.rt_thread_tid.store(libc::gettid(), Ordering::Relaxed);
                 }
+                // Keep 2.5 ms (400 pps) single-subframe mic pacing only on USB;
+                // bundle 5.0 ms (200 pps) over Wi-Fi to avoid 802.11 TX saturation.
+                // A Wi-Fi target at 400 pps burns airtime and starves the
+                // client's receive path, so default to 200 pps unless every
+                // configured endpoint is a known USB/RNDIS/ADB-loopback subnet.
+                let all_targets_usb = !static_targets.is_empty()
+                    && static_targets
+                        .iter()
+                        .all(|addr| audioshare_host_engine::is_usb_subnet_ip(addr.ip()));
+                // USB hardware mic keeps the 2.5 ms (1 subframe) cadence;
+                // Wi-Fi hardware mic and Party mode start at 5 ms (2 subframes)
+                // and Party may grow to 10 ms dynamically below.
+                let hw_mic_subframes: usize = if use_hardware_mic && all_targets_usb {
+                    1
+                } else {
+                    2
+                };
                 #[cfg(target_os = "android")]
                 let mut mic_input_stream = if use_hardware_mic {
-                    AAudioInputGuard::open_low_latency_mic(Arc::clone(&ring_clone))
+                    AAudioInputGuard::open_low_latency_mic_with_wake(
+                        Arc::clone(&ring_clone),
+                        Some(std::thread::current()),
+                        SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
+                    )
                 } else {
                     None
                 };
@@ -897,7 +1009,17 @@ impl PhoneMicTransmitter {
                 let mut prev_f32_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 let mut has_prev_subframe = false;
                 let mut ctrl_buf = [0u8; 64];
+                // Hoist large per-packet scratch buffers out of the RT TX loop
+                // so each tick avoids re-zeroing ~12 KiB on the stack.
+                let mut primary_bundle = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES * 4 + 8];
+                let mut f32_frames = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+                let mut pcm_frames = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
+                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut peers = initial_peers;
+                let mut listener_ips = unique_peer_ip_count(&peers);
                 // Per-peer authenticated feedback history lives in
                 // `PartyPeerState::feedback_replay` so a feedback update
                 // cannot reset the anti-replay watermark.
@@ -905,23 +1027,6 @@ impl PhoneMicTransmitter {
                 let mut last_iface_refresh = Instant::now();
                 let mut last_salt_rotation = Instant::now();
                 let mut silent_subframes: u32 = 0;
-                // Keep 2.5 ms (400 pps) single-subframe mic pacing only on USB;
-                // bundle 5.0 ms (200 pps) over Wi-Fi to avoid 802.11 TX saturation.
-                // A Wi-Fi target at 400 pps burns airtime and starves the
-                // client's receive path, so default to 200 pps unless every
-                // configured endpoint is a known USB/RNDIS/ADB-loopback subnet.
-                let all_targets_usb = !static_targets.is_empty()
-                    && static_targets
-                        .iter()
-                        .all(|addr| audioshare_host_engine::is_usb_subnet_ip(addr.ip()));
-                // USB hardware mic keeps the 2.5 ms (1 subframe) cadence;
-                // Wi-Fi hardware mic and Party mode start at 5 ms (2 subframes)
-                // and Party may grow to 10 ms dynamically below.
-                let hw_mic_subframes: usize = if use_hardware_mic && all_targets_usb {
-                    1
-                } else {
-                    2
-                };
                 let mut last_tx: Option<Instant> = None;
                 let mut last_vu_update = Instant::now();
                 let mut last_party_dtx_heartbeat = Instant::now();
@@ -931,6 +1036,7 @@ impl PhoneMicTransmitter {
                 {
                     UdpSocket::bind("[::]:0").ok().inspect(|s| {
                         let _ = s.set_nonblocking(true);
+                        let _ = configure_realtime_udp_socket(s);
                     })
                 } else {
                     None
@@ -959,63 +1065,39 @@ impl PhoneMicTransmitter {
                         if disconnected || retry_due {
                             last_mic_open_attempt = Instant::now();
                             drop(mic_input_stream.take());
-                            mic_input_stream =
-                                AAudioInputGuard::open_low_latency_mic(Arc::clone(&ring_clone));
+                            mic_input_stream = AAudioInputGuard::open_low_latency_mic_with_wake(
+                                Arc::clone(&ring_clone),
+                                Some(std::thread::current()),
+                                SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
+                            );
                         }
                     }
 
                     if !use_hardware_mic {
                         // Party Mode only: accept incoming HELLO and
-                        // ClientFeedbackPacket from peer phones for
-                        // Multi-Phone Group Sync. In hardware-mic mode this
-                        // socket is ephemeral and port 65530 belongs to
-                        // ClientEngine, so there is nothing to listen for.
-                        while let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) {
-                            // A phone that receives its own beacon/feedback
-                            // must never register itself as a listener.
-                            if local_ips.contains(&src_addr.ip()) || src_addr.ip().is_loopback() {
-                                continue;
-                            }
-                            if len >= 8 && &ctrl_buf[..8] == b"ASULTRA1" {
-                                // A bare HELLO carries no PIN/MAC. With a PIN
-                                // active, only authenticated feedback may add a
-                                // peer; configured static targets still work.
-                                if session_key.is_some() {
-                                    continue;
-                                }
-                                register_party_peer(
-                                    &mut peers,
-                                    src_addr,
-                                    &static_targets,
-                                    Instant::now(),
-                                );
-                            } else if len >= 8 && &ctrl_buf[..8] == CONTROL_FEEDBACK_MAGIC {
-                                if let Some(fb) = ClientFeedbackPacket::decode_verified(
-                                    &ctrl_buf[..len],
-                                    session_key.as_deref(),
-                                ) {
-                                    // Align the fixed downstream delay (A2DP or
-                                    // measured DAC), never the adaptive network
-                                    // jitter buffer. `update_party_peer_feedback`
-                                    // runs the replay gate and advances the
-                                    // per-peer window in one atomic step.
-                                    let accepted = update_party_peer_feedback(
-                                        &mut peers,
-                                        src_addr,
-                                        fb.bluetooth_delay_ms.max(fb.hardware_delay_ms),
-                                        fb.fec_rate_permille,
-                                        fb.feedback_seq,
-                                        session_key.is_some(),
-                                        &static_targets,
-                                        Instant::now(),
-                                    );
-                                    if accepted && (10..=12).contains(&fb.requested_mode) {
-                                        party_telem_clone
-                                            .pending_remote_media_cmd
-                                            .store(fb.requested_mode, Ordering::Relaxed);
-                                    }
-                                }
-                            }
+                        // ClientFeedbackPacket from both IPv4 and IPv6 peer
+                        // phones for Multi-Phone Group Sync. In hardware-mic
+                        // mode this socket is ephemeral and port 65530 belongs
+                        // to ClientEngine, so there is nothing to listen for.
+                        let mut peers_changed = drain_party_ctrl_socket(
+                            &socket,
+                            &mut ctrl_buf,
+                            &local_ips,
+                            &session_key,
+                            &mut peers,
+                            &static_targets,
+                            &party_telem_clone,
+                        );
+                        if let Some(ref s6) = socket_v6 {
+                            peers_changed |= drain_party_ctrl_socket(
+                                s6,
+                                &mut ctrl_buf,
+                                &local_ips,
+                                &session_key,
+                                &mut peers,
+                                &static_targets,
+                                &party_telem_clone,
+                            );
                         }
                         // Peers send feedback every 500 ms. A peer that stopped
                         // sending is removed after 10 s so its old port and
@@ -1023,7 +1105,14 @@ impl PhoneMicTransmitter {
                         // forever. Configured PC endpoints stay.
                         if last_sweep.elapsed() >= Duration::from_secs(1) {
                             last_sweep = Instant::now();
+                            let before_len = peers.len();
                             expire_party_peers(&mut peers, &static_targets, last_sweep);
+                            if peers.len() != before_len {
+                                peers_changed = true;
+                            }
+                        }
+                        if peers_changed {
+                            listener_ips = unique_peer_ip_count(&peers);
                         }
                         // Enumerating host interfaces walks the OS network
                         // stack. Keep the 1 s peer-expiry sweep but refresh the
@@ -1049,8 +1138,7 @@ impl PhoneMicTransmitter {
 
                     // A single listener may be registered on two ports (a
                     // configured PC endpoint plus its dynamic HELLO source),
-                    // so peer telemetry counts distinct listener IPs.
-                    let listener_ips = unique_peer_ip_count(&peers);
+                    // so peer telemetry counts distinct listener IPs (cached).
                     party_telem_clone
                         .listener_count
                         .store(listener_ips.min(255) as u8, Ordering::Relaxed);
@@ -1099,13 +1187,13 @@ impl PhoneMicTransmitter {
                         silent_subframes = 0;
                         has_prev_subframe = false;
                         prev_f32_subframe.fill(0.0);
+                        wake_threshold_clone.store(SUBFRAME_STEREO_SAMPLES, Ordering::Relaxed);
                         if ring_clone.available_samples() >= SUBFRAME_STEREO_SAMPLES {
-                            let mut f32_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-                            ring_clone.pop_exact_or_dither(&mut f32_buf, &mut dither_rng);
+                            ring_clone.pop_exact_or_dither(&mut f32_frames[0], &mut dither_rng);
                             let peak = if party_telem_clone.cast_muted.load(Ordering::Relaxed) {
                                 0.0
                             } else {
-                                f32_buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+                                f32_frames[0].iter().fold(0.0f32, |m, s| m.max(s.abs()))
                             };
                             party_telem_clone.capture_vu_peak_pct.store(
                                 (peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8,
@@ -1117,12 +1205,14 @@ impl PhoneMicTransmitter {
                             // No listener means no Opus chain to continue.
                             opus_red.clear();
                         } else {
-                            std::thread::sleep(Duration::from_millis(2));
+                            std::thread::park_timeout(Duration::from_millis(20));
                         }
                         continue;
                     }
 
-                    if ring_clone.available_samples() >= SUBFRAME_STEREO_SAMPLES * subframes_per_pkt
+                    let needed_samples = SUBFRAME_STEREO_SAMPLES * subframes_per_pkt;
+                    wake_threshold_clone.store(needed_samples, Ordering::Relaxed);
+                    if ring_clone.available_samples() >= needed_samples
                     {
                         // Space catch-up packets. A 10-20 ms record burst
                         // otherwise leaves in one 2.4 GHz TXOP and overflows
@@ -1137,37 +1227,28 @@ impl PhoneMicTransmitter {
                         let base_seq = seq;
                         let prev_hist = fec_hist;
                         let prev_hist_len = fec_hist_len;
-                        let mut primary_bundle = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES * 4 + 8];
                         let mut cursor = 0usize;
                         let mut packet_is_silent = true;
                         // Collect the whole packet before choosing a codec. If
                         // Opus fails on the second subframe, rebuilding the
                         // first one as VBR keeps every datagram single-codec;
                         // the receiver never has to guess per subframe.
-                        // Keep native f32 for Opus; quantize only for the VBR /
-                        // lossless fallback. `cast_muted` zeroes the capture at
-                        // the source so peers hear silence, not a faded stream.
+                        // Keep native f32 for Opus; quantize only when actually
+                        // encoding non-Opus (!dtx && !opus_primary). `cast_muted`
+                        // zeroes the capture at the source so peers hear silence.
                         let muted = party_telem_clone.cast_muted.load(Ordering::Relaxed);
-                        let mut f32_frames = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
-                        let mut pcm_frames = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
                         let mut pkt_peak = 0.0f32;
                         for idx in 0..subframes_per_pkt {
                             ring_clone.pop_exact_or_dither(&mut f32_frames[idx], &mut dither_rng);
                             if muted {
                                 f32_frames[idx].fill(0.0);
                             }
+                            let mut sf_peak = 0.0f32;
                             for &s in &f32_frames[idx] {
-                                pkt_peak = pkt_peak.max(s.abs());
+                                sf_peak = sf_peak.max(s.abs());
                             }
-                            // Quantize with high-pass TPDF dither and 0.85
-                            // error feedback instead of plain rounding. The
-                            // shaped noise sits below the microphone's own
-                            // noise floor, while the old rounding correlated
-                            // the error with the signal and added odd-harmonic
-                            // distortion to quiet captures.
-                            let max_abs = noise_shaper
-                                .quantize_stereo_subframe(&f32_frames[idx], &mut pcm_frames[idx]);
-                            if max_abs > 3 {
+                            pkt_peak = pkt_peak.max(sf_peak);
+                            if sf_peak > PARTY_SILENCE_PEAK_THRESHOLD {
                                 packet_is_silent = false;
                                 silent_subframes = 0;
                             } else {
@@ -1262,7 +1343,6 @@ impl PhoneMicTransmitter {
                         let mut opus_sf_ranges: [(usize, usize); 4] = [(0, 0); 4];
                         let mut opus_sf_count = 0usize;
                         if !dtx {
-                            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                             let mut opus_primary = want_opus && opus_encoder.is_some();
                             if opus_primary {
                                 for f32_frame in f32_frames.iter().take(subframes_per_pkt) {
@@ -1296,7 +1376,14 @@ impl PhoneMicTransmitter {
                             }
                             if !opus_primary {
                                 cursor = 0;
-                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
+                                for idx in 0..subframes_per_pkt {
+                                    // Quantize with high-pass TPDF dither and 0.85
+                                    // error feedback only on non-Opus, non-DTX frames.
+                                    noise_shaper.quantize_stereo_subframe(
+                                        &f32_frames[idx],
+                                        &mut pcm_frames[idx],
+                                    );
+                                    let frame = &pcm_frames[idx];
                                     let enc_len = if use_compressed {
                                         encode_vbr_subframe(frame, target_kbps, &mut enc)
                                     } else {
@@ -1375,7 +1462,6 @@ impl PhoneMicTransmitter {
                             header_crc16: 0,
                         };
 
-                        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
                         let primary = if dtx {
                             &[][..]
                         } else {
@@ -1385,8 +1471,6 @@ impl PhoneMicTransmitter {
                         // four subframes interleaved across the two fields:
                         // [N-1,N-3] / [N-2,N-4]. The first frame of each field
                         // keeps its legacy meaning for old clients.
-                        let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
-                        let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                         let (n1_len, n2_len) = if dtx {
                             (0, 0)
                         } else {
@@ -1446,6 +1530,7 @@ impl PhoneMicTransmitter {
                                     if socket_v6.is_none() {
                                         socket_v6 = UdpSocket::bind("[::]:0").ok().inspect(|s| {
                                             let _ = s.set_nonblocking(true);
+                                            let _ = configure_realtime_udp_socket(s);
                                         });
                                     }
                                     if let Some(ref s6) = socket_v6 {
@@ -1518,7 +1603,6 @@ impl PhoneMicTransmitter {
                                     stream_id: (max_peer_delay_ms / 2).min(255) as u8,
                                     header_crc16: 0,
                                 };
-                                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
                                 if let Ok(pkt_len) = pack_datagram_with_key(
                                     hdr,
                                     &[],
@@ -1534,6 +1618,7 @@ impl PhoneMicTransmitter {
                                                     .ok()
                                                     .inspect(|s| {
                                                         let _ = s.set_nonblocking(true);
+                                                        let _ = configure_realtime_udp_socket(s);
                                                     });
                                             }
                                             if let Some(ref s6) = socket_v6 {
@@ -1546,7 +1631,12 @@ impl PhoneMicTransmitter {
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_micros(800));
+                        let park_timeout = if dry_for >= Duration::from_millis(250) {
+                            Duration::from_millis(20)
+                        } else {
+                            Duration::from_millis(5)
+                        };
+                        std::thread::park_timeout(park_timeout);
                     }
                 }
             })
@@ -1556,6 +1646,7 @@ impl PhoneMicTransmitter {
             running,
             mic_input_ring,
             party_telemetry,
+            tx_wake_threshold_samples,
             _party_beacon,
             handle: Some(handle),
         })
@@ -1563,6 +1654,9 @@ impl PhoneMicTransmitter {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(ref h) = self.handle {
+            h.thread().unpark();
+        }
         drop(self._party_beacon.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -1852,11 +1946,14 @@ pub fn android_configure_dsp(
 
 /// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
 pub fn android_get_discovered_hosts_csv() -> String {
+    let hosts = get_or_start_scanner().discovered_hosts();
+    if hosts.is_empty() {
+        return String::new();
+    }
     let local_ips: Vec<IpAddr> = list_valid_host_interfaces()
         .into_iter()
         .map(|iface| iface.ip)
         .collect();
-    let hosts = get_or_start_scanner().discovered_hosts();
     let mut out = String::new();
     for h in hosts {
         // Party hosts beacon their own label. Showing it in the listener list
@@ -2231,6 +2328,7 @@ pub mod android_native {
             tx.mic_input_ring.push_samples(&buf[..chunk]);
             offset += chunk;
         }
+        tx.unpark_tx_if_ready();
     }
 
     #[no_mangle]

@@ -4,6 +4,8 @@ use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -739,11 +741,12 @@ struct LinuxVirtualMicOutput {
     writer: Option<std::thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    wakeup: Arc<(Mutex<u64>, Condvar)>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxVirtualMicOutput {
-    fn start(fifo: Arc<BurstDecouplerRing>) -> Option<Self> {
+    fn start(fifo: Arc<BurstDecouplerRing>, wakeup: Arc<(Mutex<u64>, Condvar)>) -> Option<Self> {
         let mut child = Command::new("pacat")
             .args([
                 "--playback",
@@ -780,12 +783,15 @@ impl LinuxVirtualMicOutput {
         let writer_running = Arc::clone(&running);
         let exited = Arc::new(AtomicBool::new(false));
         let writer_exited = Arc::clone(&exited);
+        let writer_wakeup = Arc::clone(&wakeup);
         let writer = match std::thread::Builder::new()
             .name("as-ultra-phone-mic-sink".into())
             .spawn(move || {
+                let _rt_guard = crate::RealtimeThreadGuard::enter();
                 let mut rng = 0x2468_ACE0u32;
                 let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-                let mut bytes = vec![0u8; SUBFRAME_STEREO_SAMPLES * 4];
+                let mut bytes = [0u8; SUBFRAME_STEREO_SAMPLES * 4];
+                let mut last_seq = 0u64;
                 while writer_running.load(Ordering::Relaxed) {
                     if fifo.available_samples() >= SUBFRAME_STEREO_SAMPLES {
                         fifo.pop_exact_or_dither(&mut frame, &mut rng);
@@ -795,10 +801,20 @@ impl LinuxVirtualMicOutput {
                         if stdin.write_all(&bytes).is_err() {
                             break;
                         }
-                    } else if fifo.available_samples() == 0 {
-                        std::thread::sleep(Duration::from_millis(2));
                     } else {
-                        std::thread::sleep(Duration::from_micros(500));
+                        let (lock, cvar) = &*writer_wakeup;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard == last_seq
+                            && writer_running.load(Ordering::Relaxed)
+                            && fifo.available_samples() < SUBFRAME_STEREO_SAMPLES
+                        {
+                            let (new_guard, _) = cvar
+                                .wait_timeout(guard, Duration::from_millis(10))
+                                .unwrap_or_else(|e| e.into_inner());
+                            last_seq = *new_guard;
+                        } else {
+                            last_seq = *guard;
+                        }
                     }
                 }
                 writer_exited.store(true, Ordering::Release);
@@ -816,6 +832,7 @@ impl LinuxVirtualMicOutput {
             writer: Some(writer),
             running,
             exited,
+            wakeup,
         })
     }
 
@@ -829,6 +846,12 @@ impl LinuxVirtualMicOutput {
 impl Drop for LinuxVirtualMicOutput {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wakeup;
+            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *seq = seq.wrapping_add(1);
+            cvar.notify_one();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(handle) = self.writer.take() {
@@ -1150,8 +1173,22 @@ impl PhoneMicReceiver {
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
                 // so it NEVER silently falls back to PC Speakers and howls.
                 #[cfg(target_os = "linux")]
+                let linux_mic_wakeup = Arc::new((Mutex::new(0u64), Condvar::new()));
+                #[cfg(target_os = "linux")]
+                let notify_linux_mic = |active: bool| {
+                    if active {
+                        let (lock, cvar) = &*linux_mic_wakeup;
+                        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *seq = seq.wrapping_add(1);
+                        cvar.notify_one();
+                    }
+                };
+                #[cfg(target_os = "linux")]
                 let mut linux_output = if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-                    LinuxVirtualMicOutput::start(Arc::clone(&mic_fifo_thread))
+                    LinuxVirtualMicOutput::start(
+                        Arc::clone(&mic_fifo_thread),
+                        Arc::clone(&linux_mic_wakeup),
+                    )
                 } else {
                     None
                 };
@@ -1647,6 +1684,8 @@ impl PhoneMicReceiver {
                                             break;
                                         }
                                     }
+                                    #[cfg(target_os = "linux")]
+                                    notify_linux_mic(linux_output_active);
                                 }
                             } else if prebuffer_ready && target_jumped {
                                 // A Bluetooth peer joined mid-stream: pad the
@@ -1677,6 +1716,8 @@ impl PhoneMicReceiver {
                                             break;
                                         }
                                     }
+                                    #[cfg(target_os = "linux")]
+                                    notify_linux_mic(linux_output_active);
                                     sequencer.arm_fade_in();
                                 }
                             } else if prebuffer_ready {
@@ -1775,8 +1816,10 @@ impl PhoneMicReceiver {
                             mic_fifo_thread.clear_when_quiescent();
                             #[cfg(target_os = "linux")]
                             if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-                                linux_output =
-                                    LinuxVirtualMicOutput::start(Arc::clone(&mic_fifo_thread));
+                                linux_output = LinuxVirtualMicOutput::start(
+                                    Arc::clone(&mic_fifo_thread),
+                                    Arc::clone(&linux_mic_wakeup),
+                                );
                                 linux_output_active = linux_output.is_some();
                             }
                             // open_sink() returns the final Option<(Stream, Arc<AtomicBool>)>:
@@ -1884,6 +1927,8 @@ impl PhoneMicReceiver {
                             let observed = buffered_subframes(latest_seq, next_seq) as f32
                                 + resampler
                                     .samples_to_subframes(mic_fifo_thread.available_samples());
+                            #[cfg(target_os = "linux")]
+                            notify_linux_mic(linux_output_active);
                             resampler.update_clock_loop(observed, clock_setpoint);
                             next_tick = now + Duration::from_micros(2500);
                         }
@@ -1943,6 +1988,8 @@ impl PhoneMicReceiver {
                             let observed = buffered_subframes(latest_seq, next_seq) as f32
                                 + resampler
                                     .samples_to_subframes(mic_fifo_thread.available_samples());
+                            #[cfg(target_os = "linux")]
+                            notify_linux_mic(linux_output_active);
                             resampler.update_clock_loop(observed, clock_setpoint);
                         }
                     }

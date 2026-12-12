@@ -8,9 +8,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::os::fd::AsRawFd;
-
 use audioshare_host_engine::{configure_realtime_udp_socket, RealtimeThreadGuard};
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::{
@@ -3601,6 +3598,94 @@ type DesktopStreamHandle = (
     Arc<AtomicU32>,
 );
 
+/// Wait up to `timeout` for `socket` to become readable without busy-spinning.
+/// Uses `poll` on Linux/Android/macOS/Unix and Winsock `select` on Windows.
+#[inline]
+fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, ms) };
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+        }
+        const POLLIN: i16 = 0x0001;
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = PollFd {
+            fd: socket.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { poll(&mut pfd, 1, ms) };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct FdSet {
+            fd_count: u32,
+            fd_array: [usize; 64],
+        }
+        #[repr(C)]
+        struct Timeval {
+            tv_sec: i32,
+            tv_usec: i32,
+        }
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn select(
+                nfds: i32,
+                readfds: *mut FdSet,
+                writefds: *mut core::ffi::c_void,
+                exceptfds: *mut core::ffi::c_void,
+                timeout: *const Timeval,
+            ) -> i32;
+        }
+        let mut readfds = FdSet {
+            fd_count: 1,
+            fd_array: [0; 64],
+        };
+        readfds.fd_array[0] = socket.as_raw_socket() as usize;
+        let tv = Timeval {
+            tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+            tv_usec: timeout.subsec_micros() as i32,
+        };
+        let _ = unsafe {
+            select(
+                0,
+                &mut readfds,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &tv,
+            )
+        };
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = socket;
+        std::thread::sleep(timeout);
+    }
+}
+
 pub struct ClientEngine {
     running: Arc<AtomicBool>,
     pub telemetry: Arc<ClientTelemetry>,
@@ -4776,22 +4861,7 @@ impl ClientEngine {
                 } else {
                     1
                 };
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    let mut pfd = libc::pollfd {
-                        fd: socket.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    unsafe {
-                        let _ = libc::poll(&mut pfd, 1, poll_timeout_ms);
-                    }
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                {
-                    let _ = poll_timeout_ms;
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                wait_udp_readable(&socket, Duration::from_millis(poll_timeout_ms as u64));
             }
 
             // Route-aware Wi-Fi cushion ceiling (28 sf = 70 ms non-BT 2-sf,
@@ -11396,8 +11466,14 @@ pub mod android_aaudio {
         }
     }
 
+    /// `AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE` (Android API 29+): requests the
+    /// HAL's lowest-latency real-time voice capture path (MMAP / fast track).
+    const AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE: i32 = 10;
+
     struct InputContext {
         fifo: Arc<BurstDecouplerRing>,
+        wake_thread: Option<std::thread::Thread>,
+        wake_threshold_samples: usize,
         disconnected: AtomicBool,
         /// Granted AAudio sample format (`AAUDIO_FORMAT_PCM_FLOAT` or
         /// `AAUDIO_FORMAT_PCM_I16`). Many Android capture HALs only grant I16.
@@ -11484,6 +11560,11 @@ pub mod android_aaudio {
                     offset += chunk;
                 }
             }
+            if let Some(ref wake) = ctx.wake_thread {
+                if ctx.fifo.available_samples() >= ctx.wake_threshold_samples {
+                    wake.unpark();
+                }
+            }
         }
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
@@ -11522,11 +11603,28 @@ pub mod android_aaudio {
         /// exclusive/shared, float/i16, and low-latency/normal capture paths
         /// so Android HALs that only grant PCM_I16 or normal mode still stream.
         pub fn open_low_latency_mic(fifo: Arc<BurstDecouplerRing>) -> Option<Self> {
+            Self::open_low_latency_mic_with_wake(fifo, None, 0)
+        }
+
+        /// Variant of `open_low_latency_mic` that unparks `wake_thread` when
+        /// captured samples reach `wake_threshold_samples`.
+        pub fn open_low_latency_mic_with_wake(
+            fifo: Arc<BurstDecouplerRing>,
+            wake_thread: Option<std::thread::Thread>,
+            wake_threshold_samples: usize,
+        ) -> Option<Self> {
             let attempts = [
                 (
                     AAUDIO_SHARING_MODE_EXCLUSIVE,
                     AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
                     AAUDIO_FORMAT_PCM_FLOAT,
+                    SAMPLE_RATE as i32,
+                ),
+                // Many Android HALs only grant Exclusive MMAP capture on PCM_I16.
+                (
+                    AAUDIO_SHARING_MODE_EXCLUSIVE,
+                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+                    AAUDIO_FORMAT_PCM_I16,
                     SAMPLE_RATE as i32,
                 ),
                 (
@@ -11557,8 +11655,15 @@ pub mod android_aaudio {
                 ),
             ];
             for (sharing, perf, fmt, rate) in attempts {
-                if let Some(guard) = Self::open_internal(Arc::clone(&fifo), sharing, perf, fmt, rate)
-                {
+                if let Some(guard) = Self::open_internal(
+                    Arc::clone(&fifo),
+                    wake_thread.clone(),
+                    wake_threshold_samples,
+                    sharing,
+                    perf,
+                    fmt,
+                    rate,
+                ) {
                     return Some(guard);
                 }
             }
@@ -11571,6 +11676,8 @@ pub mod android_aaudio {
 
         fn open_internal(
             fifo: Arc<BurstDecouplerRing>,
+            wake_thread: Option<std::thread::Thread>,
+            wake_threshold_samples: usize,
             sharing_mode: i32,
             perf_mode: i32,
             format: i32,
@@ -11584,6 +11691,8 @@ pub mod android_aaudio {
 
                 let ctx = Box::new(InputContext {
                     fifo,
+                    wake_thread,
+                    wake_threshold_samples,
                     disconnected: AtomicBool::new(false),
                     actual_format: format,
                     actual_channels: 1,
@@ -11597,6 +11706,14 @@ pub mod android_aaudio {
                 AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
                 AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
                 AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
+                if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY {
+                    if let Some(sym) =
+                        aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset ")
+                    {
+                        let set_preset: SetI32Fn = core::mem::transmute(sym);
+                        set_preset(builder, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
+                    }
+                }
                 AAudioStreamBuilder_setSampleRate(builder, requested_rate);
                 AAudioStreamBuilder_setChannelCount(builder, 1);
                 AAudioStreamBuilder_setFormat(builder, format);

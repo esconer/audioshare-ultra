@@ -1687,6 +1687,10 @@ pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> 
     let sock_ref = socket2::SockRef::from(socket);
     // DSCP CS5 (0xA0) -> 802.11e WMM AC_VI (High-Priority Media Queue with full 802.11n/ax MCS & Block-ACK on 2.4GHz!)
     let _ = sock_ref.set_tos(0xA0);
+    #[cfg(not(target_os = "windows"))]
+    if socket.local_addr().is_ok_and(|a| a.is_ipv6()) {
+        let _ = sock_ref.set_tclass_v6(0xA0);
+    }
     // 1 MB send & receive buffers absorb 5+ Mbps 24-bit Master bursts and
     // 250-350 ms Wi-Fi driver TXOP/A-MPDU aggregation stalls without silent
     // non-blocking `send_to` drops or kernel RX queue overflows.
@@ -1962,6 +1966,56 @@ fn plan_datagram(
 /// layout would make an old client heal slot N-2 with N-3's audio.
 ///
 /// Returns `(n1_len, n2_len)` into `pair_1`/`pair_2`.
+/// Maximum incoming control/feedback UDP packets drained per RT TX tick so a
+/// malformed or spoofed flood can never starve `HostEngine::realtime_tx_loop`.
+const MAX_CTRL_PACKETS_PER_TICK: usize = 64;
+
+/// `StudioLosslessLpc` side-FEC (`TAG_LPC_RED`) is only needed when at least
+/// one unmuted client is on Wi-Fi; wired USB has no 802.11 loss to heal.
+#[inline]
+fn should_use_lpc_red_fec(mode: CodecMode, all_usb: bool) -> bool {
+    mode == CodecMode::StudioLosslessLpc && !all_usb
+}
+
+/// Zero-copy circular-ring variant of `pack_fec_history` where `head` points
+/// to `N-1`, `(head + 1) & 3` to `N-2`, `(head + 2) & 3` to `N-3`, and
+/// `(head + 3) & 3` to `N-4`.
+fn pack_fec_history_ring(
+    pair_fec: bool,
+    hist: &[[u8; ADPCM_FEC_BYTES]; 4],
+    head: usize,
+    hist_len: usize,
+    pair_1: &mut [u8; ADPCM_FEC_BYTES * 2],
+    pair_2: &mut [u8; ADPCM_FEC_BYTES * 2],
+) -> (usize, usize) {
+    let i0 = head & 3;
+    let i1 = (head + 1) & 3;
+    let i2 = (head + 2) & 3;
+    let i3 = (head + 3) & 3;
+    if pair_fec && hist_len >= 3 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        pair_1[ADPCM_FEC_BYTES..].copy_from_slice(&hist[i2]);
+        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i1]);
+        if hist_len >= 4 {
+            pair_2[ADPCM_FEC_BYTES..].copy_from_slice(&hist[i3]);
+            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES * 2)
+        } else {
+            // Ramp-up: N-2 alone is still the legacy field for one packet.
+            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES)
+        }
+    } else if hist_len >= 2 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i1]);
+        (ADPCM_FEC_BYTES, ADPCM_FEC_BYTES)
+    } else if hist_len == 1 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        (ADPCM_FEC_BYTES, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(any(test, feature = "sim-internals"))]
 fn pack_fec_history(
     pair_fec: bool,
     hist: &[[u8; ADPCM_FEC_BYTES]; 4],
@@ -1969,27 +2023,7 @@ fn pack_fec_history(
     pair_1: &mut [u8; ADPCM_FEC_BYTES * 2],
     pair_2: &mut [u8; ADPCM_FEC_BYTES * 2],
 ) -> (usize, usize) {
-    if pair_fec && hist_len >= 3 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        pair_1[ADPCM_FEC_BYTES..].copy_from_slice(&hist[2]);
-        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[1]);
-        if hist_len >= 4 {
-            pair_2[ADPCM_FEC_BYTES..].copy_from_slice(&hist[3]);
-            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES * 2)
-        } else {
-            // Ramp-up: N-2 alone is still the legacy field for one packet.
-            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES)
-        }
-    } else if hist_len >= 2 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[1]);
-        (ADPCM_FEC_BYTES, ADPCM_FEC_BYTES)
-    } else if hist_len == 1 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        (ADPCM_FEC_BYTES, 0)
-    } else {
-        (0, 0)
-    }
+    pack_fec_history_ring(pair_fec, hist, 0, hist_len, pair_1, pair_2)
 }
 
 /// FEC candidates for one datagram of a split primary bundle.
@@ -4050,11 +4084,13 @@ impl HostEngine {
         // [N-1, N-2] into the first FEC field and [N-3, N-4] into the second
         // so one lost 10 ms packet is fully healed by the next packet.
         let mut fec_hist = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut fec_head: usize = 0;
         let mut fec_hist_len: usize = 0;
         // Stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC history for
-        // lossless streams (`[N-1]` at index 0, `[N-2]` at index 1).
+        // lossless streams (`[N-1]` at `lpc_red_head`, `[N-2]` at `(lpc_red_head + 1) & 3`).
         let mut lpc_red_hist = [[0u8; MAX_LPC_RED_BYTES]; 4];
         let mut lpc_red_hist_lens = [0usize; 4];
+        let mut lpc_red_head: usize = 0;
         let mut lpc_red_hist_len: usize = 0;
         // Opus RED [P-1]/[P-2]: exact previously-sent Opus packets piggybacked
         // in `fec_n1`/`fec_n2` while the wire mode is `OpusRld` on a Wi-Fi
@@ -4358,7 +4394,12 @@ impl HostEngine {
             }
 
             // 2. Process incoming Client HELLO or ClientFeedbackPacket (Dynamic Link Governor & BT Sync)
-            while let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) {
+            let mut ctrl_packets_processed = 0usize;
+            while ctrl_packets_processed < MAX_CTRL_PACKETS_PER_TICK {
+                let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) else {
+                    break;
+                };
+                ctrl_packets_processed += 1;
                 if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_HELLO {
                     // A bare HELLO carries no PIN/MAC. When the host has a
                     // session key, only authenticated feedback may register a
@@ -5195,24 +5236,23 @@ impl HostEngine {
             // 0 ms ADPCM backup jumps phase against the 2.5 ms Opus lookahead;
             // Opus heals gaps with phase-aligned CELT PLC). Encoding and
             // sending it wasted 248 B/packet ~= 397 kbps at 200 pps.
-            let suppress_adpcm_fec = dynamic_codec_mode == CodecMode::OpusRld;
-            let use_lpc_red_fec = dynamic_codec_mode == CodecMode::StudioLosslessLpc;
-            if suppress_adpcm_fec || use_lpc_red_fec {
+            let suppress_adpcm_fec = dynamic_codec_mode != CodecMode::CompressedLowDelay;
+            let use_lpc_red_fec = should_use_lpc_red_fec(dynamic_codec_mode, cached_all_usb);
+            if suppress_adpcm_fec {
                 fec_hist_len = 0;
             }
             if !use_lpc_red_fec {
                 lpc_red_hist_len = 0;
             }
-            let prev_hist = fec_hist;
-            let prev_hist_len = if suppress_adpcm_fec || use_lpc_red_fec {
+            let prev_fec_head = fec_head;
+            let prev_hist_len = if suppress_adpcm_fec {
                 0
             } else {
                 fec_hist_len
             };
             let send_n1 = prev_hist_len >= 1;
             let send_n2 = prev_hist_len >= 2;
-            let prev_lpc_hist = lpc_red_hist;
-            let prev_lpc_lens = lpc_red_hist_lens;
+            let prev_lpc_head = lpc_red_head;
             let prev_lpc_len = if use_lpc_red_fec { lpc_red_hist_len } else { 0 };
             let mut opus_entry_count = 0usize;
 
@@ -5313,17 +5353,18 @@ impl HostEngine {
                     // VBR / 24-bit / lossless, or a full VBR rebuild after an
                     // Opus failure. `primary_cursor` is 0 on the rebuild path,
                     // so no stale Opus bytes can survive in the datagram.
-                    let lossless_active = dynamic_codec_mode == CodecMode::StudioLosslessLpc;
                     for sub_idx in 0..subframes_per_pkt {
                         if use_pcm24 {
                             // 24-bit Master encodes from `f32_subframes`; fast-round
-                            // only for the optional side-FEC backup without touching
-                            // `noise_shaper` state.
-                            for (dst, &s) in i16_subframes[sub_idx]
-                                .iter_mut()
-                                .zip(f32_subframes[sub_idx].iter())
-                            {
-                                *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            // only when Wi-Fi side-FEC backup is active (skipped on pure USB)
+                            // without touching `noise_shaper` state.
+                            if use_lpc_red_fec {
+                                for (dst, &s) in i16_subframes[sub_idx]
+                                    .iter_mut()
+                                    .zip(f32_subframes[sub_idx].iter())
+                                {
+                                    *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                }
                             }
                         } else {
                             noise_shaper.quantize_stereo_subframe(
@@ -5334,10 +5375,7 @@ impl HostEngine {
 
                         let entry_start = primary_cursor;
                         if dynamic_codec_mode == CodecMode::CompressedLowDelay {
-                            fec_hist.copy_within(0..3, 1);
-                            encode_fec_subframe(&i16_subframes[sub_idx], &mut fec_hist[0]);
-                            fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
-                            packet_fec[sub_idx] = fec_hist[0];
+                            encode_fec_subframe(&i16_subframes[sub_idx], &mut packet_fec[sub_idx]);
 
                             let enc_len = encode_vbr_subframe(
                                 &i16_subframes[sub_idx],
@@ -5380,19 +5418,13 @@ impl HostEngine {
                                 .copy_from_slice(&enc_24[..enc_len]);
                             primary_cursor += enc_len;
 
-                            if lossless_active {
-                                lpc_red_hist.copy_within(0..3, 1);
-                                lpc_red_hist_lens.copy_within(0..3, 1);
+                            if use_lpc_red_fec {
                                 let red_len = encode_lossless_side_fec(
                                     &i16_subframes[sub_idx],
                                     None,
                                     LPC_RED_SLOT_BUDGET_BYTES,
-                                    &mut lpc_red_hist[0],
+                                    &mut packet_lpc_red[sub_idx],
                                 );
-                                lpc_red_hist_lens[0] = red_len;
-                                lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
-                                packet_lpc_red[sub_idx][..red_len]
-                                    .copy_from_slice(&lpc_red_hist[0][..red_len]);
                                 packet_lpc_red_lens[sub_idx] = red_len;
                             }
                         } else {
@@ -5418,19 +5450,13 @@ impl HostEngine {
                                 .copy_from_slice(&enc_primary[..enc_len]);
                             primary_cursor += enc_len;
 
-                            if lossless_active {
-                                lpc_red_hist.copy_within(0..3, 1);
-                                lpc_red_hist_lens.copy_within(0..3, 1);
+                            if use_lpc_red_fec {
                                 let red_len = encode_lossless_side_fec(
                                     &i16_subframes[sub_idx],
                                     Some(&enc_primary[..enc_len]),
                                     LPC_RED_SLOT_BUDGET_BYTES,
-                                    &mut lpc_red_hist[0],
+                                    &mut packet_lpc_red[sub_idx],
                                 );
-                                lpc_red_hist_lens[0] = red_len;
-                                lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
-                                packet_lpc_red[sub_idx][..red_len]
-                                    .copy_from_slice(&lpc_red_hist[0][..red_len]);
                                 packet_lpc_red_lens[sub_idx] = red_len;
                             }
                         }
@@ -5642,14 +5668,16 @@ impl HostEngine {
                         bt_active,
                     );
                     opus_red.fec_slices_with_strides(red_d1, red_d2)
-                } else if dynamic_codec_mode == CodecMode::StudioLosslessLpc {
+                } else if use_lpc_red_fec {
+                    let lpc_i0 = prev_lpc_head & 3;
+                    let lpc_i1 = (prev_lpc_head + 1) & 3;
                     let n1 = if prev_lpc_len >= 1 {
-                        &prev_lpc_hist[0][..prev_lpc_lens[0]]
+                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
                     } else {
                         &[]
                     };
                     let n2 = if prev_lpc_len >= 2 {
-                        &prev_lpc_hist[1][..prev_lpc_lens[1]]
+                        &lpc_red_hist[lpc_i1][..lpc_red_hist_lens[lpc_i1]]
                     } else {
                         &[]
                     };
@@ -5657,9 +5685,10 @@ impl HostEngine {
                 } else if suppress_adpcm_fec {
                     (&[], &[])
                 } else {
-                    let (n1_len, n2_len) = pack_fec_history(
+                    let (n1_len, n2_len) = pack_fec_history_ring(
                         pair_fec,
-                        &prev_hist,
+                        &fec_hist,
+                        prev_fec_head,
                         prev_hist_len,
                         &mut fec_pair_1,
                         &mut fec_pair_2,
@@ -5729,49 +5758,54 @@ impl HostEngine {
                             // 3550 jitter; stamp the actual send wall clock.
                             split_hdr.tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
 
-                            let (cand_n1, cand_n2): (&[u8], &[u8]) =
-                                if dynamic_codec_mode == CodecMode::StudioLosslessLpc {
-                                    let n1 = if split_idx == 0 {
-                                        if prev_lpc_len >= 1 {
-                                            &prev_lpc_hist[0][..prev_lpc_lens[0]]
-                                        } else {
-                                            &[]
-                                        }
+                            let (cand_n1, cand_n2): (&[u8], &[u8]) = if use_lpc_red_fec {
+                                let lpc_i0 = prev_lpc_head & 3;
+                                let lpc_i1 = (prev_lpc_head + 1) & 3;
+                                let n1 = if split_idx == 0 {
+                                    if prev_lpc_len >= 1 {
+                                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
                                     } else {
-                                        &packet_lpc_red[split_idx - 1]
-                                            [..packet_lpc_red_lens[split_idx - 1]]
-                                    };
-                                    let n2 = if split_idx == 0 {
-                                        if prev_lpc_len >= 2 {
-                                            &prev_lpc_hist[1][..prev_lpc_lens[1]]
-                                        } else {
-                                            &[]
-                                        }
-                                    } else if split_idx == 1 {
-                                        if prev_lpc_len >= 1 {
-                                            &prev_lpc_hist[0][..prev_lpc_lens[0]]
-                                        } else {
-                                            &[]
-                                        }
-                                    } else {
-                                        &packet_lpc_red[split_idx - 2]
-                                            [..packet_lpc_red_lens[split_idx - 2]]
-                                    };
-                                    (n1, n2)
+                                        &[]
+                                    }
                                 } else {
-                                    let fec = split_packet_fec(
-                                        split_idx,
-                                        send_n1,
-                                        send_n2,
-                                        &prev_hist[0],
-                                        &prev_hist[1],
-                                        &packet_fec,
-                                    );
-                                    (
-                                        if fec.want_n1 { fec.n1 } else { &[] },
-                                        if fec.want_n2 { fec.n2 } else { &[] },
-                                    )
+                                    &packet_lpc_red[split_idx - 1]
+                                        [..packet_lpc_red_lens[split_idx - 1]]
                                 };
+                                let n2 = if split_idx == 0 {
+                                    if prev_lpc_len >= 2 {
+                                        &lpc_red_hist[lpc_i1][..lpc_red_hist_lens[lpc_i1]]
+                                    } else {
+                                        &[]
+                                    }
+                                } else if split_idx == 1 {
+                                    if prev_lpc_len >= 1 {
+                                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
+                                    } else {
+                                        &[]
+                                    }
+                                } else {
+                                    &packet_lpc_red[split_idx - 2]
+                                        [..packet_lpc_red_lens[split_idx - 2]]
+                                };
+                                (n1, n2)
+                            } else if suppress_adpcm_fec {
+                                (&[], &[])
+                            } else {
+                                let fec_i0 = prev_fec_head & 3;
+                                let fec_i1 = (prev_fec_head + 1) & 3;
+                                let fec = split_packet_fec(
+                                    split_idx,
+                                    send_n1,
+                                    send_n2,
+                                    &fec_hist[fec_i0],
+                                    &fec_hist[fec_i1],
+                                    &packet_fec,
+                                );
+                                (
+                                    if fec.want_n1 { fec.n1 } else { &[] },
+                                    if fec.want_n2 { fec.n2 } else { &[] },
+                                )
+                            };
                             let (n1, n2) = match plan_datagram_with_fec(
                                 end - start,
                                 active_key.is_some(),
@@ -5811,6 +5845,25 @@ impl HostEngine {
                                 break;
                             }
                         }
+                    }
+                }
+                // Advance the 4-slot circular FEC rings after sending so all
+                // `prev_fec_head` / `prev_lpc_head` lookbacks (up to N-4) remain
+                // untouched during both `Single` and `SplitPerSubframe` packing.
+                if dynamic_codec_mode == CodecMode::CompressedLowDelay {
+                    for sub_idx in 0..subframes_per_pkt {
+                        fec_head = fec_head.wrapping_sub(1) & 3;
+                        fec_hist[fec_head] = packet_fec[sub_idx];
+                        fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
+                    }
+                } else if use_lpc_red_fec {
+                    for sub_idx in 0..subframes_per_pkt {
+                        lpc_red_head = lpc_red_head.wrapping_sub(1) & 3;
+                        let red_len = packet_lpc_red_lens[sub_idx];
+                        lpc_red_hist[lpc_red_head][..red_len]
+                            .copy_from_slice(&packet_lpc_red[sub_idx][..red_len]);
+                        lpc_red_hist_lens[lpc_red_head] = red_len;
+                        lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
                     }
                 }
             } else {
@@ -7197,6 +7250,63 @@ mod tests {
             (ADPCM_FEC_BYTES, 0)
         );
         assert_eq!(pack_fec_history(true, &hist, 0, &mut p1, &mut p2), (0, 0));
+    }
+
+    #[test]
+    fn test_pack_fec_history_ring_matches_linear_shift_all_heads() {
+        let mut linear = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut linear_len = 0usize;
+        let mut ring = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut ring_head = 0usize;
+        let mut ring_len = 0usize;
+
+        for step in 1u8..=12 {
+            let mut slot = [0u8; ADPCM_FEC_BYTES];
+            for (i, b) in slot.iter_mut().enumerate() {
+                *b = step.wrapping_mul(17).wrapping_add(i as u8);
+            }
+            linear.copy_within(0..3, 1);
+            linear[0] = slot;
+            linear_len = (linear_len + 1).min(4);
+
+            ring_head = ring_head.wrapping_sub(1) & 3;
+            ring[ring_head] = slot;
+            ring_len = (ring_len + 1).min(4);
+
+            assert_eq!(ring_len, linear_len);
+            assert_eq!(ring[ring_head], linear[0]);
+            if ring_len >= 2 {
+                assert_eq!(ring[(ring_head + 1) & 3], linear[1]);
+            }
+
+            for pair_fec in [false, true] {
+                let mut lp1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut lp2 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut rp1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut rp2 = [0u8; ADPCM_FEC_BYTES * 2];
+                let l_lens = pack_fec_history(pair_fec, &linear, linear_len, &mut lp1, &mut lp2);
+                let r_lens = pack_fec_history_ring(
+                    pair_fec,
+                    &ring,
+                    ring_head,
+                    ring_len,
+                    &mut rp1,
+                    &mut rp2,
+                );
+                assert_eq!(r_lens, l_lens);
+                assert_eq!(&rp1[..r_lens.0], &lp1[..l_lens.0]);
+                assert_eq!(&rp2[..r_lens.1], &lp2[..l_lens.1]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lpc_red_fec_disabled_on_pure_usb() {
+        assert!(should_use_lpc_red_fec(CodecMode::StudioLosslessLpc, false));
+        assert!(!should_use_lpc_red_fec(CodecMode::StudioLosslessLpc, true));
+        assert!(!should_use_lpc_red_fec(CodecMode::CompressedLowDelay, false));
+        assert!(!should_use_lpc_red_fec(CodecMode::OpusRld, false));
+        assert_eq!(MAX_CTRL_PACKETS_PER_TICK, 64);
     }
 
     #[test]
@@ -9443,13 +9553,16 @@ mod tests {
         rx.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
         let rx_addr = rx.local_addr().expect("rx addr");
+        // Include a non-USB Wi-Fi peer so LPC-RED side-FEC is enabled (pure USB disables it).
+        let wifi_dummy = SocketAddr::from(([192, 0, 2, 1], 65530));
         let config = HostConfig {
             bind_port: 0,
             use_test_tone: true,
             subframes_per_packet: 2,
             enable_smart_dtx: false,
         };
-        let mut engine = HostEngine::start(config, vec![rx_addr]).expect("start host");
+        let mut engine =
+            HostEngine::start(config, vec![rx_addr, wifi_dummy]).expect("start host");
         engine
             .telemetry
             .quality_profile
