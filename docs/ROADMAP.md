@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones, planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `f74f476`, planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -13,11 +13,11 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
 
-**Branch:** `v1.1-dev` (audited `v1.1` series from `2d9db85`; **`565/565`** workspace release tests + **`2/2`** ignored stress tests, **`18/18`** CI quality gates, **`6/6`** edge-case sims, **`0`** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
+**Branch:** `v1.1-dev` (audited through `f74f476` from `2d9db85`; **649 workspace tests** — 647 default + 2 `#[ignore]` stress tests — **22 CI quality gates** in `ci_quality_gate.rs`, **6/6** edge-case sims, **7/7** `wire v3` sims, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
-- **[Done] Lossless Wi-Fi Resilience:** Adaptive 0/1/2-order LPC (`TAG_LPC_ADAPTIVE` at `344.6 ns/sf`, 100% bit-exact) + **Stateless Hybrid Exact-LPC / 9-bit LPC-RED** side-FEC + raised-cosine boundary blending (`+3.1` to `+5.0 dB` under 15–25% bursty loss).
+- **[Done] Lossless Wi-Fi Resilience:** Adaptive 0/1/2-order LPC (`TAG_LPC_ADAPTIVE` at `344.6 ns/sf`, 100% bit-exact) + **Stateless Hybrid Exact-LPC / 9-bit LPC-RED** (`TAG_LPC_RED = 0xF2`, `MAX_LPC_RED_BYTES = 483`) side-FEC + raised-cosine boundary blending (`+3.1` to `+5.0 dB` under 15–25% bursty loss).
 - **[Done] 48 B `ASULCTR3` Feedback (`b"ASULCTR3-MAC"` HMAC-SHA256):** Splits `true_loss_permille` vs. `late_drop_permille`, adds `jitter_p95_us`, `owd_gradient_ms_x10`, `echo_tx_timestamp_us`, plus `0xA4` / `ASULCTR2` version-mismatch detection.
 - **[Done — New] WSOLA PLC Pitch-Search Optimization:** Caching + coarse-to-fine refinement cutting hot-path CPU by **`-55.8%`** (`4,596.2 → 2,030.9 ns/sf`).
 - **[Done — Pulled Forward from `v1.2`] Studio DSP Primitives:** Stereo L/R VU peak, lock-free **30s PCM16 WAV `AudioSnapshotRing`**, and **1 kHz `PingChimeGenerator`**.
@@ -52,14 +52,27 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
   - `edge_bt_a2dp_2g4_coex_torture` / `wifi_bt_a2dp_44k1_coex`: `late_drop` cut **`-68%` / `-69%`** (`568 → 181`, `532 → 167`) with `wifi_clean_*` locked at `20.02 ms` (`0/0` clicks).
 - **[Done — `W-EXP` Proven Winners]:**
   - **Consecutive Partial-Underrun Fade-In (`dsp.rs`):** 16-frame raised-cosine fade-in eliminates **100% of major clicks and `d1_spikes`** in `wifi_live_edge_60` (`clicks 3/6 → 0/4`, `OOB -80.3 → -108.9 dBFS`, `LSD 6.09 → 5.15 dB`) and `wifi_ap_clump_184` (`clicks 1/1 → 0/0`, `d1_spikes 1 → 0`) at `0.00 ms` latency cost.
-  - **Studio DSP Vectorization (`dsp.rs`, `sync_and_eq.rs`):** `AudioSnapshotRing::push_subframe` **`500.4 → 70.5 ns/sf`** (**-85.9%**, bringing it well inside the `400 ns/sf` hot-path budget) and `PingChimeGenerator::mix_into_subframe` **`1,347.5 → 592.1 ns/sf`** (**-56.1%**).
+  - **Studio DSP Vectorization (`dsp.rs`, `sync_and_eq.rs`):** `AudioSnapshotRing::push_subframe` **`500.4 → 70.5 ns/sf`** (**-85.9%**, well inside the `400 ns/sf` hot-path budget) and `PingChimeGenerator::mix_into_subframe` **`1,347.5 → 592.1 ns/sf`** (**-56.1%**).
+
+### Post-`W-EXP` — Studio Console v4, `W3-BH-*` Hardening, Full-Stack `StreamPreset` & SmartAuto Damping (`ebbcc99` → `f74f476`)
+- **[Done] Studio Console v4 & Cross-Platform UI Craft (`ebbcc99`, `ebd6d30`, `98ea899`, `a3f7de4`, `e1b7af1`, `f81806a`, `0376554`, `48e9cb2`, `f74f476`):**
+  - Shipped **Studio Console v4** in `desktop-gui` with **Carbon-Obsidian Dark** and **Braun Warm Aluminum Light** themes, live PPM meters, machined fader **double-click reset**, and a separated Desktop rail **Quit** power button.
+  - Completed Android UI overhaul, stable parity fixes, red-team FGS/state/firewall hardening, boosted **Android aura glow**, and **double-tap slider reset**.
+- **[Done] Zero-Regression Optimization & `W3-BH-*` Bug-Hunting Wave (`0e48761`, `2f01f51`, `6b51a22`, `ba6fdc5`, `bb539b1`, `82e1086`, `74a56df`):**
+  - Landed CPU/latency optimizations across Android/JNI, OS/desktop, and engine paths.
+  - Resolved 14+ confirmed defects across `W3-BH-ANDROID` (FGS mic/listen checks, API 37 local-net, IPv6 & idle guards), `W3-BH-ROUTING-CLI-BT` (6 routing, lip-sync & CLI bugs), and `W3-BH-PROTOCOL` (8 sequencer, wire, DSP & channel-role bugs).
+- **[Done] Full-Stack `StreamPreset`, `benchmark --opus` & Manual Lip-Sync Trim (`4f8cc49`, `bbbf2ac`, `ecb86b3`, `7ebc6d0`, `8cf6644`, `0497993`, `f5d3409`):**
+  - Froze `StreamPreset` (`Balanced` = `42`, `Gaming` = `43`, `Audiophile` = `44`) in `crates/protocol` (plus smooth FEC boundary splice) and wired it end-to-end across `host-engine` (with lower WASAPI buffer & instant BYE), `client-engine`/`sim-tests` (recovery deadlock & AAudio downgrade fixes, expanding `ci_quality_gate` to **22 gates** and **649 tests**), `android`/`jni` (RT-thread leak & ADPF fixes, roam rebind, codec-aware BT), `desktop-gui`, and `cli`.
+  - Added `as-ultra benchmark --opus`, manual video lip-sync trim, USB/AP hints, deferred null-sink cleanup on quit, and live override preservation across 2s refresh & socket rebinds.
+- **[Done] SmartAuto Wi-Fi Scan Ping-Pong Damping (`221c746`, `0048e05`):**
+  - Tuned `SMART_AUTO_SEVERE_ESCALATION_PERMILLE = 450` and `SMART_AUTO_RELEASE_REARM_WINDOW = 75 s` to eliminate SmartAuto oscillation under periodic OS Wi-Fi scans, fixed duplicate stop logs, and isolated CAS PID tests.
 
 ### Remaining to Cut `v1.1.0` Release
 - Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.
 
 ---
 
-## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0
+## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 *(Planned)*
 
 - **PC ↔ Phone Synergy:**
   - **SMTC / MPRIS2 Now-Playing Aura + Bidirectional Bridge:** Track/album-art ambient aura in the Listen Halo, lock-screen `MediaStyle` + Android 16/17 Promoted Live Update latency pill, and bidirectional volume/transport sync (`wire.rs` `10/11/12`).
@@ -75,7 +88,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion
+## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
 
 - **Isolated `crates/video-engine` + Camera Live Space:** Native Android `CameraX` + `MediaCodec` H.264 Baseline over `UDP 65531` / ADB `tcp:65531` with a strict **`500 ms` audio-health circuit breaker** (audio always wins), unlocking the 3rd Live Space (**Camera**) in the Android UI:
   - **M1:** USB ADB + desktop preview.
@@ -93,3 +106,11 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - `1.5 ms` aggressive / unpaced bursting PLC pacer & aggressive mid-ramp `delay_pressure` (confirmed regression in `sim_probe` during `v1.1` `EXP-OPT-02` verification)
 - Weakening `SCAN_SHIELD_HOLD` (`25 s → 2 s`) or accelerating scan-shield decay during periodic `250 ms` OS Wi-Fi scans (`W-EXP` `EXP-2`: `225–390 ms` blackouts every `3.2–3.8 s` enforce a `~275–307 ms` physical buffering floor; faster decay kept `p95` flat at `307.5 ms` while regressing SNR `-1.64 dB`, trims `8 → 11`, and late drops `253 → 299`)
 - `scrcpy` as core camera transport & UDP payloads `> 1,380 B` MTU
+
+---
+
+## Related Documentation
+
+- **[Architecture & Audio Engine](architecture.md)** — `wire v3`, resilience engines, Studio DSP, and security model.
+- **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
+- **[Documentation Index](README.md)** — Full documentation directory.
