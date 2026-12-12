@@ -781,21 +781,28 @@ pub fn clear_windows_target_capture_pid() {
     WINDOWS_TARGET_CAPTURE_PID.store(0, std::sync::atomic::Ordering::Release);
 }
 
+#[inline]
+fn clear_atomic_pid_if_matches(
+    slot: &std::sync::atomic::AtomicU32,
+    expected_pid: u32,
+) -> bool {
+    if expected_pid == 0 {
+        return false;
+    }
+    slot.compare_exchange(
+        expected_pid,
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::Relaxed,
+    )
+    .is_ok()
+}
+
 /// Atomically clear `WINDOWS_TARGET_CAPTURE_PID` back to `0` only if it still
 /// matches `expected_pid`, preventing an exiting old isolated app from
 /// clobbering a newly selected target PID and leaking Full System Audio.
 pub fn clear_windows_target_capture_pid_if_matches(expected_pid: u32) -> bool {
-    if expected_pid == 0 {
-        return false;
-    }
-    WINDOWS_TARGET_CAPTURE_PID
-        .compare_exchange(
-            expected_pid,
-            0,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::Relaxed,
-        )
-        .is_ok()
+    clear_atomic_pid_if_matches(&WINDOWS_TARGET_CAPTURE_PID, expected_pid)
 }
 
 /// Enumerate the PIDs behind every active/inactive CoreAudio render session on
@@ -1203,32 +1210,24 @@ Sink Input #13
 
     #[test]
     fn test_clear_windows_target_capture_pid_if_matches_cas() {
-        // Guard against parallel test interference on the process-global atomic.
-        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Exercise the exact CAS helper on an isolated AtomicU32 so parallel
+        // `HostEngine::stop()` calls in unrelated tests cannot race on the
+        // process-global `WINDOWS_TARGET_CAPTURE_PID` static.
+        let slot = std::sync::atomic::AtomicU32::new(2000);
 
         // Switching App A (1000) -> App B (2000): App A's late exit must NOT clear 2000.
-        WINDOWS_TARGET_CAPTURE_PID.store(2000, std::sync::atomic::Ordering::SeqCst);
-        assert!(!clear_windows_target_capture_pid_if_matches(1000));
-        assert_eq!(
-            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
-            2000
-        );
+        assert!(!clear_atomic_pid_if_matches(&slot, 1000));
+        assert_eq!(slot.load(std::sync::atomic::Ordering::SeqCst), 2000);
 
-        // Zero expected PID is never treated as a match.
+        // Zero expected PID is never treated as a match (neither on isolated nor global wrapper).
+        assert!(!clear_atomic_pid_if_matches(&slot, 0));
         assert!(!clear_windows_target_capture_pid_if_matches(0));
-        assert_eq!(
-            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
-            2000
-        );
+        assert_eq!(slot.load(std::sync::atomic::Ordering::SeqCst), 2000);
 
         // Matching PID (2000) clears atomically to 0 and returns true once.
-        assert!(clear_windows_target_capture_pid_if_matches(2000));
-        assert_eq!(
-            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        assert!(!clear_windows_target_capture_pid_if_matches(2000));
+        assert!(clear_atomic_pid_if_matches(&slot, 2000));
+        assert_eq!(slot.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!clear_atomic_pid_if_matches(&slot, 2000));
     }
 
     #[cfg(target_os = "linux")]
