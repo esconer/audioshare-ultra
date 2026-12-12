@@ -86,9 +86,12 @@ const MAX_STABILITY_OPUS_FLOOR_KBPS: u16 = 96;
 /// [`SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE`] required before Smart Auto may
 /// escalate from 5 ms (2 sf) to 10 ms (4 sf) framing.
 const SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS: u8 = 2;
-/// Single-window severe FEC threshold (25%) that bypasses the 2-window scan
-/// delay and arms 10 ms (4 sf) stability framing on the very first report.
-const SMART_AUTO_SEVERE_ESCALATION_PERMILLE: u16 = 250;
+/// Single-window severe FEC threshold (45%, ~225 ms lost inside a 500 ms
+/// feedback window) that bypasses the 2-window scan delay and arms 10 ms (4 sf)
+/// stability framing on the very first report. Keeping this above ~105-200 ms
+/// Android Wi-Fi background scan stalls (~210-400‰) stops single isolated OS
+/// scans from jumping straight to 10 ms framing after the scan already cleared.
+const SMART_AUTO_SEVERE_ESCALATION_PERMILLE: u16 = 450;
 /// Minimum spacing between distinct ~500 ms feedback observations. 350 ms
 /// collapses multi-client bursts inside one window without dropping a single
 /// client's 500 ms heartbeat that arrives a few ms early due to Wi-Fi jitter.
@@ -133,9 +136,10 @@ const SMART_AUTO_LOSS_HOLD: Duration = Duration::from_secs(12);
 const SMART_AUTO_RELEASE_STEP_PERMILLE: u16 = 25;
 const SMART_AUTO_RELEASE_INTERVAL: Duration = Duration::from_millis(500);
 /// A loss report within this window of a release below threshold is the
-/// fast-flapping pattern seen on fluctuating Wi-Fi links; it escalates the
-/// hold window instead of re-using the base 12 s every time.
-const SMART_AUTO_RELEASE_REARM_WINDOW: Duration = Duration::from_secs(20);
+/// periodic-flapping pattern seen on fluctuating Wi-Fi links and periodic
+/// ~25-70 s Android Wi-Fi background scans; it escalates the hold window
+/// (12 -> 36 -> 90 s) instead of re-using the base 12 s every time.
+const SMART_AUTO_RELEASE_REARM_WINDOW: Duration = Duration::from_secs(75);
 /// Continuous sub-threshold operation this long clears an escalated hold.
 const SMART_AUTO_HOLD_RESET_AFTER: Duration = Duration::from_secs(90);
 /// Ceiling for the escalated hold window (12 -> 36 -> 90 s).
@@ -3305,9 +3309,12 @@ impl HostEngine {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.worker_handle.take() {
+        let had_worker = if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
-        }
+            true
+        } else {
+            false
+        };
         // Dropping the monitor stops and joins its polling thread.
         self.volume_monitor = None;
         // Clear any leftover per-app isolation PID so a fresh HostEngine
@@ -3315,10 +3322,14 @@ impl HostEngine {
         app_routing::clear_windows_target_capture_pid();
         // Final snapshot after the TX thread has stopped: useful when a
         // session ends unexpectedly and the report is pulled offline.
-        audioshare_protocol::diagnostics::info(
-            "host",
-            format!("stop: {}", self.telemetry.diagnostics_summary().replace('\n', " | ")),
-        );
+        // Guard behind `had_worker` so `Drop::drop` calling `stop()` after an
+        // explicit `stop()` never emits a duplicate `[host] stop:` entry.
+        if had_worker {
+            audioshare_protocol::diagnostics::info(
+                "host",
+                format!("stop: {}", self.telemetry.diagnostics_summary().replace('\n', " | ")),
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -7857,9 +7868,9 @@ mod tests {
 
         // A high-loss burst re-arms the window and walks Tier 2 -> Tier 1 ->
         // Tier 0 in 500 ms steps instead of a single 3.9x bitrate jump. Start
-        // it past the 20 s flapping window (12 s + 20 s = 32 s) so this asserts
+        // it past the 75 s flapping window (12 s + 75 s = 87 s) so this asserts
         // paced release only (a quick re-exceedance would escalate the hold).
-        let t = base + Duration::from_secs(40);
+        let t = base + Duration::from_secs(90);
         assert_eq!(governor.update(130, t), 130);
         assert_eq!(governor.update(0, t + Duration::from_millis(11_900)), 130);
         assert_eq!(governor.update(0, t + Duration::from_millis(12_000)), 105);
@@ -7932,6 +7943,21 @@ mod tests {
         // A long, uninterrupted 90 s sub-threshold stretch clears the back-off.
         assert_eq!(governor.update(0, released_at + Duration::from_secs(90)), 0);
         assert_eq!(governor.hold_secs, 12);
+
+        // Periodic ~45-60 s Android Wi-Fi background scans (within 75 s of
+        // release) must still escalate hold_secs 12 -> 36 -> 90 s instead of
+        // ping-ponging Lossless <-> Opus at the base 12 s hold forever.
+        let p0 = released_at + Duration::from_secs(100);
+        assert_eq!(governor.update(180, p0), 180);
+        assert_eq!(governor.hold_secs, 12);
+        let p_rel = p0 + Duration::from_secs(16);
+        for step in 0..8 {
+            governor.update(0, p0 + Duration::from_secs(12) + Duration::from_millis(step * 500));
+        }
+        assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert!(governor.last_release_at.is_some());
+        assert_eq!(governor.update(180, p_rel + Duration::from_secs(55)), 180);
+        assert_eq!(governor.hold_secs, 36);
     }
 
     #[test]
@@ -8871,10 +8897,14 @@ mod tests {
         assert!(!gate.observe(0, 40, t + Duration::from_millis(1_500)));
         assert!(!gate.allows_four_subframes());
 
-        // Severe loss (>= 250‰) arms immediately on the first report without
-        // waiting for a second 500 ms window.
+        // A single 145 ms Android Wi-Fi scan stall (~290‰) must NOT bypass
+        // the 2-window gate; only catastrophic loss (>= 450‰) arms on window 1.
+        let mut single_scan = HighLossWindowGate::new();
+        assert!(!single_scan.observe(290, 290, t));
+        assert!(!single_scan.allows_four_subframes());
+
         let mut severe = HighLossWindowGate::new();
-        assert!(severe.observe(250, 250, t));
+        assert!(severe.observe(450, 450, t));
         assert!(severe.allows_four_subframes());
 
         // Two moderate high windows separated by a clean window never arm the gate.
