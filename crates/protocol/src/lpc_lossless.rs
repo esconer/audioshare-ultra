@@ -1600,7 +1600,8 @@ unsafe fn encode_lossless_subframe_avx512(
         let mut nib_hi: u64 = 0; // blocks 16..30 (56 bits)
         let mut block_idx = 0usize;
 
-        #[inline(always)]
+        #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+        #[inline]
         unsafe fn pack_ymm8_fast(
             zz: __m256i,
             out_ptr: *mut u8,
@@ -1682,7 +1683,8 @@ unsafe fn encode_lossless_subframe_avx512(
             }
         }
 
-        #[inline(always)]
+        #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+        #[inline]
         unsafe fn pack_zmm16_fast(
             zz: __m512i,
             out_ptr: *mut u8,

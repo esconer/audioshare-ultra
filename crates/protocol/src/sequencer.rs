@@ -626,20 +626,30 @@ unsafe fn hsum4_512_ps(
     c2: core::arch::x86_64::__m512,
     c3: core::arch::x86_64::__m512,
 ) -> core::arch::x86_64::__m128 {
-    unsafe {
-        use core::arch::x86_64::*;
-        let y0 = _mm256_add_ps(_mm512_castps512_ps256(c0), _mm512_extractf32x8_ps(c0, 1));
-        let y1 = _mm256_add_ps(_mm512_castps512_ps256(c1), _mm512_extractf32x8_ps(c1, 1));
-        let y2 = _mm256_add_ps(_mm512_castps512_ps256(c2), _mm512_extractf32x8_ps(c2, 1));
-        let y3 = _mm256_add_ps(_mm512_castps512_ps256(c3), _mm512_extractf32x8_ps(c3, 1));
-        let h01 = _mm256_hadd_ps(y0, y1);
-        let h23 = _mm256_hadd_ps(y2, y3);
-        let h0123 = _mm256_hadd_ps(h01, h23);
-        _mm_add_ps(
-            _mm256_castps256_ps128(h0123),
-            _mm256_extractf128_ps(h0123, 1),
-        )
-    }
+    use core::arch::x86_64::*;
+    let y0 = _mm256_add_ps(
+        _mm512_castps512_ps256(c0),
+        _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(c0), 1)),
+    );
+    let y1 = _mm256_add_ps(
+        _mm512_castps512_ps256(c1),
+        _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(c1), 1)),
+    );
+    let y2 = _mm256_add_ps(
+        _mm512_castps512_ps256(c2),
+        _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(c2), 1)),
+    );
+    let y3 = _mm256_add_ps(
+        _mm512_castps512_ps256(c3),
+        _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(c3), 1)),
+    );
+    let h01 = _mm256_hadd_ps(y0, y1);
+    let h23 = _mm256_hadd_ps(y2, y3);
+    let h0123 = _mm256_hadd_ps(h01, h23);
+    _mm_add_ps(
+        _mm256_castps256_ps128(h0123),
+        _mm256_extractf128_ps(h0123, 1),
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
