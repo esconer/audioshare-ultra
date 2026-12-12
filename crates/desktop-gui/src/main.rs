@@ -15,6 +15,7 @@ use audioshare_host_engine::app_routing::{
 };
 use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, reset_video_lipsync_offset_blocking,
+    LipsyncSessionTracker,
 };
 use audioshare_host_engine::discovery_and_os::{
     open_os_firewall_ports_with_status, set_os_boot_autostart, AdbUsbWatcher,
@@ -27,13 +28,14 @@ use audioshare_host_engine::discovery_and_os::is_windows_firewall_configured;
 use audioshare_host_engine::virtual_mic::{PhoneMicReceiver, PhoneRxRoutingMode, PHONE_MIC_PORT};
 use audioshare_host_engine::{
     is_usb_subnet_ip, list_valid_host_interfaces, ConnectedClient, HostConfig, HostEngine,
-    NetworkInterfaceInfo, DEFAULT_PORT,
+    NetworkInterfaceInfo, DEFAULT_PORT, MANUAL_LIPSYNC_TRIM_MAX_MS, MANUAL_LIPSYNC_TRIM_MIN_MS,
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::AudioSnapshotRing;
 use audioshare_protocol::latency::{codec_mode_name, DESKTOP_OUTPUT_BUFFER_MS, SUBFRAME_MS};
 use audioshare_protocol::lpc_lossless::QualityProfile;
 use audioshare_protocol::sync_and_eq::{build_qr_connect_uri, ChannelRole};
+use audioshare_protocol::wire::StreamPreset;
 use eframe::egui;
 use ui_widgets as uw;
 
@@ -446,6 +448,8 @@ struct AudioShareApp {
     hotspot_task_in_flight: bool,
     audio_apps_task_in_flight: bool,
     app_route_task_in_flight: bool,
+    pending_restore_all_apps: bool,
+    pending_restore_deferred_module: Option<String>,
     phone_mic_task_in_flight: bool,
     snapshot_export_in_flight: bool,
     /// Set once by `shutdown_resources()` (called from `on_exit` and `Drop`) so
@@ -473,6 +477,7 @@ struct AudioShareApp {
     adb_watcher: Option<AdbUsbWatcher>,
     os_guard: Option<VirtualSpeakerAndRadioGuard>,
     radio_guard: Option<RadioLowLatencyGuard>,
+    stream_preset: StreamPreset,
     quality_profile: QualityProfile,
     prefer_opus: bool,
     target_bitrate_kbps: u16,
@@ -480,9 +485,12 @@ struct AudioShareApp {
     enable_smart_dtx: bool,
     enable_virtual_speaker: bool,
     auto_bt_video_lipsync: bool,
+    manual_lipsync_trim_ms: i16,
     enable_group_sync: bool,
     group_sync_trim_ms: u16,
-    last_applied_bt_delay: u16,
+    lipsync_tracker: LipsyncSessionTracker,
+    broadcast_zero_peers_since: Option<Instant>,
+    listen_zero_hosts_since: Option<Instant>,
     host_master_volume: u8,
     use_test_tone: bool,
     host_status_msg: String,
@@ -539,6 +547,7 @@ struct AudioShareApp {
 /// offset helper for every step spawns a `pactl` process and can make the
 /// video offset audibly hunt. Apply the first non-zero report, reset when the
 /// delay returns to zero, and otherwise ignore changes smaller than 10 ms.
+#[cfg_attr(not(test), allow(dead_code))]
 fn should_apply_lipsync(new_delay_ms: u16, last_delay_ms: u16) -> bool {
     if new_delay_ms == last_delay_ms {
         return false;
@@ -553,6 +562,7 @@ fn should_apply_lipsync(new_delay_ms: u16, last_delay_ms: u16) -> bool {
 /// changed. Turning the feature off must actively clear a previously applied
 /// sink offset: otherwise the last Bluetooth delay stays latched into the
 /// default sink and every other audio source keeps playing behind the video.
+#[cfg_attr(not(test), allow(dead_code))]
 fn lipsync_offset_to_apply(
     enabled: bool,
     bt_delay_ms: u16,
@@ -838,6 +848,31 @@ fn adaptive_repaint_interval_ms(
 /// Format a single connected peer line for the host diagnostics clipboard report.
 /// `c.hardware_delay_ms` carries the client's effective unaligned delay on the
 /// wire, so display it as `eff_delay={}ms` rather than `hw={}ms`.
+/// Format a single connected peer row for the Host Latency HUD.
+/// `c.hardware_delay_ms` carries the client's effective unaligned delay on the
+/// wire, so display it as `Eff {} ms` (matching `format_host_peer_diagnostics_line`).
+fn format_host_peer_hud_line(c: &ConnectedClient) -> String {
+    let badge = if c.is_usb { "[USB]" } else { "[Wi-Fi]" };
+    format!(
+        "{} {} | Loss {:.1}% | BT {} ms | Eff {} ms | Vol {}%{}",
+        badge,
+        c.addr,
+        f32::from(c.fec_rate_permille) / 10.0,
+        c.bluetooth_delay_ms,
+        c.hardware_delay_ms,
+        c.client_volume,
+        if c.muted { " | MUTED" } else { "" }
+    )
+}
+
+/// Returns `true` when Broadcast has 0 peers or Listen discovers 0 hosts for
+/// at least 6 seconds, indicating probable router AP-isolation or firewall block.
+fn should_show_ap_isolation_hint(zero_since: Option<Instant>, now: Instant) -> bool {
+    zero_since
+        .map(|since| now.saturating_duration_since(since) >= Duration::from_secs(6))
+        .unwrap_or(false)
+}
+
 fn format_host_peer_diagnostics_line(c: &ConnectedClient) -> String {
     format!(
         "\nPeer    : {} usb={} loss={:.1}% true_loss={:.1}% late_drop={:.1}% jitter_p95={}us owd_grad={:+.1}ms bt={}ms eff_delay={}ms gaming={} muted={}",
@@ -1012,6 +1047,8 @@ impl AudioShareApp {
             hotspot_task_in_flight: false,
             audio_apps_task_in_flight: false,
             app_route_task_in_flight: false,
+            pending_restore_all_apps: false,
+            pending_restore_deferred_module: None,
             phone_mic_task_in_flight: false,
             snapshot_export_in_flight: false,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -1029,6 +1066,7 @@ impl AudioShareApp {
             adb_watcher: None,
             os_guard: None,
             radio_guard: None,
+            stream_preset: StreamPreset::Balanced,
             quality_profile: QualityProfile::SmartAuto,
             prefer_opus: true,
             target_bitrate_kbps: 256,
@@ -1036,9 +1074,12 @@ impl AudioShareApp {
             enable_smart_dtx: true,
             enable_virtual_speaker: false,
             auto_bt_video_lipsync: true,
+            manual_lipsync_trim_ms: 0,
             enable_group_sync: true,
             group_sync_trim_ms: 0,
-            last_applied_bt_delay: 0,
+            lipsync_tracker: LipsyncSessionTracker::new(),
+            broadcast_zero_peers_since: None,
+            listen_zero_hosts_since: None,
             host_master_volume: 100,
             use_test_tone: false,
             host_status_msg: "Ready to broadcast 48 kHz studio audio.".into(),
@@ -1197,7 +1238,9 @@ impl AudioShareApp {
              night_mode_drc={}\n\
              latency_debug={}\n\
              gaming_hard_lock={}\n\
-             phone_rx_mode={}\n",
+             phone_rx_mode={}\n\
+             stream_preset={}\n\
+             manual_lipsync_trim_ms={}\n",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,
@@ -1227,6 +1270,8 @@ impl AudioShareApp {
             self.latency_debug,
             self.gaming_hard_lock,
             self.phone_rx_mode as u8,
+            self.stream_preset.as_u8(),
+            self.manual_lipsync_trim_ms,
         );
         // Write to a temp file then rename so a crash cannot truncate the live
         // config, and keep the secrets owner-only on Unix.
@@ -1347,6 +1392,17 @@ impl AudioShareApp {
                             self.phone_rx_mode = PhoneRxRoutingMode::VirtualMicForCalls;
                         }
                     }
+                    "stream_preset" => {
+                        if let Ok(n) = v.trim().parse::<u8>() {
+                            self.stream_preset = StreamPreset::from_u8(n);
+                        }
+                    }
+                    "manual_lipsync_trim_ms" => {
+                        if let Ok(n) = v.trim().parse::<i16>() {
+                            self.manual_lipsync_trim_ms =
+                                n.clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1372,10 +1428,10 @@ impl AudioShareApp {
     fn toggle_host(&mut self, ctx: Option<&egui::Context>) {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
-            if self.last_applied_bt_delay != 0 {
+            if self.lipsync_tracker.should_apply(0) {
                 apply_automatic_video_lipsync_offset_ms(0);
-                self.last_applied_bt_delay = 0;
             }
+            self.broadcast_zero_peers_since = None;
             if self.selected_app_idx.is_some() {
                 let deferred_module = self
                     .os_guard
@@ -1444,6 +1500,9 @@ impl AudioShareApp {
                         .telemetry
                         .host_volume
                         .store(self.host_master_volume, Ordering::Relaxed);
+                    engine
+                        .telemetry
+                        .set_manual_lipsync_trim_ms(self.manual_lipsync_trim_ms);
                     self.os_guard = Some(guard);
                     // The beacon reads this atomic on every advertisement, so
                     // apply_pin_now can flip `enc` live without a restart.
@@ -1529,6 +1588,7 @@ impl AudioShareApp {
             enable_binaural_crossfeed: !self.dsp_bypass && self.binaural_crossfeed,
             enable_night_mode: !self.dsp_bypass && self.night_mode_drc,
             gaming_mode_hard_lock: self.gaming_hard_lock,
+            latency_preset: self.stream_preset,
             ..ClientStartupOptions::default()
         }
     }
@@ -1568,6 +1628,69 @@ impl AudioShareApp {
         c.telemetry
             .gaming_mode_hard_lock
             .store(self.gaming_hard_lock, Ordering::Relaxed);
+    }
+
+    /// Apply a 1-click [`StreamPreset`] across Host, Client, and persisted UI state.
+    fn apply_stream_preset(&mut self, preset: StreamPreset) {
+        self.stream_preset = preset;
+        self.quality_profile = preset.default_quality_profile();
+        self.gaming_hard_lock = preset.enables_gaming_lock();
+        self.usb_low_latency_pacing = matches!(preset, StreamPreset::Gaming);
+
+        if let Some(ref host) = self.host_engine {
+            host.telemetry
+                .quality_profile
+                .store(self.quality_profile as u8, Ordering::Relaxed);
+            host.telemetry.configured_subframes_per_packet.store(
+                if self.usb_low_latency_pacing { 1 } else { 2 },
+                Ordering::Relaxed,
+            );
+        }
+        if let Some(ref client) = self.client_engine {
+            client.set_stream_preset(preset);
+            self.last_remote_mode_cmd = Some(preset.to_requested_mode());
+        }
+    }
+
+    /// Render the compact 3-button Balanced / Gaming / Audiophile preset strip.
+    fn render_stream_preset_strip(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let dark = self.dark_mode;
+        let p = uw::Palette::for_mode(dark);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Preset")
+                    .size(11.5)
+                    .strong()
+                    .color(p.muted_text),
+            );
+            ui.label(
+                egui::RichText::new(match self.stream_preset {
+                    StreamPreset::Balanced => "Adaptive Wi-Fi · Smart Auto",
+                    StreamPreset::Gaming => "Ultra-Low Latency · 5 ms Lock",
+                    StreamPreset::Audiophile => "Bit-Exact Studio Lossless",
+                })
+                .size(11.0)
+                .color(p.muted_text),
+            );
+        });
+        ui.add_space(4.0);
+        let presets = [
+            ("Balanced", "Smart Auto"),
+            ("Gaming", "Low Latency"),
+            ("Audiophile", "Lossless"),
+        ];
+        if let Some(chosen) = uw::segmented_mode_bar(
+            ui,
+            dark,
+            usize::from(self.stream_preset.as_u8()),
+            &presets,
+            egui::Id::unique(id_salt),
+        ) {
+            let next = StreamPreset::from_u8(chosen as u8);
+            self.apply_stream_preset(next);
+            self.save_persistent_config();
+            self.show_toast(format!("Preset switched to {}", next.label()));
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1787,29 +1910,25 @@ impl AudioShareApp {
         ctx: Option<&egui::Context>,
         deferred_null_sink_module: Option<String>,
     ) {
+        self.selected_app_idx = None;
         if self.app_route_task_in_flight {
-            if deferred_null_sink_module.is_some() {
-                // Ensure a detached module ID is still unloaded after restore
-                // completes even if another app-route task is already in flight.
-                std::thread::spawn(move || {
-                    let _ = restore_all_apps_to_default_sink();
-                    VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(
-                        deferred_null_sink_module,
-                    );
-                });
+            self.pending_restore_all_apps = true;
+            if let Some(module_id) = deferred_null_sink_module {
+                self.pending_restore_deferred_module = Some(module_id);
             }
+            self.app_route_status = "Queued system audio restore…".into();
             return;
         }
+        self.pending_restore_all_apps = false;
+        let module_to_unload =
+            deferred_null_sink_module.or_else(|| self.pending_restore_deferred_module.take());
         self.app_route_task_in_flight = true;
-        self.selected_app_idx = None;
         self.app_route_status = "Restoring full system audio…".into();
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.cloned();
         std::thread::spawn(move || {
             let msg = restore_all_apps_to_default_sink();
-            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(
-                deferred_null_sink_module,
-            );
+            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(module_to_unload);
             let _ = tx.send(BgTaskResult::AppRestore { msg });
             if let Some(c) = ctx_clone {
                 c.request_repaint();
@@ -2009,6 +2128,12 @@ impl AudioShareApp {
                 result,
             } => {
                 self.app_route_task_in_flight = false;
+                if self.pending_restore_all_apps {
+                    // User requested a full restore while this route was in
+                    // flight: keep `selected_app_idx` cleared and drain now.
+                    self.selected_app_idx = None;
+                    return true;
+                }
                 match result {
                     Ok(msg) => {
                         self.selected_app_idx = self
@@ -2033,7 +2158,7 @@ impl AudioShareApp {
             BgTaskResult::AppRestore { msg } => {
                 self.app_route_task_in_flight = false;
                 self.app_route_status = msg;
-                false
+                self.pending_restore_all_apps
             }
             BgTaskResult::PhoneMicStart {
                 requested_mode,
@@ -2115,8 +2240,9 @@ impl AudioShareApp {
             // repaint scheduled; make sure the banner gets drawn.
             ctx.request_repaint();
         }
-        if needs_app_restore {
-            self.dispatch_restore_all_apps(Some(ctx));
+        if needs_app_restore || (self.pending_restore_all_apps && !self.app_route_task_in_flight) {
+            let deferred = self.pending_restore_deferred_module.take();
+            self.dispatch_restore_all_apps_then_unload(Some(ctx), deferred);
         }
     }
 
@@ -2127,20 +2253,25 @@ impl AudioShareApp {
             return;
         }
         let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
-        let restore_apps = self.selected_app_idx.is_some() || self.app_route_task_in_flight;
+        let restore_apps = self.selected_app_idx.is_some()
+            || self.app_route_task_in_flight
+            || self.pending_restore_all_apps;
         self.firewall_task_in_flight = false;
         self.firewall_probe_in_flight = false;
         self.hotspot_task_in_flight = false;
         self.audio_apps_task_in_flight = false;
         self.app_route_task_in_flight = false;
+        self.pending_restore_all_apps = false;
+        self.pending_restore_deferred_module = None;
         self.phone_mic_task_in_flight = false;
         self.snapshot_export_in_flight = false;
 
-        if self.last_applied_bt_delay != 0 {
+        if self.lipsync_tracker.needs_shutdown_reset() {
             // Synchronous reset: a detached thread would be killed by process
-            // exit and leave the system speaker with a stale +Nms offset.
+            // exit and leave the system speaker with a stale +Nms offset, even
+            // if an async 0 ms reset was already dispatched on stop/disconnect.
             reset_video_lipsync_offset_blocking();
-            self.last_applied_bt_delay = 0;
+            self.lipsync_tracker = LipsyncSessionTracker::new();
         }
         if stop_hotspot {
             DirectHotspotController::stop_direct_hotspot();
@@ -2268,6 +2399,17 @@ impl eframe::App for AudioShareApp {
         // Only scan LAN/USB beacons while the Receive tab is visible.
         if let Some(ref scanner) = self.scanner {
             scanner.set_paused(self.tab != WorkspaceTab::Listen || is_minimized);
+            let listen_idle_empty = self.tab == WorkspaceTab::Listen
+                && !is_minimized
+                && self.client_engine.is_none()
+                && scanner.discovered_hosts().is_empty();
+            if listen_idle_empty {
+                self.listen_zero_hosts_since.get_or_insert_with(Instant::now);
+            } else {
+                self.listen_zero_hosts_since = None;
+            }
+        } else {
+            self.listen_zero_hosts_since = None;
         }
         // Hold low-latency Wi-Fi radio guard during Listen / Phone -> PC when
         // Host `os_guard` is not already holding it; release when idle.
@@ -2370,14 +2512,20 @@ impl eframe::App for AudioShareApp {
                 self.last_rate_calc = Instant::now();
             }
 
-            let lipsync = lipsync_offset_to_apply(
-                self.auto_bt_video_lipsync,
-                total_lipsync_ms,
-                self.last_applied_bt_delay,
-            );
-            if let Some(offset) = lipsync {
-                apply_automatic_video_lipsync_offset_ms(offset);
-                self.last_applied_bt_delay = offset;
+            if client_count == 0 {
+                self.broadcast_zero_peers_since
+                    .get_or_insert_with(Instant::now);
+            } else {
+                self.broadcast_zero_peers_since = None;
+            }
+
+            let target_lipsync = if self.auto_bt_video_lipsync {
+                total_lipsync_ms
+            } else {
+                0
+            };
+            if self.lipsync_tracker.should_apply(target_lipsync) {
+                apply_automatic_video_lipsync_offset_ms(target_lipsync);
             }
 
             if let Some(ref mut guard) = self.os_guard {
@@ -3485,6 +3633,85 @@ impl AudioShareApp {
             .as_ref()
             .map(|h| h.telemetry.video_lipsync_offset_ms())
             .unwrap_or(0);
+        let bt_10ms_gate_active = self
+            .host_engine
+            .as_ref()
+            .map(|h| h.telemetry.bt_10ms_gate_active.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        let usb_cable_ready = self
+            .adb_watcher
+            .as_ref()
+            .map(|w| w.usb_device_connected.load(Ordering::Relaxed))
+            .unwrap_or(false);
+
+        if bt_10ms_gate_active || usb_cable_ready {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if bt_10ms_gate_active {
+                    uw::status_pill(
+                        ui,
+                        "BT 10ms Gate Active — smooth 10 ms Opus framing for Bluetooth earbuds",
+                        p.ok_bg,
+                        p.ok_fg,
+                    );
+                }
+                if usb_cable_ready {
+                    uw::status_pill(
+                        ui,
+                        "USB Cable Ready (ADB) — zero-jitter USB link detected",
+                        egui::Color32::from_rgba_unmultiplied(
+                            p.sig_cyan.r(),
+                            p.sig_cyan.g(),
+                            p.sig_cyan.b(),
+                            30,
+                        ),
+                        p.sig_cyan,
+                    );
+                }
+            });
+        }
+
+        if self.host_engine.is_some()
+            && should_show_ap_isolation_hint(self.broadcast_zero_peers_since, Instant::now())
+        {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(p.warn_bg)
+                .stroke(egui::Stroke::new(1.0, p.sig_amber))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "No receivers connected after 6s — router AP Isolation or Firewall may be blocking UDP 65530-65532.",
+                            )
+                            .size(11.5)
+                            .color(p.warn_fg),
+                        );
+                        if ui.small_button("Direct Hotspot").clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.switch_tab(WorkspaceTab::Network);
+                            if !self.direct_hotspot_active && !self.hotspot_task_in_flight {
+                                self.dispatch_hotspot_start(&ctx);
+                            }
+                        }
+                        if ui.small_button("USB ADB").clicked() {
+                            self.usb_low_latency_pacing = true;
+                            if let Some(ref host) = self.host_engine {
+                                host.telemetry
+                                    .configured_subframes_per_packet
+                                    .store(1, Ordering::Relaxed);
+                            }
+                            self.save_persistent_config();
+                            self.show_toast(
+                                "USB ADB ready: connect phone via USB with USB Debugging enabled (or tap USB in the phone app).",
+                            );
+                        }
+                    });
+                });
+        }
+
         if let Some(hw_banner) = format_host_hardware_delay_banner(
             bt_delay,
             downstream_delay,
@@ -3735,6 +3962,8 @@ impl AudioShareApp {
                     .color(p.ink_primary),
             );
             ui.add_space(4.0);
+            self.render_stream_preset_strip(ui, "broadcast_stream_presets");
+            ui.add_space(6.0);
 
             let mode_idx = match self.quality_profile {
                 QualityProfile::SmartAuto => 0,
@@ -3930,6 +4159,48 @@ impl AudioShareApp {
                     &mut self.auto_bt_video_lipsync,
                 ) {
                     self.save_persistent_config();
+                }
+                {
+                    let mut trim_f = f32::from(self.manual_lipsync_trim_ms);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Manual Lip-Sync Trim:")
+                                .size(11.5)
+                                .color(p.muted_text),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:+} ms", self.manual_lipsync_trim_ms))
+                                .size(11.5)
+                                .monospace()
+                                .color(p.sig_cyan),
+                        );
+                        if self.manual_lipsync_trim_ms != 0 && ui.small_button("Reset 0").clicked() {
+                            self.manual_lipsync_trim_ms = 0;
+                            if let Some(ref host) = self.host_engine {
+                                host.telemetry.set_manual_lipsync_trim_ms(0);
+                            }
+                            self.save_persistent_config();
+                        }
+                    });
+                    let lipsync_resp = uw::machined_fader(
+                        ui,
+                        dark,
+                        &mut trim_f,
+                        f32::from(MANUAL_LIPSYNC_TRIM_MIN_MS)..=f32::from(MANUAL_LIPSYNC_TRIM_MAX_MS),
+                        0.0,
+                        p.sig_cyan,
+                    );
+                    if lipsync_resp.changed {
+                        self.manual_lipsync_trim_ms = (trim_f.round() as i16)
+                            .clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
+                        if let Some(ref host) = self.host_engine {
+                            host.telemetry
+                                .set_manual_lipsync_trim_ms(self.manual_lipsync_trim_ms);
+                        }
+                    }
+                    if lipsync_resp.committed {
+                        self.save_persistent_config();
+                    }
                 }
                 if uw::setting_switch_row(
                     ui,
@@ -4488,6 +4759,10 @@ impl AudioShareApp {
                 });
             });
 
+            ui.add_space(4.0);
+            self.render_stream_preset_strip(ui, "listen_stream_presets");
+            ui.add_space(4.0);
+
             if discovered.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
@@ -4497,6 +4772,38 @@ impl AudioShareApp {
                     .size(11.5)
                     .color(p.muted_text),
                 );
+                if self.client_engine.is_none()
+                    && should_show_ap_isolation_hint(self.listen_zero_hosts_since, Instant::now())
+                {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.warn_bg)
+                        .stroke(egui::Stroke::new(1.0, p.sig_amber))
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No hosts found after 6s — router AP Isolation or Firewall may block discovery.",
+                                    )
+                                    .size(11.0)
+                                    .color(p.warn_fg),
+                                );
+                                if ui.small_button("Direct Hotspot").clicked() {
+                                    self.switch_tab(WorkspaceTab::Network);
+                                }
+                                if ui.small_button("USB ADB").clicked() {
+                                    self.client_manual_ip_open = true;
+                                    self.usb_buffer_mode = true;
+                                    self.manual_server_ip = format!("127.0.0.1:{}", DEFAULT_PORT);
+                                    self.show_toast(
+                                        "USB ADB target pre-filled (127.0.0.1) — click Connect.",
+                                    );
+                                }
+                            });
+                        });
+                }
             } else {
                 ui.add_space(4.0);
                 for host in &discovered {
@@ -5819,6 +6126,9 @@ impl AudioShareApp {
                     );
                     uw::status_pill(ui, "wire v3 (0xA5)", p.ok_bg, p.ok_fg);
                     uw::status_pill(ui, codec_name, p.ok_bg, p.ok_fg);
+                    if host.telemetry.bt_10ms_gate_active.load(Ordering::Relaxed) {
+                        uw::status_pill(ui, "BT 10ms Gate", p.warn_bg, p.warn_fg);
+                    }
                 });
                 ui.add_space(4.0);
                 ui.columns(3, |cols| {
@@ -5892,21 +6202,11 @@ impl AudioShareApp {
                     ui.add_space(6.0);
                     ui.separator();
                     for c in &clients {
-                        let badge = if c.is_usb { "[USB]" } else { "[Wi-Fi]" };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} {} | Loss {:.1}% | BT {} ms | DAC {} ms | Vol {}%{}",
-                                badge,
-                                c.addr,
-                                f32::from(c.fec_rate_permille) / 10.0,
-                                c.bluetooth_delay_ms,
-                                c.hardware_delay_ms,
-                                c.client_volume,
-                                if c.muted { " | MUTED" } else { "" }
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.ink_primary),
+                            egui::RichText::new(format_host_peer_hud_line(c))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.ink_primary),
                         );
                         ui.label(
                             egui::RichText::new(format!(
@@ -7303,5 +7603,128 @@ pairing_pin=482910
         app.firewall_probe_in_flight = true;
         app.shutdown_resources();
         assert!(!app.firewall_probe_in_flight);
+    }
+
+    #[test]
+    fn test_lipsync_session_tracker_resets_on_quit_after_host_stop_or_bt_disconnect() {
+        let mut app = AudioShareApp::test_instance();
+        assert!(!app.lipsync_tracker.needs_shutdown_reset());
+
+        // Simulate BT headset active (180 ms) then BT disconnect / host stop (async 0 ms).
+        assert!(app.lipsync_tracker.should_apply(180));
+        assert!(app.lipsync_tracker.needs_shutdown_reset());
+        assert!(app.lipsync_tracker.should_apply(0));
+        assert_eq!(app.lipsync_tracker.last_applied_ms(), 0);
+        // Bug #1 regression guard: even though last_applied is 0, quit must still
+        // see `needs_shutdown_reset() == true` until `shutdown_resources()` runs.
+        assert!(app.lipsync_tracker.needs_shutdown_reset());
+
+        app.shutdown_resources();
+        assert!(!app.lipsync_tracker.needs_shutdown_reset());
+    }
+
+    #[test]
+    fn test_format_host_peer_hud_line_uses_eff_label() {
+        let client = ConnectedClient {
+            addr: SocketAddr::from(([192, 168, 1, 77], 65530)),
+            last_seen: Instant::now(),
+            is_usb: true,
+            fec_rate_permille: 25,
+            bluetooth_delay_ms: 140,
+            hardware_delay_ms: 34,
+            client_volume: 85,
+            muted: true,
+            gaming_lock: false,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 1200,
+            owd_gradient_ms_x10: 0,
+            feedback_window: audioshare_protocol::wire::FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        };
+        let line = format_host_peer_hud_line(&client);
+        assert!(line.contains("[USB]"));
+        assert!(line.contains("BT 140 ms"));
+        assert!(line.contains("Eff 34 ms"));
+        assert!(!line.contains("DAC "));
+        assert!(line.contains("Vol 85% | MUTED"));
+    }
+
+    #[test]
+    fn test_pending_restore_all_apps_drains_after_in_flight_route_completes() {
+        let mut app = AudioShareApp::test_instance();
+        app.audio_apps = vec![AudioAppEntry {
+            id: 42,
+            pid: 4242,
+            name: "Firefox".into(),
+        }];
+        app.selected_app_idx = Some(0);
+        app.app_route_task_in_flight = true;
+
+        // Request restore while an app-route worker is still in flight.
+        app.dispatch_restore_all_apps_then_unload(None, Some("99".into()));
+        assert_eq!(app.selected_app_idx, None);
+        assert!(app.pending_restore_all_apps);
+        assert_eq!(app.pending_restore_deferred_module.as_deref(), Some("99"));
+
+        // When the in-flight AppRoute completes, it must NOT re-select the app
+        // and must signal `drain_bg_tasks` (`true`) to dispatch the queued restore.
+        let needs_restore = app.apply_bg_task_result(BgTaskResult::AppRoute {
+            app_id: 42,
+            app_pid: 4242,
+            result: Ok("Isolated Firefox".into()),
+        });
+        assert!(needs_restore);
+        assert!(!app.app_route_task_in_flight);
+        assert_eq!(app.selected_app_idx, None);
+        assert!(app.pending_restore_all_apps);
+    }
+
+    #[test]
+    fn test_stream_preset_application_and_config_roundtrip() {
+        let mut app = AudioShareApp::test_instance();
+        app.apply_stream_preset(StreamPreset::Gaming);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(app.quality_profile, QualityProfile::LowLatencyCompressed);
+        assert!(app.gaming_hard_lock);
+        assert!(app.usb_low_latency_pacing);
+
+        let opts = app.build_client_startup_options();
+        assert_eq!(opts.latency_preset, StreamPreset::Gaming);
+        assert!(opts.gaming_mode_hard_lock);
+
+        app.apply_stream_preset(StreamPreset::Audiophile);
+        assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+        assert_eq!(app.quality_profile, QualityProfile::StudioLossless);
+        assert!(!app.gaming_hard_lock);
+        assert!(!app.usb_low_latency_pacing);
+
+        app.parse_config_string("stream_preset=1
+manual_lipsync_trim_ms=999
+");
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(app.manual_lipsync_trim_ms, MANUAL_LIPSYNC_TRIM_MAX_MS);
+
+        app.parse_config_string("manual_lipsync_trim_ms=-999
+");
+        assert_eq!(app.manual_lipsync_trim_ms, MANUAL_LIPSYNC_TRIM_MIN_MS);
+    }
+
+    #[test]
+    fn test_ap_isolation_hint_six_second_threshold() {
+        let start = Instant::now();
+        assert!(!should_show_ap_isolation_hint(None, start));
+        assert!(!should_show_ap_isolation_hint(
+            Some(start),
+            start + Duration::from_secs(5)
+        ));
+        assert!(should_show_ap_isolation_hint(
+            Some(start),
+            start + Duration::from_secs(6)
+        ));
+        assert!(should_show_ap_isolation_hint(
+            Some(start),
+            start + Duration::from_secs(12)
+        ));
     }
 }
