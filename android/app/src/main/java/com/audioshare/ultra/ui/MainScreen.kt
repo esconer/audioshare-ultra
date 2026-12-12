@@ -325,9 +325,32 @@ private fun MainScreenContent(
 
     fun selectStreamPreset(preset: Int) {
         val clamped = preset.coerceIn(0, 2)
-        vm.update { it.copy(streamPreset = clamped) }
-        prefs.edit().putInt("stream_preset", clamped).apply()
+        val syncedQualityMode = when (clamped) {
+            1 -> 2 // Gaming -> LowLatencyCompressed
+            2 -> 1 // Audiophile -> StudioLossless
+            else -> 0 // Balanced -> Smart Auto
+        }
+        val syncedGamingLock = clamped == 1
+        vm.update {
+            it.copy(
+                streamPreset = clamped,
+                qualityMode = syncedQualityMode,
+                gamingLock = syncedGamingLock
+            )
+        }
+        prefs.edit()
+            .putInt("stream_preset", clamped)
+            .putInt("quality_mode", syncedQualityMode)
+            .putBoolean("gaming_lock", syncedGamingLock)
+            .apply()
         runCatching { AudioEngineService.nativeSetStreamPreset(clamped) }
+        runCatching {
+            AudioEngineService.nativeSetStartupPreferences(
+                clamped,
+                AudioEngineService.qualityModeToMediaCmd(syncedQualityMode),
+                AudioEngineService.bitrateKbpsToMediaCmd(vm.uiState.value.compressedBitrateKbps)
+            )
+        }
     }
 
     fun selectHostQualityMode(mode: Int, mediaCmd: Int) {
@@ -335,9 +358,24 @@ private fun MainScreenContent(
             scope.launch { snackbarHostState.showSnackbar("Connect to a host to control host mode") }
             return
         }
-        vm.update { it.copy(qualityMode = mode) }
-        prefs.edit().putInt("quality_mode", mode).apply()
+        val nextPreset = when (vm.uiState.value.streamPreset) {
+            1 -> if (mode == 2) 1 else 0
+            2 -> if (mode == 1) 2 else 0
+            else -> 0
+        }
+        vm.update { it.copy(streamPreset = nextPreset, qualityMode = mode) }
+        prefs.edit()
+            .putInt("stream_preset", nextPreset)
+            .putInt("quality_mode", mode)
+            .apply()
         AudioEngineService.nativeSendMediaCommand(mediaCmd)
+        runCatching {
+            AudioEngineService.nativeSetStartupPreferences(
+                nextPreset,
+                mediaCmd,
+                AudioEngineService.bitrateKbpsToMediaCmd(vm.uiState.value.compressedBitrateKbps)
+            )
+        }
     }
 
     fun applyBtOverrideLive(rawMs: Int) {
@@ -1566,6 +1604,14 @@ private fun MainScreenContent(
                     vm.update { it.copy(compressedBitrateKbps = kbps) }
                     prefs.edit().putInt("target_bitrate_kbps", kbps).apply()
                     AudioEngineService.nativeSendMediaCommand(30 + idx)
+                    runCatching {
+                        val snap = vm.uiState.value
+                        AudioEngineService.nativeSetStartupPreferences(
+                            snap.streamPreset,
+                            AudioEngineService.qualityModeToMediaCmd(snap.qualityMode),
+                            AudioEngineService.bitrateKbpsToMediaCmd(kbps)
+                        )
+                    }
                 }
             },
             onToggleExclusiveAudioFocus = { enabled ->

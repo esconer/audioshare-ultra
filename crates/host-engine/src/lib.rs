@@ -1945,6 +1945,7 @@ fn plan_datagram_with_fec(
 }
 
 /// Boolean convenience wrapper for callers that only track FEC presence.
+#[cfg(any(test, feature = "sim-internals"))]
 #[inline]
 fn plan_datagram(
     primary_len: usize,

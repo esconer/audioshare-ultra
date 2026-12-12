@@ -205,6 +205,7 @@ fn spike_cushion_subframes_with_hal(
     needed_sf.clamp(initial_floor, ceiling.max(initial_floor))
 }
 
+#[cfg(any(test, feature = "sim-internals"))]
 #[inline]
 fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
     spike_cushion_subframes_with_hal(initial_floor, raw_transit_delta_us, 0.0, ceiling)
@@ -1408,6 +1409,113 @@ fn take_pending_command(
         return codec_cmd;
     }
     gaming.swap(0, Ordering::Relaxed)
+}
+
+#[inline]
+fn preset_default_quality_cmd(preset: StreamPreset) -> u8 {
+    (preset.default_quality_profile() as u8) + 1
+}
+
+/// Tracks the live quality, bitrate, preset, and gaming-lock feedback state on
+/// the client RX thread so mid-session overrides are neither clobbered by the
+/// 2 s preset refresh nor overwritten with stale connect-time startup options on
+/// a UDP socket rebind.
+struct RxFeedbackCommandState {
+    active_quality_cmd: u8,
+    active_bitrate_cmd: u8,
+    manual_quality_override: bool,
+    initial_quality_pending: bool,
+    last_gaming_lock_state: Option<bool>,
+    last_preset_state: Option<StreamPreset>,
+}
+
+impl RxFeedbackCommandState {
+    fn new(startup: &ClientStartupOptions) -> Self {
+        let preset_default = preset_default_quality_cmd(startup.latency_preset);
+        let manual_quality_override =
+            startup.initial_quality_cmd != 0 && startup.initial_quality_cmd != preset_default;
+        Self {
+            active_quality_cmd: startup.initial_quality_cmd,
+            active_bitrate_cmd: startup.initial_bitrate_cmd,
+            manual_quality_override,
+            initial_quality_pending: startup.initial_quality_cmd != 0,
+            last_gaming_lock_state: None,
+            last_preset_state: None,
+        }
+    }
+
+    fn poll_heartbeat_command(
+        &mut self,
+        gaming_lock_now: bool,
+        preset_now: StreamPreset,
+        elapsed_since_last: Duration,
+    ) -> Option<u8> {
+        let preset_changed = self.last_preset_state != Some(preset_now);
+        if self.last_preset_state.is_some_and(|p| p != preset_now) {
+            self.manual_quality_override = false;
+            self.active_quality_cmd = 0;
+            self.initial_quality_pending = false;
+        }
+        if self.last_gaming_lock_state == Some(gaming_lock_now)
+            && !preset_changed
+            && elapsed_since_last < Duration::from_secs(2)
+        {
+            return None;
+        }
+        let cmd = if !self.manual_quality_override
+            && gaming_lock_now == preset_now.enables_gaming_lock()
+            && (preset_now != StreamPreset::Balanced
+                || self.last_preset_state.is_some_and(|p| p != preset_now))
+        {
+            preset_now.to_requested_mode()
+        } else if gaming_lock_now {
+            41
+        } else {
+            40
+        };
+        self.last_gaming_lock_state = Some(gaming_lock_now);
+        self.last_preset_state = Some(preset_now);
+        Some(cmd)
+    }
+
+    fn on_command_taken(&mut self, cmd: u8) {
+        if (1..=5).contains(&cmd) {
+            self.active_quality_cmd = cmd;
+            if self.initial_quality_pending {
+                self.initial_quality_pending = false;
+            } else {
+                self.manual_quality_override = true;
+            }
+        } else if (30..=34).contains(&cmd) {
+            self.active_bitrate_cmd = cmd;
+        } else if let Some(preset) = StreamPreset::from_requested_mode(cmd) {
+            self.manual_quality_override = false;
+            self.active_quality_cmd = 0;
+            self.initial_quality_pending = false;
+            self.last_preset_state = Some(preset);
+            self.last_gaming_lock_state = Some(preset.enables_gaming_lock());
+        }
+    }
+
+    fn on_socket_rebound(&mut self, telemetry: &ClientTelemetry, preset_now: StreamPreset) {
+        self.last_gaming_lock_state = None;
+        self.last_preset_state = None;
+        if self.active_quality_cmd != 0
+            && (self.manual_quality_override || preset_now == StreamPreset::Balanced)
+            && telemetry.pending_media_command.load(Ordering::Relaxed) == 0
+        {
+            telemetry
+                .pending_media_command
+                .store(self.active_quality_cmd, Ordering::Relaxed);
+        }
+        if self.active_bitrate_cmd != 0
+            && telemetry.pending_bitrate_command.load(Ordering::Relaxed) == 0
+        {
+            telemetry
+                .pending_bitrate_command
+                .store(self.active_bitrate_cmd, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Allow up to 450 ms (180 subframes, safely inside RING_SLOTS = 256) so
@@ -3994,7 +4102,20 @@ impl ClientEngine {
             pending_bitrate_command: AtomicU8::new(options.initial_bitrate_cmd),
             pending_gaming_lock_command: AtomicU8::new(
                 if options.latency_preset != StreamPreset::Balanced {
-                    options.latency_preset.to_requested_mode()
+                    let custom_quality = options.initial_quality_cmd != 0
+                        && options.initial_quality_cmd
+                            != preset_default_quality_cmd(options.latency_preset);
+                    if custom_quality {
+                        if options.gaming_mode_hard_lock
+                            || options.latency_preset.enables_gaming_lock()
+                        {
+                            41
+                        } else {
+                            40
+                        }
+                    } else {
+                        options.latency_preset.to_requested_mode()
+                    }
                 } else {
                     0
                 },
@@ -4503,7 +4624,7 @@ impl ClientEngine {
         let mut observed_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
         let mut clean_recovery_windows: u16 = 0;
         let mut clean_recovery_trim_until: Option<Instant> = None;
-        let mut last_preset_state: Option<StreamPreset> = None;
+        let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
@@ -4579,7 +4700,6 @@ impl ClientEngine {
         // Send the current gaming-lock state on the first pass, then refresh it
         // every two seconds so a restarted host converges even if the client
         // never toggles again.
-        let mut last_gaming_lock_state: Option<bool> = None;
         let mut last_gaming_feedback = Instant::now();
         // Wall-clock pacing for emergency PLC. A concealed subframe advances
         // the playhead in DAC time, so emitting more than one per 2.5 ms slot
@@ -4861,33 +4981,23 @@ impl ClientEngine {
             // `active_key` is cached at the top of the loop and only reloaded
             // when `key_version` changed; never take the mutex here.
 
-            // Tell the host whenever 5 ms hard-lock changes, and refresh the
-            // state every two seconds so a host restart or client reconnect
-            // converges even if the user never toggles again.
+            // Tell the host whenever 5 ms hard-lock or StreamPreset changes, and
+            // refresh every two seconds so a host restart or reconnect converges
+            // without overwriting explicit mid-session quality overrides.
             let gaming_lock_now = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
             let preset_now =
                 StreamPreset::from_u8(telemetry.latency_preset.load(Ordering::Relaxed));
-            if telemetry.pending_gaming_lock_command.load(Ordering::Acquire) == 0
-                && (last_gaming_lock_state != Some(gaming_lock_now)
-                    || last_preset_state != Some(preset_now)
-                    || last_gaming_feedback.elapsed() >= Duration::from_secs(2))
-            {
-                let cmd = if gaming_lock_now == preset_now.enables_gaming_lock()
-                    && (preset_now != StreamPreset::Balanced
-                        || last_preset_state.is_some_and(|p| p != preset_now))
-                {
-                    preset_now.to_requested_mode()
-                } else if gaming_lock_now {
-                    41
-                } else {
-                    40
-                };
-                telemetry
-                    .pending_gaming_lock_command
-                    .store(cmd, Ordering::Release);
-                last_gaming_lock_state = Some(gaming_lock_now);
-                last_preset_state = Some(preset_now);
-                last_gaming_feedback = Instant::now();
+            if telemetry.pending_gaming_lock_command.load(Ordering::Acquire) == 0 {
+                if let Some(cmd) = cmd_state.poll_heartbeat_command(
+                    gaming_lock_now,
+                    preset_now,
+                    last_gaming_feedback.elapsed(),
+                ) {
+                    telemetry
+                        .pending_gaming_lock_command
+                        .store(cmd, Ordering::Release);
+                    last_gaming_feedback = Instant::now();
+                }
             }
 
             // While connecting (0 packets received) or recovering from a
@@ -4995,6 +5105,7 @@ impl ClientEngine {
                     &telemetry.pending_codec_backend_command,
                     &telemetry.pending_gaming_lock_command,
                 );
+                cmd_state.on_command_taken(media_cmd);
 
                 let gain_db =
                     (telemetry.preamp_gain_db_tenths.load(Ordering::Relaxed) as f32) / 10.0;
@@ -5068,20 +5179,7 @@ impl ClientEngine {
                         Ok(new_socket) => {
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
-                            if startup_options.initial_quality_cmd != 0
-                                && telemetry.pending_media_command.load(Ordering::Relaxed) == 0
-                            {
-                                telemetry
-                                    .pending_media_command
-                                    .store(startup_options.initial_quality_cmd, Ordering::Relaxed);
-                            }
-                            if startup_options.initial_bitrate_cmd != 0
-                                && telemetry.pending_bitrate_command.load(Ordering::Relaxed) == 0
-                            {
-                                telemetry
-                                    .pending_bitrate_command
-                                    .store(startup_options.initial_bitrate_cmd, Ordering::Relaxed);
-                            }
+                            cmd_state.on_socket_rebound(&telemetry, preset_now);
                             if active_key.is_none() {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
@@ -11070,6 +11168,68 @@ mod tests {
         tel.request_socket_rebind();
         tel.request_socket_rebind();
         assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_rx_feedback_command_state_preserves_manual_override_and_rebound_live_prefs() {
+        let startup = ClientStartupOptions {
+            latency_preset: StreamPreset::Gaming,
+            initial_quality_cmd: 3, // LowLatencyCompressed (matches Gaming)
+            initial_bitrate_cmd: 31, // 160 kbps
+            ..ClientStartupOptions::default()
+        };
+        let mut state = RxFeedbackCommandState::new(&startup);
+        let tel = ClientTelemetry::default();
+
+        // Initial preset heartbeat sends Gaming (43); draining initial_quality_cmd (3)
+        // must not trip manual_quality_override.
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            Some(StreamPreset::Gaming.to_requested_mode())
+        );
+        state.on_command_taken(3);
+        assert!(!state.manual_quality_override);
+        state.on_command_taken(31);
+
+        // Runtime manual switch to StudioLossless (2) and 320 kbps (33):
+        state.on_command_taken(2);
+        state.on_command_taken(33);
+        assert!(state.manual_quality_override);
+
+        // 2 s heartbeat must refresh gaming lock (41), NOT overwrite manual quality with 43.
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(3)),
+            Some(41)
+        );
+
+        // Socket rebind replays the live quality (2) and bitrate (33), not startup (3, 31).
+        state.on_socket_rebound(&tel, StreamPreset::Gaming);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 2);
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            Some(41)
+        );
+
+        // Explicitly applying a new preset clears the manual override and restores preset mode.
+        state.on_command_taken(StreamPreset::Audiophile.to_requested_mode());
+        assert!(!state.manual_quality_override);
+        assert_eq!(state.active_quality_cmd, 0);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(3)),
+            Some(StreamPreset::Audiophile.to_requested_mode())
+        );
+
+        // Rebind on non-Balanced preset without override keeps bitrate (33) and lets preset refresh.
+        tel.pending_media_command.store(0, Ordering::Relaxed);
+        tel.pending_bitrate_command.store(0, Ordering::Relaxed);
+        state.on_socket_rebound(&tel, StreamPreset::Audiophile);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(0)),
+            Some(StreamPreset::Audiophile.to_requested_mode())
+        );
     }
 
     #[test]
