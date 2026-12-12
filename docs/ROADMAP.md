@@ -85,6 +85,9 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
   - **Android UI Parity Follow-Ups:** Per-route auto-profiles (Wired DAC / BT / Speaker), Disconnect Guard / Exclusive Audio Focus safeguards, Quick Settings Tile live latency sub-label, and optional `Mono` 6th spatial role if needed.
 - **Party Mode 2.0:**
   - Per-peer gain & `±50 ms` delay trim (`PartyPeerState`), and **QR-to-Browser** zero-install WebAudio listener fallback *(Hold-to-talk DJ Ducking `-12 dB` already shipped in `v1.1`)*.
+- **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
+  - **Warm-Standby USB → Wi-Fi Cord-Pull Failover *(over Active-Active Dual-Transmit)*:** Cache the host's LAN Wi-Fi IP during USB playback so a cable yank triggers an immediate handshake fallback (`~50–150 ms` recovery) without waiting for mDNS rediscovery. *Downsides to weigh:* Full `0.0 ms` active-active dual-transmit keeps the phone's Wi-Fi radio pinned in high-power low-latency mode while wired (extra battery/heat) and mixes conflicting `ASULCTR3` loss/jitter feedback between `2.5 ms` USB and `5.0 / 10.0 ms` bundled Wi-Fi; even warm-standby adds socket/state-machine complexity on top of USB-C hot-handoff.
+  - **Windows Virtual Speaker Onboarding vs. Custom Kernel Driver:** Add clearer in-app detection/guidance when toggling Virtual Speaker on Windows without a virtual playback endpoint (e.g., VB-Cable) installed. *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver (SysVAD) requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode, creating significant cost and driver-maintenance risk for an open-source project.
 
 ---
 
