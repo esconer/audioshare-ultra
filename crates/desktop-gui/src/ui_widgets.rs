@@ -897,7 +897,9 @@ impl PpmMeterState {
     }
 
     pub fn formatted_dbfs(&self, active: bool) -> String {
-        if active && self.current_db > -58.0 {
+        if !active {
+            "--.- dBFS".to_string()
+        } else if self.current_db > -58.0 {
             format!("{:>5.1} dBFS", self.current_db)
         } else {
             "  -∞ dBFS".to_string()

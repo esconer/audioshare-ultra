@@ -1886,6 +1886,7 @@ impl AudioShareApp {
             }
             BgTaskResult::PhoneMicStop => {
                 self.phone_mic_task_in_flight = false;
+                self.phone_ppm.reset();
                 self.phone_rx_status = "Phone receiver stopped.".into();
                 false
             }
@@ -2092,6 +2093,28 @@ impl eframe::App for AudioShareApp {
             ctx.request_repaint_after(Duration::from_millis(1000));
         } else if self.toast.is_some() || self.has_bg_task_in_flight() {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        // Drive all 3 calibrated PPM meters from live engine VU atomics
+        // (zero fake telemetry; decays/resets cleanly when streams are stopped).
+        let dt_secs = ctx.input(|i| i.stable_dt).clamp(0.001, 0.25);
+        if let Some(ref host) = self.host_engine {
+            let vu = host.telemetry.host_vu_peak_pct.load(Ordering::Relaxed);
+            self.host_ppm.update(vu, true, dt_secs);
+        } else {
+            self.host_ppm.update(0, false, dt_secs);
+        }
+        if let Some(ref client) = self.client_engine {
+            let vu = client.telemetry.client_vu_peak_pct.load(Ordering::Relaxed);
+            self.client_ppm.update(vu, true, dt_secs);
+        } else {
+            self.client_ppm.update(0, false, dt_secs);
+        }
+        if let Some(ref mic) = self.phone_mic_receiver {
+            let vu = mic.mic_peak_level_pct.load(Ordering::Relaxed).min(100) as u8;
+            self.phone_ppm.update(vu, true, dt_secs);
+        } else {
+            self.phone_ppm.update(0, false, dt_secs);
         }
 
         // Sample the clock-drift scope on a fixed 100 ms cadence in logic()
@@ -3921,6 +3944,23 @@ impl AudioShareApp {
             }
 
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("RECEIVE OUTPUT LEVEL")
+                        .size(10.0)
+                        .strong()
+                        .color(p.ink_meta),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(self.client_ppm.formatted_dbfs(client_live))
+                            .size(13.0)
+                            .strong()
+                            .monospace()
+                            .color(if client_live { p.ink_primary } else { p.ink_meta }),
+                    );
+                });
+            });
             uw::draw_calibrated_ppm_meter(ui, dark, &mut self.client_ppm, client_live);
 
             ui.add_space(6.0);
@@ -4129,11 +4169,13 @@ impl AudioShareApp {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Host IP:Port").size(11.5).color(p.muted_text));
-                    ui.add_sized(
+                    let ip_resp = ui.add_sized(
                         [180.0, 24.0],
                         egui::TextEdit::singleline(&mut self.manual_server_ip),
                     );
-                    if ui.small_button("Connect").clicked() {
+                    let enter_connect = ip_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.small_button("Connect").clicked() || enter_connect {
                         let raw = self.manual_server_ip.trim();
                         let parsed = raw.parse::<SocketAddr>().or_else(|_| {
                             raw.parse::<IpAddr>()
@@ -4218,14 +4260,81 @@ impl AudioShareApp {
                 self.save_persistent_config();
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             let mut dsp_changed = false;
+            // 5 Sound Profile presets (100% parity with v1.1 Studio DSP)
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Sound Profile:")
+                        .size(11.5)
+                        .strong()
+                        .color(p.muted_text),
+                );
+                for (name, b, pr, t) in [
+                    ("Flat (Studio)", 0.0_f32, 0.0_f32, 0.0_f32),
+                    ("Bass Boost", 6.5, 0.0, 1.5),
+                    ("Vocal / Podcast", -2.0, 5.5, 2.0),
+                    ("FPS Footsteps", -3.0, 6.0, 4.5),
+                    ("Harman Target", 4.5, 1.5, 3.0),
+                ] {
+                    let is_preset = (self.eq_bass_db - b).abs() < 0.05
+                        && (self.eq_presence_db - pr).abs() < 0.05
+                        && (self.eq_treble_db - t).abs() < 0.05;
+                    if uw::pill_choice(ui, dark, is_preset, name) {
+                        self.eq_bass_db = b;
+                        self.eq_presence_db = pr;
+                        self.eq_treble_db = t;
+                        dsp_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
             if uw::studio_fader_row(
                 ui,
                 dark,
-                "Preamp Trim",
-                "dB",
+                "Pre-Amp Gain",
+                "True-Peak Limited",
                 &mut self.preamp_gain_db,
+                -12.0..=24.0,
+            ) {
+                dsp_changed = true;
+            }
+            if self.preamp_gain_db > 6.0 {
+                uw::status_pill(
+                    ui,
+                    "True-Peak Limiter active (> +6 dB Pre-Amp prevents digital clipping)",
+                    p.warn_bg,
+                    p.warn_fg,
+                );
+                ui.add_space(4.0);
+            }
+            if uw::studio_fader_row(
+                ui,
+                dark,
+                "Sub-Bass",
+                "90 Hz",
+                &mut self.eq_bass_db,
+                -12.0..=12.0,
+            ) {
+                dsp_changed = true;
+            }
+            if uw::studio_fader_row(
+                ui,
+                dark,
+                "Vocal Presence",
+                "2.5 kHz",
+                &mut self.eq_presence_db,
+                -12.0..=12.0,
+            ) {
+                dsp_changed = true;
+            }
+            if uw::studio_fader_row(
+                ui,
+                dark,
+                "Treble Air",
+                "10 kHz",
+                &mut self.eq_treble_db,
                 -12.0..=12.0,
             ) {
                 dsp_changed = true;
@@ -4310,24 +4419,83 @@ impl AudioShareApp {
 
         ui.add_space(8.0);
 
-        // 2. ASRC Drift Oscilloscope (±500 ppm)
+        // 2. Real-Time WSOLA Sequencer Telemetry (4 Tiles) & ASRC Drift Scope (±500 ppm)
+        let (pkts, prim, fec, plc, auth_err, drift, dtx, host_vol, group_ms) =
+            if let Some(ref client) = self.client_engine {
+                (
+                    client.telemetry.packets_received.load(Ordering::Relaxed),
+                    client
+                        .telemetry
+                        .primary_frames_played
+                        .load(Ordering::Relaxed),
+                    client.telemetry.fec_healed_frames.load(Ordering::Relaxed),
+                    client
+                        .telemetry
+                        .plc_extrapolated_frames
+                        .load(Ordering::Relaxed),
+                    client.telemetry.auth_failures.load(Ordering::Relaxed),
+                    client.telemetry.clock_drift_ppm.load(Ordering::Relaxed),
+                    client.telemetry.server_dtx_silent.load(Ordering::Relaxed),
+                    client.telemetry.host_volume.load(Ordering::Relaxed),
+                    client.telemetry.max_group_delay_ms.load(Ordering::Relaxed),
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, false, 100, 0)
+            };
+
         uw::studio_card(ui, dark, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("ASRC Clock Drift Scope")
+                    egui::RichText::new("WSOLA Sequencer & ASRC Drift Scope")
                         .size(13.0)
                         .strong()
                         .color(p.ink_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let latest = self.drift_history.back().copied().unwrap_or(0.0);
                     ui.label(
-                        egui::RichText::new(format!("{:+.1} ppm", latest))
+                        egui::RichText::new(format!("{:+} ppm", drift))
                             .size(11.5)
                             .monospace()
                             .color(p.sig_cyan),
                     );
                 });
+            });
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                uw::metric_tile(
+                    &mut cols[0],
+                    dark,
+                    "RX Packets / Lossless",
+                    &format!("{pkts} / {prim}"),
+                );
+                uw::metric_tile(
+                    &mut cols[1],
+                    dark,
+                    "FEC Healed / WSOLA PLC",
+                    &format!("{fec} / {plc}"),
+                );
+            });
+            ui.add_space(4.0);
+            let state_str = if self.client_engine.is_none() {
+                "STANDBY"
+            } else if dtx {
+                "DTX SLEEP"
+            } else {
+                "LIVE"
+            };
+            ui.columns(2, |cols| {
+                uw::metric_tile(
+                    &mut cols[0],
+                    dark,
+                    "Clock Lock / Auth Err",
+                    &format!("{drift:+4} ppm / {auth_err}"),
+                );
+                uw::metric_tile(
+                    &mut cols[1],
+                    dark,
+                    "Host Vol / Group Sync",
+                    &format!("{host_vol}% / +{group_ms} ms ({state_str})"),
+                );
             });
             ui.add_space(6.0);
             uw::draw_drift_oscilloscope(ui, dark, &self.drift_history);
@@ -4494,7 +4662,15 @@ impl AudioShareApp {
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(self.phone_ppm.formatted_dbfs(phone_live))
+                    .size(22.0)
+                    .strong()
+                    .monospace()
+                    .color(if phone_live { p.ink_primary } else { p.ink_meta }),
+            );
+            ui.add_space(4.0);
             uw::draw_calibrated_ppm_meter(ui, dark, &mut self.phone_ppm, phone_live);
             ui.add_space(6.0);
             ui.label(
@@ -4801,21 +4977,32 @@ impl AudioShareApp {
                         .color(p.warn_fg),
                 );
             } else {
+                let mut copied_ep: Option<String> = None;
                 for (idx, iface) in self.interfaces.iter().enumerate() {
                     let tag = if iface.is_usb_tethering {
                         "[USB]"
                     } else {
                         "[LAN]"
                     };
-                    if uw::pill_choice(
-                        ui,
-                        dark,
-                        self.selected_qr_iface_idx == idx,
-                        &format!("{tag} {} · {}", iface.name, iface.ip),
-                    ) {
-                        self.selected_qr_iface_idx = idx;
-                    }
+                    let ep = format!("{}:{}", iface.ip, DEFAULT_PORT);
+                    ui.horizontal(|ui| {
+                        if uw::pill_choice(
+                            ui,
+                            dark,
+                            self.selected_qr_iface_idx == idx,
+                            &format!("{tag} {} · {}", iface.name, ep),
+                        ) {
+                            self.selected_qr_iface_idx = idx;
+                        }
+                        if ui.small_button("Copy IP").clicked() {
+                            ui.ctx().copy_text(ep.clone());
+                            copied_ep = Some(ep);
+                        }
+                    });
                     ui.add_space(3.0);
+                }
+                if let Some(ep) = copied_ep {
+                    self.show_toast(format!("Copied {ep}"));
                 }
             }
 
@@ -4991,50 +5178,10 @@ impl AudioShareApp {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Copy Diagnostics Report").clicked() {
-                    let mut summary = format!(
-                        "HostMsg : {}\nClientMg: {}",
-                        self.host_status_msg, self.client_status_msg
-                    );
-                    if let Some(ref host) = self.host_engine {
-                        summary.push('\n');
-                        summary.push_str(&host.telemetry.diagnostics_summary());
-                        for c in host.connected_clients() {
-                            summary.push_str(&format_host_peer_diagnostics_line(&c));
-                        }
-                    }
-                    if let Some(ref client) = self.client_engine {
-                        summary.push('\n');
-                        summary.push_str(
-                            &client
-                                .telemetry
-                                .diagnostics_summary(DESKTOP_OUTPUT_BUFFER_MS),
-                        );
-                    }
-                    if let Some(ref mic) = self.phone_mic_receiver {
-                        summary.push_str(&format!(
-                            "\nPhoneRx : mode={:?} out={} rx_pkts={} peak={}% auth_fail={}",
-                            self.phone_rx_mode,
-                            mic.output_device_name,
-                            mic.mic_packets_received.load(Ordering::Relaxed),
-                            mic.mic_peak_level_pct.load(Ordering::Relaxed),
-                            mic.auth_failures.load(Ordering::Relaxed),
-                        ));
-                    }
-                    #[cfg(target_os = "windows")]
-                    summary.push_str(&format!(
-                        "\nWinFW   : configured={}",
-                        self.windows_firewall_ok
-                    ));
-                    ui.ctx()
-                        .copy_text(audioshare_protocol::diagnostics::export_report(&summary));
-                    self.show_toast("Diagnostics copied to clipboard");
+                    self.copy_diagnostics_report(ctx);
                 }
-                if let Some(ref client) = self.client_engine {
-                    if ui.button("Copy Wi-Fi Trace CSV").clicked() {
-                        let csv = client.export_trace_csv();
-                        ui.ctx().copy_text(csv);
-                        self.show_toast("Packet trace CSV copied");
-                    }
+                if self.client_engine.is_some() && ui.button("Copy Wi-Fi Trace CSV").clicked() {
+                    self.copy_wifi_trace_csv(ctx);
                 }
             });
 
@@ -5108,6 +5255,53 @@ impl AudioShareApp {
         }
     }
 
+    fn copy_diagnostics_report(&mut self, ctx: &egui::Context) {
+        let mut summary = format!(
+            "HostMsg : {}\nClientMg: {}",
+            self.host_status_msg, self.client_status_msg
+        );
+        if let Some(ref host) = self.host_engine {
+            summary.push('\n');
+            summary.push_str(&host.telemetry.diagnostics_summary());
+            for c in host.connected_clients() {
+                summary.push_str(&format_host_peer_diagnostics_line(&c));
+            }
+        }
+        if let Some(ref client) = self.client_engine {
+            summary.push('\n');
+            summary.push_str(
+                &client
+                    .telemetry
+                    .diagnostics_summary(DESKTOP_OUTPUT_BUFFER_MS),
+            );
+        }
+        if let Some(ref mic) = self.phone_mic_receiver {
+            summary.push_str(&format!(
+                "\nPhoneRx : mode={:?} out={} rx_pkts={} peak={}% auth_fail={}",
+                self.phone_rx_mode,
+                mic.output_device_name,
+                mic.mic_packets_received.load(Ordering::Relaxed),
+                mic.mic_peak_level_pct.load(Ordering::Relaxed),
+                mic.auth_failures.load(Ordering::Relaxed),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        summary.push_str(&format!(
+            "\nWinFW   : configured={}",
+            self.windows_firewall_ok
+        ));
+        ctx.copy_text(audioshare_protocol::diagnostics::export_report(&summary));
+        self.show_toast("Diagnostics copied to clipboard");
+    }
+
+    fn copy_wifi_trace_csv(&mut self, ctx: &egui::Context) {
+        if let Some(ref client) = self.client_engine {
+            let csv = client.export_trace_csv();
+            ctx.copy_text(csv);
+            self.show_toast("Packet trace CSV copied");
+        }
+    }
+
     fn render_latency_hud_modal(&mut self, ctx: &egui::Context) {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
@@ -5125,6 +5319,14 @@ impl AudioShareApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Close").clicked() {
                         self.latency_debug = false;
+                    }
+                    if self.client_engine.is_some()
+                        && ui.small_button("Copy Wi-Fi Trace CSV").clicked()
+                    {
+                        self.copy_wifi_trace_csv(ctx);
+                    }
+                    if ui.small_button("Copy Diagnostics").clicked() {
+                        self.copy_diagnostics_report(ctx);
                     }
                 });
             });
@@ -6244,5 +6446,37 @@ pairing_pin=482910
             true,
             PhoneRxRoutingMode::VirtualMicForCalls
         ));
+    }
+
+    #[test]
+    fn test_ppm_meters_update_from_live_vu_and_decay_or_reset_cleanly() {
+        let mut ppm = uw::PpmMeterState::default();
+        assert_eq!(ppm.formatted_dbfs(false), "--.- dBFS");
+
+        // Feed live non-zero VU peak (50% sqrt-compressed VU -> amp 0.25 -> -12.04 dBFS)
+        ppm.update(50, true, 0.06);
+        assert!(
+            (ppm.current_db - (-12.04)).abs() < 0.2,
+            "expected ~-12.04 dBFS at 50% VU, got {}",
+            ppm.current_db
+        );
+        assert!(ppm.peak_hold_db >= ppm.current_db);
+        assert!(!ppm.clip_latched);
+        assert_ne!(ppm.formatted_dbfs(true), "--.- dBFS");
+
+        // Clipping at 100% latches clip indicator
+        ppm.update(100, true, 0.06);
+        assert!(ppm.clip_latched);
+
+        // Decays cleanly when active drops to silence
+        let peak_before = ppm.current_db;
+        ppm.update(0, true, 0.25);
+        assert!(ppm.current_db < peak_before);
+
+        // Idle reset clears clip latch and returns to floor
+        ppm.reset();
+        assert!(!ppm.clip_latched);
+        assert!(ppm.current_db <= -48.0);
+        assert_eq!(ppm.formatted_dbfs(false), "--.- dBFS");
     }
 }
