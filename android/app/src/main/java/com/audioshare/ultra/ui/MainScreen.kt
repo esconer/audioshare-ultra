@@ -1066,12 +1066,12 @@ private fun MainScreenContent(
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                topAuraBase.copy(alpha = 0.18f),
-                                topAuraBase.copy(alpha = 0.05f),
+                                topAuraBase.copy(alpha = 0.24f),
+                                topAuraBase.copy(alpha = 0.08f),
                                 Color.Transparent
                             ),
                             center = Offset(size.width * 0.5f, 20.dp.toPx()),
-                            radius = (size.width * 0.88f).coerceAtLeast(1f)
+                            radius = (size.width * 0.98f).coerceAtLeast(1f)
                         )
                     )
                 }
@@ -1851,7 +1851,8 @@ private fun MainScreenContent(
                             value = state.btDelayOverrideMs.toFloat().coerceIn(0f, btMaxMs.toFloat()),
                             onValueChange = { v -> applyBtOverrideLive(v.roundToInt()) },
                             onValueChangeFinished = { commitBtOverride() },
-                            valueRange = 0f..btMaxMs.toFloat()
+                            valueRange = 0f..btMaxMs.toFloat(),
+                            defaultValue = 0f
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),

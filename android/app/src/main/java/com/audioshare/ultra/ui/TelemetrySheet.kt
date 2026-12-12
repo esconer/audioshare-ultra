@@ -407,7 +407,8 @@ private fun BtCalibrationCard(
                 onBtOverrideChanged(AudioEngineService.sanitizeBtDelayOverrideMs(snapped))
             },
             onValueChangeFinished = onBtOverrideFinished,
-            valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat()
+            valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat(),
+            defaultValue = 0f
         )
         Text(
             text = if (isBtActive) {

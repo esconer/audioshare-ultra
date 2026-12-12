@@ -1473,7 +1473,11 @@ private fun HeroHaloCanvas(
     rightProvider: () -> Float
 ) {
     val glowBrush = remember(haloColor) {
-        Brush.radialGradient(colors = listOf(haloColor, Color.Transparent))
+        Brush.radialGradient(
+            0.0f to haloColor,
+            0.50f to haloColor.copy(alpha = haloColor.alpha * 0.45f),
+            1.0f to Color.Transparent
+        )
     }
     Canvas(modifier = Modifier.size(160.dp)) {
         if (size.minDimension <= 0f) return@Canvas
@@ -1488,8 +1492,8 @@ private fun HeroHaloCanvas(
         val smoothL = leftProvider()
         val smoothR = rightProvider()
 
-        val glowRadius = (size.minDimension * 0.54f).coerceAtLeast(1f)
-        val glowAlpha = (0.14f + 0.24f * smoothEnergy).coerceIn(0f, 1f)
+        val glowRadius = (size.minDimension * 0.68f).coerceAtLeast(1f)
+        val glowAlpha = (0.32f + 0.38f * smoothEnergy).coerceIn(0f, 0.85f)
 
         // Ambient glow
         drawCircle(
@@ -1796,7 +1800,8 @@ private fun MasterVolumeTransportCard(
             onValueChange = onPreampChanged,
             onValueChangeFinished = onPreampFinished,
             valueRange = -12f..24f,
-            centerZero = true
+            centerZero = true,
+            defaultValue = 0f
         )
 
         HorizontalDivider(color = tokens.borderHair)

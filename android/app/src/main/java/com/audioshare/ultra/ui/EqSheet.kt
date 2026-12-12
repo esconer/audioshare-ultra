@@ -627,7 +627,8 @@ private fun EqBandSliderRow(
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
             valueRange = range,
-            centerZero = true
+            centerZero = true,
+            defaultValue = 0f
         )
     }
 }

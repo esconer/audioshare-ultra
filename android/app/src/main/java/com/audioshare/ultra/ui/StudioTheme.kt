@@ -552,7 +552,8 @@ fun StudioSlider(
     onValueChangeFinished: (() -> Unit)? = null,
     accentColor: Color? = null,
     glowColor: Color? = null,
-    centerZero: Boolean = false
+    centerZero: Boolean = false,
+    defaultValue: Float? = null
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -573,6 +574,7 @@ fun StudioSlider(
     val currentRange by rememberUpdatedState(valueRange)
     val currentSteps by rememberUpdatedState(steps)
     val currentHasZeroDetent by rememberUpdatedState(hasZeroDetent)
+    val currentDefaultValue by rememberUpdatedState(defaultValue)
     val lastEmittedRef = remember { mutableFloatStateOf(safeValue) }
     val isDraggingRef = remember { mutableStateOf(false) }
     LaunchedEffect(safeValue) {
@@ -620,12 +622,25 @@ fun StudioSlider(
                     true
                 }
             }
-            .pointerInput(enabled) {
+            .pointerInput(enabled, defaultValue != null) {
                 if (!enabled) return@pointerInput
                 detectTapGestures(
                     onTap = { offset ->
                         emitWithDetent(mapXToValue(offset.x, size.width.toFloat()))
                         currentOnFinished?.invoke()
+                    },
+                    onDoubleTap = if (defaultValue != null) {
+                        {
+                            currentDefaultValue?.let { defVal ->
+                                val target = defVal.coerceIn(currentRange.start, currentRange.endInclusive)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                lastEmittedRef.floatValue = target
+                                currentOnValueChange(target)
+                                currentOnFinished?.invoke()
+                            }
+                        }
+                    } else {
+                        null
                     }
                 )
             }

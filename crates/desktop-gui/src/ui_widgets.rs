@@ -388,6 +388,30 @@ pub fn paint_prefs_icon(painter: &egui::Painter, center: egui::Pos2, color: egui
     }
 }
 
+pub fn paint_power_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.55, color);
+    let r = 5.8_f32;
+    // Open circle arc leaving a clean gap at the top for the vertical power stem
+    let start_deg = -52.0_f32;
+    let end_deg = 232.0_f32;
+    let steps = 18;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
+            let rad = deg.to_radians();
+            egui::pos2(center.x + r * rad.cos(), center.y + r * rad.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - 7.2),
+            egui::pos2(center.x, center.y - 0.8),
+        ],
+        stroke,
+    );
+}
+
 pub fn paint_brand_mark(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
     painter.rect_filled(rect, egui::CornerRadius::same(4), p.meter_well);
     painter.rect_stroke(
@@ -1126,7 +1150,13 @@ pub fn machined_fader(
         ui.allocate_exact_size(egui::vec2(track_w, 22.0), egui::Sense::click_and_drag());
 
     let fine = ui.input(|i| i.modifiers.shift);
-    if resp.dragged() || resp.clicked() {
+    if resp.double_clicked() {
+        let clamped_def = default_val.clamp(min, max);
+        if (clamped_def - *value).abs() > 1e-4 {
+            *value = clamped_def;
+            changed = true;
+        }
+    } else if resp.dragged() || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - (rect.left() + 8.0)) / (rect.width() - 16.0).max(1.0))
                 .clamp(0.0, 1.0);
@@ -1135,13 +1165,6 @@ pub fn machined_fader(
                 *value = next;
                 changed = true;
             }
-        }
-    }
-    if resp.double_clicked() {
-        let clamped_def = default_val.clamp(min, max);
-        if (clamped_def - *value).abs() > 1e-4 {
-            *value = clamped_def;
-            changed = true;
         }
     }
 
@@ -1214,6 +1237,7 @@ pub fn machined_fader(
     );
 
     let committed = resp.drag_stopped() || (changed && !resp.dragged());
+    let _ = resp.on_hover_text("Double-click to reset · Shift+drag for fine trim");
     FaderResponse { changed, committed }
 }
 

@@ -3227,8 +3227,8 @@ impl AudioShareApp {
                 ui.add_space(4.0);
             }
 
-            // Push Prefs to bottom of rail
-            let remaining = (ui.available_height() - 48.0).max(4.0);
+            // Push Prefs + separated Quit power button to bottom of rail
+            let remaining = (ui.available_height() - 92.0).max(4.0);
             ui.add_space(remaining);
 
             let (rect, resp) =
@@ -3260,13 +3260,47 @@ impl AudioShareApp {
                 icon_col,
             );
             if resp
-                .on_hover_text("Preferences, Theme, Diagnostics & Quit (Ctrl+,)")
+                .on_hover_text("Preferences, Theme & Diagnostics (Ctrl+,)")
                 .clicked()
             {
                 if self.show_settings_modal {
                     self.close_settings_modal();
                 } else {
                     self.open_exclusive_modal(ActiveModal::Settings);
+                }
+            }
+
+            // Subtle divider separating non-destructive Prefs from Quit
+            ui.add_space(4.0);
+            let (sep_rect, _) =
+                ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(sep_rect, egui::CornerRadius::ZERO, p.card_stroke);
+            ui.add_space(4.0);
+
+            let (quit_rect, quit_resp) =
+                ui.allocate_exact_size(egui::vec2(46.0, 34.0), egui::Sense::click());
+            let quit_painter = ui.painter();
+            let quit_hovered = quit_resp.hovered();
+            let quit_bg = if quit_hovered {
+                p.danger.gamma_multiply(0.16)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            quit_painter.rect_filled(quit_rect, egui::CornerRadius::same(5), quit_bg);
+            let quit_col = if quit_hovered {
+                p.danger
+            } else {
+                p.muted_text
+            };
+            uw::paint_power_icon(quit_painter, quit_rect.center(), quit_col);
+            if quit_resp.on_hover_text("Quit AudioShare Ultra").clicked() {
+                self.save_persistent_config();
+                if self.any_stream_active() {
+                    self.open_exclusive_modal(ActiveModal::QuitConfirm);
+                } else {
+                    self.force_quit = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         });
