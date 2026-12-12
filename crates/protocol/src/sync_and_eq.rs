@@ -41,11 +41,14 @@ impl ChannelRole {
     #[inline]
     pub fn apply_in_place(self, stereo_samples: &mut [f32]) {
         if self == Self::Stereo {
+            for s in stereo_samples.iter_mut() {
+                *s = sanitize_audio_sample(*s);
+            }
             return;
         }
         for frame in stereo_samples.as_chunks_mut::<2>().0 {
-            let l = frame[0];
-            let r = frame[1];
+            let l = sanitize_audio_sample(frame[0]);
+            let r = sanitize_audio_sample(frame[1]);
             match self {
                 Self::Stereo => {}
                 Self::LeftMono => {
@@ -74,6 +77,11 @@ impl ChannelRole {
                     frame[0] = side;
                     frame[1] = -side;
                 }
+            }
+        }
+        if stereo_samples.len() % 2 == 1 {
+            if let Some(last) = stereo_samples.last_mut() {
+                *last = sanitize_audio_sample(*last);
             }
         }
     }
@@ -130,9 +138,6 @@ impl ChannelRoleBlender {
             self.lr = t_lr;
             self.rl = t_rl;
             self.rr = t_rr;
-            if role == ChannelRole::Stereo {
-                return;
-            }
             role.apply_in_place(stereo_samples);
             return;
         }
@@ -142,10 +147,15 @@ impl ChannelRoleBlender {
             self.lr += ALPHA * (t_lr - self.lr);
             self.rl += ALPHA * (t_rl - self.rl);
             self.rr += ALPHA * (t_rr - self.rr);
-            let l = frame[0];
-            let r = frame[1];
+            let l = sanitize_audio_sample(frame[0]);
+            let r = sanitize_audio_sample(frame[1]);
             frame[0] = l * self.ll + r * self.lr;
             frame[1] = l * self.rl + r * self.rr;
+        }
+        if stereo_samples.len() % 2 == 1 {
+            if let Some(last) = stereo_samples.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
         }
     }
 }
@@ -2488,4 +2498,36 @@ mod tests {
             median
         );
     }
+
+
+    #[test]
+    fn bh_w3_bug8_channel_role_and_blender_sanitize_non_finite() {
+        for role in [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ] {
+            let mut buf = [f32::NAN, 0.5, f32::INFINITY, -0.5, f32::NEG_INFINITY];
+            role.apply_in_place(&mut buf);
+            assert!(
+                buf.iter().all(|s| s.is_finite() && (-1.0e6..=1.0e6).contains(s)),
+                "ChannelRole::{role:?} leaked non-finite sample: {buf:?}"
+            );
+        }
+
+        let mut left_buf = [f32::NAN, 0.5, f32::INFINITY, -0.5, 0.25];
+        ChannelRole::LeftMono.apply_in_place(&mut left_buf);
+        assert_eq!(left_buf, [0.0, 0.0, 0.0, 0.0, 0.25]);
+
+        let mut blender = ChannelRoleBlender::new();
+        let mut blend_buf = [f32::NAN, 0.5, f32::INFINITY, -0.5, f32::NAN];
+        blender.process_in_place(ChannelRole::LeftMono, &mut blend_buf);
+        assert!(
+            blend_buf.iter().all(|s| s.is_finite()),
+            "ChannelRoleBlender leaked non-finite sample while slewing: {blend_buf:?}"
+        );
+    }
+
 }

@@ -180,10 +180,22 @@ impl ZeroJitterSequencer {
         }
     }
 
+    #[inline(always)]
+    fn sanitize_sample(s: f32) -> f32 {
+        if s.is_finite() {
+            s.clamp(-1.0e6, 1.0e6)
+        } else {
+            0.0
+        }
+    }
+
     /// Smoothly integrate a frame decoded outside `ZeroJitterSequencer`
     /// (decode-at-pop Opus / CELT PLC), keeping history and crossfades coherent.
     #[inline]
     pub fn finalize_external_frame(&mut self, out: &mut [f32; SUBFRAME_STEREO_SAMPLES], is_plc: bool) {
+        for s in out.iter_mut() {
+            *s = Self::sanitize_sample(*s);
+        }
         if self.consecutive_plc_count > 0 {
             // Smoothly splice both WSOLA -> real Opus and WSOLA -> CELT PLC
             // using the active WSOLA continuation tail before clearing PLC state.
@@ -306,7 +318,10 @@ impl ZeroJitterSequencer {
                 .is_ok()
             {
                 unsafe {
-                    *slot.samples.get() = *pcm_f32;
+                    let dst = &mut *slot.samples.get();
+                    for (d, &s) in dst.iter_mut().zip(pcm_f32.iter()) {
+                        *d = Self::sanitize_sample(s);
+                    }
                 }
                 slot.state.store(
                     ((seq as u32) << 16) | STATUS_PRIMARY_LOSSLESS,
@@ -343,7 +358,10 @@ impl ZeroJitterSequencer {
         }
 
         unsafe {
-            *slot.samples.get() = *fec_f32;
+            let dst = &mut *slot.samples.get();
+            for (d, &s) in dst.iter_mut().zip(fec_f32.iter()) {
+                *d = Self::sanitize_sample(s);
+            }
         }
         slot.state.store(
             ((target_seq as u32) << 16) | STATUS_HEALED_BY_FEC,
@@ -758,7 +776,9 @@ impl ZeroJitterSequencer {
                         // Disarm pending_declick so apply_boundary_ramps() below
                         // does not add the same step a second time.
                         self.pending_declick = false;
-                    } else if cur_status == STATUS_HEALED_BY_FEC || self.last_pop_was_fec {
+                    } else if (cur_status == STATUS_HEALED_BY_FEC || self.last_pop_was_fec)
+                        && self.consecutive_external_plc_count <= 16
+                    {
                         // Splice primary <-> FEC and FEC <-> FEC boundaries from the
                         // exact previous output sample for 0.17 ms.
                         let [last_l, last_r] = self.last_played;
@@ -1719,4 +1739,97 @@ mod tests {
             assert_eq!(seq.last_pitch_lag, None);
         }
     }
+
+
+    #[test]
+    fn bh_w3_bug1_nan_inf_sanitized_across_primary_fec_and_external() {
+        // Part A: push_primary -> WSOLA PLC -> clean primary recovery
+        let mut seq = ZeroJitterSequencer::new();
+        let mut poisoned = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        poisoned[238] = f32::INFINITY;
+        poisoned[239] = f32::NAN;
+        assert!(seq.push_primary(0, &poisoned));
+
+        let mut out0 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(0, &mut out0), STATUS_PRIMARY_LOSSLESS);
+        assert!(out0.iter().all(|s| s.is_finite()), "out0 must be finite");
+
+        let mut plc1 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut plc2 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(1, &mut plc1), STATUS_EMPTY);
+        assert_eq!(seq.pop_next(2, &mut plc2), STATUS_EMPTY);
+        assert!(plc1.iter().all(|s| s.is_finite()), "plc1 must be finite");
+        assert!(plc2.iter().all(|s| s.is_finite()), "plc2 must be finite");
+
+        let clean = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(seq.push_primary(3, &clean));
+        let mut out3 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(3, &mut out3), STATUS_PRIMARY_LOSSLESS);
+        assert!(out3.iter().all(|s| s.is_finite()), "clean recovery out3 must be finite");
+        assert!((out3[238] - 0.25).abs() < 1e-6);
+
+        // Part B: try_heal_with_fec with non-finite samples
+        let mut fec_poison = [0.15f32; SUBFRAME_STEREO_SAMPLES];
+        fec_poison[0] = f32::NEG_INFINITY;
+        fec_poison[239] = f32::NAN;
+        assert!(seq.try_heal_with_fec(4, &fec_poison));
+        let mut out4 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(4, &mut out4), STATUS_HEALED_BY_FEC);
+        assert!(out4.iter().all(|s| s.is_finite()), "FEC output must be finite");
+
+        // Part C: finalize_external_frame + arm_declick -> clean primary recovery
+        let mut seq_ext = ZeroJitterSequencer::new();
+        let mut ext = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        ext[238] = f32::NAN;
+        ext[239] = f32::INFINITY;
+        seq_ext.finalize_external_frame(&mut ext, false);
+        assert!(ext.iter().all(|s| s.is_finite()), "finalized external frame must be finite");
+        seq_ext.arm_declick();
+        assert!(seq_ext.push_primary(1, &clean));
+        let mut out_ext_rec = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq_ext.pop_next(1, &mut out_ext_rec), STATUS_PRIMARY_LOSSLESS);
+        assert!(
+            out_ext_rec.iter().all(|s| s.is_finite()),
+            "declick recovery after external frame must be finite"
+        );
+        assert!((out_ext_rec[238] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bh_w3_bug4_no_double_declick_on_external_plc_gt16_plus_fec() {
+        let mut seq = ZeroJitterSequencer::new();
+        // Prime stream with one normal frame so initial `pending_fade_in` is cleared.
+        let mut prime = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut prime, false);
+        for _ in 0..26 {
+            let mut ext = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut ext, true);
+        }
+        // Now consecutive_external_plc_count == 26 > 16 and last_played is exact 0.0.
+        let fec = [0.8f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(seq.try_heal_with_fec(1, &fec));
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(1, &mut out), STATUS_HEALED_BY_FEC);
+
+        // Single 48-frame raised-cosine splice from last_played (~0.0) to 0.8:
+        // At frame 4 (inside FEC_DECLICK_FRAMES = 8), double-splicing would
+        // attenuate the sample a second time by the 8-frame FEC ramp.
+        let alpha = 4.0f32 / 48.0f32;
+        let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+        let expected_at_4 = 0.8 * (1.0 - w);
+        assert!(
+            (out[4 * 2] - expected_at_4).abs() < 1e-4,
+            "frame 4 L was double-attenuated: got {}, expected {}",
+            out[4 * 2],
+            expected_at_4
+        );
+        assert!(
+            (out[4 * 2 + 1] - expected_at_4).abs() < 1e-4,
+            "frame 4 R was double-attenuated: got {}, expected {}",
+            out[4 * 2 + 1],
+            expected_at_4
+        );
+        assert!((out[48 * 2] - 0.8).abs() < 1e-6);
+    }
+
 }

@@ -136,7 +136,7 @@ impl ClientFeedbackPacket {
     }
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < CONTROL_FEEDBACK_LEN || &buf[0..8] != CONTROL_FEEDBACK_MAGIC {
+        if buf.len() != CONTROL_FEEDBACK_LEN || &buf[0..8] != CONTROL_FEEDBACK_MAGIC {
             return None;
         }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];
@@ -229,8 +229,14 @@ impl FeedbackReplayWindow {
         if seq == 0 {
             return false;
         }
-        if seq > self.max_seq {
-            let delta = seq - self.max_seq;
+        if self.bitmap == 0 {
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let diff = seq.wrapping_sub(self.max_seq) as i32;
+        if diff > 0 {
+            let delta = diff as u32;
             // Shift the window forward by the jump. A delta of 64 or more
             // subsumes the entire bitmap, so start from a clean one.
             if delta >= 64 {
@@ -242,9 +248,9 @@ impl FeedbackReplayWindow {
             self.max_seq = seq;
             return true;
         }
-        // seq <= max_seq: accept only if it is within the last 63 numbers and
-        // has not already been seen.
-        let delta = self.max_seq - seq;
+        // seq <= max_seq (modular): accept only if it is within the last 63
+        // numbers and has not already been seen.
+        let delta = self.max_seq.wrapping_sub(seq);
         if delta < 64 {
             let bit = 1u64 << delta;
             if self.bitmap & bit != 0 {
@@ -408,7 +414,7 @@ impl WireHeader {
         if total_expected > MAX_SAFE_UDP_PAYLOAD {
             return Err(WireError::PacketExceedsMtu);
         }
-        if buf.len() < total_expected {
+        if buf.len() != total_expected {
             return Err(WireError::PayloadLengthMismatch);
         }
 
@@ -1091,4 +1097,82 @@ mod tests {
             "Byte LUT CRC must match bitwise CRC-16-CCITT exactly"
         );
     }
+
+
+    #[test]
+    fn bh_w3_bug2_reject_trailing_unauthenticated_bytes() {
+        let key = SessionKey::from_pin("4829");
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: 7,
+            tx_timestamp_us: 12_345,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let primary = [0x42u8; 64];
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut buf)
+            .expect("pack encrypted");
+        let mut with_trailer = vec![0u8; len + 10];
+        with_trailer[..len].copy_from_slice(&buf[..len]);
+        with_trailer[len..].fill(0xAA);
+
+        assert_eq!(
+            WireHeader::decode(&with_trailer).err(),
+            Some(WireError::PayloadLengthMismatch)
+        );
+        assert_eq!(
+            ParsedPacket::parse_and_decrypt(&mut with_trailer, Some(&key)).err(),
+            Some(WireError::PayloadLengthMismatch)
+        );
+        // Exact length still decrypts cleanly.
+        assert!(ParsedPacket::parse_and_decrypt(&mut buf[..len], Some(&key)).is_ok());
+
+        // Signed feedback packet with trailing unauthenticated bytes must be rejected.
+        let fb = ClientFeedbackPacket {
+            feedback_seq: 9,
+            client_volume: 85,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut fb_exact = [0u8; CONTROL_FEEDBACK_LEN];
+        fb.encode_signed(Some(&key), &mut fb_exact);
+        let mut fb_oversized = [0xBBu8; CONTROL_FEEDBACK_LEN + 16];
+        fb_oversized[..CONTROL_FEEDBACK_LEN].copy_from_slice(&fb_exact);
+
+        assert!(ClientFeedbackPacket::decode(&fb_oversized).is_none());
+        assert!(ClientFeedbackPacket::decode_verified(&fb_oversized, Some(&key)).is_none());
+        assert!(ClientFeedbackPacket::decode_verified(&fb_exact, Some(&key)).is_some());
+    }
+
+    #[test]
+    fn bh_w3_bug7_feedback_replay_window_u32_wraparound() {
+        let mut rw = FeedbackReplayWindow::default();
+        assert!(rw.check_and_accept(true, u32::MAX - 1));
+        assert!(rw.check_and_accept(true, u32::MAX));
+        assert!(!rw.check_and_accept(true, 0), "seq 0 must remain rejected");
+        assert!(
+            rw.check_and_accept(true, 1),
+            "seq 1 must be accepted after u32::MAX wraparound"
+        );
+        assert!(rw.check_and_accept(true, 2));
+        // Already-seen packets across the wrap boundary must be rejected.
+        assert!(!rw.check_and_accept(true, u32::MAX));
+        assert!(!rw.check_and_accept(true, 1));
+        // Unseen out-of-order packet within window across wrap boundary is accepted once.
+        assert!(rw.check_and_accept(true, u32::MAX - 2));
+        assert!(!rw.check_and_accept(true, u32::MAX - 2));
+
+        // Fresh window initialized directly at u32::MAX also wraps cleanly.
+        let mut rw2 = FeedbackReplayWindow::default();
+        assert!(rw2.check_and_accept(true, u32::MAX));
+        assert!(rw2.check_and_accept(true, 1));
+        assert!(!rw2.check_and_accept(true, u32::MAX));
+    }
+
 }

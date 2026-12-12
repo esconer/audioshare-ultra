@@ -322,7 +322,7 @@ impl ClockDriftResampler {
         if !current_queued_subframes.is_finite() || !target_min_subframes.is_finite() {
             return;
         }
-        self.err_sum_window += (current_queued_subframes - target_min_subframes) as f64;
+        self.err_sum_window += (current_queued_subframes as f64) - (target_min_subframes as f64);
         self.window_ticks += 1;
 
         if self.window_ticks >= 200 {
@@ -378,7 +378,9 @@ impl ClockDriftResampler {
                 let max_delta = self.base_ratio * MAX_FAST_STEP_RATIO;
                 next_ratio = next_ratio.clamp(prev_ratio - max_delta, prev_ratio + max_delta);
             }
-            self.ratio = next_ratio.max(1e-9);
+            if next_ratio.is_finite() {
+                self.ratio = next_ratio.max(1e-9);
+            }
             self.acq_windows = self.acq_windows.saturating_add(1);
             self.err_sum_window = 0.0;
             self.window_ticks = 0;
@@ -662,8 +664,8 @@ impl ClockDriftResampler {
             for k in 0..batch {
                 let in_l = scratch[k * 2];
                 let in_r = scratch[k * 2 + 1];
-                scratch[k * 2] = if in_l.is_finite() { in_l } else { 0.0 };
-                scratch[k * 2 + 1] = if in_r.is_finite() { in_r } else { 0.0 };
+                scratch[k * 2] = if in_l.is_finite() { in_l.clamp(-1.0e6, 1.0e6) } else { 0.0 };
+                scratch[k * 2 + 1] = if in_r.is_finite() { in_r.clamp(-1.0e6, 1.0e6) } else { 0.0 };
             }
             let from_hist = batch.min(DELAY);
             for k in 0..from_hist {
@@ -845,8 +847,14 @@ impl BurstDecouplerRing {
         // swapping channels. Consume whole frames only and pad a trailing odd
         // slot with silence.
         let req_even = out.len() & !1;
+        if req_even == 0 {
+            if let Some(slot) = out.first_mut() {
+                *slot = 0.0;
+            }
+            return true;
+        }
 
-        if req_even > 0 && avail >= req_even {
+        if avail >= req_even {
             // Mirror `push_samples`: two contiguous runs instead of a
             // per-element read loop, published by the Release store below
             // after the copy has completed.
@@ -2995,4 +3003,65 @@ mod tests {
             );
         }
     }
+
+
+    #[test]
+    fn bh_w3_bug3_burst_ring_odd_1_sample_pop_no_false_underrun() {
+        let ring = BurstDecouplerRing::new();
+        let input = [0.5f32; 240];
+        assert_eq!(ring.push_samples(&input), 240);
+
+        let mut rng = 0x1234_5678u32;
+        let mut odd_one = [0.77f32; 1];
+        assert!(
+            ring.pop_exact_or_dither(&mut odd_one, &mut rng),
+            "1-sample pop on non-empty ring must not report underrun"
+        );
+        assert_eq!(odd_one[0], 0.0, "trailing odd slot must be exact silence, not dither");
+        assert_eq!(ring.available_samples(), 240);
+
+        // Next legitimate pop must NOT have a spurious 16-frame fade-from-zero dip.
+        let mut next_out = [0.0f32; 32];
+        assert!(ring.pop_exact_or_dither(&mut next_out, &mut rng));
+        assert!(
+            (next_out[0] - 0.5).abs() < 1e-6 && (next_out[1] - 0.5).abs() < 1e-6,
+            "next pop was corrupted by spurious recovery fade: got [{}, {}]",
+            next_out[0],
+            next_out[1]
+        );
+    }
+
+    #[test]
+    fn bh_w3_bug5_clock_loop_f32_overflow_does_not_latch_ratio() {
+        let mut res = ClockDriftResampler::new();
+        for _ in 0..200 {
+            res.update_clock_loop(f32::MAX, -f32::MAX);
+            res.update_clock_loop(-f32::MAX, f32::MAX);
+        }
+        assert!(
+            res.ratio.is_finite() && (0.9994..=1.0011).contains(&res.ratio),
+            "ratio escaped drift bounds or latched to 1e-9: {}",
+            res.ratio
+        );
+    }
+
+    #[test]
+    fn bh_w3_bug6_unity_fast_path_clamps_to_1e6_parity() {
+        let ring = BurstDecouplerRing::new();
+        let mut input = [0.0f32; 240];
+        for frame in input.as_chunks_mut::<2>().0 {
+            frame[0] = 1.0e30;
+            frame[1] = -1.0e30;
+        }
+        assert_eq!(ring.push_samples(&input), 240);
+
+        let mut res = ClockDriftResampler::new();
+        let mut rng = 0xCAFE_BABEu32;
+        let mut out = [0.0f32; 128];
+        res.process_from_ring(&ring, &mut rng, &mut out);
+        // After the 11-frame sinc delay line, unity fast path must clamp to ±1.0e6.
+        assert_eq!(out[22], 1.0e6, "unity path failed to clamp +1e30 to +1e6");
+        assert_eq!(out[23], -1.0e6, "unity path failed to clamp -1e30 to -1e6");
+    }
+
 }
