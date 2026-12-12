@@ -477,6 +477,13 @@ private fun TelemetryBreakdownCard(telemetryFlow: StateFlow<TelemetrySnapshot>) 
             "ASRC Drift / Group Sync",
             "${if (t.clockDriftPpm >= 0) "+" else ""}${t.clockDriftPpm} ppm · +${usToMsText(t.groupSyncUs)} ms"
         )
+        val prebufferLabel = if (t.prebufferReady != 0L) "READY" else "FILLING"
+        val hostVolClamped = t.hostVolumePct.coerceIn(0L, 100L)
+        TelemetryRow(
+            "Prebuffer / Host Vol",
+            "$prebufferLabel · Vol ${hostVolClamped}%",
+            valueColor = if (t.prebufferReady != 0L) tokens.accent else tokens.warn
+        )
     }
 }
 

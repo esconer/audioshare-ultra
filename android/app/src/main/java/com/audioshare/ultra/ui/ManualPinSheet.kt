@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -61,6 +62,9 @@ fun ManualPinSheet(
     hostAddress: String,
     pinCode: String,
     authErrorMessage: String?,
+    authInfoMessage: String? = null,
+    targetOnlyMode: Boolean = false,
+    onSaveTarget: ((host: String, pin: String) -> Unit)? = null,
     onHostAddressChange: (String) -> Unit,
     onPinCodeChange: (String) -> Unit,
     onConnect: (host: String, pin: String) -> Unit,
@@ -93,7 +97,7 @@ fun ManualPinSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Manual IP & Host PIN",
+                        text = if (targetOnlyMode) "Target PC IP & PIN" else "Manual IP & Host PIN",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = tokens.textPrimary,
@@ -101,7 +105,11 @@ fun ManualPinSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Per-host encrypted pairing",
+                        text = if (targetOnlyMode) {
+                            "Saved for Phone Mic & PC forwarding"
+                        } else {
+                            "Per-host encrypted pairing"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary,
                         maxLines = 1,
@@ -155,6 +163,31 @@ fun ManualPinSheet(
                             modifier = Modifier.padding(12.dp)
                         )
                     }
+                } else if (!authInfoMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = tokens.accentSoft,
+                        border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.40f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = tokens.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = authInfoMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.textPrimary
+                            )
+                        }
+                    }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -200,7 +233,11 @@ fun ManualPinSheet(
                         keyboardActions = KeyboardActions(
                             onDone = {
                                 if (hostAddress.isNotBlank()) {
-                                    onConnect(hostAddress.trim(), pinCode.trim())
+                                    if (targetOnlyMode && onSaveTarget != null) {
+                                        onSaveTarget(hostAddress.trim(), pinCode.trim())
+                                    } else {
+                                        onConnect(hostAddress.trim(), pinCode.trim())
+                                    }
                                 }
                             }
                         ),
@@ -222,29 +259,52 @@ fun ManualPinSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FlagshipSecondaryButton(
-                        onClick = {
-                            onDismiss()
-                            onScanQr()
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                    ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Scan QR", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    FlagshipPrimaryButton(
-                        onClick = { onConnect(hostAddress.trim(), pinCode.trim()) },
-                        enabled = hostAddress.isNotBlank(),
-                        modifier = Modifier
-                            .weight(1.2f)
-                            .heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                    ) {
-                        Text("Save & Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    if (targetOnlyMode && onSaveTarget != null) {
+                        FlagshipSecondaryButton(
+                            onClick = { onConnect(hostAddress.trim(), pinCode.trim()) },
+                            enabled = hostAddress.isNotBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text("Save & Listen", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        FlagshipPrimaryButton(
+                            onClick = { onSaveTarget(hostAddress.trim(), pinCode.trim()) },
+                            enabled = hostAddress.isNotBlank(),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text("Save Target", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        FlagshipSecondaryButton(
+                            onClick = {
+                                onDismiss()
+                                onScanQr()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Scan QR", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        FlagshipPrimaryButton(
+                            onClick = { onConnect(hostAddress.trim(), pinCode.trim()) },
+                            enabled = hostAddress.isNotBlank(),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text("Save & Connect", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

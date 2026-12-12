@@ -86,6 +86,7 @@ import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.service.SnapshotExportResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -195,6 +196,9 @@ private fun MainScreenContent(
     var showAppSourcePicker by remember { mutableStateOf(false) }
     var showRouteProfileDialog by remember { mutableStateOf(false) }
     var manualAuthError by remember { mutableStateOf<String?>(null) }
+    var manualAuthInfo by remember { mutableStateOf<String?>(null) }
+    var pendingAuthFailureAbort by remember { mutableStateOf(false) }
+    var manualPinTargetOnly by remember { mutableStateOf(false) }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
     var djSavedMicMuted by remember { mutableStateOf<Boolean?>(null) }
     var protocolMismatchDismissed by remember { mutableStateOf(false) }
@@ -349,6 +353,9 @@ private fun MainScreenContent(
         connectAttemptId += 1
         lastHandledAuthFailures = 0L
         manualAuthError = null
+        manualAuthInfo = null
+        pendingAuthFailureAbort = false
+        manualPinTargetOnly = false
         protocolMismatchDismissed = false
         AudioEngineService.resetProtocolMismatchState()
         vm.resetTelemetry()
@@ -500,6 +507,69 @@ private fun MainScreenContent(
         }
     }
 
+    fun saveTargetHost(host: String, pin: String) {
+        val cleanHost = host.trim()
+        val cleanPin = pin.trim()
+        if (cleanHost.isEmpty()) return
+        vm.update { it.copy(hostAddress = cleanHost, pinCode = cleanPin) }
+        prefs.edit().putString("last_host_addr", cleanHost).apply()
+        HostPinStore.savePin(prefs, cleanHost, cleanPin)
+        val snapNow = vm.uiState.value
+        if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
+            startPhoneMicInService()
+            scope.launch {
+                snackbarHostState.showSnackbar("Target PC saved & Phone Mic retargeted to $cleanHost")
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Target PC saved: $cleanHost")
+            }
+        }
+    }
+
+    fun exportTraceCsvAction() {
+        activeSheet = ActiveSheet.NONE
+        scope.launch {
+            val csv = withContext(Dispatchers.IO) {
+                runCatching { AudioEngineService.nativeExportTraceCsv() }.getOrNull()
+            }
+            if (csv.isNullOrBlank()) {
+                snackbarHostState.showSnackbar("No telemetry trace samples recorded yet")
+            } else {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/csv"
+                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Telemetry Trace")
+                    putExtra(Intent.EXTRA_TEXT, csv)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(sendIntent, "Export Trace CSV"))
+                }
+            }
+        }
+    }
+
+    fun copyAndShareDiagnosticsAction() {
+        activeSheet = ActiveSheet.NONE
+        scope.launch {
+            val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
+            if (diag == null) {
+                snackbarHostState.showSnackbar("Diagnostics unavailable")
+            } else {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
+                    putExtra(Intent.EXTRA_TEXT, diag)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
+                }
+                snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)")
+            }
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -627,6 +697,15 @@ private fun MainScreenContent(
         val (linkedHost, linkedPin) = link
         MainActivity.clearPendingDeepLink(link)
         if (linkedHost.isNotEmpty()) {
+            manualAuthError = null
+            manualAuthInfo = null
+            pendingAuthFailureAbort = false
+            manualPinTargetOnly = false
+            protocolMismatchDismissed = false
+            lastHandledAuthFailures = 0L
+            if (activeSheet == ActiveSheet.MANUAL_PIN) {
+                activeSheet = ActiveSheet.NONE
+            }
             vm.update { it.copy(hostAddress = linkedHost, pinCode = linkedPin) }
             if (!MainActivity.isLoopbackAddress(linkedHost) &&
                 Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
@@ -638,8 +717,23 @@ private fun MainScreenContent(
             } else {
                 awaitingConnectResult = true
                 connectAttemptId += 1
-                lastHandledAuthFailures = 0L
                 vm.resetTelemetry()
+            }
+        }
+    }
+
+    // Reset auth failure state on external disconnect
+    LaunchedEffect(state.isConnected) {
+        if (!state.isConnected) {
+            lastHandledAuthFailures = 0L
+            if (pendingAuthFailureAbort || manualAuthError != null) {
+                pendingAuthFailureAbort = false
+                manualAuthError = null
+                manualAuthInfo = null
+                manualPinTargetOnly = false
+                if (activeSheet == ActiveSheet.MANUAL_PIN) {
+                    activeSheet = ActiveSheet.NONE
+                }
             }
         }
     }
@@ -705,6 +799,9 @@ private fun MainScreenContent(
         val shouldPrompt = targetEncrypted || snap.pinCode.isNotEmpty() || (matched == null && anyEncrypted)
         if (shouldPrompt && vm.telemetry.value.rxPackets == 0L) {
             promptedSilentRejectAttempt = attempt
+            pendingAuthFailureAbort = true
+            manualPinTargetOnly = false
+            manualAuthInfo = null
             manualAuthError = "Invalid Host PIN: Host rejected HMAC handshake. Re-scan QR or enter the Desktop PIN."
             activeSheet = ActiveSheet.MANUAL_PIN
         }
@@ -733,6 +830,9 @@ private fun MainScreenContent(
                 val authErrs = raw.getOrElse(5) { 0L }
                 if (vm.uiState.value.isConnected && !awaitingConnectResult && authErrs > lastHandledAuthFailures) {
                     lastHandledAuthFailures = authErrs
+                    pendingAuthFailureAbort = true
+                    manualPinTargetOnly = false
+                    manualAuthInfo = null
                     manualAuthError = "Invalid Host PIN ($authErrs rejected): Check the Desktop PIN or re-scan QR."
                     if (activeSheet != ActiveSheet.MANUAL_PIN) {
                         activeSheet = ActiveSheet.MANUAL_PIN
@@ -901,9 +1001,12 @@ private fun MainScreenContent(
                         onConnectDiscovered = { host ->
                             val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
                             if (host.encrypted && savedPin.isNullOrBlank()) {
-                                // Unified encrypted host PIN entry via ManualPinSheet
+                                // Unified encrypted host PIN entry via ManualPinSheet (neutral info prompt)
                                 vm.update { it.copy(hostAddress = host.addr, pinCode = "") }
-                                manualAuthError = "Enter the pairing PIN for ${host.name} (${host.addr})."
+                                manualAuthError = null
+                                manualAuthInfo = "Enter the pairing PIN for ${host.name} (${host.addr})."
+                                pendingAuthFailureAbort = false
+                                manualPinTargetOnly = false
                                 activeSheet = ActiveSheet.MANUAL_PIN
                             } else {
                                 connectToHost(host.addr, host.isUsb, if (host.encrypted) savedPin.orEmpty() else "")
@@ -940,6 +1043,9 @@ private fun MainScreenContent(
                         onScanQr = { launchQrScanner() },
                         onOpenManualPin = {
                             manualAuthError = null
+                            manualAuthInfo = null
+                            pendingAuthFailureAbort = false
+                            manualPinTargetOnly = false
                             activeSheet = ActiveSheet.MANUAL_PIN
                         },
                         onOpenProSettings = { activeSheet = ActiveSheet.PRO }
@@ -961,6 +1067,7 @@ private fun MainScreenContent(
                         channelRole = state.channelRole,
                         qualityMode = state.qualityMode,
                         preampGainDb = state.preampGainDb,
+                        gamingLock = state.gamingLock,
                         dolbyEffects = state.dolbyEffects,
                         activeOutputRoute = state.activeOutputRoute,
                         sharePhoneMic = state.sharePhoneMic,
@@ -977,8 +1084,16 @@ private fun MainScreenContent(
                             val cleanPin = pin.trim().ifEmpty { HostPinStore.getPin(prefs, addr) }
                             vm.update { it.copy(hostAddress = addr, pinCode = cleanPin) }
                             prefs.edit().putString("last_host_addr", addr).apply()
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Target PC set to $addr")
+                            val snapNow = vm.uiState.value
+                            if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
+                                startPhoneMicInService()
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Phone Mic retargeted to $addr")
+                                }
+                            } else {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Target PC set to $addr")
+                                }
                             }
                         },
                         onSwitchToUsbDirect = {
@@ -987,6 +1102,16 @@ private fun MainScreenContent(
                         },
                         onOpenManualPin = {
                             manualAuthError = null
+                            manualAuthInfo = null
+                            pendingAuthFailureAbort = false
+                            manualPinTargetOnly = false
+                            activeSheet = ActiveSheet.MANUAL_PIN
+                        },
+                        onOpenTargetPin = {
+                            manualAuthError = null
+                            manualAuthInfo = null
+                            pendingAuthFailureAbort = false
+                            manualPinTargetOnly = true
                             activeSheet = ActiveSheet.MANUAL_PIN
                         },
                         onExportSnapshotWav = {
@@ -1048,6 +1173,10 @@ private fun MainScreenContent(
                                 )
                             }
                             awaitingConnectResult = false
+                            pendingAuthFailureAbort = false
+                            manualAuthError = null
+                            manualAuthInfo = null
+                            lastHandledAuthFailures = 0L
                             vm.update {
                                 it.copy(
                                     isConnected = false,
@@ -1315,47 +1444,8 @@ private fun MainScreenContent(
             onBtOverrideChanged = { v -> applyBtOverrideLive(v) },
             onBtOverrideFinished = { commitBtOverride() },
             onBtAuto = { resetBtOverrideAuto() },
-            onExportTraceCsv = {
-                activeSheet = ActiveSheet.NONE
-                scope.launch {
-                    val csv = withContext(Dispatchers.IO) {
-                        runCatching { AudioEngineService.nativeExportTraceCsv() }.getOrNull()
-                    }
-                    if (csv.isNullOrBlank()) {
-                        snackbarHostState.showSnackbar("No telemetry trace samples recorded yet")
-                    } else {
-                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/csv"
-                            putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Telemetry Trace")
-                            putExtra(Intent.EXTRA_TEXT, csv)
-                        }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(sendIntent, "Export Trace CSV"))
-                        }
-                    }
-                }
-            },
-            onCopyDiagnostics = {
-                activeSheet = ActiveSheet.NONE
-                scope.launch {
-                    val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
-                    if (diag == null) {
-                        snackbarHostState.showSnackbar("Diagnostics unavailable")
-                    } else {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
-                            putExtra(Intent.EXTRA_TEXT, diag)
-                        }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
-                        }
-                        snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)")
-                    }
-                }
-            },
+            onExportTraceCsv = { exportTraceCsvAction() },
+            onCopyDiagnostics = { copyAndShareDiagnosticsAction() },
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
 
@@ -1405,6 +1495,8 @@ private fun MainScreenContent(
                     )
                 }
             },
+            onExportTraceCsv = { exportTraceCsvAction() },
+            onCopyDiagnostics = { copyAndShareDiagnosticsAction() },
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
 
@@ -1412,18 +1504,32 @@ private fun MainScreenContent(
             hostAddress = state.hostAddress,
             pinCode = state.pinCode,
             authErrorMessage = manualAuthError,
+            authInfoMessage = manualAuthInfo,
+            targetOnlyMode = manualPinTargetOnly,
+            onSaveTarget = { host, pin ->
+                activeSheet = ActiveSheet.NONE
+                manualAuthError = null
+                manualAuthInfo = null
+                manualPinTargetOnly = false
+                saveTargetHost(host, pin)
+            },
             onHostAddressChange = { nextAddr ->
                 val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
                 vm.update { it.copy(hostAddress = nextAddr, pinCode = savedPin) }
                 manualAuthError = null
+                manualAuthInfo = null
             },
             onPinCodeChange = { nextPin ->
                 vm.update { it.copy(pinCode = nextPin) }
                 manualAuthError = null
+                manualAuthInfo = null
             },
             onConnect = { host, pin ->
                 activeSheet = ActiveSheet.NONE
                 manualAuthError = null
+                manualAuthInfo = null
+                pendingAuthFailureAbort = false
+                manualPinTargetOnly = false
                 val cleanHost = host.trim()
                 val derivedIsUsb = if (AudioEngineService.isLoopbackHost(cleanHost)) true else null
                 connectToHost(cleanHost, derivedIsUsb, pin)
@@ -1433,10 +1539,13 @@ private fun MainScreenContent(
                 launchQrScanner()
             },
             onDismiss = {
-                val hadAuthFailure = manualAuthError != null
+                val hadAuthFailure = pendingAuthFailureAbort || manualAuthError != null
+                pendingAuthFailureAbort = false
                 activeSheet = ActiveSheet.NONE
                 manualAuthError = null
-                // Stop failing auth stream on dismiss so watchdog does not re-open in a loop
+                manualAuthInfo = null
+                manualPinTargetOnly = false
+                // Stop failing auth stream on dismiss so watchdog/poller does not re-open in a loop
                 if (hadAuthFailure && vm.uiState.value.isConnected) {
                     sendServiceAction(
                         context,
@@ -1445,6 +1554,7 @@ private fun MainScreenContent(
                         }
                     )
                     awaitingConnectResult = false
+                    lastHandledAuthFailures = 0L
                     vm.update { it.copy(isConnected = false) }
                 }
             }
@@ -1485,17 +1595,17 @@ private fun MainScreenContent(
             onEnterManually = {
                 showQrScanner = false
                 manualAuthError = null
+                manualAuthInfo = null
+                pendingAuthFailureAbort = false
+                manualPinTargetOnly = false
                 activeSheet = ActiveSheet.MANUAL_PIN
             }
         )
     }
 
     if (showPartyQrDialog) {
-        val partyPort = ((vm.telemetry.value.partyPacked shr 16) and 0xFFFFL).let {
-            if (it > 0L) it.toInt() else 65530
-        }
-        PartyQrDialog(
-            partyPort = partyPort,
+        LivePartyQrDialog(
+            telemetryFlow = vm.telemetry,
             pinCode = if (state.castPhoneInternalAudio) AudioEngineService.activePartyPin else state.pinCode,
             isPartyActive = state.castPhoneInternalAudio,
             onDismiss = { showPartyQrDialog = false },
@@ -1586,11 +1696,12 @@ private fun MainScreenContent(
                                 color = tokens.accent
                             )
                         }
+                        val btMaxMs = AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS
                         StudioSlider(
-                            value = state.btDelayOverrideMs.toFloat().coerceIn(0f, 400f),
+                            value = state.btDelayOverrideMs.toFloat().coerceIn(0f, btMaxMs.toFloat()),
                             onValueChange = { v -> applyBtOverrideLive(v.roundToInt()) },
                             onValueChangeFinished = { commitBtOverride() },
-                            valueRange = 0f..400f
+                            valueRange = 0f..btMaxMs.toFloat()
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1639,7 +1750,7 @@ private fun MainScreenContent(
                                     .weight(1f)
                                     .heightIn(min = 44.dp)
                                     .clickable {
-                                        val next = (state.btDelayOverrideMs + 10).coerceAtMost(400)
+                                        val next = (state.btDelayOverrideMs + 10).coerceAtMost(btMaxMs)
                                         applyBtOverrideLive(next)
                                         commitBtOverride()
                                     }
@@ -1674,4 +1785,25 @@ private fun MainScreenContent(
             }
         )
     }
+}
+
+@Composable
+private fun LivePartyQrDialog(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    pinCode: String,
+    isPartyActive: Boolean,
+    onDismiss: () -> Unit,
+    onCopied: () -> Unit
+) {
+    val t by telemetryFlow.collectAsState()
+    val partyPort = ((t.partyPacked shr 16) and 0xFFFFL).let {
+        if (it > 0L) it.toInt() else 65530
+    }
+    PartyQrDialog(
+        partyPort = partyPort,
+        pinCode = pinCode,
+        isPartyActive = isPartyActive,
+        onDismiss = onDismiss,
+        onCopied = onCopied
+    )
 }

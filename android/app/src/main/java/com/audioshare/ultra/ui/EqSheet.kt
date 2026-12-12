@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
@@ -217,6 +218,10 @@ fun EqSheet(
                         Canvas(
                             modifier = Modifier
                                 .matchParentSize()
+                                .onSizeChanged { sz ->
+                                    canvasWidthPx = sz.width
+                                    canvasHeightPx = sz.height
+                                }
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(tokens.phoneBg.copy(alpha = 0.72f))
                                 .pointerInput(Unit) {
@@ -270,8 +275,6 @@ fun EqSheet(
                         ) {
                             val w = size.width
                             val h = size.height
-                            canvasWidthPx = w.roundToInt()
-                            canvasHeightPx = h.roundToInt()
                             val midY = h / 2f
                             val span = h * 0.40f
 

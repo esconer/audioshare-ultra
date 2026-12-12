@@ -151,6 +151,7 @@ fun LiveStageScreen(
     channelRole: Int,
     qualityMode: Int,
     preampGainDb: Float,
+    gamingLock: Boolean,
     dolbyEffects: Boolean,
     activeOutputRoute: String,
     sharePhoneMic: Boolean,
@@ -166,6 +167,7 @@ fun LiveStageScreen(
     onSelectTargetPc: (addr: String, pin: String) -> Unit,
     onSwitchToUsbDirect: () -> Unit,
     onOpenManualPin: () -> Unit,
+    onOpenTargetPin: () -> Unit = onOpenManualPin,
     onExportSnapshotWav: () -> Unit,
     onToggleHud: () -> Unit,
     onCycleSleepTimer: () -> Unit,
@@ -353,6 +355,7 @@ fun LiveStageScreen(
                                         telemetryFlow = telemetryFlow,
                                         isConnected = isConnected,
                                         isLocallyMuted = isLocallyMuted,
+                                        gamingLock = gamingLock,
                                         dolbyEffects = dolbyEffects,
                                         activeOutputRoute = activeOutputRoute,
                                         channelRole = channelRole,
@@ -402,6 +405,7 @@ fun LiveStageScreen(
                                 telemetryFlow = telemetryFlow,
                                 isConnected = isConnected,
                                 isLocallyMuted = isLocallyMuted,
+                                gamingLock = gamingLock,
                                 dolbyEffects = dolbyEffects,
                                 activeOutputRoute = activeOutputRoute,
                                 channelRole = channelRole,
@@ -640,7 +644,7 @@ fun LiveStageScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showTargetPcPicker = false
-                    onOpenManualPin()
+                    onOpenTargetPin()
                 }) {
                     Text("Enter IP / PIN")
                 }
@@ -977,6 +981,7 @@ private fun HeroAudioHaloCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     isConnected: Boolean,
     isLocallyMuted: Boolean,
+    gamingLock: Boolean,
     dolbyEffects: Boolean,
     activeOutputRoute: String,
     channelRole: Int,
@@ -1074,10 +1079,11 @@ private fun HeroAudioHaloCard(
         else -> tokens.accent
     }
     val useSecondaryHaloColor = isConnected && !isLocallyMuted && t.authErrors <= 5L
+    val latestOnDoubleTapMute by rememberUpdatedState(onDoubleTapMute)
 
     FlagshipCard(
         modifier = Modifier.pointerInput(Unit) {
-            detectTapGestures(onDoubleTap = { onDoubleTapMute() })
+            detectTapGestures(onDoubleTap = { latestOnDoubleTapMute() })
         },
         contentPadding = 14.dp,
         contentSpacing = 10.dp
@@ -1224,6 +1230,77 @@ private fun HeroAudioHaloCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
+                }
+            }
+        }
+
+        // Compact live status badges: Host Volume, Prebuffer readiness, and 5ms Gaming Lock
+        if (isConnected || gamingLock) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isConnected) {
+                    val hostVolClamped = t.hostVolumePct.coerceIn(0L, 100L)
+                    val prebufReady = t.prebufferReady != 0L
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = tokens.surface2,
+                        border = BorderStroke(1.dp, tokens.borderHair)
+                    ) {
+                        Text(
+                            text = "Vol ${hostVolClamped}%",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = tokens.textSecondary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (prebufReady) tokens.accentSoft else tokens.warnSoft,
+                        border = BorderStroke(
+                            1.dp,
+                            (if (prebufReady) tokens.accent else tokens.warn).copy(alpha = 0.40f)
+                        )
+                    ) {
+                        Text(
+                            text = if (prebufReady) "READY" else "FILLING",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (prebufReady) tokens.accent else tokens.warn,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                if (gamingLock) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = tokens.accentSoft,
+                        border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = "GAMING",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = tokens.accent,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1571,7 +1648,11 @@ private fun StreamFeelCard(
                         .heightIn(min = 44.dp)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectQuickQuality(modeIdx, cmd)
+                            if (modeIdx == 1 && qualityMode == 4) {
+                                onSelectQuickQuality(4, 5)
+                            } else {
+                                onSelectQuickQuality(modeIdx, cmd)
+                            }
                         },
                     shape = RoundedCornerShape(12.dp),
                     color = if (selected) tokens.accentSoft else tokens.unselectedPill,

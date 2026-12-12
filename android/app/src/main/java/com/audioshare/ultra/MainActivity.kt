@@ -14,7 +14,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.audioshare.ultra.service.AudioEngineService
-import com.audioshare.ultra.ui.AudioShareStudioTheme
 import com.audioshare.ultra.ui.HostPinStore
 import com.audioshare.ultra.ui.MainScreen
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,17 +88,8 @@ class MainActivity : ComponentActivity() {
             handleConnectIntent(intent)
         }
 
-        val initPrefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-        val initialMaterialYou = initPrefs.getBoolean("material_you_enabled", false)
-        val initialM3Seed = initPrefs.getString("m3_color_seed", "m3-sage") ?: "m3-sage"
-
         setContent {
-            AudioShareStudioTheme(
-                useMaterialYou = initialMaterialYou,
-                m3ColorSeed = initialM3Seed
-            ) {
-                MainScreen()
-            }
+            MainScreen()
         }
     }
 
