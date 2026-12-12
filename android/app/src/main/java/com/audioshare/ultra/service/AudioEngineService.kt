@@ -41,6 +41,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+sealed interface SnapshotExportResult {
+    data class Success(val path: String) : SnapshotExportResult
+    data object EmptyBuffer : SnapshotExportResult
+    data class Error(val message: String) : SnapshotExportResult
+}
+
 class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     companion object {
@@ -88,6 +94,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_DEEP_LINK_HOST = "ACTION_DEEP_LINK_HOST"
         const val ACTION_REMOTE_PLAY_PAUSE = "ACTION_REMOTE_PLAY_PAUSE"
         const val EXTRA_PHONE_MIC_ERROR = "PHONE_MIC_ERROR"
+        const val ACTION_SET_DOLBY = "ACTION_SET_DOLBY"
+        const val ACTION_TOGGLE_MUTE = "ACTION_TOGGLE_MUTE"
 
         // Single source of truth for BT Lip-Sync calibration override bounds
         // shared across TelemetrySheet, MainScreen, and reportBluetoothRoute().
@@ -364,14 +372,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
          * Returns a user-friendly display path on success, or `null` when no active
          * audio buffer is available or export fails.
          */
-        fun exportSnapshotWav(context: Context): String? {
-            return runCatching {
+        fun exportSnapshotWav(context: Context): SnapshotExportResult {
+            return try {
                 val wavBytes = nativeExportSnapshotWav()
                 if (wavBytes.isEmpty()) {
                     runCatching {
                         nativeLogEvent(0, "snapshot-wav", "30s replay snapshot skipped (no active stream or empty buffer)")
                     }
-                    return null
+                    return SnapshotExportResult.EmptyBuffer
                 }
                 val fileName = "audioshare_replay_${System.currentTimeMillis()}.wav"
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -404,7 +412,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     runCatching {
                         nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> $displayPath")
                     }
-                    displayPath
+                    SnapshotExportResult.Success(displayPath)
                 } else {
                     val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.cacheDir
                     val outDir = java.io.File(baseDir, "AudioShareUltra")
@@ -414,13 +422,15 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     runCatching {
                         nativeLogEvent(0, "snapshot-wav", "Saved 30s WAV snapshot (${wavBytes.size} bytes) -> ${outFile.absolutePath}")
                     }
-                    outFile.absolutePath
+                    SnapshotExportResult.Success(outFile.absolutePath)
                 }
-            }.onFailure { err ->
+            } catch (err: Throwable) {
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
                 runCatching {
-                    nativeLogEvent(1, "snapshot-wav", "30s replay snapshot export failed: ${err.message}")
+                    nativeLogEvent(1, "snapshot-wav", "30s replay snapshot export failed: $msg")
                 }
-            }.getOrNull()
+                SnapshotExportResult.Error(msg)
+            }
         }
     }
 
@@ -674,7 +684,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             return if (keepAlive) START_STICKY else START_NOT_STICKY
         }
-        if (intent?.action == "ACTION_SET_DOLBY") {
+        if (intent?.action == ACTION_SET_DOLBY) {
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             dolbyEffects = intent.getBooleanExtra("DOLBY_ENABLED", dolbyEffects)
             prefs.edit().putBoolean("dolby_fx", dolbyEffects).apply()
@@ -929,7 +939,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             return START_STICKY
         }
-        if (intent?.action == "ACTION_TOGGLE_MUTE") {
+        if (intent?.action == ACTION_TOGGLE_MUTE) {
             if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
                 return START_NOT_STICKY
@@ -1950,7 +1960,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val muteIntent = Intent(this, AudioEngineService::class.java).apply {
-            action = "ACTION_TOGGLE_MUTE"
+            action = ACTION_TOGGLE_MUTE
         }
         val mutePending = PendingIntent.getService(
             this, 1, muteIntent,

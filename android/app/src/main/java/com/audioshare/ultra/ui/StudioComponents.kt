@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,40 +44,17 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
-import kotlin.math.sin
-
-/** Studio palette: calm tonal layering instead of heavy 1dp blue-gray outlines. */
-object StudioColors {
-    val Canvas = Color(0xFF06090F)
-    val CardBg = Color(0xFF0E1420)
-    val CardTop = Color(0xFF131B2B)
-    val CardBorder = Color(0x18FFFFFF) // 9% white hairline
-    val TileBg = Color(0xFF080C14)
-    val TileBorder = Color(0x12FFFFFF)
-    val HairlineTop = Color(0x26FFFFFF)
-    val HairlineBottom = Color(0x08FFFFFF)
-    val Accent = Color(0xFF4F8BFF)
-    val AccentDeep = Color(0xFF162847)
-    val AccentSoft = Color(0xFF93C5FD)
-    val OkBg = Color(0xFF14532D)
-    val OkFg = Color(0xFF86EFAC)
-    val LiveGlow = Color(0xFF10B981)
-    val WarnBg = Color(0xFF422006)
-    val WarnFg = Color(0xFFFDE047)
-    val Danger = Color(0xFFB91C1C)
-    val DangerSoft = Color(0xFFFCA5A5)
-    val Muted = Color(0xFF8B9AB5)
-}
 
 @Composable
 fun SectionEyebrow(text: String, modifier: Modifier = Modifier) {
+    val tokens = LocalStudioTokens.current
     Text(
         text = text.uppercase(),
         style = MaterialTheme.typography.labelSmall.copy(
             letterSpacing = 1.4.sp,
             fontWeight = FontWeight.SemiBold
         ),
-        color = StudioColors.Muted,
+        color = tokens.textMuted,
         modifier = modifier.padding(start = 4.dp, top = 4.dp)
     )
 }
@@ -84,35 +62,21 @@ fun SectionEyebrow(text: String, modifier: Modifier = Modifier) {
 @Composable
 fun StudioCard(
     modifier: Modifier = Modifier,
-    borderColor: Color = StudioColors.CardBorder,
+    borderColor: Color? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(20.dp)
-    val rimBrush = if (borderColor == StudioColors.CardBorder) {
-        Brush.verticalGradient(listOf(StudioColors.HairlineTop, StudioColors.HairlineBottom))
-    } else {
-        Brush.verticalGradient(listOf(borderColor, borderColor.copy(alpha = 0.25f)))
-    }
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(listOf(StudioColors.CardTop, StudioColors.CardBg))
-            )
-            .border(1.dp, rimBrush, shape)
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            content = content
-        )
-    }
+    FlagshipCard(
+        modifier = modifier,
+        borderColor = borderColor,
+        contentPadding = 16.dp,
+        contentSpacing = 12.dp,
+        content = content
+    )
 }
 
 /**
- * Atmospheric Hero Audio Stage with a subtle audio-reactive radial glow:
- * emerald when live, cobalt on standby, amber/red on warning.
+ * Atmospheric Hero Audio Stage with a subtle audio-reactive radial glow
+ * backed by [LocalStudioTokens].
  */
 @Composable
 fun HeroAudioStage(
@@ -121,24 +85,26 @@ fun HeroAudioStage(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val smoothEnergy by animateFloatAsState(
+    val tokens = LocalStudioTokens.current
+    val smoothEnergyState = animateFloatAsState(
         targetValue = energyFraction.coerceIn(0f, 1f),
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "heroGlow"
     )
-    val shape = RoundedCornerShape(26.dp)
+    val shape = RoundedCornerShape(tokens.cardRadius)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(
-                Brush.verticalGradient(listOf(Color(0xFF121A2A), Color(0xFF0B101B)))
+                Brush.verticalGradient(listOf(tokens.surface2, tokens.surface1))
             )
             .drawBehind {
+                val energy = smoothEnergyState.value
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            glowColor.copy(alpha = 0.16f + 0.18f * smoothEnergy),
+                            glowColor.copy(alpha = 0.16f + 0.18f * energy),
                             glowColor.copy(alpha = 0.04f),
                             Color.Transparent
                         ),
@@ -150,7 +116,7 @@ fun HeroAudioStage(
             .border(
                 1.dp,
                 Brush.verticalGradient(
-                    listOf(glowColor.copy(alpha = 0.40f), StudioColors.HairlineBottom)
+                    listOf(glowColor.copy(alpha = 0.40f), tokens.borderHair)
                 ),
                 shape
             )
@@ -167,7 +133,7 @@ fun HeroAudioStage(
 @Composable
 fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modifier) {
     val tokens = LocalStudioTokens.current
-    val smoothLevel by animateFloatAsState(
+    val smoothLevelState = animateFloatAsState(
         targetValue = if (isLive) (vuPct / 100f).coerceIn(0.02f, 1f) else 0.0f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
         label = "vuSmooth"
@@ -184,18 +150,17 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(22.dp)
+                    .height(18.dp)
             ) {
                 val segments = 32
                 val gap = 3.dp.toPx()
                 val segW = ((size.width - gap * (segments - 1)) / segments).coerceAtLeast(2f)
-                val active = (smoothLevel * segments).toInt().coerceIn(0, segments)
-                val midY = size.height / 2f
+                val level = smoothLevelState.value
+                val active = (level * segments).toInt().coerceIn(0, segments)
+                val segH = size.height
                 for (i in 0 until segments) {
                     val lit = isLive && i < active
                     val frac = i.toFloat() / (segments - 1).coerceAtLeast(1)
-                    val wave = if (lit) 0.78f + 0.22f * sin(i * 0.7f + smoothLevel * 8f) else 0.55f
-                    val segH = (size.height * wave).coerceAtLeast(6.dp.toPx())
                     val color = when {
                         !lit -> tokens.surface3
                         frac >= 0.88f -> tokens.danger
@@ -204,7 +169,7 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
                     }
                     drawRoundRect(
                         color = color,
-                        topLeft = Offset(i * (segW + gap), midY - segH / 2f),
+                        topLeft = Offset(i * (segW + gap), 0f),
                         size = Size(segW, segH),
                         cornerRadius = CornerRadius(segW / 2f, segW / 2f)
                     )
@@ -220,7 +185,10 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
             listOf("-48", "-24", "-12", "-6", "0 dB").forEach { tick ->
                 Text(
                     text = tick,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        fontFeatureSettings = "tnum"
+                    ),
                     fontFamily = FontFamily.Monospace,
                     color = tokens.textMuted
                 )
@@ -237,19 +205,22 @@ fun ParametricEqCurveCanvas(
     trebleDb: Float,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalStudioTokens.current
     val shape = RoundedCornerShape(12.dp)
+    val strokePath = remember { Path() }
+    val fillPath = remember { Path() }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(74.dp)
             .clip(shape)
-            .background(StudioColors.TileBg)
-            .border(1.dp, StudioColors.TileBorder, shape)
+            .background(tokens.phoneBg.copy(alpha = 0.72f))
+            .border(1.dp, tokens.borderHair, shape)
             .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val midY = size.height / 2f
-            val gridColor = Color(0xFF1E293B)
+            val gridColor = tokens.borderHair
             drawLine(gridColor, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1.dp.toPx())
             drawLine(
                 gridColor.copy(alpha = 0.55f),
@@ -279,8 +250,8 @@ fun ParametricEqCurveCanvas(
             }
 
             val steps = 64
-            val strokePath = Path()
-            val fillPath = Path()
+            strokePath.reset()
+            fillPath.reset()
             for (i in 0..steps) {
                 val frac = i.toFloat() / steps
                 val x = frac * size.width
@@ -302,12 +273,12 @@ fun ParametricEqCurveCanvas(
             drawPath(
                 path = fillPath,
                 brush = Brush.verticalGradient(
-                    listOf(StudioColors.Accent.copy(alpha = 0.28f), Color.Transparent)
+                    listOf(tokens.accent.copy(alpha = 0.28f), Color.Transparent)
                 )
             )
             drawPath(
                 path = strokePath,
-                color = StudioColors.AccentSoft,
+                color = tokens.accent,
                 style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
             )
         }
@@ -316,18 +287,17 @@ fun ParametricEqCurveCanvas(
 
 @Composable
 fun PulsingStatusDot(active: Boolean, color: Color) {
-    val alpha = if (active) {
+    val alphaState = if (active) {
         val transition = rememberInfiniteTransition(label = "liveDot")
-        val a by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 1.0f,
             targetValue = 0.45f,
             animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
             label = "dotAlpha"
         )
-        a
-    } else 1.0f
+    } else null
     Canvas(modifier = Modifier.size(12.dp)) {
-        // Soft radial glow matching prototype `box-shadow: 0 0 8px var(--accent)`
+        val alpha = alphaState?.value ?: 1.0f
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
@@ -350,15 +320,16 @@ fun PulsingStatusDot(active: Boolean, color: Color) {
 fun StatusBadge(
     text: String,
     icon: ImageVector? = null,
-    containerColor: Color = Color(0xFF1A2436),
-    contentColor: Color = Color(0xFFCBD5E1),
+    containerColor: Color? = null,
+    contentColor: Color? = null,
     onClick: (() -> Unit)? = null
 ) {
+    val tokens = LocalStudioTokens.current
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = containerColor,
-        contentColor = contentColor,
-        border = BorderStroke(1.dp, Color(0xFF2B3852)),
+        color = containerColor ?: tokens.surface2,
+        contentColor = contentColor ?: tokens.textPrimary,
+        border = BorderStroke(1.dp, tokens.borderHair),
         modifier = if (onClick != null) Modifier.clickable { onClick() } else Modifier
     ) {
         Row(
@@ -371,7 +342,7 @@ fun StatusBadge(
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold
             )
@@ -381,19 +352,21 @@ fun StatusBadge(
 
 @Composable
 fun MetricTile(label: String, value: String, modifier: Modifier = Modifier) {
+    val tokens = LocalStudioTokens.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(10.dp),
-        color = StudioColors.TileBg,
-        border = BorderStroke(1.dp, StudioColors.TileBorder)
+        color = tokens.surface2,
+        border = BorderStroke(1.dp, tokens.borderHair)
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
             Text(
                 value,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textPrimary
             )
         }
     }
@@ -408,6 +381,7 @@ fun ModePresetCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
     Surface(
         modifier = modifier.clickable {
@@ -415,10 +389,10 @@ fun ModePresetCard(
             onClick()
         },
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) Color(0xFF172544) else StudioColors.TileBg,
+        color = if (selected) tokens.accentSoft else tokens.surface2,
         border = BorderStroke(
             if (selected) 1.5.dp else 1.dp,
-            if (selected) StudioColors.Accent else StudioColors.TileBorder
+            if (selected) tokens.accent else tokens.borderHair
         )
     ) {
         Column(
@@ -434,15 +408,15 @@ fun ModePresetCard(
                     title,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (selected) Color.White else Color(0xFFE2E8F0)
+                    color = if (selected) tokens.textPrimary else tokens.textSecondary
                 )
                 StatusBadge(
                     text = badge,
-                    containerColor = if (selected) StudioColors.Accent else Color(0xFF1A2233),
-                    contentColor = if (selected) Color.White else StudioColors.Muted
+                    containerColor = if (selected) tokens.accent else tokens.surface3,
+                    contentColor = if (selected) tokens.onAccent else tokens.textMuted
                 )
             }
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = StudioColors.Muted)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
         }
     }
 }
@@ -456,16 +430,17 @@ fun SettingSwitchRow(
     badgeText: String? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val tokens = LocalStudioTokens.current
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = StudioColors.TileBg,
-        border = BorderStroke(1.dp, if (checked) StudioColors.Accent else StudioColors.TileBorder),
+        color = tokens.surface2,
+        border = BorderStroke(1.dp, if (checked) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -479,18 +454,27 @@ fun SettingSwitchRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary
+                    )
                     if (badgeText != null) {
                         StatusBadge(
                             badgeText,
-                            containerColor = StudioColors.OkBg,
-                            contentColor = StudioColors.OkFg
+                            containerColor = tokens.accentSoft,
+                            contentColor = tokens.accent
                         )
                     }
                 }
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioColors.Muted)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = tokens.textMuted)
             }
-            Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+            StudioToggleSwitch(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange
+            )
         }
     }
 }
@@ -502,10 +486,11 @@ fun ProDrawerHeader(
     expanded: Boolean,
     onToggle: () -> Unit
 ) {
+    val tokens = LocalStudioTokens.current
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (expanded) Color(0xFF172238) else StudioColors.CardBg,
-        border = BorderStroke(1.dp, if (expanded) StudioColors.Accent else StudioColors.CardBorder),
+        color = if (expanded) tokens.accentSoft else tokens.surface1,
+        border = BorderStroke(1.dp, if (expanded) tokens.accent else tokens.borderHair),
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onToggle() }
@@ -525,12 +510,17 @@ fun ProDrawerHeader(
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                     contentDescription = null,
-                    tint = StudioColors.AccentSoft,
+                    tint = tokens.accent,
                     modifier = Modifier.size(20.dp)
                 )
-                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary
+                )
             }
-            StatusBadge(badge, containerColor = Color(0xFF1E293B), contentColor = StudioColors.AccentSoft)
+            StatusBadge(badge, containerColor = tokens.surface3, contentColor = tokens.accent)
         }
     }
 }
@@ -544,6 +534,7 @@ fun StudioFaderRow(
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: (() -> Unit)? = null
 ) {
+    val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
@@ -552,14 +543,19 @@ fun StudioFaderRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = tokens.textPrimary
+                )
                 if (freqLabel.isNotEmpty()) StatusBadge(freqLabel)
             }
             val boosted = abs(value) >= 0.05f
             StatusBadge(
                 text = "%+.1f dB".format(value),
-                containerColor = if (boosted) StudioColors.AccentDeep else Color(0xFF1A2436),
-                contentColor = if (boosted) StudioColors.AccentSoft else StudioColors.Muted,
+                containerColor = if (boosted) tokens.accentSoft else tokens.surface2,
+                contentColor = if (boosted) tokens.accent else tokens.textMuted,
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onValueChange(0f)
@@ -567,11 +563,12 @@ fun StudioFaderRow(
                 }
             )
         }
-        Slider(
+        StudioSlider(
             value = value,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
-            valueRange = valueRange
+            valueRange = valueRange,
+            centerZero = valueRange.start < 0f && valueRange.endInclusive > 0f
         )
     }
 }

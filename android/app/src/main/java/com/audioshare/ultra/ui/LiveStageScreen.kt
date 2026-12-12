@@ -2,17 +2,9 @@ package com.audioshare.ultra.ui
 
 import android.content.pm.PackageManager
 import android.os.Build
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -22,22 +14,29 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,14 +45,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Adjust
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -63,7 +65,9 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -71,11 +75,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -85,11 +92,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -127,6 +137,7 @@ private fun vuPctToDbLabel(pct: Int): String {
 @Composable
 fun LiveStageScreen(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    discoveredHosts: List<DiscoveredHostItem>,
     hostLabel: String,
     hostAddress: String,
     isConnected: Boolean,
@@ -136,7 +147,7 @@ fun LiveStageScreen(
     onDismissProtocolMismatch: () -> Unit,
     latencyDebug: Boolean,
     sleepRemainingMins: Int,
-    activeSpace: Int, // 0 = Listen, 1 = Broadcast (Camera omitted for v1.1)
+    activeSpace: Int, // 0 = Listen, 1 = Broadcast
     channelRole: Int,
     qualityMode: Int,
     preampGainDb: Float,
@@ -152,6 +163,9 @@ fun LiveStageScreen(
     forwardPartyToPc: Boolean,
     muteHostSpeakerInParty: Boolean,
     onSelectSpace: (Int) -> Unit,
+    onSelectTargetPc: (addr: String, pin: String) -> Unit,
+    onSwitchToUsbDirect: () -> Unit,
+    onOpenManualPin: () -> Unit,
     onExportSnapshotWav: () -> Unit,
     onToggleHud: () -> Unit,
     onCycleSleepTimer: () -> Unit,
@@ -186,6 +200,9 @@ fun LiveStageScreen(
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
+    var showTargetPcPicker by remember { mutableStateOf(false) }
+
+    val hasAnyActiveStream = isConnected || castPhoneInternalAudio || sharePhoneMic
 
     Column(
         modifier = modifier
@@ -202,7 +219,7 @@ fun LiveStageScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -217,45 +234,52 @@ fun LiveStageScreen(
                             text = "Legacy Wire v2 Host Detected",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = tokens.dangerText
+                            color = tokens.dangerText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Host uses legacy Wire v2 (v1.0, 0xA4) — update PC app to v1.1 (0xA5).",
+                            text = "Update PC app to v1.1 (Wire v3) for full compatibility.",
                             fontSize = 10.sp,
-                            color = tokens.dangerText.copy(alpha = 0.85f)
+                            color = tokens.dangerText.copy(alpha = 0.85f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(tokens.danger.copy(alpha = 0.16f))
-                            .border(1.dp, tokens.danger.copy(alpha = 0.35f), CircleShape)
                             .clickable { onDismissProtocolMismatch() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Dismiss protocol warning",
-                            tint = tokens.dangerText,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(tokens.danger.copy(alpha = 0.16f))
+                                .border(1.dp, tokens.danger.copy(alpha = 0.35f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Dismiss protocol warning",
+                                tint = tokens.dangerText,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Compact Top Live Status Bar
+        // Simplified Top Live Status Bar (2 clean 48dp controls)
         LiveTopStatusBar(
             telemetryFlow = telemetryFlow,
             hostLabel = hostLabel,
             isConnected = isConnected,
-            latencyDebug = latencyDebug,
-            sleepRemainingMins = sleepRemainingMins,
+            hasAnyActiveStream = hasAnyActiveStream,
             onOpenTelemetry = onOpenTelemetrySheet,
-            onExportSnapshotWav = onExportSnapshotWav,
-            onToggleHud = onToggleHud,
-            onCycleSleepTimer = onCycleSleepTimer,
             onDisconnect = onDisconnect
         )
 
@@ -264,7 +288,7 @@ fun LiveStageScreen(
             LiveHudStrip(telemetryFlow = telemetryFlow)
         }
 
-        // 2-Space Directional Rail: Listen + Broadcast ONLY (Camera deferred)
+        // 2-Space Directional Rail: Listen + Broadcast
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -308,118 +332,185 @@ fun LiveStageScreen(
                 },
                 label = "spaceContentTransition"
             ) { space ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (space == 0) {
-                    if (isTablet) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (space == 0) {
+                        if (isTablet) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top
                             ) {
-                                HeroAudioHaloCard(
-                                    telemetryFlow = telemetryFlow,
-                                    isConnected = isConnected,
-                                    isLocallyMuted = isLocallyMuted,
-                                    dolbyEffects = dolbyEffects,
-                                    activeOutputRoute = activeOutputRoute,
-                                    channelRole = channelRole,
-                                    onDoubleTapMute = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onToggleMute()
-                                    },
-                                    onOpenRouteProfile = onOpenRouteProfile,
-                                    onOpenSpatial = onOpenSpatialSheet,
-                                    onClearLocalMute = onClearLocalMute
-                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    HeroAudioHaloCard(
+                                        telemetryFlow = telemetryFlow,
+                                        isConnected = isConnected,
+                                        isLocallyMuted = isLocallyMuted,
+                                        dolbyEffects = dolbyEffects,
+                                        activeOutputRoute = activeOutputRoute,
+                                        channelRole = channelRole,
+                                        onDoubleTapMute = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onToggleMute()
+                                        },
+                                        onOpenRouteProfile = onOpenRouteProfile,
+                                        onOpenSpatial = onOpenSpatialSheet,
+                                        onClearLocalMute = onClearLocalMute,
+                                        onSwitchToUsbDirect = onSwitchToUsbDirect,
+                                        onOpenManualPin = onOpenManualPin
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    StreamFeelCard(
+                                        qualityMode = qualityMode,
+                                        onSelectQuickQuality = onSelectQuickQuality,
+                                        onOpenPro = onOpenProSheet
+                                    )
+                                    MasterVolumeTransportCard(
+                                        preampGainDb = preampGainDb,
+                                        isConnected = isConnected,
+                                        isLocallyMuted = isLocallyMuted,
+                                        isRemotePlaying = isRemotePlaying,
+                                        onPreampChanged = onPreampChanged,
+                                        onPreampFinished = onPreampFinished,
+                                        onToggleMute = onToggleMute,
+                                        onPrev = onPrevTrack,
+                                        onPlayPause = onPlayPause,
+                                        onNext = onNextTrack
+                                    )
+                                    ListenQuickToolsRow(
+                                        latencyDebug = latencyDebug,
+                                        sleepRemainingMins = sleepRemainingMins,
+                                        onExportSnapshotWav = onExportSnapshotWav,
+                                        onToggleHud = onToggleHud,
+                                        onCycleSleepTimer = onCycleSleepTimer
+                                    )
+                                }
                             }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                StreamFeelCard(
-                                    qualityMode = qualityMode,
-                                    onSelectQuickQuality = onSelectQuickQuality,
-                                    onOpenPro = onOpenProSheet
-                                )
-                                MasterVolumeTransportCard(
-                                    preampGainDb = preampGainDb,
-                                    isLocallyMuted = isLocallyMuted,
-                                    isRemotePlaying = isRemotePlaying,
-                                    onPreampChanged = onPreampChanged,
-                                    onPreampFinished = onPreampFinished,
-                                    onToggleMute = onToggleMute,
-                                    onPrev = onPrevTrack,
-                                    onPlayPause = onPlayPause,
-                                    onNext = onNextTrack
-                                )
-                            }
+                        } else {
+                            HeroAudioHaloCard(
+                                telemetryFlow = telemetryFlow,
+                                isConnected = isConnected,
+                                isLocallyMuted = isLocallyMuted,
+                                dolbyEffects = dolbyEffects,
+                                activeOutputRoute = activeOutputRoute,
+                                channelRole = channelRole,
+                                onDoubleTapMute = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleMute()
+                                },
+                                onOpenRouteProfile = onOpenRouteProfile,
+                                onOpenSpatial = onOpenSpatialSheet,
+                                onClearLocalMute = onClearLocalMute,
+                                onSwitchToUsbDirect = onSwitchToUsbDirect,
+                                onOpenManualPin = onOpenManualPin
+                            )
+                            StreamFeelCard(
+                                qualityMode = qualityMode,
+                                onSelectQuickQuality = onSelectQuickQuality,
+                                onOpenPro = onOpenProSheet
+                            )
+                            MasterVolumeTransportCard(
+                                preampGainDb = preampGainDb,
+                                isConnected = isConnected,
+                                isLocallyMuted = isLocallyMuted,
+                                isRemotePlaying = isRemotePlaying,
+                                onPreampChanged = onPreampChanged,
+                                onPreampFinished = onPreampFinished,
+                                onToggleMute = onToggleMute,
+                                onPrev = onPrevTrack,
+                                onPlayPause = onPlayPause,
+                                onNext = onNextTrack
+                            )
+                            ListenQuickToolsRow(
+                                latencyDebug = latencyDebug,
+                                sleepRemainingMins = sleepRemainingMins,
+                                onExportSnapshotWav = onExportSnapshotWav,
+                                onToggleHud = onToggleHud,
+                                onCycleSleepTimer = onCycleSleepTimer
+                            )
                         }
                     } else {
-                        HeroAudioHaloCard(
-                            telemetryFlow = telemetryFlow,
-                            isConnected = isConnected,
-                            isLocallyMuted = isLocallyMuted,
-                            dolbyEffects = dolbyEffects,
-                            activeOutputRoute = activeOutputRoute,
-                            channelRole = channelRole,
-                            onDoubleTapMute = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onToggleMute()
-                            },
-                            onOpenRouteProfile = onOpenRouteProfile,
-                            onOpenSpatial = onOpenSpatialSheet,
-                            onClearLocalMute = onClearLocalMute
+                        // SPACE B: BROADCAST (Target PC Selector + Wireless PC Mic + Party Mode)
+                        TargetPcSelectorBar(
+                            hostLabel = hostLabel,
+                            hostAddress = hostAddress,
+                            onChangeTarget = { showTargetPcPicker = true }
                         )
-                        StreamFeelCard(
-                            qualityMode = qualityMode,
-                            onSelectQuickQuality = onSelectQuickQuality,
-                            onOpenPro = onOpenProSheet
-                        )
-                        MasterVolumeTransportCard(
-                            preampGainDb = preampGainDb,
-                            isLocallyMuted = isLocallyMuted,
-                            isRemotePlaying = isRemotePlaying,
-                            onPreampChanged = onPreampChanged,
-                            onPreampFinished = onPreampFinished,
-                            onToggleMute = onToggleMute,
-                            onPrev = onPrevTrack,
-                            onPlayPause = onPlayPause,
-                            onNext = onNextTrack
-                        )
-                    }
-                } else {
-                    // SPACE B: BROADCAST (Wireless PC Mic + Party Mode — only real backed controls)
-                    if (isTablet) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
+
+                        if (isTablet) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                WirelessMicCard(
+                                    telemetryFlow = telemetryFlow,
+                                    hostLabel = hostLabel,
+                                    hostAddress = hostAddress,
+                                    isConnected = isConnected,
+                                    sharePhoneMic = sharePhoneMic,
+                                    isMicMuted = isMicMuted,
+                                    enabled = !castPhoneInternalAudio,
+                                    onTogglePhoneMic = onTogglePhoneMic,
+                                    onToggleMicMute = onToggleMicMute,
+                                    onSetMicMuted = onSetMicMuted,
+                                    onDjDuckStart = onDjDuckStart,
+                                    onDjDuckEnd = onDjDuckEnd,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    PartyBroadcastCard(
+                                        telemetryFlow = telemetryFlow,
+                                        hostLabel = hostLabel,
+                                        castPhoneInternalAudio = castPhoneInternalAudio,
+                                        partySilenceWarning = partySilenceWarning,
+                                        partyCapturePackages = partyCapturePackages,
+                                        partyCodecProfile = partyCodecProfile,
+                                        partyBitrateKbps = partyBitrateKbps,
+                                        forwardPartyToPc = forwardPartyToPc,
+                                        muteHostSpeakerInParty = muteHostSpeakerInParty,
+                                        onTogglePartyCast = onTogglePartyCast,
+                                        onPartySilenceWarning = onPartySilenceWarning,
+                                        onOpenAppPicker = onOpenAppPicker,
+                                        onShowPartyQr = onShowPartyQr,
+                                        onSelectPartyCodec = onSelectPartyCodec,
+                                        onSelectPartyBitrate = onSelectPartyBitrate,
+                                        onToggleForwardPartyPc = onToggleForwardPartyPc,
+                                        onToggleMuteLocalParty = onToggleMuteLocalParty,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
                             WirelessMicCard(
                                 telemetryFlow = telemetryFlow,
+                                hostLabel = hostLabel,
                                 hostAddress = hostAddress,
+                                isConnected = isConnected,
                                 sharePhoneMic = sharePhoneMic,
                                 isMicMuted = isMicMuted,
                                 enabled = !castPhoneInternalAudio,
                                 onTogglePhoneMic = onTogglePhoneMic,
                                 onToggleMicMute = onToggleMicMute,
                                 onSetMicMuted = onSetMicMuted,
-                                modifier = Modifier.weight(1f)
+                                onDjDuckStart = onDjDuckStart,
+                                onDjDuckEnd = onDjDuckEnd
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
                                     telemetryFlow = telemetryFlow,
-                                    hostAddress = hostAddress,
-                                    sharePhoneMic = sharePhoneMic,
+                                    hostLabel = hostLabel,
                                     castPhoneInternalAudio = castPhoneInternalAudio,
                                     partySilenceWarning = partySilenceWarning,
                                     partyCapturePackages = partyCapturePackages,
@@ -431,64 +522,134 @@ fun LiveStageScreen(
                                     onPartySilenceWarning = onPartySilenceWarning,
                                     onOpenAppPicker = onOpenAppPicker,
                                     onShowPartyQr = onShowPartyQr,
-                                    onDjDuckStart = onDjDuckStart,
-                                    onDjDuckEnd = onDjDuckEnd,
                                     onSelectPartyCodec = onSelectPartyCodec,
                                     onSelectPartyBitrate = onSelectPartyBitrate,
                                     onToggleForwardPartyPc = onToggleForwardPartyPc,
-                                    onToggleMuteLocalParty = onToggleMuteLocalParty,
-                                    modifier = Modifier.weight(1f)
+                                    onToggleMuteLocalParty = onToggleMuteLocalParty
                                 )
                             }
                         }
-                    } else {
-                        WirelessMicCard(
-                            telemetryFlow = telemetryFlow,
-                            hostAddress = hostAddress,
-                            sharePhoneMic = sharePhoneMic,
-                            isMicMuted = isMicMuted,
-                            enabled = !castPhoneInternalAudio,
-                            onTogglePhoneMic = onTogglePhoneMic,
-                            onToggleMicMute = onToggleMicMute,
-                            onSetMicMuted = onSetMicMuted
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            PartyBroadcastCard(
-                                telemetryFlow = telemetryFlow,
-                                hostAddress = hostAddress,
-                                sharePhoneMic = sharePhoneMic,
-                                castPhoneInternalAudio = castPhoneInternalAudio,
-                                partySilenceWarning = partySilenceWarning,
-                                partyCapturePackages = partyCapturePackages,
-                                partyCodecProfile = partyCodecProfile,
-                                partyBitrateKbps = partyBitrateKbps,
-                                forwardPartyToPc = forwardPartyToPc,
-                                muteHostSpeakerInParty = muteHostSpeakerInParty,
-                                onTogglePartyCast = onTogglePartyCast,
-                                onPartySilenceWarning = onPartySilenceWarning,
-                                onOpenAppPicker = onOpenAppPicker,
-                                onShowPartyQr = onShowPartyQr,
-                                onDjDuckStart = onDjDuckStart,
-                                onDjDuckEnd = onDjDuckEnd,
-                                onSelectPartyCodec = onSelectPartyCodec,
-                                onSelectPartyBitrate = onSelectPartyBitrate,
-                                onToggleForwardPartyPc = onToggleForwardPartyPc,
-                                onToggleMuteLocalParty = onToggleMuteLocalParty
-                            )
-                        }
                     }
+                    Spacer(Modifier.height(4.dp))
                 }
-                Spacer(Modifier.height(4.dp))
-            }
             }
         }
 
-        // 4-Button Quick Action Dock (Room 2D, Tune & EQ, Telemetry, Pro)
-        QuickActionDock(
-            onOpenSpatial = onOpenSpatialSheet,
-            onOpenEq = onOpenEqSheet,
-            onOpenTelemetry = onOpenTelemetrySheet,
-            onOpenPro = onOpenProSheet
+        // Hide Listen-only dock when in standalone Broadcast space with no active Listen stream
+        if (activeSpace == 0 || isConnected) {
+            QuickActionDock(
+                onOpenSpatial = onOpenSpatialSheet,
+                onOpenEq = onOpenEqSheet,
+                onOpenTelemetry = onOpenTelemetrySheet,
+                onOpenPro = onOpenProSheet
+            )
+        }
+    }
+
+    if (showTargetPcPicker) {
+        val pcHosts = remember(discoveredHosts) {
+            discoveredHosts.filter { !it.name.contains("Party", ignoreCase = true) }
+        }
+        AlertDialog(
+            onDismissRequest = { showTargetPcPicker = false },
+            containerColor = tokens.surface1,
+            titleContentColor = tokens.textPrimary,
+            textContentColor = tokens.textSecondary,
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Select Target PC") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Used for Wireless PC Mic and forwarding Phone Media to PC.",
+                        fontSize = 12.sp,
+                        color = tokens.textSecondary
+                    )
+                    if (pcHosts.isEmpty()) {
+                        Text(
+                            text = "No PCs discovered on LAN yet. Enter IP / PIN manually below.",
+                            fontSize = 12.sp,
+                            color = tokens.textMuted
+                        )
+                    } else {
+                        pcHosts.forEach { host ->
+                            val isSelected = HostPinStore.normalizeHost(host.addr) == HostPinStore.normalizeHost(hostAddress)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) tokens.accentSoft else tokens.surface2,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        showTargetPcPicker = false
+                                        onSelectTargetPc(host.addr, "")
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Computer,
+                                        contentDescription = null,
+                                        tint = if (isSelected) tokens.accent else tokens.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = host.name,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = tokens.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = host.addr,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (host.encrypted) {
+                                        Text(
+                                            text = "PIN",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = tokens.warn
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showTargetPcPicker = false
+                    onOpenManualPin()
+                }) {
+                    Text("Enter IP / PIN")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTargetPcPicker = false }) {
+                    Text("Close")
+                }
+            }
         )
     }
 }
@@ -498,12 +659,8 @@ private fun LiveTopStatusBar(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     hostLabel: String,
     isConnected: Boolean,
-    latencyDebug: Boolean,
-    sleepRemainingMins: Int,
+    hasAnyActiveStream: Boolean,
     onOpenTelemetry: () -> Unit,
-    onExportSnapshotWav: () -> Unit,
-    onToggleHud: () -> Unit,
-    onCycleSleepTimer: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
@@ -521,22 +678,24 @@ private fun LiveTopStatusBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Host Pill
+        // Host Status Pill (48dp touch height)
         Box(
             modifier = Modifier
                 .weight(1f, fill = false)
+                .heightIn(min = 48.dp)
                 .flagshipSurface(shape = CircleShape, elevation = 4.dp)
-                .clickable { onOpenTelemetry() }
+                .clickable { onOpenTelemetry() },
+            contentAlignment = Alignment.CenterStart
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 PulsingStatusDot(active = isConnected, color = dotColor)
                 Text(
                     text = hostLabel,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = tokens.textPrimary,
                     maxLines = 1,
@@ -547,120 +706,168 @@ private fun LiveTopStatusBar(
                     Text(
                         text = "${"%.1f".format(estMs)}ms",
                         style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontFeatureSettings = "tnum"
                         ),
-                        color = tokens.accent
+                        color = tokens.accent,
+                        maxLines = 1
                     )
                 }
             }
         }
 
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(8.dp))
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Isolated Disconnect / Back Pill (48dp touch height)
+        Surface(
+            shape = CircleShape,
+            color = if (hasAnyActiveStream) tokens.dangerSoft else tokens.surface2,
+            border = BorderStroke(
+                1.dp,
+                if (hasAnyActiveStream) tokens.danger.copy(alpha = 0.4f) else tokens.borderHair
+            ),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clickable { onDisconnect() }
         ) {
-            // 30s Replay Clip Snapshot button
-            Box(
-                modifier = Modifier
-                    .flagshipSurface(shape = CircleShape, elevation = 4.dp)
-                    .clickable { onExportSnapshotWav() }
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(tokens.danger)
-                    )
-                    Text(
-                        text = "30s",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.dangerText
+                if (!hasAnyActiveStream) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = null,
+                        tint = tokens.textPrimary,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
+                Text(
+                    text = if (hasAnyActiveStream) "Disconnect" else "Back",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (hasAnyActiveStream) tokens.dangerText else tokens.textPrimary,
+                    maxLines = 1
+                )
             }
+        }
+    }
+}
 
-            // HUD Toggle
+@Composable
+private fun ListenQuickToolsRow(
+    latencyDebug: Boolean,
+    sleepRemainingMins: Int,
+    onExportSnapshotWav: () -> Unit,
+    onToggleHud: () -> Unit,
+    onCycleSleepTimer: () -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // 30s Replay Clip Snapshot
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = tokens.surface1,
+            border = BorderStroke(1.dp, tokens.borderHair),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clickable { onExportSnapshotWav() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FiberManualRecord,
+                    contentDescription = null,
+                    tint = tokens.danger,
+                    modifier = Modifier.size(10.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "30s Replay",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // HUD Toggle
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (latencyDebug) tokens.accentSoft else tokens.surface1,
+            border = BorderStroke(
+                1.dp,
+                if (latencyDebug) tokens.accent.copy(alpha = 0.45f) else tokens.borderHair
+            ),
+            modifier = Modifier
+                .weight(0.85f)
+                .heightIn(min = 48.dp)
+                .clickable { onToggleHud() }
+        ) {
             Box(
-                modifier = (
-                    if (latencyDebug) {
-                        Modifier
-                            .clip(CircleShape)
-                            .background(tokens.accentSoft)
-                            .border(1.dp, tokens.accent.copy(alpha = 0.45f), CircleShape)
-                    } else {
-                        Modifier.flagshipSurface(shape = CircleShape, elevation = 4.dp)
-                    }
-                ).clickable { onToggleHud() }
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "HUD",
-                    fontSize = 10.sp,
+                    text = if (latencyDebug) "HUD · ON" else "HUD",
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     color = if (latencyDebug) tokens.accent else tokens.textSecondary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+        }
 
-            // Sleep Timer Cycle Pill
-            Box(
-                modifier = (
-                    if (sleepRemainingMins > 0) {
-                        Modifier
-                            .clip(CircleShape)
-                            .background(tokens.accentSoft)
-                            .border(1.dp, tokens.accent.copy(alpha = 0.45f), CircleShape)
-                    } else {
-                        Modifier.flagshipSurface(shape = CircleShape, elevation = 4.dp)
-                    }
-                ).clickable { onCycleSleepTimer() }
+        // Sleep Timer Cycle
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (sleepRemainingMins > 0) tokens.accentSoft else tokens.surface1,
+            border = BorderStroke(
+                1.dp,
+                if (sleepRemainingMins > 0) tokens.accent.copy(alpha = 0.45f) else tokens.borderHair
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clickable { onCycleSleepTimer() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bedtime,
-                        contentDescription = "Sleep Timer",
-                        tint = if (sleepRemainingMins > 0) tokens.accent else tokens.textSecondary,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = if (sleepRemainingMins > 0) "${sleepRemainingMins}m" else "Off",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (sleepRemainingMins > 0) tokens.accent else tokens.textSecondary
-                    )
-                }
-            }
-
-            // Stop / Disconnect Pill
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = tokens.dangerSoft,
-                border = BorderStroke(1.dp, tokens.danger.copy(alpha = 0.35f)),
-                modifier = Modifier.clickable { onDisconnect() }
-            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bedtime,
+                    contentDescription = null,
+                    tint = if (sleepRemainingMins > 0) tokens.accent else tokens.textSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(5.dp))
                 Text(
-                    text = "Stop",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.dangerText,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    text = if (sleepRemainingMins > 0) "Sleep ${sleepRemainingMins}m" else "Sleep Off",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = if (sleepRemainingMins > 0) tokens.accent else tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -682,20 +889,33 @@ private fun LiveHudStrip(telemetryFlow: StateFlow<TelemetrySnapshot>) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = "LAT ${"%.1f".format(estMs)}ms · JIT ${"%.1f".format(jitMs)}ms",
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                color = tokens.accent
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = tokens.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = "FEC/PLC ${t.fecHealed}/${t.wsolaPlc} · ${if (t.clockDriftPpm >= 0) "+" else ""}${t.clockDriftPpm} ppm",
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                color = tokens.accent
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = tokens.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
         }
     }
@@ -709,7 +929,7 @@ private fun SpaceRailTab(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
-    val tabShape = RoundedCornerShape(16.dp)
+    val tabShape = RoundedCornerShape((tokens.cardRadius - 4.dp).coerceAtLeast(10.dp))
     val bgColor by animateColorAsState(
         targetValue = if (selected) tokens.accent else Color.Transparent,
         animationSpec = tween(durationMillis = 220),
@@ -722,6 +942,7 @@ private fun SpaceRailTab(
     )
     Box(
         modifier = modifier
+            .heightIn(min = 44.dp)
             .then(
                 if (selected) {
                     Modifier.shadow(
@@ -737,14 +958,16 @@ private fun SpaceRailTab(
             .clip(tabShape)
             .background(bgColor)
             .clickable { onClick() }
-            .padding(vertical = 8.dp),
+            .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-            color = fgColor
+            color = fgColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -760,7 +983,9 @@ private fun HeroAudioHaloCard(
     onDoubleTapMute: () -> Unit,
     onOpenRouteProfile: () -> Unit,
     onOpenSpatial: () -> Unit,
-    onClearLocalMute: () -> Unit
+    onClearLocalMute: () -> Unit,
+    onSwitchToUsbDirect: () -> Unit,
+    onOpenManualPin: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
     val t by telemetryFlow.collectAsState()
@@ -773,36 +998,55 @@ private fun HeroAudioHaloCard(
     } else 0
     val vuAvg = ((vuLeftRaw + vuRightRaw) / 2f) / 100f
 
-    val smoothEnergy by animateFloatAsState(
+    // Keep State<Float> handles without reading `.value` here so HeroAudioHaloCard
+    // does NOT recompose at 60-120 Hz during spring/phase animations.
+    val smoothEnergyState: State<Float> = animateFloatAsState(
         targetValue = vuAvg.coerceIn(0f, 1f),
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "haloEnergy"
     )
-    val smoothL by animateFloatAsState(
+    val smoothLState: State<Float> = animateFloatAsState(
         targetValue = vuLeftRaw / 100f,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
         label = "vuL"
     )
-    val smoothR by animateFloatAsState(
+    val smoothRState: State<Float> = animateFloatAsState(
         targetValue = vuRightRaw / 100f,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
         label = "vuR"
     )
 
-    val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
-    val haloPhase by phaseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "haloPhaseAngle"
-    )
+    // Only run the infinite phase animation when actively streaming unmuted audio
+    val haloPhaseState: State<Float> = if (isConnected && !isLocallyMuted) {
+        val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
+        phaseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "haloPhaseAngle"
+        )
+    } else {
+        remember { mutableFloatStateOf(0f) }
+    }
+
+    // 5-second No-Audio Watchdog when connected with 0 received packets
+    var noAudioWatchdog by remember { mutableStateOf(false) }
+    LaunchedEffect(isConnected, t.rxPackets == 0L) {
+        if (isConnected && t.rxPackets == 0L) {
+            delay(5000)
+            noAudioWatchdog = true
+        } else {
+            noAudioWatchdog = false
+        }
+    }
 
     val estMs = t.estimatedLatencyTenthsMs / 10.0
     val routeLabel = when {
-        t.btMs > 0L -> "BT A2DP (+${t.btMs}ms)"
+        activeOutputRoute == "Bluetooth" && t.btMs > 0L -> "BT A2DP (+${t.btMs}ms)"
+        activeOutputRoute == "Bluetooth" -> "BT A2DP"
         dolbyEffects -> "$activeOutputRoute · Dolby"
         activeOutputRoute == "USB" -> "USB DAC"
         else -> activeOutputRoute
@@ -829,6 +1073,7 @@ private fun HeroAudioHaloCard(
         t.authErrors > 5L -> tokens.danger
         else -> tokens.accent
     }
+    val useSecondaryHaloColor = isConnected && !isLocallyMuted && t.authErrors <= 5L
 
     FlagshipCard(
         modifier = Modifier.pointerInput(Unit) {
@@ -847,16 +1092,27 @@ private fun HeroAudioHaloCard(
                 shape = RoundedCornerShape(999.dp),
                 color = tokens.surface2,
                 border = BorderStroke(1.dp, tokens.borderHair),
-                modifier = Modifier.clickable { onOpenRouteProfile() }
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .heightIn(min = 36.dp)
+                    .clickable { onOpenRouteProfile() }
             ) {
-                Text(
-                    text = "$routeLabel ▾",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tokens.textPrimary,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                )
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$routeLabel ▾",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+
+            Spacer(Modifier.width(6.dp))
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -866,115 +1122,74 @@ private fun HeroAudioHaloCard(
                     shape = RoundedCornerShape(999.dp),
                     color = tokens.accentSoft,
                     border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f)),
-                    modifier = Modifier.clickable { onOpenSpatial() }
+                    modifier = Modifier
+                        .heightIn(min = 36.dp)
+                        .clickable { onOpenSpatial() }
                 ) {
-                    Text(
-                        text = "${channelRoleCode(channelRole)} · ${t.groupDelayMs}ms",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.accent,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${channelRoleCode(channelRole)} · ${t.groupDelayMs}ms",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = tokens.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = tokens.surface2,
-                    border = BorderStroke(1.dp, tokens.borderHair)
+                    border = BorderStroke(1.dp, tokens.borderHair),
+                    modifier = Modifier.heightIn(min = 36.dp)
                 ) {
-                    Text(
-                        text = liveCodecModeName(t.codecMode),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.textSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = liveCodecModeName(t.codecMode),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
 
-        // Reactive 52-Bar Radial Spectrum Halo
+        // Reactive 52-Bar Radial Spectrum Halo (draw-phase deferred reads)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(162.dp),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.size(160.dp)) {
-                if (size.minDimension <= 0f) return@Canvas
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val innerOrbRadius = size.minDimension * 0.29f
-                val barStartRadius = size.minDimension * 0.325f
-                val outerGuideRadius = size.minDimension * 0.40f
-                val maxBarLen = size.minDimension * 0.145f
-                val activePhase = if (isConnected && !isLocallyMuted) haloPhase else 0f
-                val glowRadius = (size.minDimension * 0.54f).coerceAtLeast(1f)
-                val glowAlpha = (0.14f + 0.24f * smoothEnergy).coerceIn(0f, 1f)
+            HeroHaloCanvas(
+                haloColor = haloColor,
+                accent2 = if (useSecondaryHaloColor) tokens.accent2 else haloColor,
+                isConnected = isConnected,
+                isLocallyMuted = isLocallyMuted,
+                phaseProvider = { haloPhaseState.value },
+                energyProvider = { smoothEnergyState.value },
+                leftProvider = { smoothLState.value },
+                rightProvider = { smoothRState.value }
+            )
 
-                // Ambient glow
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            haloColor.copy(alpha = glowAlpha),
-                            Color.Transparent
-                        ),
-                        center = center,
-                        radius = glowRadius
-                    ),
-                    radius = glowRadius,
-                    center = center
-                )
-
-                // Subtle outer guide ring matching prototype 128/320 = 0.40 ratio
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.06f),
-                    radius = outerGuideRadius,
-                    center = center,
-                    style = Stroke(width = 1.dp.toPx())
-                )
-
-                // 52 radial spectrum bars alternating accent / accent2 driven by real L/R VU
-                val bars = 52
-                val twoPi = (2.0 * PI).toFloat()
-                val halfPi = (PI / 2.0).toFloat()
-                val minBarPx = 2.5.dp.toPx()
-                val barStrokePx = 2.2.dp.toPx()
-                for (i in 0 until bars) {
-                    val angle = (i.toFloat() / bars) * twoPi - halfPi
-                    val cosA = cos(angle)
-                    val sinA = sin(angle)
-                    val channelEnergy = if (cosA < 0f) {
-                        (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
-                    } else {
-                        (smoothR * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
-                    }
-                    val wave = 0.5f + 0.5f *
-                        sin(activePhase * 2.5f + i * 0.42f) *
-                        cos(activePhase * 1.4f - i * 0.19f)
-                    val mag = minBarPx + wave * maxBarLen * if (isConnected && !isLocallyMuted) channelEnergy else 0.08f
-                    val r0 = barStartRadius
-                    val r1 = barStartRadius + mag
-                    val barColor = if (i % 2 == 0) haloColor else tokens.accent2
-                    drawLine(
-                        color = barColor.copy(alpha = (0.28f + 0.72f * wave).coerceIn(0f, 1f)),
-                        start = Offset(center.x + cosA * r0, center.y + sinA * r0),
-                        end = Offset(center.x + cosA * r1, center.y + sinA * r1),
-                        strokeWidth = barStrokePx,
-                        cap = StrokeCap.Round
-                    )
-                }
-
-                // Inner accent ring pulsing with VU level
-                drawCircle(
-                    color = haloColor.copy(alpha = (0.28f + 0.35f * smoothL).coerceIn(0f, 1f)),
-                    radius = innerOrbRadius,
-                    center = center,
-                    style = Stroke(width = 2.dp.toPx())
-                )
-            }
-
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            ) {
                 Text(
                     text = if (isConnected) "%.1f".format(estMs) else "--.-",
                     style = MaterialTheme.typography.headlineMedium.copy(
@@ -983,14 +1198,16 @@ private fun HeroAudioHaloCard(
                         fontWeight = FontWeight.ExtraBold,
                         fontFeatureSettings = "tnum"
                     ),
-                    color = tokens.textPrimary
+                    color = tokens.textPrimary,
+                    maxLines = 1
                 )
                 Text(
                     text = "MS TOTAL",
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
-                    color = tokens.textSecondary
+                    color = tokens.textSecondary,
+                    maxLines = 1
                 )
                 Spacer(Modifier.height(3.dp))
                 Surface(
@@ -1003,16 +1220,112 @@ private fun HeroAudioHaloCard(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                         color = haloColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
             }
         }
 
-        // Dual Stereo Precision VU Strip
+        // Dual Stereo Precision VU Strip (draw-phase deferred reads)
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            StereoVuBarRow(label = "L", level = smoothL, rawPct = vuLeftRaw)
-            StereoVuBarRow(label = "R", level = smoothR, rawPct = vuRightRaw)
+            StereoVuBarRow(label = "L", levelProvider = { smoothLState.value }, rawPct = vuLeftRaw)
+            StereoVuBarRow(label = "R", levelProvider = { smoothRState.value }, rawPct = vuRightRaw)
+        }
+
+        // 5-second No-Audio Watchdog Banner
+        AnimatedVisibility(visible = noAudioWatchdog && isConnected) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.warnSoft,
+                border = BorderStroke(1.dp, tokens.warn.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "No audio received yet — check PC firewall, PIN, or switch to USB Direct.",
+                        fontSize = 11.sp,
+                        color = tokens.warn
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = tokens.surface2,
+                            border = BorderStroke(1.dp, tokens.borderHair),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clickable { onSwitchToUsbDirect() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Usb,
+                                    contentDescription = null,
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "USB Direct",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = tokens.warn,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clickable { onOpenManualPin() }
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Enter PIN",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF1A1000),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Link Lost Banner (packets previously arrived, now stalled >= 3s outside DTX)
+        AnimatedVisibility(visible = isConnected && t.rxPackets > 0L && t.hostSilenceSec >= 3L && t.dtxSilent == 0L) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = tokens.warnSoft,
+                border = BorderStroke(1.dp, tokens.warn.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Host link silent for ${t.hostSilenceSec}s — waiting for audio packets…",
+                    fontSize = 11.sp,
+                    color = tokens.warn,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
         }
 
         // Inline Local Mute Recovery Banner
@@ -1036,13 +1349,15 @@ private fun HeroAudioHaloCard(
                         color = tokens.warn,
                         modifier = Modifier.weight(1f)
                     )
+                    Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = onClearLocalMute,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = tokens.warn,
                             contentColor = Color(0xFF1A1000)
                         ),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.heightIn(min = 44.dp)
                     ) {
                         Text("Unmute", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
@@ -1053,7 +1368,101 @@ private fun HeroAudioHaloCard(
 }
 
 @Composable
-private fun StereoVuBarRow(label: String, level: Float, rawPct: Int) {
+private fun HeroHaloCanvas(
+    haloColor: Color,
+    accent2: Color,
+    isConnected: Boolean,
+    isLocallyMuted: Boolean,
+    phaseProvider: () -> Float,
+    energyProvider: () -> Float,
+    leftProvider: () -> Float,
+    rightProvider: () -> Float
+) {
+    Canvas(modifier = Modifier.size(160.dp)) {
+        if (size.minDimension <= 0f) return@Canvas
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val innerOrbRadius = size.minDimension * 0.29f
+        val barStartRadius = size.minDimension * 0.325f
+        val outerGuideRadius = size.minDimension * 0.40f
+        val maxBarLen = size.minDimension * 0.145f
+
+        val activePhase = if (isConnected && !isLocallyMuted) phaseProvider() else 0f
+        val smoothEnergy = energyProvider()
+        val smoothL = leftProvider()
+        val smoothR = rightProvider()
+
+        val glowRadius = (size.minDimension * 0.54f).coerceAtLeast(1f)
+        val glowAlpha = (0.14f + 0.24f * smoothEnergy).coerceIn(0f, 1f)
+
+        // Ambient glow
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    haloColor.copy(alpha = glowAlpha),
+                    Color.Transparent
+                ),
+                center = center,
+                radius = glowRadius
+            ),
+            radius = glowRadius,
+            center = center
+        )
+
+        // Subtle outer guide ring
+        drawCircle(
+            color = Color.White.copy(alpha = 0.06f),
+            radius = outerGuideRadius,
+            center = center,
+            style = Stroke(width = 1.dp.toPx())
+        )
+
+        // 52 radial spectrum bars driven by real L/R VU
+        val bars = 52
+        val twoPi = (2.0 * PI).toFloat()
+        val halfPi = (PI / 2.0).toFloat()
+        val minBarPx = 2.5.dp.toPx()
+        val barStrokePx = 2.2.dp.toPx()
+        for (i in 0 until bars) {
+            val angle = (i.toFloat() / bars) * twoPi - halfPi
+            val cosA = cos(angle)
+            val sinA = sin(angle)
+            val channelEnergy = if (cosA < 0f) {
+                (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+            } else {
+                (smoothR * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
+            }
+            val wave = 0.5f + 0.5f *
+                sin(activePhase * 2.5f + i * 0.42f) *
+                cos(activePhase * 1.4f - i * 0.19f)
+            val mag = minBarPx + wave * maxBarLen * if (isConnected && !isLocallyMuted) channelEnergy else 0.08f
+            val r0 = barStartRadius
+            val r1 = barStartRadius + mag
+            val barColor = if (i % 2 == 0) haloColor else accent2
+            drawLine(
+                color = barColor.copy(alpha = (0.28f + 0.72f * wave).coerceIn(0f, 1f)),
+                start = Offset(center.x + cosA * r0, center.y + sinA * r0),
+                end = Offset(center.x + cosA * r1, center.y + sinA * r1),
+                strokeWidth = barStrokePx,
+                cap = StrokeCap.Round
+            )
+        }
+
+        // Inner accent ring pulsing with VU level
+        drawCircle(
+            color = haloColor.copy(alpha = (0.28f + 0.35f * smoothL).coerceIn(0f, 1f)),
+            radius = innerOrbRadius,
+            center = center,
+            style = Stroke(width = 2.dp.toPx())
+        )
+    }
+}
+
+@Composable
+private fun StereoVuBarRow(
+    label: String,
+    levelProvider: () -> Float,
+    rawPct: Int
+) {
     val tokens = LocalStudioTokens.current
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1068,22 +1477,25 @@ private fun StereoVuBarRow(label: String, level: Float, rawPct: Int) {
             color = tokens.textMuted,
             modifier = Modifier.width(12.dp)
         )
-        Box(
+        Canvas(
             modifier = Modifier
                 .weight(1f)
                 .height(6.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(tokens.surface3)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(level.coerceIn(0f, 1f))
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(
-                        Brush.horizontalGradient(listOf(tokens.accent, tokens.accent2))
-                    )
+            val radius = CornerRadius(size.height / 2f, size.height / 2f)
+            drawRoundRect(
+                color = tokens.surface3,
+                size = size,
+                cornerRadius = radius
             )
+            val fillW = (size.width * levelProvider().coerceIn(0f, 1f)).coerceAtLeast(0f)
+            if (fillW > 0.5f) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(listOf(tokens.accent, tokens.accent2)),
+                    size = Size(fillW, size.height),
+                    cornerRadius = radius
+                )
+            }
         }
         Text(
             text = vuPctToDbLabel(rawPct),
@@ -1093,6 +1505,7 @@ private fun StereoVuBarRow(label: String, level: Float, rawPct: Int) {
                 fontFeatureSettings = "tnum"
             ),
             color = tokens.textSecondary,
+            maxLines = 1,
             modifier = Modifier.width(50.dp)
         )
     }
@@ -1120,13 +1533,21 @@ private fun StreamFeelCard(
                 letterSpacing = 1.2.sp,
                 color = tokens.textMuted
             )
-            Text(
-                text = "24-Bit / Bitrate ▾",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.accent,
-                modifier = Modifier.clickable { onOpenPro() }
-            )
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onOpenPro() }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "24-Bit / Bitrate ▾",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.accent
+                )
+            }
         }
 
         Row(
@@ -1147,6 +1568,7 @@ private fun StreamFeelCard(
                 Surface(
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = 44.dp)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelectQuickQuality(modeIdx, cmd)
@@ -1159,7 +1581,7 @@ private fun StreamFeelCard(
                     )
                 ) {
                     Box(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                        modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -1180,6 +1602,7 @@ private fun StreamFeelCard(
 @Composable
 private fun MasterVolumeTransportCard(
     preampGainDb: Float,
+    isConnected: Boolean,
     isLocallyMuted: Boolean,
     isRemotePlaying: Boolean,
     onPreampChanged: (Float) -> Unit,
@@ -1190,26 +1613,41 @@ private fun MasterVolumeTransportCard(
     onNext: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
+    val haptic = LocalHapticFeedback.current
     FlagshipCard(contentPadding = 12.dp, contentSpacing = 6.dp) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onPreampChanged(0f)
+                    onPreampFinished()
+                }
+                .padding(vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             val safePreamp = if (preampGainDb.isFinite()) preampGainDb.coerceIn(-12f, 24f) else 0f
             val gainPct = (10.0.pow(safePreamp / 20.0) * 100.0).roundToInt().coerceIn(0, 1600)
             Text(
-                text = "Master Volume",
+                text = "Gain / Pre-Amp",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = tokens.textSecondary
             )
             Text(
                 text = if (isLocallyMuted) "MUTED" else "$gainPct% · ${"%+.1f".format(safePreamp)} dB",
-                style = MaterialTheme.typography.labelLarge,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = if (isLocallyMuted) tokens.dangerText else tokens.textPrimary
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = when {
+                    isLocallyMuted -> tokens.dangerText
+                    safePreamp > 12f -> tokens.warn
+                    else -> tokens.textPrimary
+                }
             )
         }
 
@@ -1218,7 +1656,8 @@ private fun MasterVolumeTransportCard(
             value = safeSliderPreamp,
             onValueChange = onPreampChanged,
             onValueChangeFinished = onPreampFinished,
-            valueRange = -12f..24f
+            valueRange = -12f..24f,
+            centerZero = true
         )
 
         HorizontalDivider(color = tokens.borderHair)
@@ -1237,10 +1676,12 @@ private fun MasterVolumeTransportCard(
                     1.dp,
                     if (isLocallyMuted) tokens.danger.copy(alpha = 0.4f) else tokens.borderHair
                 ),
-                modifier = Modifier.clickable { onToggleMute() }
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clickable { onToggleMute() }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1248,7 +1689,7 @@ private fun MasterVolumeTransportCard(
                         imageVector = if (isLocallyMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = null,
                         tint = if (isLocallyMuted) tokens.dangerText else tokens.textSecondary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Text(
                         text = if (isLocallyMuted) "Unmute" else "Mute",
@@ -1259,23 +1700,29 @@ private fun MasterVolumeTransportCard(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 TransportIconButton(
                     icon = Icons.Rounded.SkipPrevious,
-                    contentDescription = "Previous",
+                    contentDescription = "Previous track",
                     primary = false,
+                    enabled = isConnected,
                     onClick = onPrev
                 )
                 TransportIconButton(
                     icon = if (isRemotePlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isRemotePlaying) "Pause" else "Play",
                     primary = true,
+                    enabled = isConnected,
                     onClick = onPlayPause
                 )
                 TransportIconButton(
                     icon = Icons.Rounded.SkipNext,
-                    contentDescription = "Next",
+                    contentDescription = "Next track",
                     primary = false,
+                    enabled = isConnected,
                     onClick = onNext
                 )
             }
@@ -1288,15 +1735,17 @@ private fun TransportIconButton(
     icon: ImageVector,
     contentDescription: String,
     primary: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val btnShape = RoundedCornerShape(12.dp)
+    val btnShape = RoundedCornerShape(14.dp)
     Box(
         modifier = Modifier
-            .size(width = if (primary) 44.dp else 38.dp, height = 38.dp)
+            .size(width = if (primary) 52.dp else 48.dp, height = 48.dp)
+            .alpha(if (enabled) 1f else 0.38f)
             .then(
-                if (primary) {
+                if (primary && enabled) {
                     Modifier.shadow(
                         elevation = 8.dp,
                         shape = btnShape,
@@ -1314,43 +1763,129 @@ private fun TransportIconButton(
                 if (primary) tokens.accent else tokens.borderHair,
                 btnShape
             )
-            .clickable { onClick() },
+            .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (primary) tokens.onAccent else tokens.textPrimary,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(20.dp)
         )
+    }
+}
+
+@Composable
+private fun TargetPcSelectorBar(
+    hostLabel: String,
+    hostAddress: String,
+    onChangeTarget: () -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val isDefaultPlaceholder = hostAddress == "192.168.42.129:65530" || hostAddress.isBlank()
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = tokens.surface1,
+        border = BorderStroke(1.dp, tokens.borderHair),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable { onChangeTarget() }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Computer,
+                    contentDescription = null,
+                    tint = tokens.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "TARGET PC",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp,
+                        color = tokens.textMuted
+                    )
+                    Text(
+                        text = if (isDefaultPlaceholder) "Tap to select a PC" else "$hostLabel · $hostAddress",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = tokens.accentSoft,
+                border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
+            ) {
+                Text(
+                    text = "Change",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.accent,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun WirelessMicCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    hostLabel: String,
     hostAddress: String,
+    isConnected: Boolean,
     sharePhoneMic: Boolean,
     isMicMuted: Boolean,
     enabled: Boolean,
     onTogglePhoneMic: (Boolean) -> Unit,
     onToggleMicMute: () -> Unit,
     onSetMicMuted: (Boolean) -> Unit,
+    onDjDuckStart: () -> Unit,
+    onDjDuckEnd: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
     val t by telemetryFlow.collectAsState()
     val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
-    val smoothMic by animateFloatAsState(
+    // Deferred State<Float> read inside Canvas to avoid 60 Hz card recompositions
+    val smoothMicState: State<Float> = animateFloatAsState(
         targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "micVu"
     )
     var isPttLive by remember { mutableStateOf(false) }
     var pttUnmutedOnPress by remember { mutableStateOf(false) }
+    var isDjDucking by remember { mutableStateOf(false) }
     val latestIsMicMuted by rememberUpdatedState(isMicMuted)
     val latestOnSetMicMuted by rememberUpdatedState(onSetMicMuted)
+    val latestOnDjDuckStart by rememberUpdatedState(onDjDuckStart)
+    val latestOnDjDuckEnd by rememberUpdatedState(onDjDuckEnd)
+
+    LaunchedEffect(sharePhoneMic, isConnected) {
+        if ((!sharePhoneMic || !isConnected) && isDjDucking) {
+            isDjDucking = false
+            latestOnDjDuckEnd()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1360,6 +1895,10 @@ private fun WirelessMicCard(
                     pttUnmutedOnPress = false
                     latestOnSetMicMuted(true)
                 }
+            }
+            if (isDjDucking) {
+                isDjDucking = false
+                latestOnDjDuckEnd()
             }
         }
     }
@@ -1391,13 +1930,15 @@ private fun WirelessMicCard(
                 }
                 Column {
                     Text(
-                        text = "Wireless PC Mic (65532)",
+                        text = "Wireless PC Mic",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "48 kHz AAudio · $hostAddress",
+                        text = "48 kHz AAudio · $hostLabel",
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         color = tokens.textSecondary,
@@ -1419,82 +1960,151 @@ private fun WirelessMicCard(
                 .alpha(if (sharePhoneMic) 1f else 0.45f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Mic VU bar (draw-phase deferred read)
+            val barFillColor = if (isMicMuted) tokens.warn else tokens.accent
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+            ) {
+                val r = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(color = tokens.surface3, size = size, cornerRadius = r)
+                val w = (size.width * smoothMicState.value.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                if (w > 0.5f) {
+                    drawRoundRect(color = barFillColor, size = Size(w, size.height), cornerRadius = r)
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(tokens.surface3)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(smoothMic.coerceIn(0f, 1f))
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (isMicMuted) tokens.warn else tokens.accent)
-                    )
-                }
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = if (isMicMuted) tokens.warnSoft else tokens.surface2,
                     border = BorderStroke(1.dp, if (isMicMuted) tokens.warn else tokens.borderHair),
-                    modifier = Modifier.clickable(enabled = sharePhoneMic) { onToggleMicMute() }
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clickable(enabled = sharePhoneMic) { onToggleMicMute() }
                 ) {
-                    Text(
-                        text = if (isMicMuted) "Unmute" else "Mute",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isMicMuted) tokens.warn else tokens.textPrimary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isMicMuted) "Unmute" else "Mute",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isMicMuted) tokens.warn else tokens.textPrimary,
+                            maxLines = 1
+                        )
+                    }
                 }
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = if (isPttLive) tokens.accent else tokens.surface2,
                     border = BorderStroke(
                         1.dp,
                         if (isPttLive) tokens.accent else tokens.borderHair
                     ),
-                    modifier = Modifier.pointerInput(sharePhoneMic) {
-                        if (!sharePhoneMic) return@pointerInput
-                        detectTapGestures(
-                            onPress = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val wasMuted = latestIsMicMuted
-                                isPttLive = true
-                                pttUnmutedOnPress = wasMuted
-                                if (wasMuted) {
-                                    latestOnSetMicMuted(false)
-                                }
-                                try {
-                                    tryAwaitRelease()
-                                } finally {
-                                    isPttLive = false
-                                    if (pttUnmutedOnPress) {
-                                        pttUnmutedOnPress = false
-                                        latestOnSetMicMuted(true)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .pointerInput(sharePhoneMic) {
+                            if (!sharePhoneMic) return@pointerInput
+                            detectTapGestures(
+                                onPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val wasMuted = latestIsMicMuted
+                                    isPttLive = true
+                                    pttUnmutedOnPress = wasMuted
+                                    if (wasMuted) {
+                                        latestOnSetMicMuted(false)
+                                    }
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        isPttLive = false
+                                        if (pttUnmutedOnPress) {
+                                            pttUnmutedOnPress = false
+                                            latestOnSetMicMuted(true)
+                                        }
                                     }
                                 }
-                            }
+                            )
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isPttLive) "PTT LIVE" else "Hold PTT",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isPttLive) tokens.onAccent else tokens.textPrimary,
+                            maxLines = 1
                         )
                     }
-                ) {
-                    Text(
-                        text = if (isPttLive) "PTT LIVE" else "Hold PTT",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isPttLive) tokens.onAccent else tokens.textPrimary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
                 }
             }
+
+            // Hold DJ (-12 dB) ducking: only active & meaningful when BOTH listening & mic are live
+            if (isConnected && sharePhoneMic) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isDjDucking) tokens.warn else tokens.accentSoft,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isDjDucking) tokens.warn else tokens.accent.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    isDjDucking = true
+                                    latestOnDjDuckStart()
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        isDjDucking = false
+                                        latestOnDjDuckEnd()
+                                    }
+                                }
+                            )
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isDjDucking) "DJ Ducking Active (-12 dB)" else "Hold DJ Talk-Over (-12 dB)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
             Text(
-                text = "On PC: start Phone Receiver and select Virtual Cable as your mic in Discord/Zoom/OBS.",
+                text = "On PC ($hostAddress): start Phone Receiver and select Virtual Cable as your mic.",
                 fontSize = 10.sp,
                 color = tokens.textMuted
             )
@@ -1505,8 +2115,7 @@ private fun WirelessMicCard(
 @Composable
 private fun PartyBroadcastCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
-    hostAddress: String,
-    sharePhoneMic: Boolean,
+    hostLabel: String,
     castPhoneInternalAudio: Boolean,
     partySilenceWarning: Boolean,
     partyCapturePackages: Set<String>,
@@ -1518,8 +2127,6 @@ private fun PartyBroadcastCard(
     onPartySilenceWarning: (Boolean) -> Unit,
     onOpenAppPicker: () -> Unit,
     onShowPartyQr: () -> Unit,
-    onDjDuckStart: () -> Unit,
-    onDjDuckEnd: () -> Unit,
     onSelectPartyCodec: (profile: Int) -> Unit,
     onSelectPartyBitrate: (kbps: Int) -> Unit,
     onToggleForwardPartyPc: (Boolean) -> Unit,
@@ -1528,28 +2135,8 @@ private fun PartyBroadcastCard(
 ) {
     val tokens = LocalStudioTokens.current
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val t by telemetryFlow.collectAsState()
     var codecDrawerOpen by remember { mutableStateOf(false) }
-    var isDjDucking by remember { mutableStateOf(false) }
-    val latestOnDjDuckStart by rememberUpdatedState(onDjDuckStart)
-    val latestOnDjDuckEnd by rememberUpdatedState(onDjDuckEnd)
-
-    LaunchedEffect(sharePhoneMic) {
-        if (!sharePhoneMic && isDjDucking) {
-            isDjDucking = false
-            latestOnDjDuckEnd()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            if (isDjDucking) {
-                isDjDucking = false
-                latestOnDjDuckEnd()
-            }
-        }
-    }
 
     val resolvedAppSourceLabel = remember(partyCapturePackages) {
         if (partyCapturePackages.isEmpty()) {
@@ -1577,7 +2164,6 @@ private fun PartyBroadcastCard(
     val partyPacked = t.partyPacked
     val partyListeners = (partyPacked and 0xFFL).toInt()
     val partyCodec = (partyPacked shr 8) and 0xFFL
-    val partyPort = ((partyPacked shr 16) and 0xFFFFL).let { if (it > 0L) it else 65530L }
     val partyVu = ((partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
     val partySyncMs = t.partySyncMs
 
@@ -1623,19 +2209,24 @@ private fun PartyBroadcastCard(
                 }
                 Column {
                     Text(
-                        text = "Party Mode ($partyPort)",
+                        text = "Phone Media & Party Mode",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = if (castPhoneInternalAudio) {
-                            "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · Sync +${partySyncMs}ms"
+                            "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · +${partySyncMs}ms"
                         } else {
-                            "Cast phone internal audio to peers & PCs"
+                            "Stream phone apps to peers & $hostLabel"
                         },
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = tokens.partyText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1659,7 +2250,7 @@ private fun PartyBroadcastCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Audio Source (Android 10–17)",
+                        text = if (castPhoneInternalAudio) "Audio Source (applies on restart)" else "Audio Source",
                         fontSize = 10.sp,
                         color = tokens.textMuted
                     )
@@ -1672,19 +2263,27 @@ private fun PartyBroadcastCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = tokens.accentSoft,
                     border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f)),
-                    modifier = Modifier.clickable(enabled = !castPhoneInternalAudio) { onOpenAppPicker() }
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .alpha(if (castPhoneInternalAudio) 0.55f else 1f)
+                        .clickable { onOpenAppPicker() }
                 ) {
-                    Text(
-                        text = "Pick Apps",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (castPhoneInternalAudio) tokens.textMuted else tokens.accent,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Pick Apps",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.accent
+                        )
+                    }
                 }
             }
         }
@@ -1711,124 +2310,51 @@ private fun PartyBroadcastCard(
             }
         }
 
-        // Side-by-side Hold DJ Announce (-12 dB) + Party QR matching prototype 2-column row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Party QR Invite Button (full width, 48dp height)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = tokens.surface2,
+            border = BorderStroke(1.dp, tokens.borderHair),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable { onShowPartyQr() }
         ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = when {
-                    !sharePhoneMic -> tokens.surface2
-                    isDjDucking -> tokens.warn
-                    else -> tokens.partySoft
-                },
-                border = BorderStroke(
-                    1.dp,
-                    when {
-                        !sharePhoneMic -> tokens.borderHair
-                        isDjDucking -> tokens.warn
-                        else -> tokens.party.copy(alpha = 0.45f)
-                    }
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .alpha(if (sharePhoneMic) 1f else 0.55f)
-                    .pointerInput(sharePhoneMic) {
-                        if (!sharePhoneMic) return@pointerInput
-                        detectTapGestures(
-                            onPress = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                isDjDucking = true
-                                latestOnDjDuckStart()
-                                try {
-                                    tryAwaitRelease()
-                                } finally {
-                                    isDjDucking = false
-                                    latestOnDjDuckEnd()
-                                }
-                            }
-                        )
-                    }
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = null,
-                        tint = when {
-                            !sharePhoneMic -> tokens.textMuted
-                            isDjDucking -> Color(0xFF1A1000)
-                            else -> tokens.partyText
-                        },
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = when {
-                            !sharePhoneMic -> "DJ Duck · Mic Off"
-                            isDjDucking -> "DJ LIVE (-12dB)"
-                            else -> "Hold DJ (-12dB)"
-                        },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = when {
-                            !sharePhoneMic -> tokens.textMuted
-                            isDjDucking -> Color(0xFF1A1000)
-                            else -> tokens.partyText
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = tokens.surface2,
-                border = BorderStroke(1.dp, tokens.borderHair),
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onShowPartyQr() }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCode,
-                        contentDescription = null,
-                        tint = tokens.textPrimary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Party QR · $partyPort",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.QrCode,
+                    contentDescription = null,
+                    tint = tokens.textPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Share Party Join QR",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
-        // Collapsible Party Codec (Locked)
+        // Collapsible Party Codec
         FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 8.dp) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 40.dp)
                     .clickable { codecDrawerOpen = !codecDrawerOpen },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Party Codec (Locked)",
+                    text = "Broadcast Codec",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.textSecondary
@@ -1865,6 +2391,7 @@ private fun PartyBroadcastCard(
                             Surface(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .heightIn(min = 40.dp)
                                     .clickable { onSelectPartyCodec(idx) },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (selected) tokens.partySoft else tokens.unselectedPill,
@@ -1874,7 +2401,7 @@ private fun PartyBroadcastCard(
                                 )
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 7.dp),
+                                    modifier = Modifier.padding(vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -1900,6 +2427,7 @@ private fun PartyBroadcastCard(
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .heightIn(min = 40.dp)
                                         .clickable { onSelectPartyBitrate(kbps) },
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (selected) tokens.partySoft else tokens.unselectedPill,
@@ -1909,7 +2437,7 @@ private fun PartyBroadcastCard(
                                     )
                                 ) {
                                     Box(
-                                        modifier = Modifier.padding(vertical = 6.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
@@ -1936,7 +2464,9 @@ private fun PartyBroadcastCard(
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .clickable(enabled = !castPhoneInternalAudio) {
+                    .heightIn(min = 48.dp)
+                    .alpha(if (castPhoneInternalAudio) 0.55f else 1f)
+                    .clickable {
                         onToggleForwardPartyPc(!forwardPartyToPc)
                     },
                 shape = RoundedCornerShape(12.dp),
@@ -1947,7 +2477,7 @@ private fun PartyBroadcastCard(
                 )
             ) {
                 Box(
-                    modifier = Modifier.padding(vertical = 9.dp, horizontal = 8.dp),
+                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -1964,6 +2494,7 @@ private fun PartyBroadcastCard(
             Surface(
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 48.dp)
                     .clickable { onToggleMuteLocalParty(!muteHostSpeakerInParty) },
                 shape = RoundedCornerShape(12.dp),
                 color = tokens.surface2,
@@ -1973,7 +2504,7 @@ private fun PartyBroadcastCard(
                 )
             ) {
                 Box(
-                    modifier = Modifier.padding(vertical = 9.dp, horizontal = 8.dp),
+                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -2006,34 +2537,34 @@ private fun QuickActionDock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             DockActionItem(
                 icon = Icons.Rounded.Adjust,
                 label = "Room 2D",
-                tint = tokens.accent,
+                tint = tokens.textPrimary,
                 onClick = onOpenSpatial,
                 modifier = Modifier.weight(1f)
             )
             DockActionItem(
                 icon = Icons.Rounded.Tune,
                 label = "Tune & EQ",
-                tint = tokens.accent2,
+                tint = tokens.textPrimary,
                 onClick = onOpenEq,
                 modifier = Modifier.weight(1f)
             )
             DockActionItem(
                 icon = Icons.AutoMirrored.Rounded.ShowChart,
                 label = "Telemetry",
-                tint = tokens.warn,
+                tint = tokens.textPrimary,
                 onClick = onOpenTelemetry,
                 modifier = Modifier.weight(1f)
             )
             DockActionItem(
                 icon = Icons.Rounded.Settings,
                 label = "Pro",
-                tint = tokens.partyText,
+                tint = tokens.textPrimary,
                 onClick = onOpenPro,
                 modifier = Modifier.weight(1f)
             )
@@ -2059,6 +2590,7 @@ private fun DockActionItem(
     )
     Column(
         modifier = modifier
+            .heightIn(min = 48.dp)
             .graphicsLayer(scaleX = scale, scaleY = scale)
             .clip(RoundedCornerShape(14.dp))
             .clickable(
@@ -2068,7 +2600,7 @@ private fun DockActionItem(
             )
             .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        verticalArrangement = Arrangement.Center
     ) {
         Icon(
             imageVector = icon,
@@ -2076,12 +2608,14 @@ private fun DockActionItem(
             tint = tint,
             modifier = Modifier.size(18.dp)
         )
+        Spacer(Modifier.height(2.dp))
         Text(
             text = label,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
-            color = tokens.textPrimary,
-            maxLines = 1
+            color = tokens.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

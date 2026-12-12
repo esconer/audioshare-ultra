@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,6 +47,7 @@ fun ProSettingsSheet(
     qualityMode: Int,
     compressedBitrateKbps: Int,
     isConnected: Boolean,
+    wireProtocolMismatch: Boolean = false,
     exclusiveAudioFocus: Boolean,
     stopOnDisconnect: Boolean,
     mediaStyleNotification: Boolean,
@@ -64,14 +66,32 @@ fun ProSettingsSheet(
 
     val modeName = when (qualityMode) {
         1 -> "16-Bit Lossless"
-        2 -> "Opus 5 ms"
-        3 -> "10ms 2.4G"
+        2 -> "Gaming (Opus)"
+        3 -> "Max Range (2.4G)"
         4 -> "24-Bit Master"
-        else -> "Smart Auto"
+        else -> "Auto"
     }
+    val isLosslessMode = qualityMode == 1 || qualityMode == 4
     val stabilityMode = qualityMode == 3
     val bitrateChoices = if (stabilityMode) listOf(96, 160) else listOf(96, 160, 256, 320, 510)
     val effectiveBitrate = if (stabilityMode) compressedBitrateKbps.coerceIn(96, 160) else compressedBitrateKbps
+    val codecSummaryText = if (isLosslessMode) "$modeName · PCM/LPC" else "$modeName · ${effectiveBitrate}k"
+
+    val wireBadgeText = when {
+        !isConnected -> "Standby"
+        wireProtocolMismatch -> "Legacy v2"
+        else -> "Active · Wire v3"
+    }
+    val wireBadgeColor = when {
+        !isConnected -> tokens.textSecondary
+        wireProtocolMismatch -> tokens.dangerText
+        else -> tokens.accent
+    }
+    val wireBadgeBg = when {
+        !isConnected -> tokens.surface3
+        wireProtocolMismatch -> tokens.dangerSoft
+        else -> tokens.accentSoft
+    }
 
     FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -86,7 +106,7 @@ fun ProSettingsSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -95,33 +115,44 @@ fun ProSettingsSheet(
                         text = "Pro Engine & Safeguards",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Codec Quality, Wire v3, Player Focus & Theme",
+                        text = "Codec Quality, Player Focus & Theme",
                         style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(tokens.surface2)
-                        .border(1.dp, tokens.borderHair, CircleShape)
                         .clickable { onDismiss() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = tokens.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.surface2)
+                            .border(1.dp, tokens.borderHair, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
 
-            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 8.dp))
+            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 4.dp))
 
             Column(
                 modifier = Modifier
@@ -176,6 +207,7 @@ fun ProSettingsSheet(
                                     Surface(
                                         modifier = Modifier
                                             .weight(1f)
+                                            .heightIn(min = 44.dp)
                                             .clickable { onSelectM3ColorSeed(seed.key) },
                                         shape = RoundedCornerShape(10.dp),
                                         color = seed.swatchBg,
@@ -185,7 +217,7 @@ fun ProSettingsSheet(
                                         )
                                     ) {
                                         Box(
-                                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
+                                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
@@ -193,7 +225,8 @@ fun ProSettingsSheet(
                                                 fontSize = 11.sp,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                                 color = seed.swatchAccent,
-                                                maxLines = 1
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
@@ -204,6 +237,7 @@ fun ProSettingsSheet(
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
                                         .clickable { onSelectM3ColorSeed(MaterialYouSeed.KEY_SYSTEM) },
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (isSystem) tokens.accentSoft else tokens.unselectedPill,
@@ -213,12 +247,12 @@ fun ProSettingsSheet(
                                     )
                                 ) {
                                     Box(
-                                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 8.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = "System Wallpaper Dynamic Color (Android 12+)",
-                                            fontSize = 10.sp,
+                                            fontSize = 11.sp,
                                             fontWeight = if (isSystem) FontWeight.Bold else FontWeight.Medium,
                                             color = if (isSystem) tokens.accent else tokens.textSecondary,
                                             maxLines = 1,
@@ -231,7 +265,7 @@ fun ProSettingsSheet(
                     }
                 }
 
-                // Host Codec & Bitrate (96k - 510k) — Aligned 3-Column Grid matching prototype
+                // Host Codec & Bitrate (96k - 510k)
                 FlagshipSubCard(contentSpacing = 10.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -242,14 +276,21 @@ fun ProSettingsSheet(
                             text = "Host Codec & Bitrate",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary
+                            color = tokens.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
                         Text(
-                            text = "$modeName · ${effectiveBitrate}k",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = codecSummaryText,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            color = tokens.accent
+                            color = tokens.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -270,13 +311,13 @@ fun ProSettingsSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             CodecModePill(
-                                label = "Smart Auto",
+                                label = "Auto",
                                 selected = qualityMode == 0,
                                 onClick = { onSelectQualityMode(0, 1) },
                                 modifier = Modifier.weight(1f)
                             )
                             CodecModePill(
-                                label = "16-Bit",
+                                label = "16-Bit Lossless",
                                 selected = qualityMode == 1,
                                 onClick = { onSelectQualityMode(1, 2) },
                                 modifier = Modifier.weight(1f)
@@ -293,21 +334,21 @@ fun ProSettingsSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             CodecModePill(
-                                label = "Opus 5 ms",
+                                label = "Gaming (Opus)",
                                 selected = qualityMode == 2,
                                 onClick = { onSelectQualityMode(2, 3) },
                                 modifier = Modifier.weight(1f)
                             )
                             CodecModePill(
-                                label = "10ms 2.4G Max Range",
+                                label = "Max Range (2.4G)",
                                 selected = qualityMode == 3,
                                 onClick = { onSelectQualityMode(3, 4) },
-                                modifier = Modifier.weight(2f)
+                                modifier = Modifier.weight(1.4f)
                             )
                         }
                     }
 
-                    if (qualityMode == 0 || qualityMode == 2 || qualityMode == 3) {
+                    if (!isLosslessMode) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -317,6 +358,7 @@ fun ProSettingsSheet(
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .heightIn(min = 44.dp)
                                         .clickable { onSelectBitrate(kbps, idx) },
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (selected) tokens.accentSoft else tokens.unselectedPill,
@@ -326,15 +368,20 @@ fun ProSettingsSheet(
                                     )
                                 ) {
                                     Box(
-                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 2.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = "${kbps}k",
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            color = if (selected) tokens.accent else tokens.textSecondary
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            color = if (selected) tokens.accent else tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -343,24 +390,10 @@ fun ProSettingsSheet(
                     }
                 }
 
-                // Honest Read-Only Wire v3 Engine Capability Status Rows
-                EngineCapabilityStatusRow(
-                    title = "Native 5ms Opus CELT + u16 RED",
-                    subtitle = "2.5 ms lookahead · -25% CPU"
-                )
-                EngineCapabilityStatusRow(
-                    title = "Stateless Hybrid LPC-RED",
-                    subtitle = "Bit-exact backup + 9-bit fallback"
-                )
-                EngineCapabilityStatusRow(
-                    title = "Smart DTX Silence Sleep",
-                    subtitle = "Sleeps radio when PC audio is silent"
-                )
-
                 // Player Behavior & Safeguards (3 real AudioEngineService-backed toggles)
                 Text(
                     text = "PLAYER BEHAVIOR & SAFEGUARDS",
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.2.sp,
                     color = tokens.textMuted,
@@ -386,58 +419,46 @@ fun ProSettingsSheet(
                     onCheckedChange = onToggleMediaStyleNotification
                 )
 
+                // Compact Transport Spec Strip bound to live connection / wire protocol state
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 6.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Transport Engine",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = wireBadgeBg,
+                            border = BorderStroke(1.dp, wireBadgeColor.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = wireBadgeText,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = wireBadgeColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "5ms Opus CELT · Hybrid LPC-RED · Smart DTX Silence Saver",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textMuted
+                    )
+                }
+
                 Text(
-                    text = "AudioShare Ultra $appVersion · wire v3 (0xA5)",
+                    text = "AudioShare Ultra $appVersion",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = tokens.textMuted
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun EngineCapabilityStatusRow(
-    title: String,
-    subtitle: String
-) {
-    val tokens = LocalStudioTokens.current
-    FlagshipSubCard(contentPadding = 11.dp) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 10.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tokens.textPrimary
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = tokens.accentSoft,
-                border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
-            ) {
-                Text(
-                    text = "Active · Wire v3",
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accent,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
         }
@@ -453,7 +474,9 @@ private fun CodecModePill(
 ) {
     val tokens = LocalStudioTokens.current
     Surface(
-        modifier = modifier.clickable { onClick() },
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .clickable { onClick() },
         shape = RoundedCornerShape(10.dp),
         color = if (selected) tokens.accentSoft else tokens.unselectedPill,
         border = BorderStroke(
@@ -467,7 +490,7 @@ private fun CodecModePill(
         ) {
             Text(
                 text = label,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = if (selected) tokens.accent else tokens.textSecondary,
                 maxLines = 1,
@@ -485,7 +508,7 @@ private fun SafeguardToggleCard(
     onCheckedChange: (Boolean) -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    FlagshipSubCard {
+    FlagshipSubCard(contentPadding = 10.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -494,7 +517,7 @@ private fun SafeguardToggleCard(
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(end = 12.dp)
+                    .padding(end = 10.dp)
             ) {
                 Text(
                     text = title,

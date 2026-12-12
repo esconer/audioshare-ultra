@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import androidx.annotation.RequiresApi
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -41,6 +42,8 @@ class PhoneAudioCaster(
     @Volatile
     private var readerThread: Thread? = null
 
+    private val stoppedNotified = AtomicBoolean(false)
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             // The system (or the user via the status bar) revoked projection.
@@ -52,6 +55,7 @@ class PhoneAudioCaster(
     }
 
     private fun notifyProjectionStopped() {
+        if (!stoppedNotified.compareAndSet(false, true)) return
         val callback = onProjectionStopped ?: return
         if (Looper.myLooper() == Looper.getMainLooper()) {
             callback()
@@ -65,6 +69,7 @@ class PhoneAudioCaster(
         if (running) return true
 
         stopRequested = false
+        stoppedNotified.set(false)
         var record: AudioRecord? = null
         var nativeStarted = false
         try {
@@ -201,7 +206,9 @@ class PhoneAudioCaster(
                         // would repeat samples from the previous 2.5 ms
                         // quantum.
                         if (offset < subframe.size) break
-                        AudioEngineService.nativePushCapturedAudio(subframe)
+                        if (running && !stopRequested) {
+                            AudioEngineService.nativePushCapturedAudio(subframe)
+                        }
                     }
                 } catch (_: Throwable) {
                     // A native read failure must still release the record and

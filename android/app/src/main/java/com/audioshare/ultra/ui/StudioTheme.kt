@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -66,12 +68,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -258,9 +263,9 @@ private val M3VioletTokens = StudioThemeTokens(
     accentSoft = Color(0x2ED2AAFF),
     accentGlow = Color(0x5CD2AAFF),
     accent2 = Color(0xFFEAD6FF),
-    party = Color(0xFFA855F7),
-    partySoft = Color(0x29A855F7),
-    partyText = Color(0xFFD8B4FE),
+    party = Color(0xFFEC4899),
+    partySoft = Color(0x29EC4899),
+    partyText = Color(0xFFF9A8D4),
     warn = Color(0xFFF59E0B),
     warnSoft = Color(0x26F59E0B),
     danger = Color(0xFFF43F5E),
@@ -490,28 +495,35 @@ fun StudioToggleSwitch(
 
     Box(
         modifier = modifier
-            .alpha(if (enabled) 1f else 0.45f)
-            .width(42.dp)
-            .height(24.dp)
-            .clip(CircleShape)
-            .background(trackColor)
-            .border(1.dp, borderColor, CircleShape)
+            .widthIn(min = 48.dp)
+            .heightIn(min = 48.dp)
             .toggleable(
                 value = checked,
                 enabled = enabled,
                 role = Role.Switch,
                 onValueChange = onCheckedChange
             ),
-        contentAlignment = Alignment.CenterStart
+        contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(18.dp)
-                .shadow(2.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f))
+                .alpha(if (enabled) 1f else 0.45f)
+                .width(42.dp)
+                .height(24.dp)
                 .clip(CircleShape)
-                .background(thumbColor)
-        )
+                .background(trackColor)
+                .border(1.dp, borderColor, CircleShape),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(18.dp)
+                    .shadow(2.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f))
+                    .clip(CircleShape)
+                    .background(thumbColor)
+            )
+        }
     }
 }
 
@@ -530,18 +542,24 @@ fun StudioSlider(
     steps: Int = 0,
     onValueChangeFinished: (() -> Unit)? = null,
     accentColor: Color? = null,
-    glowColor: Color? = null
+    glowColor: Color? = null,
+    centerZero: Boolean = false
 ) {
     val tokens = LocalStudioTokens.current
+    val haptic = LocalHapticFeedback.current
     val ringColor = accentColor ?: tokens.accent
     val haloColor = glowColor ?: tokens.accentGlow
     val rangeSpan = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
     val coercedFraction = ((value - valueRange.start) / rangeSpan).coerceIn(0f, 1f)
+    val hasZeroDetent = centerZero && valueRange.start < 0f && valueRange.endInclusive > 0f
+    val zeroFraction = if (hasZeroDetent) ((0f - valueRange.start) / rangeSpan).coerceIn(0f, 1f) else 0f
 
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
     val currentRange by rememberUpdatedState(valueRange)
     val currentSteps by rememberUpdatedState(steps)
+    val currentHasZeroDetent by rememberUpdatedState(hasZeroDetent)
+    val lastEmittedRef = remember { mutableFloatStateOf(value) }
     val insetPx = with(LocalDensity.current) { 13.dp.toPx() }
 
     fun mapXToValue(x: Float, width: Float): Float {
@@ -552,19 +570,32 @@ fun StudioSlider(
         } else {
             rawFrac
         }
-        return currentRange.start + snappedFrac * (currentRange.endInclusive - currentRange.start)
+        val mapped = currentRange.start + snappedFrac * (currentRange.endInclusive - currentRange.start)
+        return if (currentHasZeroDetent && abs(mapped) < 0.25f) 0f else mapped
+    }
+
+    fun emitWithDetent(nextVal: Float) {
+        val prev = lastEmittedRef.floatValue
+        if (currentHasZeroDetent) {
+            val crossedZero = (prev < 0f && nextVal >= 0f) || (prev > 0f && nextVal <= 0f) || (prev != 0f && nextVal == 0f)
+            if (crossedZero) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+        lastEmittedRef.floatValue = nextVal
+        currentOnValueChange(nextVal)
     }
 
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .height(48.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .semantics {
                 setProgress { target ->
                     if (!enabled) return@setProgress false
                     val clamped = target.coerceIn(currentRange.start, currentRange.endInclusive)
-                    currentOnValueChange(clamped)
+                    emitWithDetent(clamped)
                     currentOnFinished?.invoke()
                     true
                 }
@@ -573,7 +604,7 @@ fun StudioSlider(
                 if (!enabled) return@pointerInput
                 detectTapGestures(
                     onTap = { offset ->
-                        currentOnValueChange(mapXToValue(offset.x, size.width.toFloat()))
+                        emitWithDetent(mapXToValue(offset.x, size.width.toFloat()))
                         currentOnFinished?.invoke()
                     }
                 )
@@ -584,12 +615,12 @@ fun StudioSlider(
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         dragX = offset.x
-                        currentOnValueChange(mapXToValue(dragX, size.width.toFloat()))
+                        emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
                     },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
                         dragX += dragAmount
-                        currentOnValueChange(mapXToValue(dragX, size.width.toFloat()))
+                        emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
                     },
                     onDragEnd = { currentOnFinished?.invoke() },
                     onDragCancel = { currentOnFinished?.invoke() }
@@ -613,15 +644,37 @@ fun StudioSlider(
 
         val thumbX = trackStart + coercedFraction * trackW
 
-        // Subtle filled segment up to thumb
-        val activeW = (thumbX - trackStart).coerceAtLeast(0f)
-        if (activeW > 1f) {
-            drawRoundRect(
-                color = ringColor.copy(alpha = 0.28f),
-                topLeft = Offset(trackStart, cy - trackH / 2f),
-                size = Size(activeW, trackH),
-                cornerRadius = corner
+        // Filled segment: bidirectional from 0 dB detent when centerZero == true, else from trackStart
+        if (hasZeroDetent) {
+            val zeroX = trackStart + zeroFraction * trackW
+            val fillStart = minOf(zeroX, thumbX)
+            val fillW = abs(thumbX - zeroX)
+            if (fillW > 1f) {
+                drawRoundRect(
+                    color = ringColor.copy(alpha = 0.34f),
+                    topLeft = Offset(fillStart, cy - trackH / 2f),
+                    size = Size(fillW, trackH),
+                    cornerRadius = corner
+                )
+            }
+            // Crisp 0 dB center detent tick
+            val tickH = 14.dp.toPx()
+            drawLine(
+                color = tokens.textSecondary.copy(alpha = 0.65f),
+                start = Offset(zeroX, cy - tickH / 2f),
+                end = Offset(zeroX, cy + tickH / 2f),
+                strokeWidth = 2.dp.toPx()
             )
+        } else {
+            val activeW = (thumbX - trackStart).coerceAtLeast(0f)
+            if (activeW > 1f) {
+                drawRoundRect(
+                    color = ringColor.copy(alpha = 0.28f),
+                    topLeft = Offset(trackStart, cy - trackH / 2f),
+                    size = Size(activeW, trackH),
+                    cornerRadius = corner
+                )
+            }
         }
 
         // Hairline track border (`--border-hair`)
@@ -716,7 +769,7 @@ fun FlagshipPrimaryButton(
                 role = Role.Button,
                 onClick = onClick
             )
-            .heightIn(min = 44.dp)
+            .heightIn(min = 48.dp)
             .padding(contentPadding),
         contentAlignment = Alignment.Center
     ) {
@@ -769,7 +822,7 @@ fun FlagshipSecondaryButton(
                 role = Role.Button,
                 onClick = onClick
             )
-            .heightIn(min = 42.dp)
+            .heightIn(min = 48.dp)
             .padding(contentPadding),
         contentAlignment = Alignment.Center
     ) {

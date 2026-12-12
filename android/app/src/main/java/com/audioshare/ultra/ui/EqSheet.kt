@@ -5,14 +5,17 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,14 +47,17 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 
 private data class EqPreset(
     val label: String,
@@ -60,9 +67,6 @@ private data class EqPreset(
     val treble: Float
 )
 
-// Exact preset values from flagship prototype EQ_PRESETS:
-// flat: [0, 0, 0, 0], bass: [-1.5, 7.5, -1.0, 1.5],
-// vocal: [0.5, -2.5, 5.5, 2.0], fps: [1.0, -3.5, 4.5, 6.0]
 private val EQ_PRESETS = listOf(
     EqPreset("Flat Studio", preamp = 0f, bass = 0f, vocal = 0f, treble = 0f),
     EqPreset("Bass Boost", preamp = -1.5f, bass = 7.5f, vocal = -1.0f, treble = 1.5f),
@@ -70,7 +74,8 @@ private val EQ_PRESETS = listOf(
     EqPreset("FPS Steps", preamp = 1.0f, bass = -3.5f, vocal = 4.5f, treble = 6.0f)
 )
 
-private val EQ_NODE_X = floatArrayOf(0.18f, 0.62f, 0.88f) // 90Hz, 2.5kHz, 10kHz
+private val EQ_NODE_X = floatArrayOf(0.18f, 0.58f, 0.86f) // 90Hz, 2.5kHz, 10kHz
+private val EQ_NODE_LABELS = arrayOf("90Hz", "2.5kHz", "10kHz")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,8 +104,19 @@ fun EqSheet(
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var activeDragBand by remember { mutableIntStateOf(-1) }
+    var canvasWidthPx by remember { mutableIntStateOf(0) }
+    var canvasHeightPx by remember { mutableIntStateOf(0) }
+
+    val latestOnBassChanged by rememberUpdatedState(onBassChanged)
+    val latestOnVocalChanged by rememberUpdatedState(onVocalChanged)
+    val latestOnTrebleChanged by rememberUpdatedState(onTrebleChanged)
+    val latestOnBandFinished by rememberUpdatedState(onBandFinished)
+
+    val strokePath = remember { Path() }
+    val fillPath = remember { Path() }
 
     FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -116,7 +132,7 @@ fun EqSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -125,33 +141,44 @@ fun EqSheet(
                         text = "Tune & Direct-Drag EQ",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Drag nodes directly on curve · ±12 dB",
                         style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(tokens.surface2)
-                        .border(1.dp, tokens.borderHair, CircleShape)
                         .clickable { onDismiss() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = tokens.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.surface2)
+                            .border(1.dp, tokens.borderHair, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
 
-            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 8.dp))
+            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 4.dp))
 
             Column(
                 modifier = Modifier
@@ -169,26 +196,36 @@ fun EqSheet(
                         Text(
                             text = "Interactive Curve (Drag Nodes)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textSecondary
+                            color = tokens.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                         Text(
                             text = "90Hz · 2.5kHz · 10kHz",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             fontFamily = FontFamily.Monospace,
                             color = tokens.accent
                         )
                     }
 
-                    Canvas(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(104.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(tokens.phoneBg.copy(alpha = 0.72f))
-                            .pointerInput(Unit) {
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        val normX = (start.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            .height(118.dp)
+                    ) {
+                        Canvas(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(tokens.phoneBg.copy(alpha = 0.72f))
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        val w = size.width.toFloat().coerceAtLeast(1f)
+                                        val h = size.height.toFloat().coerceAtLeast(1f)
+                                        val normX = (down.position.x / w).coerceIn(0f, 1f)
                                         var nearest = 0
                                         var bestDist = Float.MAX_VALUE
                                         for (i in EQ_NODE_X.indices) {
@@ -200,111 +237,177 @@ fun EqSheet(
                                         }
                                         activeDragBand = nearest
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    },
-                                    onDragEnd = {
-                                        activeDragBand = -1
-                                        onBandFinished()
-                                    },
-                                    onDragCancel = {
-                                        activeDragBand = -1
-                                        onBandFinished()
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        val band = activeDragBand
-                                        if (band in 0..2) {
-                                            val midY = size.height / 2f
-                                            val span = size.height * 0.42f
-                                            val rawDb = ((midY - change.position.y) / span) * 12f
-                                            val clamped = rawDb.coerceIn(-12f, 12f)
-                                            when (band) {
-                                                0 -> onBassChanged(clamped)
-                                                1 -> onVocalChanged(clamped)
-                                                2 -> onTrebleChanged(clamped)
+
+                                        fun applyY(posY: Float) {
+                                            val midY = h / 2f
+                                            val span = h * 0.40f
+                                            val rawDb = ((midY - posY) / span) * 12f
+                                            val snapped = if (abs(rawDb) < 0.35f) 0f else rawDb.coerceIn(-12f, 12f)
+                                            when (nearest) {
+                                                0 -> latestOnBassChanged(snapped)
+                                                1 -> latestOnVocalChanged(snapped)
+                                                2 -> latestOnTrebleChanged(snapped)
                                             }
                                         }
+                                        applyY(down.position.y)
+
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                                ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
+                                            change.consume()
+                                            applyY(change.position.y)
+                                        }
+                                        activeDragBand = -1
+                                        latestOnBandFinished()
                                     }
+                                }
+                        ) {
+                            val w = size.width
+                            val h = size.height
+                            canvasWidthPx = w.roundToInt()
+                            canvasHeightPx = h.roundToInt()
+                            val midY = h / 2f
+                            val span = h * 0.40f
+
+                            // Horizontal dB reference gridlines (+12, 0, -12)
+                            listOf(0.10f, 0.50f, 0.90f).forEach { frac ->
+                                drawLine(
+                                    color = Color.White.copy(alpha = if (frac == 0.50f) 0.16f else 0.06f),
+                                    start = Offset(0f, h * frac),
+                                    end = Offset(w, h * frac),
+                                    strokeWidth = 1.dp.toPx()
                                 )
                             }
-                    ) {
-                        val w = size.width
-                        val h = size.height
-                        val midY = h / 2f
 
-                        listOf(0.2f, 0.5f, 0.8f).forEach { frac ->
-                            drawLine(
-                                color = Color.White.copy(alpha = if (frac == 0.5f) 0.14f else 0.06f),
-                                start = Offset(0f, h * frac),
-                                end = Offset(w, h * frac),
-                                strokeWidth = 1.dp.toPx()
+                            // Vertical frequency gridlines (90Hz, 2.5kHz, 10kHz)
+                            for (nxFrac in EQ_NODE_X) {
+                                val gx = nxFrac * w
+                                drawLine(
+                                    color = Color.White.copy(alpha = 0.06f),
+                                    start = Offset(gx, 0f),
+                                    end = Offset(gx, h),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
+
+                            // Unified ±12 dB curve decoupled from preamp so finger tracks handle 1:1
+                            fun evalBandDb(t: Float): Float {
+                                val bassW = 1f / (1f + exp(((t - 0.28f) * 14f).toDouble()).toFloat())
+                                val vocalD = (t - 0.58f) / 0.15f
+                                val vocalW = exp((-vocalD * vocalD).toDouble()).toFloat()
+                                val trebleW = 1f / (1f + exp((-(t - 0.76f) * 14f).toDouble()).toFloat())
+                                return (bassDb * bassW + vocalDb * vocalW + trebleDb * trebleW)
+                                    .coerceIn(-12f, 12f)
+                            }
+
+                            val steps = 64
+                            strokePath.reset()
+                            fillPath.reset()
+                            for (i in 0..steps) {
+                                val t = i.toFloat() / steps
+                                val x = t * w
+                                val y = midY - (evalBandDb(t) / 12f) * span
+                                if (i == 0) {
+                                    strokePath.moveTo(x, y)
+                                    fillPath.moveTo(x, midY)
+                                    fillPath.lineTo(x, y)
+                                } else {
+                                    strokePath.lineTo(x, y)
+                                    fillPath.lineTo(x, y)
+                                }
+                            }
+                            fillPath.lineTo(w, midY)
+                            fillPath.close()
+
+                            drawPath(
+                                path = fillPath,
+                                color = tokens.accent.copy(alpha = 0.16f)
                             )
-                        }
+                            drawPath(
+                                path = strokePath,
+                                color = tokens.accent,
+                                style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
+                            )
 
-                        fun evalDb(t: Float): Float {
-                            val bassW = 1f / (1f + exp(((t - 0.24f) * 14f).toDouble()).toFloat())
-                            val vocalD = (t - 0.62f) / 0.16f
-                            val vocalW = exp((-vocalD * vocalD).toDouble()).toFloat()
-                            val trebleW = 1f / (1f + exp((-(t - 0.78f) * 14f).toDouble()).toFloat())
-                            return (preampGainDb * 0.55f + bassDb * bassW + vocalDb * vocalW + trebleDb * trebleW)
-                                .coerceIn(-14f, 14f)
-                        }
+                            val bandVals = floatArrayOf(bassDb, vocalDb, trebleDb)
+                            for (i in EQ_NODE_X.indices) {
+                                val nx = EQ_NODE_X[i] * w
+                                val ny = midY - (bandVals[i].coerceIn(-12f, 12f) / 12f) * span
+                                val dragging = activeDragBand == i
+                                val r = if (dragging) 8.dp.toPx() else 6.dp.toPx()
 
-                        val steps = 64
-                        val strokePath = Path()
-                        val fillPath = Path()
-                        for (i in 0..steps) {
-                            val t = i.toFloat() / steps
-                            val x = t * w
-                            val y = midY - (evalDb(t) / 15f) * (h * 0.42f)
-                            if (i == 0) {
-                                strokePath.moveTo(x, y)
-                                fillPath.moveTo(x, midY)
-                                fillPath.lineTo(x, y)
-                            } else {
-                                strokePath.lineTo(x, y)
-                                fillPath.lineTo(x, y)
+                                // Vertical stem from 0 dB centerline to handle
+                                drawLine(
+                                    color = tokens.accent.copy(alpha = if (dragging) 0.70f else 0.35f),
+                                    start = Offset(nx, midY),
+                                    end = Offset(nx, ny),
+                                    strokeWidth = 1.5.dp.toPx()
+                                )
+                                drawCircle(
+                                    color = tokens.accentGlow,
+                                    radius = r + 4.dp.toPx(),
+                                    center = Offset(nx, ny)
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = r,
+                                    center = Offset(nx, ny)
+                                )
+                                drawCircle(
+                                    color = tokens.accent,
+                                    radius = r,
+                                    center = Offset(nx, ny),
+                                    style = Stroke(width = 2.dp.toPx())
+                                )
                             }
                         }
-                        fillPath.lineTo(w, midY)
-                        fillPath.close()
 
-                        drawPath(
-                            path = fillPath,
-                            color = tokens.accent.copy(alpha = 0.16f)
-                        )
-                        drawPath(
-                            path = strokePath,
-                            color = tokens.accent,
-                            style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
-                        )
+                        // Floating dB readout pill above the actively dragged node
+                        if (activeDragBand in 0..2 && canvasWidthPx > 0 && canvasHeightPx > 0) {
+                            val bandDb = when (activeDragBand) {
+                                0 -> bassDb
+                                1 -> vocalDb
+                                else -> trebleDb
+                            }
+                            val pillW = with(density) { 86.dp.toPx() }
+                            val pillH = with(density) { 26.dp.toPx() }
+                            val nodeX = EQ_NODE_X[activeDragBand] * canvasWidthPx
+                            val midY = canvasHeightPx / 2f
+                            val span = canvasHeightPx * 0.40f
+                            val nodeY = midY - (bandDb.coerceIn(-12f, 12f) / 12f) * span
+                            val offsetX = (nodeX - pillW / 2f).coerceIn(4f, (canvasWidthPx - pillW - 4f).coerceAtLeast(4f))
+                            val preferredY = nodeY - pillH - with(density) { 14.dp.toPx() }
+                            val offsetY = if (preferredY >= 4f) preferredY else (nodeY + with(density) { 14.dp.toPx() }).coerceAtMost((canvasHeightPx - pillH - 4f).coerceAtLeast(4f))
 
-                        // Draw the 3 draggable band handles directly on the composite curve
-                        for (i in EQ_NODE_X.indices) {
-                            val nx = EQ_NODE_X[i] * w
-                            val ny = midY - (evalDb(EQ_NODE_X[i]) / 15f) * (h * 0.42f)
-                            val dragging = activeDragBand == i
-                            val r = if (dragging) 8.dp.toPx() else 6.dp.toPx()
-                            drawCircle(
-                                color = tokens.accentGlow,
-                                radius = r + 4.dp.toPx(),
-                                center = Offset(nx, ny)
-                            )
-                            drawCircle(
-                                color = Color.White,
-                                radius = r,
-                                center = Offset(nx, ny)
-                            )
-                            drawCircle(
-                                color = tokens.accent,
-                                radius = r,
-                                center = Offset(nx, ny),
-                                style = Stroke(width = 2.dp.toPx())
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = tokens.surface3,
+                                border = BorderStroke(1.dp, tokens.accent),
+                                modifier = Modifier.offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                            ) {
+                                Text(
+                                    text = "${EQ_NODE_LABELS[activeDragBand]} %+.1f dB".format(bandDb),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = tokens.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
                     }
                 }
 
-                // Sound Profile Presets + Reset All
+                // Sound Profile Presets + Reset All (48dp touch target)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,60 +419,74 @@ fun EqSheet(
                         fontWeight = FontWeight.SemiBold,
                         color = tokens.textSecondary
                     )
-                    Text(
-                        text = "Reset All",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.accent,
-                        modifier = Modifier.clickable {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onResetAll()
-                        }
-                    )
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onResetAll()
+                            }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Reset All",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.accent
+                        )
+                    }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    EQ_PRESETS.forEach { preset ->
-                        val selected = abs(preampGainDb - preset.preamp) < 0.05f &&
-                            abs(bassDb - preset.bass) < 0.05f &&
-                            abs(vocalDb - preset.vocal) < 0.05f &&
-                            abs(trebleDb - preset.treble) < 0.05f
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onApplyPreset(preset.preamp, preset.bass, preset.vocal, preset.treble)
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selected) tokens.accentSoft else tokens.surface2,
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
-                            )
+                // 2x2 Preset Grid so labels like "Vocal Clarity" never truncate on 360dp / 1.3x
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    EQ_PRESETS.chunked(2).forEach { rowPresets ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = preset.label,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                                    color = if (selected) tokens.accent else tokens.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            rowPresets.forEach { preset ->
+                                val selected = abs(preampGainDb - preset.preamp) < 0.05f &&
+                                    abs(bassDb - preset.bass) < 0.05f &&
+                                    abs(vocalDb - preset.vocal) < 0.05f &&
+                                    abs(trebleDb - preset.treble) < 0.05f
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onApplyPreset(preset.preamp, preset.bass, preset.vocal, preset.treble)
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) tokens.accentSoft else tokens.surface2,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) tokens.accent.copy(alpha = 0.5f) else tokens.borderHair
+                                    )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = preset.label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                            color = if (selected) tokens.accent else tokens.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Precision Sliders — each in its own FlagshipSubCard matching prototype
-                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
+                // All 4 Precision Bipolar Sliders grouped into 1 unified FlagshipSubCard with hairline dividers
+                FlagshipSubCard(contentPadding = 12.dp, contentSpacing = 4.dp) {
                     EqBandSliderRow(
                         label = "Studio Pre-Amp (True-Peak Limited)",
                         valueDb = preampGainDb,
@@ -377,8 +494,7 @@ fun EqSheet(
                         onValueChange = onPreampChanged,
                         onValueChangeFinished = onPreampFinished
                     )
-                }
-                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
+                    HorizontalDivider(color = tokens.borderHair)
                     EqBandSliderRow(
                         label = "Sub-Bass · 90 Hz",
                         valueDb = bassDb,
@@ -386,8 +502,7 @@ fun EqSheet(
                         onValueChange = onBassChanged,
                         onValueChangeFinished = onBandFinished
                     )
-                }
-                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
+                    HorizontalDivider(color = tokens.borderHair)
                     EqBandSliderRow(
                         label = "Vocal Presence · 2.5 kHz",
                         valueDb = vocalDb,
@@ -395,8 +510,7 @@ fun EqSheet(
                         onValueChange = onVocalChanged,
                         onValueChangeFinished = onBandFinished
                     )
-                }
-                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 2.dp) {
+                    HorizontalDivider(color = tokens.borderHair)
                     EqBandSliderRow(
                         label = "Treble Air · 10 kHz",
                         valueDb = trebleDb,
@@ -455,7 +569,7 @@ private fun EqBandSliderRow(
     onValueChangeFinished: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -464,25 +578,39 @@ private fun EqBandSliderRow(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = tokens.textPrimary
+                color = tokens.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             )
-            Text(
-                text = "%+.1f dB".format(valueDb),
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = if (abs(valueDb) >= 0.05f) tokens.accent else tokens.textSecondary,
-                modifier = Modifier.clickable {
-                    onValueChange(0f)
-                    onValueChangeFinished()
-                }
-            )
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        onValueChange(0f)
+                        onValueChangeFinished()
+                    }
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "%+.1f dB".format(valueDb),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (abs(valueDb) >= 0.05f) tokens.accent else tokens.textSecondary
+                )
+            }
         }
         StudioSlider(
             value = valueDb,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
-            valueRange = range
+            valueRange = range,
+            centerZero = true
         )
     }
 }
@@ -507,7 +635,7 @@ private fun CompactDspToggleCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -520,7 +648,7 @@ private fun CompactDspToggleCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(end = 6.dp)
+                    .padding(end = 4.dp)
             )
             StudioToggleSwitch(
                 checked = checked,

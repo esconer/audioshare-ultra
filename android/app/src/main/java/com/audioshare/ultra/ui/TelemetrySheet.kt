@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,6 +35,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +62,8 @@ fun TelemetrySheet(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     latencyHistoryFlow: StateFlow<List<Float>>,
     btDelayOverrideMs: Int,
+    isBtActive: Boolean,
+    activeOutputRoute: String,
     onBtOverrideChanged: (Int) -> Unit,
     onBtOverrideFinished: () -> Unit,
     onBtAuto: () -> Unit,
@@ -68,22 +72,7 @@ fun TelemetrySheet(
     onDismiss: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-    val history by latencyHistoryFlow.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    val estMs = t.estimatedLatencyTenthsMs / 10.0
-    val lookaheadMs = t.codecLookaheadTenthsMs / 10.0
-    val p95Ms = if (history.isNotEmpty()) {
-        val sorted = history.sorted()
-        sorted[((sorted.size - 1) * 95) / 100]
-    } else {
-        estMs.toFloat()
-    }
-    val activeBtMs = t.btMs.toInt().coerceIn(0, AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS)
-    val fillPct = if (t.targetFifoUs > 0L) {
-        ((t.bufferedUs.toDouble() / t.targetFifoUs) * 100.0).coerceIn(0.0, 100.0)
-    } else 0.0
 
     FlagshipModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -95,10 +84,11 @@ fun TelemetrySheet(
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
         ) {
+            // Static Header (never recomposes on 16 Hz telemetry ticks)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -107,34 +97,44 @@ fun TelemetrySheet(
                         text = "Telemetry & Lip-Sync",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "wire v3 (0xA5) · ASULCTR3 48B HMAC",
+                        text = "Live latency, jitter buffer & Bluetooth sync",
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = tokens.accent
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(tokens.surface2)
-                        .border(1.dp, tokens.borderHair, CircleShape)
                         .clickable { onDismiss() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = tokens.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.surface2)
+                            .border(1.dp, tokens.borderHair, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
 
-            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 8.dp))
+            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 4.dp))
 
             Column(
                 modifier = Modifier
@@ -142,165 +142,30 @@ fun TelemetrySheet(
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Live Latency & OWD Sparkline
-                FlagshipSubCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Live Latency & OWD Jitter",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.textSecondary
-                        )
-                        Text(
-                            text = "p95: ${"%.1f".format(p95Ms)} ms",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.accent
-                        )
-                    }
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(74.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(tokens.phoneBg.copy(alpha = 0.7f))
-                    ) {
-                        val pts = if (history.size >= 2) history else listOf(estMs.toFloat(), estMs.toFloat())
-                        val minVal = (pts.minOrNull() ?: 0f).coerceAtMost(10f)
-                        val maxVal = ((pts.maxOrNull() ?: 30f) + 5f).coerceAtLeast(minVal + 10f)
-                        val span = (maxVal - minVal).coerceAtLeast(1f)
+                // Leaf consumer 1: Latency Sparkline
+                LatencySparklineCard(
+                    telemetryFlow = telemetryFlow,
+                    latencyHistoryFlow = latencyHistoryFlow
+                )
 
-                        // Horizontal reference grid lines
-                        listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
-                            drawLine(
-                                color = Color.White.copy(alpha = 0.06f),
-                                start = Offset(0f, size.height * frac),
-                                end = Offset(size.width, size.height * frac),
-                                strokeWidth = 1.dp.toPx()
-                            )
-                        }
+                // Static chrome + small leaf BT readout so StudioSlider never recomposes at 16 Hz
+                BtCalibrationCard(
+                    telemetryFlow = telemetryFlow,
+                    btDelayOverrideMs = btDelayOverrideMs,
+                    isBtActive = isBtActive,
+                    activeOutputRoute = activeOutputRoute,
+                    onBtOverrideChanged = onBtOverrideChanged,
+                    onBtOverrideFinished = onBtOverrideFinished,
+                    onBtAuto = onBtAuto
+                )
 
-                        val linePath = Path()
-                        val fillPath = Path()
-                        val stepX = size.width / (pts.size - 1).coerceAtLeast(1)
-                        pts.forEachIndexed { idx, v ->
-                            val x = idx * stepX
-                            val norm = ((v - minVal) / span).coerceIn(0f, 1f)
-                            val y = size.height * (0.88f - norm * 0.76f)
-                            if (idx == 0) {
-                                linePath.moveTo(x, y)
-                                fillPath.moveTo(x, size.height)
-                                fillPath.lineTo(x, y)
-                            } else {
-                                linePath.lineTo(x, y)
-                                fillPath.lineTo(x, y)
-                            }
-                        }
-                        fillPath.lineTo(size.width, size.height)
-                        fillPath.close()
+                // Leaf consumer 2: Stage-by-stage breakdown
+                TelemetryBreakdownCard(telemetryFlow = telemetryFlow)
 
-                        drawPath(
-                            path = fillPath,
-                            brush = Brush.verticalGradient(
-                                listOf(tokens.accent.copy(alpha = 0.30f), Color.Transparent)
-                            )
-                        )
-                        drawPath(
-                            path = linePath,
-                            color = tokens.accent,
-                            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
-                        )
-                    }
-                }
+                // Leaf consumer 3: 4-Tile Hardware Counters
+                HardwareCountersRow(telemetryFlow = telemetryFlow)
 
-                // BT A2DP Lip-Sync Calibration Slider
-                FlagshipSubCard(contentSpacing = 4.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "BT A2DP Lip-Sync Calibration",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = if (btDelayOverrideMs == 0) {
-                                    "Auto (${activeBtMs} ms)"
-                                } else {
-                                    "${btDelayOverrideMs} ms"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = tokens.accent
-                            )
-                            if (btDelayOverrideMs > 0) {
-                                TextButton(onClick = onBtAuto) {
-                                    Text("Auto", fontSize = 11.sp)
-                                }
-                            }
-                        }
-                    }
-                    StudioSlider(
-                        value = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs).toFloat(),
-                        onValueChange = { raw ->
-                            val snapped = (raw / 5f).roundToInt() * 5
-                            onBtOverrideChanged(AudioEngineService.sanitizeBtDelayOverrideMs(snapped))
-                        },
-                        onValueChangeFinished = onBtOverrideFinished,
-                        valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat()
-                    )
-                }
-
-                // Stage-by-stage breakdown
-                FlagshipSubCard(contentSpacing = 6.dp) {
-                    TelemetryRow(
-                        "Packetization + Jitter",
-                        "${usToMsText(t.packetizationUs)} + ${usToMsText(t.jitterUs)} ms"
-                    )
-                    TelemetryRow(
-                        "Adaptive Cushion / Target FIFO",
-                        "${usToMsText(t.adaptiveUs)} / ${usToMsText(t.targetFifoUs)} ms"
-                    )
-                    TelemetryRow(
-                        "Buffered Now",
-                        "${usToMsText(t.bufferedUs)} ms (${"%.0f".format(fillPct)}%)"
-                    )
-                    TelemetryRow(
-                        "DAC Queue + Lookahead",
-                        "${t.dacMs} + ${"%.1f".format(lookaheadMs)} ms"
-                    )
-                    TelemetryRow(
-                        "FEC Healed / WSOLA PLC",
-                        "${t.fecHealed} / ${t.wsolaPlc}",
-                        valueColor = tokens.accent
-                    )
-                    TelemetryRow(
-                        "ASRC Drift / Group Sync",
-                        "${if (t.clockDriftPpm >= 0) "+" else ""}${t.clockDriftPpm} ppm · +${usToMsText(t.groupSyncUs)} ms"
-                    )
-                }
-
-                // 4-Tile Hardware Counter Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CompactKpiTile("RX Pkts", "${t.rxPackets}", Modifier.weight(1f))
-                    CompactKpiTile("Lossless", "${t.losslessFrames}", Modifier.weight(1f))
-                    CompactKpiTile("Silence", "${t.hostSilenceSec} s", Modifier.weight(1f))
-                    CompactKpiTile("Auth Err", "${t.authErrors}", Modifier.weight(1f))
-                }
-
-                // Export Trace (.csv) + Copy / Share Diag — prototype primary + secondary surfaces
+                // Static Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -309,7 +174,7 @@ fun TelemetrySheet(
                         onClick = onExportTraceCsv,
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp),
+                            .heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -326,7 +191,7 @@ fun TelemetrySheet(
                         onClick = onCopyDiagnostics,
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp),
+                            .heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -346,6 +211,290 @@ fun TelemetrySheet(
 }
 
 @Composable
+private fun LatencySparklineCard(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    latencyHistoryFlow: StateFlow<List<Float>>
+) {
+    val tokens = LocalStudioTokens.current
+    val t by telemetryFlow.collectAsState()
+    val history by latencyHistoryFlow.collectAsState()
+    val estMs = t.estimatedLatencyTenthsMs / 10.0
+
+    val p95Ms = remember(history, estMs) {
+        if (history.isNotEmpty()) {
+            val sorted = history.sorted()
+            sorted[((sorted.size - 1) * 95) / 100]
+        } else {
+            estMs.toFloat()
+        }
+    }
+    val rangeBounds = remember(history, estMs) {
+        val pts = if (history.size >= 2) history else listOf(estMs.toFloat(), estMs.toFloat())
+        val minVal = (pts.minOrNull() ?: 0f).coerceAtMost(10f)
+        val maxVal = ((pts.maxOrNull() ?: 30f) + 5f).coerceAtLeast(minVal + 10f)
+        Triple(pts, minVal, maxVal)
+    }
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
+
+    FlagshipSubCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Live Latency & OWD Jitter",
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "p95: ${"%.1f".format(p95Ms)} ms",
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = tokens.accent
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(78.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(tokens.phoneBg.copy(alpha = 0.7f))
+        ) {
+            val (pts, minVal, maxVal) = rangeBounds
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val span = (maxVal - minVal).coerceAtLeast(1f)
+
+                listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.06f),
+                        start = Offset(0f, size.height * frac),
+                        end = Offset(size.width, size.height * frac),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+
+                linePath.reset()
+                fillPath.reset()
+                val stepX = size.width / (pts.size - 1).coerceAtLeast(1)
+                var lastX = 0f
+                var lastY = size.height * 0.5f
+                pts.forEachIndexed { idx, v ->
+                    val x = idx * stepX
+                    val norm = ((v - minVal) / span).coerceIn(0f, 1f)
+                    val y = size.height * (0.88f - norm * 0.76f)
+                    if (idx == 0) {
+                        linePath.moveTo(x, y)
+                        fillPath.moveTo(x, size.height)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        linePath.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                    lastX = x
+                    lastY = y
+                }
+                fillPath.lineTo(size.width, size.height)
+                fillPath.close()
+
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        listOf(tokens.accent.copy(alpha = 0.30f), Color.Transparent)
+                    )
+                )
+                drawPath(
+                    path = linePath,
+                    color = tokens.accent,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                )
+                // Live endpoint dot
+                drawCircle(
+                    color = tokens.accentGlow,
+                    radius = 6.dp.toPx(),
+                    center = Offset(lastX, lastY)
+                )
+                drawCircle(
+                    color = tokens.accent,
+                    radius = 3.dp.toPx(),
+                    center = Offset(lastX, lastY)
+                )
+            }
+            // Y-axis min/max ms scale labels
+            Text(
+                text = "${maxVal.roundToInt()} ms",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFeatureSettings = "tnum"
+                ),
+                fontFamily = FontFamily.Monospace,
+                color = tokens.textMuted,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            )
+            Text(
+                text = "${minVal.roundToInt()} ms",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFeatureSettings = "tnum"
+                ),
+                fontFamily = FontFamily.Monospace,
+                color = tokens.textMuted,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BtCalibrationCard(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    btDelayOverrideMs: Int,
+    isBtActive: Boolean,
+    activeOutputRoute: String,
+    onBtOverrideChanged: (Int) -> Unit,
+    onBtOverrideFinished: () -> Unit,
+    onBtAuto: () -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    FlagshipSubCard(contentSpacing = 4.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "BT A2DP Lip-Sync",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BtCalibrationValueLabel(
+                    telemetryFlow = telemetryFlow,
+                    btDelayOverrideMs = btDelayOverrideMs,
+                    isBtActive = isBtActive,
+                    activeOutputRoute = activeOutputRoute
+                )
+                if (btDelayOverrideMs > 0) {
+                    TextButton(onClick = onBtAuto) {
+                        Text("Auto", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+        StudioSlider(
+            value = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs).toFloat(),
+            onValueChange = { raw ->
+                val snapped = (raw / 5f).roundToInt() * 5
+                onBtOverrideChanged(AudioEngineService.sanitizeBtDelayOverrideMs(snapped))
+            },
+            onValueChangeFinished = onBtOverrideFinished,
+            valueRange = 0f..AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS.toFloat()
+        )
+        Text(
+            text = if (isBtActive) {
+                "Compensates physical Bluetooth codec latency (not Wi-Fi lag). Increase if audio lags behind video."
+            } else {
+                "Saved for Bluetooth · inactive while outputting to $activeOutputRoute."
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.textMuted
+        )
+    }
+}
+
+@Composable
+private fun BtCalibrationValueLabel(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    btDelayOverrideMs: Int,
+    isBtActive: Boolean,
+    activeOutputRoute: String
+) {
+    val tokens = LocalStudioTokens.current
+    val t by telemetryFlow.collectAsState()
+    val activeBtMs = t.btMs.toInt().coerceIn(0, AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS)
+    val label = when {
+        !isBtActive && btDelayOverrideMs > 0 -> "Saved (${btDelayOverrideMs} ms · $activeOutputRoute)"
+        !isBtActive -> "Inactive ($activeOutputRoute)"
+        btDelayOverrideMs == 0 -> "Auto (${activeBtMs} ms)"
+        else -> "${btDelayOverrideMs} ms"
+    }
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        color = if (isBtActive) tokens.accent else tokens.textSecondary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun TelemetryBreakdownCard(telemetryFlow: StateFlow<TelemetrySnapshot>) {
+    val tokens = LocalStudioTokens.current
+    val t by telemetryFlow.collectAsState()
+    val lookaheadMs = t.codecLookaheadTenthsMs / 10.0
+    val fillPct = if (t.targetFifoUs > 0L) {
+        ((t.bufferedUs.toDouble() / t.targetFifoUs) * 100.0).coerceIn(0.0, 100.0)
+    } else 0.0
+
+    FlagshipSubCard(contentSpacing = 6.dp) {
+        TelemetryRow(
+            "Packetization + Jitter",
+            "${usToMsText(t.packetizationUs)} + ${usToMsText(t.jitterUs)} ms"
+        )
+        TelemetryRow(
+            "Adaptive Cushion / Target FIFO",
+            "${usToMsText(t.adaptiveUs)} / ${usToMsText(t.targetFifoUs)} ms"
+        )
+        TelemetryRow(
+            "Buffered Now",
+            "${usToMsText(t.bufferedUs)} ms (${"%.0f".format(fillPct)}%)"
+        )
+        TelemetryRow(
+            "DAC Queue + Lookahead",
+            "${t.dacMs} + ${"%.1f".format(lookaheadMs)} ms"
+        )
+        TelemetryRow(
+            "FEC Healed / WSOLA PLC",
+            "${t.fecHealed} / ${t.wsolaPlc}",
+            valueColor = tokens.accent
+        )
+        TelemetryRow(
+            "ASRC Drift / Group Sync",
+            "${if (t.clockDriftPpm >= 0) "+" else ""}${t.clockDriftPpm} ppm · +${usToMsText(t.groupSyncUs)} ms"
+        )
+    }
+}
+
+@Composable
+private fun HardwareCountersRow(telemetryFlow: StateFlow<TelemetrySnapshot>) {
+    val t by telemetryFlow.collectAsState()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        CompactKpiTile("RX Pkts", "${t.rxPackets}", Modifier.weight(1f))
+        CompactKpiTile("Lossless", "${t.losslessFrames}", Modifier.weight(1f))
+        CompactKpiTile("Silence", "${t.hostSilenceSec} s", Modifier.weight(1f))
+        CompactKpiTile("Auth Err", "${t.authErrors}", Modifier.weight(1f))
+    }
+}
+
+@Composable
 private fun TelemetryRow(
     label: String,
     value: String,
@@ -360,14 +509,21 @@ private fun TelemetryRow(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary
+            color = tokens.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
-            color = valueColor ?: tokens.textPrimary
+            color = valueColor ?: tokens.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -388,15 +544,20 @@ private fun CompactKpiTile(label: String, value: String, modifier: Modifier = Mo
                 text = label,
                 fontSize = 10.sp,
                 color = tokens.textMuted,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
                 color = tokens.textPrimary,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

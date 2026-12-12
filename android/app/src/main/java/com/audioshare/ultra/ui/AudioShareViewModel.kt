@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.service.SnapshotExportResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -142,6 +143,7 @@ data class TelemetrySnapshot(
     }
 }
 
+@Immutable
 data class AudioShareUiState(
     val selectedTab: Int = 0, // 0 = Listen, 1 = Broadcast (in Live Stage)
     val hostAddress: String = "192.168.42.129:65530",
@@ -342,8 +344,14 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun triggerPingChime(): Boolean = AudioEngineService.triggerPingChime()
 
     /** Exports a 30s rolling audio snapshot WAV to Music/AudioShareUltra (MediaStore on Q+). */
-    fun exportSnapshotWav(context: Context): String? =
+    fun exportSnapshotWav(context: Context): SnapshotExportResult =
         AudioEngineService.exportSnapshotWav(context)
+
+    fun updateDiscoveredHosts(hosts: List<DiscoveredHostItem>) {
+        if (_uiState.value.discoveredHosts != hosts) {
+            _uiState.update { it.copy(discoveredHosts = hosts) }
+        }
+    }
 
     /**
      * JNI CSV rows are `name|addr|USB|enc` — the 4th field is the beacon's

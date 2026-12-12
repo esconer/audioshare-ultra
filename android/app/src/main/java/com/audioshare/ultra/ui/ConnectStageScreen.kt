@@ -10,7 +10,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +21,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,8 +42,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,6 +76,9 @@ fun ConnectStageScreen(
     isBatteryUnrestricted: Boolean,
     hasLocalNetworkPerm: Boolean,
     localNetworkPermDenied: Boolean,
+    awaitingConnectResult: Boolean = false,
+    connectingHostAddr: String? = null,
+    onCancelConnect: () -> Unit = {},
     onRequestLocalNetworkPerm: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
@@ -113,7 +116,7 @@ fun ConnectStageScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "AUDIOSHARE ULTRA",
                         fontSize = 11.sp,
@@ -125,22 +128,76 @@ fun ConnectStageScreen(
                         text = "Studio Radar",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.ExtraBold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .flagshipSurface(shape = CircleShape, elevation = 4.dp)
+                        .size(48.dp)
+                        .clip(CircleShape)
                         .clickable { onOpenProSettings() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = "Pro Settings",
-                        tint = tokens.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .flagshipSurface(shape = CircleShape, elevation = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Pro Settings",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            // Inline Connecting... state banner with Cancel
+            if (awaitingConnectResult) {
+                FlagshipCard(
+                    borderColor = tokens.accent.copy(alpha = 0.55f),
+                    contentPadding = 12.dp
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                color = tokens.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Connecting to Host...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.textPrimary
+                                )
+                                Text(
+                                    text = connectingHostAddr ?: lastHostAddress,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = tokens.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        TextButton(onClick = onCancelConnect) {
+                            Text("Cancel", color = tokens.dangerText, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
 
@@ -200,7 +257,6 @@ fun ConnectStageScreen(
             )
 
             if (isTablet) {
-                // Tablet / Foldable 2-Column Adaptive Layout
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -214,8 +270,9 @@ fun ConnectStageScreen(
                             discoveredHosts = discoveredHosts,
                             savedWolHosts = savedWolHosts,
                             lastHostAddress = lastHostAddress,
+                            awaitingConnectResult = awaitingConnectResult,
+                            connectingHostAddr = connectingHostAddr,
                             onConnectDiscovered = onConnectDiscovered,
-                            onConnectUsbDirect = onConnectUsbDirect,
                             onConnectLastHost = onConnectLastHost,
                             onWakeWolHost = onWakeWolHost,
                             onRemoveWolHost = onRemoveWolHost,
@@ -226,30 +283,32 @@ fun ConnectStageScreen(
                         modifier = Modifier.weight(0.85f),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        QuickPartyCard(onClick = onQuickParty)
+                        SendFromPhoneCard(onClick = onQuickParty)
                         ConnectActionButtonsRow(
+                            onConnectUsbDirect = onConnectUsbDirect,
                             onScanQr = onScanQr,
                             onOpenManualPin = onOpenManualPin
                         )
                     }
                 }
             } else {
-                // Phone Single-Column Layout
                 HostsAndWolSection(
                     discoveredHosts = discoveredHosts,
                     savedWolHosts = savedWolHosts,
                     lastHostAddress = lastHostAddress,
+                    awaitingConnectResult = awaitingConnectResult,
+                    connectingHostAddr = connectingHostAddr,
                     onConnectDiscovered = onConnectDiscovered,
-                    onConnectUsbDirect = onConnectUsbDirect,
                     onConnectLastHost = onConnectLastHost,
                     onWakeWolHost = onWakeWolHost,
                     onRemoveWolHost = onRemoveWolHost,
                     onAddWolClick = { showAddWolDialog = true }
                 )
 
-                QuickPartyCard(onClick = onQuickParty)
+                SendFromPhoneCard(onClick = onQuickParty)
 
                 ConnectActionButtonsRow(
+                    onConnectUsbDirect = onConnectUsbDirect,
                     onScanQr = onScanQr,
                     onOpenManualPin = onOpenManualPin
                 )
@@ -280,7 +339,7 @@ private fun RadarStatusBanner(
 ) {
     val tokens = LocalStudioTokens.current
     val pulseTransition = rememberInfiniteTransition(label = "radarPulse")
-    val pulseProgress by pulseTransition.animateFloat(
+    val pulseProgressState = pulseTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -302,6 +361,7 @@ private fun RadarStatusBanner(
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     if (size.minDimension <= 0f) return@Canvas
+                    val pulseProgress = pulseProgressState.value
                     val maxR = size.minDimension / 2f
                     val r = (maxR * (0.48f + 0.52f * pulseProgress)).coerceAtLeast(0.5f)
                     drawCircle(
@@ -331,13 +391,15 @@ private fun RadarStatusBanner(
                     text = "Local Network & USB Ready",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = tokens.textPrimary
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = if (hostCount > 0) {
-                        "$hostCount wire v3 host(s) · Wi-Fi & USB ADB"
+                        "$hostCount host(s) online · Wi-Fi & USB"
                     } else {
-                        "Scanning LAN & USB for wire v3 hosts..."
+                        "Scanning LAN & USB for hosts..."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.textSecondary,
@@ -346,24 +408,28 @@ private fun RadarStatusBanner(
                 )
             }
 
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (isBatteryUnrestricted) tokens.accentSoft else tokens.warnSoft,
-                border = BorderStroke(
-                    1.dp,
-                    if (isBatteryUnrestricted) tokens.accent.copy(alpha = 0.35f) else tokens.warn.copy(alpha = 0.45f)
-                ),
-                modifier = Modifier.clickable {
-                    onRequestBatteryExemption()
-                }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clickable { onRequestBatteryExemption() },
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = if (isBatteryUnrestricted) "Battery OK" else "Fix Battery",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isBatteryUnrestricted) tokens.accent else tokens.warn,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isBatteryUnrestricted) tokens.accentSoft else tokens.warnSoft,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isBatteryUnrestricted) tokens.accent.copy(alpha = 0.35f) else tokens.warn.copy(alpha = 0.45f)
+                    )
+                ) {
+                    Text(
+                        text = if (isBatteryUnrestricted) "Battery OK" else "Fix Battery",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isBatteryUnrestricted) tokens.accent else tokens.warn,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
     }
@@ -374,14 +440,16 @@ private fun HostsAndWolSection(
     discoveredHosts: List<DiscoveredHostItem>,
     savedWolHosts: List<WolHostEntry>,
     lastHostAddress: String,
+    awaitingConnectResult: Boolean,
+    connectingHostAddr: String?,
     onConnectDiscovered: (DiscoveredHostItem) -> Unit,
-    onConnectUsbDirect: () -> Unit,
     onConnectLastHost: () -> Unit,
     onWakeWolHost: (WolHostEntry) -> Unit,
     onRemoveWolHost: (mac: String) -> Unit,
     onAddWolClick: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
+    val hasRealSavedHost = lastHostAddress.isNotBlank() && lastHostAddress != "192.168.42.129:65530"
 
     Row(
         modifier = Modifier
@@ -392,24 +460,32 @@ private fun HostsAndWolSection(
     ) {
         Text(
             text = "ONLINE & SLEEPING PCS",
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.4.sp,
             color = tokens.textMuted
         )
-        Text(
-            text = "+ Add WoL PC",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = tokens.accent,
-            modifier = Modifier.clickable { onAddWolClick() }
-        )
+        Box(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onAddWolClick() }
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "+ Add WoL PC",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.accent
+            )
+        }
     }
 
     if (discoveredHosts.isNotEmpty()) {
         discoveredHosts.forEach { host ->
+            val isConnectingThis = awaitingConnectResult && connectingHostAddr == host.addr
             FlagshipCard(
-                modifier = Modifier.clickable { onConnectDiscovered(host) },
                 contentPadding = 14.dp,
                 contentSpacing = 12.dp
             ) {
@@ -448,7 +524,8 @@ private fun HostsAndWolSection(
                                     fontWeight = FontWeight.Bold,
                                     color = tokens.textPrimary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 if (host.encrypted) {
                                     Icon(
@@ -460,7 +537,7 @@ private fun HostsAndWolSection(
                                 }
                             }
                             Text(
-                                text = "${host.addr} · wire v3",
+                                text = host.addr,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = tokens.textSecondary,
@@ -470,14 +547,16 @@ private fun HostsAndWolSection(
                         }
                     }
 
+                    Spacer(Modifier.width(8.dp))
+
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = tokens.accentSoft,
                         border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.32f))
                     ) {
                         Text(
-                            text = if (host.isUsb) "USB Direct · 2.5ms" else "Wi-Fi · LAN",
-                            fontSize = 10.sp,
+                            text = if (host.isUsb) "USB · 2.5ms" else "Wi-Fi",
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                             color = tokens.accent,
@@ -488,16 +567,31 @@ private fun HostsAndWolSection(
 
                 FlagshipPrimaryButton(
                     onClick = { onConnectDiscovered(host) },
+                    enabled = !awaitingConnectResult,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp),
+                        .heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                 ) {
-                    Text(
-                        text = "1-Tap Stream Audio",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    if (isConnectingThis) {
+                        CircularProgressIndicator(
+                            color = tokens.onAccent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Connecting...",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    } else {
+                        Text(
+                            text = "1-Tap Stream Audio",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
             }
         }
@@ -510,36 +604,23 @@ private fun HostsAndWolSection(
                 color = tokens.textPrimary
             )
             Text(
-                text = "Open AudioShare Ultra on your PC on the same Wi-Fi, or connect directly over USB ADB.",
+                text = "Open AudioShare Ultra on your PC on the same Wi-Fi, or tap USB Direct below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = tokens.textSecondary
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FlagshipPrimaryButton(
-                    onClick = onConnectUsbDirect,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("USB Direct", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                }
+            if (hasRealSavedHost) {
                 FlagshipSecondaryButton(
                     onClick = onConnectLastHost,
+                    enabled = !awaitingConnectResult,
                     modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Text(
-                        text = "Last: ${lastHostAddress.substringBefore(":")}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "Reconnect Last: ${lastHostAddress.substringBefore(":")}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -596,31 +677,37 @@ private fun HostsAndWolSection(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = tokens.accentSoft,
-                        border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f)),
-                        modifier = Modifier.clickable { onWakeWolHost(wolHost) }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable { onWakeWolHost(wolHost) },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "Wake & Stream",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.accent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = tokens.accentSoft,
+                            border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "Wake PC",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.accent,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = { onRemoveWolHost(wolHost.mac) },
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
                             contentDescription = "Remove sleeping PC",
                             tint = tokens.textMuted,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -630,7 +717,7 @@ private fun HostsAndWolSection(
 }
 
 @Composable
-private fun QuickPartyCard(onClick: () -> Unit) {
+private fun SendFromPhoneCard(onClick: () -> Unit) {
     val tokens = LocalStudioTokens.current
     FlagshipCard(
         modifier = Modifier.clickable { onClick() },
@@ -660,31 +747,36 @@ private fun QuickPartyCard(onClick: () -> Unit) {
                         modifier = Modifier.size(20.dp)
                     )
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Broadcast Without a PC",
+                        text = "Send From Phone",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.textPrimary
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Party Mode or Wireless Mic",
+                        text = "Wireless PC Mic · Phone Media to PC · Party Mode",
                         style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary
+                        color = tokens.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+            Spacer(Modifier.width(8.dp))
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = tokens.partySoft,
                 border = BorderStroke(1.dp, tokens.party.copy(alpha = 0.35f))
             ) {
                 Text(
-                    text = "Party",
-                    fontSize = 10.sp,
+                    text = "Send",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.partyText,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                 )
             }
         }
@@ -693,6 +785,7 @@ private fun QuickPartyCard(onClick: () -> Unit) {
 
 @Composable
 private fun ConnectActionButtonsRow(
+    onConnectUsbDirect: () -> Unit,
     onScanQr: () -> Unit,
     onOpenManualPin: () -> Unit
 ) {
@@ -705,9 +798,45 @@ private fun ConnectActionButtonsRow(
         Box(
             modifier = Modifier
                 .weight(1f)
+                .heightIn(min = 48.dp)
+                .flagshipSurface(
+                    shape = btnShape,
+                    borderColor = tokens.accent.copy(alpha = 0.35f),
+                    elevation = 4.dp
+                )
+                .clickable { onConnectUsbDirect() }
+                .padding(vertical = 10.dp, horizontal = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Usb,
+                    contentDescription = null,
+                    tint = tokens.accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "USB Direct",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
                 .flagshipSurface(shape = btnShape, elevation = 4.dp)
                 .clickable { onScanQr() }
-                .padding(vertical = 12.dp, horizontal = 10.dp),
+                .padding(vertical = 10.dp, horizontal = 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Row(
@@ -720,12 +849,14 @@ private fun ConnectActionButtonsRow(
                     tint = tokens.textSecondary,
                     modifier = Modifier.size(16.dp)
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "Scan PC QR",
-                    fontSize = 12.sp,
+                    text = "Scan QR",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    color = tokens.textSecondary
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -733,9 +864,10 @@ private fun ConnectActionButtonsRow(
         Box(
             modifier = Modifier
                 .weight(1f)
+                .heightIn(min = 48.dp)
                 .flagshipSurface(shape = btnShape, elevation = 4.dp)
                 .clickable { onOpenManualPin() }
-                .padding(vertical = 12.dp, horizontal = 10.dp),
+                .padding(vertical = 10.dp, horizontal = 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Row(
@@ -748,12 +880,14 @@ private fun ConnectActionButtonsRow(
                     tint = tokens.textSecondary,
                     modifier = Modifier.size(16.dp)
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "Manual IP / PIN",
-                    fontSize = 12.sp,
+                    text = "Manual IP",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    color = tokens.textSecondary
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -788,7 +922,13 @@ private fun AddWolHostDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
                     text = "Sends a 102-byte UDP magic packet to 255.255.255.255:9 to wake your PC.",
                     style = MaterialTheme.typography.bodySmall

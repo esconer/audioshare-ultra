@@ -2,6 +2,7 @@ package com.audioshare.ultra.ui
 
 import android.net.Uri
 import android.util.Size
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -16,21 +17,27 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -53,21 +60,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Composable
 fun QrScannerDialog(
     onDismiss: () -> Unit,
-    onScanned: (host: String, pin: String) -> Unit
+    onScanned: (host: String, pin: String) -> Unit,
+    onEnterManually: () -> Unit = onDismiss
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val handled = remember { AtomicBoolean(false) }
     val disposed = remember { AtomicBoolean(false) }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var boundPreview by remember { mutableStateOf<Preview?>(null) }
     var boundAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var unrecognizedHint by remember { mutableStateOf(false) }
     val executor = remember { Executors.newSingleThreadExecutor() }
 
     DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
+            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
             runCatching { boundAnalysis?.clearAnalyzer() }
             runCatching {
                 val preview = boundPreview
@@ -78,6 +90,7 @@ fun QrScannerDialog(
                     boundProvider?.unbindAll()
                 }
             }
+            boundCamera = null
             boundPreview = null
             boundAnalysis = null
             boundProvider = null
@@ -99,17 +112,60 @@ fun QrScannerDialog(
 
     Dialog(onDismissRequest = onDismiss) {
         FlagshipCard(contentPadding = 18.dp, contentSpacing = 12.dp) {
-            Text(
-                text = "Scan PC Pairing QR",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = tokens.textPrimary
-            )
-            Text(
-                text = "Point at the QR code in AudioShare Ultra on your PC.",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.textSecondary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Scan PC Pairing QR",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.textPrimary
+                    )
+                    Text(
+                        text = "Point at the QR code in AudioShare Ultra on your PC.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary
+                    )
+                }
+                val hasFlash = boundCamera?.cameraInfo?.hasFlashUnit() == true
+                if (cameraError == null && hasFlash) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                val next = !torchEnabled
+                                torchEnabled = next
+                                runCatching { boundCamera?.cameraControl?.enableTorch(next) }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (torchEnabled) tokens.accentSoft else tokens.surface2)
+                                .border(
+                                    1.dp,
+                                    if (torchEnabled) tokens.accent else tokens.borderHair,
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                contentDescription = if (torchEnabled) "Turn off flashlight" else "Turn on flashlight",
+                                tint = if (torchEnabled) tokens.accent else tokens.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -140,13 +196,16 @@ fun QrScannerDialog(
                             color = tokens.textSecondary,
                             textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "You can close this dialog and enter the host IP manually.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textMuted,
-                            textAlign = TextAlign.Center
-                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        FlagshipPrimaryButton(
+                            onClick = {
+                                onDismiss()
+                                onEnterManually()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Enter Manually", fontWeight = FontWeight.Bold)
+                        }
                     }
                 } else {
                     AndroidView(
@@ -179,7 +238,6 @@ fun QrScannerDialog(
                                         .build()
                                     boundPreview = preview
                                     boundAnalysis = analysis
-                                    // Reused across frames; the analyzer executor is single-threaded.
                                     var tightlyPacked = ByteArray(0)
                                     var rawPlane = ByteArray(0)
                                     analysis.setAnalyzer(executor) { proxy ->
@@ -190,10 +248,6 @@ fun QrScannerDialog(
                                             val w = proxy.width
                                             val h = proxy.height
                                             val rowStride = yPlane.rowStride
-                                            // CameraX may pad each scanline (rowStride > width) on
-                                            // Qualcomm/Samsung/MediaTek sensors. Strip padding into a
-                                            // tight width*height buffer so ZXing never skews a scanline.
-                                            // Scratch buffers are reused and only resized when needed.
                                             val tightLen = w * h
                                             if (tightlyPacked.size != tightLen) tightlyPacked = ByteArray(tightLen)
                                             val dst = tightlyPacked
@@ -234,6 +288,10 @@ fun QrScannerDialog(
                                                         }
                                                     }
                                                 }
+                                            } else {
+                                                ContextCompat.getMainExecutor(ctx).execute {
+                                                    if (!disposed.get()) unrecognizedHint = true
+                                                }
                                             }
                                         } catch (_: Exception) {
                                             // Frame without a decodable QR code; ignore.
@@ -243,7 +301,7 @@ fun QrScannerDialog(
                                         }
                                     }
                                     provider.unbindAll()
-                                    provider.bindToLifecycle(
+                                    boundCamera = provider.bindToLifecycle(
                                         lifecycleOwner,
                                         CameraSelector.DEFAULT_BACK_CAMERA,
                                         preview,
@@ -287,11 +345,36 @@ fun QrScannerDialog(
                     }
                 }
             }
-            FlagshipSecondaryButton(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth()
+
+            if (unrecognizedHint && cameraError == null) {
+                Text(
+                    text = "Not an AudioShare Ultra pairing QR — point at the PC app's QR code.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.warn,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Cancel", fontWeight = FontWeight.SemiBold)
+                FlagshipSecondaryButton(
+                    onClick = {
+                        onDismiss()
+                        onEnterManually()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Enter Manually", fontWeight = FontWeight.SemiBold)
+                }
+                FlagshipSecondaryButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(0.8f)
+                ) {
+                    Text("Cancel", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

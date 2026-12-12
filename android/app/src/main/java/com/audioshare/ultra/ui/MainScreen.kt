@@ -25,12 +25,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,15 +36,20 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,7 +65,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -78,12 +83,12 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.service.SnapshotExportResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.properties.ReadWriteProperty
-import kotlin.reflect.KProperty
+import kotlin.math.roundToInt
 
 private enum class ActiveSheet {
     NONE, SPATIAL, EQ, TELEMETRY, PRO, MANUAL_PIN
@@ -133,8 +138,7 @@ private fun buildAndroidDiagnosticsReport(context: Context): String? {
     return header + nativeDiag + crashTail
 }
 
-private fun detectActiveOutputRoute(context: Context, btMs: Long): String {
-    if (btMs > 0L) return "Bluetooth"
+private fun detectActiveOutputRoute(context: Context): String {
     val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "Speaker"
     val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return "Speaker"
     val hasBt = outputs.any { d ->
@@ -180,20 +184,6 @@ private fun MainScreenContent(
     val isRemotePlaying by AudioEngineService.isRemotePlayingFlow.collectAsState()
     val serviceLegacyV2Mismatch by AudioEngineService.hasLegacyV2MismatchFlow.collectAsState()
 
-    fun <T> vmField(
-        read: (AudioShareUiState) -> T,
-        write: (AudioShareUiState, T) -> AudioShareUiState
-    ): ReadWriteProperty<Any?, T> = object : ReadWriteProperty<Any?, T> {
-        override fun getValue(thisRef: Any?, property: KProperty<*>): T {
-            @Suppress("UNUSED_VARIABLE")
-            val trackedSnapshot = read(state)
-            return read(vm.uiState.value)
-        }
-        override fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
-            vm.update { write(it, value) }
-        }
-    }
-
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE) }
@@ -214,8 +204,6 @@ private fun MainScreenContent(
     var localNetworkPermDenied by remember { mutableStateOf(false) }
     var pendingLanConnect by remember { mutableStateOf<Triple<String, Boolean?, String>?>(null) }
     var pendingWolHost by remember { mutableStateOf<WolHostEntry?>(null) }
-    var pendingEncryptedHost by remember { mutableStateOf<DiscoveredHostItem?>(null) }
-    var promptPinInput by remember { mutableStateOf("") }
 
     var lastHandledAuthFailures by remember { mutableLongStateOf(0L) }
     var connectAttemptId by remember { mutableIntStateOf(0) }
@@ -229,36 +217,6 @@ private fun MainScreenContent(
             } else true
         )
     }
-
-    var hostAddress by vmField({ it.hostAddress }, { s, v -> s.copy(hostAddress = v) })
-    var pinCode by vmField({ it.pinCode }, { s, v -> s.copy(pinCode = v) })
-    var activeSpace by vmField({ it.selectedTab }, { s, v -> s.copy(selectedTab = v) })
-    var isConnected by vmField({ it.isConnected }, { s, v -> s.copy(isConnected = v) })
-    var showLiveStageOverride by vmField({ it.showLiveStageOverride }, { s, v -> s.copy(showLiveStageOverride = v) })
-    var preampGainDb by vmField({ it.preampGainDb }, { s, v -> s.copy(preampGainDb = v) })
-    var bassDb by vmField({ it.bassDb }, { s, v -> s.copy(bassDb = v) })
-    var vocalDb by vmField({ it.vocalDb }, { s, v -> s.copy(vocalDb = v) })
-    var trebleDb by vmField({ it.trebleDb }, { s, v -> s.copy(trebleDb = v) })
-    var nightMode by vmField({ it.nightMode }, { s, v -> s.copy(nightMode = v) })
-    var crossfeed by vmField({ it.crossfeed }, { s, v -> s.copy(crossfeed = v) })
-    var gamingLock by vmField({ it.gamingLock }, { s, v -> s.copy(gamingLock = v) })
-    var dolbyEffects by vmField({ it.dolbyEffects }, { s, v -> s.copy(dolbyEffects = v) })
-    var latencyDebug by vmField({ it.latencyDebug }, { s, v -> s.copy(latencyDebug = v) })
-    var channelRole by vmField({ it.channelRole }, { s, v -> s.copy(channelRole = v) })
-    var qualityMode by vmField({ it.qualityMode }, { s, v -> s.copy(qualityMode = v) })
-    var compressedBitrateKbps by vmField({ it.compressedBitrateKbps }, { s, v -> s.copy(compressedBitrateKbps = v) })
-    var btDelayOverrideMs by vmField({ it.btDelayOverrideMs }, { s, v -> s.copy(btDelayOverrideMs = v) })
-    var sharePhoneMic by vmField({ it.sharePhoneMic }, { s, v -> s.copy(sharePhoneMic = v) })
-    var castPhoneInternalAudio by vmField({ it.castPhoneInternalAudio }, { s, v -> s.copy(castPhoneInternalAudio = v) })
-    var forwardPartyToPc by vmField({ it.forwardPartyToPc }, { s, v -> s.copy(forwardPartyToPc = v) })
-    var muteHostSpeakerInParty by vmField({ it.muteHostSpeakerInParty }, { s, v -> s.copy(muteHostSpeakerInParty = v) })
-    var partyCodecProfile by vmField({ it.partyCodecProfile }, { s, v -> s.copy(partyCodecProfile = v) })
-    var partyBitrateKbps by vmField({ it.partyBitrateKbps }, { s, v -> s.copy(partyBitrateKbps = v) })
-    var partyCapturePackages by vmField({ it.partyCapturePackages }, { s, v -> s.copy(partyCapturePackages = v) })
-    var sleepTimerMinutes by vmField({ it.sleepRemainingMins }, { s, v -> s.copy(sleepRemainingMins = v) })
-    var pendingInternalAudioCast by vmField({ it.pendingInternalAudioCast }, { s, v -> s.copy(pendingInternalAudioCast = v) })
-    var partySilenceWarning by vmField({ it.partySilenceWarning }, { s, v -> s.copy(partySilenceWarning = v) })
-    var discoveredHosts by vmField({ it.discoveredHosts }, { s, v -> s.copy(discoveredHosts = v) })
 
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -283,29 +241,31 @@ private fun MainScreenContent(
     }
 
     fun applyDspLive(updatePreamp: Boolean = false) {
+        val snap = vm.uiState.value
         if (updatePreamp || !AudioEngineService.isLocallyMutedState) {
-            AudioEngineService.nativeSetGainDb(preampGainDb)
+            AudioEngineService.nativeSetGainDb(snap.preampGainDb)
         }
         AudioEngineService.nativeConfigureDsp(
-            bassDb, vocalDb, trebleDb, channelRole,
-            crossfeed, nightMode, gamingLock, dolbyEffects
+            snap.bassDb, snap.vocalDb, snap.trebleDb, snap.channelRole,
+            snap.crossfeed, snap.nightMode, snap.gamingLock, snap.dolbyEffects
         )
     }
 
     fun syncAndSaveDsp(updatePreamp: Boolean = false) {
+        val snap = vm.uiState.value
         prefs.edit()
-            .putFloat("gain_db", preampGainDb)
-            .putFloat("bass_db", bassDb)
-            .putFloat("vocal_db", vocalDb)
-            .putFloat("treble_db", trebleDb)
-            .putBoolean("night_mode", nightMode)
-            .putBoolean("crossfeed", crossfeed)
-            .putBoolean("gaming_lock", gamingLock)
-            .putBoolean("dolby_fx", dolbyEffects)
-            .putInt("channel_role", channelRole)
+            .putFloat("gain_db", snap.preampGainDb)
+            .putFloat("bass_db", snap.bassDb)
+            .putFloat("vocal_db", snap.vocalDb)
+            .putFloat("treble_db", snap.trebleDb)
+            .putBoolean("night_mode", snap.nightMode)
+            .putBoolean("crossfeed", snap.crossfeed)
+            .putBoolean("gaming_lock", snap.gamingLock)
+            .putBoolean("dolby_fx", snap.dolbyEffects)
+            .putInt("channel_role", snap.channelRole)
             .apply()
         applyDspLive(updatePreamp = updatePreamp)
-        if (updatePreamp && isConnected && AudioEngineService.isLocallyMutedState) {
+        if (updatePreamp && snap.isConnected && AudioEngineService.isLocallyMutedState) {
             sendServiceAction(
                 context,
                 Intent(context, AudioEngineService::class.java).apply {
@@ -316,13 +276,13 @@ private fun MainScreenContent(
     }
 
     fun setDolbyEffects(enabled: Boolean) {
-        dolbyEffects = enabled
+        vm.update { it.copy(dolbyEffects = enabled) }
         prefs.edit().putBoolean("dolby_fx", enabled).apply()
-        if (isConnected) {
+        if (vm.uiState.value.isConnected) {
             sendServiceAction(
                 context,
                 Intent(context, AudioEngineService::class.java).apply {
-                    action = "ACTION_SET_DOLBY"
+                    action = AudioEngineService.ACTION_SET_DOLBY
                     putExtra("DOLBY_ENABLED", enabled)
                 }
             )
@@ -330,46 +290,74 @@ private fun MainScreenContent(
     }
 
     fun toggleRemotePlayPause() {
-        if (isConnected) {
-            sendServiceAction(
-                context,
-                Intent(context, AudioEngineService::class.java).apply {
-                    action = AudioEngineService.ACTION_REMOTE_PLAY_PAUSE
-                }
-            )
-        } else {
-            AudioEngineService.nativeSendMediaCommand(10)
-        }
+        if (!vm.uiState.value.isConnected) return
+        sendServiceAction(
+            context,
+            Intent(context, AudioEngineService::class.java).apply {
+                action = AudioEngineService.ACTION_REMOTE_PLAY_PAUSE
+            }
+        )
     }
 
     fun selectHostQualityMode(mode: Int, mediaCmd: Int) {
-        if (!isConnected) {
+        if (!vm.uiState.value.isConnected) {
             scope.launch { snackbarHostState.showSnackbar("Connect to a host to control host mode") }
             return
         }
-        qualityMode = mode
+        vm.update { it.copy(qualityMode = mode) }
         prefs.edit().putInt("quality_mode", mode).apply()
         AudioEngineService.nativeSendMediaCommand(mediaCmd)
     }
 
+    fun applyBtOverrideLive(rawMs: Int) {
+        val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(rawMs)
+        vm.update { it.copy(btDelayOverrideMs = sanitized) }
+        // Only push BT delay directly into native engine when Bluetooth is genuinely active
+        if (vm.uiState.value.btEarbudsDetected && sanitized > AudioEngineService.BT_DELAY_OVERRIDE_AUTO_MS) {
+            AudioEngineService.nativeReportBluetoothDelayMs(sanitized)
+        }
+    }
+
+    fun commitBtOverride() {
+        val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(vm.uiState.value.btDelayOverrideMs)
+        vm.update { it.copy(btDelayOverrideMs = sanitized) }
+        prefs.edit().putInt("bt_delay_override_ms", sanitized).apply()
+        sendServiceAction(
+            context,
+            Intent(context, AudioEngineService::class.java).apply {
+                action = AudioEngineService.ACTION_SET_BT_OFFSET
+            }
+        )
+    }
+
+    fun resetBtOverrideAuto() {
+        vm.update { it.copy(btDelayOverrideMs = 0) }
+        prefs.edit().putInt("bt_delay_override_ms", 0).apply()
+        sendServiceAction(
+            context,
+            Intent(context, AudioEngineService::class.java).apply {
+                action = AudioEngineService.ACTION_SET_BT_OFFSET
+            }
+        )
+    }
+
     fun launchConnectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
         val cleanPin = pin.trim()
-        hostAddress = addr
-        pinCode = cleanPin
+        val snapBefore = vm.uiState.value
+        vm.update { it.copy(hostAddress = addr, pinCode = cleanPin, selectedTab = 0) }
         awaitingConnectResult = true
         connectAttemptId += 1
         lastHandledAuthFailures = 0L
         manualAuthError = null
         protocolMismatchDismissed = false
         AudioEngineService.resetProtocolMismatchState()
-        activeSpace = 0
         vm.resetTelemetry()
         prefs.edit().putString("last_host_addr", addr).apply()
         HostPinStore.savePin(prefs, addr, cleanPin)
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", addr)
             if (isUsb != null) putExtra("IS_USB", isUsb)
-            putExtra("GAIN_DB", preampGainDb)
+            putExtra("GAIN_DB", snapBefore.preampGainDb)
             putExtra("PIN", cleanPin)
         }
         runCatching {
@@ -387,7 +375,7 @@ private fun MainScreenContent(
             }
             return
         }
-        if (sharePhoneMic && !castPhoneInternalAudio) {
+        if (snapBefore.sharePhoneMic && !snapBefore.castPhoneInternalAudio) {
             val micIntent = Intent(context, AudioEngineService::class.java).apply {
                 action = AudioEngineService.ACTION_START_PHONE_MIC
                 putExtra("HOST_ADDR", addr)
@@ -400,7 +388,7 @@ private fun MainScreenContent(
                     context.startService(micIntent)
                 }
             }.onFailure { err ->
-                sharePhoneMic = false
+                vm.update { it.copy(sharePhoneMic = false) }
                 scope.launch {
                     snackbarHostState.showSnackbar(
                         "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
@@ -416,7 +404,7 @@ private fun MainScreenContent(
             if (res.isSuccess) {
                 snackbarHostState.showSnackbar("Sent Wake-on-LAN magic packet to ${wolHost.name} (${wolHost.mac})")
                 if (wolHost.lastIp.isNotBlank()) {
-                    hostAddress = wolHost.lastIp
+                    vm.update { it.copy(hostAddress = wolHost.lastIp) }
                 }
             } else {
                 snackbarHostState.showSnackbar("Failed to send WoL packet: ${res.exceptionOrNull()?.message ?: "network error"}")
@@ -470,10 +458,31 @@ private fun MainScreenContent(
     }
 
     fun startPhoneMicInService() {
+        val snap = vm.uiState.value
+        val targetAddr = snap.hostAddress.trim()
+        val cleanPin = snap.pinCode.trim()
+        if (cleanPin != snap.pinCode) {
+            vm.update { it.copy(pinCode = cleanPin) }
+        }
+        HostPinStore.savePin(prefs, targetAddr, cleanPin)
+
+        // Warn if targeting an encrypted discovered host with a blank PIN
+        val targetNorm = HostPinStore.normalizeHost(targetAddr)
+        val matchedHost = snap.discoveredHosts.firstOrNull {
+            HostPinStore.normalizeHost(it.addr) == targetNorm
+        }
+        if (matchedHost?.encrypted == true && cleanPin.isEmpty()) {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "${matchedHost.name} requires a PIN — enter it via Target PC → Enter IP / PIN if rejected."
+                )
+            }
+        }
+
         val intent = Intent(context, AudioEngineService::class.java).apply {
             action = AudioEngineService.ACTION_START_PHONE_MIC
-            putExtra("HOST_ADDR", hostAddress)
-            putExtra("PIN", pinCode)
+            putExtra("HOST_ADDR", targetAddr)
+            putExtra("PIN", cleanPin)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -482,7 +491,7 @@ private fun MainScreenContent(
                 context.startService(intent)
             }
         }.onFailure { err ->
-            sharePhoneMic = false
+            vm.update { it.copy(sharePhoneMic = false) }
             scope.launch {
                 snackbarHostState.showSnackbar(
                     "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
@@ -496,7 +505,7 @@ private fun MainScreenContent(
     ) { granted ->
         if (granted) startPhoneMicInService()
         else {
-            sharePhoneMic = false
+            vm.update { it.copy(sharePhoneMic = false) }
             scope.launch { snackbarHostState.showSnackbar("Microphone permission is required to share phone mic") }
         }
     }
@@ -515,15 +524,16 @@ private fun MainScreenContent(
     ) { result ->
         val resultData = result.data
         if (result.resultCode == Activity.RESULT_OK && resultData != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (sharePhoneMic) sharePhoneMic = false
-            val cleanPin = pinCode.trim()
-            HostPinStore.savePin(prefs, hostAddress, cleanPin)
-            val targetUids = resolveSelectedUids(context, partyCapturePackages)
+            val snap = vm.uiState.value
+            if (snap.sharePhoneMic) vm.update { it.copy(sharePhoneMic = false) }
+            val cleanPin = snap.pinCode.trim()
+            HostPinStore.savePin(prefs, snap.hostAddress, cleanPin)
+            val targetUids = resolveSelectedUids(context, snap.partyCapturePackages)
             val svcIntent = Intent(context, AudioEngineService::class.java).apply {
                 action = AudioEngineService.ACTION_START_PARTY_CAST
                 putExtra("PROJECTION_RESULT_CODE", result.resultCode)
                 putExtra("PROJECTION_DATA", resultData)
-                putExtra("TARGET_HOSTS", if (forwardPartyToPc) hostAddress else "")
+                putExtra("TARGET_HOSTS", if (snap.forwardPartyToPc) snap.hostAddress else "")
                 putExtra("PIN", cleanPin)
                 putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
             }
@@ -533,24 +543,29 @@ private fun MainScreenContent(
                 } else {
                     context.startService(svcIntent)
                 }
-                castPhoneInternalAudio = true
-            } catch (_: Exception) {
-                castPhoneInternalAudio = false
+                vm.update { it.copy(castPhoneInternalAudio = true) }
+            } catch (err: Exception) {
+                vm.update { it.copy(castPhoneInternalAudio = false) }
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        "Unable to start Party Mode: ${err.message ?: err.javaClass.simpleName}"
+                    )
+                }
             }
         } else {
-            castPhoneInternalAudio = false
+            vm.update { it.copy(castPhoneInternalAudio = false) }
         }
     }
 
     val castAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val pendingCast = pendingInternalAudioCast
-        pendingInternalAudioCast = false
+        val pendingCast = vm.uiState.value.pendingInternalAudioCast
+        vm.update { it.copy(pendingInternalAudioCast = false) }
         if (granted && pendingCast) {
             projectionLauncher.launch(createAudioCaptureProjectionIntent())
         } else if (!granted) {
-            castPhoneInternalAudio = false
+            vm.update { it.copy(castPhoneInternalAudio = false) }
             scope.launch { snackbarHostState.showSnackbar("Audio capture permission is required for Party Mode") }
         }
     }
@@ -561,22 +576,26 @@ private fun MainScreenContent(
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     AudioEngineService.ACTION_PARTY_CAST_STATE -> {
-                        castPhoneInternalAudio = intent.getBooleanExtra(AudioEngineService.EXTRA_PARTY_CAST_ACTIVE, false)
+                        val active = intent.getBooleanExtra(AudioEngineService.EXTRA_PARTY_CAST_ACTIVE, false)
+                        vm.update { it.copy(castPhoneInternalAudio = active) }
                         intent.getStringExtra(AudioEngineService.EXTRA_PARTY_CAST_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
                         }
                     }
                     AudioEngineService.ACTION_PHONE_MIC_STATE -> {
-                        sharePhoneMic = intent.getBooleanExtra(AudioEngineService.EXTRA_PHONE_MIC_ACTIVE, false)
+                        val active = intent.getBooleanExtra(AudioEngineService.EXTRA_PHONE_MIC_ACTIVE, false)
+                        vm.update { it.copy(sharePhoneMic = active) }
                         intent.getStringExtra(AudioEngineService.EXTRA_PHONE_MIC_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
                             scope.launch { snackbarHostState.showSnackbar(err) }
                         }
                     }
                     AudioEngineService.ACTION_SLEEP_TIMER_STATE -> {
-                        sleepTimerMinutes = intent.getIntExtra(AudioEngineService.EXTRA_SLEEP_REMAINING_MINS, 0)
+                        val mins = intent.getIntExtra(AudioEngineService.EXTRA_SLEEP_REMAINING_MINS, 0)
+                        vm.update { it.copy(sleepRemainingMins = mins) }
                     }
                     AudioEngineService.ACTION_STREAM_STATE -> {
-                        isConnected = intent.getBooleanExtra(AudioEngineService.EXTRA_STREAM_ACTIVE, false)
+                        val active = intent.getBooleanExtra(AudioEngineService.EXTRA_STREAM_ACTIVE, false)
+                        vm.update { it.copy(isConnected = active) }
                         awaitingConnectResult = false
                         lastHandledAuthFailures = 0L
                         intent.getStringExtra(AudioEngineService.EXTRA_STREAM_ERROR)?.takeIf { it.isNotBlank() }?.let { err ->
@@ -608,8 +627,7 @@ private fun MainScreenContent(
         val (linkedHost, linkedPin) = link
         MainActivity.clearPendingDeepLink(link)
         if (linkedHost.isNotEmpty()) {
-            hostAddress = linkedHost
-            pinCode = linkedPin
+            vm.update { it.copy(hostAddress = linkedHost, pinCode = linkedPin) }
             if (!MainActivity.isLoopbackAddress(linkedHost) &&
                 Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
                 !MainActivity.hasLocalNetworkPermission(context)
@@ -632,12 +650,28 @@ private fun MainScreenContent(
             while (true) {
                 hasLocalNetworkPerm = MainActivity.hasLocalNetworkPermission(context)
                 if (hasLocalNetworkPerm) localNetworkPermDenied = false
-                isConnected = AudioEngineService.isStreaming
-                castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
-                sharePhoneMic = AudioEngineService.isPhoneMicActive
-                sleepTimerMinutes = AudioEngineService.sleepRemainingMinutes
+                val streamingNow = AudioEngineService.isStreaming
+                val partyNow = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
+                val micNow = AudioEngineService.isPhoneMicActive
+                val sleepNow = AudioEngineService.sleepRemainingMinutes
+                vm.update { cur ->
+                    if (cur.isConnected == streamingNow &&
+                        cur.castPhoneInternalAudio == partyNow &&
+                        cur.sharePhoneMic == micNow &&
+                        cur.sleepRemainingMins == sleepNow
+                    ) {
+                        cur
+                    } else {
+                        cur.copy(
+                            isConnected = streamingNow,
+                            castPhoneInternalAudio = partyNow,
+                            sharePhoneMic = micNow,
+                            sleepRemainingMins = sleepNow
+                        )
+                    }
+                }
                 val currentTelemetry = vm.telemetry.value
-                if (!isConnected && !castPhoneInternalAudio && !sharePhoneMic &&
+                if (!streamingNow && !partyNow && !micNow &&
                     (currentTelemetry.rxPackets != 0L || currentTelemetry.partyPacked != 0L || currentTelemetry.vuPeak != 0L)
                 ) {
                     vm.resetTelemetry()
@@ -645,29 +679,30 @@ private fun MainScreenContent(
                 val csv = withContext(Dispatchers.IO) {
                     runCatching { AudioEngineService.nativeGetDiscoveredHosts() }.getOrDefault("")
                 }
-                discoveredHosts = vm.parseDiscoveredCsv(csv)
-                vm.setActiveOutputRoute(detectActiveOutputRoute(context, vm.telemetry.value.btMs))
+                vm.updateDiscoveredHosts(vm.parseDiscoveredCsv(csv))
+                vm.setActiveOutputRoute(detectActiveOutputRoute(context))
                 delay(2000)
             }
         }
     }
 
     // Silent auth-rejection watchdog (encrypted host drops unverified packets)
-    LaunchedEffect(isConnected, awaitingConnectResult, hostAddress, connectAttemptId) {
-        if (!isConnected || awaitingConnectResult) return@LaunchedEffect
+    LaunchedEffect(state.isConnected, awaitingConnectResult, state.hostAddress, connectAttemptId) {
+        if (!state.isConnected || awaitingConnectResult) return@LaunchedEffect
         val attempt = connectAttemptId
         delay(3500)
-        if (!isConnected || activeSheet == ActiveSheet.MANUAL_PIN || promptedSilentRejectAttempt == attempt) {
+        val snap = vm.uiState.value
+        if (!snap.isConnected || activeSheet == ActiveSheet.MANUAL_PIN || promptedSilentRejectAttempt == attempt) {
             return@LaunchedEffect
         }
-        val targetNorm = HostPinStore.normalizeHost(hostAddress)
-        val matched = discoveredHosts.firstOrNull {
+        val targetNorm = HostPinStore.normalizeHost(snap.hostAddress)
+        val matched = snap.discoveredHosts.firstOrNull {
             val norm = HostPinStore.normalizeHost(it.addr)
             norm.isNotEmpty() && norm == targetNorm
         }
         val targetEncrypted = matched?.encrypted == true
-        val anyEncrypted = discoveredHosts.any { it.encrypted }
-        val shouldPrompt = targetEncrypted || pinCode.isNotEmpty() || (matched == null && anyEncrypted)
+        val anyEncrypted = snap.discoveredHosts.any { it.encrypted }
+        val shouldPrompt = targetEncrypted || snap.pinCode.isNotEmpty() || (matched == null && anyEncrypted)
         if (shouldPrompt && vm.telemetry.value.rxPackets == 0L) {
             promptedSilentRejectAttempt = attempt
             manualAuthError = "Invalid Host PIN: Host rejected HMAC handshake. Re-scan QR or enter the Desktop PIN."
@@ -676,11 +711,14 @@ private fun MainScreenContent(
     }
 
     // 16 Hz Live Telemetry Poller
-    LaunchedEffect(isConnected, castPhoneInternalAudio, sharePhoneMic) {
+    LaunchedEffect(state.isConnected, state.castPhoneInternalAudio, state.sharePhoneMic) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isConnected || castPhoneInternalAudio || sharePhoneMic) {
-                if (isConnected && !AudioEngineService.isStreaming) {
-                    isConnected = false
+            while (vm.uiState.value.isConnected ||
+                vm.uiState.value.castPhoneInternalAudio ||
+                vm.uiState.value.sharePhoneMic
+            ) {
+                if (vm.uiState.value.isConnected && !AudioEngineService.isStreaming) {
+                    vm.update { it.copy(isConnected = false) }
                 }
                 val pollAttempt = connectAttemptId
                 val raw = withContext(Dispatchers.IO) {
@@ -693,20 +731,20 @@ private fun MainScreenContent(
                 AudioEngineService.updateProtocolMismatchFromTelemetry(raw)
                 vm.updateTelemetry(raw)
                 val authErrs = raw.getOrElse(5) { 0L }
-                if (isConnected && !awaitingConnectResult && authErrs > lastHandledAuthFailures) {
+                if (vm.uiState.value.isConnected && !awaitingConnectResult && authErrs > lastHandledAuthFailures) {
                     lastHandledAuthFailures = authErrs
+                    manualAuthError = "Invalid Host PIN ($authErrs rejected): Check the Desktop PIN or re-scan QR."
                     if (activeSheet != ActiveSheet.MANUAL_PIN) {
-                        manualAuthError = "Invalid Host PIN ($authErrs rejected): Check the Desktop PIN or re-scan QR."
                         activeSheet = ActiveSheet.MANUAL_PIN
                     }
                 }
-                delay(if (isConnected) 60 else 250)
+                delay(if (vm.uiState.value.isConnected) 60 else 250)
             }
         }
     }
 
     LaunchedEffect(state.btEarbudsDetected) {
-        vm.setActiveOutputRoute(detectActiveOutputRoute(context, vm.telemetry.value.btMs))
+        vm.setActiveOutputRoute(detectActiveOutputRoute(context))
     }
 
     LaunchedEffect(state.activeOutputRoute, state.perRouteProfilesEnabled) {
@@ -715,10 +753,14 @@ private fun MainScreenContent(
         lastObservedRoute = currentRoute
         if (previousRoute != null && previousRoute != currentRoute && state.perRouteProfilesEnabled) {
             vm.loadRouteProfile(currentRoute)?.let { prof ->
-                preampGainDb = prof.preampGainDb
-                bassDb = prof.bassDb
-                vocalDb = prof.vocalDb
-                trebleDb = prof.trebleDb
+                vm.update {
+                    it.copy(
+                        preampGainDb = prof.preampGainDb,
+                        bassDb = prof.bassDb,
+                        vocalDb = prof.vocalDb,
+                        trebleDb = prof.trebleDb
+                    )
+                }
                 // Preserve local/safety mute (e.g. headphone unplug) while still
                 // persisting the route preamp and applying EQ bands to native.
                 syncAndSaveDsp(updatePreamp = false)
@@ -726,18 +768,18 @@ private fun MainScreenContent(
         }
     }
 
-    val wireProtocolMismatchActive = isConnected && (state.wireProtocolMismatch || serviceLegacyV2Mismatch)
+    val wireProtocolMismatchActive = state.isConnected && (state.wireProtocolMismatch || serviceLegacyV2Mismatch)
     LaunchedEffect(connectAttemptId, wireProtocolMismatchActive) {
         if (!wireProtocolMismatchActive) {
             protocolMismatchDismissed = false
         }
     }
 
-    val isLiveStage = isConnected || castPhoneInternalAudio || sharePhoneMic || showLiveStageOverride
-    val resolvedHostName = remember(discoveredHosts, hostAddress) {
-        val normTarget = HostPinStore.normalizeHost(hostAddress)
-        discoveredHosts.firstOrNull { HostPinStore.normalizeHost(it.addr) == normTarget }?.name
-            ?: hostAddress.substringBefore(":").ifBlank { "Studio Host" }
+    val isLiveStage = state.isConnected || state.castPhoneInternalAudio || state.sharePhoneMic || state.showLiveStageOverride
+    val resolvedHostName = remember(state.discoveredHosts, state.hostAddress) {
+        val normTarget = HostPinStore.normalizeHost(state.hostAddress)
+        state.discoveredHosts.firstOrNull { HostPinStore.normalizeHost(it.addr) == normTarget }?.name
+            ?: state.hostAddress.substringBefore(":").ifBlank { "Studio Host" }
     }
 
     Scaffold(
@@ -776,7 +818,7 @@ private fun MainScreenContent(
         }
     ) { innerPadding ->
         val topAuraBase by animateColorAsState(
-            targetValue = if (isLiveStage && activeSpace == 1) tokens.party else tokens.accent,
+            targetValue = if (isLiveStage && state.selectedTab == 1) tokens.party else tokens.accent,
             animationSpec = tween(durationMillis = 360),
             label = "stageAuraColor"
         )
@@ -808,335 +850,387 @@ private fun MainScreenContent(
                 },
                 label = "connectLiveStageTransition"
             ) { live ->
-            if (!live) {
-                ConnectStageScreen(
-                    discoveredHosts = discoveredHosts,
-                    savedWolHosts = state.savedWolHosts,
-                    lastHostAddress = hostAddress,
-                    isBatteryUnrestricted = isBatteryUnrestricted,
-                    hasLocalNetworkPerm = hasLocalNetworkPerm,
-                    localNetworkPermDenied = localNetworkPermDenied,
-                    onRequestLocalNetworkPerm = {
-                        localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
-                    },
-                    onOpenAppSettings = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.parse("package:${context.packageName}")
-                                }
-                            )
-                        }
-                    },
-                    onRequestBatteryExemption = {
-                        val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:${context.packageName}")
-                        }
-                        try {
-                            batteryOptLauncher.launch(req)
-                        } catch (_: Exception) {
-                            runCatching {
-                                batteryOptLauncher.launch(
-                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.parse("package:${context.packageName}")
-                                    }
-                                )
-                            }
-                        }
-                    },
-                    onConnectDiscovered = { host ->
-                        val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
-                        if (host.encrypted && savedPin.isNullOrBlank()) {
-                            pendingEncryptedHost = host
-                            promptPinInput = ""
-                        } else {
-                            connectToHost(host.addr, host.isUsb, if (host.encrypted) savedPin.orEmpty() else "")
-                        }
-                    },
-                    onConnectUsbDirect = {
-                        val usbAddr = "127.0.0.1:65530"
-                        connectToHost(usbAddr, true, HostPinStore.getPin(prefs, usbAddr))
-                    },
-                    onConnectLastHost = {
-                        connectToHost(hostAddress, null, pinCode)
-                    },
-                    onWakeWolHost = { wolHost ->
-                        if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
-                            !MainActivity.hasLocalNetworkPermission(context)
-                        ) {
-                            hasLocalNetworkPerm = false
-                            pendingWolHost = wolHost
-                            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    "Local Network permission is required to send Wake-on-LAN packets."
-                                )
-                            }
-                        } else {
-                            sendWolToHost(wolHost)
-                        }
-                    },
-                    onSaveWolHost = { name, mac, lastIp -> vm.saveWolHost(name, mac, lastIp) },
-                    onRemoveWolHost = { mac -> vm.removeWolHost(mac) },
-                    onQuickParty = {
-                        activeSpace = 1
-                        showLiveStageOverride = true
-                    },
-                    onScanQr = { launchQrScanner() },
-                    onOpenManualPin = {
-                        manualAuthError = null
-                        activeSheet = ActiveSheet.MANUAL_PIN
-                    },
-                    onOpenProSettings = { activeSheet = ActiveSheet.PRO }
-                )
-            } else {
-                LiveStageScreen(
-                    telemetryFlow = vm.telemetry,
-                    hostLabel = resolvedHostName,
-                    hostAddress = hostAddress,
-                    isConnected = isConnected,
-                    isLocallyMuted = isLocallyMuted,
-                    isRemotePlaying = isRemotePlaying,
-                    wireProtocolMismatch = wireProtocolMismatchActive && !protocolMismatchDismissed,
-                    onDismissProtocolMismatch = { protocolMismatchDismissed = true },
-                    latencyDebug = latencyDebug,
-                    sleepRemainingMins = sleepTimerMinutes,
-                    activeSpace = activeSpace.coerceIn(0, 1),
-                    channelRole = channelRole,
-                    qualityMode = qualityMode,
-                    preampGainDb = preampGainDb,
-                    dolbyEffects = dolbyEffects,
-                    activeOutputRoute = state.activeOutputRoute,
-                    sharePhoneMic = sharePhoneMic,
-                    isMicMuted = isMicMuted,
-                    castPhoneInternalAudio = castPhoneInternalAudio,
-                    partySilenceWarning = partySilenceWarning,
-                    partyCapturePackages = partyCapturePackages,
-                    partyCodecProfile = partyCodecProfile,
-                    partyBitrateKbps = partyBitrateKbps,
-                    forwardPartyToPc = forwardPartyToPc,
-                    muteHostSpeakerInParty = muteHostSpeakerInParty,
-                    onSelectSpace = { activeSpace = it },
-                    onExportSnapshotWav = {
-                        scope.launch {
-                            val savedPath = withContext(Dispatchers.IO) { vm.exportSnapshotWav(context) }
-                            val msg = if (savedPath != null) {
-                                "Saved 30s replay to $savedPath"
-                            } else {
-                                "No audio buffered yet — stream audio first to export a 30s WAV replay"
-                            }
-                            snackbarHostState.showSnackbar(msg)
-                        }
-                    },
-                    onToggleHud = {
-                        val next = !latencyDebug
-                        latencyDebug = next
-                        prefs.edit().putBoolean("latency_debug", next).apply()
-                    },
-                    onCycleSleepTimer = {
-                        val nextMins = when {
-                            sleepTimerMinutes <= 0 -> 15
-                            sleepTimerMinutes <= 15 -> 30
-                            sleepTimerMinutes <= 30 -> 60
-                            else -> 0
-                        }
-                        sendServiceAction(
-                            context,
-                            Intent(context, AudioEngineService::class.java).apply {
-                                action = AudioEngineService.ACTION_SET_SLEEP_TIMER
-                                putExtra("MINUTES", nextMins)
-                            }
-                        )
-                    },
-                    onDisconnect = {
-                        if (isConnected) {
+                if (!live) {
+                    ConnectStageScreen(
+                        discoveredHosts = state.discoveredHosts,
+                        savedWolHosts = state.savedWolHosts,
+                        lastHostAddress = state.hostAddress,
+                        isBatteryUnrestricted = isBatteryUnrestricted,
+                        hasLocalNetworkPerm = hasLocalNetworkPerm,
+                        localNetworkPermDenied = localNetworkPermDenied,
+                        awaitingConnectResult = awaitingConnectResult,
+                        connectingHostAddr = state.hostAddress,
+                        onCancelConnect = {
+                            awaitingConnectResult = false
                             sendServiceAction(
                                 context,
                                 Intent(context, AudioEngineService::class.java).apply {
                                     action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
                                 }
                             )
-                            isConnected = false
-                        }
-                        if (castPhoneInternalAudio) {
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_STOP_PARTY_CAST
-                                }
-                            )
-                            castPhoneInternalAudio = false
-                        }
-                        if (sharePhoneMic) {
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_STOP_PHONE_MIC
-                                }
-                            )
-                            sharePhoneMic = false
-                        }
-                        showLiveStageOverride = false
-                    },
-                    onToggleMute = {
-                        sendServiceAction(
-                            context,
-                            Intent(context, AudioEngineService::class.java).apply {
-                                action = "ACTION_TOGGLE_MUTE"
-                            }
-                        )
-                    },
-                    onClearLocalMute = {
-                        sendServiceAction(
-                            context,
-                            Intent(context, AudioEngineService::class.java).apply {
-                                action = AudioEngineService.ACTION_CLEAR_LOCAL_MUTE
-                            }
-                        )
-                    },
-                    onPrevTrack = { AudioEngineService.nativeSendMediaCommand(12) },
-                    onPlayPause = { toggleRemotePlayPause() },
-                    onNextTrack = { AudioEngineService.nativeSendMediaCommand(11) },
-                    onPreampChanged = {
-                        preampGainDb = it
-                        applyDspLive(updatePreamp = true)
-                    },
-                    onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
-                    onSelectQuickQuality = { mode, cmd -> selectHostQualityMode(mode, cmd) },
-                    onOpenRouteProfile = { showRouteProfileDialog = true },
-                    onTogglePhoneMic = { enabled ->
-                        if (!enabled) {
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_STOP_PHONE_MIC
-                                }
-                            )
-                        } else {
-                            if (hostAddress == "192.168.42.129:65530") {
-                                val firstPc = discoveredHosts.firstOrNull { !it.name.contains("Party", ignoreCase = true) }
-                                if (firstPc != null) {
-                                    hostAddress = firstPc.addr
-                                    pinCode = HostPinStore.getPin(prefs, firstPc.addr)
-                                }
-                            }
-                            val hasPerm = ContextCompat.checkSelfPermission(
-                                context, Manifest.permission.RECORD_AUDIO
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (hasPerm) startPhoneMicInService()
-                            else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
-                    onToggleMicMute = {
-                        sendServiceAction(
-                            context,
-                            Intent(context, AudioEngineService::class.java).apply {
-                                action = AudioEngineService.ACTION_TOGGLE_MIC_MUTE
-                            }
-                        )
-                    },
-                    onSetMicMuted = { muted ->
-                        sendServiceAction(
-                            context,
-                            Intent(context, AudioEngineService::class.java).apply {
-                                action = AudioEngineService.ACTION_SET_MIC_MUTE
-                                putExtra("MIC_MUTED", muted)
-                            }
-                        )
-                    },
-                    onDjDuckStart = {
-                        if (sharePhoneMic) {
-                            val saved = djSavedPreamp ?: preampGainDb.also { djSavedPreamp = it }
-                            if (!AudioEngineService.isLocallyMutedState) {
-                                AudioEngineService.nativeSetGainDb((saved - 12f).coerceAtLeast(-96f))
-                            }
-                            if (isMicMuted) {
-                                djSavedMicMuted = true
-                                sendServiceAction(
-                                    context,
-                                    Intent(context, AudioEngineService::class.java).apply {
-                                        action = AudioEngineService.ACTION_SET_MIC_MUTE
-                                        putExtra("MIC_MUTED", false)
+                            vm.update { it.copy(isConnected = false) }
+                        },
+                        onRequestLocalNetworkPerm = {
+                            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                        },
+                        onOpenAppSettings = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.parse("package:${context.packageName}")
                                     }
                                 )
                             }
-                        }
-                    },
-                    onDjDuckEnd = {
-                        if (djSavedPreamp != null) {
-                            djSavedPreamp = null
-                            if (!AudioEngineService.isLocallyMutedState) {
-                                AudioEngineService.nativeSetGainDb(preampGainDb)
+                        },
+                        onRequestBatteryExemption = {
+                            val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:${context.packageName}")
                             }
-                        }
-                        if (djSavedMicMuted == true) {
-                            djSavedMicMuted = null
+                            try {
+                                batteryOptLauncher.launch(req)
+                            } catch (_: Exception) {
+                                runCatching {
+                                    batteryOptLauncher.launch(
+                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                        }
+                                    )
+                                }
+                            }
+                        },
+                        onConnectDiscovered = { host ->
+                            val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
+                            if (host.encrypted && savedPin.isNullOrBlank()) {
+                                // Unified encrypted host PIN entry via ManualPinSheet
+                                vm.update { it.copy(hostAddress = host.addr, pinCode = "") }
+                                manualAuthError = "Enter the pairing PIN for ${host.name} (${host.addr})."
+                                activeSheet = ActiveSheet.MANUAL_PIN
+                            } else {
+                                connectToHost(host.addr, host.isUsb, if (host.encrypted) savedPin.orEmpty() else "")
+                            }
+                        },
+                        onConnectUsbDirect = {
+                            val usbAddr = "127.0.0.1:65530"
+                            connectToHost(usbAddr, true, HostPinStore.getPin(prefs, usbAddr))
+                        },
+                        onConnectLastHost = {
+                            connectToHost(state.hostAddress, null, state.pinCode)
+                        },
+                        onWakeWolHost = { wolHost ->
+                            if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                                !MainActivity.hasLocalNetworkPermission(context)
+                            ) {
+                                hasLocalNetworkPerm = false
+                                pendingWolHost = wolHost
+                                localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        "Local Network permission is required to send Wake-on-LAN packets."
+                                    )
+                                }
+                            } else {
+                                sendWolToHost(wolHost)
+                            }
+                        },
+                        onSaveWolHost = { name, mac, lastIp -> vm.saveWolHost(name, mac, lastIp) },
+                        onRemoveWolHost = { mac -> vm.removeWolHost(mac) },
+                        onQuickParty = {
+                            vm.update { it.copy(selectedTab = 1, showLiveStageOverride = true) }
+                        },
+                        onScanQr = { launchQrScanner() },
+                        onOpenManualPin = {
+                            manualAuthError = null
+                            activeSheet = ActiveSheet.MANUAL_PIN
+                        },
+                        onOpenProSettings = { activeSheet = ActiveSheet.PRO }
+                    )
+                } else {
+                    LiveStageScreen(
+                        telemetryFlow = vm.telemetry,
+                        discoveredHosts = state.discoveredHosts,
+                        hostLabel = resolvedHostName,
+                        hostAddress = state.hostAddress,
+                        isConnected = state.isConnected,
+                        isLocallyMuted = isLocallyMuted,
+                        isRemotePlaying = isRemotePlaying,
+                        wireProtocolMismatch = wireProtocolMismatchActive && !protocolMismatchDismissed,
+                        onDismissProtocolMismatch = { protocolMismatchDismissed = true },
+                        latencyDebug = state.latencyDebug,
+                        sleepRemainingMins = state.sleepRemainingMins,
+                        activeSpace = state.selectedTab.coerceIn(0, 1),
+                        channelRole = state.channelRole,
+                        qualityMode = state.qualityMode,
+                        preampGainDb = state.preampGainDb,
+                        dolbyEffects = state.dolbyEffects,
+                        activeOutputRoute = state.activeOutputRoute,
+                        sharePhoneMic = state.sharePhoneMic,
+                        isMicMuted = isMicMuted,
+                        castPhoneInternalAudio = state.castPhoneInternalAudio,
+                        partySilenceWarning = state.partySilenceWarning,
+                        partyCapturePackages = state.partyCapturePackages,
+                        partyCodecProfile = state.partyCodecProfile,
+                        partyBitrateKbps = state.partyBitrateKbps,
+                        forwardPartyToPc = state.forwardPartyToPc,
+                        muteHostSpeakerInParty = state.muteHostSpeakerInParty,
+                        onSelectSpace = { space -> vm.update { it.copy(selectedTab = space) } },
+                        onSelectTargetPc = { addr, pin ->
+                            val cleanPin = pin.trim().ifEmpty { HostPinStore.getPin(prefs, addr) }
+                            vm.update { it.copy(hostAddress = addr, pinCode = cleanPin) }
+                            prefs.edit().putString("last_host_addr", addr).apply()
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Target PC set to $addr")
+                            }
+                        },
+                        onSwitchToUsbDirect = {
+                            val usbAddr = "127.0.0.1:65530"
+                            connectToHost(usbAddr, true, HostPinStore.getPin(prefs, usbAddr))
+                        },
+                        onOpenManualPin = {
+                            manualAuthError = null
+                            activeSheet = ActiveSheet.MANUAL_PIN
+                        },
+                        onExportSnapshotWav = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { vm.exportSnapshotWav(context) }
+                                val msg = when (res) {
+                                    is SnapshotExportResult.Success -> "Saved 30s replay to ${res.path}"
+                                    SnapshotExportResult.EmptyBuffer -> "No audio buffered yet — stream audio first to export a 30s WAV replay"
+                                    is SnapshotExportResult.Error -> "WAV export failed: ${res.message}"
+                                }
+                                snackbarHostState.showSnackbar(msg)
+                            }
+                        },
+                        onToggleHud = {
+                            val next = !vm.uiState.value.latencyDebug
+                            vm.update { it.copy(latencyDebug = next) }
+                            prefs.edit().putBoolean("latency_debug", next).apply()
+                        },
+                        onCycleSleepTimer = {
+                            val curMins = vm.uiState.value.sleepRemainingMins
+                            val nextMins = when {
+                                curMins <= 0 -> 15
+                                curMins <= 15 -> 30
+                                curMins <= 30 -> 60
+                                else -> 0
+                            }
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_SET_SLEEP_TIMER
+                                    putExtra("MINUTES", nextMins)
+                                }
+                            )
+                        },
+                        onDisconnect = {
+                            val snap = vm.uiState.value
+                            if (snap.isConnected) {
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
+                                    }
+                                )
+                            }
+                            if (snap.castPhoneInternalAudio) {
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_STOP_PARTY_CAST
+                                    }
+                                )
+                            }
+                            if (snap.sharePhoneMic) {
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_STOP_PHONE_MIC
+                                    }
+                                )
+                            }
+                            awaitingConnectResult = false
+                            vm.update {
+                                it.copy(
+                                    isConnected = false,
+                                    castPhoneInternalAudio = false,
+                                    sharePhoneMic = false,
+                                    showLiveStageOverride = false
+                                )
+                            }
+                        },
+                        onToggleMute = {
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_TOGGLE_MUTE
+                                }
+                            )
+                        },
+                        onClearLocalMute = {
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_CLEAR_LOCAL_MUTE
+                                }
+                            )
+                        },
+                        onPrevTrack = {
+                            if (vm.uiState.value.isConnected) {
+                                AudioEngineService.nativeSendMediaCommand(12)
+                            }
+                        },
+                        onPlayPause = { toggleRemotePlayPause() },
+                        onNextTrack = {
+                            if (vm.uiState.value.isConnected) {
+                                AudioEngineService.nativeSendMediaCommand(11)
+                            }
+                        },
+                        onPreampChanged = { v ->
+                            vm.update { it.copy(preampGainDb = v) }
+                            applyDspLive(updatePreamp = true)
+                        },
+                        onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
+                        onSelectQuickQuality = { mode, cmd -> selectHostQualityMode(mode, cmd) },
+                        onOpenRouteProfile = { showRouteProfileDialog = true },
+                        onTogglePhoneMic = { enabled ->
+                            if (!enabled) {
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_STOP_PHONE_MIC
+                                    }
+                                )
+                            } else {
+                                val snap = vm.uiState.value
+                                if (snap.hostAddress == "192.168.42.129:65530") {
+                                    val firstPc = snap.discoveredHosts.firstOrNull { !it.name.contains("Party", ignoreCase = true) }
+                                    if (firstPc != null) {
+                                        val savedPin = HostPinStore.getPin(prefs, firstPc.addr)
+                                        vm.update { it.copy(hostAddress = firstPc.addr, pinCode = savedPin) }
+                                    }
+                                }
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    context, Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasPerm) startPhoneMicInService()
+                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        onToggleMicMute = {
+                            sendServiceAction(
+                                context,
+                                Intent(context, AudioEngineService::class.java).apply {
+                                    action = AudioEngineService.ACTION_TOGGLE_MIC_MUTE
+                                }
+                            )
+                        },
+                        onSetMicMuted = { muted ->
                             sendServiceAction(
                                 context,
                                 Intent(context, AudioEngineService::class.java).apply {
                                     action = AudioEngineService.ACTION_SET_MIC_MUTE
-                                    putExtra("MIC_MUTED", true)
+                                    putExtra("MIC_MUTED", muted)
                                 }
                             )
-                        }
-                    },
-                    onTogglePartyCast = { enabled ->
-                        if (enabled) {
-                            val hasPerm = ContextCompat.checkSelfPermission(
-                                context, Manifest.permission.RECORD_AUDIO
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (hasPerm) {
-                                projectionLauncher.launch(createAudioCaptureProjectionIntent())
-                            } else {
-                                pendingInternalAudioCast = true
-                                castAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onDjDuckStart = {
+                            val snap = vm.uiState.value
+                            if (snap.isConnected && snap.sharePhoneMic) {
+                                val saved = djSavedPreamp ?: snap.preampGainDb.also { djSavedPreamp = it }
+                                if (!AudioEngineService.isLocallyMutedState) {
+                                    AudioEngineService.nativeSetGainDb((saved - 12f).coerceAtLeast(-96f))
+                                }
+                                if (isMicMuted) {
+                                    djSavedMicMuted = true
+                                    sendServiceAction(
+                                        context,
+                                        Intent(context, AudioEngineService::class.java).apply {
+                                            action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                            putExtra("MIC_MUTED", false)
+                                        }
+                                    )
+                                }
                             }
-                        } else {
-                            castPhoneInternalAudio = false
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_STOP_PARTY_CAST
+                        },
+                        onDjDuckEnd = {
+                            if (djSavedPreamp != null) {
+                                djSavedPreamp = null
+                                if (!AudioEngineService.isLocallyMutedState) {
+                                    AudioEngineService.nativeSetGainDb(vm.uiState.value.preampGainDb)
                                 }
-                            )
-                        }
-                    },
-                    onPartySilenceWarning = { partySilenceWarning = it },
-                    onOpenAppPicker = { showAppSourcePicker = true },
-                    onShowPartyQr = { showPartyQrDialog = true },
-                    onSelectPartyCodec = { profileIdx ->
-                        partyCodecProfile = profileIdx
-                        prefs.edit().putInt("party_codec_profile", profileIdx).apply()
-                        AudioEngineService.nativeSetPartyCodecConfig(profileIdx, partyBitrateKbps)
-                    },
-                    onSelectPartyBitrate = { kbps ->
-                        partyBitrateKbps = kbps
-                        prefs.edit().putInt("party_bitrate_kbps", kbps).apply()
-                        AudioEngineService.nativeSetPartyCodecConfig(partyCodecProfile, kbps)
-                    },
-                    onToggleForwardPartyPc = { enabled ->
-                        forwardPartyToPc = enabled
-                        prefs.edit().putBoolean("party_forward_pc", enabled).apply()
-                    },
-                    onToggleMuteLocalParty = { mute ->
-                        muteHostSpeakerInParty = mute
-                        prefs.edit().putBoolean("party_mute_local", mute).apply()
-                        if (castPhoneInternalAudio) {
-                            sendServiceAction(
-                                context,
-                                Intent(context, AudioEngineService::class.java).apply {
-                                    action = AudioEngineService.ACTION_SET_PARTY_LOCAL_SPEAKER_MUTE
-                                    putExtra("MUTE_LOCAL", mute)
+                            }
+                            if (djSavedMicMuted == true) {
+                                djSavedMicMuted = null
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_SET_MIC_MUTE
+                                        putExtra("MIC_MUTED", true)
+                                    }
+                                )
+                            }
+                        },
+                        onTogglePartyCast = { enabled ->
+                            if (enabled) {
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    context, Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasPerm) {
+                                    projectionLauncher.launch(createAudioCaptureProjectionIntent())
+                                } else {
+                                    vm.update { it.copy(pendingInternalAudioCast = true) }
+                                    castAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
-                            )
-                        }
-                    },
-                    onOpenSpatialSheet = { activeSheet = ActiveSheet.SPATIAL },
-                    onOpenEqSheet = { activeSheet = ActiveSheet.EQ },
-                    onOpenTelemetrySheet = { activeSheet = ActiveSheet.TELEMETRY },
-                    onOpenProSheet = { activeSheet = ActiveSheet.PRO }
-                )
-            }
+                            } else {
+                                vm.update { it.copy(castPhoneInternalAudio = false) }
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_STOP_PARTY_CAST
+                                    }
+                                )
+                            }
+                        },
+                        onPartySilenceWarning = { warn -> vm.update { it.copy(partySilenceWarning = warn) } },
+                        onOpenAppPicker = { showAppSourcePicker = true },
+                        onShowPartyQr = { showPartyQrDialog = true },
+                        onSelectPartyCodec = { profileIdx ->
+                            vm.update { it.copy(partyCodecProfile = profileIdx) }
+                            prefs.edit().putInt("party_codec_profile", profileIdx).apply()
+                            AudioEngineService.nativeSetPartyCodecConfig(profileIdx, vm.uiState.value.partyBitrateKbps)
+                        },
+                        onSelectPartyBitrate = { kbps ->
+                            vm.update { it.copy(partyBitrateKbps = kbps) }
+                            prefs.edit().putInt("party_bitrate_kbps", kbps).apply()
+                            AudioEngineService.nativeSetPartyCodecConfig(vm.uiState.value.partyCodecProfile, kbps)
+                        },
+                        onToggleForwardPartyPc = { enabled ->
+                            vm.update { it.copy(forwardPartyToPc = enabled) }
+                            prefs.edit().putBoolean("party_forward_pc", enabled).apply()
+                            if (vm.uiState.value.castPhoneInternalAudio) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Restart Party Mode to apply PC forwarding change")
+                                }
+                            }
+                        },
+                        onToggleMuteLocalParty = { mute ->
+                            vm.update { it.copy(muteHostSpeakerInParty = mute) }
+                            prefs.edit().putBoolean("party_mute_local", mute).apply()
+                            if (vm.uiState.value.castPhoneInternalAudio) {
+                                sendServiceAction(
+                                    context,
+                                    Intent(context, AudioEngineService::class.java).apply {
+                                        action = AudioEngineService.ACTION_SET_PARTY_LOCAL_SPEAKER_MUTE
+                                        putExtra("MUTE_LOCAL", mute)
+                                    }
+                                )
+                            }
+                        },
+                        onOpenSpatialSheet = { activeSheet = ActiveSheet.SPATIAL },
+                        onOpenEqSheet = { activeSheet = ActiveSheet.EQ },
+                        onOpenTelemetrySheet = { activeSheet = ActiveSheet.TELEMETRY },
+                        onOpenProSheet = { activeSheet = ActiveSheet.PRO }
+                    )
+                }
             }
         }
     }
@@ -1145,9 +1239,9 @@ private fun MainScreenContent(
 
     when (activeSheet) {
         ActiveSheet.SPATIAL -> SpatialStageSheet(
-            channelRole = channelRole,
+            channelRole = state.channelRole,
             onSelectRole = { role ->
-                channelRole = role
+                vm.update { it.copy(channelRole = role) }
                 syncAndSaveDsp()
             },
             onPingSpeaker = {
@@ -1162,56 +1256,50 @@ private fun MainScreenContent(
         )
 
         ActiveSheet.EQ -> EqSheet(
-            preampGainDb = preampGainDb,
-            bassDb = bassDb,
-            vocalDb = vocalDb,
-            trebleDb = trebleDb,
-            nightMode = nightMode,
-            crossfeed = crossfeed,
-            gamingLock = gamingLock,
-            dolbyEffects = dolbyEffects,
-            onPreampChanged = {
-                preampGainDb = it
+            preampGainDb = state.preampGainDb,
+            bassDb = state.bassDb,
+            vocalDb = state.vocalDb,
+            trebleDb = state.trebleDb,
+            nightMode = state.nightMode,
+            crossfeed = state.crossfeed,
+            gamingLock = state.gamingLock,
+            dolbyEffects = state.dolbyEffects,
+            onPreampChanged = { v ->
+                vm.update { it.copy(preampGainDb = v) }
                 applyDspLive(updatePreamp = true)
             },
             onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
-            onBassChanged = {
-                bassDb = it
+            onBassChanged = { v ->
+                vm.update { it.copy(bassDb = v) }
                 applyDspLive()
             },
-            onVocalChanged = {
-                vocalDb = it
+            onVocalChanged = { v ->
+                vm.update { it.copy(vocalDb = v) }
                 applyDspLive()
             },
-            onTrebleChanged = {
-                trebleDb = it
+            onTrebleChanged = { v ->
+                vm.update { it.copy(trebleDb = v) }
                 applyDspLive()
             },
             onBandFinished = { syncAndSaveDsp() },
             onApplyPreset = { p, b, v, tr ->
-                preampGainDb = p
-                bassDb = b
-                vocalDb = v
-                trebleDb = tr
+                vm.update { it.copy(preampGainDb = p, bassDb = b, vocalDb = v, trebleDb = tr) }
                 syncAndSaveDsp(updatePreamp = true)
             },
             onResetAll = {
-                preampGainDb = 0f
-                bassDb = 0f
-                vocalDb = 0f
-                trebleDb = 0f
+                vm.update { it.copy(preampGainDb = 0f, bassDb = 0f, vocalDb = 0f, trebleDb = 0f) }
                 syncAndSaveDsp(updatePreamp = true)
             },
-            onNightModeChanged = {
-                nightMode = it
+            onNightModeChanged = { v ->
+                vm.update { it.copy(nightMode = v) }
                 syncAndSaveDsp()
             },
-            onCrossfeedChanged = {
-                crossfeed = it
+            onCrossfeedChanged = { v ->
+                vm.update { it.copy(crossfeed = v) }
                 syncAndSaveDsp()
             },
-            onGamingLockChanged = {
-                gamingLock = it
+            onGamingLockChanged = { v ->
+                vm.update { it.copy(gamingLock = v) }
                 syncAndSaveDsp()
             },
             onDolbyEffectsChanged = { setDolbyEffects(it) },
@@ -1221,35 +1309,12 @@ private fun MainScreenContent(
         ActiveSheet.TELEMETRY -> TelemetrySheet(
             telemetryFlow = vm.telemetry,
             latencyHistoryFlow = vm.latencyHistory,
-            btDelayOverrideMs = btDelayOverrideMs,
-            onBtOverrideChanged = { v ->
-                val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(v)
-                btDelayOverrideMs = sanitized
-                if (sanitized > AudioEngineService.BT_DELAY_OVERRIDE_AUTO_MS) {
-                    AudioEngineService.nativeReportBluetoothDelayMs(sanitized)
-                }
-            },
-            onBtOverrideFinished = {
-                val sanitized = AudioEngineService.sanitizeBtDelayOverrideMs(btDelayOverrideMs)
-                btDelayOverrideMs = sanitized
-                prefs.edit().putInt("bt_delay_override_ms", sanitized).apply()
-                sendServiceAction(
-                    context,
-                    Intent(context, AudioEngineService::class.java).apply {
-                        action = AudioEngineService.ACTION_SET_BT_OFFSET
-                    }
-                )
-            },
-            onBtAuto = {
-                btDelayOverrideMs = 0
-                prefs.edit().putInt("bt_delay_override_ms", 0).apply()
-                sendServiceAction(
-                    context,
-                    Intent(context, AudioEngineService::class.java).apply {
-                        action = AudioEngineService.ACTION_SET_BT_OFFSET
-                    }
-                )
-            },
+            btDelayOverrideMs = state.btDelayOverrideMs,
+            isBtActive = state.btEarbudsDetected || state.activeOutputRoute == "Bluetooth",
+            activeOutputRoute = state.activeOutputRoute,
+            onBtOverrideChanged = { v -> applyBtOverrideLive(v) },
+            onBtOverrideFinished = { commitBtOverride() },
+            onBtAuto = { resetBtOverrideAuto() },
             onExportTraceCsv = {
                 activeSheet = ActiveSheet.NONE
                 scope.launch {
@@ -1271,22 +1336,24 @@ private fun MainScreenContent(
                 }
             },
             onCopyDiagnostics = {
-                val diag = buildAndroidDiagnosticsReport(context)
                 activeSheet = ActiveSheet.NONE
-                if (diag == null) {
-                    scope.launch { snackbarHostState.showSnackbar("Diagnostics unavailable") }
-                } else {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
-                        putExtra(Intent.EXTRA_TEXT, diag)
+                scope.launch {
+                    val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
+                    if (diag == null) {
+                        snackbarHostState.showSnackbar("Diagnostics unavailable")
+                    } else {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
+                            putExtra(Intent.EXTRA_TEXT, diag)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
+                        }
+                        snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)")
                     }
-                    runCatching {
-                        context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
-                    }
-                    scope.launch { snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)") }
                 }
             },
             onDismiss = { activeSheet = ActiveSheet.NONE }
@@ -1295,9 +1362,10 @@ private fun MainScreenContent(
         ActiveSheet.PRO -> ProSettingsSheet(
             useMaterialYou = state.useMaterialYou,
             m3ColorSeed = state.m3ColorSeed,
-            qualityMode = qualityMode,
-            compressedBitrateKbps = compressedBitrateKbps,
-            isConnected = isConnected,
+            qualityMode = state.qualityMode,
+            compressedBitrateKbps = state.compressedBitrateKbps,
+            isConnected = state.isConnected,
+            wireProtocolMismatch = wireProtocolMismatchActive,
             exclusiveAudioFocus = state.exclusiveAudioFocus,
             stopOnDisconnect = state.stopOnDisconnect,
             mediaStyleNotification = state.mediaStyleNotification,
@@ -1306,17 +1374,17 @@ private fun MainScreenContent(
             onSelectM3ColorSeed = { seed -> vm.setM3ColorSeed(seed) },
             onSelectQualityMode = { mode, cmd -> selectHostQualityMode(mode, cmd) },
             onSelectBitrate = { kbps, idx ->
-                if (!isConnected) {
+                if (!vm.uiState.value.isConnected) {
                     scope.launch { snackbarHostState.showSnackbar("Connect to a host to control host mode") }
                 } else {
-                    compressedBitrateKbps = kbps
+                    vm.update { it.copy(compressedBitrateKbps = kbps) }
                     prefs.edit().putInt("target_bitrate_kbps", kbps).apply()
                     AudioEngineService.nativeSendMediaCommand(30 + idx)
                 }
             },
             onToggleExclusiveAudioFocus = { enabled ->
                 vm.setExclusiveAudioFocus(enabled)
-                if (isConnected) {
+                if (vm.uiState.value.isConnected) {
                     sendServiceAction(
                         context,
                         Intent(context, AudioEngineService::class.java).apply {
@@ -1328,7 +1396,7 @@ private fun MainScreenContent(
             onToggleStopOnDisconnect = { enabled -> vm.setStopOnDisconnect(enabled) },
             onToggleMediaStyleNotification = { enabled ->
                 vm.setMediaStyleNotification(enabled)
-                if (isConnected) {
+                if (vm.uiState.value.isConnected) {
                     sendServiceAction(
                         context,
                         Intent(context, AudioEngineService::class.java).apply {
@@ -1341,16 +1409,16 @@ private fun MainScreenContent(
         )
 
         ActiveSheet.MANUAL_PIN -> ManualPinSheet(
-            hostAddress = hostAddress,
-            pinCode = pinCode,
+            hostAddress = state.hostAddress,
+            pinCode = state.pinCode,
             authErrorMessage = manualAuthError,
             onHostAddressChange = { nextAddr ->
-                hostAddress = nextAddr
-                pinCode = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
+                val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
+                vm.update { it.copy(hostAddress = nextAddr, pinCode = savedPin) }
                 manualAuthError = null
             },
             onPinCodeChange = { nextPin ->
-                pinCode = nextPin
+                vm.update { it.copy(pinCode = nextPin) }
                 manualAuthError = null
             },
             onConnect = { host, pin ->
@@ -1360,10 +1428,25 @@ private fun MainScreenContent(
                 val derivedIsUsb = if (AudioEngineService.isLoopbackHost(cleanHost)) true else null
                 connectToHost(cleanHost, derivedIsUsb, pin)
             },
-            onScanQr = { launchQrScanner() },
+            onScanQr = {
+                activeSheet = ActiveSheet.NONE
+                launchQrScanner()
+            },
             onDismiss = {
+                val hadAuthFailure = manualAuthError != null
                 activeSheet = ActiveSheet.NONE
                 manualAuthError = null
+                // Stop failing auth stream on dismiss so watchdog does not re-open in a loop
+                if (hadAuthFailure && vm.uiState.value.isConnected) {
+                    sendServiceAction(
+                        context,
+                        Intent(context, AudioEngineService::class.java).apply {
+                            action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
+                        }
+                    )
+                    awaitingConnectResult = false
+                    vm.update { it.copy(isConnected = false) }
+                }
             }
         )
 
@@ -1374,14 +1457,19 @@ private fun MainScreenContent(
 
     if (showAppSourcePicker) {
         AppAudioSourcePickerDialog(
-            selectedPackages = partyCapturePackages,
+            selectedPackages = state.partyCapturePackages,
             onConfirm = { updated ->
-                partyCapturePackages = updated
+                vm.update { it.copy(partyCapturePackages = updated) }
                 prefs.edit().apply {
                     if (updated.isEmpty()) remove("party_capture_packages")
                     else putStringSet("party_capture_packages", updated)
                 }.apply()
                 showAppSourcePicker = false
+                if (vm.uiState.value.castPhoneInternalAudio) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Restart Party Mode to apply updated app selection")
+                    }
+                }
             },
             onDismiss = { showAppSourcePicker = false }
         )
@@ -1393,6 +1481,11 @@ private fun MainScreenContent(
             onScanned = { host, pin ->
                 showQrScanner = false
                 connectToHost(host.trim(), null, pin.trim())
+            },
+            onEnterManually = {
+                showQrScanner = false
+                manualAuthError = null
+                activeSheet = ActiveSheet.MANUAL_PIN
             }
         )
     }
@@ -1403,7 +1496,8 @@ private fun MainScreenContent(
         }
         PartyQrDialog(
             partyPort = partyPort,
-            pinCode = if (castPhoneInternalAudio) AudioEngineService.activePartyPin else pinCode,
+            pinCode = if (state.castPhoneInternalAudio) AudioEngineService.activePartyPin else state.pinCode,
+            isPartyActive = state.castPhoneInternalAudio,
             onDismiss = { showPartyQrDialog = false },
             onCopied = { scope.launch { snackbarHostState.showSnackbar("Party link copied") } }
         )
@@ -1412,6 +1506,7 @@ private fun MainScreenContent(
     if (showRouteProfileDialog) {
         val route = state.activeOutputRoute
         val savedProf = vm.loadRouteProfile(route)
+        val isBtRoute = route == "Bluetooth" || state.btEarbudsDetected
         AlertDialog(
             onDismissRequest = { showRouteProfileDialog = false },
             containerColor = tokens.surface1,
@@ -1420,7 +1515,10 @@ private fun MainScreenContent(
             shape = RoundedCornerShape(24.dp),
             title = { Text("Output Route · $route") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         text = if (savedProf != null) {
                             "Saved DSP: Pre %+.1f · Bass %+.1f · Mid %+.1f · Treble %+.1f dB".format(
@@ -1432,8 +1530,11 @@ private fun MainScreenContent(
                         } else {
                             "No custom EQ/Pre-Amp profile saved for $route yet."
                         },
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = tokens.textSecondary
                     )
                     Row(
@@ -1459,11 +1560,102 @@ private fun MainScreenContent(
                             onCheckedChange = { vm.setPerRouteProfilesEnabled(it) }
                         )
                     }
+
+                    // Direct BT Lip-Sync calibration inside BT route dialog
+                    if (isBtRoute) {
+                        HorizontalDivider(color = tokens.borderHair)
+                        val isAuto = state.btDelayOverrideMs == AudioEngineService.BT_DELAY_OVERRIDE_AUTO_MS
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "BT Lip-Sync Delay",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = if (isAuto) "Auto" else "+${state.btDelayOverrideMs} ms",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                color = tokens.accent
+                            )
+                        }
+                        StudioSlider(
+                            value = state.btDelayOverrideMs.toFloat().coerceIn(0f, 400f),
+                            onValueChange = { v -> applyBtOverrideLive(v.roundToInt()) },
+                            onValueChangeFinished = { commitBtOverride() },
+                            valueRange = 0f..400f
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = tokens.surface2,
+                                border = BorderStroke(1.dp, tokens.borderHair),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp)
+                                    .clickable {
+                                        val next = (state.btDelayOverrideMs - 10).coerceAtLeast(0)
+                                        applyBtOverrideLive(next)
+                                        commitBtOverride()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("-10 ms", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isAuto) tokens.accentSoft else tokens.surface2,
+                                border = BorderStroke(1.dp, if (isAuto) tokens.accent else tokens.borderHair),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp)
+                                    .clickable { resetBtOverrideAuto() }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        "Auto",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isAuto) tokens.accent else tokens.textPrimary
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = tokens.surface2,
+                                border = BorderStroke(1.dp, tokens.borderHair),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp)
+                                    .clickable {
+                                        val next = (state.btDelayOverrideMs + 10).coerceAtMost(400)
+                                        applyBtOverrideLive(next)
+                                        commitBtOverride()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("+10 ms", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = tokens.textPrimary)
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    vm.saveRouteProfile(route, preampGainDb, bassDb, vocalDb, trebleDb)
+                    val snap = vm.uiState.value
+                    vm.saveRouteProfile(route, snap.preampGainDb, snap.bassDb, snap.vocalDb, snap.trebleDb)
                     showRouteProfileDialog = false
                     scope.launch { snackbarHostState.showSnackbar("Saved EQ + Pre-Amp profile for $route") }
                 }) { Text("Save Current EQ") }
@@ -1472,57 +1664,13 @@ private fun MainScreenContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = {
                         vm.resetRouteProfile(route)
-                        preampGainDb = 0f
-                        bassDb = 0f
-                        vocalDb = 0f
-                        trebleDb = 0f
+                        vm.update { it.copy(preampGainDb = 0f, bassDb = 0f, vocalDb = 0f, trebleDb = 0f) }
                         syncAndSaveDsp(updatePreamp = true)
                         showRouteProfileDialog = false
                         scope.launch { snackbarHostState.showSnackbar("Reset $route profile to Flat Studio") }
                     }) { Text("Reset Route") }
                     TextButton(onClick = { showRouteProfileDialog = false }) { Text("Close") }
                 }
-            }
-        )
-    }
-
-    pendingEncryptedHost?.let { host ->
-        AlertDialog(
-            onDismissRequest = { pendingEncryptedHost = null },
-            containerColor = tokens.surface1,
-            titleContentColor = tokens.textPrimary,
-            textContentColor = tokens.textSecondary,
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("Encrypted Host") },
-            text = {
-                Column {
-                    Text("Enter the pairing PIN for ${host.name} (${host.addr})")
-                    OutlinedTextField(
-                        value = promptPinInput,
-                        onValueChange = { promptPinInput = it },
-                        label = { Text("PIN") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = flagshipTextFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = pendingEncryptedHost ?: return@TextButton
-                    pendingEncryptedHost = null
-                    if (promptPinInput.isBlank()) {
-                        scope.launch { snackbarHostState.showSnackbar("PIN is required for this host") }
-                    } else {
-                        connectToHost(target.addr, target.isUsb, promptPinInput)
-                    }
-                }) { Text("Connect") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingEncryptedHost = null }) { Text("Cancel") }
             }
         )
     }

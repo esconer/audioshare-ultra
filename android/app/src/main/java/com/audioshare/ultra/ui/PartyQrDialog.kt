@@ -2,6 +2,7 @@ package com.audioshare.ultra.ui
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -91,15 +92,16 @@ private fun renderQrBitmap(uri: String, sizePx: Int = 512): Bitmap? = runCatchin
 fun PartyQrDialog(
     partyPort: Int,
     pinCode: String,
+    isPartyActive: Boolean = true,
     onDismiss: () -> Unit,
     onCopied: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
-    // Network-interface enumeration and ZXing encoding are both blocking;
-    // keep them off the Main thread so the dialog never janks the audio UI.
-    val endpoints by produceState<List<PhoneNetEndpoint>>(emptyList()) {
+    // Tri-state loading: null = Loading, emptyList() = NoNetwork, non-empty = Ready
+    val loadedEndpoints by produceState<List<PhoneNetEndpoint>?>(null) {
         value = withContext(Dispatchers.Default) { listReachablePartyEndpoints() }
     }
+    val endpoints = loadedEndpoints.orEmpty()
     var selectedIdx by remember { mutableIntStateOf(0) }
     val activeEndpoint = endpoints.getOrNull(selectedIdx)
     val ip = activeEndpoint?.ip
@@ -131,6 +133,21 @@ fun PartyQrDialog(
                 style = MaterialTheme.typography.bodySmall,
                 color = tokens.textSecondary
             )
+            if (!isPartyActive) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = tokens.warnSoft,
+                    border = BorderStroke(1.dp, tokens.warn.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Party Mode is currently off. Turn on Party Mode so friends can receive audio when they scan.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.warn,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
             if (endpoints.size > 1) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     endpoints.forEachIndexed { idx, ep ->
@@ -145,36 +162,54 @@ fun PartyQrDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 120.dp)
                     .padding(vertical = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
-                // Delegate-backed State properties have a custom getter, so
-                // Kotlin cannot smart-cast them; capture into a local first.
                 val bitmap = qrBitmap
-                if (bitmap != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(224.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White)
-                            .padding(10.dp)
-                    ) {
-                        val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
-                        Image(
-                            bitmap = imageBitmap,
-                            contentDescription = "Party Pairing QR Code",
-                            modifier = Modifier.fillMaxSize()
-                        )
+                when {
+                    loadedEndpoints == null || (uri != null && bitmap == null) -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = tokens.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "Preparing Party QR...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textSecondary
+                            )
+                        }
+                    }
+                    bitmap != null -> {
+                        Box(
+                            modifier = Modifier
+                                .size(224.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(10.dp)
+                        ) {
+                            val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+                            Image(
+                                bitmap = imageBitmap,
+                                contentDescription = "Party Pairing QR Code",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }
-            if (uri == null) {
+            if (loadedEndpoints != null && uri == null) {
                 Text(
                     "Enable Wi-Fi or Mobile Hotspot to generate a Party QR",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
-            } else {
+            } else if (uri != null) {
                 Text(
                     uri,
                     fontFamily = FontFamily.Monospace,
@@ -184,7 +219,8 @@ fun PartyQrDialog(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 FlagshipSecondaryButton(
                     onClick = {
