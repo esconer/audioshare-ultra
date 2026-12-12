@@ -949,20 +949,35 @@ impl Default for NightModeCompressor {
 pub struct LatencySonar;
 
 impl LatencySonar {
+    /// Precomputed 2.5 ms (120-frame) Hann-windowed 3.5 -> 7.0 kHz sonar chirp
+    /// template cached via `OnceLock` to avoid per-subframe sin/cos evaluation.
+    #[inline]
+    fn chirp_template() -> &'static [f32; 120] {
+        static CHIRP_TEMPLATE: std::sync::OnceLock<[f32; 120]> = std::sync::OnceLock::new();
+        CHIRP_TEMPLATE.get_or_init(|| {
+            let mut tmpl = [0.0f32; 120];
+            for (i, slot) in tmpl.iter_mut().enumerate() {
+                let t = (i as f32) / 120.0;
+                // Hann window envelope so the chirp has zero click artifacts
+                let window = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos());
+                // The phase below is `i * 2pi * freq / 48000`, so the true
+                // instantaneous frequency is d(phase)/d(time) = f0 + 2*delta*t.
+                // Use delta = 1750 Hz to get the intended 3.5 -> 7.0 kHz sweep;
+                // a delta of 3500 actually swept up to 10.5 kHz.
+                let freq = 3500.0 + 1750.0 * t;
+                *slot =
+                    ((i as f32) * 2.0 * std::f32::consts::PI * freq / 48_000.0).sin() * window;
+            }
+            tmpl
+        })
+    }
+
     /// Injects a 2.5ms (120-frame) 3.5kHz -> 7.0kHz swept sonar pulse into a stereo subframe
     #[inline]
     pub fn inject_chirp(stereo_subframe: &mut [f32; 240]) {
-        for i in 0..120 {
-            let t = (i as f32) / 120.0;
-            // Hann window envelope so the chirp has zero click artifacts
-            let window = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos());
-            // The phase below is `i * 2pi * freq / 48000`, so the true
-            // instantaneous frequency is d(phase)/d(time) = f0 + 2*delta*t.
-            // Use delta = 1750 Hz to get the intended 3.5 -> 7.0 kHz sweep;
-            // a delta of 3500 actually swept up to 10.5 kHz.
-            let freq = 3500.0 + 1750.0 * t;
-            let sample =
-                ((i as f32) * 2.0 * std::f32::consts::PI * freq / 48_000.0).sin() * window * 0.80;
+        let tmpl = Self::chirp_template();
+        for (i, &t) in tmpl.iter().enumerate() {
+            let sample = t * 0.80;
             stereo_subframe[i * 2] = sample;
             stereo_subframe[i * 2 + 1] = sample;
         }
@@ -993,15 +1008,10 @@ impl LatencySonar {
             return false;
         }
 
-        // Matched-filter check against the 3.5 -> 7.0 kHz chirp template across
-        // split offsets so steady single tones (e.g. 5 kHz) do not false-trigger.
-        let mut tmpl = [0.0f32; 120];
-        for (i, slot) in tmpl.iter_mut().enumerate() {
-            let t = (i as f32) / 120.0;
-            let window = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos());
-            let freq = 3500.0 + 1750.0 * t;
-            *slot = ((i as f32) * 2.0 * std::f32::consts::PI * freq / 48_000.0).sin() * window;
-        }
+        // Matched-filter check against the precomputed 3.5 -> 7.0 kHz chirp
+        // template across split offsets so steady single tones (e.g. 5 kHz) do
+        // not false-trigger.
+        let tmpl = Self::chirp_template();
 
         let mut best_corr = 0.0f32;
         for shift in -80i32..=80i32 {
@@ -2530,4 +2540,25 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn perf_latency_sonar_chirp_template_cached_and_bit_exact() {
+        let t1 = LatencySonar::chirp_template();
+        let t2 = LatencySonar::chirp_template();
+        assert!(
+            std::ptr::eq(t1, t2),
+            "chirp template must be cached in a static OnceLock"
+        );
+        for (i, &val) in t1.iter().enumerate() {
+            let t = (i as f32) / 120.0;
+            let window = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t).cos());
+            let freq = 3500.0 + 1750.0 * t;
+            let expected =
+                ((i as f32) * 2.0 * std::f32::consts::PI * freq / 48_000.0).sin() * window;
+            assert_eq!(val.to_bits(), expected.to_bits());
+        }
+        let mut buf = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut buf);
+        assert!(LatencySonar::detect_chirp_return(&buf));
+    }
 }

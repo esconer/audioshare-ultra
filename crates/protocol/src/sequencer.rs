@@ -254,7 +254,7 @@ impl ZeroJitterSequencer {
     #[inline]
     pub fn clear_slot(&self, seq: u16) {
         let slot = &self.slots[(seq as usize) & RING_MASK];
-        loop {
+        for _ in 0..POP_BUSY_SPIN_LIMIT {
             let cur = slot.state.load(Ordering::Acquire);
             let cur_seq = (cur >> 16) as u16;
             let cur_status = cur & 0xFFFF;
@@ -305,12 +305,20 @@ impl ZeroJitterSequencer {
             let cur = slot.state.load(Ordering::Acquire);
             let cur_seq = (cur >> 16) as u16;
             let cur_status = cur & 0xFFFF;
-            if cur_seq == seq && cur_status == STATUS_PRIMARY_LOSSLESS {
-                return false;
-            }
             if cur_status == STATUS_BUSY {
                 std::hint::spin_loop();
                 continue;
+            }
+            if cur_status != STATUS_EMPTY {
+                if cur_seq == seq {
+                    if cur_status == STATUS_PRIMARY_LOSSLESS {
+                        return false;
+                    }
+                } else if (seq.wrapping_sub(cur_seq) as i16) < 0 {
+                    // Reject stale/delayed primary frame from an older 256-slot epoch
+                    // so it cannot clobber a newer live slot sharing this ring index.
+                    return false;
+                }
             }
             if slot
                 .state
@@ -344,8 +352,20 @@ impl ZeroJitterSequencer {
         let cur_seq = (cur >> 16) as u16;
         let cur_status = cur & 0xFFFF;
 
-        if cur_status == STATUS_BUSY || (cur_seq == target_seq && cur_status != STATUS_EMPTY) {
+        if cur_status == STATUS_BUSY {
             return false;
+        }
+        if cur_status != STATUS_EMPTY {
+            if cur_seq == target_seq {
+                return false;
+            }
+            // Reject stale/delayed FEC from an older 256-slot epoch and never
+            // downgrade an unconsumed primary frame sharing this ring index.
+            if (target_seq.wrapping_sub(cur_seq) as i16) < 0
+                || cur_status == STATUS_PRIMARY_LOSSLESS
+            {
+                return false;
+            }
         }
 
         let busy_state = ((target_seq as u32) << 16) | STATUS_BUSY;
@@ -1907,6 +1927,92 @@ mod tests {
         assert!(
             max_d2 < 0.035,
             "FEC splice created excessive second-difference kink on 1 kHz tone: max_d2={max_d2}"
+        );
+    }
+
+    #[test]
+    fn bug_proto_01_epoch_aware_push_primary_and_fec_reject_stale_and_clobber() {
+        let mut seq = ZeroJitterSequencer::new();
+        let primary_10 = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        let fec_266 = [-0.75f32; SUBFRAME_STEREO_SAMPLES];
+        let primary_266 = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+        let stale_10 = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Forward alias: slot 10 holds an unconsumed primary frame (seq 10).
+        // FEC for seq 266 (10 + RING_SLOTS) shares the same ring slot and must
+        // NOT downgrade or clobber live primary seq 10.
+        assert!(seq.push_primary(10, &primary_10));
+        assert!(
+            !seq.try_heal_with_fec(10u16.wrapping_add(RING_SLOTS as u16), &fec_266),
+            "FEC for aliased future epoch must not clobber unconsumed primary slot"
+        );
+        assert!(seq.has_primary(10));
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(10, &mut out), STATUS_PRIMARY_LOSSLESS);
+        assert!((out[SUBFRAME_STEREO_SAMPLES - 1] - 0.25).abs() < 1e-5);
+
+        // Backward alias: slot 10 holds live primary seq 266.
+        // A stale/delayed primary or FEC from older epoch seq 10 must be rejected.
+        let seq_new = 10u16.wrapping_add(RING_SLOTS as u16);
+        assert!(seq.push_primary(seq_new, &primary_266));
+        assert!(
+            !seq.push_primary(10, &stale_10),
+            "stale primary from older epoch must not clobber newer primary"
+        );
+        assert!(
+            !seq.try_heal_with_fec(10, &stale_10),
+            "stale FEC from older epoch must not clobber newer primary"
+        );
+        assert!(seq.has_primary(seq_new));
+
+        // Backward alias over u16 wraparound: live seq 220 vs stale seq 65500 (-256).
+        let wrap_new = 220u16;
+        let wrap_old = wrap_new.wrapping_sub(RING_SLOTS as u16);
+        assert!(seq.try_heal_with_fec(wrap_new, &fec_266));
+        assert!(
+            !seq.push_primary(wrap_old, &stale_10),
+            "stale pre-wrap primary must not clobber post-wrap FEC slot"
+        );
+        assert!(
+            !seq.try_heal_with_fec(wrap_old, &stale_10),
+            "stale pre-wrap FEC must not clobber post-wrap FEC slot"
+        );
+        assert!(!seq.is_slot_missing(wrap_new));
+
+        // Forward primary upgrade across epochs (newer primary overwriting older unconsumed slot)
+        // must still succeed.
+        let newer_epoch = wrap_new.wrapping_add(RING_SLOTS as u16);
+        assert!(seq.push_primary(newer_epoch, &primary_266));
+        assert!(seq.has_primary(newer_epoch));
+    }
+
+    #[test]
+    fn hyp_proto_01_clear_slot_bounds_busy_spin() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let seq = Arc::new(ZeroJitterSequencer::new());
+        let target_seq = 42u16;
+        let idx = (target_seq as usize) & RING_MASK;
+        seq.slots[idx]
+            .state
+            .store(((target_seq as u32) << 16) | STATUS_BUSY, Ordering::Release);
+
+        let seq_clone = Arc::clone(&seq);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            seq_clone.clear_slot(target_seq);
+            let _ = tx.send(());
+        });
+
+        let finished = rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        // Release BUSY so the worker thread can exit cleanly even on RED failure.
+        seq.slots[idx].state.store(STATUS_EMPTY, Ordering::Release);
+        let _ = handle.join();
+
+        assert!(
+            finished,
+            "clear_slot spun indefinitely on a stuck STATUS_BUSY slot"
         );
     }
 }

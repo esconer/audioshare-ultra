@@ -84,13 +84,32 @@ impl SessionKey {
         let key = pbkdf2_hmac_array::<Sha256, 32>(pin.as_bytes(), PIN_KDF_SALT, PIN_KDF_ROUNDS);
         let mut session_salt = [0u8; NONCE_SALT_LEN];
         if getrandom::getrandom(&mut session_salt).is_err() {
-            let fallback = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u32;
-            session_salt = fallback.to_be_bytes();
+            session_salt = Self::fallback_session_salt();
         }
         Self { key, session_salt }
+    }
+
+    /// Monotonic-counter + PID + nanosecond-clock fallback salt used only when
+    /// OS CSPRNG (`getrandom`) returns an error, preventing duplicate salts on
+    /// coarse-clock rapid reconnects.
+    fn fallback_session_salt() -> [u8; NONCE_SALT_LEN] {
+        static FALLBACK_COUNTER: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(1);
+        let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut x = (nanos as u32)
+            ^ ((nanos >> 32) as u32)
+            ^ std::process::id().rotate_left(13)
+            ^ seq.wrapping_mul(0x9E37_79B9);
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x85EB_CA6B);
+        x ^= x >> 13;
+        x = x.wrapping_mul(0xC2B2_AE35);
+        x ^= x >> 16;
+        x.to_be_bytes()
     }
 
     /// Return the current 4-byte per-session nonce salt.
@@ -527,5 +546,17 @@ mod tests {
         let mut buf = ciphertext;
         assert!(key.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
         assert_eq!(buf, plaintext);
+    }
+
+    #[test]
+    fn hyp_proto_03_fallback_session_salt_is_unique_across_rapid_calls() {
+        let mut seen = std::collections::HashSet::with_capacity(256);
+        for _ in 0..256 {
+            let salt = SessionKey::fallback_session_salt();
+            assert!(
+                seen.insert(salt),
+                "fallback_session_salt collided across rapid calls: {salt:?}"
+            );
+        }
     }
 }

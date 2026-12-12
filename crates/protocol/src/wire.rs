@@ -279,10 +279,21 @@ pub fn is_legacy_v2_packet(buf: &[u8]) -> bool {
 
 /// Replay gate for authenticated feedback. Unencrypted LAN/party feedback has
 /// no sequence guarantee, so the check applies only when a session key is
-/// active. Used by both HostEngine and PhoneMicTransmitter.
+/// active.
+///
+/// Uses signed modular `u32` wraparound arithmetic matching
+/// [`FeedbackReplayWindow`] and rejects reserved sequence `0` when
+/// authenticated. Prefer [`FeedbackReplayWindow`] for production receivers
+/// that need out-of-order tolerance.
 #[inline]
 pub fn feedback_is_replay(authenticated: bool, seq: u32, last_seq: u32) -> bool {
-    authenticated && seq <= last_seq
+    if !authenticated {
+        return false;
+    }
+    if seq == 0 {
+        return true;
+    }
+    last_seq != 0 && (seq.wrapping_sub(last_seq) as i32) <= 0
 }
 
 /// Sliding replay window for authenticated feedback sequence numbers.
@@ -1335,5 +1346,26 @@ mod tests {
                 "mode {non_preset} must not map to StreamPreset"
             );
         }
+    }
+
+    #[test]
+    fn bug_proto_03_feedback_is_replay_handles_u32_wraparound_and_zero() {
+        // Reserved seq 0 must always be treated as replay when authenticated.
+        assert!(feedback_is_replay(true, 0, 0));
+        assert!(feedback_is_replay(true, 0, 1));
+        assert!(!feedback_is_replay(false, 0, 0));
+
+        // First authenticated packet (last_seq == 0) accepts any non-zero seq,
+        // including high values near u32::MAX.
+        assert!(!feedback_is_replay(true, 1, 0));
+        assert!(!feedback_is_replay(true, u32::MAX, 0));
+
+        // Wraparound from u32::MAX -> 1 must be accepted as fresh, not locked out.
+        assert!(!feedback_is_replay(true, 1, u32::MAX));
+        assert!(!feedback_is_replay(true, 5, u32::MAX - 2));
+
+        // Pre-wrap values after wrapping to 1 must be rejected as replays.
+        assert!(feedback_is_replay(true, u32::MAX, 1));
+        assert!(feedback_is_replay(true, u32::MAX, u32::MAX));
     }
 }

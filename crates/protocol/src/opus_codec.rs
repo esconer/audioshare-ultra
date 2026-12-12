@@ -793,6 +793,17 @@ impl OpusStreamDecoder {
     /// The output is 240 interleaved f32 stereo samples in the usual
     /// ±1.0 convention. Returns `false` for a foreign tag, a malformed
     /// packet, or a frame-size mismatch.
+    #[inline]
+    fn sanitize_decoded_samples(samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            *s = if s.is_finite() {
+                s.clamp(-1.0e6, 1.0e6)
+            } else {
+                0.0
+            };
+        }
+    }
+
     pub fn decode_subframe(
         &mut self,
         encoded: &[u8],
@@ -804,10 +815,15 @@ impl OpusStreamDecoder {
         if encoded.len() - 1 > MAX_OPUS_PACKET_BYTES {
             return false;
         }
-        self.inner
+        let ok = self
+            .inner
             .decode(&encoded[1..], SUBFRAME_FRAMES, out_f32)
             .map(|frames| frames == SUBFRAME_FRAMES)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if ok {
+            Self::sanitize_decoded_samples(out_f32);
+        }
+        ok
     }
 
     /// Sequence-aware decode for a real-time stream.
@@ -895,6 +911,7 @@ impl OpusStreamDecoder {
                         .map(|frames| frames == SUBFRAME_FRAMES)
                         .unwrap_or(false);
                     if decoded {
+                        Self::sanitize_decoded_samples(&mut concealment);
                         let missed_seq = start_miss_seq.wrapping_add(i as u16);
                         // Each concealment frame advances the stateful CELT
                         // MDCT overlap, so `last_seq` must track the last
@@ -932,6 +949,7 @@ impl OpusStreamDecoder {
             .map(|frames| frames == SUBFRAME_FRAMES)
             .unwrap_or(false);
         if ok {
+            Self::sanitize_decoded_samples(out_f32);
             self.last_seq = Some(seq);
         }
         ok
@@ -956,6 +974,7 @@ impl OpusStreamDecoder {
             .decode(&encoded[1..], max_frames, &mut out_f32[..max_frames * CHANNELS])
             .ok()?;
         OpusFrameSize::from_frames(frames)?;
+        Self::sanitize_decoded_samples(&mut out_f32[..frames * CHANNELS]);
         Some(frames)
     }
 
@@ -1025,10 +1044,15 @@ impl OpusStreamDecoder {
         if out_f32.len() < samples {
             return false;
         }
-        self.inner
+        let ok = self
+            .inner
             .decode(&[], frames, &mut out_f32[..samples])
             .map(|decoded| decoded == frames)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if ok {
+            Self::sanitize_decoded_samples(&mut out_f32[..samples]);
+        }
+        ok
     }
 }
 
@@ -1891,5 +1915,53 @@ mod tests {
         );
         assert_eq!(decoder.last_seq, Some(13));
     }
-}
 
+    #[test]
+    fn hyp_proto_02_sanitize_decoded_samples_and_non_finite_roundtrip() {
+        let mut samples = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0e6,
+            -2.0e6,
+            0.25,
+            -0.5,
+        ];
+        OpusStreamDecoder::sanitize_decoded_samples(&mut samples);
+        assert_eq!(samples, [0.0, 0.0, 0.0, 1.0e6, -1.0e6, 0.25, -0.5]);
+
+        // Verify encode_subframe_f32 + encode_frame_f32 with NaN/Inf inputs
+        // produce valid packets whose decoded & PLC outputs are 100% finite.
+        let mut encoder = OpusStreamEncoder::new(192).expect("create Opus encoder");
+        let mut decoder = OpusStreamDecoder::new().expect("create Opus decoder");
+        let mut poisoned_sf = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+        poisoned_sf[0] = f32::NAN;
+        poisoned_sf[17] = f32::INFINITY;
+        poisoned_sf[42] = f32::NEG_INFINITY;
+        let mut pkt = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+        let len = encoder
+            .encode_subframe_f32(&poisoned_sf, 192, &mut pkt)
+            .expect("encode poisoned subframe");
+        let mut out_sf = [f32::NAN; SUBFRAME_STEREO_SAMPLES];
+        assert!(decoder.decode_subframe(&pkt[..len], &mut out_sf));
+        assert!(out_sf.iter().all(|s| s.is_finite()));
+
+        let mut plc_sf = [f32::NAN; SUBFRAME_STEREO_SAMPLES];
+        assert!(decoder.decode_plc(2, &mut plc_sf));
+        assert!(plc_sf.iter().all(|s| s.is_finite()));
+
+        let mut poisoned_5ms = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+        poisoned_5ms[5] = f32::NAN;
+        poisoned_5ms[99] = f32::INFINITY;
+        let mut pkt_5ms = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+        let len_5ms = encoder
+            .encode_frame_f32(&poisoned_5ms, OpusFrameSize::Ms5, 192, &mut pkt_5ms)
+            .expect("encode poisoned 5ms frame");
+        let mut out_5ms = [f32::NAN; OpusFrameSize::Ms5.stereo_samples()];
+        assert_eq!(
+            decoder.decode_frame(&pkt_5ms[..len_5ms], &mut out_5ms),
+            Some(OpusFrameSize::Ms5.frames_per_channel())
+        );
+        assert!(out_5ms.iter().all(|s| s.is_finite()));
+    }
+}
