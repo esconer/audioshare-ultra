@@ -386,9 +386,11 @@ pub enum WireError {
 }
 
 impl WireHeader {
-    /// Branchless L1-cache 256-entry byte lookup table for CRC-16-CCITT (poly 0x1021).
-    const CRC16_BYTE_LUT: [u16; 256] = {
-        let mut table = [0u16; 256];
+    /// L1-cache Slice-by-16 lookup tables (8 KB) for CRC-16-CCITT (poly 0x1021).
+    /// `table[0]` is the standard 1-byte LUT; `table[k]` folds one additional zero
+    /// byte per level so 8-byte slices and 16-byte wire headers execute with full ILP.
+    const CRC16_SLICE_LUT: [[u16; 256]; 16] = {
+        let mut tables = [[0u16; 256]; 16];
         let mut i = 0usize;
         while i < 256 {
             let mut crc = (i as u16) << 8;
@@ -401,25 +403,66 @@ impl WireHeader {
                 }
                 bit += 1;
             }
-            table[i] = crc;
+            tables[0][i] = crc;
             i += 1;
         }
-        table
+        let mut t = 1usize;
+        while t < 16 {
+            let mut j = 0usize;
+            while j < 256 {
+                let prev = tables[t - 1][j];
+                tables[t][j] = (prev << 8) ^ tables[0][(prev >> 8) as usize];
+                j += 1;
+            }
+            t += 1;
+        }
+        tables
     };
 
     #[inline]
     pub(crate) fn compute_crc16_slice(bytes: &[u8]) -> u16 {
+        let t = &Self::CRC16_SLICE_LUT;
         let mut crc: u16 = 0xFFFF;
-        for &b in bytes {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            crc = t[7][(((crc >> 8) as u8) ^ c[0]) as usize]
+                ^ t[6][((crc as u8) ^ c[1]) as usize]
+                ^ t[5][c[2] as usize]
+                ^ t[4][c[3] as usize]
+                ^ t[3][c[4] as usize]
+                ^ t[2][c[5] as usize]
+                ^ t[1][c[6] as usize]
+                ^ t[0][c[7] as usize];
+        }
+        for &b in rem {
             let idx = ((crc >> 8) as u8) ^ b;
-            crc = (crc << 8) ^ Self::CRC16_BYTE_LUT[idx as usize];
+            crc = (crc << 8) ^ t[0][idx as usize];
         }
         crc
     }
 
     #[inline]
     pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
-        Self::compute_crc16_slice(bytes_16)
+        let t = &Self::CRC16_SLICE_LUT;
+        // All 16 table lookups are data-independent (init CRC = 0xFFFF XORs into
+        // bytes 0 and 1), eliminating serial dependency across the 16-byte header.
+        let a = t[15][(bytes_16[0] ^ 0xFF) as usize]
+            ^ t[14][(bytes_16[1] ^ 0xFF) as usize]
+            ^ t[13][bytes_16[2] as usize]
+            ^ t[12][bytes_16[3] as usize];
+        let b = t[11][bytes_16[4] as usize]
+            ^ t[10][bytes_16[5] as usize]
+            ^ t[9][bytes_16[6] as usize]
+            ^ t[8][bytes_16[7] as usize];
+        let c = t[7][bytes_16[8] as usize]
+            ^ t[6][bytes_16[9] as usize]
+            ^ t[5][bytes_16[10] as usize]
+            ^ t[4][bytes_16[11] as usize];
+        let d = t[3][bytes_16[12] as usize]
+            ^ t[2][bytes_16[13] as usize]
+            ^ t[1][bytes_16[14] as usize]
+            ^ t[0][bytes_16[15] as usize];
+        (a ^ b) ^ (c ^ d)
     }
 
     #[inline]
@@ -1189,6 +1232,41 @@ mod tests {
             lut_crc, ref_crc,
             "Byte LUT CRC must match bitwise CRC-16-CCITT exactly"
         );
+
+        // Verify Slice-by-8 and Slice-by-16 match bit-by-bit reference across
+        // all lengths 0..=64 and deterministic pseudo-random payloads.
+        let ref_slice = |data: &[u8]| -> u16 {
+            let mut r: u16 = 0xFFFF;
+            for &b in data {
+                r ^= (b as u16) << 8;
+                for _ in 0..8 {
+                    if (r & 0x8000) != 0 {
+                        r = (r << 1) ^ 0x1021;
+                    } else {
+                        r <<= 1;
+                    }
+                }
+            }
+            r
+        };
+        let mut state = 0x1234_5678u32;
+        let mut buf = [0u8; 64];
+        for len in 0..=64usize {
+            for b in &mut buf[..len] {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (state >> 24) as u8;
+            }
+            let expected = ref_slice(&buf[..len]);
+            assert_eq!(
+                WireHeader::compute_crc16_slice(&buf[..len]),
+                expected,
+                "compute_crc16_slice mismatch at len={len}"
+            );
+            if len == HEADER_AAD_LEN {
+                let arr: &[u8; HEADER_AAD_LEN] = buf[..HEADER_AAD_LEN].try_into().unwrap();
+                assert_eq!(WireHeader::compute_crc16(arr), expected);
+            }
+        }
     }
 
 

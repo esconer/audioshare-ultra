@@ -844,7 +844,7 @@ fn zigzag_decode(zz: u32) -> i32 {
 }
 
 #[inline(always)]
-fn encode_channel_lpc_zz(
+fn encode_channel_lpc_zz_scalar(
     samples: &[i32; SUBFRAME_FRAMES],
     order: u8,
     out_zz: &mut [u32; SUBFRAME_FRAMES],
@@ -884,58 +884,24 @@ fn encode_channel_lpc_zz(
     }
 }
 
-#[inline(always)]
-fn decode_channel_lpc(
-    zz: &[u32; SUBFRAME_FRAMES],
-    order: u8,
-    out: &mut [i32; SUBFRAME_FRAMES],
-) {
-    match order {
-        0 => {
-            for i in 0..SUBFRAME_FRAMES {
-                out[i] = zigzag_decode(zz[i]);
-            }
-        }
-        1 => {
-            let x0 = zigzag_decode(zz[0]);
-            out[0] = x0;
-            let mut prev = x0;
-            for i in 1..SUBFRAME_FRAMES {
-                let cur = prev.wrapping_add(zigzag_decode(zz[i]));
-                out[i] = cur;
-                prev = cur;
-            }
-        }
-        _ => {
-            let x0 = zigzag_decode(zz[0]);
-            let x1 = x0.wrapping_add(zigzag_decode(zz[1]));
-            out[0] = x0;
-            out[1] = x1;
-            let mut prev2 = x0;
-            let mut prev1 = x1;
-            for i in 2..SUBFRAME_FRAMES {
-                let pred = prev1.wrapping_shl(1).wrapping_sub(prev2);
-                let cur = pred.wrapping_add(zigzag_decode(zz[i]));
-                out[i] = cur;
-                prev2 = prev1;
-                prev1 = cur;
-            }
-        }
-    }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum_epi32_avx2(v: core::arch::x86_64::__m256i) -> u32 {
+    use core::arch::x86_64::*;
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256(v, 1);
+    let sum4 = _mm_add_epi32(lo, hi);
+    let sum2 = _mm_add_epi32(sum4, _mm_srli_si128(sum4, 8));
+    let sum1 = _mm_add_epi32(sum2, _mm_srli_si128(sum2, 4));
+    _mm_cvtsi128_si32(sum1) as u32
 }
 
-/// Encode 2.5ms (240 interleaved stereo i16 samples) with 0.0ms lookahead and
-/// 100% bit-exact lossless reconstruction using adaptive 0/1/2-order LPC and
-/// nibble-packed block bit-widths (`TAG_LPC_ADAPTIVE`).
-pub fn encode_lossless_subframe(
+#[inline(always)]
+fn mid_side_and_orders_scalar(
     pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
-    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
-) -> usize {
-    let mut mid_buf = [0i32; SUBFRAME_FRAMES];
-    let mut side_buf = [0i32; SUBFRAME_FRAMES];
-
-    // 1. Reversible Mid-Side Decorrelation + single-pass L1 energy estimation
-    // for orders 0, 1, and 2 (peel i = 0, 1 so 2..SUBFRAME_FRAMES is branchless).
+    mid_buf: &mut [i32; SUBFRAME_FRAMES],
+    side_buf: &mut [i32; SUBFRAME_FRAMES],
+) -> (u8, u8) {
     let s0 = (pcm_stereo[0] as i32) - (pcm_stereo[1] as i32);
     let m0 = (pcm_stereo[1] as i32) + (s0 >> 1);
     mid_buf[0] = m0;
@@ -999,11 +965,511 @@ pub fn encode_lossless_subframe(
     } else {
         0
     };
+    (m_order, s_order)
+}
+
+/// Pack 8 zigzag residuals of width `1..=16` bits into `out[cursor..cursor + bit_width]`
+/// using pure 64-bit register ops (no `u128` variable shifts).
+#[inline(always)]
+fn pack_block8_u64(block: &[u32; 8], bit_width: u8, out: &mut [u8], cursor: usize) {
+    let bw = bit_width as u32;
+    let block_bytes = bit_width as usize;
+    if bit_width <= 8 {
+        let w = (block[0] as u64)
+            | ((block[1] as u64) << bw)
+            | ((block[2] as u64) << (bw * 2))
+            | ((block[3] as u64) << (bw * 3))
+            | ((block[4] as u64) << (bw * 4))
+            | ((block[5] as u64) << (bw * 5))
+            | ((block[6] as u64) << (bw * 6))
+            | ((block[7] as u64) << (bw * 7));
+        let bytes = w.to_le_bytes();
+        if cursor + 8 <= out.len() {
+            out[cursor..cursor + 8].copy_from_slice(&bytes);
+        } else {
+            out[cursor..cursor + block_bytes].copy_from_slice(&bytes[..block_bytes]);
+        }
+    } else {
+        let lo4 = (block[0] as u64)
+            | ((block[1] as u64) << bw)
+            | ((block[2] as u64) << (bw * 2))
+            | ((block[3] as u64) << (bw * 3));
+        let hi4 = (block[4] as u64)
+            | ((block[5] as u64) << bw)
+            | ((block[6] as u64) << (bw * 2))
+            | ((block[7] as u64) << (bw * 3));
+        let s = bw * 4; // 36..=64
+        let (w_lo, w_hi) = if s == 64 {
+            (lo4, hi4)
+        } else {
+            (lo4 | (hi4 << s), hi4 >> (64 - s))
+        };
+        let lo_bytes = w_lo.to_le_bytes();
+        let hi_bytes = w_hi.to_le_bytes();
+        if cursor + 16 <= out.len() {
+            out[cursor..cursor + 8].copy_from_slice(&lo_bytes);
+            out[cursor + 8..cursor + 16].copy_from_slice(&hi_bytes);
+        } else {
+            out[cursor..cursor + 8].copy_from_slice(&lo_bytes);
+            out[cursor + 8..cursor + block_bytes].copy_from_slice(&hi_bytes[..block_bytes - 8]);
+        }
+    }
+}
+
+/// Unpack 8 zigzag residuals of width `1..=16` bits from `encoded[cursor..cursor + bit_width]`
+/// using pure 64-bit register ops (no `u128` variable shifts).
+#[inline(always)]
+fn unpack_block8_u64(encoded: &[u8], cursor: usize, bit_width: u8, block: &mut [u32; 8]) {
+    let bw = bit_width as u32;
+    let block_bytes = bit_width as usize;
+    let mask = (1u64 << bw) - 1;
+    if bit_width <= 8 {
+        let w = if cursor + 8 <= encoded.len() {
+            u64::from_le_bytes(encoded[cursor..cursor + 8].try_into().unwrap())
+        } else {
+            let mut tmp = [0u8; 8];
+            tmp[..block_bytes].copy_from_slice(&encoded[cursor..cursor + block_bytes]);
+            u64::from_le_bytes(tmp)
+        };
+        block[0] = (w & mask) as u32;
+        block[1] = ((w >> bw) & mask) as u32;
+        block[2] = ((w >> (bw * 2)) & mask) as u32;
+        block[3] = ((w >> (bw * 3)) & mask) as u32;
+        block[4] = ((w >> (bw * 4)) & mask) as u32;
+        block[5] = ((w >> (bw * 5)) & mask) as u32;
+        block[6] = ((w >> (bw * 6)) & mask) as u32;
+        block[7] = ((w >> (bw * 7)) & mask) as u32;
+    } else {
+        let (w_lo, w_hi) = if cursor + 16 <= encoded.len() {
+            let lo = u64::from_le_bytes(encoded[cursor..cursor + 8].try_into().unwrap());
+            let hi = u64::from_le_bytes(encoded[cursor + 8..cursor + 16].try_into().unwrap());
+            (lo, hi)
+        } else {
+            let lo = u64::from_le_bytes(encoded[cursor..cursor + 8].try_into().unwrap());
+            let mut tmp = [0u8; 8];
+            tmp[..block_bytes - 8].copy_from_slice(&encoded[cursor + 8..cursor + block_bytes]);
+            (lo, u64::from_le_bytes(tmp))
+        };
+        block[0] = (w_lo & mask) as u32;
+        block[1] = ((w_lo >> bw) & mask) as u32;
+        block[2] = ((w_lo >> (bw * 2)) & mask) as u32;
+        block[3] = ((w_lo >> (bw * 3)) & mask) as u32;
+        let s = bw * 4; // 36..=64
+        let hi4 = if s == 64 {
+            w_hi
+        } else {
+            (w_lo >> s) | (w_hi << (64 - s))
+        };
+        block[4] = (hi4 & mask) as u32;
+        block[5] = ((hi4 >> bw) & mask) as u32;
+        block[6] = ((hi4 >> (bw * 2)) & mask) as u32;
+        block[7] = ((hi4 >> (bw * 3)) & mask) as u32;
+    }
+}
+
+#[inline(always)]
+fn decode_channel_lpc(
+    zz: &[u32; SUBFRAME_FRAMES],
+    order: u8,
+    out: &mut [i32; SUBFRAME_FRAMES],
+) {
+    match order {
+        0 => {
+            for i in 0..SUBFRAME_FRAMES {
+                out[i] = zigzag_decode(zz[i]);
+            }
+        }
+        1 => {
+            let x0 = zigzag_decode(zz[0]);
+            out[0] = x0;
+            let mut prev = x0;
+            for i in 1..SUBFRAME_FRAMES {
+                let cur = prev.wrapping_add(zigzag_decode(zz[i]));
+                out[i] = cur;
+                prev = cur;
+            }
+        }
+        _ => {
+            let x0 = zigzag_decode(zz[0]);
+            let x1 = x0.wrapping_add(zigzag_decode(zz[1]));
+            out[0] = x0;
+            out[1] = x1;
+            let mut prev2 = x0;
+            let mut prev1 = x1;
+            for i in 2..SUBFRAME_FRAMES {
+                let pred = prev1.wrapping_shl(1).wrapping_sub(prev2);
+                let cur = pred.wrapping_add(zigzag_decode(zz[i]));
+                out[i] = cur;
+                prev2 = prev1;
+                prev1 = cur;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_lossless_subframe_avx2(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    unsafe {
+        use core::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+
+        let mut mid_uninit = MaybeUninit::<[i32; SUBFRAME_FRAMES]>::uninit();
+        let mut side_uninit = MaybeUninit::<[i32; SUBFRAME_FRAMES]>::uninit();
+        let m_ptr = mid_uninit.as_mut_ptr() as *mut i32;
+        let s_ptr = side_uninit.as_mut_ptr() as *mut i32;
+        let p_ptr = pcm_stereo.as_ptr();
+
+        // Pass 1 (fused): Deinterleave 8 stereo i16 frames -> Mid/Side i32 AND
+        // accumulate exact L1 energies for orders 0, 1, 2 in registers using
+        // permute2x128 + alignr (zero store-to-load forwarding stalls).
+        let raw0 = _mm256_loadu_si256(p_ptr as *const __m256i);
+        let l0 = _mm256_srai_epi32(_mm256_slli_epi32(raw0, 16), 16);
+        let r0 = _mm256_srai_epi32(raw0, 16);
+        let mut prev_s = _mm256_sub_epi32(l0, r0);
+        let mut prev_m = _mm256_add_epi32(r0, _mm256_srai_epi32(prev_s, 1));
+        _mm256_storeu_si256(m_ptr as *mut __m256i, prev_m);
+        _mm256_storeu_si256(s_ptr as *mut __m256i, prev_s);
+
+        let m0 = *m_ptr;
+        let m1 = *m_ptr.add(1);
+        let s0 = *s_ptr;
+        let s1 = *s_ptr.add(1);
+        let mut m_e0: u32 = m0.unsigned_abs() + m1.unsigned_abs();
+        let mut m_e1: u32 = m0.unsigned_abs() + (m1 - m0).unsigned_abs();
+        let mut m_e2: u32 = m_e1;
+        let mut s_e0: u32 = s0.unsigned_abs() + s1.unsigned_abs();
+        let mut s_e1: u32 = s0.unsigned_abs() + (s1 - s0).unsigned_abs();
+        let mut s_e2: u32 = s_e1;
+        for k in 2..8usize {
+            let mc = *m_ptr.add(k);
+            let mp1 = *m_ptr.add(k - 1);
+            let mp2 = *m_ptr.add(k - 2);
+            m_e0 += mc.unsigned_abs();
+            m_e1 += (mc - mp1).unsigned_abs();
+            m_e2 += (mc - ((mp1 << 1) - mp2)).unsigned_abs();
+
+            let sc = *s_ptr.add(k);
+            let sp1 = *s_ptr.add(k - 1);
+            let sp2 = *s_ptr.add(k - 2);
+            s_e0 += sc.unsigned_abs();
+            s_e1 += (sc - sp1).unsigned_abs();
+            s_e2 += (sc - ((sp1 << 1) - sp2)).unsigned_abs();
+        }
+
+        let mut vm0 = _mm256_setzero_si256();
+        let mut vm1 = _mm256_setzero_si256();
+        let mut vm2 = _mm256_setzero_si256();
+        let mut vs0 = _mm256_setzero_si256();
+        let mut vs1 = _mm256_setzero_si256();
+        let mut vs2 = _mm256_setzero_si256();
+
+        let mut i = 8usize;
+        while i < SUBFRAME_FRAMES {
+            let raw = _mm256_loadu_si256(p_ptr.add(i * 2) as *const __m256i);
+            let l = _mm256_srai_epi32(_mm256_slli_epi32(raw, 16), 16);
+            let r = _mm256_srai_epi32(raw, 16);
+            let sc = _mm256_sub_epi32(l, r);
+            let mc = _mm256_add_epi32(r, _mm256_srai_epi32(sc, 1));
+            _mm256_storeu_si256(m_ptr.add(i) as *mut __m256i, mc);
+            _mm256_storeu_si256(s_ptr.add(i) as *mut __m256i, sc);
+
+            let m_bridge = _mm256_permute2x128_si256(prev_m, mc, 0x21);
+            let mp1 = _mm256_alignr_epi8(mc, m_bridge, 12);
+            let mp2 = _mm256_alignr_epi8(mc, m_bridge, 8);
+            let md1 = _mm256_sub_epi32(mc, mp1);
+            let md2 = _mm256_sub_epi32(mc, _mm256_sub_epi32(_mm256_slli_epi32(mp1, 1), mp2));
+            vm0 = _mm256_add_epi32(vm0, _mm256_abs_epi32(mc));
+            vm1 = _mm256_add_epi32(vm1, _mm256_abs_epi32(md1));
+            vm2 = _mm256_add_epi32(vm2, _mm256_abs_epi32(md2));
+
+            let s_bridge = _mm256_permute2x128_si256(prev_s, sc, 0x21);
+            let sp1 = _mm256_alignr_epi8(sc, s_bridge, 12);
+            let sp2 = _mm256_alignr_epi8(sc, s_bridge, 8);
+            let sd1 = _mm256_sub_epi32(sc, sp1);
+            let sd2 = _mm256_sub_epi32(sc, _mm256_sub_epi32(_mm256_slli_epi32(sp1, 1), sp2));
+            vs0 = _mm256_add_epi32(vs0, _mm256_abs_epi32(sc));
+            vs1 = _mm256_add_epi32(vs1, _mm256_abs_epi32(sd1));
+            vs2 = _mm256_add_epi32(vs2, _mm256_abs_epi32(sd2));
+
+            prev_m = mc;
+            prev_s = sc;
+            i += 8;
+        }
+
+        m_e0 += hsum_epi32_avx2(vm0);
+        m_e1 += hsum_epi32_avx2(vm1);
+        m_e2 += hsum_epi32_avx2(vm2);
+        s_e0 += hsum_epi32_avx2(vs0);
+        s_e1 += hsum_epi32_avx2(vs1);
+        s_e2 += hsum_epi32_avx2(vs2);
+
+        let m_order: u8 = if m_e2 <= m_e1 && m_e2 <= m_e0 {
+            2
+        } else if m_e1 <= m_e0 {
+            1
+        } else {
+            0
+        };
+        let s_order: u8 = if s_e2 <= s_e1 && s_e2 <= s_e0 {
+            2
+        } else if s_e1 <= s_e0 {
+            1
+        } else {
+            0
+        };
+
+        // Pass 2 (fused, zero store-to-load stalls): Compute 8-sample LPC+zigzag
+        // in AVX2 registers, extract directly to 4 u64 GPRs for OR-reduction & packing.
+        out[0] = TAG_LPC_ADAPTIVE;
+        out[1] = m_order | (s_order << 2);
+        let mut cursor = 17usize;
+        let mut block_idx = 0usize;
+
+        let mid_ref = mid_uninit.assume_init_ref();
+        let side_ref = side_uninit.assume_init_ref();
+
+        #[inline(always)]
+        fn pack_q4(
+            q0: u64,
+            q1: u64,
+            q2: u64,
+            q3: u64,
+            out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+            cursor: &mut usize,
+            block_idx: &mut usize,
+        ) -> bool {
+            let q_or = (q0 | q1) | (q2 | q3);
+            let or_v = (q_or as u32) | ((q_or >> 32) as u32);
+            let raw_bw = (32 - or_v.leading_zeros()) as u8;
+            let bit_width = if raw_bw == 15 { 16 } else { raw_bw };
+            let block_bytes = bit_width as usize;
+
+            if bit_width > 16 || *cursor + block_bytes >= 480 {
+                return false;
+            }
+
+            let nib = if bit_width == 16 { 15 } else { bit_width };
+            let w_off = 2 + (*block_idx >> 1);
+            if (*block_idx & 1) == 0 {
+                out[w_off] = nib;
+            } else {
+                out[w_off] |= nib << 4;
+            }
+            *block_idx += 1;
+
+            if bit_width > 0 {
+                let bw = bit_width as u32;
+                let b0 = q0 & 0xFFFF_FFFF;
+                let b1 = q0 >> 32;
+                let b2 = q1 & 0xFFFF_FFFF;
+                let b3 = q1 >> 32;
+                let b4 = q2 & 0xFFFF_FFFF;
+                let b5 = q2 >> 32;
+                let b6 = q3 & 0xFFFF_FFFF;
+                let b7 = q3 >> 32;
+                let c = *cursor;
+                if bit_width <= 8 {
+                    let w = b0
+                        | (b1 << bw)
+                        | (b2 << (bw * 2))
+                        | (b3 << (bw * 3))
+                        | (b4 << (bw * 4))
+                        | (b5 << (bw * 5))
+                        | (b6 << (bw * 6))
+                        | (b7 << (bw * 7));
+                    let bytes = w.to_le_bytes();
+                    if c + 8 <= out.len() {
+                        out[c..c + 8].copy_from_slice(&bytes);
+                    } else {
+                        out[c..c + block_bytes].copy_from_slice(&bytes[..block_bytes]);
+                    }
+                } else {
+                    let lo4 = b0 | (b1 << bw) | (b2 << (bw * 2)) | (b3 << (bw * 3));
+                    let hi4 = b4 | (b5 << bw) | (b6 << (bw * 2)) | (b7 << (bw * 3));
+                    let s = bw * 4;
+                    let (w_lo, w_hi) = if s == 64 {
+                        (lo4, hi4)
+                    } else {
+                        (lo4 | (hi4 << s), hi4 >> (64 - s))
+                    };
+                    let lo_bytes = w_lo.to_le_bytes();
+                    let hi_bytes = w_hi.to_le_bytes();
+                    if c + 16 <= out.len() {
+                        out[c..c + 8].copy_from_slice(&lo_bytes);
+                        out[c + 8..c + 16].copy_from_slice(&hi_bytes);
+                    } else {
+                        out[c..c + 8].copy_from_slice(&lo_bytes);
+                        out[c + 8..c + block_bytes].copy_from_slice(&hi_bytes[..block_bytes - 8]);
+                    }
+                }
+                *cursor = c + block_bytes;
+            }
+            true
+        }
+
+        for (ch_samples, order) in [(mid_ref, m_order), (side_ref, s_order)] {
+            let sp = ch_samples.as_ptr();
+            let mut b = 0usize;
+            match order {
+                0 => {
+                    while b < SUBFRAME_FRAMES {
+                        let cur = _mm256_loadu_si256(sp.add(b) as *const __m256i);
+                        let zz = _mm256_xor_si256(_mm256_slli_epi32(cur, 1), _mm256_srai_epi32(cur, 31));
+                        let lo = _mm256_castsi256_si128(zz);
+                        let hi = _mm256_extracti128_si256(zz, 1);
+                        let q0 = _mm_cvtsi128_si64(lo) as u64;
+                        let q1 = _mm_extract_epi64(lo, 1) as u64;
+                        let q2 = _mm_cvtsi128_si64(hi) as u64;
+                        let q3 = _mm_extract_epi64(hi, 1) as u64;
+                        if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
+                            out[0] = TAG_RAW_PCM16;
+                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
+                                let le = sample.to_le_bytes();
+                                out[1 + idx * 2] = le[0];
+                                out[1 + idx * 2 + 1] = le[1];
+                            }
+                            return 481;
+                        }
+                        b += 8;
+                    }
+                }
+                1 => {
+                    let x0 = *sp;
+                    let q0 = (zigzag_encode(x0) as u64)
+                        | ((zigzag_encode(*sp.add(1) - x0) as u64) << 32);
+                    let q1 = (zigzag_encode(*sp.add(2) - *sp.add(1)) as u64)
+                        | ((zigzag_encode(*sp.add(3) - *sp.add(2)) as u64) << 32);
+                    let q2 = (zigzag_encode(*sp.add(4) - *sp.add(3)) as u64)
+                        | ((zigzag_encode(*sp.add(5) - *sp.add(4)) as u64) << 32);
+                    let q3 = (zigzag_encode(*sp.add(6) - *sp.add(5)) as u64)
+                        | ((zigzag_encode(*sp.add(7) - *sp.add(6)) as u64) << 32);
+                    if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
+                        out[0] = TAG_RAW_PCM16;
+                        for (idx, &sample) in pcm_stereo.iter().enumerate() {
+                            let le = sample.to_le_bytes();
+                            out[1 + idx * 2] = le[0];
+                            out[1 + idx * 2 + 1] = le[1];
+                        }
+                        return 481;
+                    }
+                    b = 8;
+                    while b < SUBFRAME_FRAMES {
+                        let cur = _mm256_loadu_si256(sp.add(b) as *const __m256i);
+                        let p1 = _mm256_loadu_si256(sp.add(b - 1) as *const __m256i);
+                        let diff = _mm256_sub_epi32(cur, p1);
+                        let zz = _mm256_xor_si256(_mm256_slli_epi32(diff, 1), _mm256_srai_epi32(diff, 31));
+                        let lo = _mm256_castsi256_si128(zz);
+                        let hi = _mm256_extracti128_si256(zz, 1);
+                        let q0 = _mm_cvtsi128_si64(lo) as u64;
+                        let q1 = _mm_extract_epi64(lo, 1) as u64;
+                        let q2 = _mm_cvtsi128_si64(hi) as u64;
+                        let q3 = _mm_extract_epi64(hi, 1) as u64;
+                        if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
+                            out[0] = TAG_RAW_PCM16;
+                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
+                                let le = sample.to_le_bytes();
+                                out[1 + idx * 2] = le[0];
+                                out[1 + idx * 2 + 1] = le[1];
+                            }
+                            return 481;
+                        }
+                        b += 8;
+                    }
+                }
+                _ => {
+                    let x0 = *sp;
+                    let x1 = *sp.add(1);
+                    let x2 = *sp.add(2);
+                    let x3 = *sp.add(3);
+                    let x4 = *sp.add(4);
+                    let x5 = *sp.add(5);
+                    let x6 = *sp.add(6);
+                    let x7 = *sp.add(7);
+                    let q0 = (zigzag_encode(x0) as u64) | ((zigzag_encode(x1 - x0) as u64) << 32);
+                    let q1 = (zigzag_encode(x2 - ((x1 << 1) - x0)) as u64)
+                        | ((zigzag_encode(x3 - ((x2 << 1) - x1)) as u64) << 32);
+                    let q2 = (zigzag_encode(x4 - ((x3 << 1) - x2)) as u64)
+                        | ((zigzag_encode(x5 - ((x4 << 1) - x3)) as u64) << 32);
+                    let q3 = (zigzag_encode(x6 - ((x5 << 1) - x4)) as u64)
+                        | ((zigzag_encode(x7 - ((x6 << 1) - x5)) as u64) << 32);
+                    if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
+                        out[0] = TAG_RAW_PCM16;
+                        for (idx, &sample) in pcm_stereo.iter().enumerate() {
+                            let le = sample.to_le_bytes();
+                            out[1 + idx * 2] = le[0];
+                            out[1 + idx * 2 + 1] = le[1];
+                        }
+                        return 481;
+                    }
+                    b = 8;
+                    while b < SUBFRAME_FRAMES {
+                        let cur = _mm256_loadu_si256(sp.add(b) as *const __m256i);
+                        let p1 = _mm256_loadu_si256(sp.add(b - 1) as *const __m256i);
+                        let p2 = _mm256_loadu_si256(sp.add(b - 2) as *const __m256i);
+                        let pred = _mm256_sub_epi32(_mm256_slli_epi32(p1, 1), p2);
+                        let diff = _mm256_sub_epi32(cur, pred);
+                        let zz = _mm256_xor_si256(_mm256_slli_epi32(diff, 1), _mm256_srai_epi32(diff, 31));
+                        let lo = _mm256_castsi256_si128(zz);
+                        let hi = _mm256_extracti128_si256(zz, 1);
+                        let q0 = _mm_cvtsi128_si64(lo) as u64;
+                        let q1 = _mm_extract_epi64(lo, 1) as u64;
+                        let q2 = _mm_cvtsi128_si64(hi) as u64;
+                        let q3 = _mm_extract_epi64(hi, 1) as u64;
+                        if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
+                            out[0] = TAG_RAW_PCM16;
+                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
+                                let le = sample.to_le_bytes();
+                                out[1 + idx * 2] = le[0];
+                                out[1 + idx * 2 + 1] = le[1];
+                            }
+                            return 481;
+                        }
+                        b += 8;
+                    }
+                }
+            }
+        }
+
+        cursor
+    }
+}
+
+/// Encode 2.5ms (240 interleaved stereo i16 samples) with 0.0ms lookahead and
+/// 100% bit-exact lossless reconstruction using adaptive 0/1/2-order LPC and
+/// nibble-packed block bit-widths (`TAG_LPC_ADAPTIVE`).
+pub fn encode_lossless_subframe(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Fixed-size arrays and gated by AVX2 detection.
+            return unsafe { encode_lossless_subframe_avx2(pcm_stereo, out) };
+        }
+    }
+    encode_lossless_subframe_scalar(pcm_stereo, out)
+}
+
+#[inline]
+fn encode_lossless_subframe_scalar(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    let mut mid_buf = [0i32; SUBFRAME_FRAMES];
+    let mut side_buf = [0i32; SUBFRAME_FRAMES];
+
+    // 1. Reversible Mid-Side Decorrelation + L1 energy estimation for orders 0, 1, 2.
+    let (m_order, s_order) = mid_side_and_orders_scalar(pcm_stereo, &mut mid_buf, &mut side_buf);
 
     let mut mid_zz = [0u32; SUBFRAME_FRAMES];
     let mut side_zz = [0u32; SUBFRAME_FRAMES];
-    encode_channel_lpc_zz(&mid_buf, m_order, &mut mid_zz);
-    encode_channel_lpc_zz(&side_buf, s_order, &mut side_zz);
+    encode_channel_lpc_zz_scalar(&mid_buf, m_order, &mut mid_zz);
+    encode_channel_lpc_zz_scalar(&side_buf, s_order, &mut side_zz);
 
     // 2. Pack into 30 x 8-sample micro-blocks with 15-byte nibble-packed widths.
     // Header layout: [TAG_LPC_ADAPTIVE, (s_order << 2) | m_order, widths[15]] (17 bytes).
@@ -1042,12 +1508,7 @@ pub fn encode_lossless_subframe(
             block_idx += 1;
 
             if bit_width > 0 {
-                let mut bit_acc: u128 = 0;
-                for (k, &v) in block.iter().enumerate() {
-                    bit_acc |= (v as u128) << (k * (bit_width as usize));
-                }
-                let bytes = bit_acc.to_le_bytes();
-                out[cursor..cursor + block_bytes].copy_from_slice(&bytes[..block_bytes]);
+                pack_block8_u64(block, bit_width, out, cursor);
                 cursor += block_bytes;
             }
         }
@@ -1074,6 +1535,127 @@ pub fn decode_lossless_subframe(
         }
         for i in 0..SUBFRAME_STEREO_SAMPLES {
             out_pcm[i] = i16::from_le_bytes([encoded[1 + i * 2], encoded[2 + i * 2]]);
+        }
+        return Ok(());
+    }
+
+    if encoded[0] == TAG_LPC_ADAPTIVE {
+        if encoded.len() < 17 {
+            return Err("Truncated adaptive LPC header");
+        }
+        let orders = encoded[1];
+        if (orders & 0xF0) != 0 {
+            return Err("Invalid adaptive LPC order flags");
+        }
+        let m_ord = orders & 0x03;
+        let s_ord = (orders >> 2) & 0x03;
+        if m_ord > 2 || s_ord > 2 {
+            return Err("Invalid adaptive LPC predictor order");
+        }
+
+        let mut mid_buf = [0i32; SUBFRAME_FRAMES];
+        let mut side_buf = [0i32; SUBFRAME_FRAMES];
+        let mut cursor = 17usize;
+        let mut block_idx = 0usize;
+
+        for (out_ch, order) in [(&mut mid_buf, m_ord), (&mut side_buf, s_ord)] {
+            let mut blk = [0u32; 8];
+            let mut read_blk = |blk: &mut [u32; 8]| -> Result<(), &'static str> {
+                let packed_w = encoded[2 + (block_idx >> 1)];
+                let nib = if (block_idx & 1) == 0 {
+                    packed_w & 0x0F
+                } else {
+                    packed_w >> 4
+                };
+                block_idx += 1;
+                let bit_width = if nib == 15 { 16 } else { nib };
+                if bit_width == 0 {
+                    *blk = [0u32; 8];
+                } else {
+                    let block_bytes = bit_width as usize;
+                    if cursor + block_bytes > encoded.len() {
+                        return Err("Truncated adaptive LPC block payload");
+                    }
+                    unpack_block8_u64(encoded, cursor, bit_width, blk);
+                    cursor += block_bytes;
+                }
+                Ok(())
+            };
+
+            match order {
+                0 => {
+                    let mut b = 0usize;
+                    while b < SUBFRAME_FRAMES {
+                        read_blk(&mut blk)?;
+                        for k in 0..8usize {
+                            out_ch[b + k] = zigzag_decode(blk[k]);
+                        }
+                        b += 8;
+                    }
+                }
+                1 => {
+                    read_blk(&mut blk)?;
+                    let mut prev1 = zigzag_decode(blk[0]);
+                    out_ch[0] = prev1;
+                    for k in 1..8usize {
+                        prev1 = prev1.wrapping_add(zigzag_decode(blk[k]));
+                        out_ch[k] = prev1;
+                    }
+                    let mut b = 8usize;
+                    while b < SUBFRAME_FRAMES {
+                        read_blk(&mut blk)?;
+                        for k in 0..8usize {
+                            prev1 = prev1.wrapping_add(zigzag_decode(blk[k]));
+                            out_ch[b + k] = prev1;
+                        }
+                        b += 8;
+                    }
+                }
+                _ => {
+                    read_blk(&mut blk)?;
+                    let mut prev2 = zigzag_decode(blk[0]);
+                    let mut prev1 = prev2.wrapping_add(zigzag_decode(blk[1]));
+                    out_ch[0] = prev2;
+                    out_ch[1] = prev1;
+                    for k in 2..8usize {
+                        let pred = prev1.wrapping_shl(1).wrapping_sub(prev2);
+                        let cur = pred.wrapping_add(zigzag_decode(blk[k]));
+                        out_ch[k] = cur;
+                        prev2 = prev1;
+                        prev1 = cur;
+                    }
+                    let mut b = 8usize;
+                    while b < SUBFRAME_FRAMES {
+                        read_blk(&mut blk)?;
+                        for k in 0..8usize {
+                            let pred = prev1.wrapping_shl(1).wrapping_sub(prev2);
+                            let cur = pred.wrapping_add(zigzag_decode(blk[k]));
+                            out_ch[b + k] = cur;
+                            prev2 = prev1;
+                            prev1 = cur;
+                        }
+                        b += 8;
+                    }
+                }
+            }
+        }
+        if cursor != encoded.len() {
+            return Err("Trailing bytes after adaptive LPC subframe");
+        }
+
+        let mut range_or = 0u32;
+        for i in 0..SUBFRAME_FRAMES {
+            let mid = mid_buf[i];
+            let side = side_buf[i];
+            let r = mid - (side >> 1);
+            let l = r + side;
+
+            range_or |= ((l + 32_768) | (r + 32_768)) as u32;
+            out_pcm[i * 2] = l as i16;
+            out_pcm[i * 2 + 1] = r as i16;
+        }
+        if range_or > 65_535 {
+            return Err("Corrupt LPC residual out of i16 range");
         }
         return Ok(());
     }
@@ -1115,16 +1697,8 @@ pub fn decode_lossless_subframe(
                         if cursor + block_bytes > encoded.len() {
                             return Err("Truncated adaptive LPC block payload");
                         }
-                        let mut raw16 = [0u8; 16];
-                        raw16[..block_bytes]
-                            .copy_from_slice(&encoded[cursor..cursor + block_bytes]);
+                        unpack_block8_u64(encoded, cursor, bit_width, block);
                         cursor += block_bytes;
-
-                        let bit_acc = u128::from_le_bytes(raw16);
-                        let mask = (1u128 << bit_width) - 1;
-                        for (k, dst) in block.iter_mut().enumerate() {
-                            *dst = ((bit_acc >> (k * (bit_width as usize))) & mask) as u32;
-                        }
                     }
                 }
             }
@@ -1150,16 +1724,8 @@ pub fn decode_lossless_subframe(
                         if cursor + block_bytes > encoded.len() || block_bytes > 16 {
                             return Err("Truncated or invalid LPC block payload");
                         }
-                        let mut raw16 = [0u8; 16];
-                        raw16[..block_bytes]
-                            .copy_from_slice(&encoded[cursor..cursor + block_bytes]);
+                        unpack_block8_u64(encoded, cursor, bit_width, block);
                         cursor += block_bytes;
-
-                        let bit_acc = u128::from_le_bytes(raw16);
-                        let mask = (1u128 << bit_width) - 1;
-                        for (k, dst) in block.iter_mut().enumerate() {
-                            *dst = ((bit_acc >> (k * (bit_width as usize))) & mask) as u32;
-                        }
                     }
                 }
             }
@@ -1176,19 +1742,19 @@ pub fn decode_lossless_subframe(
     decode_channel_lpc(&mid_zz, m_order, &mut mid_buf);
     decode_channel_lpc(&side_zz, s_order, &mut side_buf);
 
+    let mut range_or = 0u32;
     for i in 0..SUBFRAME_FRAMES {
         let mid = mid_buf[i];
         let side = side_buf[i];
         let r = mid - (side >> 1);
         let l = r + side;
 
-        // Single unsigned range check covers both l and r in [-32768, 32767].
-        if ((l + 32_768) | (r + 32_768)) as u32 > 65_535 {
-            return Err("Corrupt LPC residual out of i16 range");
-        }
-
+        range_or |= ((l + 32_768) | (r + 32_768)) as u32;
         out_pcm[i * 2] = l as i16;
         out_pcm[i * 2 + 1] = r as i16;
+    }
+    if range_or > 65_535 {
+        return Err("Corrupt LPC residual out of i16 range");
     }
 
     Ok(())
@@ -1327,42 +1893,64 @@ fn encode_adpcm_sample(
     min_idx: i8,
     zero_deadzone: bool,
 ) -> u8 {
-    let step = IMA_STEP_TABLE[*idx as usize];
-    let mut diff = (sample as i32) - *pred;
-    let mut nibble = 0u8;
-    if diff < 0 {
-        nibble = 8;
-        diff = -diff;
-    }
-    let mut vpdiff = step >> 3;
+    let step_idx = *idx as usize;
+    let step = IMA_STEP_TABLE[step_idx];
+    let raw_diff = (sample as i32) - *pred;
+    let sign = u8::from(raw_diff < 0) << 3;
+    let mut diff = raw_diff.abs();
+    let mut mag = 0u8;
     if diff >= step {
-        nibble |= 4;
+        mag |= 4;
         diff -= step;
-        vpdiff += step;
     }
-    if diff >= (step >> 1) {
-        nibble |= 2;
-        diff -= step >> 1;
-        vpdiff += step >> 1;
+    let s2 = step >> 1;
+    if diff >= s2 {
+        mag |= 2;
+        diff -= s2;
     }
     if diff >= (step >> 2) {
-        nibble |= 1;
-        vpdiff += step >> 2;
+        mag |= 1;
     }
+    let nibble = sign | mag;
     // Mid-tread zero deadzone: when magnitude nibble is 0 (`|diff| < step / 4`),
     // keep the predictor stationary so a large transient-sized `step` does not
     // inject a `step / 8` (up to 4,095 LSB) jump during a silent lead-in.
-    if zero_deadzone && (nibble & 7) == 0 {
-        vpdiff = 0;
-    }
-    if (nibble & 8) != 0 {
-        *pred = (*pred - vpdiff).clamp(-32768, 32767);
+    let delta = if zero_deadzone && mag == 0 {
+        0
     } else {
-        *pred = (*pred + vpdiff).clamp(-32768, 32767);
-    }
+        IMA_SIGNED_VPDIFF_TABLE[step_idx][nibble as usize]
+    };
+    *pred = (*pred + delta).clamp(-32768, 32767);
     *idx = (*idx + IMA_INDEX_TABLE[nibble as usize]).clamp(min_idx, 88);
     nibble
 }
+
+/// Precomputed bit-exact signed IMA-ADPCM step deltas `[step_idx][nibble & 0x0F]`,
+/// eliminating 4 data-dependent branches per decoded sample.
+const IMA_SIGNED_VPDIFF_TABLE: [[i32; 16]; 89] = {
+    let mut table = [[0i32; 16]; 89];
+    let mut idx = 0usize;
+    while idx < 89 {
+        let step = IMA_STEP_TABLE[idx];
+        let mut nib = 0usize;
+        while nib < 16 {
+            let mut vpdiff = step >> 3;
+            if (nib & 4) != 0 {
+                vpdiff += step;
+            }
+            if (nib & 2) != 0 {
+                vpdiff += step >> 1;
+            }
+            if (nib & 1) != 0 {
+                vpdiff += step >> 2;
+            }
+            table[idx][nib] = if (nib & 8) != 0 { -vpdiff } else { vpdiff };
+            nib += 1;
+        }
+        idx += 1;
+    }
+    table
+};
 
 #[inline(always)]
 fn decode_adpcm_sample(
@@ -1372,26 +1960,14 @@ fn decode_adpcm_sample(
     min_idx: i8,
     zero_deadzone: bool,
 ) -> i16 {
-    let step = IMA_STEP_TABLE[*idx as usize];
-    let mut vpdiff = step >> 3;
-    if (nibble & 4) != 0 {
-        vpdiff += step;
-    }
-    if (nibble & 2) != 0 {
-        vpdiff += step >> 1;
-    }
-    if (nibble & 1) != 0 {
-        vpdiff += step >> 2;
-    }
-    if zero_deadzone && (nibble & 7) == 0 {
-        vpdiff = 0;
-    }
-    if (nibble & 8) != 0 {
-        *pred = (*pred - vpdiff).clamp(-32768, 32767);
+    let nib = (nibble & 0x0F) as usize;
+    let delta = if zero_deadzone && (nib & 7) == 0 {
+        0
     } else {
-        *pred = (*pred + vpdiff).clamp(-32768, 32767);
-    }
-    *idx = (*idx + IMA_INDEX_TABLE[(nibble & 0x0F) as usize]).clamp(min_idx, 88);
+        IMA_SIGNED_VPDIFF_TABLE[*idx as usize][nib]
+    };
+    *pred = (*pred + delta).clamp(-32768, 32767);
+    *idx = (*idx + IMA_INDEX_TABLE[nib]).clamp(min_idx, 88);
     *pred as i16
 }
 
@@ -1439,9 +2015,8 @@ pub fn encode_fec_subframe(
     }
     let lookup_idx = |slope: i32| -> i8 {
         IMA_STEP_TABLE
-            .iter()
-            .position(|&s| s >= slope)
-            .unwrap_or(IMA_STEP_TABLE.len() - 1) as i8
+            .partition_point(|&s| s < slope)
+            .min(IMA_STEP_TABLE.len() - 1) as i8
     };
     // A late transient gets the full-frame maximum slope and an active-channel
     // mask packed into `0xD9..=0xFC` (12 onset buckets x 3 masks). A silent
@@ -2732,5 +3307,52 @@ mod tests {
         bad_shift[1] = 8;
         assert!(!decode_lpc_red_to_f32(&bad_shift, &mut out_9bit));
         assert!(!decode_lpc_red_to_f32(&red_buf[..red_9bit_len - 1], &mut out_9bit));
+    }
+
+    #[test]
+    fn test_lpc_simd_matches_scalar_bit_exact() {
+        let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let mut state = 0xDEAD_BEEFu32;
+        for trial in 0..64 {
+            for i in 0..SUBFRAME_FRAMES {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let l = match trial % 4 {
+                    0 => ((i as f32 * 0.11).sin() * 28_000.0) as i16,
+                    1 => ((i / 16) as i16) * 2000 - 10_000,
+                    2 => (state >> 22) as i16,
+                    _ => (state >> 16) as i16,
+                };
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let r = match trial % 4 {
+                    0 => ((i as f32 * 0.11).cos() * 24_000.0) as i16,
+                    1 => ((i / 16) as i16) * 1500 - 8_000,
+                    2 => (state >> 22) as i16,
+                    _ => (state >> 16) as i16,
+                };
+                pcm[i * 2] = l;
+                pcm[i * 2 + 1] = r;
+            }
+            let mut enc_scalar = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let n_scalar = encode_lossless_subframe_scalar(&pcm, &mut enc_scalar);
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut enc_avx2 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let n_avx2 = unsafe { encode_lossless_subframe_avx2(&pcm, &mut enc_avx2) };
+                assert_eq!(n_avx2, n_scalar, "encoded length mismatch on trial {trial}");
+                assert_eq!(
+                    &enc_avx2[..n_avx2],
+                    &enc_scalar[..n_scalar],
+                    "encoded bytes mismatch on trial {trial}"
+                );
+            }
+
+            // Round-trip pack/unpack across all valid bit widths 1..=16
+            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let n = encode_lossless_subframe(&pcm, &mut enc);
+            let mut dec = [0i16; SUBFRAME_STEREO_SAMPLES];
+            decode_lossless_subframe(&enc[..n], &mut dec).unwrap();
+            assert_eq!(dec, pcm, "roundtrip mismatch on trial {trial}");
+        }
     }
 }

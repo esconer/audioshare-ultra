@@ -983,6 +983,89 @@ impl LatencySonar {
         }
     }
 
+    /// Precomputed template sub-window energies for shifts `-80..=80` (index `shift + 80`).
+    #[inline]
+    fn chirp_shift_energies() -> &'static [f32; 161] {
+        static SHIFT_ENERGIES: std::sync::OnceLock<[f32; 161]> = std::sync::OnceLock::new();
+        SHIFT_ENERGIES.get_or_init(|| {
+            let tmpl = Self::chirp_template();
+            let mut energies = [0.0f32; 161];
+            for shift in -80i32..=80i32 {
+                let t_start = (-shift).max(0) as usize;
+                let overlap = 120 - shift.unsigned_abs() as usize;
+                let mut e = 0.0f32;
+                for &t in &tmpl[t_start..t_start + overlap] {
+                    e += t * t;
+                }
+                energies[(shift + 80) as usize] = e;
+            }
+            energies
+        })
+    }
+
+    #[inline]
+    fn dot_product_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+        debug_assert_eq!(a.len(), b.len());
+        let mut acc = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            acc += x * y;
+        }
+        acc
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_product_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    unsafe {
+        use core::arch::x86_64::*;
+        let len = a.len().min(b.len());
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(ap.add(i + 8)),
+                _mm256_loadu_ps(bp.add(i + 8)),
+                acc1,
+            );
+            i += 16;
+        }
+        while i + 8 <= len {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            i += 8;
+        }
+        let sum8 = _mm256_add_ps(acc0, acc1);
+        let lo = _mm256_castps256_ps128(sum8);
+        let hi = _mm256_extractf128_ps(sum8, 1);
+        let sum4 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(sum4);
+        let sum2 = _mm_add_ps(sum4, shuf);
+        let mut total = _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
+        while i < len {
+            total += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        total
+        }
+}
+
+    #[inline]
+    fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Bounds checked (`a.len().min(b.len())`) and gated by AVX2+FMA detection.
+                return unsafe { Self::dot_product_f32_avx2_fma(a, b) };
+            }
+        }
+        Self::dot_product_f32_scalar(a, b)
+    }
+
     /// Detects the returning high-frequency sonar chirp in a captured microphone/loopback subframe
     #[inline]
     pub fn detect_chirp_return(stereo_subframe: &[f32; 240]) -> bool {
@@ -1012,30 +1095,26 @@ impl LatencySonar {
         // template across split offsets so steady single tones (e.g. 5 kHz) do
         // not false-trigger.
         let tmpl = Self::chirp_template();
+        let shift_energies = Self::chirp_shift_energies();
+        let threshold_sq = 0.75f32 * 0.75f32 * sig_energy;
 
-        let mut best_corr = 0.0f32;
         for shift in -80i32..=80i32 {
-            let mut dot = 0.0f32;
-            let mut tmpl_e = 0.0f32;
-            let mut overlap = 0usize;
-            for i in 0..120i32 {
-                let j = i - shift;
-                if (0..120).contains(&j) {
-                    let s = mono[i as usize];
-                    let t = tmpl[j as usize];
-                    dot += s * t;
-                    tmpl_e += t * t;
-                    overlap += 1;
-                }
+            let tmpl_e = shift_energies[(shift + 80) as usize];
+            if tmpl_e <= 1e-6 {
+                continue;
             }
-            if overlap >= 30 && tmpl_e > 1e-6 {
-                let corr = dot.abs() / (sig_energy * tmpl_e).sqrt();
-                if corr > best_corr {
-                    best_corr = corr;
-                }
+            let m_start = shift.max(0) as usize;
+            let t_start = (-shift).max(0) as usize;
+            let overlap = 120 - shift.unsigned_abs() as usize;
+            let dot = Self::dot_product_f32(
+                &mono[m_start..m_start + overlap],
+                &tmpl[t_start..t_start + overlap],
+            );
+            if dot * dot >= threshold_sq * tmpl_e {
+                return true;
             }
         }
-        best_corr >= 0.75
+        false
     }
 }
 
@@ -2560,5 +2639,27 @@ mod tests {
         let mut buf = [0.0f32; 240];
         LatencySonar::inject_chirp(&mut buf);
         assert!(LatencySonar::detect_chirp_return(&buf));
+    }
+
+    #[test]
+    fn test_latency_sonar_dot_product_simd_matches_scalar() {
+        let tmpl = LatencySonar::chirp_template();
+        let mut mono = [0.0f32; 120];
+        for (i, slot) in mono.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.23).sin() * 0.7 + ((i as f32) * 0.41).cos() * 0.2;
+        }
+        for shift in -80i32..=80i32 {
+            let m_start = shift.max(0) as usize;
+            let t_start = (-shift).max(0) as usize;
+            let overlap = 120 - shift.unsigned_abs() as usize;
+            let a = &mono[m_start..m_start + overlap];
+            let b = &tmpl[t_start..t_start + overlap];
+            let scalar = LatencySonar::dot_product_f32_scalar(a, b);
+            let dispatched = LatencySonar::dot_product_f32(a, b);
+            assert!(
+                (scalar - dispatched).abs() < 1e-5,
+                "dot_product_f32 SIMD/scalar mismatch at shift={shift}: scalar={scalar}, simd={dispatched}"
+            );
+        }
     }
 }

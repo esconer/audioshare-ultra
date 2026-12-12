@@ -73,6 +73,192 @@ fn sinc_table() -> &'static [[f32; SINC_TAPS]; SINC_PHASES + 1] {
     TABLE.get_or_init(|| build_sinc_table(0.96))
 }
 
+#[inline(always)]
+fn sanitize_f32_scalar(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-1.0e6, 1.0e6)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_copy_f32_scalar(src: &[f32], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = sanitize_f32_scalar(s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sanitize_copy_f32_avx2(src: &[f32], dst: &mut [f32]) {
+    unsafe {
+    use core::arch::x86_64::*;
+    let len = src.len().min(dst.len());
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let neg_lim = _mm256_set1_ps(-1.0e6);
+    let pos_lim = _mm256_set1_ps(1.0e6);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let inf = _mm256_set1_ps(f32::INFINITY);
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = _mm256_loadu_ps(s_ptr.add(i));
+        let clamped = _mm256_min_ps(_mm256_max_ps(v, neg_lim), pos_lim);
+        let abs_v = _mm256_andnot_ps(sign_mask, v);
+        // Ordered less-than +Inf: true iff finite (false for NaN, +Inf, -Inf).
+        let finite_mask = _mm256_cmp_ps(abs_v, inf, _CMP_LT_OQ);
+        let out = _mm256_and_ps(clamped, finite_mask);
+        _mm256_storeu_ps(d_ptr.add(i), out);
+        i += 8;
+    }
+    while i < len {
+        *d_ptr.add(i) = sanitize_f32_scalar(*s_ptr.add(i));
+        i += 1;
+    }
+    }
+}
+
+#[inline]
+fn sanitize_copy_f32(src: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Bounds checked (`src.len().min(dst.len())`) and gated by AVX2 detection.
+            unsafe { sanitize_copy_f32_avx2(src, dst) };
+            return;
+        }
+    }
+    sanitize_copy_f32_scalar(src, dst);
+}
+
+#[inline]
+fn sanitize_in_place_f32_scalar(buf: &mut [f32]) {
+    for v in buf.iter_mut() {
+        *v = sanitize_f32_scalar(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sanitize_in_place_f32_avx2(buf: &mut [f32]) {
+    unsafe {
+    use core::arch::x86_64::*;
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    let neg_lim = _mm256_set1_ps(-1.0e6);
+    let pos_lim = _mm256_set1_ps(1.0e6);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let inf = _mm256_set1_ps(f32::INFINITY);
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = _mm256_loadu_ps(ptr.add(i));
+        let clamped = _mm256_min_ps(_mm256_max_ps(v, neg_lim), pos_lim);
+        let abs_v = _mm256_andnot_ps(sign_mask, v);
+        let finite_mask = _mm256_cmp_ps(abs_v, inf, _CMP_LT_OQ);
+        let out = _mm256_and_ps(clamped, finite_mask);
+        _mm256_storeu_ps(ptr.add(i), out);
+        i += 8;
+    }
+    while i < len {
+        *ptr.add(i) = sanitize_f32_scalar(*ptr.add(i));
+        i += 1;
+    }
+    }
+}
+
+#[inline]
+fn sanitize_in_place_f32(buf: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Bounds checked (`buf.len()`) and gated by AVX2 detection.
+            unsafe { sanitize_in_place_f32_avx2(buf) };
+            return;
+        }
+    }
+    sanitize_in_place_f32_scalar(buf);
+}
+
+#[inline(always)]
+fn interpolate_sinc_kernel_scalar(
+    hist_l: &[f32; SINC_TAPS],
+    hist_r: &[f32; SINC_TAPS],
+    row0: &[f32; SINC_TAPS],
+    row1: &[f32; SINC_TAPS],
+    one_minus: f32,
+    alpha: f32,
+) -> (f32, f32) {
+    let mut acc_l = 0.0f32;
+    let mut acc_r = 0.0f32;
+    for k in 0..SINC_TAPS {
+        let w = row0[k] * one_minus + row1[k] * alpha;
+        acc_l += hist_l[k] * w;
+        acc_r += hist_r[k] * w;
+    }
+    (acc_l, acc_r)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn interpolate_sinc_kernel_avx2_fma(
+    hist_l: &[f32; SINC_TAPS],
+    hist_r: &[f32; SINC_TAPS],
+    row0: &[f32; SINC_TAPS],
+    row1: &[f32; SINC_TAPS],
+    one_minus: f32,
+    alpha: f32,
+) -> (f32, f32) {
+    unsafe {
+    use core::arch::x86_64::*;
+    // Fixed SINC_TAPS == 20: 8 + 8 (AVX2) + 4 (SSE) taps, all statically in-bounds.
+    let v_om = _mm256_set1_ps(one_minus);
+    let v_al = _mm256_set1_ps(alpha);
+
+    let r0_0 = _mm256_loadu_ps(row0.as_ptr());
+    let r1_0 = _mm256_loadu_ps(row1.as_ptr());
+    let w0 = _mm256_fmadd_ps(r1_0, v_al, _mm256_mul_ps(r0_0, v_om));
+    let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(hist_l.as_ptr()), w0);
+    let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(hist_r.as_ptr()), w0);
+
+    let r0_1 = _mm256_loadu_ps(row0.as_ptr().add(8));
+    let r1_1 = _mm256_loadu_ps(row1.as_ptr().add(8));
+    let w1 = _mm256_fmadd_ps(r1_1, v_al, _mm256_mul_ps(r0_1, v_om));
+    acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(hist_l.as_ptr().add(8)), w1, acc_l);
+    acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(hist_r.as_ptr().add(8)), w1, acc_r);
+
+    // Remaining 4 taps (16..20)
+    let v_om4 = _mm_set1_ps(one_minus);
+    let v_al4 = _mm_set1_ps(alpha);
+    let r0_2 = _mm_loadu_ps(row0.as_ptr().add(16));
+    let r1_2 = _mm_loadu_ps(row1.as_ptr().add(16));
+    let w2 = _mm_fmadd_ps(r1_2, v_al4, _mm_mul_ps(r0_2, v_om4));
+    let tail_l = _mm_mul_ps(_mm_loadu_ps(hist_l.as_ptr().add(16)), w2);
+    let tail_r = _mm_mul_ps(_mm_loadu_ps(hist_r.as_ptr().add(16)), w2);
+
+    // Horizontal reduction: combine 256-bit halves + 128-bit tail
+    let sum_l4 = _mm_add_ps(
+        _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
+        tail_l,
+    );
+    let sum_r4 = _mm_add_ps(
+        _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
+        tail_r,
+    );
+    let shuf_l = _mm_movehdup_ps(sum_l4);
+    let pair_l = _mm_add_ps(sum_l4, shuf_l);
+    let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
+
+    let shuf_r = _mm_movehdup_ps(sum_r4);
+    let pair_r = _mm_add_ps(sum_r4, shuf_r);
+    let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
+    (res_l, res_r)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AaBiquadStage {
     b0: f32,
@@ -432,14 +618,18 @@ impl ClockDriftResampler {
         let row0 = &table[idx];
         let row1 = &table[idx + 1];
 
-        let mut acc_l = 0.0f32;
-        let mut acc_r = 0.0f32;
-        for k in 0..SINC_TAPS {
-            let w = row0[k] * one_minus + row1[k] * alpha;
-            acc_l += hist_l[k] * w;
-            acc_r += hist_r[k] * w;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: All slices are fixed-size [f32; 20] and gated by AVX2+FMA detection.
+                return unsafe {
+                    interpolate_sinc_kernel_avx2_fma(hist_l, hist_r, row0, row1, one_minus, alpha)
+                };
+            }
         }
-        (acc_l, acc_r)
+        interpolate_sinc_kernel_scalar(hist_l, hist_r, row0, row1, one_minus, alpha)
     }
 
     /// Exact number of input stereo frames required by [`Self::process_pull`]
@@ -644,7 +834,7 @@ impl ClockDriftResampler {
     /// preserves the exact 11-frame (`SINC_TAPS - SINC_CENTER`) delay line and NaN
     /// sanitization while avoiding per-sample phase math, `needed_input_frames()`,
     /// and sinc table lookups. Outlined so the drifting loop stays compact.
-    #[inline(never)]
+    #[inline]
     fn process_from_ring_unity(
         &mut self,
         ring: &BurstDecouplerRing,
@@ -653,39 +843,162 @@ impl ClockDriftResampler {
         out_frames: usize,
     ) {
         const DELAY: usize = SINC_TAPS - SINC_CENTER; // 11
-        let mut scratch = [0.0f32; 128];
+        let req_samples = out_frames * 2;
+
+        // Zero-scratch steady-state fast path: read directly from `ring.buf`,
+        // sanitize in-flight with AVX2 into `out_stereo`, and update `hist_l/r`
+        // without allocating or zero-initializing a stack scratch buffer.
+        if out_frames >= SINC_TAPS
+            && !ring.discard_pending.0.load(Ordering::Acquire)
+            && !ring.needs_recovery_fade.0.load(Ordering::Relaxed)
+        {
+            let r = ring.read_idx.0.load(Ordering::Relaxed);
+            let w = ring.write_idx.0.load(Ordering::Acquire);
+            if w.wrapping_sub(r) >= req_samples {
+                let buf_ptr = ring.buf.as_ptr() as *const f32;
+                let first_off = r & FIFO_MASK;
+                let direct_samples = (out_frames - DELAY) * 2;
+                let dst_start = DELAY * 2;
+
+                // 1. Emit the 11 delayed frames from history.
+                for k in 0..DELAY {
+                    out_stereo[k * 2] = self.hist_l[SINC_CENTER + k];
+                    out_stereo[k * 2 + 1] = self.hist_r[SINC_CENTER + k];
+                }
+
+                // 2. Directly sanitize ring -> out_stereo[dst_start..req_samples]
+                //    in at most 2 contiguous runs (handling ring wraparound).
+                let first_avail = FIFO_CAPACITY - first_off;
+                if first_avail >= req_samples {
+                    // Single contiguous run (no wraparound: ~99.6% of subframes).
+                    // SAFETY: `first_off + req_samples <= FIFO_CAPACITY` and `avail >= req_samples`
+                    // under SPSC ownership (consumer owns `r..w`).
+                    let ring_slice = unsafe {
+                        core::slice::from_raw_parts(buf_ptr.add(first_off), req_samples)
+                    };
+                    sanitize_copy_f32(
+                        &ring_slice[..direct_samples],
+                        &mut out_stereo[dst_start..dst_start + direct_samples],
+                    );
+
+                    const FROM_OUT: usize = SINC_TAPS - DELAY; // 9
+                    let out_tail_start = req_samples - FROM_OUT * 2;
+                    for k in 0..FROM_OUT {
+                        self.hist_l[k] = out_stereo[out_tail_start + k * 2];
+                        self.hist_r[k] = out_stereo[out_tail_start + k * 2 + 1];
+                    }
+                    let ring_tail = &ring_slice[direct_samples..req_samples];
+                    for k in 0..DELAY {
+                        self.hist_l[FROM_OUT + k] = sanitize_f32_scalar(ring_tail[k * 2]);
+                        self.hist_r[FROM_OUT + k] = sanitize_f32_scalar(ring_tail[k * 2 + 1]);
+                    }
+                } else {
+                    // Wraparound split across physical end of ring buffer.
+                    let part1 = direct_samples.min(first_avail);
+                    if part1 > 0 {
+                        let s1 = unsafe {
+                            core::slice::from_raw_parts(buf_ptr.add(first_off), part1)
+                        };
+                        sanitize_copy_f32(s1, &mut out_stereo[dst_start..dst_start + part1]);
+                    }
+                    if part1 < direct_samples {
+                        let part2 = direct_samples - part1;
+                        let s2 = unsafe { core::slice::from_raw_parts(buf_ptr, part2) };
+                        sanitize_copy_f32(
+                            s2,
+                            &mut out_stereo[dst_start + part1..dst_start + direct_samples],
+                        );
+                    }
+                    const FROM_OUT: usize = SINC_TAPS - DELAY; // 9
+                    let out_tail_start = req_samples - FROM_OUT * 2;
+                    for k in 0..FROM_OUT {
+                        self.hist_l[k] = out_stereo[out_tail_start + k * 2];
+                        self.hist_r[k] = out_stereo[out_tail_start + k * 2 + 1];
+                    }
+                    for k in 0..DELAY {
+                        let idx_l = (r.wrapping_add(direct_samples + k * 2)) & FIFO_MASK;
+                        let idx_r = (r.wrapping_add(direct_samples + k * 2 + 1)) & FIFO_MASK;
+                        // SAFETY: Masked index is strictly `< FIFO_CAPACITY`.
+                        unsafe {
+                            self.hist_l[FROM_OUT + k] = sanitize_f32_scalar(*buf_ptr.add(idx_l));
+                            self.hist_r[FROM_OUT + k] = sanitize_f32_scalar(*buf_ptr.add(idx_r));
+                        }
+                    }
+                }
+
+                ring.read_idx
+                    .0
+                    .store(r.wrapping_add(req_samples), Ordering::Release);
+                return;
+            }
+        }
+
+        // Cold/fallback path: underrun, short burst (<20 frames), recovery fade, or pending clear.
+        self.process_from_ring_unity_fallback(ring, dither_rng, out_stereo, out_frames);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn process_from_ring_unity_fallback(
+        &mut self,
+        ring: &BurstDecouplerRing,
+        dither_rng: &mut u32,
+        out_stereo: &mut [f32],
+        out_frames: usize,
+    ) {
+        const DELAY: usize = SINC_TAPS - SINC_CENTER; // 11
+        let mut scratch = [0.0f32; 256];
         let mut written = 0usize;
         let mut tail_l = self.hist_l;
         let mut tail_r = self.hist_r;
         while written < out_frames {
-            let batch = (out_frames - written).min(64);
+            let batch = (out_frames - written).min(128);
             let read_len = batch * 2;
             ring.pop_exact_or_dither(&mut scratch[..read_len], dither_rng);
-            for k in 0..batch {
-                let in_l = scratch[k * 2];
-                let in_r = scratch[k * 2 + 1];
-                scratch[k * 2] = if in_l.is_finite() { in_l.clamp(-1.0e6, 1.0e6) } else { 0.0 };
-                scratch[k * 2 + 1] = if in_r.is_finite() { in_r.clamp(-1.0e6, 1.0e6) } else { 0.0 };
-            }
+
             let from_hist = batch.min(DELAY);
             for k in 0..from_hist {
                 let out_idx = (written + k) * 2;
                 out_stereo[out_idx] = tail_l[SINC_CENTER + k];
                 out_stereo[out_idx + 1] = tail_r[SINC_CENTER + k];
             }
+
             if batch > DELAY {
                 let direct_samples = (batch - DELAY) * 2;
                 let dst_start = (written + DELAY) * 2;
-                out_stereo[dst_start..dst_start + direct_samples]
-                    .copy_from_slice(&scratch[..direct_samples]);
-            }
-            if batch >= SINC_TAPS {
-                let base = batch - SINC_TAPS;
-                for k in 0..SINC_TAPS {
-                    tail_l[k] = scratch[(base + k) * 2];
-                    tail_r[k] = scratch[(base + k) * 2 + 1];
+                sanitize_copy_f32(
+                    &scratch[..direct_samples],
+                    &mut out_stereo[dst_start..dst_start + direct_samples],
+                );
+                sanitize_in_place_f32(&mut scratch[direct_samples..read_len]);
+
+                if batch >= SINC_TAPS {
+                    const FROM_OUT: usize = SINC_TAPS - DELAY; // 9
+                    let out_tail_start = dst_start + direct_samples - FROM_OUT * 2;
+                    for k in 0..FROM_OUT {
+                        tail_l[k] = out_stereo[out_tail_start + k * 2];
+                        tail_r[k] = out_stereo[out_tail_start + k * 2 + 1];
+                    }
+                    for k in 0..DELAY {
+                        tail_l[FROM_OUT + k] = scratch[direct_samples + k * 2];
+                        tail_r[FROM_OUT + k] = scratch[direct_samples + k * 2 + 1];
+                    }
+                } else {
+                    let keep = SINC_TAPS - batch;
+                    tail_l.copy_within(batch..SINC_TAPS, 0);
+                    tail_r.copy_within(batch..SINC_TAPS, 0);
+                    let direct_frames = batch - DELAY;
+                    for k in 0..direct_frames {
+                        tail_l[keep + k] = out_stereo[dst_start + k * 2];
+                        tail_r[keep + k] = out_stereo[dst_start + k * 2 + 1];
+                    }
+                    for k in 0..DELAY {
+                        tail_l[keep + direct_frames + k] = scratch[direct_samples + k * 2];
+                        tail_r[keep + direct_frames + k] = scratch[direct_samples + k * 2 + 1];
+                    }
                 }
             } else {
+                sanitize_in_place_f32(&mut scratch[..read_len]);
                 let keep = SINC_TAPS - batch;
                 tail_l.copy_within(batch..SINC_TAPS, 0);
                 tail_r.copy_within(batch..SINC_TAPS, 0);
@@ -829,7 +1142,7 @@ impl BurstDecouplerRing {
     #[inline]
     pub fn pop_exact_or_dither(&self, out: &mut [f32], dither_rng: &mut u32) -> bool {
         let mut r = self.read_idx.0.load(Ordering::Relaxed);
-        let w = if self.discard_pending.0.swap(false, Ordering::AcqRel) {
+        let w = if self.discard_pending.0.load(Ordering::Acquire) && self.discard_pending.0.swap(false, Ordering::AcqRel) {
             let target = self.discard_until.0.load(Ordering::Acquire);
             let w_now = self.write_idx.0.load(Ordering::Acquire);
             if target.wrapping_sub(r) <= w_now.wrapping_sub(r) {
@@ -875,7 +1188,7 @@ impl BurstDecouplerRing {
                 out[req_even] = 0.0;
             }
             let batch_frames = req_even / 2;
-            if batch_frames >= 2 && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
+            if batch_frames >= 2 && self.needs_recovery_fade.0.load(Ordering::Relaxed) && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
                 let fade_frames = batch_frames.min(16);
                 for frame in 0..fade_frames {
                     let phase =
@@ -884,7 +1197,7 @@ impl BurstDecouplerRing {
                     out[frame * 2] *= gain;
                     out[frame * 2 + 1] *= gain;
                 }
-            } else if batch_frames == 1 && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
+            } else if batch_frames == 1 && self.needs_recovery_fade.0.load(Ordering::Relaxed) && self.needs_recovery_fade.0.swap(false, Ordering::Relaxed) {
                 out[0] = 0.0;
                 out[1] = 0.0;
             }
@@ -3062,6 +3375,87 @@ mod tests {
         // After the 11-frame sinc delay line, unity fast path must clamp to ±1.0e6.
         assert_eq!(out[22], 1.0e6, "unity path failed to clamp +1e30 to +1e6");
         assert_eq!(out[23], -1.0e6, "unity path failed to clamp -1e30 to -1e6");
+    }
+
+    #[test]
+    fn test_simd_sanitize_and_sinc_match_scalar() {
+        let input = [
+            0.0f32,
+            -0.0,
+            0.25,
+            -0.75,
+            1.0e6,
+            -1.0e6,
+            1.0e30,
+            -1.0e30,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0e-30,
+            -999_999.5,
+            1_000_000.5,
+            0.123_456,
+            -0.654_321,
+            f32::NAN,
+            42.0,
+            -42.0,
+        ];
+        let mut scalar_dst = [0.0f32; 19];
+        let mut simd_dst = [0.0f32; 19];
+        sanitize_copy_f32_scalar(&input, &mut scalar_dst);
+        sanitize_copy_f32(&input, &mut simd_dst);
+        for i in 0..input.len() {
+            assert_eq!(
+                simd_dst[i].to_bits(),
+                scalar_dst[i].to_bits(),
+                "sanitize_copy_f32 mismatch at index {i} for input {:?}",
+                input[i]
+            );
+        }
+
+        let mut scalar_ip = input;
+        let mut simd_ip = input;
+        sanitize_in_place_f32_scalar(&mut scalar_ip);
+        sanitize_in_place_f32(&mut simd_ip);
+        for i in 0..input.len() {
+            assert_eq!(
+                simd_ip[i].to_bits(),
+                scalar_ip[i].to_bits(),
+                "sanitize_in_place_f32 mismatch at index {i}"
+            );
+        }
+
+        // Verify 20-tap stereo windowed-sinc AVX2+FMA matches scalar across phases
+        let table = sinc_table();
+        let mut hist_l = [0.0f32; SINC_TAPS];
+        let mut hist_r = [0.0f32; SINC_TAPS];
+        for k in 0..SINC_TAPS {
+            hist_l[k] = ((k as f32) * 0.37).sin() * 0.8;
+            hist_r[k] = ((k as f32) * 0.53).cos() * 0.7;
+        }
+        for p in 0..SINC_PHASES {
+            let alpha = 0.37f32;
+            let one_minus = 1.0 - alpha;
+            let (sl, sr) = interpolate_sinc_kernel_scalar(
+                &hist_l,
+                &hist_r,
+                &table[p],
+                &table[p + 1],
+                one_minus,
+                alpha,
+            );
+            let (dl, dr) = ClockDriftResampler::interpolate_sinc_stereo(
+                1.0005,
+                (p as f64 + alpha as f64) / (SINC_PHASES as f64),
+                &hist_l,
+                &hist_r,
+                table,
+            );
+            assert!(
+                (dl - sl).abs() < 1e-6 && (dr - sr).abs() < 1e-6,
+                "sinc SIMD/scalar mismatch at phase {p}: simd=({dl},{dr}) scalar=({sl},{sr})"
+            );
+        }
     }
 
 }

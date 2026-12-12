@@ -1,5 +1,6 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 use crate::{SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 
@@ -37,6 +38,555 @@ const FEC_DECLICK_FRAMES: usize = 8;
 /// Bounded spin-wait iterations when `pop_next` collides with an in-flight
 /// `push_primary` (`STATUS_BUSY`) write (~200 ns).
 const POP_BUSY_SPIN_LIMIT: usize = 64;
+
+/// Precomputed raised-cosine crossfade weights for `sample_wsola_cycle`
+/// (`xfade` in `4..=16`, `k` in `0..xfade`), eliminating per-sample `cos()` calls.
+#[inline]
+fn plc_xfade_cos_lut() -> &'static [[f32; 16]; 17] {
+    static LUT: OnceLock<[[f32; 16]; 17]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [[0.0f32; 16]; 17];
+        for (xfade, row) in table.iter_mut().enumerate().skip(4) {
+            for (k, slot) in row.iter_mut().enumerate().take(xfade) {
+                let alpha = (k as f32 + 0.5) / (xfade as f32);
+                *slot = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+            }
+        }
+        table
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    _mm_cvtss_f32(_mm_add_ss(sum2, shuf2))
+}
+
+#[inline]
+fn eval_lag_direct_scalar(tmpl: &[f32; CROSSFADE_FRAMES * 2], cand: &[f32; CROSSFADE_FRAMES * 2]) -> f32 {
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+    let mut c2 = 0.0f32;
+    let mut c3 = 0.0f32;
+    let mut e0 = 0.0f32;
+    let mut e1 = 0.0f32;
+    let mut e2 = 0.0f32;
+    let mut e3 = 0.0f32;
+    let mut i = 0usize;
+    while i < CROSSFADE_FRAMES * 2 {
+        let t0 = tmpl[i];
+        let t1 = tmpl[i + 1];
+        let t2 = tmpl[i + 2];
+        let t3 = tmpl[i + 3];
+        let x0 = cand[i];
+        let x1 = cand[i + 1];
+        let x2 = cand[i + 2];
+        let x3 = cand[i + 3];
+        c0 += t0 * x0;
+        c1 += t1 * x1;
+        c2 += t2 * x2;
+        c3 += t3 * x3;
+        e0 += x0 * x0;
+        e1 += x1 * x1;
+        e2 += x2 * x2;
+        e3 += x3 * x3;
+        i += 4;
+    }
+    let corr = (c0 + c1) + (c2 + c3);
+    let energy = ((e0 + e1) + (e2 + e3)) + 1e-6f32;
+    (corr * corr.abs()) / energy
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn eval_lag_direct_avx2_fma(
+    tmpl: &[f32; CROSSFADE_FRAMES * 2],
+    cand: &[f32; CROSSFADE_FRAMES * 2],
+) -> f32 {
+    unsafe {
+    use core::arch::x86_64::*;
+    // Fixed 64 floats = 8 AVX2 vectors, unrolled 2x to saturate dual FMA ports.
+    let tp = tmpl.as_ptr();
+    let cp = cand.as_ptr();
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    let mut e0 = _mm256_setzero_ps();
+    let mut e1 = _mm256_setzero_ps();
+
+    let mut i = 0usize;
+    while i < CROSSFADE_FRAMES * 2 {
+        let t0 = _mm256_loadu_ps(tp.add(i));
+        let x0 = _mm256_loadu_ps(cp.add(i));
+        let t1 = _mm256_loadu_ps(tp.add(i + 8));
+        let x1 = _mm256_loadu_ps(cp.add(i + 8));
+        c0 = _mm256_fmadd_ps(t0, x0, c0);
+        e0 = _mm256_fmadd_ps(x0, x0, e0);
+        c1 = _mm256_fmadd_ps(t1, x1, c1);
+        e1 = _mm256_fmadd_ps(x1, x1, e1);
+        i += 16;
+    }
+    let corr = hsum256_ps(_mm256_add_ps(c0, c1));
+    let energy = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
+    (corr * corr.abs()) / energy
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn max_abs_f32_avx2(slice: &[f32]) -> f32 {
+    unsafe {
+    use core::arch::x86_64::*;
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let mut vmax = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i)));
+        vmax = _mm256_max_ps(vmax, v);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(vmax);
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let m4 = _mm_max_ps(lo, hi);
+    let m2 = _mm_max_ps(m4, _mm_movehdup_ps(m4));
+    let mut best = _mm_cvtss_f32(_mm_max_ss(m2, _mm_movehl_ps(m2, m2)));
+    while i < len {
+        best = best.max((*ptr.add(i)).abs());
+        i += 1;
+    }
+    best
+    }
+}
+
+#[inline]
+fn max_abs_f32(slice: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Bounds checked (`slice.len()`) and gated by AVX2 detection.
+            return unsafe { max_abs_f32_avx2(slice) };
+        }
+    }
+    slice.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+#[derive(Clone, Copy)]
+struct CoarseCand {
+    lag: usize,
+    radius: usize,
+    score: f32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sanitize_copy_f32_avx2(
+    src: &[f32; SUBFRAME_STEREO_SAMPLES],
+    dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vmin = _mm256_set1_ps(-1.0e6);
+        let vmax = _mm256_set1_ps(1.0e6);
+        let sign_mask = _mm256_set1_ps(-0.0);
+        let vinf = _mm256_set1_ps(f32::INFINITY);
+        // SUBFRAME_STEREO_SAMPLES == 240 == 30 * 8
+        let mut i = 0usize;
+        while i < SUBFRAME_STEREO_SAMPLES {
+            let v = _mm256_loadu_ps(sp.add(i));
+            let abs_v = _mm256_andnot_ps(sign_mask, v);
+            let finite_mask = _mm256_cmp_ps(abs_v, vinf, _CMP_LT_OQ);
+            let clamped = _mm256_min_ps(_mm256_max_ps(v, vmin), vmax);
+            let clean = _mm256_and_ps(clamped, finite_mask);
+            _mm256_storeu_ps(dp.add(i), clean);
+            i += 8;
+        }
+    }
+}
+
+#[inline(always)]
+fn sanitize_copy_f32(
+    src: &[f32; SUBFRAME_STEREO_SAMPLES],
+    dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Fixed-size [f32; 240] arrays and gated by AVX2 detection.
+            unsafe { sanitize_copy_f32_avx2(src, dst) };
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = ZeroJitterSequencer::sanitize_sample(s);
+    }
+}
+
+#[inline(always)]
+fn parabolic_sub_sample_free(s_m: f32, best_score: f32, s_p: f32) -> f32 {
+    let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
+    if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
+        ((s_m - s_p) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn refine_pitch_period_local_avx2_fma(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    center_lag: usize,
+) -> (usize, f32) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let h_ptr = history.as_ptr();
+        let tp = h_ptr.add(template_start * 2);
+
+        // Load all 64 floats of template into 8 YMM registers ONCE.
+        let t0 = _mm256_loadu_ps(tp);
+        let t1 = _mm256_loadu_ps(tp.add(8));
+        let t2 = _mm256_loadu_ps(tp.add(16));
+        let t3 = _mm256_loadu_ps(tp.add(24));
+        let t4 = _mm256_loadu_ps(tp.add(32));
+        let t5 = _mm256_loadu_ps(tp.add(40));
+        let t6 = _mm256_loadu_ps(tp.add(48));
+        let t7 = _mm256_loadu_ps(tp.add(56));
+
+        let eval_lag = |lag: usize| -> f32 {
+            let cp = h_ptr.add((template_start - lag) * 2);
+            let x0 = _mm256_loadu_ps(cp);
+            let x1 = _mm256_loadu_ps(cp.add(8));
+            let x2 = _mm256_loadu_ps(cp.add(16));
+            let x3 = _mm256_loadu_ps(cp.add(24));
+            let x4 = _mm256_loadu_ps(cp.add(32));
+            let x5 = _mm256_loadu_ps(cp.add(40));
+            let x6 = _mm256_loadu_ps(cp.add(48));
+            let x7 = _mm256_loadu_ps(cp.add(56));
+
+            let mut c0 = _mm256_mul_ps(t0, x0);
+            let mut c1 = _mm256_mul_ps(t1, x1);
+            let mut e0 = _mm256_mul_ps(x0, x0);
+            let mut e1 = _mm256_mul_ps(x1, x1);
+
+            c0 = _mm256_fmadd_ps(t2, x2, c0);
+            c1 = _mm256_fmadd_ps(t3, x3, c1);
+            e0 = _mm256_fmadd_ps(x2, x2, e0);
+            e1 = _mm256_fmadd_ps(x3, x3, e1);
+
+            c0 = _mm256_fmadd_ps(t4, x4, c0);
+            c1 = _mm256_fmadd_ps(t5, x5, c1);
+            e0 = _mm256_fmadd_ps(x4, x4, e0);
+            e1 = _mm256_fmadd_ps(x5, x5, e1);
+
+            c0 = _mm256_fmadd_ps(t6, x6, c0);
+            c1 = _mm256_fmadd_ps(t7, x7, c1);
+            e0 = _mm256_fmadd_ps(x6, x6, e0);
+            e1 = _mm256_fmadd_ps(x7, x7, e1);
+
+            let corr = hsum256_ps(_mm256_add_ps(c0, c1));
+            let energy = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
+            (corr * corr.abs()) / energy
+        };
+
+        let lo = center_lag.saturating_sub(4).max(16);
+        let hi = (center_lag + 4).min(600);
+        let mut scores = [0.0f32; 9];
+        let mut best_lag = center_lag.clamp(16, 600);
+        let mut best_score = f32::MIN;
+        let mut best_idx = 0usize;
+
+        for (idx, lag) in (lo..=hi).enumerate() {
+            let score = eval_lag(lag);
+            scores[idx] = score;
+            if score > best_score {
+                best_score = score;
+                best_lag = lag;
+                best_idx = idx;
+            }
+        }
+
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = if best_idx > 0 {
+                scores[best_idx - 1]
+            } else {
+                eval_lag(best_lag - 1)
+            };
+            let s_p = if best_lag < hi {
+                scores[best_idx + 1]
+            } else {
+                eval_lag(best_lag + 1)
+            };
+            parabolic_sub_sample_free(s_m, best_score, s_p)
+        } else {
+            0.0
+        };
+        (best_lag, frac)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn find_best_pitch_period_avx2_fma(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+) -> (usize, f32) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const TOP_K: usize = 4;
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let mut top = [CoarseCand {
+            lag: SUBFRAME_FRAMES,
+            radius: 1,
+            score: f32::MIN,
+        }; TOP_K + 1];
+        let top_len = wsola_coarse_scan_avx2_fma(history, &mut top);
+
+        let h_ptr = history.as_ptr();
+        let tp = h_ptr.add(template_start * 2);
+        let t0 = _mm256_loadu_ps(tp);
+        let t1 = _mm256_loadu_ps(tp.add(8));
+        let t2 = _mm256_loadu_ps(tp.add(16));
+        let t3 = _mm256_loadu_ps(tp.add(24));
+        let t4 = _mm256_loadu_ps(tp.add(32));
+        let t5 = _mm256_loadu_ps(tp.add(40));
+        let t6 = _mm256_loadu_ps(tp.add(48));
+        let t7 = _mm256_loadu_ps(tp.add(56));
+
+        let eval_lag = |lag: usize| -> f32 {
+            let cp = h_ptr.add((template_start - lag) * 2);
+            let x0 = _mm256_loadu_ps(cp);
+            let x1 = _mm256_loadu_ps(cp.add(8));
+            let x2 = _mm256_loadu_ps(cp.add(16));
+            let x3 = _mm256_loadu_ps(cp.add(24));
+            let x4 = _mm256_loadu_ps(cp.add(32));
+            let x5 = _mm256_loadu_ps(cp.add(40));
+            let x6 = _mm256_loadu_ps(cp.add(48));
+            let x7 = _mm256_loadu_ps(cp.add(56));
+
+            let mut c0 = _mm256_mul_ps(t0, x0);
+            let mut c1 = _mm256_mul_ps(t1, x1);
+            let mut e0 = _mm256_mul_ps(x0, x0);
+            let mut e1 = _mm256_mul_ps(x1, x1);
+
+            c0 = _mm256_fmadd_ps(t2, x2, c0);
+            c1 = _mm256_fmadd_ps(t3, x3, c1);
+            e0 = _mm256_fmadd_ps(x2, x2, e0);
+            e1 = _mm256_fmadd_ps(x3, x3, e1);
+
+            c0 = _mm256_fmadd_ps(t4, x4, c0);
+            c1 = _mm256_fmadd_ps(t5, x5, c1);
+            e0 = _mm256_fmadd_ps(x4, x4, e0);
+            e1 = _mm256_fmadd_ps(x5, x5, e1);
+
+            c0 = _mm256_fmadd_ps(t6, x6, c0);
+            c1 = _mm256_fmadd_ps(t7, x7, c1);
+            e0 = _mm256_fmadd_ps(x6, x6, e0);
+            e1 = _mm256_fmadd_ps(x7, x7, e1);
+
+            let corr = hsum256_ps(_mm256_add_ps(c0, c1));
+            let energy = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
+            (corr * corr.abs()) / energy
+        };
+
+        let mut best_lag = SUBFRAME_FRAMES;
+        let mut best_score = f32::MIN;
+        let mut best_sm: Option<f32> = None;
+        let mut best_sp: Option<f32> = None;
+
+        for cand in top.iter().take(top_len) {
+            let lo = cand.lag.saturating_sub(cand.radius).max(16);
+            let hi = (cand.lag + cand.radius).min(600);
+            let mut local_scores = [0.0f32; 5];
+            let mut local_lag = cand.lag;
+            let mut local_score = f32::MIN;
+            let mut local_idx = 0usize;
+
+            for (idx, lag) in (lo..=hi).enumerate() {
+                let score = eval_lag(lag);
+                local_scores[idx] = score;
+                if score > local_score {
+                    local_score = score;
+                    local_lag = lag;
+                    local_idx = idx;
+                }
+            }
+
+            let threshold = if best_score == f32::MIN {
+                f32::MIN
+            } else {
+                best_score + best_score.abs() * 0.002
+            };
+            if local_score > threshold {
+                best_score = local_score;
+                best_lag = local_lag;
+                best_sm = if local_idx > 0 {
+                    Some(local_scores[local_idx - 1])
+                } else {
+                    None
+                };
+                best_sp = if local_lag < hi {
+                    Some(local_scores[local_idx + 1])
+                } else {
+                    None
+                };
+            }
+        }
+
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = best_sm.unwrap_or_else(|| eval_lag(best_lag - 1));
+            let s_p = best_sp.unwrap_or_else(|| eval_lag(best_lag + 1));
+            parabolic_sub_sample_free(s_m, best_score, s_p)
+        } else {
+            0.0
+        };
+        (best_lag, frac)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn wsola_coarse_scan_avx2_fma(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    top: &mut [CoarseCand; 5],
+) -> usize {
+    unsafe {
+    use core::arch::x86_64::*;
+    const HALF_HISTORY: usize = HISTORY_FRAMES / 2; // 360
+    const TOP_K: usize = 4;
+    let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES; // 688
+
+    // Split history frames 88..720 (the only frames ever read for lags 16..=600)
+    // into contiguous even-frame and odd-frame stereo buffers without zero-init.
+    let mut hist_even = std::mem::MaybeUninit::<[f32; HALF_HISTORY * 2]>::uninit();
+    let mut hist_odd = std::mem::MaybeUninit::<[f32; HALF_HISTORY * 2]>::uninit();
+    let h_ptr = history.as_ptr();
+    let e_ptr = hist_even.as_mut_ptr() as *mut f32;
+    let o_ptr = hist_odd.as_mut_ptr() as *mut f32;
+    let mut j = 44usize; // frame 88 = (688 - 600)
+    while j < HALF_HISTORY {
+        // 4 stereo frames = 8 floats = 4 f64 lanes: [F0, F1, F2, F3]
+        let v = _mm256_loadu_ps(h_ptr.add(j * 4));
+        // Permute 64-bit lanes to [F0, F2, F1, F3]
+        let p = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0b11_01_10_00));
+        _mm_storeu_ps(e_ptr.add(j * 2), _mm256_castps256_ps128(p));
+        _mm_storeu_ps(o_ptr.add(j * 2), _mm256_extractf128_ps(p, 1));
+        j += 2;
+    }
+
+    // Template starts at even frame `template_start = 688`, so its 2x-decimated
+    // 16 stereo frames (32 floats) live contiguously at `hist_even[(688/2)*2..]`.
+    let tmpl_off = (template_start >> 1) * 2;
+    let t0 = _mm256_loadu_ps(e_ptr.add(tmpl_off));
+    let t1 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 8));
+    let t2 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 16));
+    let t3 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 24));
+
+    let mut top_len = 0usize;
+    let mut best_short = CoarseCand {
+        lag: SUBFRAME_FRAMES,
+        radius: 1,
+        score: f32::MIN,
+    };
+
+    let mut eval_and_push = |lag: usize, radius: usize| {
+        let cand_start = template_start - lag;
+        let off = (cand_start >> 1) * 2;
+        let base_ptr = if (cand_start & 1) == 0 {
+            e_ptr.add(off)
+        } else {
+            o_ptr.add(off)
+        };
+        let x0 = _mm256_loadu_ps(base_ptr);
+        let x1 = _mm256_loadu_ps(base_ptr.add(8));
+        let x2 = _mm256_loadu_ps(base_ptr.add(16));
+        let x3 = _mm256_loadu_ps(base_ptr.add(24));
+
+        let c0 = _mm256_fmadd_ps(t2, x2, _mm256_mul_ps(t0, x0));
+        let c1 = _mm256_fmadd_ps(t3, x3, _mm256_mul_ps(t1, x1));
+        let e0 = _mm256_fmadd_ps(x2, x2, _mm256_mul_ps(x0, x0));
+        let e1 = _mm256_fmadd_ps(x3, x3, _mm256_mul_ps(x1, x1));
+
+        let corr = hsum256_ps(_mm256_add_ps(c0, c1));
+        let energy = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
+        let score = (corr * corr.abs()) / energy;
+
+        if lag <= 120 {
+            let short_thresh = if best_short.score == f32::MIN {
+                f32::MIN
+            } else {
+                best_short.score + best_short.score.abs() * 0.002
+            };
+            if score > short_thresh {
+                best_short = CoarseCand { lag, radius, score };
+            }
+        }
+        for item in top.iter_mut().take(top_len) {
+            if item.lag.abs_diff(lag) <= 5 {
+                if score > item.score {
+                    *item = CoarseCand { lag, radius, score };
+                }
+                return;
+            }
+        }
+        if top_len < TOP_K {
+            top[top_len] = CoarseCand { lag, radius, score };
+            top_len += 1;
+        } else {
+            let mut min_idx = 0usize;
+            for idx in 1..TOP_K {
+                if top[idx].score < top[min_idx].score {
+                    min_idx = idx;
+                }
+            }
+            let min_s = top[min_idx].score;
+            if score > min_s + min_s.abs() * 0.002 {
+                top[min_idx] = CoarseCand { lag, radius, score };
+            }
+        }
+    };
+
+    for lag in 16..=64 {
+        eval_and_push(lag, 1);
+    }
+    for lag in (66..=120).step_by(2) {
+        eval_and_push(lag, 1);
+    }
+    for lag in (124..=600).step_by(4) {
+        eval_and_push(lag, 2);
+    }
+
+    if best_short.score > f32::MIN
+        && !top[..top_len]
+            .iter()
+            .any(|c| c.lag.abs_diff(best_short.lag) <= 2)
+    {
+        top[top_len] = best_short;
+        top_len += 1;
+    }
+
+    for i in 1..top_len {
+        let key = top[i];
+        let mut j = i;
+        while j > 0 && top[j - 1].lag > key.lag {
+            top[j] = top[j - 1];
+            j -= 1;
+        }
+        top[j] = key;
+    }
+    top_len
+    }
+}
 
 #[repr(align(64))]
 pub struct SequencerSlot {
@@ -327,9 +877,7 @@ impl ZeroJitterSequencer {
             {
                 unsafe {
                     let dst = &mut *slot.samples.get();
-                    for (d, &s) in dst.iter_mut().zip(pcm_f32.iter()) {
-                        *d = Self::sanitize_sample(s);
-                    }
+                    sanitize_copy_f32(pcm_f32, dst);
                 }
                 slot.state.store(
                     ((seq as u32) << 16) | STATUS_PRIMARY_LOSSLESS,
@@ -379,9 +927,7 @@ impl ZeroJitterSequencer {
 
         unsafe {
             let dst = &mut *slot.samples.get();
-            for (d, &s) in dst.iter_mut().zip(fec_f32.iter()) {
-                *d = Self::sanitize_sample(s);
-            }
+            sanitize_copy_f32(fec_f32, dst);
         }
         slot.state.store(
             ((target_seq as u32) << 16) | STATUS_HEALED_BY_FEC,
@@ -407,37 +953,16 @@ impl ZeroJitterSequencer {
             [cand_start * 2..(cand_start + CROSSFADE_FRAMES) * 2]
             .try_into()
             .unwrap();
-        let mut c0 = 0.0f32;
-        let mut c1 = 0.0f32;
-        let mut c2 = 0.0f32;
-        let mut c3 = 0.0f32;
-        let mut e0 = 0.0f32;
-        let mut e1 = 0.0f32;
-        let mut e2 = 0.0f32;
-        let mut e3 = 0.0f32;
-        let mut i = 0usize;
-        while i < CROSSFADE_FRAMES * 2 {
-            let t0 = tmpl[i];
-            let t1 = tmpl[i + 1];
-            let t2 = tmpl[i + 2];
-            let t3 = tmpl[i + 3];
-            let x0 = cand[i];
-            let x1 = cand[i + 1];
-            let x2 = cand[i + 2];
-            let x3 = cand[i + 3];
-            c0 += t0 * x0;
-            c1 += t1 * x1;
-            c2 += t2 * x2;
-            c3 += t3 * x3;
-            e0 += x0 * x0;
-            e1 += x1 * x1;
-            e2 += x2 * x2;
-            e3 += x3 * x3;
-            i += 4;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Fixed-size [f32; 64] arrays and gated by AVX2+FMA detection.
+                return unsafe { eval_lag_direct_avx2_fma(tmpl, cand) };
+            }
         }
-        let corr = (c0 + c1) + (c2 + c3);
-        let energy = ((e0 + e1) + (e2 + e3)) + 1e-6f32;
-        (corr * corr.abs()) / energy
+        eval_lag_direct_scalar(tmpl, cand)
     }
 
     #[inline]
@@ -454,6 +979,20 @@ impl ZeroJitterSequencer {
     /// PLC ticks, avoiding the 720-frame prefix scan and full 16..=600 search.
     #[inline]
     fn refine_pitch_period_local(&self, center_lag: usize) -> (usize, f32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Fixed-size history [f32; 1440] and gated by AVX2+FMA detection.
+                return unsafe { refine_pitch_period_local_avx2_fma(&self.history, center_lag) };
+            }
+        }
+        self.refine_pitch_period_local_scalar(center_lag)
+    }
+
+    #[inline]
+    fn refine_pitch_period_local_scalar(&self, center_lag: usize) -> (usize, f32) {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
             [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
@@ -501,21 +1040,11 @@ impl ZeroJitterSequencer {
     /// [124..=600] lags, keeping top-K separated peaks plus the best short-lag
     /// peak with 0.2% anti-harmonic protection; Stage 2 refines those peaks
     /// with full 32-frame correlation and parabolic sub-sample interpolation.
-    #[inline]
-    fn find_best_pitch_period(&self) -> (usize, f32) {
+    fn wsola_coarse_scan_scalar(&self, top: &mut [CoarseCand; 5]) -> usize {
         const HALF_HISTORY: usize = HISTORY_FRAMES / 2;
         const HALF_CROSSFADE: usize = CROSSFADE_FRAMES / 2;
         const TOP_K: usize = 4;
-
-        #[derive(Clone, Copy)]
-        struct CoarseCand {
-            lag: usize,
-            radius: usize,
-            score: f32,
-        }
-
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
-        // Parity-split cumulative stereo frame energy for O(1) decimated window energy.
         let mut prefix_e_even = [0.0f64; HALF_HISTORY + 1];
         let mut prefix_e_odd = [0.0f64; HALF_HISTORY + 1];
         let mut run_even = 0.0f64;
@@ -533,12 +1062,11 @@ impl ZeroJitterSequencer {
             prefix_e_odd[j + 1] = run_odd;
         }
 
-        // 2x-decimated stereo template (16 stereo frames = 32 floats).
         let mut tmpl_even = [0.0f32; CROSSFADE_FRAMES];
         for k in 0..HALF_CROSSFADE {
-            let src = (template_start + k * 2) * 2;
-            tmpl_even[k * 2] = self.history[src];
-            tmpl_even[k * 2 + 1] = self.history[src + 1];
+            let src_idx = (template_start + k * 2) * 2;
+            tmpl_even[k * 2] = self.history[src_idx];
+            tmpl_even[k * 2 + 1] = self.history[src_idx + 1];
         }
 
         let eval_lag_coarse = |lag: usize| -> f32 {
@@ -570,11 +1098,6 @@ impl ZeroJitterSequencer {
             (corr * corr.abs()) / energy
         };
 
-        let mut top = [CoarseCand {
-            lag: SUBFRAME_FRAMES,
-            radius: 1,
-            score: f32::MIN,
-        }; TOP_K + 1];
         let mut top_len = 0usize;
         let mut best_short = CoarseCand {
             lag: SUBFRAME_FRAMES,
@@ -628,7 +1151,6 @@ impl ZeroJitterSequencer {
             push_cand(lag, 2, eval_lag_coarse(lag));
         }
 
-        // Preserve best short-lag candidate so distant bass harmonics cannot evict HF/mid fundamentals.
         if best_short.score > f32::MIN
             && !top[..top_len]
                 .iter()
@@ -638,7 +1160,6 @@ impl ZeroJitterSequencer {
             top_len += 1;
         }
 
-        // Sort coarse candidates by lag ascending so 0.2% anti-harmonic margin favors fundamentals.
         for i in 1..top_len {
             let key = top[i];
             let mut j = i;
@@ -648,6 +1169,34 @@ impl ZeroJitterSequencer {
             }
             top[j] = key;
         }
+        top_len
+    }
+
+    #[inline]
+    fn find_best_pitch_period(&self) -> (usize, f32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Fixed-size history [f32; 1440] and gated by AVX2+FMA detection.
+                return unsafe { find_best_pitch_period_avx2_fma(&self.history) };
+            }
+        }
+        self.find_best_pitch_period_scalar()
+    }
+
+    #[inline]
+    fn find_best_pitch_period_scalar(&self) -> (usize, f32) {
+        const TOP_K: usize = 4;
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let mut top = [CoarseCand {
+            lag: SUBFRAME_FRAMES,
+            radius: 1,
+            score: f32::MIN,
+        }; TOP_K + 1];
+
+        let top_len = self.wsola_coarse_scan_scalar(&mut top);
 
         // Stage 2: Full 32-frame refinement over each coarse peak neighborhood.
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history
@@ -735,8 +1284,7 @@ impl ZeroJitterSequencer {
             let xfade = (pitch_lag / 3).clamp(4, 16);
             if cycle_off >= pitch_lag - xfade && HISTORY_FRAMES >= 2 * pitch_lag {
                 let k = cycle_off - (pitch_lag - xfade);
-                let alpha = (k as f32 + 0.5) / (xfade as f32);
-                let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+                let w_in = plc_xfade_cos_lut()[xfade][k];
                 let next_pos = (HISTORY_FRAMES - 2 * pitch_lag + cycle_off) as f32 - 2.0 * frac;
                 let (l1, r1) = self.sample_history_interp(next_pos);
                 return (l0 * (1.0 - w_in) + l1 * w_in, r0 * (1.0 - w_in) + r1 * w_in);
@@ -849,9 +1397,7 @@ impl ZeroJitterSequencer {
             return STATUS_EMPTY;
         }
         // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
-        let recent_peak = self.history[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]
-            .iter()
-            .fold(0.0f32, |m, s| m.max(s.abs()));
+        let recent_peak = max_abs_f32(&self.history[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]);
         if recent_peak < 0.0015 {
             let [last_l, last_r] = self.last_played;
             for i in 0..SUBFRAME_FRAMES {
@@ -905,15 +1451,70 @@ impl ZeroJitterSequencer {
         let slope_l = last_l - prev_l;
         let slope_r = last_r - prev_r;
 
+        // Precompute constant integer offset & fractional linear interpolation
+        // weights once outside the 152-frame synthesis loop (eliminating 152+
+        // float clamp/floor/cast ops and per-sample OnceLock lookups).
+        let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
+            (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
+        } else {
+            (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
+        };
+        let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
+        let xfade = if use_xfade {
+            (pitch_lag / 3).clamp(4, 16)
+        } else {
+            0
+        };
+        let xfade_start = pitch_lag - xfade;
+        let xfade_row = if use_xfade {
+            &plc_xfade_cos_lut()[xfade]
+        } else {
+            &[0.0f32; 16]
+        };
+        let (next_start, a2) = if use_xfade {
+            if pitch_frac > 0.0 {
+                (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
+            } else {
+                (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
+            }
+        } else {
+            (0usize, 0.0f32)
+        };
+        let hist = &self.history;
+
+        let sample_cycle_fast = |off: usize| -> (f32, f32) {
+            let idx = base_start + off;
+            let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                (hist[(HISTORY_FRAMES - 1) * 2], hist[(HISTORY_FRAMES - 1) * 2 + 1])
+            } else {
+                let p = idx * 2;
+                let hl0 = hist[p];
+                let hr0 = hist[p + 1];
+                (hl0 + (hist[p + 2] - hl0) * a1, hr0 + (hist[p + 3] - hr0) * a1)
+            };
+            if use_xfade && off >= xfade_start {
+                let k = off - xfade_start;
+                let w_in = xfade_row[k];
+                let p2 = (next_start + off) * 2;
+                let n_l0 = hist[p2];
+                let n_r0 = hist[p2 + 1];
+                let l1 = n_l0 + (hist[p2 + 2] - n_l0) * a2;
+                let r1 = n_r0 + (hist[p2 + 3] - n_r0) * a2;
+                (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+            } else {
+                (l0, r0)
+            }
+        };
+
         // Keep an unattenuated copy of the extrapolated waveform so `self.history`
         // does not compound `0.85^k` volume collapse across consecutive PLC ticks.
         let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut cycle_off = 0usize;
-        let inv_subframe_m1 = 1.0f32 / ((SUBFRAME_FRAMES - 1) as f32);
-        let atten_delta = target_attenuation - start_attenuation;
+        let atten_step = (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
+        let mut attenuation = start_attenuation;
+        let is_tick1 = self.consecutive_plc_count == 1;
         for i in 0..SUBFRAME_FRAMES {
-            let attenuation = start_attenuation + atten_delta * ((i as f32) * inv_subframe_m1);
-            let (raw_l, raw_r) = self.sample_wsola_cycle(pitch_lag, pitch_frac, cycle_off);
+            let (raw_l, raw_r) = sample_cycle_fast(cycle_off);
             cycle_off += 1;
             if cycle_off == pitch_lag {
                 cycle_off = 0;
@@ -923,8 +1524,9 @@ impl ZeroJitterSequencer {
 
             let mut l = raw_l * attenuation;
             let mut r = raw_r * attenuation;
+            attenuation += atten_step;
 
-            if self.consecutive_plc_count == 1 {
+            if is_tick1 {
                 if i < PLC_ONSET_SPLICE_FRAMES {
                     let w_in = PLC_ONSET_COS_LUT[i];
                     let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
@@ -945,7 +1547,7 @@ impl ZeroJitterSequencer {
         // Prepare continuation tail at the current output attenuation for the next
         // PLC frame or real packet recovery.
         for i in 0..CROSSFADE_FRAMES {
-            let (rl, rr) = self.sample_wsola_cycle(pitch_lag, pitch_frac, cycle_off);
+            let (rl, rr) = sample_cycle_fast(cycle_off);
             cycle_off += 1;
             if cycle_off == pitch_lag {
                 cycle_off = 0;
@@ -2014,5 +2616,89 @@ mod tests {
             finished,
             "clear_slot spun indefinitely on a stuck STATUS_BUSY slot"
         );
+    }
+
+    #[test]
+    fn test_wsola_simd_matches_scalar_parity() {
+        let mut seq = ZeroJitterSequencer::new();
+        for i in 0..HISTORY_FRAMES {
+            let t = i as f32;
+            seq.history[i * 2] = (t * 0.08).sin() * 0.5 + (t * 0.16).cos() * 0.2;
+            seq.history[i * 2 + 1] = (t * 0.08 + 0.3).sin() * 0.45;
+        }
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let tmpl: &[f32; CROSSFADE_FRAMES * 2] = seq.history
+            [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
+            .try_into()
+            .unwrap();
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            for lag in [16usize, 47, 78, 120, 240, 512, 600] {
+                let cand_start = template_start - lag;
+                let cand: &[f32; CROSSFADE_FRAMES * 2] = seq.history
+                    [cand_start * 2..(cand_start + CROSSFADE_FRAMES) * 2]
+                    .try_into()
+                    .unwrap();
+                let s = eval_lag_direct_scalar(tmpl, cand);
+                let v = unsafe { eval_lag_direct_avx2_fma(tmpl, cand) };
+                assert!(
+                    (s - v).abs() < 1e-4,
+                    "eval_lag_direct SIMD/scalar mismatch at lag {lag}: scalar={s}, simd={v}"
+                );
+            }
+
+            let mut top_s = [CoarseCand { lag: SUBFRAME_FRAMES, radius: 1, score: f32::MIN }; 5];
+            let mut top_v = [CoarseCand { lag: SUBFRAME_FRAMES, radius: 1, score: f32::MIN }; 5];
+            let len_s = seq.wsola_coarse_scan_scalar(&mut top_s);
+            let len_v = unsafe { wsola_coarse_scan_avx2_fma(&seq.history, &mut top_v) };
+            assert_eq!(len_v, len_s, "coarse candidate count mismatch");
+            for i in 0..len_s {
+                assert_eq!(top_v[i].lag, top_s[i].lag, "coarse lag mismatch at idx {i}");
+                assert!(
+                    (top_v[i].score - top_s[i].score).abs() < 1e-4,
+                    "coarse score mismatch at idx {i}: simd={}, scalar={}",
+                    top_v[i].score,
+                    top_s[i].score
+                );
+            }
+
+            let peak_s = seq.history.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let peak_v = unsafe { max_abs_f32_avx2(&seq.history) };
+            assert_eq!(peak_v.to_bits(), peak_s.to_bits());
+
+            let (lag_s, frac_s) = seq.find_best_pitch_period_scalar();
+            let (lag_v, frac_v) = unsafe { find_best_pitch_period_avx2_fma(&seq.history) };
+            assert_eq!(lag_v, lag_s, "find_best_pitch_period lag mismatch");
+            assert!((frac_v - frac_s).abs() < 1e-4, "find_best_pitch_period frac mismatch");
+
+            let (rlag_s, rfrac_s) = seq.refine_pitch_period_local_scalar(lag_s);
+            let (rlag_v, rfrac_v) = unsafe { refine_pitch_period_local_avx2_fma(&seq.history, lag_s) };
+            assert_eq!(rlag_v, rlag_s, "refine_pitch_period_local lag mismatch");
+            assert!((rfrac_v - rfrac_s).abs() < 1e-4, "refine_pitch_period_local frac mismatch");
+
+            let mut dirty = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for (idx, v) in dirty.iter_mut().enumerate() {
+                *v = match idx % 6 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 2.5e6,
+                    4 => -3.5e6,
+                    _ => (idx as f32) * 0.01 - 1.0,
+                };
+            }
+            let mut out_s = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut out_v = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for (d, &s) in out_s.iter_mut().zip(dirty.iter()) {
+                *d = ZeroJitterSequencer::sanitize_sample(s);
+            }
+            unsafe { sanitize_copy_f32_avx2(&dirty, &mut out_v) };
+            for i in 0..SUBFRAME_STEREO_SAMPLES {
+                assert_eq!(out_v[i].to_bits(), out_s[i].to_bits(), "sanitize_copy mismatch at {i}");
+            }
+        }
     }
 }
