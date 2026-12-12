@@ -1417,6 +1417,7 @@ fn eq_curve_weights() -> &'static [[f32; 3]; EQ_CURVE_STEPS + 1] {
 }
 
 /// Evaluate the smooth 3-band EQ transfer curve in dB at normalized log-freq `u in 0..=1`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn eval_eq_curve(u: f32, bands_db: [f32; 3], bypass: bool) -> f32 {
     if bypass {
         return 0.0;

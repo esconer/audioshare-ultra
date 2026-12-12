@@ -635,10 +635,6 @@ fn parse_benchmark_args(args: &[String]) -> Result<BenchmarkArgs, String> {
     Ok(BenchmarkArgs { include_opus })
 }
 
-fn validate_benchmark_args(args: &[String]) -> Result<(), String> {
-    parse_benchmark_args(args).map(|_| ())
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OpusBenchStats {
     subframes: u16,
@@ -1534,11 +1530,10 @@ mod tests {
             parse_benchmark_args(&args(&["--opus"])),
             Ok(BenchmarkArgs { include_opus: true })
         );
-        assert!(validate_benchmark_args(&args(&["--opus"])).is_ok());
         assert!(has_help_flag(&args(&["--help"])));
         assert!(has_help_flag(&args(&["-h"])));
-        assert!(validate_benchmark_args(&args(&["--bogus"])).is_err());
-        assert!(validate_benchmark_args(&args(&["unexpected-arg"])).is_err());
+        assert!(parse_benchmark_args(&args(&["--bogus"])).is_err());
+        assert!(parse_benchmark_args(&args(&["unexpected-arg"])).is_err());
     }
 
     #[test]

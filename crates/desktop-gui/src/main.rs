@@ -2246,6 +2246,20 @@ impl AudioShareApp {
         }
     }
 
+    /// Consume pending per-app restore flags and any detached Linux virtual-speaker
+    /// module ID so `shutdown_resources()` restores apps first and then unloads the
+    /// detached null-sink module without leaking it.
+    fn take_shutdown_app_restore_plan(&mut self) -> (bool, Option<String>) {
+        let deferred_module = self.pending_restore_deferred_module.take();
+        let restore_apps = self.selected_app_idx.is_some()
+            || self.app_route_task_in_flight
+            || self.pending_restore_all_apps
+            || deferred_module.is_some();
+        self.app_route_task_in_flight = false;
+        self.pending_restore_all_apps = false;
+        (restore_apps, deferred_module)
+    }
+
     /// Idempotent resource teardown shared by `eframe::App::on_exit` and
     /// `Drop` so no engine threads, OS guards, or busy flags are left behind.
     fn shutdown_resources(&mut self) {
@@ -2253,16 +2267,11 @@ impl AudioShareApp {
             return;
         }
         let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
-        let restore_apps = self.selected_app_idx.is_some()
-            || self.app_route_task_in_flight
-            || self.pending_restore_all_apps;
+        let (restore_apps, deferred_module) = self.take_shutdown_app_restore_plan();
         self.firewall_task_in_flight = false;
         self.firewall_probe_in_flight = false;
         self.hotspot_task_in_flight = false;
         self.audio_apps_task_in_flight = false;
-        self.app_route_task_in_flight = false;
-        self.pending_restore_all_apps = false;
-        self.pending_restore_deferred_module = None;
         self.phone_mic_task_in_flight = false;
         self.snapshot_export_in_flight = false;
 
@@ -2283,6 +2292,9 @@ impl AudioShareApp {
         if restore_apps {
             let _ = restore_all_apps_to_default_sink();
             self.selected_app_idx = None;
+        }
+        if deferred_module.is_some() {
+            VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(deferred_module);
         }
         self.disconnect_client();
         if let Some(mut mic) = self.phone_mic_receiver.take() {
@@ -7726,5 +7738,24 @@ manual_lipsync_trim_ms=999
             Some(start),
             start + Duration::from_secs(12)
         ));
+    }
+
+    #[test]
+    fn test_shutdown_app_restore_plan_preserves_deferred_null_sink_module() {
+        let mut app = AudioShareApp::test_instance();
+        app.app_route_task_in_flight = true;
+        app.dispatch_restore_all_apps_then_unload(None, Some("77".into()));
+        assert!(app.pending_restore_all_apps);
+        assert_eq!(app.pending_restore_deferred_module.as_deref(), Some("77"));
+
+        let (restore_apps, deferred_module) = app.take_shutdown_app_restore_plan();
+        assert!(restore_apps);
+        assert_eq!(deferred_module.as_deref(), Some("77"));
+        assert!(!app.app_route_task_in_flight);
+        assert!(!app.pending_restore_all_apps);
+        assert_eq!(app.pending_restore_deferred_module, None);
+
+        // Second call is idempotent and returns no further work.
+        assert_eq!(app.take_shutdown_app_restore_plan(), (false, None));
     }
 }
