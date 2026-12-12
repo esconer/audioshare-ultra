@@ -55,6 +55,16 @@ static STARTUP_INITIAL_QUALITY_CMD: AtomicU8 = AtomicU8::new(0);
 /// Persisted initial host compressed bitrate command (`30..=34`, `0` = no change).
 static STARTUP_INITIAL_BITRATE_CMD: AtomicU8 = AtomicU8::new(0);
 
+#[inline]
+fn with_client<R>(f: impl FnOnce(&ClientEngine) -> R) -> Option<R> {
+    GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+}
+
+#[inline]
+fn with_mic_tx<R>(f: impl FnOnce(&PhoneMicTransmitter) -> R) -> Option<R> {
+    GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+}
+
 pub fn get_or_start_scanner() -> &'static DiscoveryScanner {
     GLOBAL_SCANNER.get_or_init(DiscoveryScanner::start)
 }
@@ -560,41 +570,40 @@ fn retain_static_and_current(
     peers.retain(|addr, _| addr.ip() != src.ip() || *addr == src || static_targets.contains(addr));
 }
 
+fn upsert_party_peer(
+    peers: &mut HashMap<SocketAddr, PartyPeerState>,
+    src: SocketAddr,
+    state: PartyPeerState,
+    static_targets: &[SocketAddr],
+) -> bool {
+    if !peers.contains_key(&src)
+        && !peer_ip_known(peers, src.ip())
+        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
+    {
+        return false;
+    }
+    retain_static_and_current(peers, src, static_targets);
+    peers.insert(src, state);
+    true
+}
+
 fn register_party_peer(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
     src: SocketAddr,
     static_targets: &[SocketAddr],
     now: Instant,
 ) {
-    // A HELLO from a new IP at the cap is dropped. An existing IP (including
-    // this exact socket reconnecting on a new port) is always allowed through,
-    // and a same-socket re-registration keeps its anti-replay watermark.
-    if !peers.contains_key(&src)
-        && !peer_ip_known(peers, src.ip())
-        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
-    {
-        return;
-    }
-    let replay = peers
-        .get(&src)
-        .map(|p| p.feedback_replay)
-        .unwrap_or_default();
-    retain_static_and_current(peers, src, static_targets);
-    peers.insert(
+    let feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    upsert_party_peer(
+        peers,
         src,
-        PartyPeerState {
-            last_seen: now,
-            delay_ms: 0,
-            fec_permille: 0,
-            feedback_replay: replay,
-        },
+        PartyPeerState { last_seen: now, delay_ms: 0, fec_permille: 0, feedback_replay },
+        static_targets,
     );
 }
 
 /// Apply one authenticated feedback update. Returns `false` when the packet is
 /// a replay (or a new IP arrives at the peer cap), leaving state unchanged.
-/// The replay window is checked and advanced in place here because a plain
-/// `insert` would otherwise reset the watermark on every 500 ms feedback.
 #[allow(clippy::too_many_arguments)]
 fn update_party_peer_feedback(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
@@ -606,30 +615,16 @@ fn update_party_peer_feedback(
     static_targets: &[SocketAddr],
     now: Instant,
 ) -> bool {
-    let mut replay = peers
-        .get(&src)
-        .map(|p| p.feedback_replay)
-        .unwrap_or_default();
-    if !replay.check_and_accept(authenticated, feedback_seq) {
+    let mut feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    if !feedback_replay.check_and_accept(authenticated, feedback_seq) {
         return false;
     }
-    if !peers.contains_key(&src)
-        && !peer_ip_known(peers, src.ip())
-        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
-    {
-        return false;
-    }
-    retain_static_and_current(peers, src, static_targets);
-    peers.insert(
+    upsert_party_peer(
+        peers,
         src,
-        PartyPeerState {
-            last_seen: now,
-            delay_ms,
-            fec_permille,
-            feedback_replay: replay,
-        },
-    );
-    true
+        PartyPeerState { last_seen: now, delay_ms, fec_permille, feedback_replay },
+        static_targets,
+    )
 }
 
 fn expire_party_peers(
@@ -919,6 +914,129 @@ fn derive_phone_mic_session_key(pin: Option<&str>) -> Option<ZeroizingSessionKey
         .map(ZeroizingSessionKey::from_pin)
 }
 
+fn bind_ipv6_udp_socket() -> Option<UdpSocket> {
+    UdpSocket::bind("[::]:0").ok().inspect(|s| {
+        let _ = s.set_nonblocking(true);
+        let _ = configure_realtime_udp_socket(s);
+    })
+}
+
+#[inline]
+fn store_capture_vu_peak(party_telem: &PartyHostTelemetry, peak: f32) {
+    party_telem
+        .capture_vu_peak_pct
+        .store((peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8, Ordering::Relaxed);
+}
+
+#[inline]
+fn compute_max_peer_delay_ms(
+    listener_ips: usize,
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+) -> u16 {
+    if listener_ips >= 2 {
+        peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn build_party_header(
+    mode: CodecMode,
+    subframe_count: u8,
+    encrypted: bool,
+    sequence: u16,
+    start: Instant,
+    max_peer_delay_ms: u16,
+) -> WireHeader {
+    WireHeader {
+        mode,
+        subframe_count,
+        encrypted,
+        sequence,
+        tx_timestamp_us: start.elapsed().as_micros() as u32,
+        primary_len: 0,
+        fec_n1_len: 0,
+        fec_n2_len: 0,
+        host_volume: 100,
+        stream_id: (max_peer_delay_ms / 2).min(255) as u8,
+        header_crc16: 0,
+    }
+}
+
+#[inline]
+fn prime_opus_encoder(
+    enc_opus: &mut OpusStreamEncoder,
+    prev_f32_subframe: &[f32; SUBFRAME_STEREO_SAMPLES],
+    target_kbps: u16,
+) {
+    let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+    let _ = enc_opus.encode_subframe_f32(prev_f32_subframe, target_kbps, &mut discard);
+}
+
+#[inline]
+fn append_framed_subframe(bundle: &mut [u8], cursor: &mut usize, encoded: &[u8]) -> (usize, usize) {
+    let len_be = (encoded.len() as u16).to_be_bytes();
+    bundle[*cursor] = len_be[0];
+    bundle[*cursor + 1] = len_be[1];
+    *cursor += 2;
+    let start = *cursor;
+    bundle[start..start + encoded.len()].copy_from_slice(encoded);
+    *cursor += encoded.len();
+    (start, encoded.len())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_tx_inactive_state(
+    opus_encoder: &Option<OpusStreamEncoder>,
+    opus_needs_reset: &mut bool,
+    tx_work_tracker: &mut QuantumWorkTracker,
+    party_telem: &PartyHostTelemetry,
+    fec_hist_len: &mut usize,
+    has_prev_subframe: &mut bool,
+    prev_f32_subframe: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    opus_red: &mut OpusRedHistory,
+) {
+    if opus_encoder.is_some() {
+        *opus_needs_reset = true;
+    }
+    tx_work_tracker.reset();
+    party_telem.work_duration_p95_us.store(0, Ordering::Relaxed);
+    *fec_hist_len = 0;
+    *has_prev_subframe = false;
+    prev_f32_subframe.fill(0.0);
+    opus_red.clear();
+}
+
+fn send_datagram_to_peers(
+    packet: &[u8],
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+    socket: &UdpSocket,
+    socket_v6: &mut Option<UdpSocket>,
+    use_hardware_mic: bool,
+    adb_mic_sender: &mut Option<AdbMicTcpSender>,
+) {
+    for target in peers.keys() {
+        if use_hardware_mic && target.ip().is_loopback() {
+            if adb_mic_sender.is_none() {
+                *adb_mic_sender = AdbMicTcpSender::spawn(*target);
+            }
+            if let Some(ref sender) = *adb_mic_sender {
+                sender.enqueue(packet);
+            }
+        } else if target.is_ipv6() {
+            if socket_v6.is_none() {
+                *socket_v6 = bind_ipv6_udp_socket();
+            }
+            if let Some(ref s6) = *socket_v6 {
+                let _ = s6.send_to(packet, *target);
+            }
+        } else {
+            let _ = socket.send_to(packet, *target);
+        }
+    }
+}
+
 impl PhoneMicTransmitter {
     pub fn start(target_hosts: &str, use_hardware_mic: bool) -> Result<Self, String> {
         Self::start_with_pin(target_hosts, use_hardware_mic, None)
@@ -1138,15 +1256,11 @@ impl PhoneMicTransmitter {
                 let mut last_party_dtx_heartbeat = Instant::now();
                 // Separate IPv6 socket when any target is IPv6 (the primary
                 // socket binds `0.0.0.0`, which cannot send to IPv6 peers).
-                let mut socket_v6: Option<UdpSocket> = if static_targets.iter().any(|t| t.is_ipv6())
-                {
-                    UdpSocket::bind("[::]:0").ok().inspect(|s| {
-                        let _ = s.set_nonblocking(true);
-                        let _ = configure_realtime_udp_socket(s);
-                    })
-                } else {
-                    None
-                };
+                let mut socket_v6: Option<UdpSocket> = static_targets
+                    .iter()
+                    .any(|t| t.is_ipv6())
+                    .then(bind_ipv6_udp_socket)
+                    .flatten();
                 // Offloaded TCP_NODELAY helper thread for USB ADB reverse
                 // (`127.0.0.1:65532`) hardware-mic mode so blocking connects and
                 // writes never stall the real-time audio TX thread.
@@ -1299,10 +1413,7 @@ impl PhoneMicTransmitter {
                             } else {
                                 f32_frames[0].iter().fold(0.0f32, |m, s| m.max(s.abs()))
                             };
-                            party_telem_clone.capture_vu_peak_pct.store(
-                                (peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8,
-                                Ordering::Relaxed,
-                            );
+                            store_capture_vu_peak(&party_telem_clone, peak);
                             last_vu_update = Instant::now();
                             if opus_encoder.is_some() {
                                 opus_needs_reset = true;
@@ -1367,10 +1478,7 @@ impl PhoneMicTransmitter {
                                 silent_subframes = silent_subframes.saturating_add(1);
                             }
                         }
-                        party_telem_clone.capture_vu_peak_pct.store(
-                            (pkt_peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8,
-                            Ordering::Relaxed,
-                        );
+                        store_capture_vu_peak(&party_telem_clone, pkt_peak);
                         last_vu_update = Instant::now();
 
                         seq = seq.wrapping_add(subframes_per_pkt as u16);
@@ -1385,19 +1493,16 @@ impl PhoneMicTransmitter {
                         let dtx = !use_hardware_mic
                             && party_dtx_active(packet_is_silent, silent_subframes);
                         if dtx {
-                            if opus_encoder.is_some() {
-                                opus_needs_reset = true;
-                            }
-                            tx_work_tracker.reset();
-                            party_telem_clone
-                                .work_duration_p95_us
-                                .store(0, Ordering::Relaxed);
-                            fec_hist_len = 0;
-                            has_prev_subframe = false;
-                            prev_f32_subframe.fill(0.0);
-                            // Silence breaks the exact-Opus chain: the next
-                            // real Opus packet starts with no prior blobs.
-                            opus_red.clear();
+                            reset_tx_inactive_state(
+                                &opus_encoder,
+                                &mut opus_needs_reset,
+                                &mut tx_work_tracker,
+                                &party_telem_clone,
+                                &mut fec_hist_len,
+                                &mut has_prev_subframe,
+                                &mut prev_f32_subframe,
+                                &mut opus_red,
+                            );
                             let now = Instant::now();
                             if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
                                 // Nothing goes out: leave last_tx at the last
@@ -1446,12 +1551,7 @@ impl PhoneMicTransmitter {
                                         opus_retry.note_failure(retry_now);
                                     } else if let Some(enc_opus) = opus_encoder.as_mut() {
                                         if has_prev_subframe {
-                                            let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-                                            let _ = enc_opus.encode_subframe_f32(
-                                                &prev_f32_subframe,
-                                                target_kbps,
-                                                &mut discard,
-                                            );
+                                            prime_opus_encoder(enc_opus, &prev_f32_subframe, target_kbps);
                                         }
                                     }
                                 }
@@ -1461,12 +1561,7 @@ impl PhoneMicTransmitter {
                                     enc_opus.set_bitrate_kbps(target_kbps);
                                     let ok = enc_opus.reset_state();
                                     if ok && has_prev_subframe {
-                                        let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-                                        let _ = enc_opus.encode_subframe_f32(
-                                            &prev_f32_subframe,
-                                            target_kbps,
-                                            &mut discard,
-                                        );
+                                        prime_opus_encoder(enc_opus, &prev_f32_subframe, target_kbps);
                                     }
                                     ok
                                 });
@@ -1503,15 +1598,12 @@ impl PhoneMicTransmitter {
                                         opus_red.clear();
                                         break;
                                     };
-                                    let len_be = (enc_len as u16).to_be_bytes();
-                                    primary_bundle[cursor] = len_be[0];
-                                    primary_bundle[cursor + 1] = len_be[1];
-                                    cursor += 2;
-                                    primary_bundle[cursor..cursor + enc_len]
-                                        .copy_from_slice(&enc[..enc_len]);
-                                    opus_sf_ranges[opus_sf_count] = (cursor, enc_len);
+                                    opus_sf_ranges[opus_sf_count] = append_framed_subframe(
+                                        &mut primary_bundle,
+                                        &mut cursor,
+                                        &enc[..enc_len],
+                                    );
                                     opus_sf_count += 1;
-                                    cursor += enc_len;
                                 }
                             }
                             if !opus_primary {
@@ -1529,13 +1621,11 @@ impl PhoneMicTransmitter {
                                     } else {
                                         encode_lossless_subframe(frame, &mut enc)
                                     };
-                                    let len_be = (enc_len as u16).to_be_bytes();
-                                    primary_bundle[cursor] = len_be[0];
-                                    primary_bundle[cursor + 1] = len_be[1];
-                                    cursor += 2;
-                                    primary_bundle[cursor..cursor + enc_len]
-                                        .copy_from_slice(&enc[..enc_len]);
-                                    cursor += enc_len;
+                                    append_framed_subframe(
+                                        &mut primary_bundle,
+                                        &mut cursor,
+                                        &enc[..enc_len],
+                                    );
                                 }
                             }
                             prev_f32_subframe = f32_frames[subframes_per_pkt - 1];
@@ -1568,39 +1658,22 @@ impl PhoneMicTransmitter {
                         // Group-sync alignment only makes sense with at least
                         // two distinct listeners; a single listener's two
                         // ports must not enable it.
-                        let max_peer_delay_ms = if listener_ips >= 2 {
-                            peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
-                        } else {
-                            0
-                        };
+                        let max_peer_delay_ms = compute_max_peer_delay_ms(listener_ips, &peers);
                         party_telem_clone
                             .max_group_delay_ms
                             .store(max_peer_delay_ms, Ordering::Relaxed);
-                        party_telem_clone.active_codec_mode.store(
-                            if dtx {
-                                CodecMode::SilenceHeartbeat as u8
-                            } else {
-                                codec_mode as u8
-                            },
-                            Ordering::Relaxed,
+                        let wire_mode = if dtx { CodecMode::SilenceHeartbeat } else { codec_mode };
+                        party_telem_clone
+                            .active_codec_mode
+                            .store(wire_mode as u8, Ordering::Relaxed);
+                        let hdr = build_party_header(
+                            wire_mode,
+                            if dtx { 0 } else { subframes_per_pkt as u8 },
+                            session_key.is_some(),
+                            base_seq,
+                            start,
+                            max_peer_delay_ms,
                         );
-                        let hdr = WireHeader {
-                            mode: if dtx {
-                                CodecMode::SilenceHeartbeat
-                            } else {
-                                codec_mode
-                            },
-                            subframe_count: if dtx { 0 } else { subframes_per_pkt as u8 },
-                            encrypted: session_key.is_some(),
-                            sequence: base_seq,
-                            tx_timestamp_us: start.elapsed().as_micros() as u32,
-                            primary_len: 0,
-                            fec_n1_len: 0,
-                            fec_n2_len: 0,
-                            host_volume: 100,
-                            stream_id: (max_peer_delay_ms / 2).min(255) as u8,
-                            header_crc16: 0,
-                        };
 
                         let primary = if dtx {
                             &[][..]
@@ -1658,28 +1731,14 @@ impl PhoneMicTransmitter {
                             )
                         });
                         if let Ok(pkt_len) = packed {
-                            for target in peers.keys() {
-                                if use_hardware_mic && target.ip().is_loopback() {
-                                    if adb_mic_sender.is_none() {
-                                        adb_mic_sender = AdbMicTcpSender::spawn(*target);
-                                    }
-                                    if let Some(ref sender) = adb_mic_sender {
-                                        sender.enqueue(&dgram[..pkt_len]);
-                                    }
-                                } else if target.is_ipv6() {
-                                    if socket_v6.is_none() {
-                                        socket_v6 = UdpSocket::bind("[::]:0").ok().inspect(|s| {
-                                            let _ = s.set_nonblocking(true);
-                                            let _ = configure_realtime_udp_socket(s);
-                                        });
-                                    }
-                                    if let Some(ref s6) = socket_v6 {
-                                        let _ = s6.send_to(&dgram[..pkt_len], *target);
-                                    }
-                                } else {
-                                    let _ = socket.send_to(&dgram[..pkt_len], *target);
-                                }
-                            }
+                            send_datagram_to_peers(
+                                &dgram[..pkt_len],
+                                &peers,
+                                &socket,
+                                &mut socket_v6,
+                                use_hardware_mic,
+                                &mut adb_mic_sender,
+                            );
                             last_tx = Some(Instant::now());
 
                             // P becomes [P-1] for the next Opus packet and the
@@ -1723,43 +1782,33 @@ impl PhoneMicTransmitter {
                             let now = Instant::now();
                             if party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
                                 last_party_dtx_heartbeat = now;
-                                if opus_encoder.is_some() {
-                                    opus_needs_reset = true;
-                                }
-                                tx_work_tracker.reset();
-                                party_telem_clone
-                                    .work_duration_p95_us
-                                    .store(0, Ordering::Relaxed);
-                                fec_hist_len = 0;
-                                has_prev_subframe = false;
-                                prev_f32_subframe.fill(0.0);
-                                opus_red.clear();
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
                                 let base_seq = seq;
                                 seq = seq.wrapping_add(subframes_per_pkt as u16);
-                                let max_peer_delay_ms = if listener_ips >= 2 {
-                                    peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
-                                } else {
-                                    0
-                                };
+                                let max_peer_delay_ms = compute_max_peer_delay_ms(listener_ips, &peers);
                                 party_telem_clone
                                     .max_group_delay_ms
                                     .store(max_peer_delay_ms, Ordering::Relaxed);
                                 party_telem_clone
                                     .active_codec_mode
                                     .store(CodecMode::SilenceHeartbeat as u8, Ordering::Relaxed);
-                                let hdr = WireHeader {
-                                    mode: CodecMode::SilenceHeartbeat,
-                                    subframe_count: 0,
-                                    encrypted: session_key.is_some(),
-                                    sequence: base_seq,
-                                    tx_timestamp_us: start.elapsed().as_micros() as u32,
-                                    primary_len: 0,
-                                    fec_n1_len: 0,
-                                    fec_n2_len: 0,
-                                    host_volume: 100,
-                                    stream_id: (max_peer_delay_ms / 2).min(255) as u8,
-                                    header_crc16: 0,
-                                };
+                                let hdr = build_party_header(
+                                    CodecMode::SilenceHeartbeat,
+                                    0,
+                                    session_key.is_some(),
+                                    base_seq,
+                                    start,
+                                    max_peer_delay_ms,
+                                );
                                 if let Ok(pkt_len) = pack_datagram_with_key(
                                     hdr,
                                     &[],
@@ -1768,23 +1817,14 @@ impl PhoneMicTransmitter {
                                     session_key.as_deref(),
                                     &mut dgram,
                                 ) {
-                                    for target in peers.keys() {
-                                        if target.is_ipv6() {
-                                            if socket_v6.is_none() {
-                                                socket_v6 = UdpSocket::bind("[::]:0")
-                                                    .ok()
-                                                    .inspect(|s| {
-                                                        let _ = s.set_nonblocking(true);
-                                                        let _ = configure_realtime_udp_socket(s);
-                                                    });
-                                            }
-                                            if let Some(ref s6) = socket_v6 {
-                                                let _ = s6.send_to(&dgram[..pkt_len], *target);
-                                            }
-                                        } else {
-                                            let _ = socket.send_to(&dgram[..pkt_len], *target);
-                                        }
-                                    }
+                                    send_datagram_to_peers(
+                                        &dgram[..pkt_len],
+                                        &peers,
+                                        &socket,
+                                        &mut socket_v6,
+                                        false,
+                                        &mut adb_mic_sender,
+                                    );
                                 }
                             }
                         }
@@ -1911,26 +1951,14 @@ pub fn build_client_startup_options(
 pub fn android_set_stream_preset(preset: u8) {
     let parsed = StreamPreset::from_u8(preset);
     STARTUP_STREAM_PRESET.store(parsed.as_u8(), Ordering::Relaxed);
-    if let Some(client) = GLOBAL_ANDROID_CLIENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        client.set_stream_preset(parsed);
-    }
+    with_client(|c| c.set_stream_preset(parsed));
 }
 
 /// Immediately request a UDP socket rebind on the active `ClientEngine` (e.g. on
 /// Android Wi-Fi roam or Doze wake) so streaming recovers in `<50 ms` instead of
 /// waiting for the 3 s silence watchdog.
 pub fn android_trigger_socket_rebind() {
-    if let Some(client) = GLOBAL_ANDROID_CLIENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        client.request_socket_rebind();
-    }
+    with_client(ClientEngine::request_socket_rebind);
 }
 
 pub fn android_start_stream(
@@ -2056,9 +2084,7 @@ pub fn android_stop_phone_mic() {
 /// Mute/unmute the Party cast at the capture source. The service owns this so
 /// a notification toggle keeps working after the app goes to the background.
 pub fn android_set_party_cast_muted(muted: bool) {
-    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-        tx.party_telemetry.cast_muted.store(muted, Ordering::Relaxed);
-    }
+    with_mic_tx(|tx| tx.party_telemetry.cast_muted.store(muted, Ordering::Relaxed));
 }
 
 /// Set the user-locked Party codec profile and target bitrate. Updates both
@@ -2068,51 +2094,27 @@ pub fn android_set_party_codec_config(profile: u8, bitrate_kbps: u16) {
     let clamped_kbps = bitrate_kbps.clamp(64, 320);
     PARTY_DESIRED_CODEC_PROFILE.store(clamped_profile, Ordering::Relaxed);
     PARTY_DESIRED_BITRATE_KBPS.store(clamped_kbps, Ordering::Relaxed);
-    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-        tx.party_telemetry
-            .desired_codec_profile
-            .store(clamped_profile, Ordering::Relaxed);
-        tx.party_telemetry
-            .desired_bitrate_kbps
-            .store(clamped_kbps, Ordering::Relaxed);
-    }
+    with_mic_tx(|tx| {
+        tx.party_telemetry.desired_codec_profile.store(clamped_profile, Ordering::Relaxed);
+        tx.party_telemetry.desired_bitrate_kbps.store(clamped_kbps, Ordering::Relaxed);
+    });
 }
 
 pub fn android_set_gain_db(gain_db: f32) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .preamp_gain_db_tenths
-            // Allow down to -96 dB so AudioEngineService mute (-96 dB on
-            // headphone unplug, phone calls, and Mute button) reaches
-            // TruePeakLimiter's <= -60 dB digital silence and client_vol = 0%.
-            .store(db_to_tenths(gain_db, -96.0, 24.0), Ordering::Relaxed);
-    }
+    // Allow down to -96 dB so AudioEngineService mute reaches <= -60 dB silence.
+    let tenths = db_to_tenths(gain_db, -96.0, 24.0);
+    with_client(|c| c.telemetry.preamp_gain_db_tenths.store(tenths, Ordering::Relaxed));
 }
 
 /// Ask the client RX loop to drop a shared AAudio stream and reopen it in
 /// Exclusive MMAP mode (one-shot, cleared by the loop once serviced).
 pub fn android_request_exclusive_mmap_reclaim() {
-    if let Some(client) = GLOBAL_ANDROID_CLIENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        client
-            .telemetry
-            .reclaim_exclusive_mmap
-            .store(true, Ordering::Release);
-    }
+    with_client(|c| c.telemetry.reclaim_exclusive_mmap.store(true, Ordering::Release));
 }
 
 pub fn android_report_bt_delay_ms(delay_ms: u16) {
     LAST_REPORTED_BT_DELAY_MS.store(delay_ms, Ordering::Relaxed);
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .downstream_bt_delay_ms
-            .store(delay_ms, Ordering::Relaxed);
-    }
+    with_client(|c| c.telemetry.downstream_bt_delay_ms.store(delay_ms, Ordering::Relaxed));
 }
 
 fn apply_media_command(telemetry: &ClientTelemetry, cmd_code: u8) {
@@ -2142,9 +2144,7 @@ fn apply_media_command(telemetry: &ClientTelemetry, cmd_code: u8) {
 }
 
 pub fn android_send_media_command(cmd_code: u8) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        apply_media_command(&client.telemetry, cmd_code);
-    }
+    with_client(|c| apply_media_command(&c.telemetry, cmd_code));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2158,41 +2158,17 @@ pub fn android_configure_dsp(
     gaming_lock: bool,
     dolby_effects: bool,
 ) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .eq_bass_db_tenths
-            .store(db_to_tenths(bass_db, -12.0, 12.0), Ordering::Relaxed);
-        client
-            .telemetry
-            .eq_presence_db_tenths
-            .store(db_to_tenths(pres_db, -12.0, 12.0), Ordering::Relaxed);
-        client
-            .telemetry
-            .eq_treble_db_tenths
-            .store(db_to_tenths(treb_db, -12.0, 12.0), Ordering::Relaxed);
-        let safe_role = if role <= 4 { role } else { 0 };
-        client
-            .telemetry
-            .channel_role
-            .store(safe_role, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_binaural_crossfeed
-            .store(crossfeed, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_night_mode
-            .store(night_mode, Ordering::Relaxed);
-        client
-            .telemetry
-            .gaming_mode_hard_lock
-            .store(gaming_lock, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_dolby_effects
-            .store(dolby_effects, Ordering::Relaxed);
-    }
+    with_client(|c| {
+        let t = &c.telemetry;
+        t.eq_bass_db_tenths.store(db_to_tenths(bass_db, -12.0, 12.0), Ordering::Relaxed);
+        t.eq_presence_db_tenths.store(db_to_tenths(pres_db, -12.0, 12.0), Ordering::Relaxed);
+        t.eq_treble_db_tenths.store(db_to_tenths(treb_db, -12.0, 12.0), Ordering::Relaxed);
+        t.channel_role.store(if role <= 4 { role } else { 0 }, Ordering::Relaxed);
+        t.enable_binaural_crossfeed.store(crossfeed, Ordering::Relaxed);
+        t.enable_night_mode.store(night_mode, Ordering::Relaxed);
+        t.gaming_mode_hard_lock.store(gaming_lock, Ordering::Relaxed);
+        t.enable_dolby_effects.store(dolby_effects, Ordering::Relaxed);
+    });
 }
 
 /// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
@@ -2227,17 +2203,8 @@ pub fn android_get_discovered_hosts_csv() -> String {
 /// active native real-time threads (max of client RX/DSP p95 and phone-mic/Party
 /// TX p95), or `0` when idle/DTX. Consumed by Android ADPF `reportActualWorkDuration`.
 pub fn android_get_work_duration_us() -> i64 {
-    let rx_us = GLOBAL_ANDROID_CLIENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|client| client.telemetry.work_duration_p95_us())
-        .unwrap_or(0);
-    let tx_us = GLOBAL_PHONE_MIC_TX
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|tx| tx.party_telemetry.work_duration_p95_us.load(Ordering::Relaxed))
+    let rx_us = with_client(|c| c.telemetry.work_duration_p95_us()).unwrap_or(0);
+    let tx_us = with_mic_tx(|tx| tx.party_telemetry.work_duration_p95_us.load(Ordering::Relaxed))
         .unwrap_or(0);
     rx_us.max(tx_us).min(i64::MAX as u64) as i64
 }
@@ -2338,22 +2305,13 @@ pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
 /// Trigger the 180 ms 1 kHz acoustic role-identification ping chime on the
 /// active client engine. Returns `true` if an active engine was triggered.
 pub fn android_trigger_ping_chime() -> bool {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client.trigger_ping_chime();
-        true
-    } else {
-        false
-    }
+    with_client(ClientEngine::trigger_ping_chime).is_some()
 }
 
 /// Export the rolling 30-second stereo PCM16 audio snapshot from the active
 /// client engine as RIFF/WAVE bytes (empty if no client engine is active).
 pub fn android_export_snapshot_wav() -> Vec<u8> {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client.export_snapshot_wav()
-    } else {
-        Vec::new()
-    }
+    with_client(ClientEngine::export_snapshot_wav).unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
@@ -2371,6 +2329,23 @@ pub mod android_native {
                 std::ptr::null_mut()
             }
         }
+    }
+
+    fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+        match env.get_string(s) {
+            Ok(v) => Some(v.into()),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
+    fn jstring_to_trimmed_opt(env: &mut JNIEnv, s: &JString) -> Option<String> {
+        jstring_to_string(env, s).and_then(|v| {
+            let t = v.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
     }
 
     #[no_mangle]
@@ -2437,26 +2412,10 @@ pub mod android_native {
         night_mode: jboolean,
         gaming_lock: jboolean,
     ) -> jboolean {
-        let addr_rust: String = match env.get_string(&host_addr) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0;
-            }
+        let Some(addr_rust) = jstring_to_string(&mut env, &host_addr) else {
+            return 0;
         };
-        let pin_rust: String = match env.get_string(&pin) {
-            Ok(value) => value.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                String::new()
-            }
-        };
-        let pin_trimmed = pin_rust.trim();
-        let pin_opt = if pin_trimmed.is_empty() {
-            None
-        } else {
-            Some(pin_trimmed)
-        };
+        let pin_opt = jstring_to_trimmed_opt(&mut env, &pin);
         let options = build_client_startup_options(
             bass_db,
             pres_db,
@@ -2466,17 +2425,17 @@ pub mod android_native {
             night_mode != 0,
             gaming_lock != 0,
         );
-        match android_start_stream_with_options(
-            &addr_rust,
-            is_usb != 0,
-            gain_db,
-            pin_opt,
-            dolby_effects != 0,
-            options,
-        ) {
-            Ok(()) => 1,
-            Err(_) => 0,
-        }
+        jboolean::from(
+            android_start_stream_with_options(
+                &addr_rust,
+                is_usb != 0,
+                gain_db,
+                pin_opt.as_deref(),
+                dolby_effects != 0,
+                options,
+            )
+            .is_ok(),
+        )
     }
 
     #[no_mangle]
@@ -2643,28 +2602,14 @@ pub mod android_native {
         use_hardware_mic: jboolean,
         pin: JString,
     ) -> jboolean {
-        let ip_rust: String = match env.get_string(&host_ip) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0;
-            }
+        let Some(ip_rust) = jstring_to_string(&mut env, &host_ip) else {
+            return 0;
         };
-        let pin_rust: String = match env.get_string(&pin) {
-            Ok(v) => v.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                String::new()
-            }
-        };
-        let pin_trimmed = pin_rust.trim();
-        let pin_opt = if pin_trimmed.is_empty() {
-            None
-        } else {
-            Some(pin_trimmed)
-        };
+        let pin_opt = jstring_to_trimmed_opt(&mut env, &pin);
         android_stop_phone_mic();
-        if let Ok(tx) = PhoneMicTransmitter::start_with_pin(&ip_rust, use_hardware_mic != 0, pin_opt) {
+        if let Ok(tx) =
+            PhoneMicTransmitter::start_with_pin(&ip_rust, use_hardware_mic != 0, pin_opt.as_deref())
+        {
             let prev = GLOBAL_PHONE_MIC_TX
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2696,14 +2641,10 @@ pub mod android_native {
         _class: JClass,
     ) -> jintArray {
         let mut tids: Vec<jint> = Vec::with_capacity(2);
-        if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            let tid = client.telemetry.rt_thread_tid.load(Ordering::Relaxed);
-            if tid > 0 && !tids.contains(&tid) {
-                tids.push(tid);
-            }
-        }
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            let tid = tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed);
+        for tid in [
+            with_client(|c| c.telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
+            with_mic_tx(|tx| tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
+        ] {
             if tid > 0 && !tids.contains(&tid) {
                 tids.push(tid);
             }
@@ -2754,13 +2695,8 @@ pub mod android_native {
         _env: JNIEnv,
         _class: JClass,
     ) -> jint {
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            tx.party_telemetry
-                .pending_remote_media_cmd
-                .swap(0, Ordering::Relaxed) as jint
-        } else {
-            0
-        }
+        with_mic_tx(|tx| tx.party_telemetry.pending_remote_media_cmd.swap(0, Ordering::Relaxed) as jint)
+            .unwrap_or(0)
     }
 
     /// Return a pasteable diagnostics bundle (platform info + live telemetry +
@@ -2798,13 +2734,8 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        let csv = if let Some(ref client) =
-            *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner())
-        {
-            client.export_trace_csv()
-        } else {
-            String::from("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n")
-        };
+        let csv = with_client(ClientEngine::export_trace_csv)
+            .unwrap_or_else(|| String::from("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n"));
         jstring_or_null(&env, csv)
     }
 
@@ -2815,11 +2746,7 @@ pub mod android_native {
         _env: JNIEnv,
         _class: JClass,
     ) -> jlong {
-        if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            client.telemetry.auth_failures.load(Ordering::Relaxed) as jlong
-        } else {
-            0
-        }
+        with_client(|c| c.telemetry.auth_failures.load(Ordering::Relaxed) as jlong).unwrap_or(0)
     }
 
     /// Bridge Kotlin-side state transitions into the shared ring-buffered
@@ -2834,22 +2761,8 @@ pub mod android_native {
         component: JString,
         message: JString,
     ) {
-        let component = env
-            .get_string(&component)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                // A failed GetStringUTFChars leaves a pending Java exception;
-                // clear it before returning or the next JNI call inherits it.
-                let _ = env.exception_clear();
-                "kotlin".to_string()
-            });
-        let message = env
-            .get_string(&message)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                let _ = env.exception_clear();
-                String::new()
-            });
+        let component = jstring_to_string(&mut env, &component).unwrap_or_else(|| "kotlin".into());
+        let message = jstring_to_string(&mut env, &message).unwrap_or_default();
         match level {
             0 => diagnostics::info(&component, &message),
             1 => diagnostics::warn(&component, &message),
@@ -2875,12 +2788,8 @@ pub mod android_native {
         _class: JClass,
         crash_log_path: JString,
     ) {
-        let path = match env.get_string(&crash_log_path) {
-            Ok(s) => s.to_string_lossy().into_owned(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return;
-            }
+        let Some(path) = jstring_to_string(&mut env, &crash_log_path) else {
+            return;
         };
         android_install_crash_hook(&path);
     }
@@ -2892,11 +2801,7 @@ pub mod android_native {
         _env: JNIEnv,
         _class: JClass,
     ) -> jboolean {
-        if android_trigger_ping_chime() {
-            1
-        } else {
-            0
-        }
+        jboolean::from(android_trigger_ping_chime())
     }
 
     /// Export the rolling 30-second stereo PCM16 audio snapshot as a RIFF/WAVE
