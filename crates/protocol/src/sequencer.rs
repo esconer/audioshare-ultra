@@ -779,14 +779,21 @@ impl ZeroJitterSequencer {
                     } else if (cur_status == STATUS_HEALED_BY_FEC || self.last_pop_was_fec)
                         && self.consecutive_external_plc_count <= 16
                     {
-                        // Splice primary <-> FEC and FEC <-> FEC boundaries from the
-                        // exact previous output sample for 0.17 ms.
+                        // Splice primary <-> FEC and FEC <-> FEC boundaries by fading
+                        // the slope-predicted boundary error to zero over 0.17 ms,
+                        // preserving the incoming waveform's slope without DC flat-spots.
                         let [last_l, last_r] = self.last_played;
+                        let prev_l = self.history[(HISTORY_FRAMES - 2) * 2];
+                        let prev_r = self.history[(HISTORY_FRAMES - 2) * 2 + 1];
+                        let pred0_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+                        let pred0_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
+                        let err_l = pred0_l - out[0];
+                        let err_r = pred0_r - out[1];
                         for i in 0..FEC_DECLICK_FRAMES {
                             let alpha = (i as f32) / ((FEC_DECLICK_FRAMES - 1) as f32);
                             let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
-                            out[i * 2] = last_l * w + out[i * 2] * (1.0 - w);
-                            out[i * 2 + 1] = last_r * w + out[i * 2 + 1] * (1.0 - w);
+                            out[i * 2] = (out[i * 2] + err_l * w).clamp(-1.0, 1.0);
+                            out[i * 2 + 1] = (out[i * 2 + 1] + err_r * w).clamp(-1.0, 1.0);
                         }
                         self.pending_declick = false;
                     }
@@ -1166,17 +1173,21 @@ mod tests {
         assert!(decode_fec_subframe_to_f32(&fec_bytes, &mut fec_f32));
         assert!(seq.try_heal_with_fec(1, &fec_f32));
         assert_eq!(seq.pop_next(1, &mut out), STATUS_HEALED_BY_FEC);
+        let prev_fec_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_fec_r = out[SUBFRAME_STEREO_SAMPLES - 3];
         let last_fec_l = out[SUBFRAME_STEREO_SAMPLES - 2];
         let last_fec_r = out[SUBFRAME_STEREO_SAMPLES - 1];
+        let pred_l = (last_fec_l + (last_fec_l - prev_fec_l)).clamp(-1.0, 1.0);
+        let pred_r = (last_fec_r + (last_fec_r - prev_fec_r)).clamp(-1.0, 1.0);
 
-        // The following primary frame must start at the exact sample the
-        // listener just heard, then converge to the bit-exact waveform.
+        // The following primary frame must start at the slope-predicted
+        // continuation of the FEC frame, then converge to the bit-exact waveform.
         let third = sine_frame(2);
         assert!(seq.push_primary(2, &third));
         assert_eq!(seq.pop_next(2, &mut out), STATUS_PRIMARY_LOSSLESS);
         assert!(
-            (out[0] - last_fec_l).abs() < 1e-6 && (out[1] - last_fec_r).abs() < 1e-6,
-            "FEC->primary splice stepped from ({last_fec_l}, {last_fec_r}) to ({}, {})",
+            (out[0] - pred_l).abs() < 1e-6 && (out[1] - pred_r).abs() < 1e-6,
+            "FEC->primary splice stepped from predicted ({pred_l}, {pred_r}) to ({}, {})",
             out[0],
             out[1]
         );
@@ -1203,8 +1214,12 @@ mod tests {
             assert!(seq.push_primary(s, &frame));
             assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
         }
+        let prev_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_r = out[SUBFRAME_STEREO_SAMPLES - 3];
         let last_l = out[SUBFRAME_STEREO_SAMPLES - 2];
         let last_r = out[SUBFRAME_STEREO_SAMPLES - 1];
+        let pred_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+        let pred_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
 
         let third = fec_sine_frame(2);
         let fec = fec_roundtrip(&third);
@@ -1212,8 +1227,8 @@ mod tests {
         assert_eq!(seq.pop_next(2, &mut out), STATUS_HEALED_BY_FEC);
 
         assert!(
-            (out[0] - last_l).abs() < 1e-6 && (out[1] - last_r).abs() < 1e-6,
-            "primary->FEC entry stepped from ({last_l}, {last_r}) to ({}, {})",
+            (out[0] - pred_l).abs() < 1e-6 && (out[1] - pred_r).abs() < 1e-6,
+            "primary->FEC entry stepped from predicted ({pred_l}, {pred_r}) to ({}, {})",
             out[0],
             out[1]
         );
@@ -1238,15 +1253,19 @@ mod tests {
         let second_fec = fec_roundtrip(&fec_sine_frame(2));
         assert!(seq.try_heal_with_fec(2, &second_fec));
         assert_eq!(seq.pop_next(2, &mut out), STATUS_HEALED_BY_FEC);
+        let prev_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_r = out[SUBFRAME_STEREO_SAMPLES - 3];
         let last_l = out[SUBFRAME_STEREO_SAMPLES - 2];
         let last_r = out[SUBFRAME_STEREO_SAMPLES - 1];
+        let pred_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+        let pred_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
 
         let third_fec = fec_roundtrip(&fec_sine_frame(3));
         assert!(seq.try_heal_with_fec(3, &third_fec));
         assert_eq!(seq.pop_next(3, &mut out), STATUS_HEALED_BY_FEC);
         assert!(
-            (out[0] - last_l).abs() < 1e-6 && (out[1] - last_r).abs() < 1e-6,
-            "FEC->FEC boundary stepped from ({last_l}, {last_r}) to ({}, {})",
+            (out[0] - pred_l).abs() < 1e-6 && (out[1] - pred_r).abs() < 1e-6,
+            "FEC->FEC boundary stepped from predicted ({pred_l}, {pred_r}) to ({}, {})",
             out[0],
             out[1]
         );
@@ -1832,4 +1851,62 @@ mod tests {
         assert!((out[48 * 2] - 0.8).abs() < 1e-6);
     }
 
+
+    #[test]
+    fn test_fec_boundary_splice_preserves_1khz_tone_slope() {
+        // On a 1 kHz sine wave (48 samples/period), a primary <-> FEC boundary
+        // with zero quantization error should not flatten the waveform into a
+        // DC hold over FEC_DECLICK_FRAMES.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let sine_1k = |subframe_idx: u16| -> [f32; SUBFRAME_STEREO_SAMPLES] {
+            let mut f = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = subframe_idx as usize * SUBFRAME_FRAMES + i;
+                let v = ((n as f32) * std::f32::consts::TAU * 1000.0 / 48_000.0).sin() * 0.5;
+                f[i * 2] = v;
+                f[i * 2 + 1] = v;
+            }
+            f
+        };
+
+        // Prime two primary subframes so fade-in is finished and history is populated.
+        for s in 0..2u16 {
+            let f = sine_1k(s);
+            assert!(seq.push_primary(s, &f));
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+        let prev_end = out[SUBFRAME_STEREO_SAMPLES - 2];
+        let prev_prev = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_slope = prev_end - prev_prev;
+
+        // Feed exact 1 kHz continuation via FEC slot (simulating near-lossless LPC-RED / low-error FEC).
+        let f2 = sine_1k(2);
+        assert!(seq.try_heal_with_fec(2, &f2));
+        assert_eq!(seq.pop_next(2, &mut out), STATUS_HEALED_BY_FEC);
+
+        // Compute max second-difference (curvature spike) across the boundary + splice window.
+        // A pure 1 kHz sine at 0.5 amplitude has max |d2| = 0.5 * (2*pi*1000/48000)^2 ~= 0.00857.
+        // A static-DC hold splice introduces a huge kink (|d2| > 0.06).
+        let mut max_d2 = 0.0f32;
+        let mut s_m2 = prev_prev;
+        let mut s_m1 = prev_end;
+        for i in 0..FEC_DECLICK_FRAMES + 2 {
+            let s_0 = out[i * 2];
+            let d2 = (s_0 - 2.0 * s_m1 + s_m2).abs();
+            max_d2 = max_d2.max(d2);
+            s_m2 = s_m1;
+            s_m1 = s_0;
+        }
+        // Also verify slope at frame 1 is still pointing in the same direction as the 1 kHz wave.
+        let spliced_slope_1 = out[2] - out[0];
+        assert!(
+            spliced_slope_1 * prev_slope > 0.0,
+            "FEC splice flattened or reversed 1 kHz slope: prev_slope={prev_slope}, spliced_slope_1={spliced_slope_1}"
+        );
+        assert!(
+            max_d2 < 0.035,
+            "FEC splice created excessive second-difference kink on 1 kHz tone: max_d2={max_d2}"
+        );
+    }
 }

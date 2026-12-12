@@ -1,4 +1,5 @@
 use crate::crypto::{SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
+use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
 
 /// Protocol v3 magic. Bumped from 0xA4 (v2) so legacy peers fail cleanly and
@@ -64,6 +65,86 @@ impl CodecMode {
     }
 }
 
+
+/// Legacy `ClientFeedbackPacket::requested_mode` value disabling the 5 ms gaming hard-lock.
+pub const REQUESTED_MODE_GAMING_LOCK_OFF: u8 = 40;
+/// Legacy `ClientFeedbackPacket::requested_mode` value enabling the 5 ms gaming hard-lock.
+pub const REQUESTED_MODE_GAMING_LOCK_ON: u8 = 41;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Balanced`].
+pub const REQUESTED_MODE_PRESET_BALANCED: u8 = 42;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Gaming`].
+pub const REQUESTED_MODE_PRESET_GAMING: u8 = 43;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Audiophile`].
+pub const REQUESTED_MODE_PRESET_AUDIOPHILE: u8 = 44;
+
+/// High-level streaming preset shared across host, client, JNI, CLI, and UIs.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamPreset {
+    #[default]
+    Balanced = 0,
+    Gaming = 1,
+    Audiophile = 2,
+}
+
+impl StreamPreset {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Gaming,
+            2 => Self::Audiophile,
+            _ => Self::Balanced,
+        }
+    }
+
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Gaming => "Gaming",
+            Self::Audiophile => "Audiophile",
+        }
+    }
+
+    #[inline]
+    pub fn to_requested_mode(self) -> u8 {
+        match self {
+            Self::Balanced => REQUESTED_MODE_PRESET_BALANCED,
+            Self::Gaming => REQUESTED_MODE_PRESET_GAMING,
+            Self::Audiophile => REQUESTED_MODE_PRESET_AUDIOPHILE,
+        }
+    }
+
+    #[inline]
+    pub fn from_requested_mode(mode: u8) -> Option<Self> {
+        match mode {
+            REQUESTED_MODE_PRESET_BALANCED => Some(Self::Balanced),
+            REQUESTED_MODE_PRESET_GAMING => Some(Self::Gaming),
+            REQUESTED_MODE_PRESET_AUDIOPHILE => Some(Self::Audiophile),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn default_quality_profile(self) -> QualityProfile {
+        match self {
+            Self::Balanced => QualityProfile::SmartAuto,
+            Self::Gaming => QualityProfile::LowLatencyCompressed,
+            Self::Audiophile => QualityProfile::StudioLossless,
+        }
+    }
+
+    #[inline]
+    pub fn enables_gaming_lock(self) -> bool {
+        matches!(self, Self::Gaming)
+    }
+}
+
 /// 48-Byte Client -> Host Authenticated & Replay-Protected Feedback Packet (v3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientFeedbackPacket {
@@ -80,7 +161,8 @@ pub struct ClientFeedbackPacket {
     /// 11 = next, 12 = previous), a compressed-codec backend selection
     /// (20 = pure-Rust VBR, 21 = bundled Opus RLD), a compressed bitrate target
     /// (30 = 96, 31 = 160, 32 = 256, 33 = 320, 34 = 510 kbps), or the 5 ms
-    /// competitive gaming hard-lock (40 = off, 41 = on).
+    /// competitive gaming hard-lock (40 = off, 41 = on), or a high-level
+    /// [`StreamPreset`] (42 = Balanced, 43 = Gaming, 44 = Audiophile).
     pub requested_mode: u8,
     /// Measured downstream hardware/DAC presentation latency in milliseconds.
     /// This is intentionally separate from `bluetooth_delay_ms`: the host uses
@@ -1175,4 +1257,83 @@ mod tests {
         assert!(!rw2.check_and_accept(true, u32::MAX));
     }
 
+
+    #[test]
+    fn test_stream_preset_contract_and_legacy_gaming_lock_compat() {
+        use crate::lpc_lossless::QualityProfile;
+
+        assert_eq!(REQUESTED_MODE_GAMING_LOCK_OFF, 40);
+        assert_eq!(REQUESTED_MODE_GAMING_LOCK_ON, 41);
+        assert_eq!(REQUESTED_MODE_PRESET_BALANCED, 42);
+        assert_eq!(REQUESTED_MODE_PRESET_GAMING, 43);
+        assert_eq!(REQUESTED_MODE_PRESET_AUDIOPHILE, 44);
+
+        // Default and crate-root re-export
+        assert_eq!(crate::StreamPreset::default(), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::Balanced.as_u8(), 0);
+        assert_eq!(StreamPreset::Gaming.as_u8(), 1);
+        assert_eq!(StreamPreset::Audiophile.as_u8(), 2);
+
+        // from_u8 round-trip + fallback
+        assert_eq!(StreamPreset::from_u8(0), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::from_u8(1), StreamPreset::Gaming);
+        assert_eq!(StreamPreset::from_u8(2), StreamPreset::Audiophile);
+        assert_eq!(StreamPreset::from_u8(3), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::from_u8(255), StreamPreset::Balanced);
+
+        // Labels
+        assert_eq!(StreamPreset::Balanced.label(), "Balanced");
+        assert_eq!(StreamPreset::Gaming.label(), "Gaming");
+        assert_eq!(StreamPreset::Audiophile.label(), "Audiophile");
+
+        // Wire requested_mode round-trip
+        for (preset, expected_mode, expected_qp, expected_lock) in [
+            (
+                StreamPreset::Balanced,
+                REQUESTED_MODE_PRESET_BALANCED,
+                QualityProfile::SmartAuto,
+                false,
+            ),
+            (
+                StreamPreset::Gaming,
+                REQUESTED_MODE_PRESET_GAMING,
+                QualityProfile::LowLatencyCompressed,
+                true,
+            ),
+            (
+                StreamPreset::Audiophile,
+                REQUESTED_MODE_PRESET_AUDIOPHILE,
+                QualityProfile::StudioLossless,
+                false,
+            ),
+        ] {
+            assert_eq!(preset.to_requested_mode(), expected_mode);
+            assert_eq!(StreamPreset::from_requested_mode(expected_mode), Some(preset));
+            assert_eq!(preset.default_quality_profile(), expected_qp);
+            assert_eq!(preset.enables_gaming_lock(), expected_lock);
+        }
+
+        // Legacy 40/41 gaming lock and other requested_mode codes must not be misread as presets
+        for non_preset in [
+            0u8,
+            1,
+            2,
+            3,
+            4,
+            5,
+            10,
+            20,
+            30,
+            REQUESTED_MODE_GAMING_LOCK_OFF,
+            REQUESTED_MODE_GAMING_LOCK_ON,
+            45,
+            255,
+        ] {
+            assert_eq!(
+                StreamPreset::from_requested_mode(non_preset),
+                None,
+                "mode {non_preset} must not map to StreamPreset"
+            );
+        }
+    }
 }
