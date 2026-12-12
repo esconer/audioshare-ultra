@@ -1520,18 +1520,20 @@ impl PhoneMicReceiver {
                 let mut feedback_seq: u32 = wall_clock_ticks.max(1);
                 let mut last_target_depth: i16 = 0;
                 let mut key_version_seen = key_version_thread.load(Ordering::Acquire);
-                let mut key_for_batch = *session_key_thread
+                let mut key_for_batch = session_key_thread
                     .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
 
                 while run_clone.load(Ordering::Relaxed) {
                     // PIN edits from the UI land between batches; only lock
                     // when `key_version` changes instead of on every tick.
                     let current_key_version = key_version_thread.load(Ordering::Acquire);
                     if current_key_version != key_version_seen {
-                        key_for_batch = *session_key_thread
+                        key_for_batch = session_key_thread
                             .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .clone();
                         key_version_seen = current_key_version;
                     }
                     // Size the decoupler target to cover at least one full OS

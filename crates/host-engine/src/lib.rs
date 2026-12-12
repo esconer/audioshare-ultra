@@ -3070,6 +3070,7 @@ impl HostEngine {
     /// cache instead of locking the key mutex on every packet.
     pub fn set_session_key(&self, key: Option<SessionKey>) {
         let mut guard = self.session_key.lock().unwrap_or_else(|e| e.into_inner());
+        let has_key = key.is_some();
         let changed = *guard != key;
         if changed {
             if let Some(ref mut old) = *guard {
@@ -3087,7 +3088,7 @@ impl HostEngine {
             // expiry; when enabling/changing encryption, also clear stale
             // previously-unauthenticated peers so they must re-authenticate.
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if key.is_some() {
+            if has_key {
                 map.clear();
                 self.telemetry
                     .active_clients_count
@@ -4263,7 +4264,7 @@ impl HostEngine {
         let mut key_version_seen = key_version.load(Ordering::Acquire);
         let mut clients_version_seen = clients_version.load(Ordering::Acquire);
         let mut usb_cache_generation = UsbSubnetCache::global().generation();
-        let mut active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut last_salt_rotation = Instant::now();
         const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
         let mut last_client_sweep = Instant::now();
@@ -4315,7 +4316,7 @@ impl HostEngine {
                 if let Some(ref mut old_key) = active_key_cache {
                     old_key.zeroize();
                 }
-                active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
+                active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
             }
             let current_clients_version = clients_version.load(Ordering::Acquire);
@@ -4360,7 +4361,7 @@ impl HostEngine {
                 let mut guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(key) = guard.as_mut() {
                     key.rotate_session_salt();
-                    active_key_cache = Some(*key);
+                    active_key_cache = Some(key.clone());
                 }
                 drop(guard);
                 // Leave `key_version_seen` at the pre-bump value so the next
@@ -4643,10 +4644,10 @@ impl HostEngine {
                     // When a PIN is configured, require the keyed MAC over the
                     // complete body before acting on any of it. Unencrypted LAN
                     // and party mode have no key and stay backward compatible.
-                    let active_key = active_key_cache;
+                    let active_key = active_key_cache.as_ref();
                     let Some(fb) = ClientFeedbackPacket::decode_verified(
                         &ctrl_buf[..len],
-                        active_key.as_ref(),
+                        active_key,
                     ) else {
                         // A wrong PIN / forged AEAD tag must not register a
                         // client or issue any remote-control command.
@@ -5688,7 +5689,7 @@ impl HostEngine {
             }
 
             let tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
-            let active_key = active_key_cache;
+            let active_key = active_key_cache.as_ref();
 
             // `is_dtx_active` was evaluated right after subframe collection,
             // before any encoder allocation or encoding work.
@@ -5748,7 +5749,7 @@ impl HostEngine {
                         &[],
                         &[],
                         &[],
-                        active_key.as_ref(),
+                        active_key,
                         &cached_targets,
                         &telemetry,
                         any_peer_has_send_errors,
@@ -5890,7 +5891,7 @@ impl HostEngine {
                             &primary_bundle[..primary_cursor],
                             f1_slice,
                             f2_slice,
-                            active_key.as_ref(),
+                            active_key,
                             &cached_targets,
                             &telemetry,
                             any_peer_has_send_errors,
@@ -5990,7 +5991,7 @@ impl HostEngine {
                                 &primary_bundle[start..end],
                                 f1_slice,
                                 f2_slice,
-                                active_key.as_ref(),
+                                active_key,
                                 &cached_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,

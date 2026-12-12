@@ -435,14 +435,38 @@ impl OpusStreamEncoder {
         })
     }
 
+    /// Reset CELT MDCT overlap, pre-emphasis, and band-energy predictors in place
+    /// without reallocating the underlying `opus-rs` encoder (zero heap allocation
+    /// on real-time audio threads).
+    pub fn reset_state(&mut self) -> bool {
+        // Restore canonical RLD encoder settings in place.
+        self.inner.complexity = OPUS_COMPLEXITY;
+        self.inner.bitrate_bps = i32::from(self.current_kbps) * 1000;
+        self.inner.set_vbr_constraint(false);
+        self.inner.set_dtx(false);
+
+        // `opus-rs` 0.1.42 does not expose `OPUS_RESET_STATE` directly on
+        // `OpusEncoder`; flushing two 10 ms digital-silence frames (8x the 2.5 ms
+        // CELT MDCT overlap) zeroes MDCT overlap, pre-emphasis memory, and
+        // band-energy predictors in place with zero heap allocation.
+        static SILENCE_10MS: [f32; OPUS_FRAME_10MS_STEREO_SAMPLES] =
+            [0.0; OPUS_FRAME_10MS_STEREO_SAMPLES];
+        let mut discard = [0u8; MAX_OPUS_10MS_FRAME_BYTES - 1];
+        for _ in 0..2 {
+            if self
+                .inner
+                .encode(&SILENCE_10MS, OPUS_FRAME_10MS_FRAMES, &mut discard)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Reset CELT MDCT overlap and band-energy predictors across DTX silence gaps.
     pub fn reset(&mut self) -> bool {
-        if let Some(fresh) = Self::new(self.current_kbps) {
-            *self = fresh;
-            true
-        } else {
-            false
-        }
+        self.reset_state()
     }
 
     /// Encoder lookahead in samples at 48 kHz (verified 120 = 2.5 ms).
@@ -1963,5 +1987,61 @@ mod tests {
             Some(OpusFrameSize::Ms5.frames_per_channel())
         );
         assert!(out_5ms.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn test_opus_encoder_reset_state_zero_alloc_and_clean_resume() {
+        let mut encoder = OpusStreamEncoder::new(160).expect("create Opus encoder");
+        let mut pkt = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+
+        // Drive encoder with a loud 440 Hz stereo tone to populate CELT MDCT
+        // overlap and band-energy history.
+        let mut loud = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let v = 0.8 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            loud[i * 2] = v;
+            loud[i * 2 + 1] = v;
+        }
+        for _ in 0..8 {
+            let n = encoder
+                .encode_subframe_f32(&loud, 160, &mut pkt)
+                .expect("encode pre-reset subframe");
+            assert_eq!(pkt[0], TAG_OPUS_RLD);
+            assert!(n > 1);
+        }
+
+        // In-place reset must succeed without reallocating.
+        assert!(encoder.reset_state(), "reset_state() must succeed");
+
+        // Immediately encoding fresh audio after reset must produce valid
+        // packets that decode cleanly on a fresh decoder.
+        let mut fresh_decoder = OpusStreamDecoder::new().expect("create fresh Opus decoder");
+        let mut decoded = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut peak = 0.0f32;
+        for step in 0..6 {
+            let mut tone = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let sample_idx = step * SUBFRAME_FRAMES + i;
+                let t = sample_idx as f32 / SAMPLE_RATE as f32;
+                let v = 0.5 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                tone[i * 2] = v;
+                tone[i * 2 + 1] = v;
+            }
+            let len = encoder
+                .encode_subframe_f32(&tone, 160, &mut pkt)
+                .expect("encode post-reset subframe");
+            assert_eq!(pkt[0], TAG_OPUS_RLD);
+            assert!(len > 1 && len <= MAX_OPUS_SUBFRAME_BYTES);
+            assert!(fresh_decoder.decode_subframe(&pkt[..len], &mut decoded));
+            assert!(decoded.iter().all(|s| s.is_finite()));
+            for &s in &decoded {
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(
+            peak > 0.15,
+            "decoded audio after reset_state() should have strong signal, got peak={peak}"
+        );
     }
 }

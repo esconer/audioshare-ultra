@@ -3421,6 +3421,87 @@ pub struct ClientTelemetry {
     pub scan_shield_active: AtomicBool,
     /// Current scan-shield ceiling in microseconds (`scan_shield_subframes * 2500`).
     pub scan_shield_us: AtomicU32,
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence), exported to Android ADPF hint sessions.
+    pub work_duration_p95_us: AtomicU64,
+}
+
+/// Zero-allocation, RT-safe rolling p95 tracker for audio quantum work duration
+/// in microseconds. Keeps a 64-sample ring on the real-time thread and computes
+/// exact nearest-rank p95 in O(N) without locking or heap allocation.
+pub struct QuantumWorkTracker {
+    samples: [u32; 64],
+    len: usize,
+    cursor: usize,
+    since_publish: usize,
+    last_p95_us: u64,
+}
+
+impl Default for QuantumWorkTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuantumWorkTracker {
+    const PUBLISH_STRIDE: usize = 8;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            samples: [0u32; 64],
+            len: 0,
+            cursor: 0,
+            since_publish: 0,
+            last_p95_us: 0,
+        }
+    }
+
+    /// Record one measured active quantum work duration in microseconds and
+    /// return `Some(p95_us)` when a refreshed p95 value should be published.
+    #[inline]
+    pub fn record(&mut self, duration_us: u32) -> Option<u64> {
+        self.samples[self.cursor] = duration_us;
+        self.cursor = (self.cursor + 1) & 63;
+        if self.len < 64 {
+            self.len += 1;
+        }
+        self.since_publish += 1;
+        if self.len == 1 || self.since_publish >= Self::PUBLISH_STRIDE {
+            self.since_publish = 0;
+            let p95 = self.p95_us();
+            self.last_p95_us = p95;
+            Some(p95)
+        } else {
+            None
+        }
+    }
+
+    /// Exact nearest-rank 95th percentile in microseconds over buffered samples
+    /// (`0` when empty).
+    #[inline]
+    pub fn p95_us(&self) -> u64 {
+        let n = self.len;
+        if n == 0 {
+            return 0;
+        }
+        let mut scratch = [0u32; 64];
+        scratch[..n].copy_from_slice(&self.samples[..n]);
+        let p95_idx = ((n * 95).saturating_add(99) / 100)
+            .saturating_sub(1)
+            .min(n - 1);
+        let (_, nth, _) = scratch[..n].select_nth_unstable(p95_idx);
+        u64::from(*nth)
+    }
+
+    /// Clear buffered samples when entering idle or DTX standby.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        self.since_publish = 0;
+        self.last_p95_us = 0;
+    }
 }
 
 impl ClientTelemetry {
@@ -3440,6 +3521,13 @@ impl ClientTelemetry {
     /// `NetworkCallback`).
     pub fn request_socket_rebind(&self) {
         self.force_rebind_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence).
+    #[inline]
+    pub fn work_duration_p95_us(&self) -> u64 {
+        self.work_duration_p95_us.load(Ordering::Relaxed)
     }
 
     /// Build a point-in-time breakdown for the live debug views.
@@ -4147,6 +4235,7 @@ impl ClientEngine {
             ping_chime_trigger: AtomicBool::new(false),
             scan_shield_active: AtomicBool::new(false),
             scan_shield_us: AtomicU32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
         });
 
         let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
@@ -4262,6 +4351,13 @@ impl ClientEngine {
             adb_bridge,
             rx_handle: Some(rx_handle),
         })
+    }
+
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence).
+    #[inline]
+    pub fn work_duration_p95_us(&self) -> u64 {
+        self.telemetry.work_duration_p95_us()
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -4711,10 +4807,12 @@ impl ClientEngine {
         // Cache the AEAD key outside the loop. `key_version` is the only
         // hot-path read; the mutex is touched solely when a key actually
         // changed (PIN/QR swap), which keeps the per-packet path lock-free.
-        let mut active_key = *session_key
+        let mut active_key = session_key
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut cached_key_version = key_version.load(Ordering::Acquire);
+        let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {
             let current_key_version = key_version.load(Ordering::Acquire);
@@ -4723,9 +4821,10 @@ impl ClientEngine {
                 if let Some(ref mut old_key) = active_key {
                     old_key.zeroize();
                 }
-                active_key = *session_key
+                active_key = session_key
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
             }
 
             #[cfg(not(target_os = "android"))]
@@ -6493,6 +6592,7 @@ impl ClientEngine {
                     // WSOLA PLC or consuming lossy FEC/RED.
                     break;
                 }
+                let quantum_work_start = Instant::now();
                 // Playhead-aligned codec-switch detection: arm the 1.0 ms
                 // raised-cosine declick splice on the exact transition frame
                 // when `next_play_seq` crosses between codecs (e.g. Lossless
@@ -6988,6 +7088,16 @@ impl ClientEngine {
                     sequencer.arm_declick();
                 }
 
+                let work_us = quantum_work_start
+                    .elapsed()
+                    .as_micros()
+                    .clamp(1, u32::MAX as u128) as u32;
+                if let Some(p95_us) = work_tracker.record(work_us) {
+                    telemetry
+                        .work_duration_p95_us
+                        .store(p95_us, Ordering::Relaxed);
+                }
+
                 // Never synthesize more than one live-edge PLC subframe per
                 // loop pass without first polling the socket again. Known past
                 // holes (`!was_live_edge`) advance and immediately refill from
@@ -6995,6 +7105,13 @@ impl ClientEngine {
                 if status == STATUS_EMPTY && was_live_edge {
                     break;
                 }
+            }
+            if !stream_initialized
+                || !prebuffer_ready
+                || telemetry.server_dtx_silent.load(Ordering::Relaxed)
+            {
+                work_tracker.reset();
+                telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
             }
             if prebuffer_just_became_ready {
                 last_observed_ring_underruns = current_ring_underruns!();
@@ -7104,6 +7221,7 @@ impl ClientEngine {
                 .prebuffer_ready
                 .store(prebuffer_ready, Ordering::Relaxed);
         }
+        telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = active_key {
             k.zeroize();
         }

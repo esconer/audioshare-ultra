@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "android")]
 use audioshare_client_engine::android_aaudio::AAudioInputGuard;
 use audioshare_client_engine::{
-    ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry, StreamPreset,
+    ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry, QuantumWorkTracker,
+    StreamPreset,
 };
 use audioshare_host_engine::discovery_and_os::{DiscoveryBeacon, DiscoveryScanner};
 use audioshare_host_engine::virtual_mic::PHONE_MIC_PORT;
@@ -108,6 +109,8 @@ pub struct PartyHostTelemetry {
     pub pending_remote_media_cmd: AtomicU8,
     pub bound_port: u16,
     pub rt_thread_tid: AtomicI32,
+    /// Measured p95 active TX quantum work duration in microseconds (`0` when idle/DTX).
+    pub work_duration_p95_us: AtomicU64,
 }
 
 /// Maximum incoming Party control/feedback UDP packets drained per socket per tick.
@@ -974,6 +977,7 @@ impl PhoneMicTransmitter {
             pending_remote_media_cmd: AtomicU8::new(0),
             bound_port,
             rt_thread_tid: AtomicI32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
         });
         let mut session_key = derive_phone_mic_session_key(pin);
         // The PIN is applied at transmitter start on Android, so seed the
@@ -1100,6 +1104,12 @@ impl PhoneMicTransmitter {
                     }
                     encoder
                 };
+                // Keep the allocated `OpusStreamEncoder` alive across zero-peer
+                // transitions, 3 s DTX pauses, and codec switches; mark it for
+                // zero-allocation in-place `reset_state()` on resume instead of
+                // dropping and reallocating on the RT thread.
+                let mut opus_needs_reset = false;
+                let mut tx_work_tracker = QuantumWorkTracker::new();
                 // Retain the previous live subframe so a manual user switch
                 // into Opus RLD mid-stream primes the 2.5 ms lookahead cleanly.
                 let mut prev_f32_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1274,6 +1284,10 @@ impl PhoneMicTransmitter {
                         party_telem_clone
                             .active_codec_mode
                             .store(idle_mode as u8, Ordering::Relaxed);
+                        tx_work_tracker.reset();
+                        party_telem_clone
+                            .work_duration_p95_us
+                            .store(0, Ordering::Relaxed);
                         silent_subframes = 0;
                         has_prev_subframe = false;
                         prev_f32_subframe.fill(0.0);
@@ -1290,7 +1304,9 @@ impl PhoneMicTransmitter {
                                 Ordering::Relaxed,
                             );
                             last_vu_update = Instant::now();
-                            opus_encoder = None;
+                            if opus_encoder.is_some() {
+                                opus_needs_reset = true;
+                            }
                             fec_hist_len = 0;
                             // No listener means no Opus chain to continue.
                             opus_red.clear();
@@ -1319,6 +1335,7 @@ impl PhoneMicTransmitter {
                             }
                         }
 
+                        let tx_work_start = Instant::now();
                         let base_seq = seq;
                         let prev_hist = fec_hist;
                         let prev_hist_len = fec_hist_len;
@@ -1368,7 +1385,13 @@ impl PhoneMicTransmitter {
                         let dtx = !use_hardware_mic
                             && party_dtx_active(packet_is_silent, silent_subframes);
                         if dtx {
-                            opus_encoder = None;
+                            if opus_encoder.is_some() {
+                                opus_needs_reset = true;
+                            }
+                            tx_work_tracker.reset();
+                            party_telem_clone
+                                .work_duration_p95_us
+                                .store(0, Ordering::Relaxed);
                             fec_hist_len = 0;
                             has_prev_subframe = false;
                             prev_f32_subframe.fill(0.0);
@@ -1406,7 +1429,9 @@ impl PhoneMicTransmitter {
                         // `prev_f32_subframe` so manual switches don't click.
                         if !dtx {
                             if !want_opus {
-                                opus_encoder = None;
+                                if opus_encoder.is_some() {
+                                    opus_needs_reset = true;
+                                }
                                 opus_retry.clear();
                                 // Leaving Opus invalidates the exact-Opus RED
                                 // history; ADPCM FEC takes over again.
@@ -1416,6 +1441,7 @@ impl PhoneMicTransmitter {
                                 if !opus_retry.is_failed() || opus_retry.retry_due(retry_now) {
                                     opus_retry.take_retry(retry_now);
                                     opus_encoder = OpusStreamEncoder::new(target_kbps);
+                                    opus_needs_reset = false;
                                     if opus_encoder.is_none() {
                                         opus_retry.note_failure(retry_now);
                                     } else if let Some(enc_opus) = opus_encoder.as_mut() {
@@ -1428,6 +1454,25 @@ impl PhoneMicTransmitter {
                                             );
                                         }
                                     }
+                                }
+                            } else if opus_needs_reset {
+                                opus_needs_reset = false;
+                                let reset_ok = opus_encoder.as_mut().is_some_and(|enc_opus| {
+                                    enc_opus.set_bitrate_kbps(target_kbps);
+                                    let ok = enc_opus.reset_state();
+                                    if ok && has_prev_subframe {
+                                        let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                                        let _ = enc_opus.encode_subframe_f32(
+                                            &prev_f32_subframe,
+                                            target_kbps,
+                                            &mut discard,
+                                        );
+                                    }
+                                    ok
+                                });
+                                if !reset_ok {
+                                    opus_encoder = None;
+                                    opus_retry.note_failure(Instant::now());
                                 }
                             }
                         }
@@ -1645,6 +1690,17 @@ impl PhoneMicTransmitter {
                                 opus_red.push_packet(base_seq, &opus_slices[..opus_sf_count]);
                             }
                         }
+                        if !dtx {
+                            let tx_us = tx_work_start
+                                .elapsed()
+                                .as_micros()
+                                .clamp(1, u32::MAX as u128) as u32;
+                            if let Some(p95_us) = tx_work_tracker.record(tx_us) {
+                                party_telem_clone
+                                    .work_duration_p95_us
+                                    .store(p95_us, Ordering::Relaxed);
+                            }
+                        }
                     } else {
                         // If capture stalls (AAudio disconnect or MediaProjection
                         // silence/revoke), zero the VU meter after 250 ms so the UI
@@ -1667,7 +1723,13 @@ impl PhoneMicTransmitter {
                             let now = Instant::now();
                             if party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
                                 last_party_dtx_heartbeat = now;
-                                opus_encoder = None;
+                                if opus_encoder.is_some() {
+                                    opus_needs_reset = true;
+                                }
+                                tx_work_tracker.reset();
+                                party_telem_clone
+                                    .work_duration_p95_us
+                                    .store(0, Ordering::Relaxed);
                                 fec_hist_len = 0;
                                 has_prev_subframe = false;
                                 prev_f32_subframe.fill(0.0);
@@ -1734,6 +1796,9 @@ impl PhoneMicTransmitter {
                         std::thread::park_timeout(park_timeout);
                     }
                 }
+                party_telem_clone
+                    .work_duration_p95_us
+                    .store(0, Ordering::Relaxed);
             })
             .map_err(|e| e.to_string())?;
 
@@ -2156,6 +2221,25 @@ pub fn android_get_discovered_hosts_csv() -> String {
         out.push_str(&format!("{}|{}|{}|{}\n", h.hostname, h.addr, mode, enc));
     }
     out
+}
+
+/// Return the measured p95 audio quantum work duration in microseconds across
+/// active native real-time threads (max of client RX/DSP p95 and phone-mic/Party
+/// TX p95), or `0` when idle/DTX. Consumed by Android ADPF `reportActualWorkDuration`.
+pub fn android_get_work_duration_us() -> i64 {
+    let rx_us = GLOBAL_ANDROID_CLIENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|client| client.telemetry.work_duration_p95_us())
+        .unwrap_or(0);
+    let tx_us = GLOBAL_PHONE_MIC_TX
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|tx| tx.party_telemetry.work_duration_p95_us.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    rx_us.max(tx_us).min(i64::MAX as u64) as i64
 }
 
 /// Total slot count of the Android JNI telemetry `LongArray`:
@@ -2633,6 +2717,17 @@ pub mod android_native {
             return std::ptr::null_mut();
         }
         arr.into_raw()
+    }
+
+    /// Return the measured p95 active audio quantum work duration in
+    /// microseconds (`0` when idle, positive µs when streaming/transmitting)
+    /// for Android ADPF `PerformanceHintManager.Session.reportActualWorkDuration`.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetWorkDurationUs(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jlong {
+        android_get_work_duration_us() as jlong
     }
 
     #[no_mangle]
@@ -3849,5 +3944,57 @@ mod tests {
             final_vu, 0,
             "AND-04: zero-peer Party fast path must zero capture_vu_peak_pct after 250 ms stall"
         );
+    }
+
+    #[test]
+    fn test_work_duration_p95_tracker_and_idle_contract() {
+        // When no client or phone-mic transmitter is active in globals,
+        // `android_get_work_duration_us()` must report 0 (idle).
+        {
+            let client_guard = GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner());
+            let tx_guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            if client_guard.is_none() && tx_guard.is_none() {
+                drop(client_guard);
+                drop(tx_guard);
+                assert_eq!(android_get_work_duration_us(), 0);
+            }
+        }
+
+        // Empty tracker reports 0.
+        let mut tracker = QuantumWorkTracker::new();
+        assert_eq!(tracker.p95_us(), 0);
+
+        // First sample publishes immediately.
+        assert_eq!(tracker.record(120), Some(120));
+        assert_eq!(tracker.p95_us(), 120);
+
+        // Feed 20 known samples: 19 at 100 us and 1 outlier at 900 us -> p95 = 100 us.
+        tracker.reset();
+        assert_eq!(tracker.p95_us(), 0);
+        for _ in 0..19 {
+            let _ = tracker.record(100);
+        }
+        let _ = tracker.record(900);
+        assert_eq!(tracker.p95_us(), 100, "19/20 at 100 us + 1 outlier => p95 must be 100 us");
+
+        // Feed 18 at 100 us + 2 at 900 us => 95th percentile crosses to 900 us.
+        tracker.reset();
+        for _ in 0..18 {
+            let _ = tracker.record(100);
+        }
+        let _ = tracker.record(900);
+        let _ = tracker.record(900);
+        assert_eq!(tracker.p95_us(), 900, "18/20 at 100 us + 2 at 900 us => p95 must be 900 us");
+
+        // Feed 64 sequential samples 10, 20, ..., 640 us -> ceil(0.95 * 64) = 61 -> 610 us.
+        tracker.reset();
+        let mut last_published = 0;
+        for i in 1..=64u32 {
+            if let Some(p95) = tracker.record(i * 10) {
+                last_published = p95;
+            }
+        }
+        assert_eq!(tracker.p95_us(), 610);
+        assert!(last_published > 0);
     }
 }

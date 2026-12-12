@@ -2425,8 +2425,8 @@ impl AudioShareApp {
         };
 
         // Derive the expensive PBKDF2 key exactly ONCE on this UI thread and
-        // share the resulting SessionKey (Copy) with all three engines. The old
-        // path called set_encryption_pin() three times, re-running 65,536
+        // share the resulting pre-keyed SessionKey (Clone) with all three engines.
+        // The old path called set_encryption_pin() three times, re-running 65,536
         // PBKDF2 rounds per engine (~3x) on every PIN apply.
         let key = pin.map(|p| {
             let mut derived = SessionKey::from_pin(p);
@@ -2435,11 +2435,11 @@ impl AudioShareApp {
             derived
         });
         if let Some(ref host) = self.host_engine {
-            host.set_session_key(key);
+            host.set_session_key(key.clone());
         }
         if let Some(ref client) = self.client_engine {
             if let Some(client_key) =
-                live_client_session_key_update(self.client_connected_with_pin, key)
+                live_client_session_key_update(self.client_connected_with_pin, key.clone())
             {
                 client.set_session_key(client_key);
             }
@@ -7315,7 +7315,7 @@ pairing_pin=482910
     #[test]
     fn test_live_client_session_key_update_skips_unencrypted_host_and_resets_on_disconnect() {
         let key = SessionKey::from_pin("482910");
-        assert!(live_client_session_key_update(false, Some(key)).is_none());
+        assert!(live_client_session_key_update(false, Some(key.clone())).is_none());
         assert!(live_client_session_key_update(false, None).is_none());
         assert!(live_client_session_key_update(true, Some(key)).is_some());
         assert!(matches!(

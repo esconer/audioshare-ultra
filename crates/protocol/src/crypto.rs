@@ -6,13 +6,14 @@
 //! reuses a keystream (no two-time pad). Audio uses a 12-byte nonce derived from
 //! that salt; feedback uses a truncated HMAC-SHA256 (nonce-misuse resistant).
 //!
-//! # Memory Zeroization
-//! `SessionKey` implements `Copy` so real-time audio loops can cache it by value
-//! without mutex contention on the per-packet hot path. Because Rust forbids
-//! implementing `Drop` on `Copy` types, `SessionKey::zeroize(&mut self)` wipes
-//! both key and salt bytes with volatile writes + a `SeqCst` compiler fence,
-//! and [`ZeroizingSessionKey`] provides an RAII wrapper that automatically
-//! calls `zeroize()` on `Drop`.
+//! # Memory Zeroization & Pre-Keyed Ciphers
+//! `SessionKey` is non-`Copy`, implements `Clone`, and caches the initialized
+//! `ChaCha20Poly1305` cipher and pre-keyed `Hmac<Sha256>` instance so the
+//! per-packet hot path avoids re-running key schedules on every datagram.
+//! `SessionKey::zeroize(&mut self)` wipes key and salt bytes with volatile
+//! writes + a `SeqCst` compiler fence and overwrites cached cipher/HMAC state,
+//! and `Drop` invokes `zeroize()` automatically. [`ZeroizingSessionKey`]
+//! remains available as a compatible RAII wrapper.
 //!
 //! # Nonce Uniqueness Contract
 //! Audio packets use a 12-byte nonce:
@@ -55,11 +56,14 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// (30 minutes), safely below the ~71.58-minute `u32` microsecond wrap.
 pub const RECOMMENDED_SALT_ROTATION_SECS: u64 = 30 * 60;
 
-/// 256-bit symmetric session key derived from a pairing PIN or QR token.
-#[derive(Clone, Copy)]
+/// 256-bit symmetric session key derived from a pairing PIN or QR token,
+/// caching pre-keyed AEAD and HMAC instances and zeroizing on `Drop`.
+#[derive(Clone)]
 pub struct SessionKey {
     key: [u8; 32],
     session_salt: [u8; NONCE_SALT_LEN],
+    cipher: ChaCha20Poly1305,
+    feedback_mac: Hmac<Sha256>,
 }
 
 impl std::fmt::Debug for SessionKey {
@@ -86,7 +90,14 @@ impl SessionKey {
         if getrandom::getrandom(&mut session_salt).is_err() {
             session_salt = Self::fallback_session_salt();
         }
-        Self { key, session_salt }
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
+        let feedback_mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("32-byte key");
+        Self {
+            key,
+            session_salt,
+            cipher,
+            feedback_mac,
+        }
     }
 
     /// Monotonic-counter + PID + nanosecond-clock fallback salt used only when
@@ -132,7 +143,19 @@ impl SessionKey {
                 core::ptr::write_volatile(byte, 0);
             }
         }
+        // Overwrite cached key schedules with an all-zero key so no live key
+        // material remains in the pre-keyed cipher or HMAC state.
+        self.cipher = ChaCha20Poly1305::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
+        self.feedback_mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
         compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Return a clone of this key with a freshly rotated 4-byte session salt.
+    pub fn with_rotated_salt(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.rotate_session_salt();
+        cloned
     }
 
     /// Rotate the 4-byte session nonce salt to a fresh value while leaving the
@@ -190,12 +213,12 @@ impl SessionKey {
         header: &WireHeader,
         payload: &mut [u8],
     ) -> ([u8; NONCE_SALT_LEN], [u8; AEAD_TAG_LEN]) {
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.key).expect("32-byte key");
         let nonce_bytes = Self::audio_nonce(&self.session_salt, header);
         let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
         aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
         aad[HEADER_AAD_LEN..].copy_from_slice(&self.session_salt);
-        let tag = cipher
+        let tag = self
+            .cipher
             .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, payload)
             .expect("AEAD encrypt in place");
         let mut tag_out = [0u8; AEAD_TAG_LEN];
@@ -214,12 +237,11 @@ impl SessionKey {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.key).expect("32-byte key");
         let nonce_bytes = Self::audio_nonce(salt, header);
         let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
         aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
         aad[HEADER_AAD_LEN..].copy_from_slice(salt);
-        cipher
+        self.cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce_bytes),
                 &aad,
@@ -239,8 +261,7 @@ impl SessionKey {
         body_32: &[u8; CONTROL_FEEDBACK_BODY_LEN],
         feedback_seq: u32,
     ) -> [u8; AEAD_TAG_LEN] {
-        type HmacSha256 = Hmac<Sha256>;
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key).expect("32-byte key");
+        let mut mac = self.feedback_mac.clone();
         mac.update(FEEDBACK_MAC_DOMAIN);
         mac.update(&feedback_seq.to_be_bytes());
         mac.update(body_32);
@@ -260,6 +281,12 @@ impl SessionKey {
     ) -> bool {
         let expected = self.sign_feedback(body_32, feedback_seq);
         bool::from(expected.ct_eq(tag))
+    }
+}
+
+impl Drop for SessionKey {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -389,7 +416,7 @@ mod tests {
     #[test]
     fn test_rotate_session_salt_changes_salt_but_preserves_key_identity() {
         let mut key = SessionKey::from_pin("4829");
-        let before = key; // SessionKey is Copy
+        let before = key.clone();
         let original_salt = key.session_salt();
 
         key.rotate_session_salt();
@@ -557,6 +584,59 @@ mod tests {
                 seen.insert(salt),
                 "fallback_session_salt collided across rapid calls: {salt:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_prekeyed_session_key_roundtrip_with_rotated_salt_and_drop_zeroize() {
+        let key = SessionKey::from_pin("7391");
+        let rotated = key.with_rotated_salt();
+        assert_ne!(
+            key.session_salt(),
+            rotated.session_salt(),
+            "with_rotated_salt must produce a distinct nonce salt"
+        );
+        assert_eq!(
+            key, rotated,
+            "PartialEq must hold after with_rotated_salt (key material unchanged)"
+        );
+
+        // Pre-keyed AEAD encrypt/decrypt roundtrip across rotated salts.
+        let hdr = header();
+        let hdr_bytes = header_16(&hdr);
+        let plaintext = [0x5Au8; 64];
+        let mut buf = plaintext.to_vec();
+        let (salt, tag) = rotated.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut buf);
+        assert_ne!(buf, plaintext);
+        assert!(key.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+        assert_eq!(buf, plaintext);
+
+        // Pre-keyed HMAC sign/verify roundtrip across rotated salts.
+        let body = [0x3Cu8; CONTROL_FEEDBACK_BODY_LEN];
+        let mac_tag = key.sign_feedback(&body, 42);
+        assert!(rotated.verify_feedback(&body, 42, &mac_tag));
+        assert!(!rotated.verify_feedback(&body, 43, &mac_tag));
+
+        // SessionKey itself zeroizes key and salt on Drop (non-Copy).
+        let mut slot = core::mem::ManuallyDrop::new(SessionKey::from_pin("7391"));
+        assert_ne!(slot.key, [0u8; 32]);
+        // SAFETY: `slot` is valid, aligned, and never dropped again.
+        unsafe {
+            core::ptr::drop_in_place(&mut *slot);
+            for byte in &slot.key {
+                assert_eq!(
+                    core::ptr::read_volatile(byte),
+                    0,
+                    "SessionKey::drop must zeroize every key byte"
+                );
+            }
+            for byte in &slot.session_salt {
+                assert_eq!(
+                    core::ptr::read_volatile(byte),
+                    0,
+                    "SessionKey::drop must zeroize every salt byte"
+                );
+            }
         }
     }
 }
