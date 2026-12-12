@@ -421,6 +421,9 @@ impl WireHeader {
 
     #[inline]
     pub(crate) fn compute_crc16_slice(bytes: &[u8]) -> u16 {
+        if let Ok(arr) = <&[u8; HEADER_AAD_LEN]>::try_from(bytes) {
+            return Self::compute_crc16(arr);
+        }
         let t = &Self::CRC16_SLICE_LUT;
         let mut crc: u16 = 0xFFFF;
         let (chunks, rem) = bytes.as_chunks::<8>();
@@ -442,7 +445,7 @@ impl WireHeader {
     }
 
     #[inline]
-    pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+    fn compute_crc16_lut(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
         let t = &Self::CRC16_SLICE_LUT;
         // All 16 table lookups are data-independent (init CRC = 0xFFFF XORs into
         // bytes 0 and 1), eliminating serial dependency across the 16-byte header.
@@ -463,6 +466,55 @@ impl WireHeader {
             ^ t[1][bytes_16[14] as usize]
             ^ t[0][bytes_16[15] as usize];
         (a ^ b) ^ (c ^ d)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "pclmulqdq", enable = "ssse3")]
+    unsafe fn compute_crc16_pclmulqdq(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        unsafe {
+            use core::arch::x86_64::*;
+            // GF(2)[x] Barrett reduction mod P(x) = x^16 + x^12 + x^5 + 1 (0x11021):
+            //   K80  = x^80 mod P = 0xEB23
+            //   K48  = x^48 mod P = 0xAA51
+            //   MU48 = floor(x^48 / P) = 0x1_1130_3471
+            let v_raw = _mm_loadu_si128(bytes_16.as_ptr() as *const __m128i);
+            let bswap = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+            let init = _mm_set_epi64x(0xFFFF_0000_0000_0000u64 as i64, 0);
+            let v = _mm_xor_si128(_mm_shuffle_epi8(v_raw, bswap), init);
+
+            let k80_k48 = _mm_set_epi64x(0xAA51, 0xEB23);
+            // 128 -> 80 bits: clmul(hi64, K80) ^ (lo64 << 16)
+            let p1 = _mm_clmulepi64_si128(v, k80_k48, 0x01);
+            let lo_sh = _mm_slli_si128(_mm_move_epi64(v), 2);
+            let s = _mm_xor_si128(p1, lo_sh);
+
+            // 80 -> 48 bits: clmul(s >> 48, K48) ^ (s & 0xFFFF_FFFF_FFFF)
+            let s_hi32 = _mm_srli_si128(s, 6);
+            let p2 = _mm_clmulepi64_si128(s_hi32, k80_k48, 0x10);
+            let mask48 = _mm_set_epi64x(0, 0x0000_FFFF_FFFF_FFFF);
+            let r48 = _mm_xor_si128(p2, _mm_and_si128(s, mask48));
+
+            // 48 -> 16 bits via Barrett reduction: q = (a32 * MU48) >> 32, crc = (q * P ^ r48) & 0xFFFF
+            let mu_p = _mm_set_epi64x(0x1_1021, 0x1_1130_3471);
+            let a32 = _mm_srli_epi64(r48, 16);
+            let q = _mm_srli_epi64(_mm_clmulepi64_si128(a32, mu_p, 0x00), 32);
+            let qp = _mm_clmulepi64_si128(q, mu_p, 0x10);
+            _mm_cvtsi128_si32(_mm_xor_si128(qp, r48)) as u16
+        }
+    }
+
+    #[inline]
+    pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("pclmulqdq")
+                && std::arch::is_x86_feature_detected!("ssse3")
+            {
+                // SAFETY: Fixed 16-byte array and gated by PCLMULQDQ+SSSE3 runtime detection.
+                return unsafe { Self::compute_crc16_pclmulqdq(bytes_16) };
+            }
+        }
+        Self::compute_crc16_lut(bytes_16)
     }
 
     #[inline]
