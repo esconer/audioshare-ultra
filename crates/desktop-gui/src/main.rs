@@ -30,7 +30,7 @@ use audioshare_host_engine::{
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::AudioSnapshotRing;
-use audioshare_protocol::latency::DESKTOP_OUTPUT_BUFFER_MS;
+use audioshare_protocol::latency::{codec_mode_name, DESKTOP_OUTPUT_BUFFER_MS, SUBFRAME_MS};
 use audioshare_protocol::lpc_lossless::QualityProfile;
 use audioshare_protocol::sync_and_eq::{build_qr_connect_uri, ChannelRole};
 use eframe::egui;
@@ -252,6 +252,37 @@ fn is_virtual_speaker_paused(
         return true;
     }
     false
+}
+
+/// Planned side-effects when toggling Virtual Speaker (`Mute PC` / `Ctrl+M`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VirtualSpeakerToggleAction {
+    restore_linux_apps: bool,
+    reacquire_os_guard: bool,
+    guard_virtual_speaker: bool,
+}
+
+fn plan_virtual_speaker_toggle(
+    is_linux: bool,
+    enabled: bool,
+    app_isolated: bool,
+    host_running: bool,
+) -> VirtualSpeakerToggleAction {
+    VirtualSpeakerToggleAction {
+        restore_linux_apps: is_linux && !enabled && app_isolated,
+        reacquire_os_guard: host_running,
+        guard_virtual_speaker: enabled,
+    }
+}
+
+/// Human-readable Host codec label using protocol `codec_mode_name(...)`,
+/// distinguishing 24-bit Lossless Studio Master when `mode == 0`.
+fn host_codec_display_name(codec_mode: u8, quality_profile: QualityProfile) -> &'static str {
+    if codec_mode == 0 && quality_profile == QualityProfile::StudioLossless24Bit {
+        "Lossless 24-bit"
+    } else {
+        codec_mode_name(codec_mode)
+    }
 }
 
 /// True when Broadcast is capturing All System Audio while Phone -> Speakers is
@@ -2262,8 +2293,7 @@ impl eframe::App for AudioShareApp {
             self.switch_tab(WorkspaceTab::Network);
         }
         if ctrl_m {
-            self.enable_virtual_speaker = !self.enable_virtual_speaker;
-            self.save_persistent_config();
+            self.set_virtual_speaker_enabled(!self.enable_virtual_speaker, Some(&ctx));
         }
         if ctrl_comma {
             if self.show_settings_modal {
@@ -2442,6 +2472,29 @@ impl AudioShareApp {
             || self.direct_hotspot_active
     }
 
+    fn set_virtual_speaker_enabled(&mut self, enabled: bool, ctx: Option<&egui::Context>) {
+        if self.enable_virtual_speaker == enabled {
+            return;
+        }
+        self.enable_virtual_speaker = enabled;
+        let action = plan_virtual_speaker_toggle(
+            cfg!(target_os = "linux"),
+            self.enable_virtual_speaker,
+            self.selected_app_idx.is_some(),
+            self.host_engine.is_some(),
+        );
+        if action.restore_linux_apps {
+            self.dispatch_restore_all_apps(ctx);
+        }
+        if action.reacquire_os_guard {
+            let _ = self.os_guard.take();
+            self.os_guard = Some(VirtualSpeakerAndRadioGuard::acquire(
+                action.guard_virtual_speaker,
+            ));
+        }
+        self.save_persistent_config();
+    }
+
     fn virtual_speaker_paused_now(&self) -> bool {
         is_virtual_speaker_paused(
             cfg!(target_os = "windows"),
@@ -2583,8 +2636,7 @@ impl AudioShareApp {
             .stroke(egui::Stroke::new(1.0, mute_stroke))
             .corner_radius(egui::CornerRadius::same(4));
             if ui.add(mute_btn).on_hover_text(mute_tip).clicked() {
-                self.enable_virtual_speaker = !self.enable_virtual_speaker;
-                self.save_persistent_config();
+                self.set_virtual_speaker_enabled(!self.enable_virtual_speaker, Some(ctx));
             }
 
             // Compact RX pill when Listen client is connected
@@ -2898,13 +2950,36 @@ impl AudioShareApp {
     fn render_bottom_footer(&mut self, ui: &mut egui::Ui) {
         let p = uw::Palette::for_mode(self.dark_mode);
         let mut streams: Vec<(String, egui::Color32)> = Vec::new();
+        let mut host_dtx_sleeping = false;
 
         if let Some(ref host) = self.host_engine {
             let peers = host.connected_clients().len();
+            let dtx = host.telemetry.dtx_silent_mode.load(Ordering::Relaxed);
+            let mode_id = host.telemetry.active_codec_mode.load(Ordering::Relaxed);
+            let kb = host.telemetry.bytes_sent.load(Ordering::Relaxed) / 1024;
+            let display_kbps = host
+                .telemetry
+                .effective_bitrate_kbps
+                .load(Ordering::Relaxed);
+            host_dtx_sleeping = dtx;
+            let codec_label = if dtx {
+                "0.6 kbps".to_string()
+            } else if mode_id == 4 {
+                format!("Opus RLD ({display_kbps} kbps)")
+            } else if mode_id == 2 {
+                format!("Rust VBR ({display_kbps} kbps)")
+            } else {
+                host_codec_display_name(mode_id, self.quality_profile).to_string()
+            };
             streams.push((
                 format!(
-                    "TX {} peers · {} kbps · {} pps",
-                    peers, self.live_kbps, self.live_pps
+                    "TX {} {} · {} · {} kbps · {} pps · Sent {} KB",
+                    peers,
+                    if peers == 1 { "peer" } else { "peers" },
+                    codec_label,
+                    self.live_kbps,
+                    self.live_pps,
+                    kb
                 ),
                 p.sig_emerald,
             ));
@@ -2934,6 +3009,9 @@ impl AudioShareApp {
                         .color(p.ink_meta),
                 );
             } else {
+                if host_dtx_sleeping {
+                    uw::status_pill(ui, "Smart DTX Sleep", p.ok_bg, p.ok_fg);
+                }
                 for (idx, (text, col)) in streams.iter().enumerate() {
                     if idx > 0 {
                         ui.label(egui::RichText::new("│").size(10.5).color(p.seam_strong));
@@ -3117,7 +3195,7 @@ impl AudioShareApp {
         });
 
         // 2. Real Warning & Safety Banners (Loopback Guard, BT/HW Delay, Win Firewall, V2 Mismatch)
-        self.render_broadcast_banners(ui, &clients);
+        self.render_broadcast_banners(ui);
 
         ui.add_space(8.0);
 
@@ -3135,7 +3213,7 @@ impl AudioShareApp {
         }
     }
 
-    fn render_broadcast_banners(&mut self, ui: &mut egui::Ui, clients: &[ConnectedClient]) {
+    fn render_broadcast_banners(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
 
@@ -3171,18 +3249,27 @@ impl AudioShareApp {
                 });
         }
 
-        // Hardware / Bluetooth delay banner
-        let bt_delay = clients
-            .iter()
-            .map(|c| c.bluetooth_delay_ms)
-            .max()
+        // Hardware / Bluetooth delay banner (reads host telemetry so Wi-Fi FIFO
+        // and packetization match what `logic()` actually applies).
+        let bt_delay = self
+            .host_engine
+            .as_ref()
+            .map(|h| h.telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed))
             .unwrap_or(0);
-        let downstream_delay = clients
-            .iter()
-            .map(|c| c.hardware_delay_ms)
-            .max()
+        let downstream_delay = self
+            .host_engine
+            .as_ref()
+            .map(|h| {
+                h.telemetry
+                    .max_client_downstream_delay_ms
+                    .load(Ordering::Relaxed)
+            })
             .unwrap_or(0);
-        let total_lipsync = bt_delay.max(downstream_delay);
+        let total_lipsync = self
+            .host_engine
+            .as_ref()
+            .map(|h| h.telemetry.video_lipsync_offset_ms())
+            .unwrap_or(0);
         if let Some(hw_banner) = format_host_hardware_delay_banner(
             bt_delay,
             downstream_delay,
@@ -3711,76 +3798,105 @@ impl AudioShareApp {
                 let mut kick_addr: Option<SocketAddr> = None;
 
                 for c in clients {
-                    egui::Frame::new()
-                        .fill(p.bg_deck)
-                        .stroke(egui::Stroke::new(1.0, p.card_stroke))
-                        .corner_radius(egui::CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
-                                uw::status_pill(
-                                    ui,
-                                    badge,
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        p.sig_cyan.r(),
-                                        p.sig_cyan.g(),
-                                        p.sig_cyan.b(),
-                                        30,
-                                    ),
-                                    p.sig_cyan,
-                                );
-                                ui.label(
-                                    egui::RichText::new(c.addr.to_string())
-                                        .size(12.0)
-                                        .monospace()
-                                        .strong()
-                                        .color(p.ink_primary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button(
-                                                egui::RichText::new("×").color(p.danger),
-                                            )
-                                            .on_hover_text("Disconnect receiver")
-                                            .clicked()
-                                        {
-                                            kick_addr = Some(c.addr);
-                                        }
-                                        let m_lbl = if c.muted { "M · MUTED" } else { "M" };
-                                        if uw::pill_choice_colored(
-                                            ui,
-                                            dark,
-                                            c.muted,
-                                            m_lbl,
-                                            Some(p.sig_amber),
-                                        ) {
-                                            mute_toggle = Some((c.addr, !c.muted));
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!("Vol {}%", c.client_volume))
+                    ui.push_id(c.addr, |ui| {
+                        egui::Frame::new()
+                            .fill(p.bg_deck)
+                            .stroke(egui::Stroke::new(1.0, p.card_stroke))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    // Link-health dot: green (<1% loss), amber (1-5%), red (>5%).
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let eff_loss = c.fec_rate_permille.max(
+                                        c.true_loss_permille
+                                            .saturating_add(c.late_drop_permille),
+                                    );
+                                    let health_col = if eff_loss < 10 {
+                                        egui::Color32::from_rgb(16, 185, 129)
+                                    } else if eff_loss < 50 {
+                                        egui::Color32::from_rgb(245, 158, 11)
+                                    } else {
+                                        egui::Color32::from_rgb(239, 68, 68)
+                                    };
+                                    ui.painter()
+                                        .circle_filled(dot_rect.center(), 4.0, health_col);
+
+                                    let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
+                                    uw::status_pill(
+                                        ui,
+                                        badge,
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            p.sig_cyan.r(),
+                                            p.sig_cyan.g(),
+                                            p.sig_cyan.b(),
+                                            30,
+                                        ),
+                                        p.sig_cyan,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(c.addr.to_string())
+                                            .size(12.0)
+                                            .monospace()
+                                            .strong()
+                                            .color(p.ink_primary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(
+                                                    egui::RichText::new("×").color(p.danger),
+                                                )
+                                                .on_hover_text("Disconnect receiver")
+                                                .clicked()
+                                            {
+                                                kick_addr = Some(c.addr);
+                                            }
+                                            let m_lbl = if c.muted { "M · MUTED" } else { "M" };
+                                            if uw::pill_choice_colored(
+                                                ui,
+                                                dark,
+                                                c.muted,
+                                                m_lbl,
+                                                Some(p.sig_amber),
+                                            ) {
+                                                mute_toggle = Some((c.addr, !c.muted));
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Vol {}%",
+                                                    c.client_volume
+                                                ))
                                                 .size(10.5)
                                                 .monospace()
                                                 .color(p.muted_text),
-                                        );
-                                    },
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Loss {:.1}% · BT {} ms · {}",
+                                        f32::from(c.fec_rate_permille) / 10.0,
+                                        c.bluetooth_delay_ms,
+                                        format_client_v3_telemetry(
+                                            c.true_loss_permille,
+                                            c.late_drop_permille,
+                                            c.jitter_p95_us,
+                                            c.owd_gradient_ms_x10,
+                                        )
+                                    ))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(p.muted_text),
                                 );
                             });
-                            ui.add_space(3.0);
-                            ui.label(
-                                egui::RichText::new(format_client_v3_telemetry(
-                                    c.true_loss_permille,
-                                    c.late_drop_permille,
-                                    c.jitter_p95_us,
-                                    c.owd_gradient_ms_x10,
-                                ))
-                                .size(10.5)
-                                .monospace()
-                                .color(p.muted_text),
-                            );
-                        });
+                    });
                     ui.add_space(4.0);
                 }
 
@@ -5129,13 +5245,15 @@ impl AudioShareApp {
             });
             ui.add_space(8.0);
 
-            uw::setting_switch_row(
+            if uw::setting_switch_row(
                 ui,
                 dark,
                 "Auto-Start Broadcast on Launch",
                 "Immediately start Host Server when AudioShare Ultra opens",
                 &mut self.autostart_stream_on_launch,
-            );
+            ) {
+                self.save_persistent_config();
+            }
             if uw::setting_switch_row(
                 ui,
                 dark,
@@ -5144,15 +5262,18 @@ impl AudioShareApp {
                 &mut self.os_boot_autostart,
             ) {
                 let msg = set_os_boot_autostart(self.os_boot_autostart);
+                self.save_persistent_config();
                 self.show_toast(msg);
             }
-            uw::setting_switch_row(
+            if uw::setting_switch_row(
                 ui,
                 dark,
                 "Minimize on Window Close",
                 "Keep active audio stream running in background when closing window",
                 &mut self.minimize_on_close,
-            );
+            ) {
+                self.save_persistent_config();
+            }
             if uw::setting_switch_row(
                 ui,
                 dark,
@@ -5161,6 +5282,7 @@ impl AudioShareApp {
                 &mut self.dark_mode,
             ) {
                 uw::apply_studio_theme(ctx, self.dark_mode);
+                self.save_persistent_config();
             }
 
             ui.add_space(8.0);
@@ -5197,6 +5319,7 @@ impl AudioShareApp {
                 .fill(p.danger)
                 .corner_radius(egui::CornerRadius::same(4));
                 if ui.add(quit_btn).clicked() {
+                    self.save_persistent_config();
                     if self.any_stream_active() {
                         self.open_exclusive_modal(ActiveModal::QuitConfirm);
                     } else {
@@ -5243,6 +5366,7 @@ impl AudioShareApp {
                     )
                     .fill(p.danger);
                     if ui.add(quit_btn).clicked() {
+                        self.save_persistent_config();
                         self.force_quit = true;
                         self.show_quit_confirm_modal = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -5353,13 +5477,48 @@ impl AudioShareApp {
             let cap_ms = host.telemetry.capture_buffer_us.load(Ordering::Relaxed) as f32 / 1000.0;
             let pkt_ms =
                 host.telemetry.tx_packet_interval_us.load(Ordering::Relaxed) as f32 / 1000.0;
+            let subframes = host
+                .telemetry
+                .tx_subframes_per_packet
+                .load(Ordering::Relaxed);
             let codec_mode = host.telemetry.active_codec_mode.load(Ordering::Relaxed);
+            let codec_name = host_codec_display_name(codec_mode, self.quality_profile);
+            let bt_max = host
+                .telemetry
+                .max_client_bt_delay_ms
+                .load(Ordering::Relaxed);
+            let downstream_max = host
+                .telemetry
+                .max_client_downstream_delay_ms
+                .load(Ordering::Relaxed);
+            let room_trim = host
+                .telemetry
+                .manual_group_sync_trim_ms
+                .load(Ordering::Relaxed);
             let rebinds = host.telemetry.hotplug_rebinds.load(Ordering::Relaxed);
-            let codec_name = match codec_mode {
-                0 => "PCM 16-bit",
-                1 => "Opus 16-bit",
-                2 => "PCM 24-bit",
-                _ => "Unknown",
+            let max_true_loss = host
+                .telemetry
+                .max_client_true_loss_permille
+                .load(Ordering::Relaxed);
+            let max_late_drop = host
+                .telemetry
+                .max_client_late_drop_permille
+                .load(Ordering::Relaxed);
+            let max_jitter_p95 = host
+                .telemetry
+                .max_client_jitter_p95_us
+                .load(Ordering::Relaxed);
+            let max_owd_grad = host
+                .telemetry
+                .max_client_owd_gradient_ms_x10
+                .load(Ordering::Relaxed);
+            let sonar_label = match (
+                self.measured_sonar_ms,
+                self.measured_sonar_at.map(|t| t.elapsed().as_secs()),
+            ) {
+                (Some(ms), Some(age)) => format!("{ms:.1} ms ({age}s ago)"),
+                (Some(ms), None) => format!("{ms:.1} ms"),
+                _ => "not measured".to_string(),
             };
 
             uw::studio_card(ui, dark, |ui| {
@@ -5369,22 +5528,100 @@ impl AudioShareApp {
                             .size(13.5)
                             .strong(),
                     );
+                    uw::status_pill(ui, "wire v3 (0xA5)", p.ok_bg, p.ok_fg);
                     uw::status_pill(ui, codec_name, p.ok_bg, p.ok_fg);
                 });
                 ui.add_space(4.0);
                 ui.columns(3, |cols| {
-                    uw::metric_tile(&mut cols[0], dark, "Capture Buffer", &format!("{cap_ms:.1} ms"));
-                    uw::metric_tile(&mut cols[1], dark, "Packet Cadence", &format!("{pkt_ms:.1} ms"));
-                    uw::metric_tile(&mut cols[2], dark, "Hotplug Rebinds", &format!("{rebinds}"));
+                    uw::metric_tile(
+                        &mut cols[0],
+                        dark,
+                        "Packetization",
+                        &format!("{pkt_ms:.1} ms ({subframes} x {SUBFRAME_MS:.1} ms)"),
+                    );
+                    uw::metric_tile(
+                        &mut cols[1],
+                        dark,
+                        "Capture Backlog",
+                        &format!("{cap_ms:.1} ms"),
+                    );
+                    uw::metric_tile(
+                        &mut cols[2],
+                        dark,
+                        "Host Pipeline Total",
+                        &format!("{:.1} ms ({codec_name})", cap_ms + pkt_ms),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.columns(4, |cols| {
+                    uw::metric_tile(
+                        &mut cols[0],
+                        dark,
+                        "Downstream Max",
+                        &format!("{downstream_max} ms (BT max {bt_max} ms)"),
+                    );
+                    uw::metric_tile(&mut cols[1], dark, "Room Trim", &format!("+{room_trim} ms"));
+                    uw::metric_tile(&mut cols[2], dark, "Acoustic Sonar", &sonar_label);
+                    uw::metric_tile(&mut cols[3], dark, "Hotplug Rebinds", &format!("{rebinds}"));
+                });
+                ui.add_space(4.0);
+                ui.columns(4, |cols| {
+                    uw::metric_tile(
+                        &mut cols[0],
+                        dark,
+                        "True Loss (Max)",
+                        &format!("{:.1}%", f32::from(max_true_loss) / 10.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[1],
+                        dark,
+                        "Late Drop (Max)",
+                        &format!("{:.1}%", f32::from(max_late_drop) / 10.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[2],
+                        dark,
+                        "Jitter p95 (Max)",
+                        &format!("{:.1} ms", f32::from(max_jitter_p95) / 1000.0),
+                    );
+                    uw::metric_tile(
+                        &mut cols[3],
+                        dark,
+                        "OWD Gradient",
+                        &format!("{:+.1} ms", f32::from(max_owd_grad) / 10.0),
+                    );
                 });
                 let clients = host.connected_clients();
-                if !clients.is_empty() {
+                if clients.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("No receivers connected.")
+                            .size(11.0)
+                            .color(p.muted_text),
+                    );
+                } else {
                     ui.add_space(6.0);
+                    ui.separator();
                     for c in &clients {
+                        let badge = if c.is_usb { "[USB]" } else { "[Wi-Fi]" };
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} • {}",
+                                "{} {} | Loss {:.1}% | BT {} ms | DAC {} ms | Vol {}%{}",
+                                badge,
                                 c.addr,
+                                f32::from(c.fec_rate_permille) / 10.0,
+                                c.bluetooth_delay_ms,
+                                c.hardware_delay_ms,
+                                c.client_volume,
+                                if c.muted { " | MUTED" } else { "" }
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.ink_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "    ASULCTR3: {}",
                                 format_client_v3_telemetry(
                                     c.true_loss_permille,
                                     c.late_drop_permille,
@@ -6478,5 +6715,77 @@ pairing_pin=482910
         assert!(!ppm.clip_latched);
         assert!(ppm.current_db <= -48.0);
         assert_eq!(ppm.formatted_dbfs(false), "--.- dBFS");
+    }
+
+    #[test]
+    fn test_host_codec_display_name_matches_protocol_codec_modes() {
+        assert_eq!(
+            host_codec_display_name(0, QualityProfile::SmartAuto),
+            "Lossless LPC"
+        );
+        assert_eq!(
+            host_codec_display_name(0, QualityProfile::StudioLossless24Bit),
+            "Lossless 24-bit"
+        );
+        assert_eq!(
+            host_codec_display_name(1, QualityProfile::SmartAuto),
+            "Raw PCM16"
+        );
+        assert_eq!(
+            host_codec_display_name(2, QualityProfile::SmartAuto),
+            "VBR Compressed"
+        );
+        assert_eq!(
+            host_codec_display_name(3, QualityProfile::SmartAuto),
+            "DTX Silence"
+        );
+        assert_eq!(
+            host_codec_display_name(4, QualityProfile::SmartAuto),
+            "Opus RLD"
+        );
+        assert_eq!(
+            host_codec_display_name(99, QualityProfile::SmartAuto),
+            "Unknown"
+        );
+    }
+
+    #[test]
+    fn test_plan_virtual_speaker_toggle_rules() {
+        // Enabling while hosting reacquires os_guard with virtual speaker enabled, never restores Linux apps.
+        assert_eq!(
+            plan_virtual_speaker_toggle(true, true, true, true),
+            VirtualSpeakerToggleAction {
+                restore_linux_apps: false,
+                reacquire_os_guard: true,
+                guard_virtual_speaker: true,
+            }
+        );
+        // Disabling while hosting on Linux with isolated app restores Linux apps AND reacquires guard(false).
+        assert_eq!(
+            plan_virtual_speaker_toggle(true, false, true, true),
+            VirtualSpeakerToggleAction {
+                restore_linux_apps: true,
+                reacquire_os_guard: true,
+                guard_virtual_speaker: false,
+            }
+        );
+        // Disabling on Windows does not trigger Linux app restore, but still swaps live guard(false).
+        assert_eq!(
+            plan_virtual_speaker_toggle(false, false, true, true),
+            VirtualSpeakerToggleAction {
+                restore_linux_apps: false,
+                reacquire_os_guard: true,
+                guard_virtual_speaker: false,
+            }
+        );
+        // Toggling while idle (not hosting) does not acquire an os_guard.
+        assert_eq!(
+            plan_virtual_speaker_toggle(true, true, false, false),
+            VirtualSpeakerToggleAction {
+                restore_linux_apps: false,
+                reacquire_os_guard: false,
+                guard_virtual_speaker: true,
+            }
+        );
     }
 }

@@ -1303,6 +1303,8 @@ pub fn draw_signal_flow_schematic(
     ];
 
     let step = rect.width() / nodes.len() as f32;
+    let avail_w = (step - 16.0).max(24.0);
+    let max_chars = ((avail_w / 5.8).floor() as usize).max(4);
     let cy = rect.center().y;
     for (idx, text) in nodes.iter().enumerate() {
         let x0 = rect.left() + idx as f32 * step + 6.0;
@@ -1319,10 +1321,15 @@ pub fn draw_signal_flow_schematic(
         } else {
             p.muted_text
         };
-        painter.text(
+        let display_text = truncate_schematic_label(text, max_chars);
+        let node_clip = egui::Rect::from_min_max(
+            egui::pos2((x0 + 2.0).min(cx), rect.top()),
+            egui::pos2((x1 - 2.0).max(cx), rect.bottom()),
+        );
+        painter.with_clip_rect(node_clip).text(
             egui::pos2(cx, cy),
             egui::Align2::CENTER_CENTER,
-            text,
+            display_text,
             egui::FontId::monospace(9.5),
             col,
         );
@@ -1342,6 +1349,24 @@ pub fn draw_signal_flow_schematic(
             );
         }
     }
+}
+
+/// Truncates a signal-flow schematic node label to at most `max_chars` Unicode
+/// scalar values, appending `'…'` when truncated so long isolated app names
+/// never collide with adjacent arrows at minimum window width (760px).
+pub fn truncate_schematic_label(label: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = label.chars().take(max_chars - 1).collect();
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}…")
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,5 +2033,26 @@ mod tests {
         assert_eq!(modal, egui::vec2(185.0, 185.0));
         let floor = qr_display_size(10, 20.0);
         assert!(floor.x >= 64.0 && floor.y >= 64.0);
+    }
+
+    #[test]
+    fn test_truncate_schematic_label_ellipsis_and_unicode_bounds() {
+        assert_eq!(truncate_schematic_label("All System", 16), "All System");
+        assert_eq!(truncate_schematic_label("ExactLen", 8), "ExactLen");
+        let long = "App: Google Chrome Canary";
+        let truncated = truncate_schematic_label(long, 16);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.chars().count() <= 16);
+        assert_eq!(truncated, "App: Google Chr…");
+        // Trims trailing whitespace before ellipsis
+        assert_eq!(truncate_schematic_label("App: Foo Bar", 9), "App: Foo…");
+        // Multi-byte UTF-8 safety
+        let unicode = "App: 🎵 Studio Synth";
+        let u_trunc = truncate_schematic_label(unicode, 10);
+        assert!(u_trunc.ends_with('…'));
+        assert!(u_trunc.chars().count() <= 10);
+        // Edge cases
+        assert_eq!(truncate_schematic_label("Hello", 1), "…");
+        assert_eq!(truncate_schematic_label("Hello", 0), "");
     }
 }
