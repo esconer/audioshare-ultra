@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `f74f476`, planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening, planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -13,7 +13,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
 
-**Branch:** `v1.1-dev` (audited through `f74f476` from `2d9db85`; **649 workspace tests** — 647 default + 2 `#[ignore]` stress tests — **22 CI quality gates** in `ci_quality_gate.rs`, **6/6** edge-case sims, **7/7** `wire v3` sims, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
+**Branch:** `v1.1-dev` (audited through `612f819` + `v1.1.1` hardening from `2d9db85`; **23/23 release CI quality gates** in `ci_quality_gate.rs`, **6/6** edge-case sims, **7/7** `wire v3` sims, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
@@ -67,6 +67,15 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - **[Done] SmartAuto Wi-Fi Scan Ping-Pong Damping (`221c746`, `0048e05`):**
   - Tuned `SMART_AUTO_SEVERE_ESCALATION_PERMILLE = 450` and `SMART_AUTO_RELEASE_REARM_WINDOW = 75 s` to eliminate SmartAuto oscillation under periodic OS Wi-Fi scans, fixed duplicate stop logs, and isolated CAS PID tests.
 
+### Pre-Release Bug-Fix Swarm & `v1.1.1` Quick-Win Hardening (`f9ccbb7` → `612f819` + `v1.1.1`)
+- **[Done] Pre-Release Full-Codebase Bug-Fix Swarm (`f9ccbb7`..`612f819`):** Fixed **35+ verified bugs & provable hypotheses** across Protocol, Host, Client/Sim, Desktop/CLI, Android JNI/Services, and Android Compose UI with zero regressions and **23/23** release CI quality gates passing.
+- **[Done] `v1.1.1` Quick-Win Hardening Bundle:**
+  - Pre-keyed non-`Copy` `SessionKey` for zero-clone hot-path packet auth and key-material hygiene.
+  - Zero-allocation Android RT `OpusStreamEncoder::reset_state` to avoid heap churn on real-time capture/broadcast threads.
+  - Real native p95 ADPF work-duration reporting (`nativeGetWorkDurationUs()`) in `AudioEngineService.kt` with PLC-delta heuristic fallback.
+  - Mesh/BSSID Wi-Fi roam detection via `ConnectivityManager.NetworkCallback.onLinkPropertiesChanged` tracking non-loopback `LinkAddress` changes for `<50 ms` socket rebind.
+  - Scoped 16 Hz Compose telemetry collection to tiny leaf composables in `WirelessMicCard` and `PartyBroadcastCard` (`LiveStageScreen.kt`), keeping card chrome, buttons, and toggles outside the 16 Hz recomposition scope.
+
 ### Remaining to Cut `v1.1.0` Release
 - Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.
 
@@ -85,6 +94,14 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
   - **Android UI Parity Follow-Ups:** Per-route auto-profiles (Wired DAC / BT / Speaker), Disconnect Guard / Exclusive Audio Focus safeguards, Quick Settings Tile live latency sub-label, and optional `Mono` 6th spatial role if needed.
 - **Party Mode 2.0:**
   - Per-peer gain & `±50 ms` delay trim (`PartyPeerState`), and **QR-to-Browser** zero-install WebAudio listener fallback *(Hold-to-talk DJ Ducking `-12 dB` already shipped in `v1.1`)*.
+- **Core Engine, Protocol & Platform Architecture Hardening:**
+  - **Explicit SIMD DSP Kernels (`aarch64` NEON & `x86_64` AVX2):** Hand-tuned SIMD kernels for `ClockDriftResampler` (20-tap sinc) and WSOLA autocorrelation.
+  - **Dual-Tier Per-Transport TX Fanout:** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so slow wireless peers never downgrade wired or 5 GHz peers.
+  - **Unified `RxCore` + Group Sync Sim + Real-Device Trace Corpus:** Share a single-source-of-truth `RxCore` state machine across `client-engine` and `sim-tests`, add a Multi-Client Group Sync simulator, and build a real-device `PacketTraceRing` CSV regression corpus.
+  - **Protocol Security & FEC Extensions:** Per-session handshake salt / SPAKE2 PAKE, `WireHeader.flags` bit 7 (`0x80`) capability negotiation (closing `BUG-PROTO-02`), MTU-budget-aware `OpusRedHistory`, and optional Golomb-Rice LPC mode.
+  - **Event-Driven Desktop Audio Backends:** Unified event-driven Linux audio coordinator (`libpulse` / `pipewire-rs` or single `pactl subscribe` dispatcher) and native event-driven Windows `IAudioClient3` system loopback (`IMMNotificationClient`).
+  - **Android Service, Security & Accessibility Hardening:** Consolidate `AudioEngineService` state into `ServiceSessionState` `StateFlow`, enforce minimal per-capability `FOREGROUND_SERVICE_TYPE` bitmasks + Android 15 (API 35) `Service.onTimeout()`, migrate `HostPinStore` to Android Keystore encryption, and add full TalkBack accessibility semantics.
+  - **CLI Ergonomics & Monolith Decomposition:** Migrate `as-ultra` CLI parsing to `clap` with machine-readable `--json` output for `benchmark`/`soak`/`discover`, and decompose large monoliths (`client-engine/src/lib.rs`, `desktop-gui/src/main.rs`, `LiveStageScreen.kt`).
 - **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
   - **Warm-Standby USB → Wi-Fi Cord-Pull Failover *(over Active-Active Dual-Transmit)*:** Cache the host's LAN Wi-Fi IP during USB playback so a cable yank triggers an immediate handshake fallback (`~50–150 ms` recovery) without waiting for mDNS rediscovery. *Downsides to weigh:* Full `0.0 ms` active-active dual-transmit keeps the phone's Wi-Fi radio pinned in high-power low-latency mode while wired (extra battery/heat) and mixes conflicting `ASULCTR3` loss/jitter feedback between `2.5 ms` USB and `5.0 / 10.0 ms` bundled Wi-Fi; even warm-standby adds socket/state-machine complexity on top of USB-C hot-handoff.
   - **Windows Virtual Speaker Onboarding vs. Custom Kernel Driver:** Add clearer in-app detection/guidance when toggling Virtual Speaker on Windows without a virtual playback endpoint (e.g., VB-Cable) installed. *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver (SysVAD) requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode, creating significant cost and driver-maintenance risk for an open-source project.

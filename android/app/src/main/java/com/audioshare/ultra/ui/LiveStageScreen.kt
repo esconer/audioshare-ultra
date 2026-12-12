@@ -2002,6 +2002,37 @@ private fun TargetPcSelectorBar(
 }
 
 @Composable
+private fun WirelessMicVuBar(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    sharePhoneMic: Boolean,
+    isMicMuted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val tokens = LocalStudioTokens.current
+    val t by telemetryFlow.collectAsState()
+    val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz telemetry
+    val smoothMicState: State<Float> = animateFloatAsState(
+        targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "micVu"
+    )
+    val barFillColor = if (isMicMuted) tokens.warn else tokens.accent
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(8.dp)
+    ) {
+        val r = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(color = tokens.surface3, size = size, cornerRadius = r)
+        val w = (size.width * smoothMicState.value.coerceIn(0f, 1f)).coerceAtLeast(0f)
+        if (w > 0.5f) {
+            drawRoundRect(color = barFillColor, size = Size(w, size.height), cornerRadius = r)
+        }
+    }
+}
+
+@Composable
 private fun WirelessMicCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     hostLabel: String,
@@ -2019,14 +2050,6 @@ private fun WirelessMicCard(
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
-    val t by telemetryFlow.collectAsState()
-    val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
-    // Deferred State<Float> read inside Canvas to avoid 60 Hz card recompositions
-    val smoothMicState: State<Float> = animateFloatAsState(
-        targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-        label = "micVu"
-    )
     // null when idle; true = Hold PTT (temporarily unmuted, restore mute on release);
     // false = Hold Mute (temporarily muted, restore live mic on release).
     var pttRestoreMuteState by remember { mutableStateOf<Boolean?>(null) }
@@ -2113,20 +2136,12 @@ private fun WirelessMicCard(
                 .alpha(if (sharePhoneMic) 1f else 0.45f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Mic VU bar (draw-phase deferred read)
-            val barFillColor = if (isMicMuted) tokens.warn else tokens.accent
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-            ) {
-                val r = CornerRadius(size.height / 2f, size.height / 2f)
-                drawRoundRect(color = tokens.surface3, size = size, cornerRadius = r)
-                val w = (size.width * smoothMicState.value.coerceIn(0f, 1f)).coerceAtLeast(0f)
-                if (w > 0.5f) {
-                    drawRoundRect(color = barFillColor, size = Size(w, size.height), cornerRadius = r)
-                }
-            }
+            // Scoped 16 Hz leaf composable so card chrome & buttons skip 16 Hz recomposition
+            WirelessMicVuBar(
+                telemetryFlow = telemetryFlow,
+                sharePhoneMic = sharePhoneMic,
+                isMicMuted = isMicMuted
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2282,6 +2297,75 @@ private fun WirelessMicCard(
 }
 
 @Composable
+private fun PartyBroadcastStatusSubtitle(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    hostLabel: String,
+    castPhoneInternalAudio: Boolean
+) {
+    val tokens = LocalStudioTokens.current
+    val statusText = if (castPhoneInternalAudio) {
+        val t by telemetryFlow.collectAsState()
+        val partyPacked = t.partyPacked
+        val partyListeners = (partyPacked and 0xFFL).toInt()
+        val partyCodec = (partyPacked shr 8) and 0xFFL
+        "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · +${t.partySyncMs}ms"
+    } else {
+        "Stream phone apps to peers & $hostLabel"
+    }
+    Text(
+        text = statusText,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontFeatureSettings = "tnum"
+        ),
+        color = tokens.partyText,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun PartyLiveTelemetrySection(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    partySilenceWarning: Boolean,
+    onPartySilenceWarning: (Boolean) -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val t by telemetryFlow.collectAsState()
+    val partyVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    val latestOnPartySilenceWarning by rememberUpdatedState(onPartySilenceWarning)
+
+    LaunchedEffect(partyVu == 0) {
+        if (partyVu == 0) {
+            delay(3000)
+            latestOnPartySilenceWarning(true)
+        } else {
+            latestOnPartySilenceWarning(false)
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FluidAudioVisualizer(vuPct = partyVu, isLive = partyVu > 0)
+        if (partySilenceWarning) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = tokens.warnSoft,
+                border = BorderStroke(1.dp, tokens.warn.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "No app audio detected — start music or check DRM/mute",
+                    fontSize = 10.sp,
+                    color = tokens.warn,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PartyBroadcastCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
     hostLabel: String,
@@ -2304,7 +2388,6 @@ private fun PartyBroadcastCard(
 ) {
     val tokens = LocalStudioTokens.current
     val context = LocalContext.current
-    val t by telemetryFlow.collectAsState()
     var codecDrawerOpen by remember { mutableStateOf(false) }
 
     val resolvedAppSourceLabel by produceState(
@@ -2336,18 +2419,10 @@ private fun PartyBroadcastCard(
         }
     }
 
-    val partyPacked = t.partyPacked
-    val partyListeners = (partyPacked and 0xFFL).toInt()
-    val partyCodec = (partyPacked shr 8) and 0xFFL
-    val partyVu = ((partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
-    val partySyncMs = t.partySyncMs
-
-    LaunchedEffect(castPhoneInternalAudio, partyVu == 0) {
-        if (castPhoneInternalAudio && partyVu == 0) {
-            delay(3000)
-            onPartySilenceWarning(true)
-        } else {
-            onPartySilenceWarning(false)
+    val latestOnPartySilenceWarning by rememberUpdatedState(onPartySilenceWarning)
+    LaunchedEffect(castPhoneInternalAudio) {
+        if (!castPhoneInternalAudio) {
+            latestOnPartySilenceWarning(false)
         }
     }
 
@@ -2391,20 +2466,10 @@ private fun PartyBroadcastCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = if (castPhoneInternalAudio) {
-                            "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · +${partySyncMs}ms"
-                        } else {
-                            "Stream phone apps to peers & $hostLabel"
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = tokens.partyText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    PartyBroadcastStatusSubtitle(
+                        telemetryFlow = telemetryFlow,
+                        hostLabel = hostLabel,
+                        castPhoneInternalAudio = castPhoneInternalAudio
                     )
                 }
             }
@@ -2463,26 +2528,13 @@ private fun PartyBroadcastCard(
             }
         }
 
-        // Active Party Telemetry
+        // Active Party Telemetry (scoped 16 Hz leaf composable)
         AnimatedVisibility(visible = castPhoneInternalAudio) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FluidAudioVisualizer(vuPct = partyVu, isLive = partyVu > 0)
-                if (partySilenceWarning) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = tokens.warnSoft,
-                        border = BorderStroke(1.dp, tokens.warn.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "No app audio detected — start music or check DRM/mute",
-                            fontSize = 10.sp,
-                            color = tokens.warn,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
+            PartyLiveTelemetrySection(
+                telemetryFlow = telemetryFlow,
+                partySilenceWarning = partySilenceWarning,
+                onPartySilenceWarning = onPartySilenceWarning
+            )
         }
 
         // Party QR Invite Button (full width, 48dp height)

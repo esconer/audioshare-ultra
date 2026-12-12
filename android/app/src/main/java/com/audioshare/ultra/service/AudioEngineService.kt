@@ -19,6 +19,7 @@ import android.media.projection.MediaProjectionManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -350,6 +351,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeGetRealtimeTids(): IntArray?
 
         @JvmStatic
+        external fun nativeGetWorkDurationUs(): Long
+
+        @JvmStatic
         external fun nativeGetDiagnostics(): String?
 
         @JvmStatic
@@ -648,6 +652,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isPartyCastStarting = value && !isPartyCasting
         }
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastActiveNetworkHandle: Long = -1L
+    @Volatile
+    private var lastNetworkLinkAddresses: Set<String> = emptySet()
+    @Volatile
+    private var lastLinkChangeRebindElapsedMs: Long = 0L
     private var activeCaster: PhoneAudioCaster? = null
     private var foregroundStarted: Boolean = false
     // Party-only state owned here (not in Compose) so a screen-off / background
@@ -697,11 +707,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 closeAdpfHintSession()
                 return
             }
-            val stats = runCatching { nativeGetTelemetry() }.getOrNull()
-            val plcNow = if (stats != null && stats.size > 3) stats[3] else 0L
-            val plcDelta = if (lastAdpfPlcCount >= 0L) (plcNow - lastAdpfPlcCount).coerceAtLeast(0L) else 0L
-            lastAdpfPlcCount = plcNow
-            val actualDurationNs = if (plcDelta > 0L) 2_750_000L else 1_600_000L
+            val measuredUs = runCatching { nativeGetWorkDurationUs() }.getOrDefault(0L)
+            val actualDurationNs = if (measuredUs > 0L) {
+                (measuredUs * 1_000L).coerceIn(500_000L, 4_500_000L)
+            } else {
+                val stats = runCatching { nativeGetTelemetry() }.getOrNull()
+                val plcNow = if (stats != null && stats.size > 3) stats[3] else 0L
+                val plcDelta = if (lastAdpfPlcCount >= 0L) (plcNow - lastAdpfPlcCount).coerceAtLeast(0L) else 0L
+                lastAdpfPlcCount = plcNow
+                if (plcDelta > 0L) 2_750_000L else 1_600_000L
+            }
             runCatching { session.reportActualWorkDuration(actualDurationNs) }
             adpfHandler.postDelayed(this, 1000L)
         }
@@ -1515,6 +1530,27 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         mainHandler.postDelayed(btRoutePollRunnable, 5000L)
     }
 
+    private fun networkHandleOf(network: Network): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            network.networkHandle
+        } else {
+            network.hashCode().toLong()
+        }
+
+    private fun extractNonLoopbackLinkAddresses(linkProperties: LinkProperties?): Set<String> {
+        if (linkProperties == null) return emptySet()
+        return linkProperties.linkAddresses
+            .mapNotNull { linkAddr ->
+                val addr = linkAddr.address ?: return@mapNotNull null
+                if (addr.isLoopbackAddress) return@mapNotNull null
+                addr.hostAddress?.takeIf { host -> host.isNotBlank() && !isLoopbackHost(host) }
+            }
+            .toSet()
+    }
+
+    private fun hasActiveWifiAudioSession(): Boolean =
+        (isStreaming && !currentIsUsb) || (isPhoneMicActive && !micIsUsb) || isPartyCasting
+
     private fun startNetworkMonitoring() {
         if (networkCallback != null) return
         runCatching {
@@ -1524,22 +1560,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
-                private var lastNetworkHandle: Long = -1L
-
                 override fun onAvailable(network: Network) {
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        network.networkHandle
-                    } else {
-                        network.hashCode().toLong()
-                    }
-                    if (lastNetworkHandle != -1L && lastNetworkHandle != handle) {
+                    val handle = networkHandleOf(network)
+                    val currentAddresses = runCatching {
+                        extractNonLoopbackLinkAddresses(cm.getLinkProperties(network))
+                    }.getOrDefault(emptySet())
+                    if (lastActiveNetworkHandle != -1L && lastActiveNetworkHandle != handle) {
+                        lastLinkChangeRebindElapsedMs = SystemClock.elapsedRealtime()
                         runCatching {
                             nativeLogEvent(
                                 1,
                                 "net-roam",
                                 "Network changed/roamed (handle=$handle) — triggering <50ms socket rebind"
                             )
-                            if (isStreaming && !currentIsUsb) {
+                            if (hasActiveWifiAudioSession()) {
                                 nativeTriggerSocketRebind()
                             }
                         }
@@ -1552,10 +1586,53 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                             }
                         }
                     }
-                    lastNetworkHandle = handle
+                    lastActiveNetworkHandle = handle
+                    lastNetworkLinkAddresses = currentAddresses
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val handle = networkHandleOf(network)
+                    val currentAddresses = extractNonLoopbackLinkAddresses(linkProperties)
+                    val previousAddresses = lastNetworkLinkAddresses
+                    val isTrackedNetwork = (handle == lastActiveNetworkHandle) || previousAddresses.isNotEmpty()
+                    if (currentAddresses.isNotEmpty() && previousAddresses != currentAddresses) {
+                        lastNetworkLinkAddresses = currentAddresses
+                        if (isTrackedNetwork && previousAddresses.isNotEmpty()) {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (!serviceDestroyed &&
+                                (nowMs - lastLinkChangeRebindElapsedMs) >= 1000L &&
+                                hasActiveWifiAudioSession()
+                            ) {
+                                lastLinkChangeRebindElapsedMs = nowMs
+                                runCatching {
+                                    nativeLogEvent(
+                                        1,
+                                        "net-roam",
+                                        "Wi-Fi link addresses changed on mesh/BSSID roam (handle=$handle) — triggering <50ms socket rebind"
+                                    )
+                                    nativeTriggerSocketRebind()
+                                }
+                                mainHandler.post {
+                                    if (!serviceDestroyed && isStreaming) {
+                                        reportBluetoothRoute()
+                                        if (!dolbyEffects) {
+                                            runCatching { nativeRequestExclusiveMmapReclaim() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (lastActiveNetworkHandle == -1L) {
+                        lastActiveNetworkHandle = handle
+                    }
                 }
 
                 override fun onLost(network: Network) {
+                    val handle = networkHandleOf(network)
+                    if (handle == lastActiveNetworkHandle) {
+                        lastNetworkLinkAddresses = emptySet()
+                    }
                     runCatching {
                         nativeLogEvent(1, "net-roam", "Active network lost during stream")
                     }
@@ -1574,6 +1651,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
         }
         networkCallback = null
+        lastActiveNetworkHandle = -1L
+        lastNetworkLinkAddresses = emptySet()
+        lastLinkChangeRebindElapsedMs = 0L
     }
 
     private fun reportBluetoothRoute(forceSync: Boolean = false) {
