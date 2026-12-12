@@ -98,17 +98,27 @@ fun QrScannerDialog(
         }
     }
 
+    val latestOnScanned by rememberUpdatedState(onScanned)
     val tokens = LocalStudioTokens.current
-    val scanTransition = rememberInfiniteTransition(label = "qrLaser")
-    val laserProgress by scanTransition.animateFloat(
-        initialValue = 0.08f,
-        targetValue = 0.92f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "qrLaserY"
-    )
+    val laserProgressState: State<Float>? = if (cameraError == null) {
+        val scanTransition = rememberInfiniteTransition(label = "qrLaser")
+        scanTransition.animateFloat(
+            initialValue = 0.08f,
+            targetValue = 0.92f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "qrLaserY"
+        )
+    } else {
+        null
+    }
+    val laserBrush = remember(tokens.accent) {
+        Brush.horizontalGradient(
+            listOf(Color.Transparent, tokens.accent.copy(alpha = 0.85f), Color.Transparent)
+        )
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         FlagshipCard(contentPadding = 18.dp, contentSpacing = 12.dp) {
@@ -284,7 +294,7 @@ fun QrScannerDialog(
                                                 ) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
                                                         if (!disposed.get()) {
-                                                            onScanned(host, pin)
+                                                            latestOnScanned(host, pin)
                                                         }
                                                     }
                                                 }
@@ -322,26 +332,22 @@ fun QrScannerDialog(
                         val len = 26.dp.toPx()
                         val stroke = 3.dp.toPx()
                         val c = tokens.accent
-                        val laserY = size.height * laserProgress
+                        val laserY = size.height * (laserProgressState?.value ?: 0.5f)
                         drawLine(
-                            brush = Brush.horizontalGradient(
-                                listOf(Color.Transparent, c.copy(alpha = 0.85f), Color.Transparent)
-                            ),
+                            brush = laserBrush,
                             start = Offset(8.dp.toPx(), laserY),
                             end = Offset(size.width - 8.dp.toPx(), laserY),
                             strokeWidth = 2.dp.toPx(),
                             cap = StrokeCap.Round
                         )
-                        listOf(
-                            Offset(0f, 0f) to Offset(len, 0f),
-                            Offset(0f, 0f) to Offset(0f, len),
-                            Offset(size.width, 0f) to Offset(size.width - len, 0f),
-                            Offset(size.width, 0f) to Offset(size.width, len),
-                            Offset(0f, size.height) to Offset(len, size.height),
-                            Offset(0f, size.height) to Offset(0f, size.height - len),
-                            Offset(size.width, size.height) to Offset(size.width - len, size.height),
-                            Offset(size.width, size.height) to Offset(size.width, size.height - len)
-                        ).forEach { (a, b) -> drawLine(c, a, b, stroke, StrokeCap.Round) }
+                        drawLine(c, Offset(0f, 0f), Offset(len, 0f), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(0f, 0f), Offset(0f, len), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(size.width, 0f), Offset(size.width - len, 0f), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(size.width, 0f), Offset(size.width, len), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(0f, size.height), Offset(len, size.height), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(0f, size.height), Offset(0f, size.height - len), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(size.width, size.height), Offset(size.width - len, size.height), stroke, StrokeCap.Round)
+                        drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - len), stroke, StrokeCap.Round)
                     }
                 }
             }

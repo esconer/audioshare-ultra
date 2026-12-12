@@ -77,6 +77,21 @@ private val EQ_PRESETS = listOf(
 
 private val EQ_NODE_X = floatArrayOf(0.18f, 0.58f, 0.86f) // 90Hz, 2.5kHz, 10kHz
 private val EQ_NODE_LABELS = arrayOf("90Hz", "2.5kHz", "10kHz")
+private val EQ_GRID_Y = floatArrayOf(0.10f, 0.50f, 0.90f)
+private const val EQ_CURVE_STEPS = 64
+private val EQ_BASS_W = FloatArray(EQ_CURVE_STEPS + 1) { i ->
+    val t = i.toFloat() / EQ_CURVE_STEPS
+    1f / (1f + exp(((t - 0.28f) * 14f).toDouble()).toFloat())
+}
+private val EQ_VOCAL_W = FloatArray(EQ_CURVE_STEPS + 1) { i ->
+    val t = i.toFloat() / EQ_CURVE_STEPS
+    val d = (t - 0.58f) / 0.15f
+    exp((-d * d).toDouble()).toFloat()
+}
+private val EQ_TREBLE_W = FloatArray(EQ_CURVE_STEPS + 1) { i ->
+    val t = i.toFloat() / EQ_CURVE_STEPS
+    1f / (1f + exp((-(t - 0.76f) * 14f).toDouble()).toFloat())
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -282,7 +297,7 @@ fun EqSheet(
                             val span = h * 0.40f
 
                             // Horizontal dB reference gridlines (+12, 0, -12)
-                            listOf(0.10f, 0.50f, 0.90f).forEach { frac ->
+                            for (frac in EQ_GRID_Y) {
                                 drawLine(
                                     color = tokens.textPrimary.copy(alpha = if (frac == 0.50f) 0.16f else 0.06f),
                                     start = Offset(0f, h * frac),
@@ -303,22 +318,14 @@ fun EqSheet(
                             }
 
                             // Unified ±12 dB curve decoupled from preamp so finger tracks handle 1:1
-                            fun evalBandDb(t: Float): Float {
-                                val bassW = 1f / (1f + exp(((t - 0.28f) * 14f).toDouble()).toFloat())
-                                val vocalD = (t - 0.58f) / 0.15f
-                                val vocalW = exp((-vocalD * vocalD).toDouble()).toFloat()
-                                val trebleW = 1f / (1f + exp((-(t - 0.76f) * 14f).toDouble()).toFloat())
-                                return (bassDb * bassW + vocalDb * vocalW + trebleDb * trebleW)
-                                    .coerceIn(-12f, 12f)
-                            }
-
-                            val steps = 64
                             strokePath.reset()
                             fillPath.reset()
-                            for (i in 0..steps) {
-                                val t = i.toFloat() / steps
+                            for (i in 0..EQ_CURVE_STEPS) {
+                                val t = i.toFloat() / EQ_CURVE_STEPS
                                 val x = t * w
-                                val y = midY - (evalBandDb(t) / 12f) * span
+                                val bandDb = (bassDb * EQ_BASS_W[i] + vocalDb * EQ_VOCAL_W[i] + trebleDb * EQ_TREBLE_W[i])
+                                    .coerceIn(-12f, 12f)
+                                val y = midY - (bandDb / 12f) * span
                                 if (i == 0) {
                                     strokePath.moveTo(x, y)
                                     fillPath.moveTo(x, midY)
@@ -341,10 +348,14 @@ fun EqSheet(
                                 style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
                             )
 
-                            val bandVals = floatArrayOf(bassDb, vocalDb, trebleDb)
                             for (i in EQ_NODE_X.indices) {
+                                val bandVal = when (i) {
+                                    0 -> bassDb
+                                    1 -> vocalDb
+                                    else -> trebleDb
+                                }
                                 val nx = EQ_NODE_X[i] * w
-                                val ny = midY - (bandVals[i].coerceIn(-12f, 12f) / 12f) * span
+                                val ny = midY - (bandVal.coerceIn(-12f, 12f) / 12f) * span
                                 val dragging = activeDragBand == i
                                 val r = if (dragging) 8.dp.toPx() else 6.dp.toPx()
 

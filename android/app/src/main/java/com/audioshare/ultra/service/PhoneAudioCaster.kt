@@ -170,7 +170,7 @@ class PhoneAudioCaster(
                     android.os.Process.setThreadPriority(
                         android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
                     )
-                    val subframe = FloatArray(240) // 120 stereo frames = 2.5 ms
+                    val subframe = FloatArray(480) // 240 stereo frames = 5.0 ms (2x 2.5 ms subframes; nativePushCapturedAudio chunks by 240)
                     var consecutiveZeroReads = 0
                     while (running && !stopRequested) {
                         var offset = 0

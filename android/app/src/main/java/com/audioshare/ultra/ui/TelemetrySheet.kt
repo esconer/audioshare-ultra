@@ -54,6 +54,8 @@ import com.audioshare.ultra.service.AudioEngineService
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
+private val SPARKLINE_GRID_FRACS = floatArrayOf(0.25f, 0.5f, 0.75f)
+
 private fun usToMsText(us: Long): String = "%.1f".format(us / 1000.0)
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -220,7 +222,8 @@ private fun LatencySparklineCard(
     val history by latencyHistoryFlow.collectAsState()
     val estMs = t.estimatedLatencyTenthsMs / 10.0
 
-    val p95Ms = remember(history, estMs) {
+    val hasHistory = history.size >= 2
+    val p95Ms = remember(history, if (hasHistory) 0.0 else estMs) {
         if (history.isNotEmpty()) {
             val sorted = history.sorted()
             sorted[((sorted.size - 1) * 95) / 100]
@@ -228,11 +231,16 @@ private fun LatencySparklineCard(
             estMs.toFloat()
         }
     }
-    val rangeBounds = remember(history, estMs) {
-        val pts = if (history.size >= 2) history else listOf(estMs.toFloat(), estMs.toFloat())
+    val rangeBounds = remember(history, if (hasHistory) 0.0 else estMs) {
+        val pts = if (hasHistory) history else listOf(estMs.toFloat(), estMs.toFloat())
         val minVal = (pts.minOrNull() ?: 0f).coerceAtMost(10f)
         val maxVal = ((pts.maxOrNull() ?: 30f) + 5f).coerceAtLeast(minVal + 10f)
         Triple(pts, minVal, maxVal)
+    }
+    val fillBrush = remember(tokens.accent) {
+        Brush.verticalGradient(
+            listOf(tokens.accent.copy(alpha = 0.30f), Color.Transparent)
+        )
     }
     val linePath = remember { Path() }
     val fillPath = remember { Path() }
@@ -270,7 +278,7 @@ private fun LatencySparklineCard(
             Canvas(modifier = Modifier.matchParentSize()) {
                 val span = (maxVal - minVal).coerceAtLeast(1f)
 
-                listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
+                for (frac in SPARKLINE_GRID_FRACS) {
                     drawLine(
                         color = tokens.textPrimary.copy(alpha = 0.06f),
                         start = Offset(0f, size.height * frac),
@@ -304,9 +312,7 @@ private fun LatencySparklineCard(
 
                 drawPath(
                     path = fillPath,
-                    brush = Brush.verticalGradient(
-                        listOf(tokens.accent.copy(alpha = 0.30f), Color.Transparent)
-                    )
+                    brush = fillBrush
                 )
                 drawPath(
                     path = linePath,

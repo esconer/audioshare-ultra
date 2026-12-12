@@ -193,6 +193,27 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         private val engineExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
         private val connectGen = java.util.concurrent.atomic.AtomicLong(0)
         private val micGen = java.util.concurrent.atomic.AtomicLong(0)
+        private val pingChimePlaying = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        private val MEDIA_MUSIC_ATTRS: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+        @Volatile
+        private var outputLatencyMethodResolved: Boolean = false
+        @Volatile
+        private var cachedOutputLatencyMethod: java.lang.reflect.Method? = null
+
+        private fun resolveOutputLatencyMethod(am: AudioManager): java.lang.reflect.Method? {
+            if (!outputLatencyMethodResolved) {
+                cachedOutputLatencyMethod = runCatching {
+                    am.javaClass.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
+                }.getOrNull()
+                outputLatencyMethodResolved = true
+            }
+            return cachedOutputLatencyMethod
+        }
 
         @JvmStatic
         external fun nativeStartClient(
@@ -311,9 +332,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (runCatching { nativeTriggerPingChime() }.getOrDefault(false)) {
                 return true
             }
+            if (!pingChimePlaying.compareAndSet(false, true)) {
+                return true
+            }
             return runCatching {
-                engineExecutor.execute {
-                    runCatching {
+                kotlin.concurrent.thread(name = "as-ultra-ping-chime", isDaemon = true) {
+                    try {
                         val sampleRate = 48_000
                         val durationMs = 180
                         val numSamples = (sampleRate * durationMs) / 1000
@@ -350,16 +374,23 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                             .setTransferMode(android.media.AudioTrack.MODE_STATIC)
                             .build()
                         try {
-                            track.write(pcm, 0, pcm.size)
-                            track.play()
-                            Thread.sleep((durationMs + 40).toLong())
+                            if (track.state == android.media.AudioTrack.STATE_INITIALIZED) {
+                                track.write(pcm, 0, pcm.size)
+                                track.play()
+                                Thread.sleep((durationMs + 40).toLong())
+                            }
                         } finally {
                             runCatching { track.stop() }
                             runCatching { track.release() }
                         }
+                    } catch (_: Throwable) {
+                    } finally {
+                        pingChimePlaying.set(false)
                     }
                 }
                 true
+            }.onFailure {
+                pingChimePlaying.set(false)
             }.getOrDefault(false)
         }
 
@@ -468,7 +499,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var audioDeviceCallback: AudioDeviceCallback? = null
     // Re-check 350 ms after device add/remove (AudioFlinger often updates
     // getAudioDevicesForAttributes after the callback fires) and poll every
-    // 1.5 s while streaming to catch OS Media Output switches where no device
+    // 5 s while streaming to catch OS Media Output switches where no device
     // is added or removed.
     private val btRouteRecheckRunnable = Runnable {
         if (!serviceDestroyed && !serviceStopped && audioDeviceCallback != null) {
@@ -479,7 +510,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         override fun run() {
             if (serviceDestroyed || serviceStopped || audioDeviceCallback == null) return
             reportBluetoothRoute()
-            mainHandler.postDelayed(this, 1500L)
+            mainHandler.postDelayed(this, 5000L)
         }
     }
     private var currentGainDb = 0.0f
@@ -679,6 +710,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                         stopStreamAndService()
                     } else {
                         startForegroundNotification(currentHostAddr, currentIsUsb)
+                        refreshAdpfHintSession()
                     }
                 }
             }
@@ -793,6 +825,22 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 return START_STICKY
             }
+            val target = intent.getStringExtra("HOST_ADDR").orEmpty().trim()
+            if (!isLoopbackHost(target) &&
+                !MainActivity.isLoopbackAddress(target) &&
+                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                !MainActivity.hasLocalNetworkPermission(this)
+            ) {
+                val errMsg = "Local Network permission is required for Wi-Fi phone mic."
+                if (!isStreaming && !isPartyCasting && !projectionActive) {
+                    ensureForegroundBeforeStop()
+                    stopStreamAndService()
+                    broadcastPhoneMicState(false, errMsg)
+                    return START_NOT_STICKY
+                }
+                broadcastPhoneMicState(false, errMsg)
+                return START_STICKY
+            }
             // Symmetrically tear down any active or in-flight Party Cast before
             // claiming the shared native transmitter for the hardware phone mic.
             val previousCaster = activeCaster
@@ -805,8 +853,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             applyLocalPartySpeakerMute(false)
             previousCaster?.stopCastingAsync()
             broadcastPartyCastState(false)
-
-            val target = intent.getStringExtra("HOST_ADDR").orEmpty().trim()
             val pin = intent.getStringExtra("PIN").orEmpty().trim()
             if (!isStreaming) {
                 currentHostAddr = target.ifEmpty { "PC Video-Call Mic" }
@@ -883,6 +929,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                             currentIsUsb,
                             includeMicType = false
                         )
+                        refreshAdpfHintSession()
                     }
                 }
             }
@@ -1117,7 +1164,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // Re-apply the active Bluetooth route delay now that the native
         // ClientEngine exists, and refresh DSP prefs in case the user adjusted
         // controls while the AAudio open was blocking.
-        reportBluetoothRoute()
+        reportBluetoothRoute(forceSync = true)
         applyDspFromPrefs()
         refreshAdpfHintSession()
         scheduleAdpfRefresh()
@@ -1244,7 +1291,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         reportBluetoothRoute()
         mainHandler.removeCallbacks(btRoutePollRunnable)
-        mainHandler.postDelayed(btRoutePollRunnable, 1500L)
+        mainHandler.postDelayed(btRoutePollRunnable, 5000L)
     }
 
     private fun startNetworkMonitoring() {
@@ -1305,16 +1352,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         networkCallback = null
     }
 
-    private fun reportBluetoothRoute() {
+    private fun reportBluetoothRoute(forceSync: Boolean = false) {
         runCatching {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
             var matched: Pair<Int, String> = 0 to "None"
-            for (device in am.getAudioDevicesForAttributes(attrs)) {
+            for (device in am.getAudioDevicesForAttributes(MEDIA_MUSIC_ATTRS)) {
                 val candidate = when (device.type) {
                     AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
@@ -1359,8 +1402,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 // Android 10-14 blocks reflection on hidden getOutputLatency;
                 // real SBC/AAC/LDAC earbuds typically sit around 185-240 ms.
                 val avdtpMs = runCatching {
-                    val m = am.javaClass.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
-                    (m.invoke(am, AudioManager.STREAM_MUSIC) as? Int) ?: 0
+                    val m = resolveOutputLatencyMethod(am)
+                    (m?.invoke(am, AudioManager.STREAM_MUSIC) as? Int) ?: 0
                 }.getOrDefault(0)
                 if (avdtpMs in 35..450) avdtpMs else 185
             } else {
@@ -1369,7 +1412,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         } else {
             0
         }
-        if (reportedDelayMs != lastReportedBtDelayMs || routeMode != lastReportedBtRouteMode) {
+        val delayChanged = reportedDelayMs != lastReportedBtDelayMs
+        val routeChanged = routeMode != lastReportedBtRouteMode
+        if (delayChanged || routeChanged) {
             lastReportedBtDelayMs = reportedDelayMs
             lastReportedBtRouteMode = routeMode
             runCatching {
@@ -1380,7 +1425,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 )
             }
         }
-        nativeReportBluetoothDelayMs(reportedDelayMs)
+        if (delayChanged || forceSync) {
+            nativeReportBluetoothDelayMs(reportedDelayMs)
+        }
         }.onFailure { err ->
             Log.w("AudioEngineService", "Bluetooth route query skipped: ${err.message}")
         }
@@ -1452,38 +1499,44 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun acquireRealtimeHardwareLocks() {
-        // onStartCommand can run again for a host switch or a cast-guard
-        // restart. Reuse the existing locks instead of overwriting the only
-        // reference to an acquired lock.
-        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        if (wifiLock == null && wifiMgr != null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wifiMgr.createWifiLock(mode, "AudioShareUltra::LowLatencyWifi").apply {
-                setReferenceCounted(false)
-            }
-        }
-        runCatching { wifiLock?.let { if (!it.isHeld) it.acquire() } }
-
-        // On Android 10-12 (API 29-32), WIFI_MODE_FULL_LOW_LATENCY is suspended
-        // once the screen turns off, letting Wi-Fi drop into DTIM power-save.
-        // Holding WIFI_MODE_FULL_HIGH_PERF alongside it preserves screen-off
-        // UDP responsiveness.
-        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q..Build.VERSION_CODES.S_V2) {
-            if (highPerfWifiLock == null && wifiMgr != null) {
-                @Suppress("DEPRECATION")
-                highPerfWifiLock = wifiMgr.createWifiLock(
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-                    "AudioShareUltra::HighPerfWifi"
-                ).apply {
+        val needsWifiLock = !currentIsUsb || isPartyCasting || projectionActive || (micCaptureActive && !currentIsUsb)
+        if (needsWifiLock) {
+            // onStartCommand can run again for a host switch or a cast-guard
+            // restart. Reuse the existing locks instead of overwriting the only
+            // reference to an acquired lock.
+            val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifiLock == null && wifiMgr != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wifiMgr.createWifiLock(mode, "AudioShareUltra::LowLatencyWifi").apply {
                     setReferenceCounted(false)
                 }
             }
-            runCatching { highPerfWifiLock?.let { if (!it.isHeld) it.acquire() } }
+            runCatching { wifiLock?.let { if (!it.isHeld) it.acquire() } }
+
+            // On Android 10-12 (API 29-32), WIFI_MODE_FULL_LOW_LATENCY is suspended
+            // once the screen turns off, letting Wi-Fi drop into DTIM power-save.
+            // Holding WIFI_MODE_FULL_HIGH_PERF alongside it preserves screen-off
+            // UDP responsiveness.
+            if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q..Build.VERSION_CODES.S_V2) {
+                if (highPerfWifiLock == null && wifiMgr != null) {
+                    @Suppress("DEPRECATION")
+                    highPerfWifiLock = wifiMgr.createWifiLock(
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                        "AudioShareUltra::HighPerfWifi"
+                    ).apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                runCatching { highPerfWifiLock?.let { if (!it.isHeld) it.acquire() } }
+            }
+        } else {
+            runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+            runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
         }
 
         runCatching {
@@ -1598,6 +1651,19 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (isStreaming) return START_STICKY
             ensureForegroundBeforeStop()
             stopStreamAndService()
+            return START_NOT_STICKY
+        }
+        if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+            !MainActivity.hasLocalNetworkPermission(this)
+        ) {
+            val errMsg = "Local Network permission is required for Party Mode."
+            if (isStreaming || micCaptureActive) {
+                broadcastPartyCastState(false, errMsg)
+                return START_STICKY
+            }
+            ensureForegroundBeforeStop()
+            stopStreamAndService()
+            broadcastPartyCastState(false, errMsg)
             return START_NOT_STICKY
         }
 
@@ -1817,6 +1883,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     includeProjectionType = false
                 )
             }
+            if (currentIsUsb && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+                runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+            }
+            refreshAdpfHintSession()
+            scheduleAdpfRefresh()
             return START_STICKY
         }
         stopStreamAndService()
@@ -1846,6 +1918,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     includeProjectionType = false
                 )
             }
+            if (currentIsUsb && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+                runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+            }
+            refreshAdpfHintSession()
+            scheduleAdpfRefresh()
         } else {
             stopStreamAndService()
         }

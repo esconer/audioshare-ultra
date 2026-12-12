@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -73,10 +74,16 @@ fun listReachablePartyEndpoints(): List<PhoneNetEndpoint> {
     }
 }
 
-private fun renderQrBitmap(uri: String, sizePx: Int = 512): Bitmap? = runCatching {
+private sealed interface QrRenderState {
+    data object Loading : QrRenderState
+    data class Ready(val bitmap: Bitmap) : QrRenderState
+    data object Error : QrRenderState
+}
+
+private fun renderQrBitmap(uri: String, sizePx: Int = 256): Bitmap? = runCatching {
     val hints: Map<EncodeHintType, Any> = mapOf(EncodeHintType.MARGIN to 2)
     val matrix = QRCodeWriter().encode(uri, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
     val pixels = IntArray(sizePx * sizePx)
     for (y in 0 until sizePx) {
         val rowOff = y * sizePx
@@ -117,8 +124,14 @@ fun PartyQrDialog(
             .build()
             .toString()
     }
-    val qrBitmap by produceState<Bitmap?>(null, uri) {
-        value = withContext(Dispatchers.Default) { uri?.let { renderQrBitmap(it) } }
+    val qrState by produceState<QrRenderState>(QrRenderState.Loading, uri) {
+        if (uri == null) {
+            value = QrRenderState.Loading
+            return@produceState
+        }
+        value = QrRenderState.Loading
+        val bmp = withContext(Dispatchers.Default) { renderQrBitmap(uri) }
+        value = if (bmp != null) QrRenderState.Ready(bmp) else QrRenderState.Error
     }
 
     val tokens = LocalStudioTokens.current
@@ -167,9 +180,8 @@ fun PartyQrDialog(
                     .padding(vertical = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val bitmap = qrBitmap
                 when {
-                    loadedEndpoints == null || (uri != null && bitmap == null) -> {
+                    loadedEndpoints == null || (uri != null && qrState is QrRenderState.Loading) -> {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -186,7 +198,15 @@ fun PartyQrDialog(
                             )
                         }
                     }
-                    bitmap != null -> {
+                    uri != null && qrState is QrRenderState.Error -> {
+                        Text(
+                            text = "Unable to generate QR code",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    uri != null && qrState is QrRenderState.Ready -> {
+                        val bitmap = (qrState as QrRenderState.Ready).bitmap
                         Box(
                             modifier = Modifier
                                 .size(224.dp)
@@ -198,6 +218,7 @@ fun PartyQrDialog(
                             Image(
                                 bitmap = imageBitmap,
                                 contentDescription = "Party Pairing QR Code",
+                                filterQuality = FilterQuality.None,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }

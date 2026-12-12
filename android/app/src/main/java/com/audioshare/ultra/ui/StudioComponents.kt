@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
@@ -33,6 +34,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+private val VU_SCALE_TICKS = arrayOf("-48", "-24", "-12", "-6", "0 dB")
 
 /** Precision studio LED bar visualizer with calibrated headroom zones and scale. */
 @Composable
@@ -87,7 +90,7 @@ fun FluidAudioVisualizer(vuPct: Int, isLive: Boolean, modifier: Modifier = Modif
                 .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            listOf("-48", "-24", "-12", "-6", "0 dB").forEach { tick ->
+            VU_SCALE_TICKS.forEach { tick ->
                 Text(
                     text = tick,
                     style = MaterialTheme.typography.labelSmall.copy(
@@ -113,18 +116,20 @@ fun PulsingStatusDot(active: Boolean, color: Color) {
             label = "dotAlpha"
         )
     } else null
+    val glowBrush = remember(color) {
+        Brush.radialGradient(
+            colors = listOf(
+                color.copy(alpha = 0.55f),
+                Color.Transparent
+            )
+        )
+    }
     Canvas(modifier = Modifier.size(12.dp)) {
         val alpha = alphaState?.value ?: 1.0f
         drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    color.copy(alpha = 0.55f * alpha),
-                    Color.Transparent
-                ),
-                center = center,
-                radius = size.minDimension / 2f
-            ),
-            radius = size.minDimension / 2f
+            brush = glowBrush,
+            radius = size.minDimension / 2f,
+            alpha = alpha
         )
         drawCircle(
             color = color.copy(alpha = alpha),

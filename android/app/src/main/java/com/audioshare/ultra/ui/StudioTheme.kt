@@ -300,13 +300,18 @@ private fun colorSchemeFromTokens(t: StudioThemeTokens): ColorScheme = darkColor
 )
 
 private val StudioObsidianColorScheme = colorSchemeFromTokens(StudioObsidianTokens)
+private val M3SageColorScheme = colorSchemeFromTokens(M3SageTokens)
+private val M3CobaltColorScheme = colorSchemeFromTokens(M3CobaltTokens)
+private val M3ClayColorScheme = colorSchemeFromTokens(M3ClayTokens)
+private val M3VioletColorScheme = colorSchemeFromTokens(M3VioletTokens)
 
-private fun seedTokens(seedKey: String): StudioThemeTokens = when (MaterialYouSeed.fromKey(seedKey)) {
-    MaterialYouSeed.SAGE -> M3SageTokens
-    MaterialYouSeed.COBALT -> M3CobaltTokens
-    MaterialYouSeed.CLAY -> M3ClayTokens
-    MaterialYouSeed.VIOLET -> M3VioletTokens
-}
+private fun seedThemePair(seedKey: String): Pair<ColorScheme, StudioThemeTokens> =
+    when (MaterialYouSeed.fromKey(seedKey)) {
+        MaterialYouSeed.SAGE -> M3SageColorScheme to M3SageTokens
+        MaterialYouSeed.COBALT -> M3CobaltColorScheme to M3CobaltTokens
+        MaterialYouSeed.CLAY -> M3ClayColorScheme to M3ClayTokens
+        MaterialYouSeed.VIOLET -> M3VioletColorScheme to M3VioletTokens
+    }
 
 private fun tokensFromDynamicScheme(scheme: ColorScheme): StudioThemeTokens = StudioThemeTokens(
     phoneBg = scheme.background,
@@ -345,21 +350,18 @@ fun AudioShareStudioTheme(
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val useSystemDynamic = useMaterialYou &&
-        m3ColorSeed == MaterialYouSeed.KEY_SYSTEM &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-
-    val colorScheme: ColorScheme
-    val tokens: StudioThemeTokens
-    if (!useMaterialYou) {
-        tokens = StudioObsidianTokens
-        colorScheme = StudioObsidianColorScheme
-    } else if (useSystemDynamic) {
-        colorScheme = dynamicDarkColorScheme(context)
-        tokens = tokensFromDynamicScheme(colorScheme)
-    } else {
-        tokens = seedTokens(m3ColorSeed)
-        colorScheme = colorSchemeFromTokens(tokens)
+    val (colorScheme, tokens) = remember(useMaterialYou, m3ColorSeed, context) {
+        val useSystemDynamic = useMaterialYou &&
+            m3ColorSeed == MaterialYouSeed.KEY_SYSTEM &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        when {
+            !useMaterialYou -> StudioObsidianColorScheme to StudioObsidianTokens
+            useSystemDynamic -> {
+                val dyn = dynamicDarkColorScheme(context)
+                dyn to tokensFromDynamicScheme(dyn)
+            }
+            else -> seedThemePair(m3ColorSeed)
+        }
     }
 
     CompositionLocalProvider(LocalStudioTokens provides tokens) {
@@ -382,11 +384,16 @@ fun Modifier.flagshipSurface(
     elevation: Dp = 6.dp
 ): Modifier {
     val tokens = LocalStudioTokens.current
-    val topSheen = lerp(tokens.surface1, Color.White, 0.04f)
-    val rimBrush = if (borderColor == null) {
-        Brush.verticalGradient(listOf(tokens.specular, tokens.borderHair))
-    } else {
-        Brush.verticalGradient(listOf(borderColor, borderColor.copy(alpha = 0.25f)))
+    val bgBrush = remember(tokens.surface1) {
+        val topSheen = lerp(tokens.surface1, Color.White, 0.04f)
+        Brush.verticalGradient(listOf(topSheen, tokens.surface1))
+    }
+    val rimBrush = remember(borderColor, tokens.specular, tokens.borderHair) {
+        if (borderColor == null) {
+            Brush.verticalGradient(listOf(tokens.specular, tokens.borderHair))
+        } else {
+            Brush.verticalGradient(listOf(borderColor, borderColor.copy(alpha = 0.25f)))
+        }
     }
     return this
         .then(
@@ -402,7 +409,7 @@ fun Modifier.flagshipSurface(
             }
         )
         .clip(shape)
-        .background(Brush.verticalGradient(listOf(topSheen, tokens.surface1)))
+        .background(bgBrush)
         .border(1.dp, rimBrush, shape)
 }
 
@@ -551,8 +558,13 @@ fun StudioSlider(
     val haptic = LocalHapticFeedback.current
     val ringColor = accentColor ?: tokens.accent
     val haloColor = glowColor ?: tokens.accentGlow
+    val safeValue = if (value.isFinite()) {
+        value.coerceIn(valueRange.start, valueRange.endInclusive)
+    } else {
+        valueRange.start
+    }
     val rangeSpan = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
-    val coercedFraction = ((value - valueRange.start) / rangeSpan).coerceIn(0f, 1f)
+    val coercedFraction = ((safeValue - valueRange.start) / rangeSpan).coerceIn(0f, 1f)
     val hasZeroDetent = centerZero && valueRange.start < 0f && valueRange.endInclusive > 0f
     val zeroFraction = if (hasZeroDetent) ((0f - valueRange.start) / rangeSpan).coerceIn(0f, 1f) else 0f
 
@@ -561,11 +573,11 @@ fun StudioSlider(
     val currentRange by rememberUpdatedState(valueRange)
     val currentSteps by rememberUpdatedState(steps)
     val currentHasZeroDetent by rememberUpdatedState(hasZeroDetent)
-    val lastEmittedRef = remember { mutableFloatStateOf(value) }
+    val lastEmittedRef = remember { mutableFloatStateOf(safeValue) }
     val isDraggingRef = remember { mutableStateOf(false) }
-    LaunchedEffect(value) {
+    LaunchedEffect(safeValue) {
         if (!isDraggingRef.value) {
-            lastEmittedRef.floatValue = value
+            lastEmittedRef.floatValue = safeValue
         }
     }
     val insetPx = with(LocalDensity.current) { 13.dp.toPx() }

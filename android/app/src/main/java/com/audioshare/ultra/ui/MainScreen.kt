@@ -87,6 +87,8 @@ import com.audioshare.ultra.service.SnapshotExportResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -163,20 +165,26 @@ private fun detectActiveOutputRoute(context: Context): String {
 
 @Composable
 fun MainScreen(vm: AudioShareViewModel = viewModel()) {
-    val state by vm.uiState.collectAsState()
+    val themeConfig by remember(vm) {
+        vm.uiState
+            .map { it.useMaterialYou to it.m3ColorSeed }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = vm.uiState.value.let { it.useMaterialYou to it.m3ColorSeed }
+    )
     AudioShareStudioTheme(
-        useMaterialYou = state.useMaterialYou,
-        m3ColorSeed = state.m3ColorSeed
+        useMaterialYou = themeConfig.first,
+        m3ColorSeed = themeConfig.second
     ) {
-        MainScreenContent(vm = vm, state = state)
+        MainScreenContent(vm = vm)
     }
 }
 
 @Composable
 private fun MainScreenContent(
-    vm: AudioShareViewModel,
-    state: AudioShareUiState
+    vm: AudioShareViewModel
 ) {
+    val state by vm.uiState.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val tokens = LocalStudioTokens.current
@@ -455,10 +463,9 @@ private fun MainScreenContent(
     }
 
     fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
-        val isLocalLoopbackOrUsb = isUsb == true ||
-            MainActivity.isLoopbackAddress(addr) ||
+        val isLocalLoopback = MainActivity.isLoopbackAddress(addr) ||
             AudioEngineService.isLoopbackHost(addr)
-        if (!isLocalLoopbackOrUsb &&
+        if (!isLocalLoopback &&
             Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
             !MainActivity.hasLocalNetworkPermission(context)
         ) {
@@ -604,25 +611,27 @@ private fun MainScreenContent(
             if (snap.sharePhoneMic) vm.update { it.copy(sharePhoneMic = false) }
             val cleanPin = snap.pinCode.trim()
             HostPinStore.savePin(prefs, snap.hostAddress, cleanPin)
-            val targetUids = resolveSelectedUids(context, snap.partyCapturePackages)
-            val svcIntent = Intent(context, AudioEngineService::class.java).apply {
-                action = AudioEngineService.ACTION_START_PARTY_CAST
-                putExtra("PROJECTION_RESULT_CODE", result.resultCode)
-                putExtra("PROJECTION_DATA", resultData)
-                putExtra("TARGET_HOSTS", if (snap.forwardPartyToPc) snap.hostAddress else "")
-                putExtra("PIN", cleanPin)
-                putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(svcIntent)
-                } else {
-                    context.startService(svcIntent)
+            scope.launch {
+                val targetUids = withContext(Dispatchers.IO) {
+                    resolveSelectedUids(context, snap.partyCapturePackages)
                 }
-                vm.update { it.copy(castPhoneInternalAudio = true) }
-            } catch (err: Exception) {
-                vm.update { it.copy(castPhoneInternalAudio = false) }
-                scope.launch {
+                val svcIntent = Intent(context, AudioEngineService::class.java).apply {
+                    action = AudioEngineService.ACTION_START_PARTY_CAST
+                    putExtra("PROJECTION_RESULT_CODE", result.resultCode)
+                    putExtra("PROJECTION_DATA", resultData)
+                    putExtra("TARGET_HOSTS", if (snap.forwardPartyToPc) snap.hostAddress else "")
+                    putExtra("PIN", cleanPin)
+                    putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(svcIntent)
+                    } else {
+                        context.startService(svcIntent)
+                    }
+                    vm.update { it.copy(castPhoneInternalAudio = true) }
+                } catch (err: Exception) {
+                    vm.update { it.copy(castPhoneInternalAudio = false) }
                     snackbarHostState.showSnackbar(
                         "Unable to start Party Mode: ${err.message ?: err.javaClass.simpleName}"
                     )
@@ -721,10 +730,19 @@ private fun MainScreenContent(
                 pendingLanConnect = Triple(linkedHost, null, linkedPin)
                 localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
             } else {
-                awaitingConnectResult = true
+                awaitingConnectResult = !AudioEngineService.isStreaming
                 connectAttemptId += 1
                 vm.resetTelemetry()
             }
+        }
+    }
+
+    // Safety timeout so awaitingConnectResult cannot remain stuck if a service broadcast is missed
+    LaunchedEffect(awaitingConnectResult, connectAttemptId) {
+        if (!awaitingConnectResult) return@LaunchedEffect
+        delay(10_000)
+        if (!AudioEngineService.isStreaming) {
+            awaitingConnectResult = false
         }
     }
 
@@ -751,6 +769,9 @@ private fun MainScreenContent(
                 hasLocalNetworkPerm = MainActivity.hasLocalNetworkPermission(context)
                 if (hasLocalNetworkPerm) localNetworkPermDenied = false
                 val streamingNow = AudioEngineService.isStreaming
+                if (streamingNow && awaitingConnectResult) {
+                    awaitingConnectResult = false
+                }
                 val partyNow = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
                 val micNow = AudioEngineService.isPhoneMicActive
                 val sleepNow = AudioEngineService.sleepRemainingMinutes
@@ -780,7 +801,8 @@ private fun MainScreenContent(
                     runCatching { AudioEngineService.nativeGetDiscoveredHosts() }.getOrDefault("")
                 }
                 vm.updateDiscoveredHosts(vm.parseDiscoveredCsv(csv))
-                vm.setActiveOutputRoute(detectActiveOutputRoute(context))
+                val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
+                vm.setActiveOutputRoute(route)
                 delay(2000)
             }
         }
@@ -850,7 +872,8 @@ private fun MainScreenContent(
     }
 
     LaunchedEffect(state.btEarbudsDetected) {
-        vm.setActiveOutputRoute(detectActiveOutputRoute(context))
+        val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
+        vm.setActiveOutputRoute(route)
     }
 
     LaunchedEffect(state.activeOutputRoute, state.perRouteProfilesEnabled) {
@@ -923,7 +946,7 @@ private fun MainScreenContent(
             }
         }
     ) { innerPadding ->
-        val topAuraBase by animateColorAsState(
+        val topAuraBaseState = animateColorAsState(
             targetValue = if (isLiveStage && state.selectedTab == 1) tokens.party else tokens.accent,
             animationSpec = tween(durationMillis = 360),
             label = "stageAuraColor"
@@ -934,6 +957,7 @@ private fun MainScreenContent(
                 .background(tokens.phoneBg)
                 .drawBehind {
                     if (size.width <= 0f || size.height <= 0f) return@drawBehind
+                    val topAuraBase = topAuraBaseState.value
                     drawRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
@@ -1809,10 +1833,15 @@ private fun LivePartyQrDialog(
     onDismiss: () -> Unit,
     onCopied: () -> Unit
 ) {
-    val t by telemetryFlow.collectAsState()
-    val partyPort = ((t.partyPacked shr 16) and 0xFFFFL).let {
-        if (it > 0L) it.toInt() else 65530
-    }
+    val partyPort by remember(telemetryFlow) {
+        telemetryFlow
+            .map { t ->
+                ((t.partyPacked shr 16) and 0xFFFFL).let {
+                    if (it > 0L) it.toInt() else 65530
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = 65530)
     PartyQrDialog(
         partyPort = partyPort,
         pinCode = pinCode,

@@ -84,6 +84,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -110,14 +111,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+private const val HALO_BAR_COUNT = 52
+private val HALO_COS = FloatArray(HALO_BAR_COUNT) { i ->
+    cos(((i.toFloat() / HALO_BAR_COUNT) * (2.0 * PI) - (PI / 2.0)).toFloat())
+}
+private val HALO_SIN = FloatArray(HALO_BAR_COUNT) { i ->
+    sin(((i.toFloat() / HALO_BAR_COUNT) * (2.0 * PI) - (PI / 2.0)).toFloat())
+}
 
 internal fun liveCodecModeName(mode: Long): String = when (mode.toInt()) {
     0 -> "LOSSLESS LPC"
@@ -1021,8 +1032,8 @@ private fun HeroAudioHaloCard(
         label = "vuR"
     )
 
-    // Only run the infinite phase animation when actively streaming unmuted audio
-    val haloPhaseState: State<Float> = if (isConnected && !isLocallyMuted) {
+    // Only run the infinite phase animation when actively streaming unmuted, non-DTX audio
+    val haloPhaseState: State<Float> = if (isConnected && !isLocallyMuted && t.dtxSilent == 0L && t.codecMode != 3L) {
         val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
         phaseTransition.animateFloat(
             initialValue = 0f,
@@ -1455,6 +1466,9 @@ private fun HeroHaloCanvas(
     leftProvider: () -> Float,
     rightProvider: () -> Float
 ) {
+    val glowBrush = remember(haloColor) {
+        Brush.radialGradient(colors = listOf(haloColor, Color.Transparent))
+    }
     Canvas(modifier = Modifier.size(160.dp)) {
         if (size.minDimension <= 0f) return@Canvas
         val center = Offset(size.width / 2f, size.height / 2f)
@@ -1473,16 +1487,10 @@ private fun HeroHaloCanvas(
 
         // Ambient glow
         drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    haloColor.copy(alpha = glowAlpha),
-                    Color.Transparent
-                ),
-                center = center,
-                radius = glowRadius
-            ),
+            brush = glowBrush,
             radius = glowRadius,
-            center = center
+            center = center,
+            alpha = glowAlpha
         )
 
         // Subtle outer guide ring
@@ -1494,15 +1502,11 @@ private fun HeroHaloCanvas(
         )
 
         // 52 radial spectrum bars driven by real L/R VU
-        val bars = 52
-        val twoPi = (2.0 * PI).toFloat()
-        val halfPi = (PI / 2.0).toFloat()
         val minBarPx = 2.5.dp.toPx()
         val barStrokePx = 2.2.dp.toPx()
-        for (i in 0 until bars) {
-            val angle = (i.toFloat() / bars) * twoPi - halfPi
-            val cosA = cos(angle)
-            val sinA = sin(angle)
+        for (i in 0 until HALO_BAR_COUNT) {
+            val cosA = HALO_COS[i]
+            val sinA = HALO_SIN[i]
             val channelEnergy = if (cosA < 0f) {
                 (smoothL * 0.8f + smoothEnergy * 0.2f).coerceIn(0.04f, 1f)
             } else {
@@ -1541,6 +1545,9 @@ private fun StereoVuBarRow(
     rawPct: Int
 ) {
     val tokens = LocalStudioTokens.current
+    val barBrush = remember(tokens.accent, tokens.accent2) {
+        Brush.horizontalGradient(listOf(tokens.accent, tokens.accent2))
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1568,7 +1575,7 @@ private fun StereoVuBarRow(
             val fillW = (size.width * levelProvider().coerceIn(0f, 1f)).coerceAtLeast(0f)
             if (fillW > 0.5f) {
                 drawRoundRect(
-                    brush = Brush.horizontalGradient(listOf(tokens.accent, tokens.accent2)),
+                    brush = barBrush,
                     size = Size(fillW, size.height),
                     cornerRadius = radius
                 )
@@ -2219,10 +2226,16 @@ private fun PartyBroadcastCard(
     val t by telemetryFlow.collectAsState()
     var codecDrawerOpen by remember { mutableStateOf(false) }
 
-    val resolvedAppSourceLabel = remember(partyCapturePackages) {
+    val resolvedAppSourceLabel by produceState(
+        initialValue = if (partyCapturePackages.isEmpty()) "All Apps (Full Device Audio)" else "${partyCapturePackages.size} Selected App(s)",
+        partyCapturePackages,
+        context
+    ) {
         if (partyCapturePackages.isEmpty()) {
-            "All Apps (Full Device Audio)"
-        } else {
+            value = "All Apps (Full Device Audio)"
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
             val pm = context.packageManager
             val names = partyCapturePackages.sorted().map { pkg ->
                 runCatching {
