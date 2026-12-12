@@ -1432,57 +1432,24 @@ impl ClientPreviewSink {
             let on_err = move |_err| {
                 err_flag.store(true, Ordering::Release);
             };
+            macro_rules! build_out {
+                ($ty:ty, $method:ident) => {{
+                    let mut pull = make_pull();
+                    dev.build_output_stream(
+                        cfg,
+                        move |out: &mut [$ty], _: &cpal::OutputCallbackInfo| pull.$method(out),
+                        on_err,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+                }};
+            }
             match sample_format {
-                cpal::SampleFormat::I16 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [i16], _: &cpal::OutputCallbackInfo| pull.fill_i16(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::U16 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [u16], _: &cpal::OutputCallbackInfo| pull.fill_u16(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::I32 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [i32], _: &cpal::OutputCallbackInfo| pull.fill_i32(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::F64 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [f64], _: &cpal::OutputCallbackInfo| pull.fill_f64(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::F32 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| pull.fill_f32(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
+                cpal::SampleFormat::I16 => build_out!(i16, fill_i16),
+                cpal::SampleFormat::U16 => build_out!(u16, fill_u16),
+                cpal::SampleFormat::I32 => build_out!(i32, fill_i32),
+                cpal::SampleFormat::F64 => build_out!(f64, fill_f64),
+                cpal::SampleFormat::F32 => build_out!(f32, fill_f32),
                 other => Err(format!(
                     "Unsupported output sample format {other:?}; \
                      supported formats are I16, U16, I32, F32 and F64"
@@ -3254,6 +3221,19 @@ impl HostEngine {
     /// True when every unmuted client is on a USB-tethered subnet. Wired USB
     /// links have ample headroom, so Smart Auto Tier 0 does not need to keep an
     /// Opus encoder warm for a possible loss spike on those sessions.
+    fn sync_targets_and_telemetry(
+        map: &HashMap<SocketAddr, ConnectedClient>,
+        telemetry: &HostTelemetry,
+        cached_targets: &mut Vec<SocketAddr>,
+        cached_all_usb: &mut bool,
+    ) {
+        Self::refresh_client_delay_telemetry(map, telemetry);
+        Self::refresh_gaming_lock_telemetry(map, telemetry);
+        cached_targets.clear();
+        cached_targets.extend(map.values().filter(|c| !c.muted).map(|c| c.addr));
+        *cached_all_usb = Self::all_active_targets_are_usb(map);
+    }
+
     fn all_active_targets_are_usb(map: &HashMap<SocketAddr, ConnectedClient>) -> bool {
         let mut any = false;
         for client in map.values() {
@@ -3781,260 +3761,76 @@ impl HostEngine {
 
             // One heap allocation per stream, moved into the callback closure: no
             // 32 KB of stack scratch is laid down on every audio callback.
+            macro_rules! build_cap {
+                ($ty:ty, |$s:ident| $conv:expr) => {
+                    build_cap!(@inner $ty, |src, tmp| {
+                        for (d, &$s) in tmp[..src.len()].iter_mut().zip(src) {
+                            *d = $conv;
+                        }
+                        &tmp[..src.len()]
+                    })
+                };
+                (@inner $ty:ty, |$src:ident, $tmp:ident| $prep:expr) => {{
+                    let heartbeat = Arc::clone(&heartbeat_ms);
+                    let ring_buf = Arc::clone(&ring);
+                    let err_flag = Arc::clone(&stream_error);
+                    let wakeup = Arc::clone(&wakeup);
+                    let mut scratch = LoopbackCaptureScratch::new();
+                    device.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[$ty], _: &cpal::InputCallbackInfo| {
+                            heartbeat.store(
+                                start_epoch.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            let ch = channels.max(1);
+                            let in_frames = data.len() / ch;
+                            let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
+                            let mut frame_offset = 0usize;
+                            while frame_offset < in_frames {
+                                let chunk_frames =
+                                    (in_frames - frame_offset).min(max_chunk_frames);
+                                let $src = &data
+                                    [frame_offset * ch..(frame_offset + chunk_frames) * ch];
+                                let $tmp = &mut scratch.f32_tmp[..];
+                                let f32_src: &[f32] = $prep;
+                                downmix_to_stereo(
+                                    f32_src,
+                                    ch,
+                                    &mut scratch.stereo_buf[..chunk_frames * 2],
+                                );
+                                if src_rate == SAMPLE_RATE {
+                                    ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
+                                } else {
+                                    let out_frames = host_resampler.process(
+                                        &scratch.stereo_buf[..chunk_frames * 2],
+                                        &mut scratch.resampled[..],
+                                    );
+                                    ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
+                                }
+                                frame_offset += chunk_frames;
+                            }
+                            if in_frames > 0 {
+                                wakeup.notify();
+                            }
+                        },
+                        move |_| {
+                            err_flag.store(true, Ordering::Release);
+                        },
+                        None,
+                    )
+                }};
+            }
             match sample_format {
-            cpal::SampleFormat::I16 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = (s as f32) * (1.0 / 32768.0);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = ((s as f32) - 32768.0) * (1.0 / 32768.0);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::I32 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = i32_capture_to_f32(s);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::F64 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[f64], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = s as f32;
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::F32 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            downmix_to_stereo(
-                                src_slice,
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            _ => {
-                // Validated above; cpal's enum is non-exhaustive.
-                unreachable!("unsupported loopback capture sample format");
-            }
+                cpal::SampleFormat::I16 => build_cap!(i16, |s| (s as f32) * (1.0 / 32768.0)),
+                cpal::SampleFormat::U16 => build_cap!(u16, |s| ((s as f32) - 32768.0) * (1.0 / 32768.0)),
+                cpal::SampleFormat::I32 => build_cap!(i32, |s| i32_capture_to_f32(s)),
+                cpal::SampleFormat::F64 => build_cap!(f64, |s| s as f32),
+                cpal::SampleFormat::F32 => build_cap!(@inner f32, |src, _tmp| src),
+                _ => {
+                    // Validated above; cpal's enum is non-exhaustive.
+                    unreachable!("unsupported loopback capture sample format");
+                }
             }
         };
 
@@ -4126,6 +3922,18 @@ impl HostEngine {
                     }
                 });
         }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let spawn_loopback = || {
+            Self::spawn_loopback_capture(
+                Arc::clone(&ring),
+                Arc::clone(&capture_wakeup),
+                Arc::clone(&capture_heartbeat_ms),
+                Arc::clone(&capture_stream_error),
+                Arc::clone(&running),
+                start_instant,
+            )
+            .ok()
+        };
         #[cfg(target_os = "windows")]
         let mut bound_output_generation = output_generation.load(Ordering::Acquire);
         #[cfg(target_os = "windows")]
@@ -4154,27 +3962,11 @@ impl HostEngine {
                             "App isolation (PID {bound_target_pid}) failed: {err} — fell back to Full System Audio"
                         )));
                         bound_target_pid = 0;
-                        Self::spawn_loopback_capture(
-                            Arc::clone(&ring),
-                            Arc::clone(&capture_wakeup),
-                            Arc::clone(&capture_heartbeat_ms),
-                            Arc::clone(&capture_stream_error),
-                            Arc::clone(&running),
-                            start_instant,
-                        )
-                        .ok()
+                        spawn_loopback()
                     }
                 }
             } else {
-                Self::spawn_loopback_capture(
-                    Arc::clone(&ring),
-                    Arc::clone(&capture_wakeup),
-                    Arc::clone(&capture_heartbeat_ms),
-                    Arc::clone(&capture_stream_error),
-                    Arc::clone(&running),
-                    start_instant,
-                )
-                .ok()
+                spawn_loopback()
             }
         } else {
             None
@@ -4184,15 +3976,7 @@ impl HostEngine {
 
         #[cfg(target_os = "linux")]
         let mut active_stream = if !config.use_test_tone {
-            Self::spawn_loopback_capture(
-                Arc::clone(&ring),
-                Arc::clone(&capture_wakeup),
-                Arc::clone(&capture_heartbeat_ms),
-                Arc::clone(&capture_stream_error),
-                Arc::clone(&running),
-                start_instant,
-            )
-            .ok()
+            spawn_loopback()
         } else {
             None
         };
@@ -4372,15 +4156,7 @@ impl HostEngine {
 
             #[cfg(target_os = "linux")]
             if !use_test_tone && active_stream.is_none() {
-                active_stream = Self::spawn_loopback_capture(
-                    Arc::clone(&ring),
-                    Arc::clone(&capture_wakeup),
-                    Arc::clone(&capture_heartbeat_ms),
-                    Arc::clone(&capture_stream_error),
-                    Arc::clone(&running),
-                    start_instant,
-                )
-                .ok();
+                active_stream = spawn_loopback();
             } else if use_test_tone {
                 // Keep the capture thread alive (avoiding dual-producer SPSC
                 // UB on toggle) and silently drain incoming samples.
@@ -4449,27 +4225,11 @@ impl HostEngine {
                                     "App isolation (PID {target_pid}) failed: {err} — fell back to Full System Audio"
                                 )));
                                 effective_pid = 0;
-                                Self::spawn_loopback_capture(
-                                    Arc::clone(&ring),
-                                    Arc::clone(&capture_wakeup),
-                                    Arc::clone(&capture_heartbeat_ms),
-                                    Arc::clone(&capture_stream_error),
-                                    Arc::clone(&running),
-                                    start_instant,
-                                )
-                                .ok()
+                                spawn_loopback()
                             }
                         }
                     } else {
-                        Self::spawn_loopback_capture(
-                            Arc::clone(&ring),
-                            Arc::clone(&capture_wakeup),
-                            Arc::clone(&capture_heartbeat_ms),
-                            Arc::clone(&capture_stream_error),
-                            Arc::clone(&running),
-                            start_instant,
-                        )
-                        .ok()
+                        spawn_loopback()
                     };
                     if active_stream.is_some() {
                         bound_output_name = latest_name;
@@ -4601,15 +4361,7 @@ impl HostEngine {
                     telemetry
                         .active_clients_count
                         .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                    Self::refresh_client_delay_telemetry(&map, &telemetry);
-                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                    cached_targets.clear();
-                    for c in map.values() {
-                        if !c.muted {
-                            cached_targets.push(c.addr);
-                        }
-                    }
-                    cached_all_usb = Self::all_active_targets_are_usb(&map);
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -4785,16 +4537,7 @@ impl HostEngine {
                         // the governor.
                         let now_fb = Instant::now();
                         let raw_worst = worst_active_client_loss_permille(map.values(), now_fb);
-                        Self::refresh_client_delay_telemetry(&map, &telemetry);
-                        Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-
-                        cached_targets.clear();
-                        for c in map.values() {
-                            if !c.muted {
-                                cached_targets.push(c.addr);
-                            }
-                        }
-                        cached_all_usb = Self::all_active_targets_are_usb(&map);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -4899,15 +4642,7 @@ impl HostEngine {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        Self::refresh_client_delay_telemetry(&map, &telemetry);
-                        Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                        cached_targets.clear();
-                        for c in map.values() {
-                            if !c.muted {
-                                cached_targets.push(c.addr);
-                            }
-                        }
-                        cached_all_usb = Self::all_active_targets_are_usb(&map);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
@@ -4955,15 +4690,7 @@ impl HostEngine {
                             ),
                         );
                     }
-                    Self::refresh_client_delay_telemetry(&map, &telemetry);
-                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                    cached_targets.clear();
-                    for c in map.values() {
-                        if !c.muted {
-                            cached_targets.push(c.addr);
-                        }
-                    }
-                    cached_all_usb = Self::all_active_targets_are_usb(&map);
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                     let now_sweep = Instant::now();
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so

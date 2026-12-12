@@ -114,13 +114,7 @@ fn resolve_non_virtual_fallback_sink() -> (Option<String>, Option<String>) {
                 None
             }
         });
-    let short_sinks = crate::discovery_and_os::pactl_command()
-        .args(["list", "short", "sinks"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let short_sinks = crate::discovery_and_os::pactl_stdout(&["list", "short", "sinks"]).unwrap_or_default();
     let fallback = select_non_virtual_fallback_sink(default_sink.as_deref(), &short_sinks);
     (default_sink, fallback)
 }
@@ -135,14 +129,7 @@ use crate::discovery_and_os::silent_command;
 pub(crate) mod windows_endpoint_switch {
     use core::ffi::c_void;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
+    use crate::discovery_and_os::WindowsGuid as Guid;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1050,33 +1037,11 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
             .unwrap_or_else(|e| e.into_inner());
         // Ensure the sink that the host captures exists. Do not make it the
         // default output, so only explicitly routed apps are streamed.
-        let sink_exists = crate::discovery_and_os::pactl_command()
-            .args(["list", "short", "sinks"])
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|line| line.split_whitespace().nth(1) == Some("AudioShare_Ultra"))
-            })
-            .unwrap_or(false);
-        if !sink_exists {
-            if let Ok(output) = crate::discovery_and_os::pactl_command()
-                .args([
-                    "load-module",
-                    "module-null-sink",
-                    "sink_name=AudioShare_Ultra",
-                    "sink_properties=device.description=AudioShare_Wireless_Speaker",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !id.is_empty() {
-                        *CREATED_APP_ROUTING_SINK_MODULE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(id);
-                    }
-                }
+        if !crate::discovery_and_os::pactl_sink_exists("AudioShare_Ultra") {
+            if let Some(id) = crate::discovery_and_os::load_audioshare_null_sink_module() {
+                *CREATED_APP_ROUTING_SINK_MODULE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(id);
             }
         }
 

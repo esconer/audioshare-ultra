@@ -220,64 +220,55 @@ fn extract_preset_arg(args: &[String]) -> Result<StreamPreset, String> {
 
 /// Strictly validate `host` CLI arguments so misspelled flags (e.g. `--pni 4829`)
 /// never silently downgrade a session to unencrypted.
-fn validate_host_args(args: &[String]) -> Result<(), String> {
+fn validate_session_args(
+    args: &[String],
+    pin_err: &str,
+    allowed_flags: &[&str],
+    allow_one_positional: bool,
+) -> Result<(), String> {
     if has_missing_pin_value(args) {
-        return Err(
-            "`--pin` requires a non-empty PIN value (refusing to start unencrypted).".into(),
-        );
+        return Err(pin_err.into());
     }
     extract_preset_arg(args)?;
-    let mut i = 0;
+    let (mut i, mut positional_count) = (0usize, 0usize);
     while i < args.len() {
         let a = args[i].as_str();
-        match a {
-            "--test-tone" | "--usb" | "--vbr" | "--virtual-speaker" | "--latency-debug"
-            | "--debug" => {}
-            "--pin" | "--preset" => {
-                i += 1;
+        if allowed_flags.contains(&a) || a.starts_with("--pin=") || a.starts_with("--preset=") {
+        } else if a == "--pin" || a == "--preset" {
+            i += 1;
+        } else if allow_one_positional && !a.starts_with('-') {
+            positional_count += 1;
+            if positional_count > 1 {
+                return Err(format!("Unexpected extra client argument: '{}'", a));
             }
-            _ if a.starts_with("--pin=") || a.starts_with("--preset=") => {}
-            other => {
-                return Err(format!("Unknown or unexpected host argument: '{}'", other));
-            }
+        } else if allow_one_positional {
+            return Err(format!("Unknown client flag: '{}'", a));
+        } else {
+            return Err(format!("Unknown or unexpected host argument: '{}'", a));
         }
         i += 1;
     }
     Ok(())
 }
 
+fn validate_host_args(args: &[String]) -> Result<(), String> {
+    validate_session_args(
+        args,
+        "`--pin` requires a non-empty PIN value (refusing to start unencrypted).",
+        &["--test-tone", "--usb", "--vbr", "--virtual-speaker", "--latency-debug", "--debug"],
+        false,
+    )
+}
+
 /// Strictly validate `client` CLI arguments so misspelled flags or stray
 /// positional tokens never silently downgrade a session to unencrypted.
 fn validate_client_args(args: &[String]) -> Result<(), String> {
-    if has_missing_pin_value(args) {
-        return Err(
-            "`--pin` requires a non-empty PIN value (refusing to connect unencrypted).".into(),
-        );
-    }
-    extract_preset_arg(args)?;
-    let mut positional_count = 0usize;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--latency-debug" | "--debug" => {}
-            "--pin" | "--preset" => {
-                i += 1;
-            }
-            _ if a.starts_with("--pin=") || a.starts_with("--preset=") => {}
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown client flag: '{}'", other));
-            }
-            other => {
-                positional_count += 1;
-                if positional_count > 1 {
-                    return Err(format!("Unexpected extra client argument: '{}'", other));
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(())
+    validate_session_args(
+        args,
+        "`--pin` requires a non-empty PIN value (refusing to connect unencrypted).",
+        &["--latency-debug", "--debug"],
+        true,
+    )
 }
 
 fn has_help_flag(args: &[String]) -> bool {

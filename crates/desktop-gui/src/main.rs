@@ -3057,12 +3057,7 @@ impl AudioShareApp {
             } else if self.enable_virtual_speaker {
                 (
                     "PC Muted",
-                    egui::Color32::from_rgba_unmultiplied(
-                        p.sig_cyan.r(),
-                        p.sig_cyan.g(),
-                        p.sig_cyan.b(),
-                        32,
-                    ),
+                    uw::with_alpha(p.sig_cyan, 32),
                     p.sig_cyan,
                     p.sig_cyan,
                     "Virtual Speaker active — PC speakers muted while receivers are connected (Ctrl+M)",
@@ -3098,12 +3093,7 @@ impl AudioShareApp {
                         .monospace()
                         .color(p.sig_cyan),
                 )
-                .fill(egui::Color32::from_rgba_unmultiplied(
-                    p.sig_cyan.r(),
-                    p.sig_cyan.g(),
-                    p.sig_cyan.b(),
-                    28,
-                ))
+                .fill(uw::with_alpha(p.sig_cyan, 28))
                 .stroke(egui::Stroke::new(1.0, p.sig_cyan))
                 .corner_radius(egui::CornerRadius::same(4));
                 if ui
@@ -3177,37 +3167,7 @@ impl AudioShareApp {
 
                 ui.add_enabled_ui(!self.phone_mic_task_in_flight, |ui| {
                     let spk_lbl = if narrow { "→ Spk" } else { "Phone → Spk" };
-                    let spk_btn = egui::Button::new(
-                        egui::RichText::new(spk_lbl)
-                            .size(10.5)
-                            .strong()
-                            .color(if spk_active {
-                                p.sig_violet
-                            } else {
-                                p.muted_text
-                            }),
-                    )
-                    .fill(if spk_active {
-                        egui::Color32::from_rgba_unmultiplied(
-                            p.sig_violet.r(),
-                            p.sig_violet.g(),
-                            p.sig_violet.b(),
-                            36,
-                        )
-                    } else {
-                        p.ctrl_fill
-                    })
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        if spk_active {
-                            p.sig_violet
-                        } else {
-                            p.seam_strong
-                        },
-                    ))
-                    .corner_radius(egui::CornerRadius::same(4));
-                    if ui
-                        .add(spk_btn)
+                    if uw::toggle_pill(ui, spk_lbl, spk_active, p.sig_violet, &p)
                         .on_hover_text("Play inbound phone audio on PC speakers (UDP 65532)")
                         .clicked()
                     {
@@ -3215,37 +3175,7 @@ impl AudioShareApp {
                     }
 
                     let mic_lbl = if narrow { "Mic" } else { "Phone Mic" };
-                    let mic_btn = egui::Button::new(
-                        egui::RichText::new(mic_lbl)
-                            .size(10.5)
-                            .strong()
-                            .color(if mic_active {
-                                p.sig_violet
-                            } else {
-                                p.muted_text
-                            }),
-                    )
-                    .fill(if mic_active {
-                        egui::Color32::from_rgba_unmultiplied(
-                            p.sig_violet.r(),
-                            p.sig_violet.g(),
-                            p.sig_violet.b(),
-                            36,
-                        )
-                    } else {
-                        p.ctrl_fill
-                    })
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        if mic_active {
-                            p.sig_violet
-                        } else {
-                            p.seam_strong
-                        },
-                    ))
-                    .corner_radius(egui::CornerRadius::same(4));
-                    if ui
-                        .add(mic_btn)
+                    if uw::toggle_pill(ui, mic_lbl, mic_active, p.sig_violet, &p)
                         .on_hover_text("Route phone microphone into PC Virtual Mic for calls (UDP 65532)")
                         .clicked()
                     {
@@ -3751,13 +3681,7 @@ impl AudioShareApp {
         // Loopback Feedback Guard (Broadcast All System Audio + Phone -> Speakers)
         if self.loopback_risk_now() {
             ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(p.warn_bg)
-                .stroke(egui::Stroke::new(1.0, p.sig_amber))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+            uw::warn_banner(ui, &p, |ui| {
                         ui.label(
                             egui::RichText::new(
                                 "Loopback Feedback Risk: Broadcasting All System Audio while Phone → Speakers is active can create an echo loop.",
@@ -3776,8 +3700,7 @@ impl AudioShareApp {
                             let ctx = ui.ctx().clone();
                             self.dispatch_phone_mic_stop(&ctx);
                         }
-                    });
-                });
+            });
         }
 
         // Hardware / Bluetooth delay banner (reads host telemetry so Wi-Fi FIFO
@@ -3827,12 +3750,7 @@ impl AudioShareApp {
                     uw::status_pill(
                         ui,
                         "USB Cable Ready (ADB) — zero-jitter USB link detected",
-                        egui::Color32::from_rgba_unmultiplied(
-                            p.sig_cyan.r(),
-                            p.sig_cyan.g(),
-                            p.sig_cyan.b(),
-                            30,
-                        ),
+                        uw::with_alpha(p.sig_cyan, 30),
                         p.sig_cyan,
                     );
                 }
@@ -3843,13 +3761,7 @@ impl AudioShareApp {
             && should_show_ap_isolation_hint(self.broadcast_zero_peers_since, Instant::now())
         {
             ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(p.warn_bg)
-                .stroke(egui::Stroke::new(1.0, p.sig_amber))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+            uw::warn_banner(ui, &p, |ui| {
                         ui.label(
                             egui::RichText::new(
                                 "No receivers connected after 6s — router AP Isolation or Firewall may be blocking UDP 65530-65532.",
@@ -3876,8 +3788,7 @@ impl AudioShareApp {
                                 "USB ADB ready: connect phone via USB with USB Debugging enabled (or tap USB in the phone app).",
                             );
                         }
-                    });
-                });
+            });
         }
 
         if let Some(hw_banner) = format_host_hardware_delay_banner(
@@ -4488,12 +4399,7 @@ impl AudioShareApp {
                                     egui::Color32::from_rgb(239, 68, 68)
                                 };
                                 let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
-                                let badge_bg = egui::Color32::from_rgba_unmultiplied(
-                                    p.sig_cyan.r(),
-                                    p.sig_cyan.g(),
-                                    p.sig_cyan.b(),
-                                    30,
-                                );
+                                let badge_bg = uw::with_alpha(p.sig_cyan, 30);
                                 let m_lbl = if c.muted { "M · MUTED" } else { "M" };
                                 let tight_strip = ui.available_width() < 360.0;
 
@@ -4989,12 +4895,7 @@ impl AudioShareApp {
                         uw::status_pill(
                             ui,
                             badge,
-                            egui::Color32::from_rgba_unmultiplied(
-                                p.sig_cyan.r(),
-                                p.sig_cyan.g(),
-                                p.sig_cyan.b(),
-                                30,
-                            ),
+                            uw::with_alpha(p.sig_cyan, 30),
                             p.sig_cyan,
                         );
                         if host.encrypted {
@@ -5397,13 +5298,7 @@ impl AudioShareApp {
 
         // Stacked non-mutually-exclusive warnings
         if self.loopback_risk_now() {
-            egui::Frame::new()
-                .fill(p.warn_bg)
-                .stroke(egui::Stroke::new(1.0, p.sig_amber))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+            uw::warn_banner(ui, &p, |ui| {
                         ui.label(
                             egui::RichText::new(
                                 "Loopback Feedback Risk: Broadcast (All System Audio) + Phone → Speakers are both active.",
@@ -5421,8 +5316,7 @@ impl AudioShareApp {
                         {
                             self.dispatch_phone_mic_stop(&ctx);
                         }
-                    });
-                });
+            });
             ui.add_space(6.0);
         }
 
@@ -5463,13 +5357,7 @@ impl AudioShareApp {
             self.phone_mic_receiver.is_some(),
             &self.phone_rx_status,
         ) {
-            egui::Frame::new()
-                .fill(p.warn_bg)
-                .stroke(egui::Stroke::new(1.0, p.sig_amber))
-                .corner_radius(egui::CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+            uw::warn_banner(ui, &p, |ui| {
                         ui.label(
                             egui::RichText::new(
                                 "VB-Cable not detected for Virtual Mic — you can still play phone audio on PC speakers.",
@@ -5486,8 +5374,7 @@ impl AudioShareApp {
                         {
                             self.toggle_phone_rx_mode(PhoneRxRoutingMode::PlayOnPcSpeakers, &ctx);
                         }
-                    });
-                });
+            });
             ui.add_space(6.0);
         }
 

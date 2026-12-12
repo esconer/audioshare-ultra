@@ -22,7 +22,6 @@ pub struct Palette {
     pub card_stroke: egui::Color32,   // seam
     pub seam_strong: egui::Color32,
     pub inner_fill: egui::Color32,    // recessed well / ctrl
-    pub inner_stroke: egui::Color32,
     pub ctrl_fill: egui::Color32,
     pub ctrl_hover: egui::Color32,
 
@@ -47,7 +46,6 @@ pub struct Palette {
 
     // Semantic aliases
     pub accent: egui::Color32,
-    pub accent_border: egui::Color32,
     pub ok_bg: egui::Color32,
     pub ok_fg: egui::Color32,
     pub warn_bg: egui::Color32,
@@ -66,7 +64,6 @@ impl Palette {
                 card_stroke: egui::Color32::from_rgb(0x22, 0x26, 0x2E),
                 seam_strong: egui::Color32::from_rgb(0x32, 0x38, 0x44),
                 inner_fill: egui::Color32::from_rgb(0x07, 0x08, 0x0A),
-                inner_stroke: egui::Color32::from_rgb(0x22, 0x26, 0x2E),
                 ctrl_fill: egui::Color32::from_rgb(0x19, 0x1D, 0x24),
                 ctrl_hover: egui::Color32::from_rgb(0x21, 0x27, 0x30),
 
@@ -87,7 +84,6 @@ impl Palette {
                 fader_cap_line: egui::Color32::from_rgb(0x0C, 0x0E, 0x11),
 
                 accent: egui::Color32::from_rgb(0x29, 0xB6, 0xF6),
-                accent_border: egui::Color32::from_rgba_unmultiplied(0x29, 0xB6, 0xF6, 122),
                 ok_bg: egui::Color32::from_rgba_unmultiplied(0x16, 0xC7, 0x84, 34),
                 ok_fg: egui::Color32::from_rgb(0x16, 0xC7, 0x84),
                 warn_bg: egui::Color32::from_rgba_unmultiplied(0xF5, 0xA6, 0x23, 36),
@@ -103,7 +99,6 @@ impl Palette {
                 card_stroke: egui::Color32::from_rgb(0xCF, 0xCB, 0xC2),
                 seam_strong: egui::Color32::from_rgb(0xB5, 0xB0, 0xA5),
                 inner_fill: egui::Color32::from_rgb(0xE5, 0xE2, 0xDA),
-                inner_stroke: egui::Color32::from_rgb(0xCF, 0xCB, 0xC2),
                 ctrl_fill: egui::Color32::from_rgb(0xE5, 0xE2, 0xDA),
                 ctrl_hover: egui::Color32::from_rgb(0xDA, 0xD6, 0xCC),
 
@@ -125,7 +120,6 @@ impl Palette {
                 fader_cap_line: egui::Color32::from_rgb(0xF5, 0xF4, 0xF0),
 
                 accent: egui::Color32::from_rgb(0x02, 0x84, 0xC7),
-                accent_border: egui::Color32::from_rgba_unmultiplied(0x02, 0x84, 0xC7, 115),
                 ok_bg: egui::Color32::from_rgba_unmultiplied(0x0E, 0x9F, 0x6E, 30),
                 ok_fg: egui::Color32::from_rgb(0x0E, 0x9F, 0x6E),
                 warn_bg: egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x06, 34),
@@ -134,6 +128,51 @@ impl Palette {
             }
         }
     }
+}
+
+#[inline]
+pub fn with_alpha(c: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+pub fn warn_banner(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.warn_bg)
+        .stroke(egui::Stroke::new(1.0, p.sig_amber))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(add_contents);
+        });
+}
+
+pub fn toggle_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    accent: egui::Color32,
+    p: &Palette,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .size(10.5)
+            .strong()
+            .color(if active { accent } else { p.muted_text }),
+    )
+    .fill(if active { with_alpha(accent, 36) } else { p.ctrl_fill })
+    .stroke(egui::Stroke::new(1.0, if active { accent } else { p.seam_strong }))
+    .corner_radius(egui::CornerRadius::same(4));
+    ui.add(btn)
+}
+
+fn draw_hardware_well(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    painter.rect_filled(rect, egui::CornerRadius::same(4), p.meter_well);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, p.card_stroke),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub fn apply_studio_theme(ctx: &egui::Context, dark_mode: bool) {
@@ -540,12 +579,7 @@ pub fn hero_stage_card<R>(
         .stroke(egui::Stroke::new(
             1.0_f32,
             if is_live {
-                egui::Color32::from_rgba_unmultiplied(
-                    p.sig_emerald.r(),
-                    p.sig_emerald.g(),
-                    p.sig_emerald.b(),
-                    135,
-                )
+                with_alpha(p.sig_emerald, 135)
             } else {
                 p.card_stroke
             },
@@ -779,7 +813,7 @@ pub fn pill_choice_colored(
     let accent = signal_accent.unwrap_or(p.sig_cyan);
     let (fill, stroke, text_col) = if selected {
         (
-            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+            with_alpha(accent, 36),
             egui::Stroke::new(1.0_f32, accent),
             accent,
         )
@@ -1298,12 +1332,7 @@ pub fn studio_fader_row(
                 let is_boosted = value.abs() >= 0.05;
                 let (bg, fg) = if is_boosted {
                     (
-                        egui::Color32::from_rgba_unmultiplied(
-                            p.sig_cyan.r(),
-                            p.sig_cyan.g(),
-                            p.sig_cyan.b(),
-                            36,
-                        ),
+                        with_alpha(p.sig_cyan, 36),
                         p.sig_cyan,
                     )
                 } else {
@@ -1590,13 +1619,7 @@ pub fn draw_parametric_eq(
     }
 
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), p.meter_well);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, p.card_stroke),
-        egui::StrokeKind::Inside,
-    );
+    draw_hardware_well(painter, rect, &p);
 
     // Horizontal dB Grid (+12, +6, 0, -6, -12) — static labels, zero per-frame format!
     for (db, lbl) in [(12, "+12"), (6, "+6"), (0, "0"), (-6, "-6"), (-12, "-12")] {
@@ -1815,13 +1838,7 @@ pub fn draw_speaker_role_diagram(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), p.meter_well);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, p.card_stroke),
-        egui::StrokeKind::Inside,
-    );
+    draw_hardware_well(painter, rect, &p);
 
     // Concentric acoustic rings
     for scale in [1.0_f32, 0.55] {

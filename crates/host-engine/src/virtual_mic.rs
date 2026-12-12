@@ -1021,12 +1021,8 @@ fn pactl_short_output_contains_name(short_output: &str, expected_name: &str) -> 
 
 #[cfg(target_os = "linux")]
 fn pactl_entity_exists(kind: &str, name: &str) -> bool {
-    crate::discovery_and_os::pactl_command()
-        .args(["list", "short", kind])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| pactl_short_output_contains_name(&String::from_utf8_lossy(&o.stdout), name))
+    crate::discovery_and_os::pactl_stdout(&["list", "short", kind])
+        .map(|s| pactl_short_output_contains_name(&s, name))
         .unwrap_or(false)
 }
 
@@ -1183,39 +1179,17 @@ impl PhoneMicReceiver {
         #[cfg(target_os = "linux")]
         let (pactl_mic_module_id, pactl_mic_source_module_id, prev_default_source) =
             if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-                let prev_src = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-source")
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                            if !s.is_empty() && s != "AudioShare_Phone_Mic" {
-                                Some(s)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    });
+                use crate::discovery_and_os::{pactl_run, pactl_stdout, pactl_stdout_trimmed};
+                let prev_src = pactl_stdout_trimmed(&["get-default-source"])
+                    .filter(|s| s != "AudioShare_Phone_Mic");
 
                 // 0. Clean up any orphaned AudioShare_Phone_Mic modules left
                 //    behind by an unclean shutdown (`SIGKILL` / crash) so
                 //    startup is idempotent and never creates duplicate `.2` nodes.
-                if let Ok(mods_out) = crate::discovery_and_os::pactl_command()
-                    .args(["list", "short", "modules"])
-                    .output()
-                {
-                    if mods_out.status.success() {
-                        let (stale_remaps, stale_sinks) = find_stale_phone_mic_module_ids(
-                            &String::from_utf8_lossy(&mods_out.stdout),
-                        );
-                        for id in stale_remaps.iter().chain(stale_sinks.iter()) {
-                            let _ = crate::discovery_and_os::pactl_command()
-                                .args(["unload-module", id])
-                                .output();
-                        }
+                if let Some(mods_out) = pactl_stdout(&["list", "short", "modules"]) {
+                    let (stale_remaps, stale_sinks) = find_stale_phone_mic_module_ids(&mods_out);
+                    for id in stale_remaps.iter().chain(stale_sinks.iter()) {
+                        pactl_run(&["unload-module", id]);
                     }
                 }
 
@@ -1225,66 +1199,35 @@ impl PhoneMicReceiver {
                     if pactl_entity_exists("sinks", "AudioShare_Phone_Mic_Sink") {
                         (true, None)
                     } else {
-                        let id = crate::discovery_and_os::pactl_command()
-                            .args([
-                                "load-module",
-                                "module-null-sink",
-                                "sink_name=AudioShare_Phone_Mic_Sink",
-                                "sink_properties=device.description=AudioShare_Phone_Sink",
-                            ])
-                            .output()
-                            .ok()
-                            .and_then(|o| {
-                                if o.status.success() {
-                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                                    (!s.is_empty()).then_some(s)
-                                } else {
-                                    None
-                                }
-                            });
+                        let id = pactl_stdout_trimmed(&[
+                            "load-module",
+                            "module-null-sink",
+                            "sink_name=AudioShare_Phone_Mic_Sink",
+                            "sink_properties=device.description=AudioShare_Phone_Sink",
+                        ]);
                         (id.is_some(), id)
                     };
 
                 // 2. Create (or reuse) a true non-monitor Virtual Microphone (`module-remap-source`)
                 //    so Zoom, Discord, Google Meet, Teams & Chrome show it as a real Microphone Input!
-                let (remap_ready, remap_id) = if sink_ready {
-                    if pactl_entity_exists("sources", "AudioShare_Phone_Mic") {
-                        (true, None)
-                    } else {
-                        let id = crate::discovery_and_os::pactl_command()
-                            .args([
-                                "load-module",
-                                "module-remap-source",
-                                "master=AudioShare_Phone_Mic_Sink.monitor",
-                                "source_name=AudioShare_Phone_Mic",
-                                "source_properties=device.description=AudioShare_Phone_Microphone",
-                            ])
-                            .output()
-                            .ok()
-                            .and_then(|o| {
-                                if o.status.success() {
-                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                                    (!s.is_empty()).then_some(s)
-                                } else {
-                                    None
-                                }
-                            });
-                        (id.is_some(), id)
-                    }
-                } else {
+                let (remap_ready, remap_id) = if !sink_ready {
                     (false, None)
+                } else if pactl_entity_exists("sources", "AudioShare_Phone_Mic") {
+                    (true, None)
+                } else {
+                    let id = pactl_stdout_trimmed(&[
+                        "load-module",
+                        "module-remap-source",
+                        "master=AudioShare_Phone_Mic_Sink.monitor",
+                        "source_name=AudioShare_Phone_Mic",
+                        "source_properties=device.description=AudioShare_Phone_Microphone",
+                    ]);
+                    (id.is_some(), id)
                 };
 
                 if !sink_ready || !remap_ready {
-                    if let Some(id) = remap_id.as_deref() {
-                        let _ = crate::discovery_and_os::pactl_command()
-                            .args(["unload-module", id])
-                            .output();
-                    }
-                    if let Some(id) = sink_id.as_deref() {
-                        let _ = crate::discovery_and_os::pactl_command()
-                            .args(["unload-module", id])
-                            .output();
+                    for id in remap_id.as_deref().into_iter().chain(sink_id.as_deref()) {
+                        pactl_run(&["unload-module", id]);
                     }
                     return Err(
                         "Failed to create Linux Virtual Microphone via pactl (ensure PulseAudio or PipeWire-Pulse is running, or switch to 'Play on PC Speakers')."

@@ -1543,6 +1543,13 @@ struct HostTxState {
 }
 
 impl HostTxState {
+    fn push_adpcm_fec(&mut self, pcm: &[i16; SUBFRAME_STEREO_SAMPLES]) -> [u8; ADPCM_FEC_BYTES] {
+        self.fec_hist.copy_within(0..3, 1);
+        encode_fec_subframe(pcm, &mut self.fec_hist[0]);
+        self.fec_hist_len = (self.fec_hist_len + 1).min(self.fec_hist.len());
+        self.fec_hist[0]
+    }
+
     fn new(config: &SimConfig, t0: Instant) -> Self {
         let mut resampler = ClockDriftResampler::new();
         resampler.set_sample_rates(config.cap_rate_hz, SAMPLE_RATE);
@@ -1800,6 +1807,54 @@ impl ClientRxState {
     }
 }
 
+impl ClientRxState {
+    fn reset_stream_pipeline(&mut self) {
+        self.prebuffer_ready = false;
+        self.sequencer.reset();
+        self.opus_decoder = None;
+        for slot in self.opus_ring.iter_mut() {
+            slot.seq = None;
+            slot.from_red = false;
+        }
+        self.slot_codec_mode.fill(None);
+        self.burst_fifo.clear_when_quiescent();
+        self.fifo_ts.clear();
+        self.resampler.reset_clock_controller();
+        self.clock_anchor.reset();
+        self.shadow_phase = 0.0;
+    }
+
+    fn link_ceiling(
+        &mut self,
+        usb_link: bool,
+        bt_active: bool,
+        now: Instant,
+        hal_burst_sf: f32,
+        hal_margin_sf: f32,
+    ) -> f32 {
+        effective_link_ceiling(
+            usb_link,
+            bt_active,
+            self.last_pkt_subframe_count,
+            now,
+            &mut self.scan_shield_until,
+            &mut self.scan_shield_subframes,
+            hal_burst_sf,
+            hal_margin_sf,
+        )
+    }
+}
+
+fn push_bundle_entry(bundle: &mut [u8], cursor: &mut usize, payload: &[u8]) -> (usize, usize) {
+    let start = *cursor;
+    bundle[*cursor..*cursor + 2].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    *cursor += 2;
+    bundle[*cursor..*cursor + payload.len()].copy_from_slice(payload);
+    *cursor += payload.len();
+    (start, *cursor)
+}
+
+#[derive(Default)]
 pub(crate) struct BatchSummary {
     packets: usize,
     was_dtx: bool,
@@ -1807,19 +1862,6 @@ pub(crate) struct BatchSummary {
     max_end_seq: u16,
     latest_seq: u16,
     raw_arrival_spike_us: f32,
-}
-
-impl Default for BatchSummary {
-    fn default() -> Self {
-        Self {
-            packets: 0,
-            was_dtx: false,
-            min_seq: 0,
-            max_end_seq: 0,
-            latest_seq: 0,
-            raw_arrival_spike_us: 0.0,
-        }
-    }
 }
 
 fn try_arm_scan_shield(
@@ -1922,19 +1964,7 @@ pub(crate) fn ingest_arrived_packets(
             if !rx.server_dtx_silent {
                 rx.server_dtx_silent = true;
                 rx.stream_initialized = false;
-                rx.prebuffer_ready = false;
-                rx.sequencer.reset();
-                rx.opus_decoder = None;
-                for slot in rx.opus_ring.iter_mut() {
-                    slot.seq = None;
-                    slot.from_red = false;
-                }
-                rx.slot_codec_mode.fill(None);
-                rx.burst_fifo.clear_when_quiescent();
-                rx.fifo_ts.clear();
-                rx.resampler.reset_clock_controller();
-                rx.clock_anchor.reset();
-                rx.shadow_phase = 0.0;
+                rx.reset_stream_pipeline();
                 rx.consecutive_empty_ticks = 0;
                 rx.scan_shield_until = None;
                 rx.scan_shield_subframes = 0.0;
@@ -1958,19 +1988,7 @@ pub(crate) fn ingest_arrived_packets(
         if rx.server_dtx_silent {
             rx.server_dtx_silent = false;
             rx.stream_initialized = false;
-            rx.prebuffer_ready = false;
-            rx.sequencer.reset();
-            rx.opus_decoder = None;
-            for slot in rx.opus_ring.iter_mut() {
-                slot.seq = None;
-                slot.from_red = false;
-            }
-            rx.slot_codec_mode.fill(None);
-            rx.burst_fifo.clear_when_quiescent();
-            rx.fifo_ts.clear();
-            rx.resampler.reset_clock_controller();
-            rx.clock_anchor.reset();
-            rx.shadow_phase = 0.0;
+            rx.reset_stream_pipeline();
             just_woke_dtx = true;
             events.push(SimEvent {
                 time_ms: t_ms,
@@ -2049,22 +2067,10 @@ pub(crate) fn ingest_arrived_packets(
                     kind: SimEventKind::StreamResync { seq_delta },
                 });
                 summary.packets = 0;
-                rx.sequencer.reset();
-                rx.opus_decoder = None;
-                for slot in rx.opus_ring.iter_mut() {
-                    slot.seq = None;
-                    slot.from_red = false;
-                }
-                rx.slot_codec_mode.fill(None);
+                rx.reset_stream_pipeline();
                 rx.last_played_codec_mode = None;
                 rx.next_play_seq = base_seq;
                 rx.latest_rx_seq = base_seq;
-                rx.prebuffer_ready = false;
-                rx.burst_fifo.clear_when_quiescent();
-                rx.fifo_ts.clear();
-                rx.resampler.reset_clock_controller();
-                rx.clock_anchor.reset();
-                rx.shadow_phase = 0.0;
                 rx.consecutive_empty_ticks = 0;
                 rx.medium_blackout_relock_until = None;
                 rx.pre_blackout_scan_shield_active = false;
@@ -2212,16 +2218,7 @@ pub(crate) fn ingest_arrived_packets(
         if late_lift > 0.0 {
             rx.late_drop_tracker
                 .credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
-            let late_ceiling = effective_link_ceiling(
-                usb_link,
-                bt_active,
-                rx.last_pkt_subframe_count,
-                now,
-                &mut rx.scan_shield_until,
-                &mut rx.scan_shield_subframes,
-                hal_burst_sf,
-                hal_margin_sf,
-            )
+            let late_ceiling = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
             .max(rx.initial_wifi_floor);
             rx.adaptive_wifi_subframes =
                 (rx.adaptive_wifi_subframes + late_lift).min(late_ceiling);
@@ -2259,16 +2256,7 @@ pub(crate) fn ingest_arrived_packets(
     if summary.packets > 0 && !summary.was_dtx {
         let bt_coex_floor = bt_coex_floor_for_link(configured_floor, bt_active);
         rx.initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, rx.last_pkt_subframe_count);
-        let ceiling = effective_link_ceiling(
-            usb_link,
-            bt_active,
-            rx.last_pkt_subframe_count,
-            now,
-            &mut rx.scan_shield_until,
-            &mut rx.scan_shield_subframes,
-            hal_burst_sf,
-            hal_margin_sf,
-        )
+        let ceiling = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
         .max(rx.initial_wifi_floor);
         let proactive_floor = ((rx.jitter_estimate_us / 2500.0) * 2.6)
             .clamp(rx.initial_wifi_floor, ceiling);
@@ -2358,16 +2346,7 @@ pub(crate) fn ingest_arrived_packets(
                 } else if !usb_link {
                     let stall_span = pre_empty.max(d_max.max(0) as u16);
                     if try_arm_scan_shield(bt_active, stall_span, t_ms, now, rx, events) {
-                        let ceil = effective_link_ceiling(
-                            usb_link,
-                            bt_active,
-                            rx.last_pkt_subframe_count,
-                            now,
-                            &mut rx.scan_shield_until,
-                            &mut rx.scan_shield_subframes,
-                            hal_burst_sf,
-                            hal_margin_sf,
-                        );
+                        let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf);
                         rx.adaptive_wifi_subframes = rx
                             .adaptive_wifi_subframes
                             .max(rx.scan_shield_subframes)
@@ -2451,16 +2430,7 @@ pub(crate) fn refill_rx_fifo(
     };
     rx.last_observed_ring_underruns = cur_underruns;
     if underrun_delta > 0 {
-        let ceil = effective_link_ceiling(
-            usb_link,
-            bt_active,
-            rx.last_pkt_subframe_count,
-            now,
-            &mut rx.scan_shield_until,
-            &mut rx.scan_shield_subframes,
-            hal_burst_sf,
-            hal_margin_sf,
-        )
+        let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
         .max(rx.initial_wifi_floor);
         let growth_base = rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
         rx.adaptive_wifi_subframes = (growth_base + 2.0).min(ceil);
@@ -2749,16 +2719,7 @@ pub(crate) fn refill_rx_fifo(
                     rx.loss_window.record_fec();
                     rx.consecutive_fec_heals = rx.consecutive_fec_heals.saturating_add(1);
                     let elev = rx.loss_window.last_permille() > ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
-                    let ceil = effective_link_ceiling(
-                        usb_link,
-                        bt_active,
-                        rx.last_pkt_subframe_count,
-                        now,
-                        &mut rx.scan_shield_until,
-                        &mut rx.scan_shield_subframes,
-                        hal_burst_sf,
-                        hal_margin_sf,
-                    )
+                    let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
                     .max(rx.initial_wifi_floor);
                     if rx.consecutive_fec_heals >= 2 || elev {
                         rx.adaptive_wifi_subframes =
@@ -2820,16 +2781,7 @@ pub(crate) fn refill_rx_fifo(
                         events,
                     )
                 };
-                let ceil = effective_link_ceiling(
-                    usb_link,
-                    bt_active,
-                    rx.last_pkt_subframe_count,
-                    now,
-                    &mut rx.scan_shield_until,
-                    &mut rx.scan_shield_subframes,
-                    hal_burst_sf,
-                    hal_margin_sf,
-                )
+                let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
                 .max(rx.initial_wifi_floor);
                 rx.adaptive_wifi_subframes = if shield_armed {
                     rx.adaptive_wifi_subframes
@@ -3590,8 +3542,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                     match active_tx_codec {
                         ActiveTxCodec::OpusRld(kbps) => {
                             for sub_idx in 0..subframes_per_pkt {
-                                let entry_start = primary_cursor;
-                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                                                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                                 let len = host
                                     .opus_encoder
                                     .as_mut()
@@ -3604,40 +3555,21 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                                         )
                                     })
                                     .expect("opus encode");
-                                primary_bundle[primary_cursor..primary_cursor + 2]
-                                    .copy_from_slice(&(len as u16).to_be_bytes());
-                                primary_cursor += 2;
-                                primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc[..len]);
-                                primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[sub_idx] = push_bundle_entry(&mut primary_bundle, &mut primary_cursor, &enc[..len]);
                             }
                             host.opus_last_active_at = Some(now);
                         }
                         ActiveTxCodec::Vbr(kbps) => {
                             for sub_idx in 0..subframes_per_pkt {
-                                host.fec_hist.copy_within(0..3, 1);
-                                encode_fec_subframe(&i16_subframes[sub_idx], &mut host.fec_hist[0]);
-                                host.fec_hist_len = (host.fec_hist_len + 1).min(host.fec_hist.len());
-                                packet_fec[sub_idx] = host.fec_hist[0];
-                                let entry_start = primary_cursor;
-                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                                packet_fec[sub_idx] = host.push_adpcm_fec(&i16_subframes[sub_idx]);
+                                                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                                 let len = encode_vbr_subframe(&i16_subframes[sub_idx], kbps, &mut enc);
-                                primary_bundle[primary_cursor..primary_cursor + 2]
-                                    .copy_from_slice(&(len as u16).to_be_bytes());
-                                primary_cursor += 2;
-                                primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc[..len]);
-                                primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[sub_idx] = push_bundle_entry(&mut primary_bundle, &mut primary_cursor, &enc[..len]);
                             }
                         }
                         ActiveTxCodec::RawPcm16 => {
                             for sub_idx in 0..subframes_per_pkt {
-                                host.fec_hist.copy_within(0..3, 1);
-                                encode_fec_subframe(&i16_subframes[sub_idx], &mut host.fec_hist[0]);
-                                host.fec_hist_len = (host.fec_hist_len + 1).min(host.fec_hist.len());
-                                packet_fec[sub_idx] = host.fec_hist[0];
+                                packet_fec[sub_idx] = host.push_adpcm_fec(&i16_subframes[sub_idx]);
                                 let entry_start = primary_cursor;
                                 let raw_len = SUBFRAME_STEREO_SAMPLES * 2;
                                 primary_bundle[primary_cursor..primary_cursor + 2]
@@ -3660,21 +3592,11 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                                         host.opus_warm_kbps,
                                     );
                                 }
-                                host.fec_hist.copy_within(0..3, 1);
-                                encode_fec_subframe(&i16_subframes[sub_idx], &mut host.fec_hist[0]);
-                                host.fec_hist_len = (host.fec_hist_len + 1).min(host.fec_hist.len());
-                                packet_fec[sub_idx] = host.fec_hist[0];
-                                let entry_start = primary_cursor;
-                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                                packet_fec[sub_idx] = host.push_adpcm_fec(&i16_subframes[sub_idx]);
+                                                                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                                 let len =
                                     encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc);
-                                primary_bundle[primary_cursor..primary_cursor + 2]
-                                    .copy_from_slice(&(len as u16).to_be_bytes());
-                                primary_cursor += 2;
-                                primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc[..len]);
-                                primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[sub_idx] = push_bundle_entry(&mut primary_bundle, &mut primary_cursor, &enc[..len]);
                             }
                         }
                         ActiveTxCodec::Lossless24 => {
@@ -3686,21 +3608,11 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
                                         host.opus_warm_kbps,
                                     );
                                 }
-                                host.fec_hist.copy_within(0..3, 1);
-                                encode_fec_subframe(&i16_subframes[sub_idx], &mut host.fec_hist[0]);
-                                host.fec_hist_len = (host.fec_hist_len + 1).min(host.fec_hist.len());
-                                packet_fec[sub_idx] = host.fec_hist[0];
-                                let entry_start = primary_cursor;
-                                let mut enc = [0u8; MAX_LOSSLESS_PCM24_BYTES];
+                                packet_fec[sub_idx] = host.push_adpcm_fec(&i16_subframes[sub_idx]);
+                                                                let mut enc = [0u8; MAX_LOSSLESS_PCM24_BYTES];
                                 let len =
                                     encode_lossless_pcm24_subframe(&f32_subframes[sub_idx], &mut enc);
-                                primary_bundle[primary_cursor..primary_cursor + 2]
-                                    .copy_from_slice(&(len as u16).to_be_bytes());
-                                primary_cursor += 2;
-                                primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc[..len]);
-                                primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[sub_idx] = push_bundle_entry(&mut primary_bundle, &mut primary_cursor, &enc[..len]);
                             }
                         }
                     }

@@ -417,112 +417,58 @@ fn select_best_mpris_player(candidates: &[MprisPlayerCandidate]) -> Option<&str>
 }
 
 #[cfg(target_os = "linux")]
-fn run_dbus_list_names(backend: DbusMprisBackend) -> Option<String> {
+fn run_dbus_call(
+    backend: DbusMprisBackend,
+    dest: &str,
+    path: &str,
+    method: &str,
+    gdbus_extra: &[&str],
+    dbus_send_extra: &[&str],
+) -> Option<String> {
     let out = match backend {
         DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.DBus",
-                "--object-path",
-                "/org/freedesktop/DBus",
-                "--method",
-                "org.freedesktop.DBus.ListNames",
-            ])
+            .args(["call", "--session", "--dest", dest, "--object-path", path, "--method", method])
+            .args(gdbus_extra)
             .output()
             .ok()?,
         DbusMprisBackend::DbusSend => Command::new("dbus-send")
-            .args([
-                "--session",
-                "--dest=org.freedesktop.DBus",
-                "--type=method_call",
-                "--print-reply",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.ListNames",
-            ])
+            .args(["--session", &format!("--dest={dest}"), "--type=method_call", "--print-reply", path, method])
+            .args(dbus_send_extra)
             .output()
             .ok()?,
     };
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn run_dbus_list_names(backend: DbusMprisBackend) -> Option<String> {
+    run_dbus_call(
+        backend,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.ListNames",
+        &[],
+        &[],
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn query_mpris_property(backend: DbusMprisBackend, bus_name: &str, property: &str) -> Option<String> {
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                bus_name,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                property,
-            ])
-            .output()
-            .ok()?,
-        DbusMprisBackend::DbusSend => {
-            let dest_arg = format!("--dest={bus_name}");
-            let prop_arg = format!("string:{property}");
-            Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &dest_arg,
-                    "--type=method_call",
-                    "--print-reply",
-                    "/org/mpris/MediaPlayer2",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "string:org.mpris.MediaPlayer2.Player",
-                    &prop_arg,
-                ])
-                .output()
-                .ok()?
-        }
-    };
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let prop_arg = format!("string:{property}");
+    run_dbus_call(
+        backend,
+        bus_name,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties.Get",
+        &["org.mpris.MediaPlayer2.Player", property],
+        &["string:org.mpris.MediaPlayer2.Player", &prop_arg],
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn invoke_mpris_method(backend: DbusMprisBackend, bus_name: &str, method: &str) -> bool {
     let member = format!("org.mpris.MediaPlayer2.Player.{method}");
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                bus_name,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                &member,
-            ])
-            .output(),
-        DbusMprisBackend::DbusSend => {
-            let dest_arg = format!("--dest={bus_name}");
-            Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &dest_arg,
-                    "--type=method_call",
-                    "--print-reply",
-                    "/org/mpris/MediaPlayer2",
-                    &member,
-                ])
-                .output()
-        }
-    };
-    out.map(|o| o.status.success()).unwrap_or(false)
+    run_dbus_call(backend, bus_name, "/org/mpris/MediaPlayer2", &member, &[], &[]).is_some()
 }
 
 #[cfg(target_os = "linux")]

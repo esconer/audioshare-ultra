@@ -124,6 +124,48 @@ pub(crate) fn pactl_command() -> Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_stdout(args: &[&str]) -> Option<String> {
+    let o = pactl_command().args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_stdout_trimmed(args: &[&str]) -> Option<String> {
+    let s = pactl_stdout(args)?;
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_run(args: &[&str]) -> bool {
+    pactl_command()
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn load_audioshare_null_sink_module() -> Option<String> {
+    pactl_stdout_trimmed(&[
+        "load-module",
+        "module-null-sink",
+        "sink_name=AudioShare_Ultra",
+        "sink_properties=device.description=AudioShare_Wireless_Speaker",
+    ])
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WindowsGuid {
+    pub(crate) data1: u32,
+    pub(crate) data2: u16,
+    pub(crate) data3: u16,
+    pub(crate) data4: [u8; 8],
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredHost {
     pub hostname: String,
@@ -1903,14 +1945,7 @@ fn read_linux_master_volume() -> Option<u8> {
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
+    type Guid = WindowsGuid;
 
     #[repr(C)]
     struct IMMDeviceEnumeratorVtbl {
@@ -2163,7 +2198,7 @@ fn pactl_set_default(kind: &str, value: &str) {
 
 /// True when a PulseAudio sink with this exact name is already registered.
 #[cfg(target_os = "linux")]
-fn pactl_sink_exists(name: &str) -> bool {
+pub(crate) fn pactl_sink_exists(name: &str) -> bool {
     let Ok(output) = pactl_command()
         .args(["list", "short", "sinks"])
         .output()
@@ -2240,22 +2275,7 @@ impl VirtualSpeakerAndRadioGuard {
                     pactl_module_id = crate::app_routing::take_created_sink_module_id();
                     true
                 } else {
-                    if let Ok(output) = pactl_command()
-                        .args([
-                            "load-module",
-                            "module-null-sink",
-                            "sink_name=AudioShare_Ultra",
-                            "sink_properties=device.description=AudioShare_Wireless_Speaker",
-                        ])
-                        .output()
-                    {
-                        if output.status.success() {
-                            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                            if !id.is_empty() {
-                                pactl_module_id = Some(id);
-                            }
-                        }
-                    }
+                    pactl_module_id = load_audioshare_null_sink_module();
                     pactl_module_id.is_some()
                 }
             } else {
@@ -2435,22 +2455,7 @@ impl VirtualSpeakerAndRadioGuard {
                     }
                     true
                 } else {
-                    if let Ok(output) = pactl_command()
-                        .args([
-                            "load-module",
-                            "module-null-sink",
-                            "sink_name=AudioShare_Ultra",
-                            "sink_properties=device.description=AudioShare_Wireless_Speaker",
-                        ])
-                        .output()
-                    {
-                        if output.status.success() {
-                            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                            if !id.is_empty() {
-                                self.pactl_module_id = Some(id);
-                            }
-                        }
-                    }
+                    self.pactl_module_id = load_audioshare_null_sink_module();
                     self.pactl_module_id.is_some()
                 };
                 self.enabled = sink_ready;
@@ -2543,14 +2548,7 @@ struct WindowsWlanMediaStreamingGuard {
 #[cfg(target_os = "windows")]
 impl WindowsWlanMediaStreamingGuard {
     fn acquire() -> Option<Self> {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
-        }
+        use crate::discovery_and_os::WindowsGuid as Guid;
 
         #[repr(C)]
         struct WlanInterfaceInfo {
@@ -2679,14 +2677,7 @@ impl WindowsWlanMediaStreamingGuard {
 #[cfg(target_os = "windows")]
 impl Drop for WindowsWlanMediaStreamingGuard {
     fn drop(&mut self) {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
-        }
+        use crate::discovery_and_os::WindowsGuid as Guid;
 
         #[repr(C)]
         struct WlanInterfaceInfo {
