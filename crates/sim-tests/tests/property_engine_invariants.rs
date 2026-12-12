@@ -16,6 +16,7 @@ use audioshare_client_engine::sim_internals::{
 use audioshare_host_engine::sim_internals::{
     BtCoex10msGate, BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE,
 };
+use audioshare_host_engine::virtual_mic::group_sync_pad_subframes;
 use audioshare_protocol::crypto::{SessionKey, AEAD_TAG_LEN};
 use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::lpc_lossless::{
@@ -537,11 +538,6 @@ fn prop_bt_coex_10ms_gate_dtx_freeze_and_hysteresis() {
 // Covers: BUG-04 (host-engine)
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn group_sync_pad_subframes_model(target_depth: i16, buf_depth: i16, fifo_now_sf: i16) -> usize {
-    (target_depth - (buf_depth + fifo_now_sf)).max(0) as usize
-}
-
 #[test]
 fn prop_group_sync_pad_never_overpads_fifo() {
     const SEED: u64 = 0xE105_C0DE_0005_0005;
@@ -584,7 +580,7 @@ fn prop_group_sync_pad_never_overpads_fifo() {
 
         // First prebuffer entry.
         let fifo_now_sf = (ring.available_samples() / SUBFRAME_STEREO_SAMPLES) as i16;
-        let pad1 = group_sync_pad_subframes_model(target_depth, buf_depth, fifo_now_sf);
+        let pad1 = group_sync_pad_subframes(target_depth, buf_depth, fifo_now_sf);
         for _ in 0..pad1 {
             ring.push_samples(&silence);
         }
@@ -601,7 +597,7 @@ fn prop_group_sync_pad_never_overpads_fifo() {
         }
 
         // Second prebuffer re-entry (DTX/rebase) with unemptied FIFO MUST push 0 extra silence.
-        let pad2 = group_sync_pad_subframes_model(target_depth, buf_depth, fifo_after_1);
+        let pad2 = group_sync_pad_subframes(target_depth, buf_depth, fifo_after_1);
         assert_eq!(
             pad2, 0,
             "seed={SEED:#x} case={case} target={target_depth} buf={buf_depth} fifo={fifo_after_1}: re-entry overpadded FIFO"
@@ -833,6 +829,64 @@ fn prop_randomized_wifi_impairment_sim_never_panics_or_clips() {
             r.clipped_samples, 0,
             "seed={SEED:#x} case={case} transport={transport:?} codec={codec:?} signal={signal:?} out_rate={out_rate_hz} sf={subframes_per_pkt} drift={drift_ppm}: clipped_samples={} true_peak_dbfs={:.2}",
             r.clipped_samples, r.true_peak_dbfs
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property 8 (INV-10): group_sync_pad_subframes matches i64 oracle for all i16 triples
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prop_group_sync_pad_subframes_matches_i64_oracle() {
+    const SEED: u64 = 0xE108_C0DE_0010_0010;
+    const CASES: usize = 2_000;
+    let mut rng = Rng::from_seed(SEED);
+
+    let oracle = |target: i16, buf: i16, fifo: i16| -> usize {
+        (i64::from(target) - (i64::from(buf) + i64::from(fifo))).max(0) as usize
+    };
+
+    // Deterministic extreme edge cases, including the exact INV-10 counterexample.
+    let extremes: [(i16, i16, i16); 10] = [
+        (64, 20_000, 20_000),
+        (-100, i16::MAX, 0),
+        (i16::MAX, i16::MIN, i16::MIN),
+        (i16::MIN, i16::MAX, i16::MAX),
+        (i16::MIN, i16::MIN, i16::MIN),
+        (i16::MAX, i16::MAX, i16::MAX),
+        (0, i16::MIN, i16::MIN),
+        (0, i16::MAX, i16::MAX),
+        (64, 8, 0),
+        (64, 8, 56),
+    ];
+    for (target, buf, fifo) in extremes {
+        assert_eq!(
+            group_sync_pad_subframes(target, buf, fifo),
+            oracle(target, buf, fifo),
+            "extreme triple ({target}, {buf}, {fifo}) diverged from i64 oracle"
+        );
+    }
+
+    // 2,000 randomized full-range i16 triples (with periodic extreme injection).
+    let edge_vals = [i16::MIN, -20_000, -1, 0, 1, 64, 20_000, i16::MAX];
+    for case in 0..CASES {
+        let pick = |rng: &mut Rng, force_edge: bool| -> i16 {
+            if force_edge {
+                edge_vals[rng.gen_range_usize(0, edge_vals.len())]
+            } else {
+                rng.next_u16() as i16
+            }
+        };
+        let target = pick(&mut rng, case % 5 == 0);
+        let buf = pick(&mut rng, case % 5 == 1 || case % 7 == 0);
+        let fifo = pick(&mut rng, case % 5 == 2 || case % 7 == 0);
+
+        let actual = group_sync_pad_subframes(target, buf, fifo);
+        let expected = oracle(target, buf, fifo);
+        assert_eq!(
+            actual, expected,
+            "seed={SEED:#x} case={case} triple=({target}, {buf}, {fifo}): actual={actual} expected={expected}"
         );
     }
 }

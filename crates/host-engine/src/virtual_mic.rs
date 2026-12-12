@@ -1073,8 +1073,8 @@ fn await_sink_ready_or_abort(
 /// and the output FIFO (`fifo_now_sf`) so prebuffer re-entry after DTX/rebase
 /// never stacks duplicate Bluetooth group-sync silence onto an unemptied FIFO.
 #[inline]
-fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: i16) -> usize {
-    (target_depth - (buf_depth + fifo_now_sf)).max(0) as usize
+pub fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: i16) -> usize {
+    (i32::from(target_depth) - (i32::from(buf_depth) + i32::from(fifo_now_sf))).max(0) as usize
 }
 
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
@@ -3542,6 +3542,24 @@ mod tests {
         assert_eq!(group_sync_pad_subframes(64, 8, 30), 26);
 
         // Overfilled FIFO (70 sf remaining): clamp safely to 0.
+        assert_eq!(group_sync_pad_subframes(64, 8, 70), 0);
+    }
+
+    #[test]
+    fn test_inv10_group_sync_pad_subframes_no_i16_overflow() {
+        // Exact INV-10 counterexample: buf_depth + fifo_now_sf = 40_000 overflows i16.
+        assert_eq!(group_sync_pad_subframes(64, 20_000, 20_000), 0);
+        // Subtraction overflow boundary: -100 - 32767 = -32867 < i16::MIN.
+        assert_eq!(group_sync_pad_subframes(-100, i16::MAX, 0), 0);
+        // Extremes across the full i16 domain.
+        assert_eq!(group_sync_pad_subframes(i16::MAX, i16::MIN, i16::MIN), 98_303);
+        assert_eq!(group_sync_pad_subframes(i16::MIN, i16::MAX, i16::MAX), 0);
+        assert_eq!(group_sync_pad_subframes(0, i16::MIN, i16::MIN), 65_536);
+        assert_eq!(group_sync_pad_subframes(0, i16::MAX, i16::MAX), 0);
+        // Normal operating values remain identical.
+        assert_eq!(group_sync_pad_subframes(64, 8, 0), 56);
+        assert_eq!(group_sync_pad_subframes(64, 8, 30), 26);
+        assert_eq!(group_sync_pad_subframes(64, 8, 56), 0);
         assert_eq!(group_sync_pad_subframes(64, 8, 70), 0);
     }
 

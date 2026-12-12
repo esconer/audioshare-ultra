@@ -17,7 +17,8 @@ use audioshare_protocol::lpc_lossless::{
     MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{
-    OpusStreamDecoder, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RLD,
+    max_opus_subframe_bytes_for_bundle, unpack_opus_red_blob, OpusRedHistory, OpusStreamDecoder,
+    OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RLD,
 };
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
@@ -1282,5 +1283,137 @@ fn prop_crc16_and_latency_sonar_chirp_invariants() {
                 "seed={SEED:#x} case={case}: quiet noise false-triggered sonar detector"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property 8 (INV-11): Wire v3 bundled Opus + two RED blobs always fit <= 1380 B MTU
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prop_wire_v3_bundled_opus_mtu_invariant() {
+    const SEED: u64 = 0x5E08_C0DE_0011_0011;
+    const CASES: usize = 1_000;
+    let mut rng = Rng::from_seed(SEED);
+
+    let key = SessionKey::from_pin("4829");
+    let mut enc = OpusStreamEncoder::new(510).expect("OpusStreamEncoder::new");
+    let mut hist = OpusRedHistory::new();
+    let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut encoded_sfs = [[0u8; MAX_OPUS_SUBFRAME_BYTES]; 4];
+    let mut sf_lens = [0usize; 4];
+
+    let bitrates = [96u16, 160, 256, 320, 510];
+    let strides: [(usize, usize); 4] = [(1, 2), (1, 3), (1, 4), (2, 5)];
+    let mut seq: u16 = u16::MAX.wrapping_sub(64);
+
+    for case in 0..CASES {
+        let sf = [1u8, 2, 3, 4][rng.gen_range_usize(0, 4)];
+        let cap = max_opus_subframe_bytes_for_bundle(sf);
+        let encrypted = rng.next_bool();
+        let (d1, d2) = strides[rng.gen_range_usize(0, strides.len())];
+
+        let use_worst_case_cap = case % 4 == 0;
+        let kbps = bitrates[rng.gen_range_usize(0, bitrates.len())];
+
+        let mut primary = Vec::with_capacity(512);
+        for i in 0..sf as usize {
+            let len = if use_worst_case_cap {
+                encoded_sfs[i][0] = TAG_OPUS_RLD;
+                for b in &mut encoded_sfs[i][1..cap] {
+                    *b = rng.next_u8();
+                }
+                cap
+            } else {
+                let pcm = fill_subframe_f32(&mut rng, case % 9 == 0);
+                let w = enc
+                    .encode_subframe_f32_for_bundle(&pcm, kbps, sf, &mut encoded_sfs[i])
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "seed={SEED:#x} case={case} sf={sf} kbps={kbps}: encode_subframe_f32_for_bundle returned None"
+                        )
+                    });
+                assert!(
+                    w <= cap,
+                    "seed={SEED:#x} case={case} sf={sf}: encoded len {w} exceeded bundle cap {cap}"
+                );
+                w
+            };
+            sf_lens[i] = len;
+            if sf == 1 {
+                primary.extend_from_slice(&encoded_sfs[i][..len]);
+            } else {
+                primary.extend_from_slice(&(len as u16).to_le_bytes());
+                primary.extend_from_slice(&encoded_sfs[i][..len]);
+            }
+        }
+
+        let (fec_n1, fec_n2) = hist.fec_slices_with_strides(d1, d2);
+        let hdr = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: sf,
+            encrypted,
+            sequence: seq,
+            tx_timestamp_us: rng.next_u32(),
+            primary_len: primary.len() as u16,
+            fec_n1_len: fec_n1.len() as u16,
+            fec_n2_len: fec_n2.len() as u16,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+
+        let packed_len = pack_datagram_with_key(
+            hdr,
+            &primary,
+            fec_n1,
+            fec_n2,
+            if encrypted { Some(&key) } else { None },
+            &mut datagram,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "seed={SEED:#x} case={case} sf={sf} cap={cap} enc={encrypted} primary={} n1={} n2={}: pack_datagram_with_key failed: {e:?}",
+                primary.len(),
+                fec_n1.len(),
+                fec_n2.len()
+            )
+        });
+        assert!(
+            packed_len <= MAX_SAFE_UDP_PAYLOAD,
+            "seed={SEED:#x} case={case} sf={sf}: packed_len={packed_len} > {MAX_SAFE_UDP_PAYLOAD}"
+        );
+
+        // Verify wire round-trip and RED blob decodability.
+        let mut rx_buf = datagram[..packed_len].to_vec();
+        let parsed = ParsedPacket::parse_and_decrypt(
+            &mut rx_buf,
+            if encrypted { Some(&key) } else { None },
+        )
+        .unwrap_or_else(|e| {
+            panic!("seed={SEED:#x} case={case} sf={sf}: parse_and_decrypt failed: {e:?}")
+        });
+        assert_eq!(parsed.primary_payload, primary.as_slice());
+        if !parsed.fec_n1_payload.is_empty() {
+            let mut count = 0usize;
+            assert!(
+                unpack_opus_red_blob(parsed.fec_n1_payload, |_, _| count += 1),
+                "seed={SEED:#x} case={case}: invalid fec_n1 RED blob"
+            );
+            assert!((1..=4).contains(&count));
+        }
+        if !parsed.fec_n2_payload.is_empty() {
+            let mut count = 0usize;
+            assert!(
+                unpack_opus_red_blob(parsed.fec_n2_payload, |_, _| count += 1),
+                "seed={SEED:#x} case={case}: invalid fec_n2 RED blob"
+            );
+            assert!((1..=4).contains(&count));
+        }
+
+        // Push current packet into RED history for subsequent packets.
+        let sf_slices: Vec<&[u8]> = (0..sf as usize).map(|i| &encoded_sfs[i][..sf_lens[i]]).collect();
+        hist.push_packet(seq, &sf_slices);
+        seq = seq.wrapping_add(u16::from(sf));
     }
 }

@@ -102,22 +102,38 @@ impl OpusFrameSize {
     }
 }
 
-/// Per-RED-slot reservation used when capping 4x 2.5 ms bundled subframes.
-const BUNDLE_4SF_RED_RESERVE_BYTES: usize = 255;
+/// Wire v3 Opus RED header size: `[TAG_OPUS_RED, base_seq_lo, base_seq_hi, sf_count]`.
+const OPUS_RED_HEADER_BYTES: usize = 4;
+
+/// Maximum primary bundle byte budget so that one primary bundle plus two
+/// symmetric Wire v3 RED blobs (`4 + primary` each), header (18 B), and AEAD
+/// trailer (20 B) always fit inside `MAX_SAFE_UDP_PAYLOAD` (1380 B):
+/// `3 * primary + 2 * 4 + 18 + 20 <= 1380` => `primary <= 444 B`.
+const BUNDLE_WIRE_V3_MAX_PRIMARY_BYTES: usize = (crate::MAX_SAFE_UDP_PAYLOAD
+    - crate::wire::HEADER_LEN
+    - crate::wire::MAC_TAG_LEN
+    - 2 * OPUS_RED_HEADER_BYTES)
+    / 3;
+
+/// Per-RED-slot Wire v3 reservation used when capping bundled 2.5 ms subframes
+/// (`4 + 444 = 448 B <= MAX_OPUS_RED_BYTES`).
+const BUNDLE_4SF_RED_RESERVE_BYTES: usize =
+    OPUS_RED_HEADER_BYTES + BUNDLE_WIRE_V3_MAX_PRIMARY_BYTES;
 
 /// Maximum tagged Opus subframe size when bundling `subframe_count` 2.5 ms subframes
-/// into a single UDP datagram alongside header, AEAD trailer, and two RED blobs:
-/// `sf * (2 + tagged_len) + 2*255 + 18 + 20 <= 1380`.
-/// For `subframe_count <= 3`, returns [`MAX_OPUS_SUBFRAME_BYTES`] (241 B); for
-/// `subframe_count == 4`, caps at 206 B (205 B Opus + 1 B tag).
+/// into a single encrypted Wire v3 UDP datagram alongside header (18 B), AEAD trailer
+/// (20 B), and two full Wire v3 RED blobs (`[P-1]` and `[P-2]`, each `<= 448 B`):
+/// - `subframe_count <= 1`: [`MAX_OPUS_SUBFRAME_BYTES`] (241 B; wire `<= 773 B`)
+/// - `subframe_count == 2`: 220 B (`primary <= 444 B`, each RED `<= 448 B`, wire `<= 1378 B`)
+/// - `subframe_count == 3`: 146 B (`primary <= 444 B`, each RED `<= 448 B`, wire `<= 1378 B`)
+/// - `subframe_count == 4`: 109 B (`primary <= 444 B`, each RED `<= 448 B`, wire `<= 1378 B`)
 #[inline]
 pub const fn max_opus_subframe_bytes_for_bundle(subframe_count: u8) -> usize {
-    if subframe_count <= 3 {
+    if subframe_count <= 1 {
         MAX_OPUS_SUBFRAME_BYTES
     } else {
-        let overhead =
-            crate::wire::HEADER_LEN + crate::wire::MAC_TAG_LEN + 2 * BUNDLE_4SF_RED_RESERVE_BYTES;
-        let per_entry = (crate::MAX_SAFE_UDP_PAYLOAD - overhead) / (subframe_count as usize);
+        let max_primary = BUNDLE_4SF_RED_RESERVE_BYTES - OPUS_RED_HEADER_BYTES;
+        let per_entry = max_primary / (subframe_count as usize);
         let tagged = per_entry.saturating_sub(2);
         if tagged < MAX_OPUS_SUBFRAME_BYTES {
             tagged
@@ -549,7 +565,7 @@ impl OpusStreamEncoder {
     }
 
     /// Encode one 2.5 ms `f32` subframe with per-bundle MTU budget enforcement
-    /// (`sf >= 4` caps tagged subframe size to 206 B so `sf*(2+pkt)+fec <= 1380`).
+    /// (caps tagged subframe size via [`max_opus_subframe_bytes_for_bundle`] so `primary + 2*RED + hdr + AEAD <= 1380`).
     pub fn encode_subframe_f32_for_bundle(
         &mut self,
         pcm_f32: &[f32; SUBFRAME_STEREO_SAMPLES],
@@ -1702,16 +1718,22 @@ mod tests {
     #[test]
     fn test_opus_bundle_mtu_budget_and_clean_p2_drop() {
         assert_eq!(max_opus_subframe_bytes_for_bundle(1), MAX_OPUS_SUBFRAME_BYTES);
-        assert_eq!(max_opus_subframe_bytes_for_bundle(3), MAX_OPUS_SUBFRAME_BYTES);
+        assert_eq!(max_opus_subframe_bytes_for_bundle(2), 220);
+        assert_eq!(max_opus_subframe_bytes_for_bundle(3), 146);
         let sf4_cap = max_opus_subframe_bytes_for_bundle(4);
-        assert_eq!(sf4_cap, 206);
-        assert!(
-            4 * (2 + sf4_cap)
-                + 2 * BUNDLE_4SF_RED_RESERVE_BYTES
-                + crate::wire::HEADER_LEN
-                + crate::wire::MAC_TAG_LEN
-                <= crate::MAX_SAFE_UDP_PAYLOAD
-        );
+        assert_eq!(sf4_cap, 109);
+        assert_eq!(BUNDLE_4SF_RED_RESERVE_BYTES, 448);
+        const { assert!(BUNDLE_4SF_RED_RESERVE_BYTES <= MAX_OPUS_RED_BYTES); }
+        for sf in 2u8..=4 {
+            let cap = max_opus_subframe_bytes_for_bundle(sf);
+            let primary = (sf as usize) * (2 + cap);
+            let red = OPUS_RED_HEADER_BYTES + primary;
+            assert!(red <= BUNDLE_4SF_RED_RESERVE_BYTES);
+            assert!(
+                primary + 2 * red + crate::wire::HEADER_LEN + crate::wire::MAC_TAG_LEN
+                    <= crate::MAX_SAFE_UDP_PAYLOAD
+            );
+        }
 
         let mut enc = OpusStreamEncoder::new(510).unwrap();
         let mut out = [0u8; MAX_OPUS_SUBFRAME_BYTES];
@@ -1736,6 +1758,71 @@ mod tests {
         let huge = [0xAAu8; MAX_OPUS_RED_BYTES - 4];
         hist.push_packet(904, &[&huge]);
         assert_eq!(hist.fec_slices(), (&[][..], &[][..]));
+    }
+
+    #[test]
+    fn test_inv11_wire_v3_bundled_opus_with_two_red_blobs_fits_mtu() {
+        let key = crate::crypto::SessionKey::from_pin("4829");
+        let mut datagram = [0u8; crate::MAX_SAFE_UDP_PAYLOAD];
+
+        for sf in 1u8..=4 {
+            let cap = max_opus_subframe_bytes_for_bundle(sf);
+            let mut hist = OpusRedHistory::new();
+            let dummy = vec![TAG_OPUS_RLD; cap];
+            let sfs: Vec<&[u8]> = (0..sf as usize).map(|_| dummy.as_slice()).collect();
+
+            // Populate [P-1] and [P-2] with worst-case budget-compliant Wire v3 RED blobs.
+            hist.push_packet(100, &sfs);
+            hist.push_packet(100u16.wrapping_add(u16::from(sf)), &sfs);
+            let (n1, n2) = hist.fec_slices();
+            assert!(!n1.is_empty() && !n2.is_empty(), "sf={sf}: expected two non-empty RED blobs");
+
+            // Build primary payload at exact worst-case budget cap.
+            let mut primary = Vec::new();
+            if sf == 1 {
+                primary.extend_from_slice(&dummy);
+            } else {
+                for _ in 0..sf {
+                    primary.extend_from_slice(&(cap as u16).to_le_bytes());
+                    primary.extend_from_slice(&dummy);
+                }
+            }
+
+            let hdr = crate::wire::WireHeader {
+                mode: crate::wire::CodecMode::OpusRld,
+                subframe_count: sf,
+                encrypted: true,
+                sequence: 100u16.wrapping_add(u16::from(sf) * 2),
+                tx_timestamp_us: 123_456,
+                primary_len: primary.len() as u16,
+                fec_n1_len: n1.len() as u16,
+                fec_n2_len: n2.len() as u16,
+                host_volume: 100,
+                stream_id: 0,
+                header_crc16: 0,
+            };
+            let packed_len = crate::wire::pack_datagram_with_key(
+                hdr,
+                &primary,
+                n1,
+                n2,
+                Some(&key),
+                &mut datagram,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "INV-11 violation for sf={sf} cap={cap}: primary={} n1={} n2={} err={e:?}",
+                    primary.len(),
+                    n1.len(),
+                    n2.len()
+                )
+            });
+            assert!(
+                packed_len <= crate::MAX_SAFE_UDP_PAYLOAD,
+                "sf={sf}: packed_len={packed_len} exceeded MTU {}",
+                crate::MAX_SAFE_UDP_PAYLOAD
+            );
+        }
     }
 
     #[test]
