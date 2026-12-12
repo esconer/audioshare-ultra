@@ -81,7 +81,7 @@ fn main() {
     match cmd {
         "host" => run_host(&args[2..]),
         "client" => run_client(&args[2..]),
-        "benchmark" => run_wifi_torture_benchmark(),
+        "benchmark" => run_wifi_torture_benchmark(&args[2..]),
         "soak" => run_soak_cli(&args[2..]),
         "help" | "--help" | "-h" => print_usage(),
         other => {
@@ -372,7 +372,7 @@ fn run_host(args: &[String]) {
         "[+] Waiting for clients (or run `as-ultra client 127.0.0.1` in another terminal)...\n"
     );
 
-    let mut last_applied_lipsync: u16 = 0;
+    let mut lipsync_tracker = LipsyncSessionTracker::default();
     while !CLI_STOP.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(250));
         if CLI_STOP.load(Ordering::Acquire) {
@@ -387,13 +387,8 @@ fn run_host(args: &[String]) {
             os_guard.deactivate();
         }
         let lipsync_ms = host.telemetry.video_lipsync_offset_ms();
-        if lipsync_ms != last_applied_lipsync
-            && (lipsync_ms == 0
-                || last_applied_lipsync == 0
-                || lipsync_ms.abs_diff(last_applied_lipsync) >= 10)
-        {
+        if lipsync_tracker.should_apply(lipsync_ms) {
             apply_automatic_video_lipsync_offset_ms(lipsync_ms);
-            last_applied_lipsync = lipsync_ms;
         }
         let dtx = host.telemetry.dtx_silent_mode.load(Ordering::Relaxed);
         let codec = codec_mode_name(host.telemetry.active_codec_mode.load(Ordering::Relaxed));
@@ -447,7 +442,7 @@ fn run_host(args: &[String]) {
         let _ = std::io::stdout().flush();
     }
     println!("\n[*] Shutting down host cleanly...");
-    if last_applied_lipsync != 0 {
+    if lipsync_tracker.needs_shutdown_reset() {
         audioshare_host_engine::bt_optimization::reset_video_lipsync_offset_blocking();
     }
     // Stop and drop the HostEngine, beacon, and ADB watcher BEFORE dropping
@@ -555,9 +550,56 @@ fn run_client(args: &[String]) {
     println!("\n[*] Shutting down client cleanly...");
 }
 
+/// Tracks session lip-sync updates so host shutdown always runs a synchronous
+/// `0 ms` reset if any non-zero offset was ever applied during the session,
+/// even if an asynchronous `0 ms` reset was already dispatched and still in flight.
+#[derive(Default)]
+struct LipsyncSessionTracker {
+    last_applied: u16,
+    ever_applied: bool,
+}
+
+impl LipsyncSessionTracker {
+    fn should_apply(&mut self, lipsync_ms: u16) -> bool {
+        if lipsync_ms != self.last_applied
+            && (lipsync_ms == 0
+                || self.last_applied == 0
+                || lipsync_ms.abs_diff(self.last_applied) >= 10)
+        {
+            self.last_applied = lipsync_ms;
+            if lipsync_ms != 0 {
+                self.ever_applied = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn needs_shutdown_reset(&self) -> bool {
+        self.ever_applied
+    }
+}
+
+fn validate_benchmark_args(args: &[String]) -> Result<(), String> {
+    if let Some(arg) = args.first() {
+        return Err(format!("Unknown or unexpected benchmark argument: '{}'", arg));
+    }
+    Ok(())
+}
+
 /// Automated Torture Benchmark: Simulates 1,000 subframes (2.5 seconds of 48kHz stereo audio)
 /// over a harsh Wi-Fi link with 12% random & burst packet drops and measures codec speed + recovery rate.
-fn run_wifi_torture_benchmark() {
+fn run_wifi_torture_benchmark(args: &[String]) {
+    if has_help_flag(args) {
+        print_usage();
+        return;
+    }
+    if let Err(e) = validate_benchmark_args(args) {
+        eprintln!("Error: {}", e);
+        print_usage();
+        std::process::exit(2);
+    }
     println!("================================================================");
     println!("  AudioShare Ultra — Hardware & Wi-Fi Torture Benchmark");
     println!("================================================================");
@@ -977,18 +1019,26 @@ fn parse_soak_args(args: &[String]) -> Result<SoakArgs, String> {
         if a == "--opus" {
             parsed.use_opus = true;
         } else if let Some(v) = a.strip_prefix("--seconds=") {
-            parsed.seconds = v
+            let secs = v
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
+            if secs == 0 {
+                return Err("--seconds must be >= 1".to_string());
+            }
+            parsed.seconds = secs;
         } else if a == "--seconds" {
             let v = args
                 .get(i + 1)
                 .ok_or_else(|| "Missing value for --seconds".to_string())?;
-            parsed.seconds = v
+            let secs = v
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
+            if secs == 0 {
+                return Err("--seconds must be >= 1".to_string());
+            }
+            parsed.seconds = secs;
             i += 1;
         } else if let Some(v) = a.strip_prefix("--drift-ppm=") {
             parsed.drift_ppm = v
@@ -1057,12 +1107,20 @@ fn run_soak_cli(args: &[String]) {
         soak.seconds, soak.drift_ppm, soak.loss_pct, if soak.use_opus { "Opus" } else { "LPC+FEC" },
         r.played_real, r.plc_frames, r.resync_stops, r.dac_underruns, r.locked_ppm
     );
-    if r.dac_underruns != 0 || r.resync_stops != 0 {
-        eprintln!(
-            "[FAIL] Soak SLA violated: dac_underruns={}, resync_stops={}",
-            r.dac_underruns, r.resync_stops
-        );
+    if let Some(reason) = soak_sla_failure(&r) {
+        eprintln!("[FAIL] Soak SLA violated: {}", reason);
         std::process::exit(1);
+    }
+}
+
+fn soak_sla_failure(r: &SoakReport) -> Option<String> {
+    if r.played_real == 0 || r.dac_underruns != 0 || r.resync_stops != 0 {
+        Some(format!(
+            "played_real={}, dac_underruns={}, resync_stops={}",
+            r.played_real, r.dac_underruns, r.resync_stops
+        ))
+    } else {
+        None
     }
 }
 
@@ -1277,5 +1335,58 @@ mod tests {
                 r.locked_ppm
             );
         }
+    }
+
+    #[test]
+    fn test_lipsync_session_tracker_requires_shutdown_reset_after_nonzero_to_zero() {
+        let mut tracker = LipsyncSessionTracker::default();
+        assert!(!tracker.needs_shutdown_reset());
+        assert!(!tracker.should_apply(0));
+        assert!(!tracker.needs_shutdown_reset());
+
+        // Apply 150 ms while BT client is connected, then transition to 0 ms on disconnect.
+        assert!(tracker.should_apply(150));
+        assert!(tracker.needs_shutdown_reset());
+        assert!(!tracker.should_apply(155)); // within 10 ms hysteresis
+        assert!(tracker.should_apply(0));
+        // Even though last_applied is now 0, shutdown must still run a blocking reset
+        // so an in-flight async reset cannot be killed on Ctrl+C / SIGTERM.
+        assert!(tracker.needs_shutdown_reset());
+    }
+
+    #[test]
+    fn test_soak_fails_sla_on_zero_played_frames_and_rejects_zero_seconds() {
+        assert!(parse_soak_args(&args(&["--seconds", "0"])).is_err());
+        assert!(parse_soak_args(&args(&["--seconds=0"])).is_err());
+
+        // 100% packet loss yields 0 played_real, 0 underruns, 0 resync_stops -> MUST FAIL SLA.
+        let r_loss = execute_network_soak(2, -200, 100, false);
+        assert_eq!(r_loss.played_real, 0);
+        assert!(
+            soak_sla_failure(&r_loss).is_some(),
+            "100% packet loss with 0 played frames must fail soak SLA"
+        );
+
+        // 0-second simulation also plays 0 frames -> MUST FAIL SLA.
+        let r_zero = execute_network_soak(0, -200, 0, false);
+        assert_eq!(r_zero.played_real, 0);
+        assert!(
+            soak_sla_failure(&r_zero).is_some(),
+            "0-second soak with 0 played frames must fail soak SLA"
+        );
+
+        // Healthy simulation passes SLA.
+        let r_ok = execute_network_soak(2, -200, 0, false);
+        assert!(r_ok.played_real > 0);
+        assert!(soak_sla_failure(&r_ok).is_none());
+    }
+
+    #[test]
+    fn test_benchmark_arg_parsing_handles_help_and_rejects_unknown_flags() {
+        assert!(validate_benchmark_args(&args(&[])).is_ok());
+        assert!(has_help_flag(&args(&["--help"])));
+        assert!(has_help_flag(&args(&["-h"])));
+        assert!(validate_benchmark_args(&args(&["--bogus"])).is_err());
+        assert!(validate_benchmark_args(&args(&["unexpected-arg"])).is_err());
     }
 }

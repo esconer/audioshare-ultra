@@ -17,6 +17,12 @@ static CREATED_APP_ROUTING_SINK_MODULE: std::sync::Mutex<Option<String>> =
 #[cfg(target_os = "linux")]
 static PREV_DEFAULT_SOURCE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Serializes multi-step Linux `pactl` per-app routing and restore transactions
+/// so concurrent route/restore calls cannot leak duplicate `module-null-sink`
+/// instances or leave `@DEFAULT_SOURCE@` stranded on `AudioShare_Ultra.monitor`.
+#[cfg(target_os = "linux")]
+static LINUX_APP_ROUTE_OP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "linux")]
 pub(crate) fn take_created_sink_module_id() -> Option<String> {
     CREATED_APP_ROUTING_SINK_MODULE
@@ -292,7 +298,6 @@ pub(crate) mod windows_endpoint_switch {
     }
 }
 
-#[cfg(target_os = "windows")]
 static WINDOWS_TARGET_CAPTURE_PID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
@@ -502,11 +507,12 @@ pub(crate) fn spawn_windows_process_loopback(
                         if last_liveness_check.elapsed() >= std::time::Duration::from_millis(500) {
                             last_liveness_check = std::time::Instant::now();
                             if !is_windows_pid_alive(target_pid) {
-                                set_windows_app_isolation_error(Some(format!(
-                                    "Isolated app (PID {target_pid}) exited — returned to Full System Audio"
-                                )));
-                                clear_windows_target_capture_pid();
-                                stream_error.store(true, std::sync::atomic::Ordering::Release);
+                                if clear_windows_target_capture_pid_if_matches(target_pid) {
+                                    set_windows_app_isolation_error(Some(format!(
+                                        "Isolated app (PID {target_pid}) exited — returned to Full System Audio"
+                                    )));
+                                    stream_error.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 break 'capture;
                             }
                         }
@@ -763,8 +769,24 @@ pub fn take_windows_app_isolation_error() -> Option<String> {
 }
 
 pub fn clear_windows_target_capture_pid() {
-    #[cfg(target_os = "windows")]
     WINDOWS_TARGET_CAPTURE_PID.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Atomically clear `WINDOWS_TARGET_CAPTURE_PID` back to `0` only if it still
+/// matches `expected_pid`, preventing an exiting old isolated app from
+/// clobbering a newly selected target PID and leaking Full System Audio.
+pub fn clear_windows_target_capture_pid_if_matches(expected_pid: u32) -> bool {
+    if expected_pid == 0 {
+        return false;
+    }
+    WINDOWS_TARGET_CAPTURE_PID
+        .compare_exchange(
+            expected_pid,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
 }
 
 /// Enumerate the PIDs behind every active/inactive CoreAudio render session on
@@ -913,6 +935,9 @@ fn list_windows_audio_processes_tasklist() -> Vec<AudioAppEntry> {
 pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
+        let _op_guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Ensure the sink that the host captures exists. Do not make it the
         // default output, so only explicitly routed apps are streamed.
         let sink_exists = crate::discovery_and_os::pactl_command()
@@ -974,7 +999,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         {
             Ok(status) => status,
             Err(e) => {
-                let _ = restore_all_apps_to_default_sink();
+                let _ = restore_all_apps_to_default_sink_locked();
                 return Err(format!("Failed to move sink-input: {}", e));
             }
         };
@@ -1011,7 +1036,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         } else {
             // Previous isolated apps were already returned to @DEFAULT_SINK@ above;
             // restore @DEFAULT_SOURCE@ so the host does not capture an empty null sink.
-            let _ = restore_all_apps_to_default_sink();
+            let _ = restore_all_apps_to_default_sink_locked();
             Err("pactl move-sink-input returned non-zero".into())
         }
     }
@@ -1038,6 +1063,24 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
 /// Restores all isolated applications back to the default system speaker/sink
 pub fn restore_all_apps_to_default_sink() -> String {
     #[cfg(target_os = "linux")]
+    {
+        let _op_guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        restore_all_apps_to_default_sink_locked()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            WINDOWS_TARGET_CAPTURE_PID.store(0, std::sync::atomic::Ordering::Release);
+        }
+        "Restored: Capturing Full System Audio (All Applications)".into()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_all_apps_to_default_sink_locked() -> String {
     {
         // Restore only what this host moved, plus any live input still parked
         // on AudioShare_Ultra (e.g. after a host restart lost the in-memory
@@ -1098,14 +1141,6 @@ pub fn restore_all_apps_to_default_sink() -> String {
         }
         "Restored: Capturing Full System Audio (All Applications)".into()
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        #[cfg(target_os = "windows")]
-        {
-            WINDOWS_TARGET_CAPTURE_PID.store(0, std::sync::atomic::Ordering::Release);
-        }
-        "Restored: Capturing Full System Audio (All Applications)".into()
-    }
 }
 
 #[cfg(test)]
@@ -1155,5 +1190,57 @@ Sink Input #13
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_clear_windows_target_capture_pid_if_matches_cas() {
+        // Guard against parallel test interference on the process-global atomic.
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Switching App A (1000) -> App B (2000): App A's late exit must NOT clear 2000.
+        WINDOWS_TARGET_CAPTURE_PID.store(2000, std::sync::atomic::Ordering::SeqCst);
+        assert!(!clear_windows_target_capture_pid_if_matches(1000));
+        assert_eq!(
+            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
+            2000
+        );
+
+        // Zero expected PID is never treated as a match.
+        assert!(!clear_windows_target_capture_pid_if_matches(0));
+        assert_eq!(
+            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
+            2000
+        );
+
+        // Matching PID (2000) clears atomically to 0 and returns true once.
+        assert!(clear_windows_target_capture_pid_if_matches(2000));
+        assert_eq!(
+            WINDOWS_TARGET_CAPTURE_PID.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(!clear_windows_target_capture_pid_if_matches(2000));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_app_route_op_lock_blocks_concurrent_restore() {
+        let guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_t = std::sync::Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            let _ = restore_all_apps_to_default_sink();
+            finished_t.store(true, std::sync::atomic::Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::Acquire),
+            "restore_all_apps_to_default_sink must wait for LINUX_APP_ROUTE_OP_LOCK"
+        );
+        drop(guard);
+        handle.join().unwrap();
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
     }
 }
