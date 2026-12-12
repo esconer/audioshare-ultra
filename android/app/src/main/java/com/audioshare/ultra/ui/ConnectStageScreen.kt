@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.audioshare.ultra.MainActivity
+import com.audioshare.ultra.service.AudioEngineService
 
 @Composable
 fun ConnectStageScreen(
@@ -618,7 +619,7 @@ private fun HostsAndWolSection(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Text(
-                        text = "Reconnect Last: ${lastHostAddress.substringBefore(":")}",
+                        text = "Reconnect Last: ${AudioEngineService.extractHostAddress(lastHostAddress)}",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

@@ -119,6 +119,23 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 trimmed.startsWith("localhost:")
         }
 
+        /**
+         * Extracts the bare host/IP from `host:port`, `[ipv6]:port`, `[ipv6]`,
+         * or an unbracketed IPv6 literal (e.g. `::1`, `fe80::1%rndis0`).
+         */
+        fun extractHostAddress(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                return if (closeIdx >= 1) trimmed.substring(1, closeIdx) else trimmed.removePrefix("[")
+            }
+            val firstColon = trimmed.indexOf(':')
+            if (firstColon == -1) return trimmed
+            val lastColon = trimmed.lastIndexOf(':')
+            return if (firstColon == lastColon) trimmed.substring(0, firstColon) else trimmed
+        }
+
         @Volatile
         var isPartyCasting: Boolean = false
             private set
@@ -720,15 +737,21 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             dolbyEffects = intent.getBooleanExtra("DOLBY_ENABLED", dolbyEffects)
             prefs.edit().putBoolean("dolby_fx", dolbyEffects).apply()
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             // Reopen the AAudio stream BEFORE querying `reportBluetoothRoute()`
             // and refresh once more after Android's HAL settles (400 ms) so
             // `bluetooth_delay_ms` does not stay stuck on Samsung's 290 ms
             // normal-mixer Dolby delay after toggling Dolby OFF.
-            applyDspFromPrefs()
-            reportBluetoothRoute()
-            mainHandler.postDelayed({
-                if (!serviceDestroyed && isStreaming) reportBluetoothRoute()
-            }, 400L)
+            if (isStreaming) {
+                applyDspFromPrefs()
+                reportBluetoothRoute()
+                mainHandler.postDelayed({
+                    if (!serviceDestroyed && isStreaming) reportBluetoothRoute()
+                }, 400L)
+            }
             if (foregroundStarted) {
                 startForegroundNotification(currentHostAddr, currentIsUsb)
             }
@@ -741,13 +764,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return stopPartyCast()
         }
         if (intent?.action == ACTION_TOGGLE_PARTY_MUTE) {
-            isPartyCastMuted = !isPartyCastMuted
-            runCatching { nativeSetPartyCastMuted(isPartyCastMuted) }
-            if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+            if (isPartyCasting) {
+                isPartyCastMuted = !isPartyCastMuted
+                runCatching { nativeSetPartyCastMuted(isPartyCastMuted) }
+                if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+            }
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             return START_STICKY
         }
         if (intent?.action == ACTION_SET_PARTY_LOCAL_SPEAKER_MUTE) {
-            applyLocalPartySpeakerMute(intent.getBooleanExtra("MUTE_LOCAL", false))
+            if (isPartyCasting || projectionActive) {
+                applyLocalPartySpeakerMute(intent.getBooleanExtra("MUTE_LOCAL", false))
+            }
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             return START_STICKY
         }
         if (intent?.action == ACTION_TOGGLE_MIC_MUTE) {
@@ -757,6 +792,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (foregroundStarted) {
                     startForegroundNotification(currentHostAddr, currentIsUsb, includeMicType = true)
                 }
+            }
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
             }
             return START_STICKY
         }
@@ -866,12 +905,24 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // never races `ACTION_STOP_PHONE_MIC` or blocks the UI thread.
             val gen = micGen.incrementAndGet()
             micCaptureActive = true
-            startForegroundNotification(
-                currentHostAddr,
-                currentIsUsb,
-                includeMicType = true,
-                includeProjectionType = false
-            )
+            if (!startForegroundNotification(
+                    currentHostAddr,
+                    currentIsUsb,
+                    includeMicType = true,
+                    includeProjectionType = false
+                )
+            ) {
+                micCaptureActive = false
+                val errMsg = "Unable to start microphone foreground service (Android background or permission restriction)"
+                if (!isStreaming && !isPartyCasting && !projectionActive) {
+                    ensureForegroundBeforeStop()
+                    stopStreamAndService()
+                    broadcastPhoneMicState(false, errMsg)
+                    return START_NOT_STICKY
+                }
+                broadcastPhoneMicState(false, errMsg)
+                return START_STICKY
+            }
             acquireRealtimeHardwareLocks()
             runOnEngine {
                 previousCaster?.stopCasting()
@@ -1063,7 +1114,19 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         resetProtocolMismatchState()
 
         setupHardwareBluetoothMediaSession()
-        startForegroundNotification(hostAddr, isUsb)
+        if (!startForegroundNotification(hostAddr, isUsb)) {
+            val errMsg = "Unable to start foreground audio service (Android background restriction)"
+            mediaSession?.isActive = false
+            mediaSession?.release()
+            mediaSession = null
+            if (!isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopStreamAndService()
+                broadcastStreamState(false, errMsg)
+                return START_NOT_STICKY
+            }
+            broadcastStreamState(false, errMsg)
+            return START_STICKY
+        }
         acquireRealtimeHardwareLocks()
         requestAudioFocus(dolbyEffects)
         startBluetoothRouteMonitoring()
@@ -1583,18 +1646,53 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         adpfHandler.postDelayed(adpfRefreshRunnable, 500L)
     }
 
+    private fun parseNumericInetAddress(ip: String): java.net.InetAddress? {
+        if (ip.isEmpty()) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return if (android.net.InetAddresses.isNumericAddress(ip)) {
+                runCatching { android.net.InetAddresses.parseNumericAddress(ip) }.getOrNull()
+            } else {
+                null
+            }
+        }
+        val isNumericCandidate = ip.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == '.' || ch == ':'
+        } && (ip.contains('.') || ip.contains(':'))
+        if (!isNumericCandidate) return null
+        return runCatching { java.net.InetAddress.getByName(ip) }.getOrNull()
+    }
+
+    private fun sharesSubnetPrefix(a: ByteArray, b: ByteArray, prefixLength: Short): Boolean {
+        if (a.size != b.size) return false
+        val maxBits = a.size * 8
+        val bits = prefixLength.toInt().coerceIn(0, maxBits)
+        if (bits == 0) return false
+        val fullBytes = bits / 8
+        for (i in 0 until fullBytes) {
+            if (a[i] != b[i]) return false
+        }
+        val remBits = bits % 8
+        if (remBits > 0) {
+            val mask = (0xFF shl (8 - remBits)) and 0xFF
+            if ((a[fullBytes].toInt() and mask) != (b[fullBytes].toInt() and mask)) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun isUsbHost(hostAddr: String): Boolean {
-        if (isLoopbackHost(hostAddr) ||
-            hostAddr.trim().startsWith("192.168.42.")
+        val trimmed = hostAddr.trim()
+        if (isLoopbackHost(trimmed) ||
+            trimmed.startsWith("192.168.42.")
         ) {
             return true
         }
-        // Bracket-aware: "[fd00::1]:65530" must yield "fd00::1", not "".
-        val hostIp = if (hostAddr.startsWith("[")) {
-            hostAddr.substringAfter("[").substringBefore("]")
-        } else {
-            hostAddr.substringBefore(':')
-        }
+        val rawHost = extractHostAddress(trimmed)
+        if (rawHost.isEmpty()) return false
+        val hostZone = rawHost.substringAfter('%', "").lowercase()
+        val hostIp = rawHost.substringBefore('%')
+        val hostBytes = parseNumericInetAddress(hostIp)?.address ?: return false
         return try {
             val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return false
             for (iface in ifaces) {
@@ -1605,10 +1703,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     name.startsWith("enx") ||
                     (name.startsWith("enp") && name.contains('u'))
                 if (isUsbName && iface.isUp) {
+                    if (hostZone.isNotEmpty() && hostZone != name) continue
                     for (addr in iface.interfaceAddresses) {
-                        val ip = addr.address?.hostAddress ?: continue
-                        val prefix = ip.substringBeforeLast('.')
-                        if (hostIp.startsWith("$prefix.")) {
+                        val ifaceBytes = addr.address?.address ?: continue
+                        if (ifaceBytes.size != hostBytes.size) continue
+                        val rawPrefix = addr.networkPrefixLength.toInt()
+                        val effectivePrefix = if (rawPrefix in 1..(ifaceBytes.size * 8)) {
+                            rawPrefix.toShort()
+                        } else {
+                            (if (ifaceBytes.size == 4) 24 else 64).toShort()
+                        }
+                        if (sharesSubnetPrefix(hostBytes, ifaceBytes, effectivePrefix)) {
                             return true
                         }
                     }
@@ -2165,7 +2270,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                     android.content.pm.PackageManager.PERMISSION_GRANTED
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                if (includeMicType && micGranted) {
+                if (includeMicType) {
+                    if (!micGranted) {
+                        Log.e("AudioEngineService", "startForeground refused: MICROPHONE FGS requested without RECORD_AUDIO")
+                        return false
+                    }
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 if (includeProjectionType) {
@@ -2174,8 +2283,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 try {
                     startForeground(101, notification, type)
                 } catch (sec: SecurityException) {
-                    if (includeProjectionType) {
-                        // Never silently downgrade MEDIA_PROJECTION FGS; caller must abort Party Cast cleanly.
+                    if (includeProjectionType || includeMicType) {
+                        // Never silently downgrade MEDIA_PROJECTION or MICROPHONE FGS;
+                        // callers must abort Party Cast / Phone Mic cleanly instead of
+                        // opening capture without the required foreground-service type.
                         throw sec
                     }
                     if (type != ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) {

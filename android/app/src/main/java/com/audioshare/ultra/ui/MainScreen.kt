@@ -97,6 +97,13 @@ private enum class ActiveSheet {
     NONE, SPATIAL, EQ, TELEMETRY, PRO, MANUAL_PIN
 }
 
+private sealed interface PendingLocalNetworkAction {
+    data class Connect(val addr: String, val isUsb: Boolean?, val pin: String) : PendingLocalNetworkAction
+    data class WakeWol(val host: WolHostEntry) : PendingLocalNetworkAction
+    data object PhoneMic : PendingLocalNetworkAction
+    data object PartyCast : PendingLocalNetworkAction
+}
+
 private fun sendServiceAction(context: Context, intent: Intent) {
     runCatching { context.startService(intent) }
 }
@@ -220,8 +227,7 @@ private fun MainScreenContent(
 
     var hasLocalNetworkPerm by remember { mutableStateOf(MainActivity.hasLocalNetworkPermission(context)) }
     var localNetworkPermDenied by remember { mutableStateOf(false) }
-    var pendingLanConnect by remember { mutableStateOf<Triple<String, Boolean?, String>?>(null) }
-    var pendingWolHost by remember { mutableStateOf<WolHostEntry?>(null) }
+    var pendingLocalNetworkAction by remember { mutableStateOf<PendingLocalNetworkAction?>(null) }
 
     var lastHandledAuthFailures by remember { mutableLongStateOf(0L) }
     var connectAttemptId by remember { mutableIntStateOf(0) }
@@ -433,166 +439,6 @@ private fun MainScreenContent(
         }
     }
 
-    val localNetworkPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasLocalNetworkPerm = granted || MainActivity.hasLocalNetworkPermission(context)
-        localNetworkPermDenied = !hasLocalNetworkPerm
-        val queued = pendingLanConnect
-        pendingLanConnect = null
-        val queuedWol = pendingWolHost
-        pendingWolHost = null
-        if (hasLocalNetworkPerm) {
-            AudioEngineService.nativeSetScannerPaused(false)
-            if (queued != null) {
-                launchConnectToHost(queued.first, queued.second, queued.third)
-            }
-            if (queuedWol != null) {
-                sendWolToHost(queuedWol)
-            }
-        } else {
-            scope.launch {
-                val deniedMsg = if (queuedWol != null) {
-                    "Local Network permission is required to send Wake-on-LAN packets."
-                } else {
-                    "Local Network permission is needed for Wi-Fi streaming. USB (127.0.0.1) still works."
-                }
-                snackbarHostState.showSnackbar(deniedMsg)
-            }
-        }
-    }
-
-    fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
-        val isLocalLoopback = MainActivity.isLoopbackAddress(addr) ||
-            AudioEngineService.isLoopbackHost(addr)
-        if (!isLocalLoopback &&
-            Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
-            !MainActivity.hasLocalNetworkPermission(context)
-        ) {
-            hasLocalNetworkPerm = false
-            pendingLanConnect = Triple(addr, isUsb, pin)
-            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
-            return
-        }
-        launchConnectToHost(addr, isUsb, pin)
-    }
-
-    fun startPhoneMicInService() {
-        val snap = vm.uiState.value
-        val targetAddr = snap.hostAddress.trim()
-        val cleanPin = snap.pinCode.trim()
-        if (cleanPin != snap.pinCode) {
-            vm.update { it.copy(pinCode = cleanPin) }
-        }
-        HostPinStore.savePin(prefs, targetAddr, cleanPin)
-
-        // Warn if targeting an encrypted discovered host with a blank PIN
-        val targetNorm = HostPinStore.normalizeHost(targetAddr)
-        val matchedHost = snap.discoveredHosts.firstOrNull {
-            HostPinStore.normalizeHost(it.addr) == targetNorm
-        }
-        if (matchedHost?.encrypted == true && cleanPin.isEmpty()) {
-            scope.launch {
-                snackbarHostState.showSnackbar(
-                    "${matchedHost.name} requires a PIN — enter it via Target PC → Enter IP / PIN if rejected."
-                )
-            }
-        }
-
-        val intent = Intent(context, AudioEngineService::class.java).apply {
-            action = AudioEngineService.ACTION_START_PHONE_MIC
-            putExtra("HOST_ADDR", targetAddr)
-            putExtra("PIN", cleanPin)
-        }
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        }.onFailure { err ->
-            vm.update { it.copy(sharePhoneMic = false) }
-            scope.launch {
-                snackbarHostState.showSnackbar(
-                    "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
-                )
-            }
-        }
-    }
-
-    fun saveTargetHost(host: String, pin: String) {
-        val cleanHost = host.trim()
-        val cleanPin = pin.trim()
-        if (cleanHost.isEmpty()) return
-        vm.update { it.copy(hostAddress = cleanHost, pinCode = cleanPin) }
-        prefs.edit().putString("last_host_addr", cleanHost).apply()
-        HostPinStore.savePin(prefs, cleanHost, cleanPin)
-        val snapNow = vm.uiState.value
-        if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
-            startPhoneMicInService()
-            scope.launch {
-                snackbarHostState.showSnackbar("Target PC saved & Phone Mic retargeted to $cleanHost")
-            }
-        } else {
-            scope.launch {
-                snackbarHostState.showSnackbar("Target PC saved: $cleanHost")
-            }
-        }
-    }
-
-    fun exportTraceCsvAction() {
-        activeSheet = ActiveSheet.NONE
-        scope.launch {
-            val csv = withContext(Dispatchers.IO) {
-                runCatching { AudioEngineService.nativeExportTraceCsv() }.getOrNull()
-            }
-            if (csv.isNullOrBlank()) {
-                snackbarHostState.showSnackbar("No telemetry trace samples recorded yet")
-            } else {
-                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/csv"
-                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Telemetry Trace")
-                    putExtra(Intent.EXTRA_TEXT, csv)
-                }
-                runCatching {
-                    context.startActivity(Intent.createChooser(sendIntent, "Export Trace CSV"))
-                }
-            }
-        }
-    }
-
-    fun copyAndShareDiagnosticsAction() {
-        activeSheet = ActiveSheet.NONE
-        scope.launch {
-            val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
-            if (diag == null) {
-                snackbarHostState.showSnackbar("Diagnostics unavailable")
-            } else {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
-                    putExtra(Intent.EXTRA_TEXT, diag)
-                }
-                runCatching {
-                    context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
-                }
-                snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)")
-            }
-        }
-    }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startPhoneMicInService()
-        else {
-            vm.update { it.copy(sharePhoneMic = false) }
-            scope.launch { snackbarHostState.showSnackbar("Microphone permission is required to share phone mic") }
-        }
-    }
-
     fun createAudioCaptureProjectionIntent(): Intent {
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -652,6 +498,220 @@ private fun MainScreenContent(
         } else if (!granted) {
             vm.update { it.copy(castPhoneInternalAudio = false) }
             scope.launch { snackbarHostState.showSnackbar("Audio capture permission is required for Party Mode") }
+        }
+    }
+
+    fun launchPartyCastAfterLocalNet() {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            projectionLauncher.launch(createAudioCaptureProjectionIntent())
+        } else {
+            vm.update { it.copy(pendingInternalAudioCast = true) }
+            castAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun launchPhoneMicService() {
+        val snap = vm.uiState.value
+        val targetAddr = snap.hostAddress.trim()
+        val cleanPin = snap.pinCode.trim()
+        if (cleanPin != snap.pinCode) {
+            vm.update { it.copy(pinCode = cleanPin) }
+        }
+        HostPinStore.savePin(prefs, targetAddr, cleanPin)
+
+        // Warn if targeting an encrypted discovered host with a blank PIN
+        val targetNorm = HostPinStore.normalizeHost(targetAddr)
+        val matchedHost = snap.discoveredHosts.firstOrNull {
+            HostPinStore.normalizeHost(it.addr) == targetNorm
+        }
+        if (matchedHost?.encrypted == true && cleanPin.isEmpty()) {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "${matchedHost.name} requires a PIN — enter it via Target PC → Enter IP / PIN if rejected."
+                )
+            }
+        }
+
+        val intent = Intent(context, AudioEngineService::class.java).apply {
+            action = AudioEngineService.ACTION_START_PHONE_MIC
+            putExtra("HOST_ADDR", targetAddr)
+            putExtra("PIN", cleanPin)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }.onFailure { err ->
+            vm.update { it.copy(sharePhoneMic = false) }
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Unable to start phone mic service: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchPhoneMicService()
+        else {
+            vm.update { it.copy(sharePhoneMic = false) }
+            scope.launch { snackbarHostState.showSnackbar("Microphone permission is required to share phone mic") }
+        }
+    }
+
+    val localNetworkPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasLocalNetworkPerm = granted || MainActivity.hasLocalNetworkPermission(context)
+        localNetworkPermDenied = !hasLocalNetworkPerm
+        val queued = pendingLocalNetworkAction
+        pendingLocalNetworkAction = null
+        if (hasLocalNetworkPerm) {
+            AudioEngineService.nativeSetScannerPaused(false)
+            when (queued) {
+                is PendingLocalNetworkAction.Connect ->
+                    launchConnectToHost(queued.addr, queued.isUsb, queued.pin)
+                is PendingLocalNetworkAction.WakeWol ->
+                    sendWolToHost(queued.host)
+                PendingLocalNetworkAction.PhoneMic -> {
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMicPerm) launchPhoneMicService()
+                    else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+                PendingLocalNetworkAction.PartyCast ->
+                    launchPartyCastAfterLocalNet()
+                null -> Unit
+            }
+        } else {
+            scope.launch {
+                val deniedMsg = when (queued) {
+                    is PendingLocalNetworkAction.WakeWol ->
+                        "Local Network permission is required to send Wake-on-LAN packets."
+                    PendingLocalNetworkAction.PhoneMic -> {
+                        vm.update { it.copy(sharePhoneMic = false) }
+                        "Local Network permission is required for Wi-Fi phone mic. USB (127.0.0.1) still works."
+                    }
+                    PendingLocalNetworkAction.PartyCast -> {
+                        vm.update { it.copy(castPhoneInternalAudio = false) }
+                        "Local Network permission is required for Party Mode."
+                    }
+                    else ->
+                        "Local Network permission is needed for Wi-Fi streaming. USB (127.0.0.1) still works."
+                }
+                snackbarHostState.showSnackbar(deniedMsg)
+            }
+        }
+    }
+
+    fun connectToHost(addr: String, isUsb: Boolean? = null, pin: String) {
+        val isLocalLoopback = MainActivity.isLoopbackAddress(addr) ||
+            AudioEngineService.isLoopbackHost(addr)
+        if (!isLocalLoopback &&
+            Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+            !MainActivity.hasLocalNetworkPermission(context)
+        ) {
+            hasLocalNetworkPerm = false
+            pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(addr, isUsb, pin)
+            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+            return
+        }
+        launchConnectToHost(addr, isUsb, pin)
+    }
+
+    fun startPhoneMicInService(): Boolean {
+        val targetAddr = vm.uiState.value.hostAddress.trim()
+        val isLocalLoopback = MainActivity.isLoopbackAddress(targetAddr) ||
+            AudioEngineService.isLoopbackHost(targetAddr)
+        if (!isLocalLoopback &&
+            Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+            !MainActivity.hasLocalNetworkPermission(context)
+        ) {
+            hasLocalNetworkPerm = false
+            pendingLocalNetworkAction = PendingLocalNetworkAction.PhoneMic
+            localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+            return false
+        }
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return false
+        }
+        launchPhoneMicService()
+        return true
+    }
+
+    fun saveTargetHost(host: String, pin: String) {
+        val cleanHost = host.trim()
+        val cleanPin = pin.trim()
+        if (cleanHost.isEmpty()) return
+        vm.update { it.copy(hostAddress = cleanHost, pinCode = cleanPin) }
+        prefs.edit().putString("last_host_addr", cleanHost).apply()
+        HostPinStore.savePin(prefs, cleanHost, cleanPin)
+        val snapNow = vm.uiState.value
+        if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
+            if (startPhoneMicInService()) {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Target PC saved & Phone Mic retargeted to $cleanHost")
+                }
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Target PC saved: $cleanHost")
+            }
+        }
+    }
+
+    fun exportTraceCsvAction() {
+        activeSheet = ActiveSheet.NONE
+        scope.launch {
+            val csv = withContext(Dispatchers.IO) {
+                runCatching { AudioEngineService.nativeExportTraceCsv() }.getOrNull()
+            }
+            if (csv.isNullOrBlank()) {
+                snackbarHostState.showSnackbar("No telemetry trace samples recorded yet")
+            } else {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/csv"
+                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Telemetry Trace")
+                    putExtra(Intent.EXTRA_TEXT, csv)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(sendIntent, "Export Trace CSV"))
+                }
+            }
+        }
+    }
+
+    fun copyAndShareDiagnosticsAction() {
+        activeSheet = ActiveSheet.NONE
+        scope.launch {
+            val diag = withContext(Dispatchers.IO) { buildAndroidDiagnosticsReport(context) }
+            if (diag == null) {
+                snackbarHostState.showSnackbar("Diagnostics unavailable")
+            } else {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("AudioShare Ultra diagnostics", diag))
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra Diagnostics")
+                    putExtra(Intent.EXTRA_TEXT, diag)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostics"))
+                }
+                snackbarHostState.showSnackbar("Diagnostics copied & ready to share (${diag.length} chars)")
+            }
         }
     }
 
@@ -727,7 +787,7 @@ private fun MainScreenContent(
                 !MainActivity.hasLocalNetworkPermission(context)
             ) {
                 hasLocalNetworkPerm = false
-                pendingLanConnect = Triple(linkedHost, null, linkedPin)
+                pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(linkedHost, null, linkedPin)
                 localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
             } else {
                 awaitingConnectResult = !AudioEngineService.isStreaming
@@ -908,7 +968,7 @@ private fun MainScreenContent(
     val resolvedHostName = remember(state.discoveredHosts, state.hostAddress) {
         val normTarget = HostPinStore.normalizeHost(state.hostAddress)
         state.discoveredHosts.firstOrNull { HostPinStore.normalizeHost(it.addr) == normTarget }?.name
-            ?: state.hostAddress.substringBefore(":").ifBlank { "Studio Host" }
+            ?: AudioEngineService.extractHostAddress(state.hostAddress).ifBlank { "Studio Host" }
     }
 
     Scaffold(
@@ -1054,7 +1114,7 @@ private fun MainScreenContent(
                                 !MainActivity.hasLocalNetworkPermission(context)
                             ) {
                                 hasLocalNetworkPerm = false
-                                pendingWolHost = wolHost
+                                pendingLocalNetworkAction = PendingLocalNetworkAction.WakeWol(wolHost)
                                 localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
@@ -1116,9 +1176,10 @@ private fun MainScreenContent(
                             prefs.edit().putString("last_host_addr", addr).apply()
                             val snapNow = vm.uiState.value
                             if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
-                                startPhoneMicInService()
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("Phone Mic retargeted to $addr")
+                                if (startPhoneMicInService()) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Phone Mic retargeted to $addr")
+                                    }
                                 }
                             } else {
                                 scope.launch {
@@ -1267,11 +1328,7 @@ private fun MainScreenContent(
                                         vm.update { it.copy(hostAddress = firstPc.addr, pinCode = savedPin) }
                                     }
                                 }
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context, Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasPerm) startPhoneMicInService()
-                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                startPhoneMicInService()
                             }
                         },
                         onToggleMicMute = {
@@ -1330,14 +1387,14 @@ private fun MainScreenContent(
                         },
                         onTogglePartyCast = { enabled ->
                             if (enabled) {
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context, Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasPerm) {
-                                    projectionLauncher.launch(createAudioCaptureProjectionIntent())
+                                if (Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                                    !MainActivity.hasLocalNetworkPermission(context)
+                                ) {
+                                    hasLocalNetworkPerm = false
+                                    pendingLocalNetworkAction = PendingLocalNetworkAction.PartyCast
+                                    localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
                                 } else {
-                                    vm.update { it.copy(pendingInternalAudioCast = true) }
-                                    castAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    launchPartyCastAfterLocalNet()
                                 }
                             } else {
                                 vm.update { it.copy(castPhoneInternalAudio = false) }
