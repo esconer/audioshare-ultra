@@ -2,13 +2,15 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use audioshare_client_engine::android_aaudio::AAudioInputGuard;
-use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry};
+use audioshare_client_engine::{
+    ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry, StreamPreset,
+};
 use audioshare_host_engine::discovery_and_os::{DiscoveryBeacon, DiscoveryScanner};
 use audioshare_host_engine::virtual_mic::PHONE_MIC_PORT;
 use audioshare_host_engine::{
@@ -44,6 +46,13 @@ static PARTY_DESIRED_BITRATE_KBPS: AtomicU16 = AtomicU16::new(256);
 /// globally so a route report that runs before `android_start_stream` still
 /// seeds the new `ClientEngine` immediately.
 static LAST_REPORTED_BT_DELAY_MS: AtomicU16 = AtomicU16::new(0);
+/// Persisted startup `StreamPreset` (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+/// seeded before `nativeStartClientConfigured` so connect/reconnect never desync.
+static STARTUP_STREAM_PRESET: AtomicU8 = AtomicU8::new(0);
+/// Persisted initial host quality command (`1..=5`, `0` = no change).
+static STARTUP_INITIAL_QUALITY_CMD: AtomicU8 = AtomicU8::new(0);
+/// Persisted initial host compressed bitrate command (`30..=34`, `0` = no change).
+static STARTUP_INITIAL_BITRATE_CMD: AtomicU8 = AtomicU8::new(0);
 
 pub fn get_or_start_scanner() -> &'static DiscoveryScanner {
     GLOBAL_SCANNER.get_or_init(DiscoveryScanner::start)
@@ -95,12 +104,60 @@ const MAX_PARTY_CTRL_PACKETS_PER_TICK: usize = 64;
 /// noise-shaped i16 quantizer on Opus or silent frames.
 const PARTY_SILENCE_PEAK_THRESHOLD: f32 = 3.5 / 32768.0;
 
+/// Lock-free-on-read snapshot cache of local host interface IPs.
+/// Updated on a non-RT background thread so the `SCHED_FIFO` audio TX thread
+/// never invokes `getifaddrs`/netlink syscalls or blocks on a lock.
+struct LocalIpSnapshotCache {
+    snapshot: RwLock<Arc<Vec<IpAddr>>>,
+    generation: AtomicU64,
+}
+
+impl LocalIpSnapshotCache {
+    fn new(initial: Vec<IpAddr>) -> Self {
+        Self {
+            snapshot: RwLock::new(Arc::new(initial)),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    fn current_snapshot(&self) -> (Arc<Vec<IpAddr>>, u64) {
+        let gen = self.generation.load(Ordering::Acquire);
+        let ips = Arc::clone(&*self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
+        (ips, gen)
+    }
+
+    fn publish(&self, next: Vec<IpAddr>) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = Arc::new(next);
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Strictly non-blocking refresh for the RT audio TX loop.
+    /// Returns `true` only when a newer snapshot was swapped in via `Arc::clone`.
+    fn try_refresh_nonblocking(&self, local_ips: &mut Arc<Vec<IpAddr>>, seen_gen: &mut u64) -> bool {
+        let latest_gen = self.generation.load(Ordering::Acquire);
+        if latest_gen == *seen_gen {
+            return false;
+        }
+        match self.snapshot.try_read() {
+            Ok(guard) => {
+                *local_ips = Arc::clone(&guard);
+                *seen_gen = latest_gen;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 pub struct PhoneMicTransmitter {
     running: Arc<AtomicBool>,
     pub mic_input_ring: Arc<BurstDecouplerRing>,
     pub party_telemetry: Arc<PartyHostTelemetry>,
     tx_wake_threshold_samples: Arc<AtomicUsize>,
     _party_beacon: Option<DiscoveryBeacon>,
+    iface_refresh_handle: Option<std::thread::JoinHandle<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -929,10 +986,35 @@ impl PhoneMicTransmitter {
         let ring_clone = Arc::clone(&mic_input_ring);
         let party_telem_clone = Arc::clone(&party_telemetry);
         let wake_threshold_clone = Arc::clone(&tx_wake_threshold_samples);
-        let mut local_ips: Vec<IpAddr> = list_valid_host_interfaces()
-            .into_iter()
-            .map(|iface| iface.ip)
-            .collect();
+        let local_ip_cache = Arc::new(LocalIpSnapshotCache::new(
+            list_valid_host_interfaces()
+                .into_iter()
+                .map(|iface| iface.ip)
+                .collect(),
+        ));
+        let iface_refresh_handle = if !use_hardware_mic {
+            let iface_run = Arc::clone(&running);
+            let iface_cache = Arc::clone(&local_ip_cache);
+            std::thread::Builder::new()
+                .name("as-ultra-iface-refresh".into())
+                .spawn(move || {
+                    while iface_run.load(Ordering::Relaxed) {
+                        std::thread::park_timeout(Duration::from_secs(10));
+                        if !iface_run.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ips: Vec<IpAddr> = list_valid_host_interfaces()
+                            .into_iter()
+                            .map(|iface| iface.ip)
+                            .collect();
+                        iface_cache.publish(ips);
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        let tx_ip_cache = Arc::clone(&local_ip_cache);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-phone-mic-tx".into())
@@ -1023,8 +1105,8 @@ impl PhoneMicTransmitter {
                 // Per-peer authenticated feedback history lives in
                 // `PartyPeerState::feedback_replay` so a feedback update
                 // cannot reset the anti-replay watermark.
+                let (mut local_ips, mut local_ips_gen) = tx_ip_cache.current_snapshot();
                 let mut last_sweep = Instant::now();
-                let mut last_iface_refresh = Instant::now();
                 let mut last_salt_rotation = Instant::now();
                 let mut silent_subframes: u32 = 0;
                 let mut last_tx: Option<Instant> = None;
@@ -1114,16 +1196,10 @@ impl PhoneMicTransmitter {
                         if peers_changed {
                             listener_ips = unique_peer_ip_count(&peers);
                         }
-                        // Enumerating host interfaces walks the OS network
-                        // stack. Keep the 1 s peer-expiry sweep but refresh the
-                        // local-IP allowlist only every 10 s.
-                        if last_iface_refresh.elapsed() >= Duration::from_secs(10) {
-                            last_iface_refresh = Instant::now();
-                            local_ips = list_valid_host_interfaces()
-                                .into_iter()
-                                .map(|iface| iface.ip)
-                                .collect();
-                        }
+                        // Non-blocking snapshot swap from the background
+                        // interface-refresher thread: zero syscalls and zero
+                        // heap allocations on the RT audio TX loop.
+                        tx_ip_cache.try_refresh_nonblocking(&mut local_ips, &mut local_ips_gen);
                     }
                     // Rotate the AEAD session salt every 30 minutes in BOTH
                     // Party Mode and hardware Phone Mic mode so `tx_timestamp_us`
@@ -1238,13 +1314,13 @@ impl PhoneMicTransmitter {
                         // zeroes the capture at the source so peers hear silence.
                         let muted = party_telem_clone.cast_muted.load(Ordering::Relaxed);
                         let mut pkt_peak = 0.0f32;
-                        for idx in 0..subframes_per_pkt {
-                            ring_clone.pop_exact_or_dither(&mut f32_frames[idx], &mut dither_rng);
+                        for frame in f32_frames.iter_mut().take(subframes_per_pkt) {
+                            ring_clone.pop_exact_or_dither(frame, &mut dither_rng);
                             if muted {
-                                f32_frames[idx].fill(0.0);
+                                frame.fill(0.0);
                             }
                             let mut sf_peak = 0.0f32;
-                            for &s in &f32_frames[idx] {
+                            for &s in frame.iter() {
                                 sf_peak = sf_peak.max(s.abs());
                             }
                             pkt_peak = pkt_peak.max(sf_peak);
@@ -1648,6 +1724,7 @@ impl PhoneMicTransmitter {
             party_telemetry,
             tx_wake_threshold_samples,
             _party_beacon,
+            iface_refresh_handle,
             handle: Some(handle),
         })
     }
@@ -1657,8 +1734,14 @@ impl PhoneMicTransmitter {
         if let Some(ref h) = self.handle {
             h.thread().unpark();
         }
+        if let Some(ref h) = self.iface_refresh_handle {
+            h.thread().unpark();
+        }
         drop(self._party_beacon.take());
         if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.iface_refresh_handle.take() {
             let _ = h.join();
         }
     }
@@ -1683,6 +1766,89 @@ pub fn android_install_crash_hook(crash_log_path: &str) {
     });
 }
 
+#[inline]
+pub fn sanitize_initial_quality_cmd(cmd: u8) -> u8 {
+    if (1..=5).contains(&cmd) {
+        cmd
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub fn sanitize_initial_bitrate_cmd(cmd: u8) -> u8 {
+    if (30..=34).contains(&cmd) {
+        cmd
+    } else {
+        0
+    }
+}
+
+/// Seed startup `StreamPreset`, initial quality profile command (`1..=5`, `0` = none),
+/// and initial bitrate command (`30..=34`, `0` = none) before calling
+/// `nativeStartClientConfigured` so connect/reconnect/QuickConnectTile never desync.
+pub fn android_set_startup_preferences(preset: u8, quality_cmd: u8, bitrate_cmd: u8) {
+    STARTUP_STREAM_PRESET.store(StreamPreset::from_u8(preset).as_u8(), Ordering::Relaxed);
+    STARTUP_INITIAL_QUALITY_CMD.store(sanitize_initial_quality_cmd(quality_cmd), Ordering::Relaxed);
+    STARTUP_INITIAL_BITRATE_CMD.store(sanitize_initial_bitrate_cmd(bitrate_cmd), Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_client_startup_options(
+    bass_db: f32,
+    pres_db: f32,
+    treb_db: f32,
+    role: i32,
+    crossfeed: bool,
+    night_mode: bool,
+    gaming_lock: bool,
+) -> ClientStartupOptions {
+    ClientStartupOptions {
+        eq_bass_db_tenths: db_to_tenths(bass_db, -12.0, 12.0),
+        eq_presence_db_tenths: db_to_tenths(pres_db, -12.0, 12.0),
+        eq_treble_db_tenths: db_to_tenths(treb_db, -12.0, 12.0),
+        channel_role: if (0..=4).contains(&role) { role as u8 } else { 0 },
+        enable_binaural_crossfeed: crossfeed,
+        enable_night_mode: night_mode,
+        gaming_mode_hard_lock: gaming_lock,
+        default_codec_backend_command: 21,
+        latency_preset: StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+        initial_quality_cmd: sanitize_initial_quality_cmd(
+            STARTUP_INITIAL_QUALITY_CMD.load(Ordering::Relaxed),
+        ),
+        initial_bitrate_cmd: sanitize_initial_bitrate_cmd(
+            STARTUP_INITIAL_BITRATE_CMD.load(Ordering::Relaxed),
+        ),
+    }
+}
+
+/// Apply a high-level `StreamPreset` (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+/// to both future startup options and any live `ClientEngine`.
+pub fn android_set_stream_preset(preset: u8) {
+    let parsed = StreamPreset::from_u8(preset);
+    STARTUP_STREAM_PRESET.store(parsed.as_u8(), Ordering::Relaxed);
+    if let Some(client) = GLOBAL_ANDROID_CLIENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        client.set_stream_preset(parsed);
+    }
+}
+
+/// Immediately request a UDP socket rebind on the active `ClientEngine` (e.g. on
+/// Android Wi-Fi roam or Doze wake) so streaming recovers in `<50 ms` instead of
+/// waiting for the 3 s silence watchdog.
+pub fn android_trigger_socket_rebind() {
+    if let Some(client) = GLOBAL_ANDROID_CLIENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        client.request_socket_rebind();
+    }
+}
+
 pub fn android_start_stream(
     host_ip_port: &str,
     is_usb: bool,
@@ -1690,13 +1856,14 @@ pub fn android_start_stream(
     pin: Option<&str>,
     dolby_effects: bool,
 ) -> Result<(), String> {
+    let options = build_client_startup_options(0.0, 0.0, 0.0, 0, false, false, false);
     android_start_stream_with_options(
         host_ip_port,
         is_usb,
         gain_db,
         pin,
         dolby_effects,
-        ClientStartupOptions::default(),
+        options,
     )
 }
 
@@ -2184,16 +2351,15 @@ pub mod android_native {
         } else {
             Some(pin_trimmed)
         };
-        let options = ClientStartupOptions {
-            eq_bass_db_tenths: db_to_tenths(bass_db, -12.0, 12.0),
-            eq_presence_db_tenths: db_to_tenths(pres_db, -12.0, 12.0),
-            eq_treble_db_tenths: db_to_tenths(treb_db, -12.0, 12.0),
-            channel_role: if (0..=4).contains(&role) { role as u8 } else { 0 },
-            enable_binaural_crossfeed: crossfeed != 0,
-            enable_night_mode: night_mode != 0,
-            gaming_mode_hard_lock: gaming_lock != 0,
-            default_codec_backend_command: 21,
-        };
+        let options = build_client_startup_options(
+            bass_db,
+            pres_db,
+            treb_db,
+            role,
+            crossfeed != 0,
+            night_mode != 0,
+            gaming_lock != 0,
+        );
         match android_start_stream_with_options(
             &addr_rust,
             is_usb != 0,
@@ -2255,6 +2421,38 @@ pub mod android_native {
         delay_ms: jint,
     ) {
         android_report_bt_delay_ms(delay_ms.clamp(0, u16::MAX as jint) as u16);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetStartupPreferences(
+        _env: JNIEnv,
+        _class: JClass,
+        preset: jint,
+        quality_cmd: jint,
+        bitrate_cmd: jint,
+    ) {
+        android_set_startup_preferences(
+            preset.clamp(0, u8::MAX as jint) as u8,
+            quality_cmd.clamp(0, u8::MAX as jint) as u8,
+            bitrate_cmd.clamp(0, u8::MAX as jint) as u8,
+        );
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetStreamPreset(
+        _env: JNIEnv,
+        _class: JClass,
+        preset: jint,
+    ) {
+        android_set_stream_preset(preset.clamp(0, u8::MAX as jint) as u8);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerSocketRebind(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        android_trigger_socket_rebind();
     }
 
     #[no_mangle]
@@ -3467,5 +3665,96 @@ mod tests {
             40
         );
         assert_eq!(telemetry.pending_media_command.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn test_local_ip_cache_nonblocking_try_refresh_never_blocks_rt() {
+        let initial_ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let updated_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let cache = LocalIpSnapshotCache::new(vec![initial_ip]);
+        let (mut local_ips, mut seen_gen) = cache.current_snapshot();
+        assert_eq!(*local_ips, vec![initial_ip]);
+        assert!(!cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+
+        // Hold a write lock and bump generation to simulate a concurrent
+        // background refresh: RT path must NOT block and must retain prior IPs.
+        {
+            let mut guard = cache.snapshot.write().unwrap();
+            *guard = Arc::new(vec![updated_ip]);
+            cache.generation.fetch_add(1, Ordering::Release);
+            assert!(
+                !cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen),
+                "try_refresh_nonblocking must return immediately when writer holds lock"
+            );
+            assert_eq!(*local_ips, vec![initial_ip]);
+        }
+
+        // Once the writer releases the lock, RT path swaps the Arc cleanly.
+        assert!(cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+        assert_eq!(*local_ips, vec![updated_ip]);
+        // Subsequent tick with no new generation is a fast no-op.
+        assert!(!cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+    }
+
+    #[test]
+    fn test_startup_preferences_sanitization_and_build_options() {
+        android_set_startup_preferences(1, 3, 32);
+        let opts = build_client_startup_options(2.5, -1.0, 4.0, 2, true, true, true);
+        assert_eq!(opts.latency_preset, StreamPreset::Gaming);
+        assert_eq!(opts.initial_quality_cmd, 3);
+        assert_eq!(opts.initial_bitrate_cmd, 32);
+        assert_eq!(opts.eq_bass_db_tenths, 25);
+        assert_eq!(opts.eq_presence_db_tenths, -10);
+        assert_eq!(opts.eq_treble_db_tenths, 40);
+        assert_eq!(opts.channel_role, 2);
+        assert!(opts.enable_binaural_crossfeed);
+        assert!(opts.enable_night_mode);
+        assert!(opts.gaming_mode_hard_lock);
+
+        // Out-of-range commands must sanitize safely to 0 / Balanced.
+        android_set_startup_preferences(99, 99, 10);
+        let sanitized = build_client_startup_options(0.0, 0.0, 0.0, 99, false, false, false);
+        assert_eq!(sanitized.latency_preset, StreamPreset::Balanced);
+        assert_eq!(sanitized.initial_quality_cmd, 0);
+        assert_eq!(sanitized.initial_bitrate_cmd, 0);
+        assert_eq!(sanitized.channel_role, 0);
+
+        // Restore defaults so other tests see clean static state.
+        android_set_startup_preferences(0, 0, 0);
+    }
+
+    #[test]
+    fn test_stream_preset_mapping_and_atomic_default() {
+        android_set_stream_preset(2);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Audiophile
+        );
+        android_set_stream_preset(1);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Gaming
+        );
+        android_set_stream_preset(255);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Balanced
+        );
+    }
+
+    #[test]
+    fn test_trigger_socket_rebind_bumps_telemetry_counter() {
+        // Calling without an active client must never panic.
+        android_trigger_socket_rebind();
+
+        // Verify ClientTelemetry::request_socket_rebind increments monotonically.
+        let telemetry = ClientTelemetry::default();
+        let before = telemetry.force_rebind_seq.load(Ordering::Relaxed);
+        telemetry.request_socket_rebind();
+        telemetry.request_socket_rebind();
+        assert_eq!(
+            telemetry.force_rebind_seq.load(Ordering::Relaxed),
+            before + 2
+        );
     }
 }

@@ -11,6 +11,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.projection.MediaProjection
@@ -33,6 +34,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.R
@@ -273,7 +275,36 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeRequestExclusiveMmapReclaim()
 
         @JvmStatic
+        external fun nativeSetStartupPreferences(preset: Int, qualityCmd: Int, bitrateCmd: Int)
+
+        @JvmStatic
+        external fun nativeSetStreamPreset(preset: Int)
+
+        @JvmStatic
+        external fun nativeTriggerSocketRebind()
+
+        @JvmStatic
         external fun nativeSendMediaCommand(cmdCode: Int)
+
+        /** Map persisted `quality_mode` preference (0..4) to wire command (1..5). */
+        fun qualityModeToMediaCmd(mode: Int): Int = when (mode) {
+            0 -> 1 // Auto
+            1 -> 2 // 16-Bit Lossless
+            2 -> 3 // Gaming (Opus)
+            3 -> 4 // Max Range (2.4G)
+            4 -> 5 // 24-Bit Master
+            else -> 0
+        }
+
+        /** Map persisted `target_bitrate_kbps` preference to wire command (30..34). */
+        fun bitrateKbpsToMediaCmd(kbps: Int): Int = when (kbps) {
+            96 -> 30
+            160 -> 31
+            256 -> 32
+            320 -> 33
+            510 -> 34
+            else -> 0
+        }
 
         @JvmStatic
         external fun nativeConfigureDsp(
@@ -510,6 +541,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var perfHintSession: PerformanceHintManager.Session? = null
+    private var thermalStatusListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var thermalThrottled: Boolean = false
+    private var lastAdpfPlcCount: Long = -1L
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var mediaSession: MediaSession? = null
@@ -544,6 +578,30 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var currentHostAddr: String = ""
     private var currentIsUsb: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
+    private var screenWakeReceiverRegistered: Boolean = false
+    private var lastWakeRebindElapsedMs: Long = 0L
+    private val screenWakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (serviceDestroyed || !isStreaming || currentIsUsb) return
+            val action = intent?.action ?: return
+            val shouldRebind = when (action) {
+                Intent.ACTION_SCREEN_ON -> true
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    pm != null && !pm.isDeviceIdleMode
+                }
+                else -> false
+            }
+            if (!shouldRebind) return
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastWakeRebindElapsedMs < 1500L) return
+            lastWakeRebindElapsedMs = nowMs
+            runCatching {
+                nativeLogEvent(1, "net-roam", "Wake/Doze exit ($action) — triggering socket rebind")
+                nativeTriggerSocketRebind()
+            }
+        }
+    }
     private var remoteMediaPlaying: Boolean = true
         set(value) {
             field = value
@@ -612,6 +670,24 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // next half-second without accumulating delayed callbacks.
     private val adpfHandler = Handler(Looper.getMainLooper())
     private val adpfRefreshRunnable = Runnable { refreshAdpfHintSession() }
+    private val adpfReportRunnable = object : Runnable {
+        override fun run() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            if (serviceDestroyed || serviceStopped || thermalThrottled) return
+            val session = perfHintSession ?: return
+            if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                closeAdpfHintSession()
+                return
+            }
+            val stats = runCatching { nativeGetTelemetry() }.getOrNull()
+            val plcNow = if (stats != null && stats.size > 3) stats[3] else 0L
+            val plcDelta = if (lastAdpfPlcCount >= 0L) (plcNow - lastAdpfPlcCount).coerceAtLeast(0L) else 0L
+            lastAdpfPlcCount = plcNow
+            val actualDurationNs = if (plcDelta > 0L) 2_750_000L else 1_600_000L
+            runCatching { session.reportActualWorkDuration(actualDurationNs) }
+            adpfHandler.postDelayed(this, 1000L)
+        }
+    }
     private val sleepHandler = Handler(Looper.getMainLooper())
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sleepDeadlineElapsedMs: Long = 0L
@@ -1148,9 +1224,29 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } catch (_: Exception) {}
         }
 
-        // Snapshot saved DSP / gaming-lock settings before spawning the native
-        // RX thread so the very first feedback packet and audio frame already
-        // carry the user's configuration atomically.
+        if (!screenWakeReceiverRegistered) {
+            try {
+                val wakeFilter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(
+                        screenWakeReceiver,
+                        wakeFilter,
+                        Context.RECEIVER_NOT_EXPORTED
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(screenWakeReceiver, wakeFilter)
+                }
+                screenWakeReceiverRegistered = true
+            } catch (_: Exception) {}
+        }
+
+        // Snapshot saved DSP, gaming-lock, preset, quality, and bitrate settings
+        // before spawning the native RX thread so connect, reconnect, and
+        // QuickConnectTile launches never desync host and UI.
         val bassDb = prefs.getFloat("bass_db", 0.0f)
         val vocalDb = prefs.getFloat("vocal_db", 0.0f)
         val trebleDb = prefs.getFloat("treble_db", 0.0f)
@@ -1158,12 +1254,24 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val crossfeed = prefs.getBoolean("crossfeed", false)
         val nightMode = prefs.getBoolean("night_mode", false)
         val gamingLock = prefs.getBoolean("gaming_lock", false)
+        val streamPreset = prefs.getInt("stream_preset", 0).coerceIn(0, 2)
+        val qualityMode = prefs.getInt("quality_mode", 0)
+        val targetBitrateKbps = prefs.getInt("target_bitrate_kbps", 256)
+        val initialQualityCmd = qualityModeToMediaCmd(qualityMode)
+        val initialBitrateCmd = bitrateKbpsToMediaCmd(targetBitrateKbps)
 
         // Creating the native AAudio client blocks while the stream is
         // negotiated. The foreground notification is already up (synchronously,
         // on main), so the blocking work can safely move to the engine thread.
         val gen = connectGen.incrementAndGet()
         runOnEngine {
+            runCatching {
+                nativeSetStartupPreferences(
+                    streamPreset,
+                    initialQualityCmd,
+                    initialBitrateCmd
+                )
+            }
             val started = runCatching {
                 nativeStartClientConfigured(
                     hostAddr,
@@ -1379,8 +1487,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                             nativeLogEvent(
                                 1,
                                 "net-roam",
-                                "Network changed/roamed (handle=$handle) — refreshing route"
+                                "Network changed/roamed (handle=$handle) — triggering <50ms socket rebind"
                             )
+                            if (isStreaming && !currentIsUsb) {
+                                nativeTriggerSocketRebind()
+                            }
                         }
                         mainHandler.post {
                             if (!serviceDestroyed && isStreaming) {
@@ -1418,6 +1529,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private fun reportBluetoothRoute(forceSync: Boolean = false) {
         runCatching {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        var matchedDevice: AudioDeviceInfo? = null
         val (fallbackBtDelayMs, routeMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             var matched: Pair<Int, String> = 0 to "None"
             for (device in am.getAudioDevicesForAttributes(MEDIA_MUSIC_ATTRS)) {
@@ -1425,18 +1537,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 145 to "A2DP"
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 60 to "SCO"
                     AudioDeviceInfo.TYPE_BLE_HEADSET,
-                    AudioDeviceInfo.TYPE_BLE_SPEAKER -> 45 to "BLE-Audio"
+                    AudioDeviceInfo.TYPE_BLE_SPEAKER -> 50 to "BLE-Audio"
                     AudioDeviceInfo.TYPE_HEARING_AID -> 65 to "Hearing-Aid"
-                    else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
-                    ) {
-                        45 to "BLE-Audio"
+                    else -> if (device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST) {
+                        50 to "BLE-Audio"
                     } else {
                         null
                     }
                 }
                 if (candidate != null) {
                     matched = candidate
+                    matchedDevice = device
                     break
                 }
             }
@@ -1462,13 +1573,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 // estimate for any active Bluetooth route (A2DP, BLE Audio, SCO).
                 manualOverride
             } else if (fallbackBtDelayMs == 145) {
-                // Android 10-14 blocks reflection on hidden getOutputLatency;
-                // real SBC/AAC/LDAC earbuds typically sit around 185-240 ms.
+                // Try hidden getOutputLatency first; when blocked on Android 10+,
+                // inspect AudioDeviceInfo.audioProfiles (API 31+) to distinguish
+                // LE Audio/LC3, aptX LL, SBC, AAC, and LDAC instead of flat 185 ms.
                 val avdtpMs = runCatching {
                     val m = resolveOutputLatencyMethod(am)
                     (m?.invoke(am, AudioManager.STREAM_MUSIC) as? Int) ?: 0
                 }.getOrDefault(0)
-                if (avdtpMs in 35..450) avdtpMs else 185
+                if (avdtpMs in 35..450) {
+                    avdtpMs
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    estimateA2dpCodecDelayMsApi31(matchedDevice ?: findActiveA2dpDeviceApi31(am))
+                } else {
+                    185
+                }
             } else {
                 fallbackBtDelayMs
             }
@@ -1493,6 +1611,66 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         }.onFailure { err ->
             Log.w("AudioEngineService", "Bluetooth route query skipped: ${err.message}")
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun findActiveA2dpDeviceApi31(am: AudioManager): AudioDeviceInfo? =
+        runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+        }.getOrNull()
+
+    /**
+     * Codec-aware Bluetooth A2DP delay fallback for Android 12+ (API 31+) when
+     * hidden `AudioManager.getOutputLatency` reflection is blocked.
+     * Distinguishes aptX LL (~40 ms), LE Audio/LC3/Opus (~50 ms), AAC-ELD (~90 ms),
+     * SBC (~160 ms), AAC (~190 ms), and hi-res LDAC/LHDC (~210 ms).
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun estimateA2dpCodecDelayMsApi31(device: AudioDeviceInfo?): Int {
+        if (device == null) return 185
+        if (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST)
+        ) {
+            return 50
+        }
+        val productHint = device.productName?.toString()?.lowercase().orEmpty()
+        if (productHint.contains("aptx ll") ||
+            productHint.contains("aptx-ll") ||
+            productHint.contains("low latency")
+        ) {
+            return 40
+        }
+        if (productHint.contains("lc3") || productHint.contains("le audio")) {
+            return 50
+        }
+        val profiles = runCatching { device.audioProfiles }.getOrDefault(emptyList())
+        var sawAac = false
+        var sawHiResRate = false
+        var sawOpus = false
+        var sawAacEld = false
+        for (profile in profiles) {
+            when (profile.format) {
+                AudioFormat.ENCODING_OPUS -> sawOpus = true
+                AudioFormat.ENCODING_AAC_ELD -> sawAacEld = true
+                AudioFormat.ENCODING_AAC_LC,
+                AudioFormat.ENCODING_AAC_HE_V1,
+                AudioFormat.ENCODING_AAC_HE_V2 -> sawAac = true
+            }
+            if (profile.sampleRates.any { it >= 88_200 }) {
+                sawHiResRate = true
+            }
+        }
+        return when {
+            sawOpus -> 50
+            sawAacEld -> 90
+            sawHiResRate || productHint.contains("ldac") -> 210
+            sawAac || productHint.contains("aac") -> 190
+            profiles.isNotEmpty() || productHint.contains("sbc") -> 160
+            else -> 185
         }
     }
 
@@ -1615,20 +1793,88 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             wakeLock?.let { if (!it.isHeld) it.acquire() }
         }
 
+        // Register API 29+ thermal status monitoring so severe/critical thermal
+        // throttling is logged cleanly and ADPF boost hints back off.
+        startThermalMonitoring()
+
         // Android 12+ ADPF (Dynamic Performance Framework): Request a 2.5 ms
-        // real-time scheduler boost for the native audio threads, not for the
-        // service main thread that merely calls JNI.
+        // real-time scheduler hint for native audio threads and report actual
+        // work durations periodically while active.
         refreshAdpfHintSession()
+    }
+
+    private fun startThermalMonitoring() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (thermalStatusListener != null) return
+        runCatching {
+            val powerMgr = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val initialStatus = powerMgr.currentThermalStatus
+            thermalThrottled = initialStatus >= PowerManager.THERMAL_STATUS_SEVERE
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                val isSevere = status >= PowerManager.THERMAL_STATUS_SEVERE
+                val wasSevere = thermalThrottled
+                thermalThrottled = isSevere
+                if (isSevere) {
+                    val label = when (status) {
+                        PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE"
+                        PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
+                        PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
+                        PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
+                        else -> "STATUS_$status"
+                    }
+                    runCatching {
+                        nativeLogEvent(
+                            1,
+                            "thermal",
+                            "Thermal throttling active ($label) — pausing ADPF boost"
+                        )
+                    }
+                    mainHandler.post { closeAdpfHintSession() }
+                } else if (wasSevere) {
+                    runCatching {
+                        nativeLogEvent(0, "thermal", "Thermal status recovered (status=$status)")
+                    }
+                    mainHandler.post {
+                        if (!serviceDestroyed && !serviceStopped) {
+                            refreshAdpfHintSession()
+                        }
+                    }
+                }
+            }
+            powerMgr.addThermalStatusListener(listener)
+            thermalStatusListener = listener
+        }
+    }
+
+    private fun stopThermalMonitoring() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        thermalStatusListener?.let { listener ->
+            runCatching {
+                val powerMgr = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                powerMgr?.removeThermalStatusListener(listener)
+            }
+        }
+        thermalStatusListener = null
+        thermalThrottled = false
+    }
+
+    private fun closeAdpfHintSession() {
+        adpfHandler.removeCallbacks(adpfReportRunnable)
+        lastAdpfPlcCount = -1L
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                perfHintSession?.close()
+            } catch (_: Exception) {
+            }
+            perfHintSession = null
+        }
     }
 
     private fun refreshAdpfHintSession() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        closeAdpfHintSession()
+        if (thermalThrottled) return
         if (!isStreaming && !isPartyCasting && !projectionActive && !micCaptureActive) return
-        try {
-            perfHintSession?.close()
-        } catch (_: Exception) {
-        }
-        perfHintSession = null
         try {
             val hintMgr = getSystemService(PerformanceHintManager::class.java)
             val nativeTids = runCatching { nativeGetRealtimeTids() }
@@ -1636,7 +1882,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .distinct()
                 .toIntArray()
             if (nativeTids.isEmpty()) return
-            perfHintSession = hintMgr?.createHintSession(nativeTids, 2_500_000L)
+            val session = hintMgr?.createHintSession(nativeTids, 2_500_000L) ?: return
+            perfHintSession = session
+            // Immediately report an initial healthy work duration and schedule
+            // periodic updates so PowerHAL never holds an idle unreported session.
+            runCatching { session.reportActualWorkDuration(1_600_000L) }
+            adpfHandler.postDelayed(adpfReportRunnable, 1000L)
         } catch (_: Exception) {
         }
     }
@@ -2433,6 +2684,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } catch (_: Exception) {}
             noisyReceiverRegistered = false
         }
+        if (screenWakeReceiverRegistered) {
+            try {
+                unregisterReceiver(screenWakeReceiver)
+            } catch (_: Exception) {}
+            screenWakeReceiverRegistered = false
+        }
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
@@ -2479,10 +2736,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         broadcastPhoneMicState(false)
         foregroundStarted = false
         adpfHandler.removeCallbacks(adpfRefreshRunnable)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try { perfHintSession?.close() } catch (_: Exception) {}
-            perfHintSession = null
-        }
+        closeAdpfHintSession()
+        stopThermalMonitoring()
         wifiLock?.let { if (it.isHeld) it.release() }
         highPerfWifiLock?.let { if (it.isHeld) it.release() }
         wakeLock?.let { if (it.isHeld) it.release() }

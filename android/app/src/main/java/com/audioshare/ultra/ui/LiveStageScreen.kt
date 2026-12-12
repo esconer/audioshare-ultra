@@ -160,6 +160,7 @@ fun LiveStageScreen(
     sleepRemainingMins: Int,
     activeSpace: Int, // 0 = Listen, 1 = Broadcast
     channelRole: Int,
+    streamPreset: Int,
     qualityMode: Int,
     preampGainDb: Float,
     gamingLock: Boolean,
@@ -190,6 +191,7 @@ fun LiveStageScreen(
     onNextTrack: () -> Unit,
     onPreampChanged: (Float) -> Unit,
     onPreampFinished: () -> Unit,
+    onSelectStreamPreset: (Int) -> Unit,
     onSelectQuickQuality: (mode: Int, mediaCmd: Int) -> Unit,
     onOpenRouteProfile: () -> Unit,
     onTogglePhoneMic: (Boolean) -> Unit,
@@ -386,7 +388,9 @@ fun LiveStageScreen(
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     StreamFeelCard(
+                                        streamPreset = streamPreset,
                                         qualityMode = qualityMode,
+                                        onSelectStreamPreset = onSelectStreamPreset,
                                         onSelectQuickQuality = onSelectQuickQuality,
                                         onOpenPro = onOpenProSheet
                                     )
@@ -431,7 +435,9 @@ fun LiveStageScreen(
                                 onOpenManualPin = onOpenManualPin
                             )
                             StreamFeelCard(
+                                streamPreset = streamPreset,
                                 qualityMode = qualityMode,
+                                onSelectStreamPreset = onSelectStreamPreset,
                                 onSelectQuickQuality = onSelectQuickQuality,
                                 onOpenPro = onOpenProSheet
                             )
@@ -1597,7 +1603,9 @@ private fun StereoVuBarRow(
 
 @Composable
 private fun StreamFeelCard(
+    streamPreset: Int,
     qualityMode: Int,
+    onSelectStreamPreset: (Int) -> Unit,
     onSelectQuickQuality: (mode: Int, mediaCmd: Int) -> Unit,
     onOpenPro: () -> Unit
 ) {
@@ -1631,6 +1639,49 @@ private fun StreamFeelCard(
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.accent
                 )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            val presetPills = listOf(
+                0 to "Balanced",
+                1 to "Gaming",
+                2 to "Audiophile"
+            )
+            presetPills.forEach { (presetIdx, label) ->
+                val selected = streamPreset == presetIdx
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 40.dp)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectStreamPreset(presetIdx)
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) tokens.accentSoft else tokens.unselectedPill,
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) tokens.accent.copy(alpha = 0.55f) else tokens.borderHair
+                    )
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            color = if (selected) tokens.accent else tokens.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
 

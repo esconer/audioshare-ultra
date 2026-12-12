@@ -323,6 +323,13 @@ private fun MainScreenContent(
         )
     }
 
+    fun selectStreamPreset(preset: Int) {
+        val clamped = preset.coerceIn(0, 2)
+        vm.update { it.copy(streamPreset = clamped) }
+        prefs.edit().putInt("stream_preset", clamped).apply()
+        runCatching { AudioEngineService.nativeSetStreamPreset(clamped) }
+    }
+
     fun selectHostQualityMode(mode: Int, mediaCmd: Int) {
         if (!vm.uiState.value.isConnected) {
             scope.launch { snackbarHostState.showSnackbar("Connect to a host to control host mode") }
@@ -1155,6 +1162,7 @@ private fun MainScreenContent(
                         sleepRemainingMins = state.sleepRemainingMins,
                         activeSpace = state.selectedTab.coerceIn(0, 1),
                         channelRole = state.channelRole,
+                        streamPreset = state.streamPreset,
                         qualityMode = state.qualityMode,
                         preampGainDb = state.preampGainDb,
                         gamingLock = state.gamingLock,
@@ -1309,6 +1317,7 @@ private fun MainScreenContent(
                             applyDspLive(updatePreamp = true)
                         },
                         onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
+                        onSelectStreamPreset = { preset -> selectStreamPreset(preset) },
                         onSelectQuickQuality = { mode, cmd -> selectHostQualityMode(mode, cmd) },
                         onOpenRouteProfile = { showRouteProfileDialog = true },
                         onTogglePhoneMic = { enabled ->
