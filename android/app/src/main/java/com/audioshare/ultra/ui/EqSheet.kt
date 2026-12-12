@@ -254,22 +254,25 @@ fun EqSheet(
                                                 2 -> latestOnTrebleChanged(snapped)
                                             }
                                         }
-                                        applyY(down.position.y)
+                                        try {
+                                            applyY(down.position.y)
 
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id }
-                                                ?: event.changes.firstOrNull()
-                                                ?: break
-                                            if (!change.pressed) {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id }
+                                                    ?: event.changes.firstOrNull()
+                                                    ?: break
+                                                if (!change.pressed) {
+                                                    change.consume()
+                                                    break
+                                                }
                                                 change.consume()
-                                                break
+                                                applyY(change.position.y)
                                             }
-                                            change.consume()
-                                            applyY(change.position.y)
+                                        } finally {
+                                            activeDragBand = -1
+                                            latestOnBandFinished()
                                         }
-                                        activeDragBand = -1
-                                        latestOnBandFinished()
                                     }
                                 }
                         ) {
@@ -281,7 +284,7 @@ fun EqSheet(
                             // Horizontal dB reference gridlines (+12, 0, -12)
                             listOf(0.10f, 0.50f, 0.90f).forEach { frac ->
                                 drawLine(
-                                    color = Color.White.copy(alpha = if (frac == 0.50f) 0.16f else 0.06f),
+                                    color = tokens.textPrimary.copy(alpha = if (frac == 0.50f) 0.16f else 0.06f),
                                     start = Offset(0f, h * frac),
                                     end = Offset(w, h * frac),
                                     strokeWidth = 1.dp.toPx()
@@ -292,7 +295,7 @@ fun EqSheet(
                             for (nxFrac in EQ_NODE_X) {
                                 val gx = nxFrac * w
                                 drawLine(
-                                    color = Color.White.copy(alpha = 0.06f),
+                                    color = tokens.textPrimary.copy(alpha = 0.06f),
                                     start = Offset(gx, 0f),
                                     end = Offset(gx, h),
                                     strokeWidth = 1.dp.toPx()

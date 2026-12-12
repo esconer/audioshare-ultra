@@ -47,8 +47,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -560,6 +562,12 @@ fun StudioSlider(
     val currentSteps by rememberUpdatedState(steps)
     val currentHasZeroDetent by rememberUpdatedState(hasZeroDetent)
     val lastEmittedRef = remember { mutableFloatStateOf(value) }
+    val isDraggingRef = remember { mutableStateOf(false) }
+    LaunchedEffect(value) {
+        if (!isDraggingRef.value) {
+            lastEmittedRef.floatValue = value
+        }
+    }
     val insetPx = with(LocalDensity.current) { 13.dp.toPx() }
 
     fun mapXToValue(x: Float, width: Float): Float {
@@ -612,19 +620,30 @@ fun StudioSlider(
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 var dragX = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        dragX = offset.x
-                        emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        dragX += dragAmount
-                        emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
-                    },
-                    onDragEnd = { currentOnFinished?.invoke() },
-                    onDragCancel = { currentOnFinished?.invoke() }
-                )
+                try {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDraggingRef.value = true
+                            dragX = offset.x
+                            emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            dragX += dragAmount
+                            emitWithDetent(mapXToValue(dragX, size.width.toFloat()))
+                        },
+                        onDragEnd = {
+                            isDraggingRef.value = false
+                            currentOnFinished?.invoke()
+                        },
+                        onDragCancel = {
+                            isDraggingRef.value = false
+                            currentOnFinished?.invoke()
+                        }
+                    )
+                } finally {
+                    isDraggingRef.value = false
+                }
             }
     ) {
         val cy = size.height / 2f
@@ -884,7 +903,7 @@ fun FlagshipModalBottomSheet(
                             .width(40.dp)
                             .height(4.dp)
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.20f))
+                            .background(tokens.textPrimary.copy(alpha = 0.20f))
                     )
                 }
                 content()

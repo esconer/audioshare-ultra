@@ -272,7 +272,7 @@ private fun LatencySparklineCard(
 
                 listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
                     drawLine(
-                        color = Color.White.copy(alpha = 0.06f),
+                        color = tokens.textPrimary.copy(alpha = 0.06f),
                         start = Offset(0f, size.height * frac),
                         end = Offset(size.width, size.height * frac),
                         strokeWidth = 1.dp.toPx()

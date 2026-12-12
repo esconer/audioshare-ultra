@@ -33,7 +33,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -104,6 +106,7 @@ fun SpatialStageSheet(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val latestOnSelectRole by rememberUpdatedState(onSelectRole)
 
     val labelTextSizePx = with(density) { 10.sp.toPx() }
     val labelPaint = remember(labelTextSizePx) {
@@ -209,7 +212,7 @@ fun SpatialStageSheet(
                                     }
                                     if (best != null && bestDist <= 44.dp.toPx()) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onSelectRole(best.roleIdx)
+                                        latestOnSelectRole(best.roleIdx)
                                     }
                                 }
                             }

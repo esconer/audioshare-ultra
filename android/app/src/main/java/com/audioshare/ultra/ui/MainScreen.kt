@@ -199,6 +199,12 @@ private fun MainScreenContent(
     var manualAuthInfo by remember { mutableStateOf<String?>(null) }
     var pendingAuthFailureAbort by remember { mutableStateOf(false) }
     var manualPinTargetOnly by remember { mutableStateOf(false) }
+    var manualPinUserEdited by remember { mutableStateOf(false) }
+    LaunchedEffect(activeSheet) {
+        if (activeSheet != ActiveSheet.MANUAL_PIN) {
+            manualPinUserEdited = false
+        }
+    }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
     var djSavedMicMuted by remember { mutableStateOf<Boolean?>(null) }
     var protocolMismatchDismissed by remember { mutableStateOf(false) }
@@ -1515,11 +1521,19 @@ private fun MainScreenContent(
             },
             onHostAddressChange = { nextAddr ->
                 val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
-                vm.update { it.copy(hostAddress = nextAddr, pinCode = savedPin) }
+                vm.update { current ->
+                    val nextPin = if (savedPin.isNotEmpty() && (!manualPinUserEdited || current.pinCode.isEmpty())) {
+                        savedPin
+                    } else {
+                        current.pinCode
+                    }
+                    current.copy(hostAddress = nextAddr, pinCode = nextPin)
+                }
                 manualAuthError = null
                 manualAuthInfo = null
             },
             onPinCodeChange = { nextPin ->
+                manualPinUserEdited = nextPin.isNotEmpty()
                 vm.update { it.copy(pinCode = nextPin) }
                 manualAuthError = null
                 manualAuthInfo = null

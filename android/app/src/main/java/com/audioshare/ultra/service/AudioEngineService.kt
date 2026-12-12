@@ -1637,11 +1637,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         try {
             // This must complete BEFORE getMediaProjection(). The consent
             // data is already in hand, so the system can validate the type.
-            startForegroundNotification(
-                currentHostAddr,
-                currentIsUsb,
-                includeProjectionType = true
-            )
+            if (!startForegroundNotification(
+                    currentHostAddr,
+                    currentIsUsb,
+                    includeProjectionType = true
+                )
+            ) {
+                ensureForegroundBeforeStop()
+                return failPartyCastStart(
+                    "Unable to start MediaProjection foreground service (permission or Android FGS restriction)"
+                )
+            }
             acquireRealtimeHardwareLocks()
 
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -1710,18 +1716,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (muteLocal) {
                         applyLocalPartySpeakerMute(true)
                     }
+                    // Re-publish the notification now isPartyCasting is true so the
+                    // Party Host actions (Mute Cast / Stop Party) replace Pause PC.
+                    if (!startForegroundNotification(
+                            currentHostAddr,
+                            currentIsUsb,
+                            includeProjectionType = true
+                        )
+                    ) {
+                        runCatching { acquired.stop() }
+                        failPartyCastStart(
+                            "Unable to maintain MediaProjection foreground service"
+                        )
+                        return@post
+                    }
                     broadcastPartyCastState(true)
                     runCatching {
                         val captureScope = if (targetUids.isEmpty()) "all apps" else "${targetUids.size} app UID(s)"
                         nativeLogEvent(0, "party-cast", "Party cast started (${targets.size} target(s), $captureScope)")
                     }
-                    // Re-publish the notification now isPartyCasting is true so the
-                    // Party Host actions (Mute Cast / Stop Party) replace Pause PC.
-                    startForegroundNotification(
-                        currentHostAddr,
-                        currentIsUsb,
-                        includeProjectionType = true
-                    )
                     partyMediaHandler.removeCallbacks(partyMediaPollRunnable)
                     partyMediaHandler.postDelayed(partyMediaPollRunnable, 250L)
                     refreshAdpfHintSession()
@@ -1927,7 +1940,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isUsb: Boolean,
         includeMicType: Boolean = micCaptureActive,
         includeProjectionType: Boolean = projectionActive
-    ) {
+    ): Boolean {
         val channelId = "audioshare_ultra_stream"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val chan = NotificationChannel(
@@ -2081,6 +2094,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 try {
                     startForeground(101, notification, type)
                 } catch (sec: SecurityException) {
+                    if (includeProjectionType) {
+                        // Never silently downgrade MEDIA_PROJECTION FGS; caller must abort Party Cast cleanly.
+                        throw sec
+                    }
                     if (type != ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) {
                         startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
                     } else {
@@ -2097,9 +2114,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 startForeground(101, notification)
             }
             foregroundStarted = true
+            return true
         } catch (err: Exception) {
             Log.e("AudioEngineService", "startForeground failed: ${err.message}", err)
             runCatching { nativeLogEvent(2, "fgs", "startForeground failed: ${err.message}") }
+            return false
         }
     }
 
