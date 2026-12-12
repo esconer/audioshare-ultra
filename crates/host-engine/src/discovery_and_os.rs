@@ -455,6 +455,32 @@ fn adb_reverse_targets<'a>(
         .collect()
 }
 
+/// Plan which attached ADB serials need `adb reverse` on this poll.
+///
+/// Unplugged serials are pruned from `armed` so re-plugging a second phone
+/// while another is actively streaming re-arms it immediately. Periodic
+/// re-arming is suppressed whenever `active_sessions > 0` so live USB/ADB
+/// audio tunnels are never disrupted, while newly attached serials are always
+/// returned for immediate arming.
+fn plan_adb_poll_targets<'a>(
+    serials: &'a [String],
+    armed: &mut HashSet<String>,
+    active_sessions: usize,
+    periodic_due: bool,
+) -> Vec<&'a str> {
+    armed.retain(|s| serials.iter().any(|cur| cur == s));
+    let periodic = active_sessions == 0 && periodic_due;
+    adb_reverse_targets(serials, armed, periodic)
+}
+
+/// Number of 50 ms sleep ticks between `adb devices` polls: 2 s when idle,
+/// stretched to 4 s while an ADB session is actively streaming to keep
+/// discovery gentle without starving newly plugged-in phones.
+#[inline]
+const fn adb_poll_interval_ticks(active_sessions: usize) -> usize {
+    if active_sessions > 0 { 80 } else { 40 }
+}
+
 /// Run an `adb` CLI command with periodic `running` checks so `Drop` can kill
 /// a slow/cold-starting `adb` child and join within ~25 ms.
 fn run_adb_interruptible(
@@ -524,90 +550,98 @@ impl AdbUsbWatcher {
                 // so a reattached device is armed immediately.
                 let mut armed_serials: HashSet<String> = HashSet::new();
                 while run_clone.load(Ordering::Relaxed) {
-                    // Pause `adb devices` / `adb reverse` polling while an ADB
-                    // audio session is active so discovery never contends with
-                    // the live USB/ADB audio tunnel.
-                    if watcher_sessions.load(Ordering::Acquire) == 0 {
-                        // Enumerate all attached ADB devices in the "device" state so
-                        // `adb reverse` still succeeds when multiple phones or an
-                        // emulator + phone are connected simultaneously (bare
-                        // `adb get-state` / `adb reverse` fails with "more than one
-                        // device/emulator").
-                        let serials: Vec<String> = run_adb_interruptible(
-                            &["devices"],
-                            &run_clone,
-                            Duration::from_secs(3),
-                            true,
-                        )
-                        .filter(|o| o.status.success())
-                        .map(|o| {
-                            String::from_utf8_lossy(&o.stdout)
-                                .lines()
-                                .skip(1)
-                                .filter_map(|line| {
-                                    let mut parts = line.split_whitespace();
-                                    let serial = parts.next()?;
-                                    let state = parts.next()?;
-                                    if state == "device" && !serial.is_empty() {
-                                        Some(serial.to_string())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                        let has_device = !serials.is_empty();
-
-                        usb_clone.store(has_device, Ordering::Relaxed);
-
-                        // `adb reverse` is not durable across a USB cable yank or
-                        // an ADB daemon restart: the tunnel silently disappears
-                        // while `adb devices` still reports a device. Re-arm on
-                        // initial attach, and periodically only while no session
-                        // is active so discovery never competes with a live
-                        // audio tunnel.
-                        if has_device {
-                            let periodic = watcher_sessions.load(Ordering::Acquire) == 0
-                                && last_reverse
-                                    .map(|t| t.elapsed() >= Duration::from_secs(10))
-                                    .unwrap_or(true);
-                            let targets = adb_reverse_targets(&serials, &armed_serials, periodic);
-                            if !targets.is_empty() {
-                                let port_spec = format!("tcp:{}", port);
-                                let mut any_armed = false;
-                                for serial in targets {
-                                    if watcher_sessions.load(Ordering::Acquire) > 0
-                                        || !run_clone.load(Ordering::Relaxed)
-                                    {
-                                        break;
-                                    }
-                                    let armed_ok = run_adb_interruptible(
-                                        &["-s", serial, "reverse", &port_spec, &port_spec],
-                                        &run_clone,
-                                        Duration::from_secs(3),
-                                        false,
-                                    )
-                                    .map(|o| o.status.success())
-                                    .unwrap_or(false);
-                                    if armed_ok {
-                                        armed_serials.insert(serial.to_string());
-                                        any_armed = true;
-                                    }
+                    // Enumerate all attached ADB devices in the "device" state so
+                    // `adb reverse` still succeeds when multiple phones or an
+                    // emulator + phone are connected simultaneously (bare
+                    // `adb get-state` / `adb reverse` fails with "more than one
+                    // device/emulator"). Keep polling gently even while a session
+                    // is active so a 2nd newly plugged-in phone is still armed.
+                    let serials: Vec<String> = run_adb_interruptible(
+                        &["devices"],
+                        &run_clone,
+                        Duration::from_secs(3),
+                        true,
+                    )
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .skip(1)
+                            .filter_map(|line| {
+                                let mut parts = line.split_whitespace();
+                                let serial = parts.next()?;
+                                let state = parts.next()?;
+                                if state == "device" && !serial.is_empty() {
+                                    Some(serial.to_string())
+                                } else {
+                                    None
                                 }
-                                if any_armed {
-                                    last_reverse = Some(Instant::now());
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    let has_device = !serials.is_empty();
+
+                    usb_clone.store(has_device, Ordering::Relaxed);
+
+                    // `adb reverse` is not durable across a USB cable yank or
+                    // an ADB daemon restart: the tunnel silently disappears
+                    // while `adb devices` still reports a device. Re-arm newly
+                    // attached serials immediately (even during active streaming)
+                    // and only run periodic re-arming when no session is active.
+                    if has_device {
+                        let active = watcher_sessions.load(Ordering::Acquire);
+                        let periodic_due = last_reverse
+                            .map(|t| t.elapsed() >= Duration::from_secs(10))
+                            .unwrap_or(true);
+                        let targets = plan_adb_poll_targets(
+                            &serials,
+                            &mut armed_serials,
+                            active,
+                            periodic_due,
+                        );
+                        if !targets.is_empty() {
+                            let port_spec = format!("tcp:{}", port);
+                            let mut any_armed = false;
+                            for serial in targets {
+                                if !run_clone.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                // If a session became active mid-loop, skip periodic
+                                // re-arms of already-armed serials, but still arm
+                                // newly attached un-armed serials.
+                                if watcher_sessions.load(Ordering::Acquire) > 0
+                                    && armed_serials.contains(serial)
+                                {
+                                    continue;
+                                }
+                                let armed_ok = run_adb_interruptible(
+                                    &["-s", serial, "reverse", &port_spec, &port_spec],
+                                    &run_clone,
+                                    Duration::from_secs(3),
+                                    false,
+                                )
+                                .map(|o| o.status.success())
+                                .unwrap_or(false);
+                                if armed_ok {
+                                    armed_serials.insert(serial.to_string());
+                                    any_armed = true;
                                 }
                             }
-                        } else {
-                            armed_serials.clear();
-                            last_reverse = None;
+                            if any_armed {
+                                last_reverse = Some(Instant::now());
+                            }
                         }
+                    } else {
+                        armed_serials.clear();
+                        last_reverse = None;
                     }
                     // Poll `run_clone` every 50 ms instead of blocking in an
-                    // uninterruptible 2 s sleep so `AdbUsbWatcher::drop()`
-                    // returns immediately without freezing the desktop GUI.
-                    for _ in 0..40 {
+                    // uninterruptible sleep so `AdbUsbWatcher::drop()` returns
+                    // immediately without freezing the desktop GUI.
+                    let sleep_ticks =
+                        adb_poll_interval_ticks(watcher_sessions.load(Ordering::Acquire));
+                    for _ in 0..sleep_ticks {
                         if !run_clone.load(Ordering::Relaxed) {
                             break;
                         }
@@ -2693,6 +2727,40 @@ mod tests {
 
         // Already-armed devices are skipped when the periodic pass is off.
         assert!(adb_reverse_targets(&serials[..1], &armed, false).is_empty());
+    }
+
+    #[test]
+    fn test_plan_adb_poll_targets_arms_second_phone_during_active_session_without_rearming_first() {
+        let mut armed = HashSet::new();
+        armed.insert("phone-a".to_string());
+
+        // Phone A is actively streaming (active_sessions = 1) and periodic timer elapsed:
+        // Phone A must NOT be re-armed, while newly plugged-in Phone B MUST be armed.
+        let both = vec!["phone-a".to_string(), "phone-b".to_string()];
+        let targets = plan_adb_poll_targets(&both, &mut armed, 1, true);
+        assert_eq!(targets, vec!["phone-b"]);
+        armed.insert("phone-b".to_string());
+
+        // Once both are armed and streaming, neither is touched even when periodic_due is true.
+        assert!(plan_adb_poll_targets(&both, &mut armed, 1, true).is_empty());
+
+        // Unplugging Phone B prunes it from `armed`, so replugging it while Phone A streams
+        // arms Phone B again immediately.
+        let only_a = vec!["phone-a".to_string()];
+        assert!(plan_adb_poll_targets(&only_a, &mut armed, 1, true).is_empty());
+        assert!(!armed.contains("phone-b"));
+        assert_eq!(plan_adb_poll_targets(&both, &mut armed, 1, false), vec!["phone-b"]);
+
+        // When idle (active_sessions = 0) and periodic_due is true, all attached serials re-arm.
+        armed.insert("phone-b".to_string());
+        assert_eq!(
+            plan_adb_poll_targets(&both, &mut armed, 0, true),
+            vec!["phone-a", "phone-b"]
+        );
+
+        // Polling slows down gently while a session is active.
+        assert_eq!(adb_poll_interval_ticks(0), 40);
+        assert_eq!(adb_poll_interval_ticks(1), 80);
     }
 
     #[test]

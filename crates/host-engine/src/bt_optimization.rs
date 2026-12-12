@@ -289,6 +289,48 @@ pub fn reset_video_lipsync_offset_blocking() {
     }
 }
 
+/// Tracks session lip-sync updates so host shutdown always runs a synchronous
+/// `0 ms` reset if any non-zero offset was ever applied during the session,
+/// even if an asynchronous `0 ms` reset was already dispatched and still in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LipsyncSessionTracker {
+    last_applied: u16,
+    ever_applied: bool,
+}
+
+impl LipsyncSessionTracker {
+    pub const fn new() -> Self {
+        Self {
+            last_applied: 0,
+            ever_applied: false,
+        }
+    }
+
+    pub fn should_apply(&mut self, lipsync_ms: u16) -> bool {
+        if lipsync_ms != self.last_applied
+            && (lipsync_ms == 0
+                || self.last_applied == 0
+                || lipsync_ms.abs_diff(self.last_applied) >= 10)
+        {
+            self.last_applied = lipsync_ms;
+            if lipsync_ms != 0 {
+                self.ever_applied = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn needs_shutdown_reset(&self) -> bool {
+        self.ever_applied
+    }
+
+    pub fn last_applied_ms(&self) -> u16 {
+        self.last_applied
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MprisPlaybackStatus {
@@ -869,5 +911,34 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
         coalescer.record_sync(0);
         assert_eq!(coalescer.latest(), 0);
         assert_eq!(coalescer.take_pending(), None);
+    }
+
+    #[test]
+    fn test_lipsync_session_tracker_hysteresis_and_shutdown_reset() {
+        let mut tracker = LipsyncSessionTracker::new();
+        assert!(!tracker.needs_shutdown_reset());
+        assert_eq!(tracker.last_applied_ms(), 0);
+        assert!(!tracker.should_apply(0));
+
+        // First non-zero offset applies immediately and arms shutdown reset.
+        assert!(tracker.should_apply(185));
+        assert_eq!(tracker.last_applied_ms(), 185);
+        assert!(tracker.needs_shutdown_reset());
+
+        // Small jitter (< 10 ms) is suppressed.
+        assert!(!tracker.should_apply(190));
+        assert!(!tracker.should_apply(176));
+        assert_eq!(tracker.last_applied_ms(), 185);
+
+        // Delta >= 10 ms applies.
+        assert!(tracker.should_apply(195));
+        assert_eq!(tracker.last_applied_ms(), 195);
+
+        // Async 0 ms reset applies, yet shutdown reset stays armed because a
+        // non-zero offset was applied during the session.
+        assert!(tracker.should_apply(0));
+        assert_eq!(tracker.last_applied_ms(), 0);
+        assert!(tracker.needs_shutdown_reset());
+        assert!(!tracker.should_apply(0));
     }
 }

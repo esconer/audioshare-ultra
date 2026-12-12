@@ -479,11 +479,19 @@ pub(crate) fn spawn_windows_process_loopback(
                         wBitsPerSample: 32,
                         cbSize: 0,
                     };
+                    const WINDOWS_PROCESS_LOOPBACK_BUFFER_HNS: i64 = 100_000; // 10 ms
                     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &fmt, None)
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags,
+                        WINDOWS_PROCESS_LOOPBACK_BUFFER_HNS,
+                        0,
+                        &fmt,
+                        None,
+                    )
                         .map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
                     let sample_evt = OwnedHandle(
                         CreateEventW(None, false, false, None)
@@ -503,7 +511,8 @@ pub(crate) fn spawn_windows_process_loopback(
                     'capture: while active_t.load(std::sync::atomic::Ordering::Relaxed)
                         && running.load(std::sync::atomic::Ordering::Relaxed)
                     {
-                        let _ = WaitForSingleObject(sample_evt.0, 20);
+                        const WINDOWS_PROCESS_LOOPBACK_WAIT_MS: u32 = 10;
+                        let _ = WaitForSingleObject(sample_evt.0, WINDOWS_PROCESS_LOOPBACK_WAIT_MS);
                         if last_liveness_check.elapsed() >= std::time::Duration::from_millis(500) {
                             last_liveness_check = std::time::Instant::now();
                             if !is_windows_pid_alive(target_pid) {
