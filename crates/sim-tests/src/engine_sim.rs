@@ -7,20 +7,21 @@ use std::time::{Duration, Instant};
 
 use audioshare_client_engine::sim_internals::{
     adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots, OwdTracker,
-    clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_for_link,
+    clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_synced,
     decay_expired_scan_shield,
     decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
-    effective_link_ceiling, fifo_target_subframes, hal_burst_margin_for_link,
+    effective_link_ceiling, fifo_target_subframes, gaming_base_target_subframes,
+    hal_burst_margin_for_link,
     heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
     is_link_jittering, is_usb_link, needs_stream_resync, plc_emergency_watermark_samples,
     opus_post_plc_rail_blowup, primary_is_opus, reset_on_plc_burst_resync,
     resync_ahead_subframes, resync_behind_subframes,
     medium_blackout_relock_cushion, should_advance_client_playhead,
     should_arm_medium_blackout_relock, should_hold_missing_slot, should_jump_live_edge_blackout,
-    should_pause_clock_loop, should_relock_medium_blackout, spike_cushion_subframes_with_hal,
-    spike_hold_duration, trim_post_stall_backlog_with_hal,
+    should_relock_medium_blackout, spike_cushion_subframes_with_hal,
+    spike_hold_duration, trim_clean_recovery_backlog_with_hal, trim_post_stall_backlog_with_hal,
     late_drop_cushion_lift_subframes, update_pkt_subframe_count, update_scan_shield,
-    wifi_floor_for_packet, ClientTelemetry, LateDropCushionTracker,
+    wifi_floor_for_packet, ClientTelemetry, ClockLoopPauseTracker, LateDropCushionTracker,
     ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
     ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
     MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
@@ -45,7 +46,7 @@ use audioshare_protocol::opus_codec::{unpack_opus_red_blob, OPUS_LOOKAHEAD_MS};
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
-use audioshare_protocol::wire::{pack_datagram_with_key, ParsedPacket, WireHeader};
+use audioshare_protocol::wire::{pack_datagram_with_key, ParsedPacket, StreamPreset, WireHeader};
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
 };
@@ -88,6 +89,7 @@ pub enum TransportMode {
     WifiTrackSwitchShortGap,
     WifiDtxReorderedHbResume,
     WifiSpikeThenCleanRecovery,
+    WifiMultiSpike30sRecovery,
     WifiDupAndReorderStorm,
     SeqWrapMidClump,
     WifiBtA2dpCoexTorture,
@@ -124,6 +126,7 @@ impl TransportMode {
             Self::WifiTrackSwitchShortGap,
             Self::WifiDtxReorderedHbResume,
             Self::WifiSpikeThenCleanRecovery,
+            Self::WifiMultiSpike30sRecovery,
             Self::WifiDupAndReorderStorm,
             Self::SeqWrapMidClump,
             Self::WifiBtA2dpCoexTorture,
@@ -160,6 +163,7 @@ impl TransportMode {
             Self::WifiTrackSwitchShortGap => "wifi_track_switch_short_gap",
             Self::WifiDtxReorderedHbResume => "wifi_dtx_reordered_hb_resume",
             Self::WifiSpikeThenCleanRecovery => "wifi_spike_then_clean_recovery",
+            Self::WifiMultiSpike30sRecovery => "wifi_multi_spike_30s_recovery",
             Self::WifiDupAndReorderStorm => "wifi_dup_and_reorder_storm",
             Self::SeqWrapMidClump => "seq_wrap_mid_clump",
             Self::WifiBtA2dpCoexTorture => "wifi_bt_a2dp_coex_torture",
@@ -319,6 +323,8 @@ pub struct SimConfig {
     /// Optional deterministic interval (ms) that forces alternating
     /// `Lossless16 <-> OpusRld(192)` codec switches on the host TX path.
     pub forced_codec_toggle_ms: Option<f64>,
+    /// Client stream latency preset (`Balanced`, `Gaming`, or `Audiophile`).
+    pub stream_preset: StreamPreset,
 }
 
 impl Default for SimConfig {
@@ -342,6 +348,7 @@ impl Default for SimConfig {
             uplink_feedback_delay_ms: None,
             tx_timestamp_offset_us: 0,
             forced_codec_toggle_ms: None,
+            stream_preset: StreamPreset::Balanced,
         }
     }
 }
@@ -664,6 +671,59 @@ pub fn presets() -> Vec<ScenarioPreset> {
             },
         },
         ScenarioPreset {
+            id: "wifi_bt_a2dp_coex_torture",
+            description: "Wi-Fi + BT A2DP coexistence torture (periodic 180-220ms BT scan bursts, 44.1kHz 20ms HAL)",
+            config: SimConfig {
+                name: "wifi_bt_a2dp_coex_torture".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiBtA2dpCoexTorture,
+                codec: CodecChoice::SmartAuto,
+                cap_rate_hz: 48_000,
+                out_rate_hz: 44_100,
+                hal_period_ms: 20.0,
+                bt_coex: true,
+                duration_sec: 16.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_mesh_roaming_blackout",
+            description: "Wi-Fi mesh AP roaming with 500ms blackout and post-roam jitter recovery",
+            config: SimConfig {
+                name: "wifi_mesh_roaming_blackout".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiMeshRoamingBlackout,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 18.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "wifi_multi_spike_30s_recovery",
+            description: "2 harsh 4s AP clump spikes (4-8s, 12-16s) followed by 30s clean tail recovery",
+            config: SimConfig {
+                name: "wifi_multi_spike_30s_recovery".into(),
+                signal: SignalKind::SlowHighDuo,
+                transport: TransportMode::WifiMultiSpike30sRecovery,
+                codec: CodecChoice::SmartAuto,
+                duration_sec: 46.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
+            id: "gaming_vs_balanced_wifi_moderate",
+            description: "StreamPreset::Gaming low-latency lock on WifiModerate (paired against Balanced)",
+            config: SimConfig {
+                name: "gaming_vs_balanced_wifi_moderate".into(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiModerate,
+                codec: CodecChoice::SmartAuto,
+                stream_preset: StreamPreset::Gaming,
+                duration_sec: 14.0,
+                ..Default::default()
+            },
+        },
+        ScenarioPreset {
             id: "wifi_bt_a2dp_44k1_coex",
             description: "48kHz capture -> 44.1kHz HAL (20ms / 882-frame burst) + BT A2DP coex on WifiModerate",
             config: SimConfig {
@@ -792,7 +852,8 @@ impl NetworkChannel {
             | TransportMode::WifiClean35ToCongested10Airtime => 35_100.0,
             TransportMode::WifiLiveEdgeHeavy60 => 1_800.0,
             TransportMode::WifiDolbySession2 => 1_500.0,
-            TransportMode::WifiSpikeThenCleanRecovery => 4_100.0,
+            TransportMode::WifiSpikeThenCleanRecovery
+            | TransportMode::WifiMultiSpike30sRecovery => 4_100.0,
             TransportMode::SeqWrapMidClump => 120.0,
             TransportMode::WifiBtA2dpCoexTorture => 850.0,
             _ => 2_000.0,
@@ -1260,8 +1321,12 @@ impl NetworkChannel {
                     }
                 }
             }
-            TransportMode::WifiSpikeThenCleanRecovery => {
-                if !(4_000.0..8_000.0).contains(&send_t) {
+            TransportMode::WifiSpikeThenCleanRecovery
+            | TransportMode::WifiMultiSpike30sRecovery => {
+                let in_spike = (4_000.0..8_000.0).contains(&send_t)
+                    || (self.env.transport == TransportMode::WifiMultiSpike30sRecovery
+                        && (12_000.0..16_000.0).contains(&send_t));
+                if !in_spike {
                     if self.rng.next_f64() < 0.0005 {
                         counters.packets_lost += 1;
                         return;
@@ -1402,6 +1467,13 @@ impl NetworkChannel {
             | TransportMode::WifiLatencyRamp190 => 8.0,
             TransportMode::WifiSpikeThenCleanRecovery => {
                 if (4_000.0..8_000.0).contains(&t_ms) {
+                    8.0
+                } else {
+                    0.0
+                }
+            }
+            TransportMode::WifiMultiSpike30sRecovery => {
+                if (4_000.0..8_000.0).contains(&t_ms) || (12_000.0..16_000.0).contains(&t_ms) {
                     8.0
                 } else {
                     0.0
@@ -1634,6 +1706,10 @@ pub(crate) struct ClientRxState {
     last_rx_packet_ms: Option<f64>,
     last_audio_rx_instant: Option<Instant>,
     clock_anchor: ClockSetpointAnchor,
+    clock_pause_tracker: ClockLoopPauseTracker,
+    gaming_mode_hard_lock: bool,
+    clean_recovery_windows: u16,
+    clean_recovery_trim_until: Option<Instant>,
     backwards_resync_candidate: Option<(u16, u16)>,
     stream_initialized: bool,
     prebuffer_ready: bool,
@@ -1693,6 +1769,10 @@ impl ClientRxState {
             last_rx_packet_ms: None,
             last_audio_rx_instant: None,
             clock_anchor: ClockSetpointAnchor::default(),
+            clock_pause_tracker: ClockLoopPauseTracker::default(),
+            gaming_mode_hard_lock: false,
+            clean_recovery_windows: 0,
+            clean_recovery_trim_until: None,
             backwards_resync_candidate: None,
             stream_initialized: false,
             prebuffer_ready: false,
@@ -2368,7 +2448,12 @@ pub(crate) fn refill_rx_fifo(
     } else {
         rx.adaptive_wifi_subframes
     };
-    let base_target = effective_adaptive.max(hal_burst_sf + hal_margin_sf);
+    let base_target = if rx.gaming_mode_hard_lock {
+        gaming_base_target_subframes(rx.last_pkt_subframe_count, rx.jitter_estimate_us)
+            .max(hal_burst_sf + hal_margin_sf)
+    } else {
+        effective_adaptive.max(hal_burst_sf + hal_margin_sf)
+    };
     let base_fifo_subframes = fifo_target_subframes(base_target);
     if base_fifo_subframes + 2 <= rx.prev_clock_target_subframes {
         rx.resampler.reset_clock_window();
@@ -2423,15 +2508,34 @@ pub(crate) fn refill_rx_fifo(
         let mut net_sf =
             (rx.latest_rx_seq.wrapping_add(1).wrapping_sub(rx.next_play_seq) as i16).max(0) as f32;
         let old_play = rx.next_play_seq;
-        if trim_post_stall_backlog_with_hal(
-            rx.latest_rx_seq,
-            &mut rx.next_play_seq,
-            &mut net_sf,
-            fifo_sf,
-            base_target.max(rx.resampler.samples_to_subframes(fifo_watermark)),
-            rx.last_pkt_subframe_count,
-            hal_burst_sf,
-        ) {
+        let effective_trim_target =
+            base_target.max(rx.resampler.samples_to_subframes(fifo_watermark));
+        let trimmed_now = if let Some(deadline) = rx.clean_recovery_trim_until {
+            if fifo_sf <= effective_trim_target + 1.0 || now >= deadline {
+                rx.clean_recovery_trim_until = None;
+                trim_clean_recovery_backlog_with_hal(
+                    rx.latest_rx_seq,
+                    &mut rx.next_play_seq,
+                    &mut net_sf,
+                    fifo_sf,
+                    effective_trim_target,
+                    rx.last_pkt_subframe_count,
+                )
+            } else {
+                false
+            }
+        } else {
+            trim_post_stall_backlog_with_hal(
+                rx.latest_rx_seq,
+                &mut rx.next_play_seq,
+                &mut net_sf,
+                fifo_sf,
+                effective_trim_target,
+                rx.last_pkt_subframe_count,
+                hal_burst_sf,
+            )
+        };
+        if trimmed_now {
             counters.backlog_trims += 1;
             rx.resampler.reset_clock_window();
             let skipped = rx.next_play_seq.wrapping_sub(old_play) as i16;
@@ -2802,13 +2906,18 @@ pub(crate) fn step_rx_clock_sample(
         let cur_base = rx
             .initial_wifi_floor
             .max(hal_burst_sf_fixed + hal_margin_sf_fixed);
-        let cur_target = rx
-            .adaptive_wifi_subframes
-            .max(hal_burst_sf_fixed + hal_margin_sf_fixed);
+        let cur_target = if rx.gaming_mode_hard_lock {
+            gaming_base_target_subframes(rx.last_pkt_subframe_count, rx.jitter_estimate_us)
+                .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
+        } else {
+            rx.adaptive_wifi_subframes
+                .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
+        };
+        let bundle_mean_sf = (rx.last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
         let base_wm_sf = fifo_target_subframes(cur_base) as f32;
-        let base_setpoint = (base_wm_sf - 0.5 * hal_burst_sf_fixed).max(1.0);
+        let base_setpoint = (base_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
         let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
-        if should_pause_clock_loop(
+        if rx.clock_pause_tracker.should_pause(
             fifo_subframes,
             cur_wm_sf,
             net_subframes,
@@ -2818,8 +2927,11 @@ pub(crate) fn step_rx_clock_sample(
             rx.resampler.reset_clock_window();
             return;
         }
-        let raw_setpoint = (cur_wm_sf - 0.5 * hal_burst_sf_fixed).max(1.0);
+        let raw_setpoint = (cur_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
         let obs = clock_loop_observation(net_subframes, fifo_subframes);
+        rx.resampler.set_low_jitter_fast_acq(
+            rx.jitter_estimate_us < 2000.0 && rx.consecutive_empty_ticks == 0,
+        );
         if let Some(target_sp) = rx.clock_anchor.update(
             ClockAnchorSample {
                 obs,
@@ -2858,14 +2970,31 @@ pub(crate) fn step_rx_feedback_window(
             SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
         );
     }
-    if rx.adaptive_wifi_subframes > rx.initial_wifi_floor
-        && now >= rx.cushion_hold_until
-        && raw <= ADAPTIVE_DECAY_MAX_FEC_PERMILLE
-    {
+    if raw > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
+        rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
+        rx.clean_recovery_windows = 0;
+    } else if !rx.server_dtx_silent && rx.prebuffer_ready && now >= rx.cushion_hold_until {
+        if raw == 0 && rx.consecutive_empty_ticks == 0 {
+            rx.clean_recovery_windows = rx.clean_recovery_windows.saturating_add(1);
+        } else {
+            rx.clean_recovery_windows = 0;
+        }
         let bt_floor = bt_coex_floor_for_link(configured_floor, bt_active);
         let floor = wifi_floor_for_packet(bt_floor, rx.last_pkt_subframe_count);
-        rx.adaptive_wifi_subframes =
-            decay_adaptive_cushion_for_link(rx.adaptive_wifi_subframes, floor, raw, usb_link);
+        let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
+            rx.adaptive_wifi_subframes,
+            floor,
+            raw,
+            usb_link,
+            rx.scan_shield_subframes,
+            rx.clean_recovery_windows,
+        );
+        rx.adaptive_wifi_subframes = next_adaptive;
+        if consolidate_trim {
+            rx.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
+        }
+    } else {
+        rx.clean_recovery_windows = 0;
     }
     raw
 }
@@ -3029,6 +3158,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let mut host = HostTxState::new(config, t0);
     let mut net = NetworkChannel::new(config.transport, bt_active);
     let mut rx = ClientRxState::new(config.out_rate_hz, target_buffer_subframes, bt_active, t0);
+    rx.gaming_mode_hard_lock = config.stream_preset.enables_gaming_lock();
     if config.tx_timestamp_offset_us != 0 {
         // Offset RX by -1.5 s relative to TX so TX and RX wrap u32::MAX at distinct times.
         rx.rx_ts_offset_us = config.tx_timestamp_offset_us.wrapping_sub(1_500_000);

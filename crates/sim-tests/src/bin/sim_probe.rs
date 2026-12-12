@@ -10,6 +10,7 @@ use audioshare_sim_tests::engine_sim::{
     build_preset, presets, run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
 };
 use audioshare_sim_tests::metrics::{write_wav, QualityReport, WavFormat};
+use audioshare_protocol::wire::StreamPreset;
 use audioshare_sim_tests::signals::SignalKind;
 use audioshare_sim_tests::trace_replay::{parse_trace_file, replay_trace, ReplayConfig};
 
@@ -36,6 +37,7 @@ OPTIONS:
   --sf <1..4>                Subframes per TX packet
   --bt-coex                  Simulate BT A2DP coexistence on Wi-Fi
   --smart-dtx                Enable Smart DTX silence suppression
+  --preset-mode <mode>       Stream latency preset: balanced | gaming | audiophile
   --trace-in <path>          Replay a packet arrival CSV trace instead of live TX+network
   --events                   Print chronological SimEvent timeline
   --dump-wav <dir>           Write aligned ref.wav, out.wav, and diff.wav (32-bit float) into <dir>
@@ -337,6 +339,18 @@ fn main() {
             }
             "--bt-coex" => cfg.bt_coex = true,
             "--smart-dtx" => cfg.smart_dtx = true,
+            "--preset-mode" => {
+                let v = next_val(&mut i, arg);
+                cfg.stream_preset = match v.to_ascii_lowercase().as_str() {
+                    "balanced" => StreamPreset::Balanced,
+                    "gaming" => StreamPreset::Gaming,
+                    "audiophile" => StreamPreset::Audiophile,
+                    _ => {
+                        eprintln!("error: unknown --preset-mode '{v}' (expected balanced|gaming|audiophile)");
+                        process::exit(2);
+                    }
+                };
+            }
             "--trace-in" => trace_in = Some(PathBuf::from(next_val(&mut i, arg))),
             "--dump-wav" => {
                 dump_wav = Some(PathBuf::from(next_val(&mut i, arg)));

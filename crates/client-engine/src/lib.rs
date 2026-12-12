@@ -28,6 +28,7 @@ use audioshare_protocol::opus_codec::{
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
+pub use audioshare_protocol::StreamPreset;
 use audioshare_protocol::wire::{
     is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, ParsedPacket, WireError,
     CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC,
@@ -67,6 +68,14 @@ pub struct ClientStartupOptions {
     pub gaming_mode_hard_lock: bool,
     /// Compressed-codec backend command sent at startup (`21` = Opus RLD).
     pub default_codec_backend_command: u8,
+    /// High-level streaming preset (`Balanced`, `Gaming`, `Audiophile`).
+    pub latency_preset: StreamPreset,
+    /// Optional initial quality profile command (`1..=5`, `0` = no change)
+    /// applied on connect and restored on socket-rebind reconnect.
+    pub initial_quality_cmd: u8,
+    /// Optional initial compressed bitrate command (`30..=34`, `0` = no change)
+    /// applied on connect and restored on socket-rebind reconnect.
+    pub initial_bitrate_cmd: u8,
 }
 
 impl Default for ClientStartupOptions {
@@ -80,6 +89,9 @@ impl Default for ClientStartupOptions {
             enable_night_mode: false,
             gaming_mode_hard_lock: false,
             default_codec_backend_command: 21,
+            latency_preset: StreamPreset::Balanced,
+            initial_quality_cmd: 0,
+            initial_bitrate_cmd: 0,
         }
     }
 }
@@ -477,6 +489,52 @@ fn decay_adaptive_cushion(adaptive: f32, floor: f32, fec_permille: u16) -> f32 {
     decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false)
 }
 
+/// Synchronized post-spike cushion decay for live Wi-Fi / USB streams.
+///
+/// Returns `(next_adaptive, consolidate_trim)`:
+/// - On USB links, delegates to [`decay_adaptive_cushion_for_link`].
+/// - On a genuinely clean Wi-Fi link (`fec_permille == 0`, at least 2
+///   consecutive clean 500 ms windows past the stability hold) with large
+///   excess cushion (`adaptive - floor > 6.0` sf), collapses `adaptive` to
+///   `floor` in a single step and signals `consolidate_trim = true` so the
+///   RX loop waits for the decoupler to drain and performs one single
+///   declicked trim instead of 8 fragmented 500 ms skips.
+/// - Otherwise (low-FEC Wi-Fi `1..=15‰`, active/decaying scan shield before
+///   sustained clean confirmation, or small `<= 6.0 sf` excess), caps the
+///   per-window step so the clock resampler drains it smoothly without
+///   tripping `trim_post_stall_backlog_with_hal` mid-song.
+#[inline]
+fn decay_adaptive_cushion_synced(
+    adaptive: f32,
+    floor: f32,
+    fec_permille: u16,
+    usb_link: bool,
+    scan_shield_subframes: f32,
+    clean_recovery_windows: u16,
+) -> (f32, bool) {
+    if adaptive <= floor || fec_permille > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
+        return (adaptive, false);
+    }
+    if usb_link {
+        return (
+            decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, true),
+            false,
+        );
+    }
+    let excess = adaptive - floor;
+    if fec_permille == 0 && clean_recovery_windows >= 2 && excess > 6.0 {
+        return (floor, true);
+    }
+    let max_step = if scan_shield_subframes > 0.0 || fec_permille > 0 {
+        SCAN_SHIELD_DECAY_STEP_SUBFRAMES * 2.0
+    } else {
+        0.50
+    };
+    let raw_next = decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false);
+    let step = (adaptive - raw_next).min(max_step);
+    ((adaptive - step).max(floor), false)
+}
+
 const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
 
 #[inline]
@@ -514,6 +572,7 @@ fn spike_hold_duration(
 ///   true post-stall clump overflow from a single delayed/reordered packet where
 ///   `fifo_subframes` drained by the same amount that `net_subframes` grew).
 #[inline]
+#[allow(dead_code)]
 fn should_pause_clock_loop(
     fifo_subframes: f32,
     wm_subframes: f32,
@@ -583,6 +642,51 @@ mod rx_state {
         pub pkt_subframes: u8,
     }
 
+    /// Stateful wrapper around [`super::should_pause_clock_loop`] that pauses
+    /// on genuine transient AP clumps and radio stalls, but releases the pause
+    /// if steady non-stalled excess in `(pkt+2, 2*pkt+5]` persists for
+    /// `>= 120` clock ticks (`300 ms`) so the resampler drains it smoothly
+    /// instead of deadlocking at `ppm ~= 0`.
+    #[derive(Default)]
+    pub struct ClockLoopPauseTracker {
+        sustained_ap_clump_ticks: u16,
+    }
+
+    impl ClockLoopPauseTracker {
+        const STEADY_EXCESS_RELEASE_TICKS: u16 = 120;
+
+        #[inline]
+        #[allow(dead_code)]
+        pub fn reset(&mut self) {
+            self.sustained_ap_clump_ticks = 0;
+        }
+
+        #[inline]
+        pub fn should_pause(
+            &mut self,
+            fifo_subframes: f32,
+            wm_subframes: f32,
+            net_subframes: f32,
+            pkt_subframes: u8,
+            radio_stalled: bool,
+        ) -> bool {
+            if fifo_subframes > wm_subframes + 2.0 || radio_stalled {
+                self.sustained_ap_clump_ticks = 0;
+                return true;
+            }
+            let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+            let ap_clump = net_subframes > clump_limit
+                && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+            if ap_clump {
+                self.sustained_ap_clump_ticks = self.sustained_ap_clump_ticks.saturating_add(1);
+                self.sustained_ap_clump_ticks < Self::STEADY_EXCESS_RELEASE_TICKS
+            } else {
+                self.sustained_ap_clump_ticks = 0;
+                false
+            }
+        }
+    }
+
     #[derive(Default)]
     pub struct ClockSetpointAnchor {
         warmup_skip: u8,
@@ -648,7 +752,7 @@ mod rx_state {
                 anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
-            } else if upper_bound > anchor + 1.0 || inflated_above_raw || below_raw {
+            } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
                 self.win_obs_sum += sample.obs as f64;
                 self.win_obs_count += 1;
                 if self.win_obs_count >= 200 {
@@ -656,7 +760,7 @@ mod rx_state {
                     self.win_obs_sum = 0.0;
                     self.win_obs_count = 0;
                     if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
-                        || (mean > anchor + 2.5 && upper_bound > anchor + 1.0)
+                        || (mean > anchor + 2.5 && sample.raw_setpoint > anchor + 1.0)
                     {
                         let target_up = mean.clamp(lower_bound, upper_bound);
                         if target_up > anchor {
@@ -1021,7 +1125,8 @@ mod rx_state {
 }
 
 use rx_state::{
-    ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusDecodedTail, OpusPacketSlot, OwdTracker,
+    ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor, LossWindow, OpusDecodedTail,
+    OpusPacketSlot, OwdTracker,
 };
 
 /// Update `last_played` at the playhead and return `true` if and only if
@@ -1239,6 +1344,39 @@ fn trim_post_stall_backlog(
         pkt_subframes,
         0.0,
     )
+}
+
+/// Consolidated single-step clean-recovery trim once the decoupler has drained
+/// down to `target_buf + 2.0` after a post-spike cushion collapse.
+///
+/// Leaves one packet (`pkt_subframes`) of sequencer headroom on top of the
+/// full decoupler so the un-deadlocked clock resampler can smoothly bleed out
+/// the final few milliseconds with zero PLC and zero further trims.
+#[inline]
+fn trim_clean_recovery_backlog_with_hal(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+) -> bool {
+    let keep_margin = ((pkt_subframes.max(1) as f32) * 0.5).max(1.0);
+    let combined = *net_subframes + fifo_subframes;
+    if combined <= target_buf + keep_margin + 1.5 {
+        return false;
+    }
+    let max_net = (target_buf + keep_margin - fifo_subframes)
+        .max(1.0)
+        .min(*net_subframes);
+    let keep = max_net.floor() as u16;
+    let new_next = latest_rx_seq.wrapping_add(1).wrapping_sub(keep);
+    if (new_next.wrapping_sub(*next_play_seq) as i16) < 4 {
+        return false;
+    }
+    *next_play_seq = new_next;
+    *net_subframes = keep as f32;
+    true
 }
 
 /// Take at most one pending control command for this feedback packet.
@@ -1855,7 +1993,9 @@ pub mod sim_internals {
     pub use audioshare_protocol::wire::CodecMode;
 
     pub use super::rx_state::OpusPacketSlot as OpusRingSlot;
-    pub use super::rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow, OwdTracker};
+    pub use super::rx_state::{
+        ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor, LossWindow, OwdTracker,
+    };
     pub use super::ClientTelemetry;
 
     pub const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize =
@@ -2002,6 +2142,11 @@ pub mod sim_internals {
     }
 
     #[inline]
+    pub fn gaming_base_target_subframes(pkt_subframes: u8, jitter_us: f32) -> f32 {
+        super::gaming_base_target_subframes(pkt_subframes, jitter_us)
+    }
+
+    #[inline]
     pub fn decay_adaptive_cushion_for_link(
         adaptive: f32,
         floor: f32,
@@ -2009,6 +2154,25 @@ pub mod sim_internals {
         usb_link: bool,
     ) -> f32 {
         super::decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, usb_link)
+    }
+
+    #[inline]
+    pub fn decay_adaptive_cushion_synced(
+        adaptive: f32,
+        floor: f32,
+        fec_permille: u16,
+        usb_link: bool,
+        scan_shield_subframes: f32,
+        clean_recovery_windows: u16,
+    ) -> (f32, bool) {
+        super::decay_adaptive_cushion_synced(
+            adaptive,
+            floor,
+            fec_permille,
+            usb_link,
+            scan_shield_subframes,
+            clean_recovery_windows,
+        )
     }
 
     #[inline]
@@ -2044,6 +2208,25 @@ pub mod sim_internals {
             target_buf,
             pkt_subframes,
             hal_burst_sf,
+        )
+    }
+
+    #[inline]
+    pub fn trim_clean_recovery_backlog_with_hal(
+        latest_rx_seq: u16,
+        next_play_seq: &mut u16,
+        net_subframes: &mut f32,
+        fifo_subframes: f32,
+        target_buf: f32,
+        pkt_subframes: u8,
+    ) -> bool {
+        super::trim_clean_recovery_backlog_with_hal(
+            latest_rx_seq,
+            next_play_seq,
+            net_subframes,
+            fifo_subframes,
+            target_buf,
+            pkt_subframes,
         )
     }
 
@@ -2584,6 +2767,23 @@ fn pending_hardware_delay_ms(
     Some(delay_ms)
 }
 
+/// Numeric value of Android NDK `AAUDIO_PERFORMANCE_MODE_NONE` (normal mixer).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const AAUDIO_PERFORMANCE_MODE_NONE_ID: i32 = 10;
+
+/// Returns `true` when the opened AAudio stream is effectively running on the
+/// normal AudioFlinger mixer — either because `PERFORMANCE_MODE_NONE` was
+/// explicitly requested (Dolby / system EQ) or because the HAL silently
+/// downgraded a low-latency request to `AAUDIO_PERFORMANCE_MODE_NONE`.
+#[inline]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn aaudio_is_effective_normal_mixer(
+    normal_mixer_request: bool,
+    granted_performance_mode: i32,
+) -> bool {
+    normal_mixer_request || granted_performance_mode == AAUDIO_PERFORMANCE_MODE_NONE_ID
+}
+
 /// Returns `true` when AAudio should start double-buffered (`2 * burst`) rather
 /// than using the single-burst raw low-latency floor:
 ///
@@ -3026,6 +3226,12 @@ pub struct ClientTelemetry {
     pub enable_binaural_crossfeed: AtomicBool,
     pub enable_night_mode: AtomicBool,
     pub gaming_mode_hard_lock: AtomicBool,
+    /// Active [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile).
+    pub latency_preset: AtomicU8,
+    /// Monotonic counter bumped by [`Self::request_socket_rebind`] (e.g. from
+    /// Android's `NetworkCallback`) to trigger an immediate (<50 ms) UDP socket
+    /// rebind instead of waiting for the 3 s silence blackout timer.
+    pub force_rebind_seq: AtomicU32,
     /// Android: `true` keeps the shared mixer + OEM post-processing path
     /// (Dolby/Atmos/system EQ); `false` selects the raw low-latency path.
     pub enable_dolby_effects: AtomicBool,
@@ -3109,6 +3315,24 @@ pub struct ClientTelemetry {
 }
 
 impl ClientTelemetry {
+    /// Apply a high-level [`StreamPreset`]: updates `latency_preset`, syncs
+    /// `gaming_mode_hard_lock` (`preset.enables_gaming_lock()`), and queues the
+    /// wire `preset.to_requested_mode()` feedback command to the host.
+    pub fn set_stream_preset(&self, preset: StreamPreset) {
+        self.latency_preset.store(preset.as_u8(), Ordering::Relaxed);
+        self.gaming_mode_hard_lock
+            .store(preset.enables_gaming_lock(), Ordering::Relaxed);
+        self.pending_gaming_lock_command
+            .store(preset.to_requested_mode(), Ordering::Release);
+    }
+
+    /// Trigger an immediate (<50 ms) UDP socket rebind on the client RX loop
+    /// (e.g. after a Wi-Fi roam or wake event reported by Android's
+    /// `NetworkCallback`).
+    pub fn request_socket_rebind(&self) {
+        self.force_rebind_seq.fetch_add(1, Ordering::Release);
+    }
+
     /// Build a point-in-time breakdown for the live debug views.
     ///
     /// `output_buffer_ms` is the platform's configured output stage: 5 ms on
@@ -3756,15 +3980,25 @@ impl ClientEngine {
             channel_role: AtomicU8::new(options.channel_role),
             enable_binaural_crossfeed: AtomicBool::new(options.enable_binaural_crossfeed),
             enable_night_mode: AtomicBool::new(options.enable_night_mode),
-            gaming_mode_hard_lock: AtomicBool::new(options.gaming_mode_hard_lock),
+            gaming_mode_hard_lock: AtomicBool::new(
+                options.gaming_mode_hard_lock || options.latency_preset.enables_gaming_lock(),
+            ),
+            latency_preset: AtomicU8::new(options.latency_preset.as_u8()),
+            force_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(config.dolby_effects),
             reclaim_exclusive_mmap: AtomicBool::new(false),
             downstream_bt_delay_ms: AtomicU16::new(initial_bt_delay_ms),
             downstream_hw_delay_ms: AtomicU16::new(0),
-            pending_media_command: AtomicU8::new(0),
+            pending_media_command: AtomicU8::new(options.initial_quality_cmd),
             pending_codec_backend_command: AtomicU8::new(options.default_codec_backend_command),
-            pending_bitrate_command: AtomicU8::new(0),
-            pending_gaming_lock_command: AtomicU8::new(0),
+            pending_bitrate_command: AtomicU8::new(options.initial_bitrate_cmd),
+            pending_gaming_lock_command: AtomicU8::new(
+                if options.latency_preset != StreamPreset::Balanced {
+                    options.latency_preset.to_requested_mode()
+                } else {
+                    0
+                },
+            ),
             host_volume: AtomicU8::new(100),
             max_group_delay_ms: AtomicU16::new(0),
             seconds_since_last_packet: AtomicU16::new(0),
@@ -3867,6 +4101,7 @@ impl ClientEngine {
                     socket,
                     effective_config,
                     effective_config.server_addr,
+                    options,
                     burst_fifo,
                     #[cfg(not(target_os = "android"))]
                     &mut _audio_stream,
@@ -3953,6 +4188,17 @@ impl ClientEngine {
     /// callers (e.g. desktop UI) can move WAV serialization off the UI thread.
     pub fn snapshot_ring_handle(&self) -> Arc<Mutex<AudioSnapshotRing>> {
         Arc::clone(&self.audio_snapshot)
+    }
+
+    /// Apply a high-level [`StreamPreset`] atomically and queue its wire
+    /// command to the host.
+    pub fn set_stream_preset(&self, preset: StreamPreset) {
+        self.telemetry.set_stream_preset(preset);
+    }
+
+    /// Trigger an immediate (<50 ms) UDP socket rebind (e.g. on Wi-Fi roam/wake).
+    pub fn request_socket_rebind(&self) {
+        self.telemetry.request_socket_rebind();
     }
 
     /// Trigger a 180 ms 1 kHz Hann-enveloped acoustic role-identification ping
@@ -4176,6 +4422,7 @@ impl ClientEngine {
         mut socket: UdpSocket,
         config: ClientConfig,
         effective_server_addr: SocketAddr,
+        startup_options: ClientStartupOptions,
         burst_fifo: Arc<BurstDecouplerRing>,
         #[cfg(not(target_os = "android"))] desktop_stream: &mut Option<DesktopStreamHandle>,
         #[cfg(target_os = "android")] aaudio_guard: &mut Option<android_aaudio::AAudioOutputGuard>,
@@ -4253,6 +4500,10 @@ impl ClientEngine {
         let mut last_audio_rx_instant: Option<Instant> = None;
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
+        let mut observed_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+        let mut clean_recovery_windows: u16 = 0;
+        let mut clean_recovery_trim_until: Option<Instant> = None;
+        let mut last_preset_state: Option<StreamPreset> = None;
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
@@ -4303,6 +4554,7 @@ impl ClientEngine {
         let mut last_aligned_target_subframes: usize = fifo_target_subframes(initial_wifi_floor);
         let mut prev_clock_target_subframes: usize = last_aligned_target_subframes;
         let mut clock_anchor = ClockSetpointAnchor::default();
+        let mut clock_pause_tracker = ClockLoopPauseTracker::default();
         let mut last_hal_burst_samples: usize = 480;
         let mut last_hal_burst_sf: f32 = 2.0;
         // Wrap-safe OWD & RFC 3550 Inter-Arrival Jitter Estimator state (microseconds)
@@ -4613,13 +4865,28 @@ impl ClientEngine {
             // state every two seconds so a host restart or client reconnect
             // converges even if the user never toggles again.
             let gaming_lock_now = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
-            if last_gaming_lock_state != Some(gaming_lock_now)
-                || last_gaming_feedback.elapsed() >= Duration::from_secs(2)
+            let preset_now =
+                StreamPreset::from_u8(telemetry.latency_preset.load(Ordering::Relaxed));
+            if telemetry.pending_gaming_lock_command.load(Ordering::Acquire) == 0
+                && (last_gaming_lock_state != Some(gaming_lock_now)
+                    || last_preset_state != Some(preset_now)
+                    || last_gaming_feedback.elapsed() >= Duration::from_secs(2))
             {
+                let cmd = if gaming_lock_now == preset_now.enables_gaming_lock()
+                    && (preset_now != StreamPreset::Balanced
+                        || last_preset_state.is_some_and(|p| p != preset_now))
+                {
+                    preset_now.to_requested_mode()
+                } else if gaming_lock_now {
+                    41
+                } else {
+                    40
+                };
                 telemetry
                     .pending_gaming_lock_command
-                    .store(if gaming_lock_now { 41 } else { 40 }, Ordering::Relaxed);
+                    .store(cmd, Ordering::Release);
                 last_gaming_lock_state = Some(gaming_lock_now);
+                last_preset_state = Some(preset_now);
                 last_gaming_feedback = Instant::now();
             }
 
@@ -4627,6 +4894,8 @@ impl ClientEngine {
             // prolonged non-DTX silence blackout (>= 3 s), retry
             // handshake/feedback every 150 ms so Wi-Fi roams and host wakes
             // lock on promptly; once streaming, keep the steady 500 ms cadence.
+            let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+            let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
             let silence_blackout_now =
                 !dtx_silent_now && last_packet_instant.elapsed() >= Duration::from_secs(3);
@@ -4639,6 +4908,7 @@ impl ClientEngine {
             };
             let periodic_due = last_feedback.elapsed() >= feedback_interval;
             if periodic_due
+                || forced_rebind_requested
                 || telemetry.pending_media_command.load(Ordering::Relaxed) != 0
                 || telemetry
                     .pending_codec_backend_command
@@ -4687,13 +4957,28 @@ impl ClientEngine {
                     }
                     if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
                         cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
+                        clean_recovery_windows = 0;
                     } else if !dtx_or_unready && now_fb >= cushion_hold_until {
-                        adaptive_wifi_subframes = decay_adaptive_cushion_for_link(
+                        if closed == 0 && consecutive_empty_ticks == 0 {
+                            clean_recovery_windows = clean_recovery_windows.saturating_add(1);
+                        } else {
+                            clean_recovery_windows = 0;
+                        }
+                        let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
                             adaptive_wifi_subframes,
                             initial_wifi_floor,
                             closed,
                             usb_link,
+                            scan_shield_subframes,
+                            clean_recovery_windows,
                         );
+                        adaptive_wifi_subframes = next_adaptive;
+                        if consolidate_trim {
+                            clean_recovery_trim_until =
+                                Some(now_fb + Duration::from_millis(400));
+                        }
+                    } else {
+                        clean_recovery_windows = 0;
                     }
                     last_feedback = now_fb;
                     closed
@@ -4768,19 +5053,35 @@ impl ClientEngine {
                     Err(_) => {}
                 }
 
+                observed_rebind_seq = current_rebind_seq;
                 let route_error_triggered = consecutive_send_route_errors >= 2;
-                let rebind_due = (route_error_triggered || silence_blackout_now)
-                    && !usb_link
-                    && !effective_server_addr.ip().is_loopback()
-                    && last_socket_rebind
-                        .map(|t| t.elapsed() >= Duration::from_secs(3))
-                        .unwrap_or(true);
+                let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
+                let rebind_due = can_rebind
+                    && (forced_rebind_requested
+                        || ((route_error_triggered || silence_blackout_now)
+                            && last_socket_rebind
+                                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                .unwrap_or(true)));
                 if rebind_due {
                     last_socket_rebind = Some(Instant::now());
                     match rebind_client_udp_socket(config.server_addr) {
                         Ok(new_socket) => {
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
+                            if startup_options.initial_quality_cmd != 0
+                                && telemetry.pending_media_command.load(Ordering::Relaxed) == 0
+                            {
+                                telemetry
+                                    .pending_media_command
+                                    .store(startup_options.initial_quality_cmd, Ordering::Relaxed);
+                            }
+                            if startup_options.initial_bitrate_cmd != 0
+                                && telemetry.pending_bitrate_command.load(Ordering::Relaxed) == 0
+                            {
+                                telemetry
+                                    .pending_bitrate_command
+                                    .store(startup_options.initial_bitrate_cmd, Ordering::Relaxed);
+                            }
                             if active_key.is_none() {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
@@ -4789,7 +5090,9 @@ impl ClientEngine {
                                 "client-rx",
                                 format!(
                                     "rebound UDP socket after {} (dst={})",
-                                    if route_error_triggered {
+                                    if forced_rebind_requested {
+                                        "forced network-change rebind"
+                                    } else if route_error_triggered {
                                         "route error"
                                     } else {
                                         "3s silence blackout"
@@ -5988,15 +6291,34 @@ impl ClientEngine {
                     as i16)
                     .max(0) as f32;
                 let old_play_seq = next_play_seq;
-                if trim_post_stall_backlog_with_hal(
-                    latest_rx_seq,
-                    &mut next_play_seq,
-                    &mut net_sf,
-                    fifo_sf,
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark)),
-                    last_pkt_subframe_count,
-                    hal_burst_sf,
-                ) {
+                let effective_trim_target =
+                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
+                let now_trim = Instant::now();
+                let mut trimmed_now = false;
+                if let Some(deadline) = clean_recovery_trim_until {
+                    if fifo_sf <= effective_trim_target + 1.0 || now_trim >= deadline {
+                        clean_recovery_trim_until = None;
+                        trimmed_now = trim_clean_recovery_backlog_with_hal(
+                            latest_rx_seq,
+                            &mut next_play_seq,
+                            &mut net_sf,
+                            fifo_sf,
+                            effective_trim_target,
+                            last_pkt_subframe_count,
+                        );
+                    }
+                } else {
+                    trimmed_now = trim_post_stall_backlog_with_hal(
+                        latest_rx_seq,
+                        &mut next_play_seq,
+                        &mut net_sf,
+                        fifo_sf,
+                        effective_trim_target,
+                        last_pkt_subframe_count,
+                        hal_burst_sf,
+                    );
+                }
+                if trimmed_now {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
                     resampler.reset_clock_window();
                     opus_tail.clear();
@@ -6527,20 +6849,27 @@ impl ClientEngine {
                 // Wi-Fi stall. Only the sequencer share can be shortened; the
                 // decoupler is already feeding the DAC.
                 let old_play_seq = next_play_seq;
-                if trim_post_stall_backlog_with_hal(
-                    latest_rx_seq,
-                    &mut next_play_seq,
-                    &mut net_subframes,
-                    fifo_subframes,
-                    // A large HAL burst legitimately keeps the decoupler deep
-                    // between callbacks. Fast-forwarding that depth would
-                    // replay real audio and re-trigger PLC, so measure the cap
-                    // against the actual filled watermark instead of the bare
-                    // network target.
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark)),
-                    last_pkt_subframe_count,
-                    hal_burst_sf,
-                ) {
+                let effective_trim_target =
+                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
+                let trimmed_now = if clean_recovery_trim_until.is_some() {
+                    false
+                } else {
+                    trim_post_stall_backlog_with_hal(
+                        latest_rx_seq,
+                        &mut next_play_seq,
+                        &mut net_subframes,
+                        fifo_subframes,
+                        // A large HAL burst legitimately keeps the decoupler deep
+                        // between callbacks. Fast-forwarding that depth would
+                        // replay real audio and re-trigger PLC, so measure the cap
+                        // against the actual filled watermark instead of the bare
+                        // network target.
+                        effective_trim_target,
+                        last_pkt_subframe_count,
+                        hal_burst_sf,
+                    )
+                };
+                if trimmed_now {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
                     resampler.reset_clock_window();
                     // Invalidate every skipped slot in `sequencer`, `opus_ring`,
@@ -6610,7 +6939,7 @@ impl ClientEngine {
                     // Pause clock updates while a shrunken cushion drains to the
                     // new watermark OR while Wi-Fi packet arrival is stalled so
                     // emptying FIFO during a scan never winds integral error negative.
-                    if should_pause_clock_loop(
+                    if clock_pause_tracker.should_pause(
                         fifo_subframes,
                         wm_subframes,
                         net_subframes,
@@ -10632,6 +10961,118 @@ mod tests {
     }
 
     #[test]
+    fn test_clock_loop_pause_tracker_releases_steady_post_recovery_excess() {
+        let mut tracker = ClockLoopPauseTracker::default();
+        // Genuine transient AP clump pauses for < 120 ticks (300 ms).
+        for _ in 0..119 {
+            assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+        }
+        // Sustained steady excess in (pkt+2, 2*pkt+5] releases so resampler drains it.
+        assert!(!tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+        assert!(!tracker.should_pause(8.0, 8.0, 9.5, 4, false));
+        // Radio stall immediately re-pauses and resets counter.
+        assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, true));
+        assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+    }
+
+    #[test]
+    fn test_clock_setpoint_anchor_does_not_ratchet_up_onto_steady_excess_above_floor() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let mut resampler = ClockDriftResampler::new();
+        let make = |obs: f32, raw_sp: f32, wm: f32| ClockAnchorSample {
+            obs,
+            raw_setpoint: raw_sp,
+            base_setpoint: 9.0,
+            wm_sf: wm,
+            hal_burst_sf: 2.0,
+            pkt_subframes: 4,
+        };
+        for _ in 0..224 {
+            let _ = anchor.update(make(9.5, 9.5, 10.0), &mut resampler);
+        }
+        let base = anchor.update(make(9.5, 9.5, 10.0), &mut resampler).unwrap();
+        assert!((base - 9.5).abs() < 1e-4);
+        // Steady excess obs=19.0 while raw_setpoint stays at floor=9.5 must NOT lift anchor.
+        for _ in 0..400 {
+            let sp = anchor.update(make(19.0, 9.5, 10.0), &mut resampler).unwrap();
+            assert!((sp - 9.5).abs() < 1e-4, "anchor ratcheted up to {sp}");
+        }
+    }
+
+    #[test]
+    fn test_decay_adaptive_cushion_synced_avoids_cliff_and_consolidates_clean_recovery() {
+        // Low-FEC or scan-shield-active window caps step to avoid mid-song trim cliffs.
+        let (next_low_fec, consolidate) =
+            decay_adaptive_cushion_synced(60.0, 9.0, 5, false, 60.0, 0);
+        assert!(!consolidate);
+        assert!(
+            (60.0 - next_low_fec) <= 0.41,
+            "low-FEC decay step too steep: {}",
+            60.0 - next_low_fec
+        );
+        // Sustained 100% clean Wi-Fi past stability hold consolidates large excess in one step.
+        let (collapsed, consolidate) =
+            decay_adaptive_cushion_synced(60.0, 9.0, 0, false, 60.0, 2);
+        assert!(consolidate);
+        assert_eq!(collapsed, 9.0);
+        // Small excess (<= 6 sf) drains smoothly without consolidation trim.
+        let (small_next, small_consolidate) =
+            decay_adaptive_cushion_synced(13.0, 9.0, 0, false, 0.0, 3);
+        assert!(!small_consolidate);
+        assert!((13.0 - small_next) <= 0.51);
+    }
+
+    #[test]
+    fn test_aaudio_silent_hal_downgrade_gets_double_buffered() {
+        // Requesting LOW_LATENCY (normal_mixer_request = false) when HAL silently
+        // downgrades to AAUDIO_PERFORMANCE_MODE_NONE (10) must double-buffer (2x burst).
+        let eff_downgraded = aaudio_is_effective_normal_mixer(false, AAUDIO_PERFORMANCE_MODE_NONE_ID);
+        assert!(eff_downgraded);
+        let dbl = aaudio_should_double_buffer(eff_downgraded, false, Some(false), false);
+        assert!(dbl);
+        assert_eq!(aaudio_buffer_frames_for_profile(960, 3840, dbl), Some(1920));
+
+        // Granted LOW_LATENCY (12) on non-BT large burst stays single-buffered (1x burst).
+        let eff_ll = aaudio_is_effective_normal_mixer(false, 12);
+        assert!(!eff_ll);
+        let no_dbl = aaudio_should_double_buffer(eff_ll, false, Some(true), true);
+        assert!(!no_dbl);
+        assert_eq!(aaudio_buffer_frames_for_profile(960, 3840, no_dbl), Some(960));
+    }
+
+    #[test]
+    fn test_stream_preset_and_force_rebind_telemetry_helpers() {
+        let opts = ClientStartupOptions::default();
+        assert_eq!(opts.latency_preset, StreamPreset::Balanced);
+        assert_eq!(opts.initial_quality_cmd, 0);
+        assert_eq!(opts.initial_bitrate_cmd, 0);
+
+        let tel = ClientTelemetry::default();
+        tel.set_stream_preset(StreamPreset::Gaming);
+        assert_eq!(
+            StreamPreset::from_u8(tel.latency_preset.load(Ordering::Relaxed)),
+            StreamPreset::Gaming
+        );
+        assert!(tel.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            tel.pending_gaming_lock_command.load(Ordering::Relaxed),
+            StreamPreset::Gaming.to_requested_mode()
+        );
+
+        tel.set_stream_preset(StreamPreset::Audiophile);
+        assert!(!tel.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            tel.pending_gaming_lock_command.load(Ordering::Relaxed),
+            StreamPreset::Audiophile.to_requested_mode()
+        );
+
+        assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+        tel.request_socket_rebind();
+        tel.request_socket_rebind();
+        assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn test_should_pause_clock_loop_pauses_on_ap_clump_but_allows_reordered_packet_and_drift() {
         // Normal steady-state updates without pausing.
         assert!(!should_pause_clock_loop(8.0, 8.0, 2.0, 4, false));
@@ -11377,6 +11818,11 @@ pub mod android_aaudio {
                 // AudioFlinger gets scheduling headroom instead of running
                 // single-buffered. Exclusive MMAP hardware paths remain untouched.
                 let granted_sharing_mode = AAudioStream_getSharingMode(stream);
+                let granted_performance_mode = AAudioStream_getPerformanceMode(stream);
+                let effective_normal_mixer = aaudio_is_effective_normal_mixer(
+                    normal_mixer_request,
+                    granted_performance_mode,
+                );
                 // API 36: AAudioStream_isMMapUsed is not in the API 26 NDK
                 // surface. Resolve it by dlsym ONLY so this library never
                 // carries a direct link dependency on a symbol absent on older
@@ -11392,7 +11838,7 @@ pub mod android_aaudio {
                     None
                 };
                 let double_buffer = aaudio_should_double_buffer(
-                    normal_mixer_request,
+                    effective_normal_mixer,
                     bt_active,
                     mmap_used,
                     granted_sharing_mode == AAUDIO_SHARING_MODE_EXCLUSIVE,
@@ -11425,7 +11871,7 @@ pub mod android_aaudio {
                         AAudioStream_getBufferSizeInFrames(stream),
                         cap_for_burst,
                         granted_sharing_mode,
-                        AAudioStream_getPerformanceMode(stream),
+                        granted_performance_mode,
                         match mmap_used {
                             Some(true) => "yes",
                             Some(false) => "no",
@@ -11445,7 +11891,7 @@ pub mod android_aaudio {
                     current_buf_frames,
                     burst_frames: raw_burst,
                     max_auto_buf_frames,
-                    normal_mixer: normal_mixer_request,
+                    normal_mixer: effective_normal_mixer,
                     granted_sharing_mode,
                 })
             }
