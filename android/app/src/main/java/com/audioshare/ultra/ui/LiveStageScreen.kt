@@ -2016,8 +2016,9 @@ private fun WirelessMicCard(
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "micVu"
     )
-    var isPttLive by remember { mutableStateOf(false) }
-    var pttUnmutedOnPress by remember { mutableStateOf(false) }
+    // null when idle; true = Hold PTT (temporarily unmuted, restore mute on release);
+    // false = Hold Mute (temporarily muted, restore live mic on release).
+    var pttRestoreMuteState by remember { mutableStateOf<Boolean?>(null) }
     var isDjDucking by remember { mutableStateOf(false) }
     val latestIsMicMuted by rememberUpdatedState(isMicMuted)
     val latestOnSetMicMuted by rememberUpdatedState(onSetMicMuted)
@@ -2033,12 +2034,9 @@ private fun WirelessMicCard(
 
     DisposableEffect(Unit) {
         onDispose {
-            if (isPttLive) {
-                isPttLive = false
-                if (pttUnmutedOnPress) {
-                    pttUnmutedOnPress = false
-                    latestOnSetMicMuted(true)
-                }
+            pttRestoreMuteState?.let { restoreMute ->
+                pttRestoreMuteState = null
+                latestOnSetMicMuted(restoreMute)
             }
             if (isDjDucking) {
                 isDjDucking = false
@@ -2146,12 +2144,22 @@ private fun WirelessMicCard(
                         )
                     }
                 }
+                val isPttTalking = pttRestoreMuteState == true
+                val isHoldMuting = pttRestoreMuteState == false
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (isPttLive) tokens.accent else tokens.surface2,
+                    color = when {
+                        isPttTalking -> tokens.accent
+                        isHoldMuting -> tokens.warn
+                        else -> tokens.surface2
+                    },
                     border = BorderStroke(
                         1.dp,
-                        if (isPttLive) tokens.accent else tokens.borderHair
+                        when {
+                            isPttTalking -> tokens.accent
+                            isHoldMuting -> tokens.warn
+                            else -> tokens.borderHair
+                        }
                     ),
                     modifier = Modifier
                         .weight(1f)
@@ -2162,18 +2170,15 @@ private fun WirelessMicCard(
                                 onPress = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val wasMuted = latestIsMicMuted
-                                    isPttLive = true
-                                    pttUnmutedOnPress = wasMuted
-                                    if (wasMuted) {
-                                        latestOnSetMicMuted(false)
-                                    }
+                                    pttRestoreMuteState = wasMuted
+                                    latestOnSetMicMuted(!wasMuted)
                                     try {
                                         tryAwaitRelease()
                                     } finally {
-                                        isPttLive = false
-                                        if (pttUnmutedOnPress) {
-                                            pttUnmutedOnPress = false
-                                            latestOnSetMicMuted(true)
+                                        val restoreMute = pttRestoreMuteState
+                                        pttRestoreMuteState = null
+                                        if (restoreMute != null) {
+                                            latestOnSetMicMuted(restoreMute)
                                         }
                                     }
                                 }
@@ -2185,10 +2190,19 @@ private fun WirelessMicCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (isPttLive) "PTT LIVE" else "Hold PTT",
+                            text = when {
+                                isPttTalking -> "PTT LIVE"
+                                isHoldMuting -> "MUTED"
+                                isMicMuted -> "Hold PTT"
+                                else -> "Hold Mute"
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isPttLive) tokens.onAccent else tokens.textPrimary,
+                            color = when {
+                                isPttTalking -> tokens.onAccent
+                                isHoldMuting -> Color(0xFF1A1000)
+                                else -> tokens.textPrimary
+                            },
                             maxLines = 1
                         )
                     }
