@@ -1182,6 +1182,9 @@ fn validate_linux_hotspot_credentials(ssid: &str, password: &str) -> Result<(), 
     if ssid.starts_with('-') || trimmed.starts_with('-') {
         return Err("Hotspot SSID cannot start with '-'".into());
     }
+    if password.starts_with('-') {
+        return Err("Hotspot password cannot start with '-'".into());
+    }
     if password.len() < 8 {
         return Err("Hotspot password must be at least 8 characters".into());
     }
@@ -1709,7 +1712,7 @@ impl HostVolumeMonitor {
                 .name("as-ultra-volume-monitor".into())
                 .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
-                    let mut sync_volume = || {
+                    let sync_volume = || {
                         if let Some(volume) = read_linux_master_volume() {
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
@@ -1721,68 +1724,20 @@ impl HostVolumeMonitor {
                             }
                         }
                     };
-                    sync_volume();
-
-                    let spawned = pactl_command()
-                        .arg("subscribe")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn();
-
-                    if let Ok(mut child) = spawned {
-                        let stdout = child.stdout.take();
-                        {
-                            let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if !run_clone.load(Ordering::Acquire) {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return;
-                            }
-                            *guard = Some(child);
-                        }
-                        if let Some(pipe) = stdout {
-                            let mut reader = BufReader::new(pipe);
-                            let mut line = String::new();
-                            while run_clone.load(Ordering::Relaxed) {
-                                line.clear();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {
-                                        if !run_clone.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        if line.contains("Event 'change' on sink")
-                                            || line.contains("server")
-                                        {
-                                            sync_volume();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(mut c) =
-                            child_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
-                            let _ = c.kill();
-                            let _ = c.wait();
-                        }
-                        return;
-                    }
-
-                    // Fallback to 500 ms poll only if `pactl subscribe` failed to spawn.
-                    while run_clone.load(Ordering::Relaxed) {
-                        for _ in 0..10 {
-                            if !run_clone.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        if !run_clone.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        sync_volume();
-                    }
+                    run_linux_volume_subscribe_loop(
+                        &run_clone,
+                        &child_slot,
+                        || {
+                            pactl_command()
+                                .arg("subscribe")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null())
+                                .spawn()
+                        },
+                        sync_volume,
+                        Duration::from_millis(500),
+                    );
                 })
                 .ok();
 
@@ -1829,6 +1784,87 @@ fn parse_pactl_volume_percent(output: &str) -> Option<u8> {
     let pct_end = output.find('%')?;
     let number = output[..pct_end].split_whitespace().last()?;
     number.parse::<u32>().ok().map(|v| v.min(100) as u8)
+}
+
+/// Run the Linux `pactl subscribe` volume monitor loop, reconnecting after EOF
+/// (e.g. `pipewire-pulse` / `pulseaudio` restart or suspend/resume) and falling
+/// back to periodic polling when spawning `pactl subscribe` fails.
+#[cfg(target_os = "linux")]
+fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
+    running: &AtomicBool,
+    child_slot: &Mutex<Option<Child>>,
+    mut spawn_subscribe: FSpawn,
+    mut sync_volume: FSync,
+    reconnect_backoff: Duration,
+) where
+    FSpawn: FnMut() -> std::io::Result<Child>,
+    FSync: FnMut(),
+{
+    let sleep_interruptible = |dur: Duration| {
+        let slice = Duration::from_millis(50);
+        let mut remaining = dur;
+        while !remaining.is_zero() && running.load(Ordering::Relaxed) {
+            let step = remaining.min(slice);
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+    };
+
+    sync_volume();
+    while running.load(Ordering::Relaxed) {
+        match spawn_subscribe() {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                {
+                    let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if !running.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    *guard = Some(child);
+                }
+                if let Some(pipe) = stdout {
+                    let mut reader = BufReader::new(pipe);
+                    let mut line = String::new();
+                    while running.load(Ordering::Relaxed) {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if !running.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if line.contains("Event 'change' on sink")
+                                    || line.contains("server")
+                                {
+                                    sync_volume();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(mut c) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                sleep_interruptible(reconnect_backoff);
+                if running.load(Ordering::Relaxed) {
+                    sync_volume();
+                }
+            }
+            Err(_) => {
+                sleep_interruptible(reconnect_backoff);
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                sync_volume();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2177,6 +2213,14 @@ fn disable_wifi_power_save() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn should_restore_default_source_on_deactivate(
+    preserve_source: bool,
+    has_isolated_apps: bool,
+) -> bool {
+    !preserve_source && !has_isolated_apps
+}
+
 impl VirtualSpeakerAndRadioGuard {
     /// Register the virtual endpoint (if enabled) without changing the user's
     /// current default sink/source. Call `activate()` when a client connects.
@@ -2317,7 +2361,23 @@ impl VirtualSpeakerAndRadioGuard {
     }
 
     /// Restore the physical default sink/source. Idempotent.
+    ///
+    /// On Linux, if per-app isolation currently owns `AudioShare_Ultra.monitor`,
+    /// `@DEFAULT_SOURCE@` is preserved so deactivating Virtual Speaker never
+    /// flips capture to the inverse set of apps.
     pub fn deactivate(&mut self) {
+        self.deactivate_inner(false);
+    }
+
+    /// Restore the physical default playback sink while preserving
+    /// `@DEFAULT_SOURCE@` for Linux per-app isolation. Call before (or when
+    /// handing off to) `route_single_app_to_audioshare` so non-isolated apps
+    /// return to physical speakers without clobbering `AudioShare_Ultra.monitor`.
+    pub fn deactivate_for_app_isolation(&mut self) {
+        self.deactivate_inner(true);
+    }
+
+    fn deactivate_inner(&mut self, preserve_source: bool) {
         if !self.active {
             return;
         }
@@ -2326,15 +2386,28 @@ impl VirtualSpeakerAndRadioGuard {
             if let Some(ref sink) = self.prev_default_sink {
                 pactl_set_default("sink", sink);
             }
-            if let Some(ref source) = self.prev_default_source {
-                pactl_set_default("source", source);
+            let restore_source = should_restore_default_source_on_deactivate(
+                preserve_source,
+                crate::app_routing::has_isolated_linux_apps(),
+            );
+            if restore_source {
+                if let Some(ref source) = self.prev_default_source {
+                    pactl_set_default("source", source);
+                }
+            } else if let Some(ref source) = self.prev_default_source {
+                crate::app_routing::seed_prev_default_source_if_empty(source);
             }
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = preserve_source;
             if let Some(ref id) = self.prev_default_sink_id {
                 crate::app_routing::windows_endpoint_switch::set_default_endpoint(id);
             }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = preserve_source;
         }
         self.active = false;
     }
@@ -2841,6 +2914,7 @@ mod tests {
         assert!(validate_linux_hotspot_credentials("  -leading-dash", "audioshare88").is_err());
         assert!(validate_linux_hotspot_credentials("AudioShare_5G", "short").is_err());
         assert!(validate_linux_hotspot_credentials("AudioShare_5G", "1234567").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "-leading-dash").is_err());
         assert!(validate_linux_hotspot_credentials("AudioShare_5G", "12345678").is_ok());
         assert!(validate_linux_hotspot_credentials("AudioShare-5G", "audioshare88").is_ok());
     }
@@ -3072,5 +3146,82 @@ mod tests {
             assert_eq!(frame_len, 32);
             assert_eq!(item.framed[4], expected_seq);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug01_deactivate_for_app_isolation_preserves_default_source() {
+        assert!(should_restore_default_source_on_deactivate(false, false));
+        assert!(!should_restore_default_source_on_deactivate(true, false));
+        assert!(!should_restore_default_source_on_deactivate(false, true));
+        assert!(!should_restore_default_source_on_deactivate(true, true));
+
+        // Verify deactivate_for_app_isolation transitions active -> false
+        // idempotently without panicking when pactl is absent.
+        let mut guard = VirtualSpeakerAndRadioGuard {
+            enabled: true,
+            active: true,
+            pactl_module_id: None,
+            prev_default_sink: Some("alsa_output.test-speakers".into()),
+            prev_default_source: Some("alsa_input.test-mic".into()),
+            _radio_guard: RadioLowLatencyGuard::acquire(),
+        };
+        guard.deactivate_for_app_isolation();
+        assert!(!guard.active);
+        // Second call is a clean idempotent no-op.
+        guard.deactivate_for_app_isolation();
+        assert!(!guard.active);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug06_linux_volume_subscribe_reconnects_after_eof() {
+        let running = Arc::new(AtomicBool::new(true));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sync_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let r = Arc::clone(&running);
+        let cs = Arc::clone(&child_slot);
+        let sc = Arc::clone(&spawn_count);
+        let sy = Arc::clone(&sync_count);
+
+        let handle = std::thread::spawn(move || {
+            run_linux_volume_subscribe_loop(
+                &r,
+                &cs,
+                || {
+                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 3 {
+                        r.store(false, Ordering::Release);
+                    }
+                    // Emit one sink change event and exit immediately (EOF),
+                    // simulating a pipewire-pulse / pulseaudio daemon restart.
+                    Command::new("sh")
+                        .args(["-c", r#"printf '%s\n' "Event 'change' on sink #1""#])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                },
+                || {
+                    sy.fetch_add(1, Ordering::SeqCst);
+                },
+                Duration::from_millis(10),
+            );
+        });
+
+        handle.join().expect("subscribe loop thread panicked");
+        assert!(
+            spawn_count.load(Ordering::SeqCst) >= 3,
+            "HostVolumeMonitor must reconnect pactl subscribe after EOF (got {} spawns)",
+            spawn_count.load(Ordering::SeqCst)
+        );
+        // Initial sync + at least one event/reconnect sync per spawn.
+        assert!(
+            sync_count.load(Ordering::SeqCst) >= 4,
+            "Expected volume syncs across reconnects (got {})",
+            sync_count.load(Ordering::SeqCst)
+        );
     }
 }

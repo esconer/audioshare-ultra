@@ -556,6 +556,28 @@ impl BtCoex10msGate {
         }
         self.armed
     }
+
+    /// Update the gate while respecting DTX silence: when `dtx_active` is true
+    /// the loss governor is frozen, so `hold_until` must stay frozen instead of
+    /// being continuously extended by a stale pre-DTX loss value (and silence
+    /// frames must not spuriously disarm an active hold). Disconnecting BT
+    /// (`!bt_active`) still resets immediately.
+    fn update_with_dtx(
+        &mut self,
+        bt_active: bool,
+        worst_loss_permille: u16,
+        dtx_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !bt_active {
+            self.reset();
+            return false;
+        }
+        if dtx_active {
+            return self.armed;
+        }
+        self.update(bt_active, worst_loss_permille, now)
+    }
 }
 
 /// Bounded retry state for Opus encoder creation after a genuine failure.
@@ -5015,7 +5037,12 @@ impl HostEngine {
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
             let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && any_wifi {
-                bt_coex_10ms_gate.update(bt_active, worst_loss_permille, tick_now)
+                bt_coex_10ms_gate.update_with_dtx(
+                    bt_active,
+                    worst_loss_permille,
+                    was_dtx_active,
+                    tick_now,
+                )
             } else {
                 bt_coex_10ms_gate.reset();
                 false
@@ -6389,6 +6416,17 @@ pub mod sim_internals {
 
         pub fn update(&mut self, bt_active: bool, worst_loss_permille: u16, now: Instant) -> bool {
             self.0.update(bt_active, worst_loss_permille, now)
+        }
+
+        pub fn update_with_dtx(
+            &mut self,
+            bt_active: bool,
+            worst_loss_permille: u16,
+            dtx_active: bool,
+            now: Instant,
+        ) -> bool {
+            self.0
+                .update_with_dtx(bt_active, worst_loss_permille, dtx_active, now)
         }
     }
 
@@ -9923,6 +9961,42 @@ mod tests {
         // Re-arm and confirm BT disconnect disarms immediately without waiting for hold.
         assert!(gate.update(true, 25, last_hit + Duration::from_secs(20)));
         assert!(!gate.update(false, 25, last_hit + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn test_bug07_bt_coex_10ms_gate_freezes_hold_during_dtx_silence() {
+        let t0 = Instant::now();
+        let mut gate = BtCoex10msGate::new();
+
+        // Arm at t0 with a >=20‰ loss spike -> hold_until = t0 + 15s.
+        assert!(gate.update_with_dtx(true, 25, false, t0));
+        let original_hold = gate.hold_until;
+        assert!(original_hold.is_some());
+
+        // Enter DTX silence for 60 s while loss_governor stays frozen at 25‰.
+        // Gate must stay armed during DTX without extending hold_until.
+        for sec in 1..=60u64 {
+            let t = t0 + Duration::from_secs(sec);
+            assert!(gate.update_with_dtx(true, 25, true, t));
+            assert_eq!(
+                gate.hold_until, original_hold,
+                "DTX silence must freeze hold_until instead of extending it at t+{sec}s"
+            );
+        }
+
+        // Audio resumes at t0 + 61s on a clean link (0‰): original 15s hold
+        // already elapsed, so gate disarms immediately instead of staying
+        // pinned for another 15s.
+        assert!(!gate.update_with_dtx(true, 0, false, t0 + Duration::from_secs(61)));
+
+        // Short DTX (5s) must not spuriously expire an active 15s hold either.
+        let t1 = t0 + Duration::from_secs(70);
+        assert!(gate.update_with_dtx(true, 30, false, t1));
+        assert!(gate.update_with_dtx(true, 0, true, t1 + Duration::from_secs(5)));
+        assert!(gate.update_with_dtx(true, 0, false, t1 + Duration::from_secs(6)));
+
+        // Disconnecting BT during DTX still disarms immediately.
+        assert!(!gate.update_with_dtx(false, 30, true, t1 + Duration::from_secs(7)));
     }
 
     #[test]

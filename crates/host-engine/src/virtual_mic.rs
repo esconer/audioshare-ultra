@@ -982,6 +982,150 @@ pub struct PhoneMicReceiver {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Parse `pactl list short modules` output and return
+/// `(stale_remap_source_ids, stale_null_sink_ids)` for any orphaned
+/// `AudioShare_Phone_Mic` / `AudioShare_Phone_Mic_Sink` modules left behind
+/// by a previous crashed or `SIGKILL`ed host process.
+#[cfg(target_os = "linux")]
+fn find_stale_phone_mic_module_ids(modules_short_output: &str) -> (Vec<String>, Vec<String>) {
+    let mut remap_ids = Vec::new();
+    let mut sink_ids = Vec::new();
+    for line in modules_short_output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(id) = parts.next() else {
+            continue;
+        };
+        let Some(module_name) = parts.next() else {
+            continue;
+        };
+        let args: Vec<&str> = parts.collect();
+        if module_name == "module-remap-source"
+            && args.contains(&"source_name=AudioShare_Phone_Mic")
+        {
+            remap_ids.push(id.to_string());
+        } else if module_name == "module-null-sink"
+            && args.contains(&"sink_name=AudioShare_Phone_Mic_Sink")
+        {
+            sink_ids.push(id.to_string());
+        }
+    }
+    (remap_ids, sink_ids)
+}
+
+#[cfg(target_os = "linux")]
+fn pactl_short_output_contains_name(short_output: &str, expected_name: &str) -> bool {
+    short_output
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(expected_name))
+}
+
+#[cfg(target_os = "linux")]
+fn pactl_entity_exists(kind: &str, name: &str) -> bool {
+    crate::discovery_and_os::pactl_command()
+        .args(["list", "short", kind])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| pactl_short_output_contains_name(&String::from_utf8_lossy(&o.stdout), name))
+        .unwrap_or(false)
+}
+
+/// Wait for the PhoneMicReceiver worker thread to report whether its audio
+/// output sink opened. On `RecvTimeoutError::Timeout`, `open_sink()` is still
+/// blocked and never polls `running`, so we detach `handle` instead of calling
+/// `handle.join()` (which would hang indefinitely and defeat the 4 s timeout).
+fn await_sink_ready_or_abort(
+    sink_ready_rx: &std::sync::mpsc::Receiver<Result<(), String>>,
+    running: &AtomicBool,
+    handle: std::thread::JoinHandle<()>,
+    timeout: Duration,
+    output_device_name: &str,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    match sink_ready_rx.recv_timeout(timeout) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(err)) => {
+            running.store(false, Ordering::Release);
+            let _ = handle.join();
+            Err(format!(
+                "Failed to open output device '{}': {}",
+                output_device_name, err
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            running.store(false, Ordering::Release);
+            let _ = handle.join();
+            Err(format!(
+                "Timed out opening output device '{}'",
+                output_device_name
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            running.store(false, Ordering::Release);
+            // Detach the blocked worker thread so startup fails fast instead
+            // of deadlocking behind a hung WASAPI/ALSA/PulseAudio device open.
+            drop(handle);
+            Err(format!(
+                "Timed out opening output device '{}'",
+                output_device_name
+            ))
+        }
+    }
+}
+
+/// Compute how many extra group-sync padding subframes to push into the output
+/// FIFO, subtracting audio already queued in both the sequencer (`buf_depth`)
+/// and the output FIFO (`fifo_now_sf`) so prebuffer re-entry after DTX/rebase
+/// never stacks duplicate Bluetooth group-sync silence onto an unemptied FIFO.
+#[inline]
+fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: i16) -> usize {
+    (target_depth - (buf_depth + fifo_now_sf)).max(0) as usize
+}
+
+/// Tracks the 500 ms Party Host feedback measurement window so fresh session
+/// initialization and 1.5 s idle standby always clear stale loss counters and
+/// restart the 500 ms window cleanly.
+#[derive(Debug, Clone, Copy)]
+struct PcFeedbackWindow {
+    primary_frames: u32,
+    recovered_or_lost: u32,
+    last_sent: Instant,
+}
+
+impl PcFeedbackWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            primary_frames: 0,
+            recovered_or_lost: 0,
+            last_sent: now,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.primary_frames = 0;
+        self.recovered_or_lost = 0;
+        self.last_sent = now;
+    }
+
+    fn record_status(&mut self, status: u32) {
+        if status == STATUS_PRIMARY_LOSSLESS {
+            self.primary_frames = self.primary_frames.saturating_add(1);
+        } else {
+            self.recovered_or_lost = self.recovered_or_lost.saturating_add(1);
+        }
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> Option<u16> {
+        if now.saturating_duration_since(self.last_sent) < Duration::from_millis(500) {
+            return None;
+        }
+        self.last_sent = now;
+        let rate = fb_fec_rate_permille(self.primary_frames, self.recovered_or_lost);
+        self.primary_frames = 0;
+        self.recovered_or_lost = 0;
+        Some(rate)
+    }
+}
+
 impl PhoneMicReceiver {
     pub fn start(port: u16) -> Result<Self, String> {
         Self::start_with_mode(port, PhoneRxRoutingMode::VirtualMicForCalls)
@@ -1056,51 +1200,82 @@ impl PhoneMicReceiver {
                         }
                     });
 
-                // 1. Create underlying null sink to receive the phone's audio stream silently
-                let sink_id = crate::discovery_and_os::pactl_command()
-                    .args([
-                        "load-module",
-                        "module-null-sink",
-                        "sink_name=AudioShare_Phone_Mic_Sink",
-                        "sink_properties=device.description=AudioShare_Phone_Sink",
-                    ])
+                // 0. Clean up any orphaned AudioShare_Phone_Mic modules left
+                //    behind by an unclean shutdown (`SIGKILL` / crash) so
+                //    startup is idempotent and never creates duplicate `.2` nodes.
+                if let Ok(mods_out) = crate::discovery_and_os::pactl_command()
+                    .args(["list", "short", "modules"])
                     .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                            (!s.is_empty()).then_some(s)
-                        } else {
-                            None
+                {
+                    if mods_out.status.success() {
+                        let (stale_remaps, stale_sinks) = find_stale_phone_mic_module_ids(
+                            &String::from_utf8_lossy(&mods_out.stdout),
+                        );
+                        for id in stale_remaps.iter().chain(stale_sinks.iter()) {
+                            let _ = crate::discovery_and_os::pactl_command()
+                                .args(["unload-module", id])
+                                .output();
                         }
-                    });
+                    }
+                }
 
-                // 2. Create a true non-monitor Virtual Microphone (`module-remap-source`)
+                // 1. Create (or reuse if externally managed) underlying null sink
+                //    to receive the phone's audio stream silently.
+                let (sink_ready, sink_id) =
+                    if pactl_entity_exists("sinks", "AudioShare_Phone_Mic_Sink") {
+                        (true, None)
+                    } else {
+                        let id = crate::discovery_and_os::pactl_command()
+                            .args([
+                                "load-module",
+                                "module-null-sink",
+                                "sink_name=AudioShare_Phone_Mic_Sink",
+                                "sink_properties=device.description=AudioShare_Phone_Sink",
+                            ])
+                            .output()
+                            .ok()
+                            .and_then(|o| {
+                                if o.status.success() {
+                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                    (!s.is_empty()).then_some(s)
+                                } else {
+                                    None
+                                }
+                            });
+                        (id.is_some(), id)
+                    };
+
+                // 2. Create (or reuse) a true non-monitor Virtual Microphone (`module-remap-source`)
                 //    so Zoom, Discord, Google Meet, Teams & Chrome show it as a real Microphone Input!
-                let remap_id = if sink_id.is_some() {
-                    crate::discovery_and_os::pactl_command()
-                        .args([
-                            "load-module",
-                            "module-remap-source",
-                            "master=AudioShare_Phone_Mic_Sink.monitor",
-                            "source_name=AudioShare_Phone_Mic",
-                            "source_properties=device.description=AudioShare_Phone_Microphone",
-                        ])
-                        .output()
-                        .ok()
-                        .and_then(|o| {
-                            if o.status.success() {
-                                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                                (!s.is_empty()).then_some(s)
-                            } else {
-                                None
-                            }
-                        })
+                let (remap_ready, remap_id) = if sink_ready {
+                    if pactl_entity_exists("sources", "AudioShare_Phone_Mic") {
+                        (true, None)
+                    } else {
+                        let id = crate::discovery_and_os::pactl_command()
+                            .args([
+                                "load-module",
+                                "module-remap-source",
+                                "master=AudioShare_Phone_Mic_Sink.monitor",
+                                "source_name=AudioShare_Phone_Mic",
+                                "source_properties=device.description=AudioShare_Phone_Microphone",
+                            ])
+                            .output()
+                            .ok()
+                            .and_then(|o| {
+                                if o.status.success() {
+                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                    (!s.is_empty()).then_some(s)
+                                } else {
+                                    None
+                                }
+                            });
+                        (id.is_some(), id)
+                    }
                 } else {
-                    None
+                    (false, None)
                 };
 
-                if sink_id.is_none() || remap_id.is_none() {
+                if !sink_ready || !remap_ready {
                     if let Some(id) = remap_id.as_deref() {
                         let _ = crate::discovery_and_os::pactl_command()
                             .args(["unload-module", id])
@@ -1330,7 +1505,7 @@ impl PhoneMicReceiver {
                 // loss counters reported back every 500 ms.
                 let mut last_sender_addr: Option<SocketAddr> = None;
                 let mut max_group_delay_ms: u16 = 0;
-                let mut last_feedback_sent = Instant::now();
+                let mut feedback_window = PcFeedbackWindow::new(Instant::now());
                 // Seed the feedback sequence from wall-clock 250 ms epoch ticks
                 // so restarting the PC PhoneMicReceiver on static port 65532
                 // never replays a Party Host's old-session sequence: ticks are
@@ -1343,8 +1518,6 @@ impl PhoneMicReceiver {
                     .as_millis()
                     / 250) as u32;
                 let mut feedback_seq: u32 = wall_clock_ticks.max(1);
-                let mut fb_primary_frames: u32 = 0;
-                let mut fb_recovered_or_lost: u32 = 0;
                 let mut last_target_depth: i16 = 0;
                 let mut key_version_seen = key_version_thread.load(Ordering::Acquire);
                 let mut key_for_batch = *session_key_thread
@@ -1429,6 +1602,7 @@ impl PhoneMicReceiver {
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
                                 initialized = true;
+                                feedback_window.reset(last_packet_arrival);
                             }
 
                             // DTX heartbeat: the host stopped sending audio
@@ -1665,7 +1839,11 @@ impl PhoneMicReceiver {
                                 prebuffer_ready = true;
                                 last_target_depth = target_depth;
                                 sequencer.arm_fade_in();
-                                let group_extra = (target_depth - base_depth).max(0) as usize;
+                                let fifo_now_sf = resampler
+                                    .samples_to_subframes(mic_fifo_thread.available_samples())
+                                    as i16;
+                                let group_extra =
+                                    group_sync_pad_subframes(target_depth, buf_depth, fifo_now_sf);
                                 if group_extra > 0 {
                                     let mut rem = resampler.subframes_to_samples(group_extra);
                                     let mut pad = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1696,8 +1874,8 @@ impl PhoneMicReceiver {
                                 let fifo_now_sf = resampler
                                     .samples_to_subframes(mic_fifo_thread.available_samples())
                                     as i16;
-                                let total_now = buf_depth + fifo_now_sf;
-                                let need_extra = (target_depth - total_now).max(0) as usize;
+                                let need_extra =
+                                    group_sync_pad_subframes(target_depth, buf_depth, fifo_now_sf);
                                 if need_extra > 0 {
                                     let mut rem = resampler.subframes_to_samples(need_extra);
                                     let mut pad = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1730,27 +1908,20 @@ impl PhoneMicReceiver {
                     // phone every 500 ms so PC speakers stay phase-locked with
                     // peer phones and trigger adaptive bitrate/10 ms framing if
                     // Wi-Fi drops packets. The call virtual mic never sends it.
-                    if mode == PhoneRxRoutingMode::PlayOnPcSpeakers
-                        && initialized
-                        && !dtx_silent
-                        && last_feedback_sent.elapsed() >= Duration::from_millis(500)
-                    {
-                        last_feedback_sent = Instant::now();
-                        if let Some(sender) = last_sender_addr {
-                            let fec_permille =
-                                fb_fec_rate_permille(fb_primary_frames, fb_recovered_or_lost);
-                            fb_primary_frames = 0;
-                            fb_recovered_or_lost = 0;
-                            feedback_seq = feedback_seq.wrapping_add(1);
-                            let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
-                            build_pc_feedback(
-                                key_for_batch.as_ref(),
-                                feedback_seq,
-                                fec_permille,
-                                local_delay_ms,
-                                &mut fb_bytes,
-                            );
-                            let _ = socket.send_to(&fb_bytes, sender);
+                    if mode == PhoneRxRoutingMode::PlayOnPcSpeakers && initialized && !dtx_silent {
+                        if let Some(fec_permille) = feedback_window.take_if_due(Instant::now()) {
+                            if let Some(sender) = last_sender_addr {
+                                feedback_seq = feedback_seq.wrapping_add(1);
+                                let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
+                                build_pc_feedback(
+                                    key_for_batch.as_ref(),
+                                    feedback_seq,
+                                    fec_permille,
+                                    local_delay_ms,
+                                    &mut fb_bytes,
+                                );
+                                let _ = socket.send_to(&fb_bytes, sender);
+                            }
                         }
                     }
 
@@ -1779,6 +1950,7 @@ impl PhoneMicReceiver {
                             slot.clear();
                         }
                         resampler = ClockDriftResampler::new();
+                        feedback_window.reset(Instant::now());
                     }
 
                     // Auto-recover the CPAL output stream if Windows/OS
@@ -1919,11 +2091,7 @@ impl PhoneMicReceiver {
                                 &peak_clone,
                                 &chirp_clone,
                             );
-                            if st == STATUS_PRIMARY_LOSSLESS {
-                                fb_primary_frames += 1;
-                            } else {
-                                fb_recovered_or_lost += 1;
-                            }
+                            feedback_window.record_status(st);
                             let observed = buffered_subframes(latest_seq, next_seq) as f32
                                 + resampler
                                     .samples_to_subframes(mic_fifo_thread.available_samples());
@@ -1980,11 +2148,7 @@ impl PhoneMicReceiver {
                                 &peak_clone,
                                 &chirp_clone,
                             );
-                            if st == STATUS_PRIMARY_LOSSLESS {
-                                fb_primary_frames += 1;
-                            } else {
-                                fb_recovered_or_lost += 1;
-                            }
+                            feedback_window.record_status(st);
                             let observed = buffered_subframes(latest_seq, next_seq) as f32
                                 + resampler
                                     .samples_to_subframes(mic_fifo_thread.available_samples());
@@ -2039,31 +2203,24 @@ impl PhoneMicReceiver {
             }
         };
 
-        match sink_ready_rx.recv_timeout(Duration::from_secs(4)) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                running.store(false, Ordering::Release);
-                let _ = handle.join();
+        let handle = match await_sink_ready_or_abort(
+            &sink_ready_rx,
+            &running,
+            handle,
+            Duration::from_secs(4),
+            &output_device_name,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
                 #[cfg(target_os = "linux")]
                 cleanup_linux_on_err(
                     prev_default_source,
                     pactl_mic_source_module_id,
                     pactl_mic_module_id,
                 );
-                return Err(format!("Failed to open output device '{}': {}", output_device_name, err));
+                return Err(err);
             }
-            Err(_) => {
-                running.store(false, Ordering::Release);
-                let _ = handle.join();
-                #[cfg(target_os = "linux")]
-                cleanup_linux_on_err(
-                    prev_default_source,
-                    pactl_mic_source_module_id,
-                    pactl_mic_module_id,
-                );
-                return Err(format!("Timed out opening output device '{}'", output_device_name));
-            }
-        }
+        };
 
         #[cfg(not(target_os = "android"))]
         let adb_usb_watcher = if port == PHONE_MIC_PORT {
@@ -3352,5 +3509,118 @@ mod tests {
             opus_ring.iter().all(|slot| slot.seq.is_none()),
             "out-of-window RED payloads near i16::MAX must never populate opus_ring"
         );
+    }
+
+    #[test]
+    fn test_bug02_await_sink_ready_detaches_blocked_handle_on_timeout() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_t = Arc::clone(&gate);
+
+        // Simulate a hung `open_sink()` that ignores `running` until externally released.
+        let handle = std::thread::spawn(move || {
+            let (lock, cv) = &*gate_t;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        let res = await_sink_ready_or_abort(
+            &rx,
+            &running,
+            handle,
+            Duration::from_millis(40),
+            "Locked WASAPI Device",
+        );
+        let elapsed = started.elapsed();
+
+        // Release the simulated blocked worker so no thread lingers after the test.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        let err = res.expect_err("timeout must return Err instead of blocking forever");
+        assert!(err.contains("Timed out opening output device 'Locked WASAPI Device'"));
+        assert!(!running.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "timeout must return promptly without waiting on handle.join(); took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_bug03_feedback_window_resets_across_idle_standby_and_fresh_init() {
+        let t0 = Instant::now();
+        let mut win = PcFeedbackWindow::new(t0);
+
+        // Simulate 1.5 s disconnect window accumulating ~200 missing subframes.
+        for _ in 0..200 {
+            win.record_status(0);
+        }
+        // Entering 1.5 s idle standby resets stale counters and restarts the 500 ms window.
+        let t_idle = t0 + Duration::from_millis(1_500);
+        win.reset(t_idle);
+
+        // Fresh Party Host connects 10 seconds later on a clean 0%-loss link.
+        let t_reconnect = t_idle + Duration::from_secs(10);
+        win.reset(t_reconnect);
+
+        // Packet #1 must NOT immediately fire a 1000‰ feedback packet.
+        assert_eq!(win.take_if_due(t_reconnect + Duration::from_millis(10)), None);
+
+        // After 500 ms of clean primary frames, feedback reports 0‰ loss.
+        for _ in 0..200 {
+            win.record_status(STATUS_PRIMARY_LOSSLESS);
+        }
+        assert_eq!(
+            win.take_if_due(t_reconnect + Duration::from_millis(500)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_bug04_group_sync_pad_subtracts_existing_fifo_on_prebuffer_reentry() {
+        // Cold start: target = 64 sf (160 ms), buf = 8 sf, FIFO empty -> pad 56 sf.
+        assert_eq!(group_sync_pad_subframes(64, 8, 0), 56);
+
+        // Prebuffer re-entry after brief DTX/rebase when FIFO still holds 56 sf:
+        // must NOT stack a second 56 sf of silence (total already 8 + 56 = 64).
+        assert_eq!(group_sync_pad_subframes(64, 8, 56), 0);
+
+        // Partial FIFO drain (30 sf remaining): pad only the 26 sf shortfall.
+        assert_eq!(group_sync_pad_subframes(64, 8, 30), 26);
+
+        // Overfilled FIFO (70 sf remaining): clamp safely to 0.
+        assert_eq!(group_sync_pad_subframes(64, 8, 70), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug05_find_stale_phone_mic_modules_is_idempotent_and_scoped() {
+        let pactl_modules = "536870910	module-null-sink	sink_name=AudioShare_Ultra sink_properties=device.description=AudioShare_Wireless_Speaker
+536870911	module-null-sink	sink_name=AudioShare_Phone_Mic_Sink sink_properties=device.description=AudioShare_Phone_Sink
+536870912	module-remap-source	master=AudioShare_Phone_Mic_Sink.monitor source_name=AudioShare_Phone_Mic source_properties=device.description=AudioShare_Phone_Microphone
+536870913	module-null-sink	sink_name=Unrelated_Sink
+";
+        let (remaps, sinks) = find_stale_phone_mic_module_ids(pactl_modules);
+        assert_eq!(remaps, vec!["536870912".to_string()]);
+        assert_eq!(sinks, vec!["536870911".to_string()]);
+
+        let short_sinks = "42	AudioShare_Phone_Mic_Sink	PipeWire	float32le 2ch 48000Hz	IDLE
+";
+        assert!(pactl_short_output_contains_name(
+            short_sinks,
+            "AudioShare_Phone_Mic_Sink"
+        ));
+        assert!(!pactl_short_output_contains_name(
+            short_sinks,
+            "AudioShare_Phone_Mic_Sink.2"
+        ));
     }
 }

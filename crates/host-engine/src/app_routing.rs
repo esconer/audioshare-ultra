@@ -31,6 +31,100 @@ pub(crate) fn take_created_sink_module_id() -> Option<String> {
         .take()
 }
 
+/// True while one or more Linux applications are actively isolated onto
+/// `AudioShare_Ultra`. Used by `VirtualSpeakerAndRadioGuard::deactivate` so
+/// deactivating Virtual Speaker never clobbers `@DEFAULT_SOURCE@` while
+/// per-app isolation owns `AudioShare_Ultra.monitor`.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_isolated_linux_apps() -> bool {
+    !ROUTED_SINK_INPUTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
+/// Seed `PREV_DEFAULT_SOURCE` from `VirtualSpeakerAndRadioGuard` when handing
+/// off capture ownership to per-app isolation, so `restore_all_apps_to_default_sink`
+/// can still restore the user's real microphone even if `@DEFAULT_SOURCE@` was
+/// already `AudioShare_Ultra.monitor` during `route_single_app_to_audioshare`.
+#[cfg(target_os = "linux")]
+pub(crate) fn seed_prev_default_source_if_empty(source: &str) {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed == "AudioShare_Ultra.monitor" {
+        return;
+    }
+    let mut prev = PREV_DEFAULT_SOURCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if prev.is_none() {
+        *prev = Some(trimmed.to_string());
+    }
+}
+
+/// Select a real (non-virtual) Linux playback sink to move non-isolated apps
+/// onto. Refuses `AudioShare_Ultra` and `AudioShare_Phone_Mic_Sink` so
+/// per-app isolation never leaves other applications muted on a null sink.
+#[cfg(target_os = "linux")]
+fn select_non_virtual_fallback_sink(
+    default_sink: Option<&str>,
+    short_sinks_output: &str,
+) -> Option<String> {
+    let is_virtual = |name: &str| {
+        name.is_empty()
+            || name == "AudioShare_Ultra"
+            || name == "AudioShare_Phone_Mic_Sink"
+    };
+    if let Some(def) = default_sink.map(str::trim) {
+        if !is_virtual(def) {
+            return Some(def.to_string());
+        }
+    }
+    let mut first_real: Option<String> = None;
+    for line in short_sinks_output.lines() {
+        let mut cols = line.split_whitespace();
+        let _idx = cols.next();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        if is_virtual(name) {
+            continue;
+        }
+        let state = cols.last().unwrap_or("");
+        if state.eq_ignore_ascii_case("RUNNING") || state.eq_ignore_ascii_case("IDLE") {
+            return Some(name.to_string());
+        }
+        if first_real.is_none() {
+            first_real = Some(name.to_string());
+        }
+    }
+    first_real
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_non_virtual_fallback_sink() -> (Option<String>, Option<String>) {
+    let default_sink = crate::discovery_and_os::pactl_command()
+        .arg("get-default-sink")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        });
+    let short_sinks = crate::discovery_and_os::pactl_command()
+        .args(["list", "short", "sinks"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let fallback = select_non_virtual_fallback_sink(default_sink.as_deref(), &short_sinks);
+    (default_sink, fallback)
+}
+
 #[cfg(target_os = "windows")]
 use crate::discovery_and_os::silent_command;
 
@@ -986,7 +1080,28 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
             }
         }
 
-        // Return any previously isolated apps back to @DEFAULT_SINK@ before
+        // Refuse `@DEFAULT_SINK@ == AudioShare_Ultra`: if Virtual Speaker was
+        // still active, moving other apps to `@DEFAULT_SINK@` would be a no-op
+        // that leaves all other apps muted on the null sink. Restore
+        // `@DEFAULT_SINK@` to a real physical sink first, or fail cleanly if
+        // no non-virtual sink exists.
+        let (current_default_sink, fallback_sink) = resolve_non_virtual_fallback_sink();
+        let restore_target = if current_default_sink.as_deref() == Some("AudioShare_Ultra") {
+            let Some(real_sink) = fallback_sink else {
+                return Err(
+                    "Refusing per-app isolation while @DEFAULT_SINK@ is AudioShare_Ultra and no physical fallback sink is available"
+                        .into(),
+                );
+            };
+            let _ = crate::discovery_and_os::pactl_command()
+                .args(["set-default-sink", &real_sink])
+                .output();
+            real_sink
+        } else {
+            fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string())
+        };
+
+        // Return any previously isolated apps back to the physical sink before
         // isolating the newly selected app so switching App A -> App B never
         // leaves App A muted on the null sink.
         let prev_routed: Vec<u32> = {
@@ -1004,7 +1119,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         for id in prev_routed {
             if id != app.id {
                 let _ = crate::discovery_and_os::pactl_command()
-                    .args(["move-sink-input", &id.to_string(), "@DEFAULT_SINK@"])
+                    .args(["move-sink-input", &id.to_string(), &restore_target])
                     .output();
             }
         }
@@ -1113,9 +1228,11 @@ fn restore_all_apps_to_default_sink_locked() -> String {
                 to_restore.push(id);
             }
         }
+        let (_, fallback_sink) = resolve_non_virtual_fallback_sink();
+        let restore_target = fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
         for id in &to_restore {
             let _ = crate::discovery_and_os::pactl_command()
-                .args(["move-sink-input", &id.to_string(), "@DEFAULT_SINK@"])
+                .args(["move-sink-input", &id.to_string(), &restore_target])
                 .output();
         }
         let prev_source = PREV_DEFAULT_SOURCE
@@ -1250,5 +1367,75 @@ Sink Input #13
         drop(guard);
         handle.join().unwrap();
         assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug01_select_non_virtual_fallback_sink_refuses_audioshare_ultra() {
+        let short_sinks = "42	AudioShare_Ultra	PipeWire	float32le 2ch 48000Hz	RUNNING
+43	AudioShare_Phone_Mic_Sink	PipeWire	float32le 2ch 48000Hz	IDLE
+51	alsa_output.pci-0000_00_1f.3.analog-stereo	PipeWire	s32le 2ch 48000Hz	SUSPENDED
+52	alsa_output.usb-DAC-00.analog-stereo	PipeWire	s32le 2ch 48000Hz	RUNNING
+";
+        // When @DEFAULT_SINK@ is already a real physical sink, keep it.
+        assert_eq!(
+            select_non_virtual_fallback_sink(
+                Some("alsa_output.pci-0000_00_1f.3.analog-stereo"),
+                short_sinks
+            ),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo".to_string())
+        );
+
+        // When @DEFAULT_SINK@ is AudioShare_Ultra, refuse it and pick the active physical sink.
+        assert_eq!(
+            select_non_virtual_fallback_sink(Some("AudioShare_Ultra"), short_sinks),
+            Some("alsa_output.usb-DAC-00.analog-stereo".to_string())
+        );
+
+        // When ONLY virtual sinks exist and @DEFAULT_SINK@ is AudioShare_Ultra, return None (refuse).
+        let virtual_only = "42	AudioShare_Ultra	PipeWire	float32le 2ch 48000Hz	RUNNING
+43	AudioShare_Phone_Mic_Sink	PipeWire	float32le 2ch 48000Hz	IDLE
+";
+        assert_eq!(
+            select_non_virtual_fallback_sink(Some("AudioShare_Ultra"), virtual_only),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug01_seed_prev_default_source_ignores_virtual_monitor_and_preserves_existing() {
+        let _op_guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *PREV_DEFAULT_SOURCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        // Virtual monitor must never be stored as the user's real default source.
+        seed_prev_default_source_if_empty("AudioShare_Ultra.monitor");
+        assert_eq!(
+            *PREV_DEFAULT_SOURCE.lock().unwrap_or_else(|e| e.into_inner()),
+            None
+        );
+
+        // Real hardware mic is seeded when empty.
+        seed_prev_default_source_if_empty("alsa_input.usb-Mic.mono-fallback");
+        assert_eq!(
+            *PREV_DEFAULT_SOURCE.lock().unwrap_or_else(|e| e.into_inner()),
+            Some("alsa_input.usb-Mic.mono-fallback".to_string())
+        );
+
+        // Existing snapshot is not overwritten by a second seed call.
+        seed_prev_default_source_if_empty("alsa_input.pci-other");
+        assert_eq!(
+            *PREV_DEFAULT_SOURCE.lock().unwrap_or_else(|e| e.into_inner()),
+            Some("alsa_input.usb-Mic.mono-fallback".to_string())
+        );
+
+        // Clean up global static after test.
+        *PREV_DEFAULT_SOURCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
