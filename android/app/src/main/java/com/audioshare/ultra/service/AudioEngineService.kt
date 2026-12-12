@@ -1716,14 +1716,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (muteLocal) {
                         applyLocalPartySpeakerMute(true)
                     }
-                    // Re-publish the notification now isPartyCasting is true so the
+                    // Mark Party Cast active before re-publishing the notification so
                     // Party Host actions (Mute Cast / Stop Party) replace Pause PC.
+                    isPartyCasting = true
                     if (!startForegroundNotification(
                             currentHostAddr,
                             currentIsUsb,
                             includeProjectionType = true
                         )
                     ) {
+                        isPartyCasting = false
                         runCatching { acquired.stop() }
                         failPartyCastStart(
                             "Unable to maintain MediaProjection foreground service"
