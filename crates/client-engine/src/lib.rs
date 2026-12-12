@@ -11708,7 +11708,7 @@ pub mod android_aaudio {
                 AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
                 if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY {
                     if let Some(sym) =
-                        aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset ")
+                        aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
                     {
                         let set_preset: SetI32Fn = core::mem::transmute(sym);
                         set_preset(builder, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
