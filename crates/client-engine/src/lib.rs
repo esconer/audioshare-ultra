@@ -1623,6 +1623,38 @@ impl RxFeedbackCommandState {
     }
 }
 
+/// Monotonic sequence guard for authenticated `ASULHST3` host state packets.
+/// Accepts any initial sequence when `last_seq == 0` (fresh join, blackout,
+/// socket rebind, or host-restart resync) and strictly newer wrapping
+/// sequences thereafter so delayed or replayed `seq == 1` packets never revert
+/// active host state.
+#[inline]
+pub(super) fn should_accept_host_state_seq(last_seq: u32, incoming_seq: u32) -> bool {
+    last_seq == 0 || (incoming_seq.wrapping_sub(last_seq) as i32) > 0
+}
+
+/// Clear stale outbound preset/profile commands superseded by an authoritative
+/// `ASULHST3` host state broadcast, leaving non-profile media commands (such as
+/// transport `10..=12` or codec backend `20`/`21`) untouched.
+#[inline]
+pub(super) fn clear_superseded_host_sync_commands(telemetry: &ClientTelemetry) {
+    telemetry
+        .pending_gaming_lock_command
+        .store(0, Ordering::Release);
+    let mut cmd = telemetry.pending_media_command.load(Ordering::Acquire);
+    while (1..=5).contains(&cmd) || (40..=44).contains(&cmd) {
+        match telemetry.pending_media_command.compare_exchange_weak(
+            cmd,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cmd = observed,
+        }
+    }
+}
+
 /// Allow up to 450 ms (180 subframes, safely inside RING_SLOTS = 256) so
 /// 225-394 ms stock-OS Wi-Fi background scans never trigger hard resync storms.
 pub const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = 180;
@@ -2121,6 +2153,63 @@ pub(super) fn has_opus_warmup_slot(warm_start: u16, new_play_seq: u16, opus_ring
         w = w.wrapping_add(1);
     }
     false
+}
+
+/// Decide whether an Opus RED-recovered slot at `next_play_seq` should be held
+/// briefly for an in-flight primary packet before decoding RED.
+///
+/// Shared by `refill_poll` and the refill loop so the RX thread sleeps cleanly
+/// in `wait_udp_readable` whenever the refill loop will hold for the primary.
+#[inline]
+pub(super) fn should_hold_opus_red_slot(
+    has_opus_tail: bool,
+    has_opus_ring: bool,
+    opus_ring_from_red: bool,
+    owd_gradient_ms_x10: i16,
+) -> bool {
+    !has_opus_tail && has_opus_ring && opus_ring_from_red && owd_gradient_ms_x10 <= 20
+}
+
+/// Snap a backlog-trim target sequence to a populated packet boundary so
+/// native multi-subframe Opus frames (5 ms = 2 sf, 10 ms = 4 sf) are never
+/// split mid-frame into synthetic WSOLA PLC.
+///
+/// Scans forward across `[target..=latest_rx_seq]` (bounded by `RING_SLOTS`)
+/// for the first populated `sequencer` or `opus_ring` slot. If `target` lands
+/// inside the trailing multi-subframe Opus packet (`target <= latest_rx_seq`
+/// with no populated slot ahead), steps back up to 3 subframes (strictly after
+/// `old_play_seq`) to land on that packet's base sequence; never skips past
+/// `latest_rx_seq`.
+#[inline]
+pub(super) fn snap_trim_target_to_packet_boundary(
+    old_play_seq: u16,
+    target: u16,
+    latest_rx_seq: u16,
+    sequencer: &ZeroJitterSequencer,
+    opus_ring: &[OpusPacketSlot],
+) -> u16 {
+    let max_forward = (latest_rx_seq.wrapping_sub(target) as i16).min((RING_SLOTS - 1) as i16);
+    if max_forward < 0 {
+        return target;
+    }
+    for step in 0..=(max_forward as u16) {
+        let probe = target.wrapping_add(step);
+        let idx = (probe as usize) & (RING_SLOTS - 1);
+        if !sequencer.is_slot_missing(probe) || opus_ring[idx].seq == Some(probe) {
+            return probe;
+        }
+    }
+    for back in 1u16..=3 {
+        let probe = target.wrapping_sub(back);
+        if (probe.wrapping_sub(old_play_seq) as i16) <= 0 {
+            break;
+        }
+        let idx = (probe as usize) & (RING_SLOTS - 1);
+        if opus_ring[idx].seq == Some(probe) {
+            return probe;
+        }
+    }
+    target
 }
 
 /// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
@@ -5186,9 +5275,17 @@ impl ClientEngine {
             let fifo_free_now = burst_fifo.capacity_samples().saturating_sub(fifo_avail_now);
             let min_refill_free_now = resampler.subframes_to_samples(1) + 32;
             let next_idx_now = (next_play_seq as usize) & (RING_SLOTS - 1);
-            let opus_ready_now = opus_ring[next_idx_now].seq == Some(next_play_seq)
-                || opus_tail.has_seq(next_play_seq);
-            let has_primary_now = sequencer.has_primary(next_play_seq) || opus_ready_now;
+            let has_opus_tail_now = opus_tail.has_seq(next_play_seq);
+            let has_opus_ring_now = opus_ring[next_idx_now].seq == Some(next_play_seq);
+            let opus_ready_now = has_opus_tail_now || has_opus_ring_now;
+            let hold_opus_red_now = should_hold_opus_red_slot(
+                has_opus_tail_now,
+                has_opus_ring_now,
+                opus_ring[next_idx_now].from_red,
+                owd_tracker.last_owd_gradient_ms_x10(),
+            );
+            let has_primary_now =
+                sequencer.has_primary(next_play_seq) || (opus_ready_now && !hold_opus_red_now);
             // Drive the non-blocking poll from the EXACT same predicate the
             // refill loop uses to decide whether it can make progress. If the
             // loop will immediately `break` (slot lacks a primary with real
@@ -5290,11 +5387,10 @@ impl ClientEngine {
                 if len == HOST_STATE_LEN && &recv_buf[..8] == HOST_STATE_MAGIC {
                     match HostStatePacket::decode_verified(&recv_buf[..len], active_key.as_ref()) {
                         Some(host_state) => {
-                            let is_newer = last_host_state_seq == 0
-                                || (host_state.state_seq == 1 && last_host_state_seq != 1)
-                                || (host_state.state_seq.wrapping_sub(last_host_state_seq) as i32)
-                                    > 0;
-                            if is_newer {
+                            if should_accept_host_state_seq(
+                                last_host_state_seq,
+                                host_state.state_seq,
+                            ) {
                                 last_host_state_seq = host_state.state_seq;
                                 let preset = StreamPreset::from_u8(host_state.stream_preset);
                                 let qp = host_state.quality_profile.min(4);
@@ -5304,6 +5400,7 @@ impl ClientEngine {
                                 telemetry
                                     .gaming_mode_hard_lock
                                     .store(host_state.gaming_lock, Ordering::Relaxed);
+                                clear_superseded_host_sync_commands(&telemetry);
                                 cmd_state.sync_from_host(preset, host_state.gaming_lock);
                                 host_state_rev = host_state_rev.wrapping_add(1).max(1);
                                 telemetry.host_synced_state_packed.store(
@@ -5529,6 +5626,7 @@ impl ClientEngine {
                                 // playhead; only count/log genuine stream
                                 // restarts and sequence-tracker losses.
                                 telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
+                                last_host_state_seq = 0;
                                 audioshare_protocol::diagnostics::warn(
                                     "client-rx",
                                     format!(
@@ -6425,6 +6523,13 @@ impl ClientEngine {
                     );
                 }
                 if trimmed_now {
+                    next_play_seq = snap_trim_target_to_packet_boundary(
+                        old_play_seq,
+                        next_play_seq,
+                        latest_rx_seq,
+                        &sequencer,
+                        &opus_ring,
+                    );
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
                     resampler.reset_clock_window();
                     opus_tail.clear();
@@ -6472,10 +6577,12 @@ impl ClientEngine {
                 // the arriving primary as a late arrival. During a rising OWD
                 // ramp (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so
                 // the FIFO keeps maximum shock-absorber depth.
-                let hold_opus_red = !has_opus_tail
-                    && has_opus_ring
-                    && opus_ring[opus_slot_idx].from_red
-                    && owd_tracker.last_owd_gradient_ms_x10() <= 20;
+                let hold_opus_red = should_hold_opus_red_slot(
+                    has_opus_tail,
+                    has_opus_ring,
+                    opus_ring[opus_slot_idx].from_red,
+                    owd_tracker.last_owd_gradient_ms_x10(),
+                );
                 let has_primary_slot =
                     sequencer.has_primary(next_play_seq) || (has_opus_slot && !hold_opus_red);
                 let slot_missing = sequencer.is_slot_missing(next_play_seq) && !has_opus_slot;
@@ -6790,6 +6897,7 @@ impl ClientEngine {
                             );
                             prebuffer_ready = false;
                             stream_initialized = false;
+                            last_host_state_seq = 0;
                             last_plc_emit = None;
                             owd_tracker.reset();
                             opus_tail.clear();
@@ -6941,6 +7049,13 @@ impl ClientEngine {
                     )
                 };
                 if trimmed_now {
+                    next_play_seq = snap_trim_target_to_packet_boundary(
+                        old_play_seq,
+                        next_play_seq,
+                        latest_rx_seq,
+                        &sequencer,
+                        &opus_ring,
+                    );
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
                     resampler.reset_clock_window();
                     // Invalidate every skipped slot in `sequencer`, `opus_ring`,
@@ -11674,6 +11789,187 @@ mod tests {
         let status = sequencer.pop_next(next_play_seq, &mut out);
         assert_eq!(status, STATUS_PRIMARY_LOSSLESS);
         assert!((out[SUBFRAME_STEREO_SAMPLES - 1] - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_client01_should_accept_host_state_seq_rejects_replayed_seq_one() {
+        // Initial connect (last_seq == 0) accepts seq=1 or any initial seq.
+        assert!(should_accept_host_state_seq(0, 1));
+        assert!(should_accept_host_state_seq(0, 5));
+
+        // Normal monotonic progression is accepted.
+        assert!(should_accept_host_state_seq(1, 2));
+        assert!(should_accept_host_state_seq(2, 3));
+
+        // Duplicate or older sequences—including replayed/delayed seq=1 during
+        // active streaming when last_seq >= 2—must be rejected.
+        assert!(!should_accept_host_state_seq(1, 1));
+        assert!(!should_accept_host_state_seq(2, 1));
+        assert!(!should_accept_host_state_seq(5, 1));
+        assert!(!should_accept_host_state_seq(5, 4));
+        assert!(!should_accept_host_state_seq(5, 5));
+
+        // Wraparound across u32::MAX advances forward cleanly.
+        assert!(should_accept_host_state_seq(u32::MAX, 1));
+        assert!(!should_accept_host_state_seq(1, u32::MAX));
+
+        // After a genuine reset to 0 (blackout / rebind / host-restart resync),
+        // seq=1 from the restarted host is accepted again.
+        assert!(should_accept_host_state_seq(0, 1));
+    }
+
+    #[test]
+    fn test_client02_clear_superseded_host_sync_commands_prevents_ping_pong() {
+        let tel = ClientTelemetry::default();
+
+        // Simulate client connecting with Gaming preset + codec backend 21,
+        // codec backend already popped, leaving stale pending_gaming_lock_command=43
+        // and stale quality profile pending_media_command=3.
+        tel.pending_gaming_lock_command.store(43, Ordering::Relaxed);
+        tel.pending_media_command.store(3, Ordering::Relaxed);
+        tel.pending_bitrate_command.store(33, Ordering::Relaxed);
+        tel.pending_codec_backend_command.store(21, Ordering::Relaxed);
+
+        let mut cmd_state = RxFeedbackCommandState::new(&ClientStartupOptions {
+            latency_preset: StreamPreset::Gaming,
+            initial_quality_cmd: 3,
+            ..ClientStartupOptions::default()
+        });
+
+        // Authoritative ASULHST3 arrives with (Balanced, gaming_lock=false).
+        tel.latency_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        tel.gaming_mode_hard_lock.store(false, Ordering::Relaxed);
+        clear_superseded_host_sync_commands(&tel);
+        cmd_state.sync_from_host(StreamPreset::Balanced, false);
+
+        assert_eq!(tel.pending_gaming_lock_command.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 0);
+        // Unrelated bitrate & codec backend slots are untouched.
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            tel.pending_codec_backend_command.load(Ordering::Relaxed),
+            21
+        );
+
+        // Next heartbeat must NOT emit a ping-pong preset command.
+        assert_eq!(
+            cmd_state.poll_heartbeat_command(false, StreamPreset::Balanced, Duration::from_secs(0)),
+            None
+        );
+
+        // Profile/preset commands in pending_media_command (1..=5 and 40..=44) are cleared.
+        for cmd in (1u8..=5).chain(40u8..=44) {
+            tel.pending_media_command.store(cmd, Ordering::Relaxed);
+            clear_superseded_host_sync_commands(&tel);
+            assert_eq!(
+                tel.pending_media_command.load(Ordering::Relaxed),
+                0,
+                "expected profile/preset media cmd {cmd} to be cleared"
+            );
+        }
+
+        // Non-profile commands in pending_media_command (transport 10..=12, codec 20/21)
+        // must NOT be cleared by ASULHST3 sync.
+        for cmd in [10u8, 11, 12, 20, 21] {
+            tel.pending_media_command.store(cmd, Ordering::Relaxed);
+            clear_superseded_host_sync_commands(&tel);
+            assert_eq!(
+                tel.pending_media_command.load(Ordering::Relaxed),
+                cmd,
+                "expected non-profile media cmd {cmd} to be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn test_client03_should_hold_opus_red_slot_prevents_refill_poll_busy_spin() {
+        // RED-only ring slot with calm OWD gradient (<= 20) must be held so
+        // refill_poll mirrors the refill loop and sleeps in wait_udp_readable.
+        assert!(should_hold_opus_red_slot(false, true, true, 0));
+        assert!(should_hold_opus_red_slot(false, true, true, 20));
+
+        // Rising OWD ramp (> 20) pops bit-exact Opus RED immediately.
+        assert!(!should_hold_opus_red_slot(false, true, true, 21));
+
+        // Primary Opus packet (from_red == false) or already-decoded opus_tail
+        // must never be held.
+        assert!(!should_hold_opus_red_slot(false, true, false, 0));
+        assert!(!should_hold_opus_red_slot(true, true, true, 0));
+        assert!(!should_hold_opus_red_slot(false, false, true, 0));
+
+        // Verify the exact refill_poll decision: with FIFO above emergency PLC
+        // watermark and missing_delta < in_flight_wait, holding RED makes
+        // has_primary_now == false -> should_hold_missing_slot == true (sleep, no spin).
+        let hold_red = should_hold_opus_red_slot(false, true, true, 10);
+        let has_primary_now = false || (true && !hold_red);
+        assert!(should_hold_missing_slot(
+            !has_primary_now,
+            2400, // fifo_avail above plc watermark
+            960,  // plc watermark
+            2,    // missing_delta < in_flight_wait
+            6,    // in_flight_wait
+        ));
+    }
+
+    #[test]
+    fn test_client04_snap_trim_target_to_packet_boundary_aligns_native_opus() {
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+
+        // Native 10 ms (4-sf) Opus packets at 100, 104, 108, 112, 116, 120 (latest_rx_seq = 123).
+        for base in [100u16, 104, 108, 112, 116, 120] {
+            let idx = (base as usize) & (RING_SLOTS - 1);
+            opus_ring[idx].seq = Some(base);
+            opus_ring[idx].len = 40;
+        }
+        let latest_rx_seq = 123u16;
+
+        // Mid-frame trim target 110 snaps forward to populated boundary 112.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 110, latest_rx_seq, &sequencer, &opus_ring),
+            112
+        );
+        // Already-aligned boundary 108 stays 108.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 108, latest_rx_seq, &sequencer, &opus_ring),
+            108
+        );
+        // Mid-frame target inside the final packet (121 in 120..=123) snaps back to 120
+        // rather than skipping past latest_rx_seq or landing on an empty slot.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 121, latest_rx_seq, &sequencer, &opus_ring),
+            120
+        );
+        // Full live-edge trim (keep == 0 -> target == latest_rx_seq + 1 == 124) stays 124.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 124, latest_rx_seq, &sequencer, &opus_ring),
+            124
+        );
+
+        // Native 5 ms (2-sf) Opus across u16 wraparound: 65534, 0, 2 (latest_rx_seq = 3).
+        let mut wrap_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        for base in [65534u16, 0, 2] {
+            let idx = (base as usize) & (RING_SLOTS - 1);
+            wrap_ring[idx].seq = Some(base);
+            wrap_ring[idx].len = 24;
+        }
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(65530, 65535, 3, &sequencer, &wrap_ring),
+            0
+        );
+
+        // Lossless 1-sf sequencer slots are already populated at every seq, so target is unchanged.
+        let pcm_seq = ZeroJitterSequencer::new();
+        let frame = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+        for s in 100u16..=123 {
+            pcm_seq.push_primary(s, &frame);
+        }
+        let empty_opus = vec![OpusPacketSlot::default(); RING_SLOTS];
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 110, 123, &pcm_seq, &empty_opus),
+            110
+        );
     }
 }
 
