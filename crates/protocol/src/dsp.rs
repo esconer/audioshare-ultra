@@ -653,7 +653,8 @@ impl ClockDriftResampler {
             aa_stage2: AaBiquadStage::identity(),
             #[cfg(target_arch = "x86_64")]
             has_avx512f_dq: std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512dq"),
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512bw"),
         }
     }
 
@@ -2108,25 +2109,47 @@ pub fn push_mono_mic_chunk(
 /// Zero-allocation and auto-vectorizable via IEEE-754 order-preserving `u32`
 /// magnitude reduction.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn vu_peak_lr_avx512(samples: &[f32]) -> (f32, f32) {
+#[inline(always)]
+fn vu_cpu_feat_flags() -> u8 {
+    use std::sync::atomic::AtomicU8;
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    let f = CACHE.load(Ordering::Relaxed);
+    if f != 0 {
+        return f;
+    }
+    let mut flags = 0x80u8;
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+    {
+        flags |= 0x01;
+    }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        flags |= 0x02;
+    }
+    CACHE.store(flags, Ordering::Relaxed);
+    flags
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+unsafe fn vu_peak_lr_packed_avx512(samples: &[f32]) -> u16 {
     unsafe {
         use core::arch::x86_64::*;
         let ptr = samples.as_ptr();
         let len = samples.len();
-        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let abs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFF_FFFFu32 as i32));
         let mut a0 = _mm512_setzero_ps();
         let mut a1 = _mm512_setzero_ps();
         let mut a2 = _mm512_setzero_ps();
         let mut a3 = _mm512_setzero_ps();
 
-        if len == 240 {
+        let m2 = if len == 240 {
             macro_rules! step4 {
                 ($off:expr) => {{
-                    let v0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add($off) as *const __m512i), abs_mask));
-                    let v1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add($off + 16) as *const __m512i), abs_mask));
-                    let v2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add($off + 32) as *const __m512i), abs_mask));
-                    let v3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add($off + 48) as *const __m512i), abs_mask));
+                    let v0 = _mm512_and_ps(_mm512_loadu_ps(ptr.add($off)), abs_mask);
+                    let v1 = _mm512_and_ps(_mm512_loadu_ps(ptr.add($off + 16)), abs_mask);
+                    let v2 = _mm512_and_ps(_mm512_loadu_ps(ptr.add($off + 32)), abs_mask);
+                    let v3 = _mm512_and_ps(_mm512_loadu_ps(ptr.add($off + 48)), abs_mask);
                     a0 = _mm512_max_ps(v0, a0);
                     a1 = _mm512_max_ps(v1, a1);
                     a2 = _mm512_max_ps(v2, a2);
@@ -2136,66 +2159,71 @@ unsafe fn vu_peak_lr_avx512(samples: &[f32]) -> (f32, f32) {
             step4!(0);
             step4!(64);
             step4!(128);
-            let v12 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(192) as *const __m512i), abs_mask));
-            let v13 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(208) as *const __m512i), abs_mask));
-            let v14 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(224) as *const __m512i), abs_mask));
+            let v12 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(192)), abs_mask);
+            let v13 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(208)), abs_mask);
+            let v14 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(224)), abs_mask);
             a0 = _mm512_max_ps(v12, a0);
             a1 = _mm512_max_ps(v13, a1);
             a2 = _mm512_max_ps(v14, a2);
             let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
-            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m16), 1)));
+            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
             let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
-            let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-            return (_mm_cvtss_f32(m2), _mm_cvtss_f32(_mm_shuffle_ps(m2, m2, 1)));
+            _mm_max_ps(m4, _mm_movehl_ps(m4, m4))
+        } else {
+            let mut i = 0usize;
+            while i + 64 <= len {
+                let v0 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i)), abs_mask);
+                let v1 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i + 16)), abs_mask);
+                let v2 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i + 32)), abs_mask);
+                let v3 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i + 48)), abs_mask);
+                a0 = _mm512_max_ps(v0, a0);
+                a1 = _mm512_max_ps(v1, a1);
+                a2 = _mm512_max_ps(v2, a2);
+                a3 = _mm512_max_ps(v3, a3);
+                i += 64;
+            }
+            if i + 32 <= len {
+                let v0 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i)), abs_mask);
+                let v1 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i + 16)), abs_mask);
+                a0 = _mm512_max_ps(v0, a0);
+                a1 = _mm512_max_ps(v1, a1);
+                i += 32;
+            }
+            if i + 16 <= len {
+                let v0 = _mm512_and_ps(_mm512_loadu_ps(ptr.add(i)), abs_mask);
+                a0 = _mm512_max_ps(v0, a0);
+                i += 16;
+            }
+            let rem = len - i;
+            if rem > 0 {
+                let mask = ((1u32 << rem) - 1) as __mmask16;
+                let v0 = _mm512_and_ps(_mm512_maskz_loadu_ps(mask, ptr.add(i)), abs_mask);
+                a0 = _mm512_max_ps(v0, a0);
+            }
+            let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
+            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
+            let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+            _mm_max_ps(m4, _mm_movehl_ps(m4, m4))
+        };
+
+        let lr_bits = _mm_cvtsi128_si64(_mm_castps_si128(m2)) as u64;
+        let l_bits = lr_bits as u32;
+        let r_bits = (lr_bits >> 32) as u32;
+        if (l_bits | r_bits) >= 0x7F80_0000 && (l_bits >= 0x7F80_0000 || r_bits >= 0x7F80_0000) {
+            let (lb, rb) = vu_peak_lr_filtered_cold(samples);
+            let l_pct = (f32::from_bits(lb).min(1.0) * 100.0).round() as u8;
+            let r_pct = (f32::from_bits(rb).min(1.0) * 100.0).round() as u8;
+            return ((l_pct as u16) << 8) | (r_pct as u16);
         }
 
-        let mut i = 0usize;
-        while i + 64 <= len {
-            let v0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i) as *const __m512i), abs_mask));
-            let v1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i + 16) as *const __m512i), abs_mask));
-            let v2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i + 32) as *const __m512i), abs_mask));
-            let v3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i + 48) as *const __m512i), abs_mask));
-            // Operand order `(v, acc)` preserves `acc` whenever `v` is NaN (x86 VMAXPS returns SRC2 on NaN).
-            a0 = _mm512_max_ps(v0, a0);
-            a1 = _mm512_max_ps(v1, a1);
-            a2 = _mm512_max_ps(v2, a2);
-            a3 = _mm512_max_ps(v3, a3);
-            i += 64;
-        }
-        if i + 32 <= len {
-            let v0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i) as *const __m512i), abs_mask));
-            let v1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i + 16) as *const __m512i), abs_mask));
-            a0 = _mm512_max_ps(v0, a0);
-            a1 = _mm512_max_ps(v1, a1);
-            i += 32;
-        }
-        if i + 16 <= len {
-            let v0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(ptr.add(i) as *const __m512i), abs_mask));
-            a0 = _mm512_max_ps(v0, a0);
-            i += 16;
-        }
-        let rem = len - i;
-        if rem > 0 {
-            let mask = ((1u32 << rem) - 1) as __mmask16;
-            let v0 = _mm512_castsi512_ps(_mm512_and_si512(
-                _mm512_castps_si512(_mm512_maskz_loadu_ps(mask, ptr.add(i))),
-                abs_mask,
-            ));
-            a0 = _mm512_max_ps(v0, a0);
-        }
-
-        let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
-        let lo8 = _mm512_castps512_ps256(m16);
-        let hi8 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m16), 1));
-        let m8 = _mm256_max_ps(lo8, hi8);
-        let lo4 = _mm256_castps256_ps128(m8);
-        let hi4 = _mm256_extractf128_ps(m8, 1);
-        let m4 = _mm_max_ps(lo4, hi4);
-        // m4 = [L0, R0, L1, R1]; movehl puts [L1, R1] in lanes 0..2.
-        let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        let max_l = _mm_cvtss_f32(m2);
-        let max_r = _mm_cvtss_f32(_mm_shuffle_ps(m2, m2, 1));
-        (max_l, max_r)
+        // Promote `min(m2, 1.0) * 100.0` (f32) to f64, add 0.5, truncate to i32:
+        // because f64 has 53 bits of mantissa vs f32's 24, `x_f64 + 0.5` never rounds
+        // `0.5.next_down()` up to `1.0`, making this 100% bit-exact to `f32::round()`
+        // across all non-negative f32s while cutting ~14 cycles vs `vroundps`.
+        let scaled = _mm_mul_ps(_mm_min_ps(m2, _mm_set1_ps(1.0)), _mm_set1_ps(100.0));
+        let rounded = _mm_cvttpd_epi32(_mm_add_pd(_mm_cvtps_pd(scaled), _mm_set1_pd(0.5)));
+        let pcts = _mm_cvtsi128_si64(rounded) as u64;
+        ((pcts as u16) << 8) | ((pcts >> 32) as u16)
     }
 }
 
@@ -2246,19 +2274,12 @@ unsafe fn vu_peak_lr_avx2(samples: &[f32]) -> (f32, f32) {
 pub fn vu_peak_lr_packed(samples: &[f32]) -> u16 {
     #[cfg(target_arch = "x86_64")]
     {
-        if samples.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: Bounds checked (`samples.len()`) and gated by AVX-512F detection.
-            let (mut max_l, mut max_r) = unsafe { vu_peak_lr_avx512(samples) };
-            if !max_l.is_finite() || !max_r.is_finite() {
-                let (lb, rb) = vu_peak_lr_filtered_cold(samples);
-                max_l = f32::from_bits(lb);
-                max_r = f32::from_bits(rb);
-            }
-            let l_pct = (max_l.min(1.0) * 100.0).round() as u8;
-            let r_pct = (max_r.min(1.0) * 100.0).round() as u8;
-            return ((l_pct as u16) << 8) | (r_pct as u16);
+        let f = vu_cpu_feat_flags();
+        if samples.len() >= 16 && (f & 0x01) != 0 {
+            // SAFETY: Bounds checked (`samples.len()`) and gated 1-to-1 by AVX-512F+DQ detection.
+            return unsafe { vu_peak_lr_packed_avx512(samples) };
         }
-        if samples.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if samples.len() >= 8 && (f & 0x02) != 0 {
             // SAFETY: Bounds checked (`samples.len()`) and gated by AVX2 detection.
             let (mut max_l, mut max_r) = unsafe { vu_peak_lr_avx2(samples) };
             if !max_l.is_finite() || !max_r.is_finite() {
@@ -2363,19 +2384,31 @@ pub const SNAPSHOT_RING_SAMPLES: usize =
     crate::SAMPLE_RATE as usize * SNAPSHOT_DURATION_SECS * crate::CHANNELS;
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512dq")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "avx512bw")]
 unsafe fn quantize_f32_to_i16_240_avx512(
     src: &[f32; crate::SUBFRAME_STEREO_SAMPLES],
     dst: &mut [i16; crate::SUBFRAME_STEREO_SAMPLES],
+    prefetch_ptr: *const i8,
 ) {
     unsafe {
         use core::arch::x86_64::*;
         const NON_FINITE_IMM: i32 = 0x99;
+        // Prefetch the next subframe's 8 cache lines from L3 -> L1/L2 ahead of write.
+        _mm_prefetch(prefetch_ptr, _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(64), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(128), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(192), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(256), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(320), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(384), _MM_HINT_ET0);
+        _mm_prefetch(prefetch_ptr.add(448), _MM_HINT_ET0);
+
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
         let neg_one = _mm512_set1_ps(-1.0);
         let pos_one = _mm512_set1_ps(1.0);
         let scale = _mm512_set1_ps(32_767.0);
+        let perm = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
 
         macro_rules! q32 {
             ($off:expr) => {{
@@ -2385,13 +2418,13 @@ unsafe fn quantize_f32_to_i16_240_avx512(
                 let nf1 = _mm512_fpclass_ps_mask(v1, NON_FINITE_IMM);
                 let c0 = _mm512_maskz_min_ps(!nf0, _mm512_max_ps(v0, neg_one), pos_one);
                 let c1 = _mm512_maskz_min_ps(!nf1, _mm512_max_ps(v1, neg_one), pos_one);
-                let lo = _mm512_cvtepi32_epi16(_mm512_cvttps_epi32(_mm512_mul_ps(c0, scale)));
-                let hi = _mm512_cvtepi32_epi16(_mm512_cvttps_epi32(_mm512_mul_ps(c1, scale)));
-                let packed = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                let q0 = _mm512_cvttps_epi32(_mm512_mul_ps(c0, scale));
+                let q1 = _mm512_cvttps_epi32(_mm512_mul_ps(c1, scale));
+                // Single AVX-512BW vpackssdw + vpermq replaces 2x vpmovdw + vinserti64x4!
+                let packed = _mm512_permutexvar_epi64(perm, _mm512_packs_epi32(q0, q1));
                 _mm512_storeu_si512(dp.add($off) as *mut __m512i, packed);
             }};
         }
-        // 240 = 7 * 32 + 16 floats -> 7 full 64-byte ZMM stores + 1 32-byte YMM store!
         q32!(0);
         q32!(32);
         q32!(64);
@@ -2446,7 +2479,7 @@ pub struct AudioSnapshotRing {
     write_pos: usize,
     filled: usize,
     #[cfg(target_arch = "x86_64")]
-    has_avx512f_dq: bool,
+    has_avx512f_dq_bw: bool,
     #[cfg(target_arch = "x86_64")]
     has_avx2: bool,
 }
@@ -2459,8 +2492,9 @@ impl AudioSnapshotRing {
             write_pos: 0,
             filled: 0,
             #[cfg(target_arch = "x86_64")]
-            has_avx512f_dq: std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512dq"),
+            has_avx512f_dq_bw: std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512bw"),
             #[cfg(target_arch = "x86_64")]
             has_avx2: std::arch::is_x86_feature_detected!("avx2"),
         }
@@ -2487,16 +2521,26 @@ impl AudioSnapshotRing {
     #[inline]
     pub fn push_subframe(&mut self, stereo_f32: &[f32; crate::SUBFRAME_STEREO_SAMPLES]) {
         let start = self.write_pos;
+        #[cfg(target_arch = "x86_64")]
+        let pf_ptr = {
+            let next = start + crate::SUBFRAME_STEREO_SAMPLES;
+            let pf_off = if next + crate::SUBFRAME_STEREO_SAMPLES < SNAPSHOT_RING_SAMPLES {
+                next + crate::SUBFRAME_STEREO_SAMPLES
+            } else {
+                0
+            };
+            unsafe { self.buf.as_ptr().add(pf_off) as *const i8 }
+        };
         let dst: &mut [i16; crate::SUBFRAME_STEREO_SAMPLES] =
             (&mut self.buf[start..start + crate::SUBFRAME_STEREO_SAMPLES])
                 .try_into()
                 .expect("write_pos is always subframe-aligned inside SNAPSHOT_RING_SAMPLES");
         #[cfg(target_arch = "x86_64")]
         {
-            if self.has_avx512f_dq {
-                // SAFETY: Fixed-size [f32; 240] -> [i16; 240] and gated by AVX-512F+DQ detection.
-                unsafe { quantize_f32_to_i16_240_avx512(stereo_f32, dst) };
+            if self.has_avx512f_dq_bw {
                 let next = start + crate::SUBFRAME_STEREO_SAMPLES;
+                // SAFETY: Fixed-size [f32; 240] -> [i16; 240] and gated 1-to-1 by AVX-512F+DQ+BW detection.
+                unsafe { quantize_f32_to_i16_240_avx512(stereo_f32, dst, pf_ptr) };
                 self.write_pos = if next >= SNAPSHOT_RING_SAMPLES { 0 } else { next };
                 if self.filled < SNAPSHOT_RING_SAMPLES {
                     self.filled = (self.filled + crate::SUBFRAME_STEREO_SAMPLES).min(SNAPSHOT_RING_SAMPLES);

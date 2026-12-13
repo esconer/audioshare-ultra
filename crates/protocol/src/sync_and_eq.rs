@@ -1378,6 +1378,10 @@ struct PingChimeTables {
     osc_sin_120: f64,
     env_cos_120: f64,
     env_sin_120: f64,
+    /// Precomputed 72-subframe stereo-interleaved canonical chime in IEEE-754 f16
+    /// (33.75 KiB — fits 100% inside 48 KiB L1d cache, decoded in 1 instruction via
+    /// AVX-512F `vcvtph2ps`). Exact peak <= 0.50 and < -66 dB quantization floor.
+    canonical_stereo_f16: Box<[[u16; crate::SUBFRAME_STEREO_SAMPLES]; PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES]>,
 }
 
 #[inline]
@@ -1397,6 +1401,45 @@ fn ping_chime_tables() -> &'static PingChimeTables {
             env_cos[k] = (kf * w_env).cos() as f32;
             env_sin[k] = (kf * w_env).sin() as f32;
         }
+        // Exact IEEE-754 f32 -> f16 (round-to-nearest-even) for |v| <= 0.50 (init-only).
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let frac = bits & 0x007F_FFFF;
+            if exp == 0 {
+                return sign;
+            }
+            let h_exp = exp - 127 + 15;
+            if h_exp <= 0 {
+                if h_exp < -10 {
+                    return sign;
+                }
+                let m = (frac | 0x0080_0000) >> (14 - h_exp);
+                return sign | (m as u16);
+            }
+            let rounded = (frac + 0x0000_0FFF + ((frac >> 13) & 1)) >> 13;
+            let h_exp_final = h_exp + (rounded >> 10) as i32;
+            let h_frac = (rounded & 0x03FF) as u16;
+            sign | ((h_exp_final as u16) << 10) | h_frac
+        }
+
+        const SUBFRAMES: usize = PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES;
+        let mut canonical_stereo_f16 = vec![[0u16; crate::SUBFRAME_STEREO_SAMPLES]; SUBFRAMES];
+        for (sf, slot) in canonical_stereo_f16.iter_mut().enumerate() {
+            let base = sf * crate::SUBFRAME_FRAMES;
+            for k in 0..crate::SUBFRAME_FRAMES {
+                let gf = (base + k) as f64;
+                let osc = (gf * w_osc).sin();
+                let env = (0.5 * (1.0 - (gf * w_env).cos())).clamp(0.0, 1.0);
+                let tone = (osc * env * 0.50).clamp(-0.50, 0.50) as f32;
+                let h = f32_to_f16_bits(tone);
+                slot[k * 2] = h;
+                slot[k * 2 + 1] = h;
+            }
+        }
+        let canonical_stereo_f16: Box<[[u16; crate::SUBFRAME_STEREO_SAMPLES]; SUBFRAMES]> =
+            canonical_stereo_f16.into_boxed_slice().try_into().expect("72 chime subframes");
         let n = crate::SUBFRAME_FRAMES as f64;
         PingChimeTables {
             osc_cos,
@@ -1407,8 +1450,97 @@ fn ping_chime_tables() -> &'static PingChimeTables {
             osc_sin_120: (n * w_osc).sin(),
             env_cos_120: (n * w_env).cos(),
             env_sin_120: (n * w_env).sin(),
+            canonical_stereo_f16,
         }
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+unsafe fn mix_canonical_chime_240_avx512(
+    out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES],
+    tone_f16: &[u16; crate::SUBFRAME_STEREO_SAMPLES],
+    negate: bool,
+    gain_l: f32,
+    gain_r: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const NON_FINITE_IMM: i32 = 0x99;
+        let out_ptr = out.as_mut_ptr();
+        let tone_ptr = tone_f16.as_ptr();
+        let v_one = _mm512_set1_ps(1.0);
+        let v_neg_one = _mm512_set1_ps(-1.0);
+
+        if gain_l == 1.0 && gain_r == 1.0 && !negate {
+            macro_rules! mix4 {
+                ($off:expr) => {{
+                    let t0 = _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add($off) as *const __m256i));
+                    let t1 = _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add($off + 16) as *const __m256i));
+                    let t2 = _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add($off + 32) as *const __m256i));
+                    let t3 = _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add($off + 48) as *const __m256i));
+                    let o0 = _mm512_loadu_ps(out_ptr.add($off));
+                    let o1 = _mm512_loadu_ps(out_ptr.add($off + 16));
+                    let o2 = _mm512_loadu_ps(out_ptr.add($off + 32));
+                    let o3 = _mm512_loadu_ps(out_ptr.add($off + 48));
+                    let nf0 = _mm512_fpclass_ps_mask(o0, NON_FINITE_IMM);
+                    let nf1 = _mm512_fpclass_ps_mask(o1, NON_FINITE_IMM);
+                    let nf2 = _mm512_fpclass_ps_mask(o2, NON_FINITE_IMM);
+                    let nf3 = _mm512_fpclass_ps_mask(o3, NON_FINITE_IMM);
+                    let m0 = _mm512_mask_add_ps(t0, !nf0, o0, t0);
+                    let m1 = _mm512_mask_add_ps(t1, !nf1, o1, t1);
+                    let m2 = _mm512_mask_add_ps(t2, !nf2, o2, t2);
+                    let m3 = _mm512_mask_add_ps(t3, !nf3, o3, t3);
+                    _mm512_storeu_ps(out_ptr.add($off), _mm512_min_ps(_mm512_max_ps(m0, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 16), _mm512_min_ps(_mm512_max_ps(m1, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 32), _mm512_min_ps(_mm512_max_ps(m2, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 48), _mm512_min_ps(_mm512_max_ps(m3, v_neg_one), v_one));
+                }};
+            }
+            mix4!(0);
+            mix4!(64);
+            mix4!(128);
+            macro_rules! mix1 {
+                ($off:expr) => {{
+                    let t = _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add($off) as *const __m256i));
+                    let o = _mm512_loadu_ps(out_ptr.add($off));
+                    let nf = _mm512_fpclass_ps_mask(o, NON_FINITE_IMM);
+                    let m = _mm512_mask_add_ps(t, !nf, o, t);
+                    _mm512_storeu_ps(out_ptr.add($off), _mm512_min_ps(_mm512_max_ps(m, v_neg_one), v_one));
+                }};
+            }
+            mix1!(192);
+            mix1!(208);
+            mix1!(224);
+            return;
+        }
+
+        let gl = if negate { -gain_l } else { gain_l };
+        let gr = if negate { -gain_r } else { gain_r };
+        let v_gains = _mm512_setr_ps(
+            gl, gr, gl, gr, gl, gr, gl, gr,
+            gl, gr, gl, gr, gl, gr, gl, gr,
+        );
+        let active_mask: __mmask16 = match (gain_l != 0.0, gain_r != 0.0) {
+            (true, true) => 0xFFFF,
+            (true, false) => 0x5555,
+            (false, true) => 0xAAAA,
+            (false, false) => 0x0000,
+        };
+        let mut off = 0usize;
+        while off < crate::SUBFRAME_STEREO_SAMPLES {
+            let t = _mm512_mul_ps(
+                _mm512_cvtph_ps(_mm256_loadu_si256(tone_ptr.add(off) as *const __m256i)),
+                v_gains,
+            );
+            let o = _mm512_loadu_ps(out_ptr.add(off));
+            let nf = _mm512_fpclass_ps_mask(o, NON_FINITE_IMM);
+            let m = _mm512_mask_add_ps(t, !nf, o, t);
+            let r = _mm512_mask_min_ps(m, active_mask, _mm512_max_ps(m, v_neg_one), v_one);
+            _mm512_storeu_ps(out_ptr.add(off), r);
+            off += 16;
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1670,6 +1802,8 @@ pub struct PingChimeGenerator {
     env_cos: f64,
     env_sin: f64,
     remaining_frames: usize,
+    canonical_subframe: u8,
+    canonical_neg: bool,
     role: ChannelRole,
     tbl: &'static PingChimeTables,
     #[cfg(target_arch = "x86_64")]
@@ -1693,6 +1827,8 @@ impl PingChimeGenerator {
             env_cos: w_env.cos(),
             env_sin: w_env.sin(),
             remaining_frames: 0,
+            canonical_subframe: u8::MAX,
+            canonical_neg: false,
             role: ChannelRole::Stereo,
             tbl,
             #[cfg(target_arch = "x86_64")]
@@ -1717,6 +1853,13 @@ impl PingChimeGenerator {
         if self.remaining_frames == 0 {
             self.osc_re = 1.0;
             self.osc_im = 0.0;
+            self.canonical_subframe = 0;
+            self.canonical_neg = false;
+        } else if (self.canonical_subframe as usize) < (PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES) {
+            self.canonical_neg ^= (self.canonical_subframe & 1) != 0;
+            self.canonical_subframe = 0;
+            self.osc_re = if self.canonical_neg { -1.0 } else { 1.0 };
+            self.osc_im = 0.0;
         } else {
             let inv_norm = (self.osc_re * self.osc_re + self.osc_im * self.osc_im)
                 .sqrt()
@@ -1728,6 +1871,7 @@ impl PingChimeGenerator {
                 self.osc_re = 1.0;
                 self.osc_im = 0.0;
             }
+            self.canonical_subframe = u8::MAX;
         }
         self.env_re = 1.0;
         self.env_im = 0.0;
@@ -1760,6 +1904,22 @@ impl PingChimeGenerator {
         if frames_to_gen == crate::SUBFRAME_FRAMES {
             if self.has_avx512f_dq {
                 let tbl = self.tbl;
+                let sf_idx = self.canonical_subframe as usize;
+                if sf_idx < tbl.canonical_stereo_f16.len() {
+                    // SAFETY: Fixed-size 240-sample buffers and gated 1-to-1 by AVX-512F+DQ detection.
+                    unsafe {
+                        mix_canonical_chime_240_avx512(
+                            out,
+                            &tbl.canonical_stereo_f16[sf_idx],
+                            self.canonical_neg,
+                            gain_l,
+                            gain_r,
+                        );
+                    }
+                    self.canonical_subframe = (sf_idx + 1) as u8;
+                    self.remaining_frames -= crate::SUBFRAME_FRAMES;
+                    return;
+                }
                 // SAFETY: Fixed-size 240-sample buffer and gated by AVX-512F+DQ detection.
                 unsafe {
                     mix_ping_chime_120_avx512(
