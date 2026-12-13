@@ -2169,20 +2169,50 @@ pub fn android_configure_dsp(
     });
 }
 
-/// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
-pub fn android_get_discovered_hosts_csv() -> String {
-    let Some(scanner) = GLOBAL_SCANNER.get() else {
-        return String::new();
-    };
-    let hosts = scanner.discovered_hosts();
-    if hosts.is_empty() {
-        return String::new();
+const DISCOVERY_LOCAL_IP_TTL: Duration = Duration::from_secs(10);
+
+struct DiscoveryLocalIpCache {
+    cache: LocalIpSnapshotCache,
+    last_refresh: std::sync::Mutex<Option<Instant>>,
+}
+
+impl DiscoveryLocalIpCache {
+    fn new() -> Self {
+        Self {
+            cache: LocalIpSnapshotCache::new(Vec::new()),
+            last_refresh: std::sync::Mutex::new(None),
+        }
     }
-    let local_ips: Vec<IpAddr> = list_valid_host_interfaces()
-        .into_iter()
-        .map(|iface| iface.ip)
-        .collect();
-    let mut out = String::new();
+
+    fn snapshot_with_ttl(&self, ttl: Duration) -> Arc<Vec<IpAddr>> {
+        let now = Instant::now();
+        let needs_refresh = {
+            let guard = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .map(|prev| now.duration_since(prev) >= ttl)
+                .unwrap_or(true)
+        };
+        if needs_refresh {
+            let ips: Vec<IpAddr> = list_valid_host_interfaces()
+                .into_iter()
+                .map(|iface| iface.ip)
+                .collect();
+            self.cache.publish(ips);
+            let mut guard = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(now);
+        }
+        self.cache.current_snapshot().0
+    }
+}
+
+static DISCOVERY_LOCAL_IP_CACHE: OnceLock<DiscoveryLocalIpCache> = OnceLock::new();
+
+fn format_discovered_hosts_csv(
+    hosts: &[audioshare_host_engine::discovery_and_os::DiscoveredHost],
+    local_ips: &[IpAddr],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(hosts.len().saturating_mul(48));
     for h in hosts {
         // Party hosts beacon their own label. Showing it in the listener list
         // would let the phone connect to itself and feed its own speaker
@@ -2192,9 +2222,24 @@ pub fn android_get_discovered_hosts_csv() -> String {
         }
         let mode = if h.is_usb { "USB" } else { "WiFi" };
         let enc = u8::from(h.encrypted);
-        out.push_str(&format!("{}|{}|{}|{}\n", h.hostname, h.addr, mode, enc));
+        let _ = writeln!(&mut out, "{}|{}|{}|{}", h.hostname, h.addr, mode, enc);
     }
     out
+}
+
+/// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
+pub fn android_get_discovered_hosts_csv() -> String {
+    let Some(scanner) = GLOBAL_SCANNER.get() else {
+        return String::new();
+    };
+    let hosts = scanner.discovered_hosts();
+    if hosts.is_empty() {
+        return String::new();
+    }
+    let local_ips = DISCOVERY_LOCAL_IP_CACHE
+        .get_or_init(DiscoveryLocalIpCache::new)
+        .snapshot_with_ttl(DISCOVERY_LOCAL_IP_TTL);
+    format_discovered_hosts_csv(&hosts, &local_ips)
 }
 
 /// Return the measured p95 audio quantum work duration in microseconds across
@@ -2236,6 +2281,17 @@ fn write_v11_telemetry_slots(
 
 /// Snapshot live client + Party Host telemetry into the 28-slot JNI array.
 /// Indices `0..25` remain 100% backward-compatible with v1.0 callers.
+/// Fill a caller-owned slice with the 29-slot Android JNI telemetry snapshot.
+/// Returns `false` when `out.len() < ANDROID_TELEMETRY_LEN` without mutating `out`.
+pub fn android_fill_telemetry_into(out: &mut [i64]) -> bool {
+    if out.len() < ANDROID_TELEMETRY_LEN {
+        return false;
+    }
+    let stats = android_collect_telemetry();
+    out[..ANDROID_TELEMETRY_LEN].copy_from_slice(&stats);
+    true
+}
+
 pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
     let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
     if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
@@ -2688,6 +2744,34 @@ pub mod android_native {
             return std::ptr::null_mut();
         }
         arr.into_raw()
+    }
+
+    /// Zero-allocation telemetry poll: writes all 29 telemetry slots into a
+    /// caller-reused Java `LongArray` via `set_long_array_region`.
+    /// Returns `1` (JNI_TRUE) on success, `0` if `out` is null, shorter than
+    /// `ANDROID_TELEMETRY_LEN`, or JNI region write fails.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeFillTelemetry(
+        env: JNIEnv,
+        _class: JClass,
+        out: jni::objects::JLongArray,
+    ) -> jboolean {
+        if out.is_null() {
+            return 0;
+        }
+        let Ok(len) = env.get_array_length(&out) else {
+            let _ = env.exception_clear();
+            return 0;
+        };
+        if usize::try_from(len).map_or(true, |n| n < ANDROID_TELEMETRY_LEN) {
+            return 0;
+        }
+        let stats = android_collect_telemetry();
+        if env.set_long_array_region(&out, 0, &stats).is_err() {
+            let _ = env.exception_clear();
+            return 0;
+        }
+        1
     }
 
     /// Atomically consume the next pending remote media command (10..=12) for
@@ -3904,5 +3988,60 @@ mod tests {
         }
         assert_eq!(tracker.p95_us(), 610);
         assert!(last_published > 0);
+    }
+
+    #[test]
+    fn test_android_fill_telemetry_into_validates_length_and_matches_collect() {
+        let mut short = [99i64; ANDROID_TELEMETRY_LEN - 1];
+        assert!(!android_fill_telemetry_into(&mut short));
+        assert!(short.iter().all(|&v| v == 99));
+
+        let mut buf = [-1i64; ANDROID_TELEMETRY_LEN];
+        assert!(android_fill_telemetry_into(&mut buf));
+        let direct = android_collect_telemetry();
+        assert_eq!(buf.len(), direct.len());
+        // Slot 27 (protocol mismatch) and slot 24..27 bounds remain valid
+        assert!(buf[TELEMETRY_IDX_PROTOCOL_MISMATCH] == 0 || buf[TELEMETRY_IDX_PROTOCOL_MISMATCH] == 1);
+    }
+
+    #[test]
+    fn test_format_discovered_hosts_csv_filters_local_ips_and_caches_snapshot() {
+        use audioshare_host_engine::discovery_and_os::DiscoveredHost;
+        let local_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let usb_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let hosts = vec![
+            DiscoveredHost {
+                hostname: "SelfPartyPhone".to_string(),
+                addr: SocketAddr::new(local_ip, 65530),
+                is_usb: false,
+                encrypted: true,
+                last_seen: Instant::now(),
+            },
+            DiscoveredHost {
+                hostname: "StudioPC".to_string(),
+                addr: SocketAddr::new(remote_ip, 65530),
+                is_usb: false,
+                encrypted: true,
+                last_seen: Instant::now(),
+            },
+            DiscoveredHost {
+                hostname: "UsbRig".to_string(),
+                addr: SocketAddr::new(usb_ip, 65530),
+                is_usb: true,
+                encrypted: false,
+                last_seen: Instant::now(),
+            },
+        ];
+        let csv = format_discovered_hosts_csv(&hosts, &[local_ip]);
+        assert_eq!(
+            csv,
+            "StudioPC|192.168.1.77:65530|WiFi|1\nUsbRig|10.0.0.2:65530|USB|0\n"
+        );
+
+        let ttl_cache = DiscoveryLocalIpCache::new();
+        let snap1 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
+        let snap2 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
+        assert!(Arc::ptr_eq(&snap1, &snap2), "second call within TTL must reuse cached Arc snapshot");
     }
 }

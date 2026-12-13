@@ -823,8 +823,8 @@ fn live_client_session_key_update(
 
 /// Compute the adaptive repaint interval in milliseconds (or `None` for 0 Hz idle).
 /// Requests `60 ms` only when the visible tab has active meter motion
-/// (`current_db > -59.5 || peak_hold_db > -59.5`) or `Listen` has an active
-/// `client_engine`; otherwise throttles to `500 ms` while streaming.
+/// (`current_db > -59.5 || peak_hold_db > -59.5`); otherwise throttles to
+/// `500 ms` while streaming (including DTX silence / paused Listen).
 #[allow(clippy::too_many_arguments)]
 fn adaptive_repaint_interval_ms(
     tab: WorkspaceTab,
@@ -833,6 +833,7 @@ fn adaptive_repaint_interval_ms(
     client_active: bool,
     phone_active: bool,
     host_meter_moving: bool,
+    client_meter_moving: bool,
     phone_meter_moving: bool,
     has_toast_or_bg_task: bool,
 ) -> Option<u64> {
@@ -843,7 +844,7 @@ fn adaptive_repaint_interval_ms(
         }
         let needs_fast_repaint = match tab {
             WorkspaceTab::Broadcast => host_active && host_meter_moving,
-            WorkspaceTab::Listen => client_active,
+            WorkspaceTab::Listen => client_active && client_meter_moving,
             WorkspaceTab::PhoneToPc => phone_active && phone_meter_moving,
             WorkspaceTab::Network => false,
         };
@@ -1626,9 +1627,17 @@ impl AudioShareApp {
         }
     }
 
+    #[inline]
+    fn quality_profile_to_remote_mode_cmd(profile: QualityProfile) -> u8 {
+        (profile as u8).saturating_add(1)
+    }
+
     fn apply_client_host_synced_state(&mut self, packed: u64) -> bool {
         if packed == 0 {
-            self.last_client_host_state_rev = 0;
+            if self.last_client_host_state_rev != 0 {
+                self.last_client_host_state_rev = 0;
+                self.last_remote_mode_cmd = None;
+            }
             return false;
         }
         let rev = ((packed >> 16) & 0xFFFF) as u16;
@@ -1643,6 +1652,7 @@ impl AudioShareApp {
         self.quality_profile = profile;
         self.gaming_hard_lock = gaming_lock;
         self.usb_low_latency_pacing = matches!(preset, StreamPreset::Gaming);
+        self.last_remote_mode_cmd = Some(Self::quality_profile_to_remote_mode_cmd(profile));
         true
     }
 
@@ -1714,7 +1724,9 @@ impl AudioShareApp {
         }
         if let Some(ref client) = self.client_engine {
             client.set_stream_preset(preset);
-            self.last_remote_mode_cmd = Some(preset.to_requested_mode());
+            self.last_remote_mode_cmd = Some(Self::quality_profile_to_remote_mode_cmd(
+                preset.default_quality_profile(),
+            ));
         }
     }
 
@@ -1788,7 +1800,9 @@ impl AudioShareApp {
         if demote_gaming {
             if let Some(ref client) = self.client_engine {
                 client.set_stream_preset(StreamPreset::Balanced);
-                self.last_remote_mode_cmd = Some(StreamPreset::Balanced.to_requested_mode());
+                self.last_remote_mode_cmd = Some(Self::quality_profile_to_remote_mode_cmd(
+                    StreamPreset::Balanced.default_quality_profile(),
+                ));
             }
         }
     }
@@ -2630,6 +2644,7 @@ impl eframe::App for AudioShareApp {
             self.client_engine.is_some(),
             self.phone_mic_receiver.is_some(),
             self.host_ppm.has_motion(),
+            self.client_ppm.has_motion(),
             self.phone_ppm.has_motion(),
             self.toast.is_some() || self.has_bg_task_in_flight(),
         ) {
@@ -7642,6 +7657,7 @@ pairing_pin=482910
                 false,
                 true,
                 false,
+                false,
                 false
             ),
             Some(60)
@@ -7652,6 +7668,7 @@ pairing_pin=482910
                 WorkspaceTab::Broadcast,
                 false,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -7670,11 +7687,26 @@ pairing_pin=482910
                 false,
                 true,
                 false,
+                false,
                 false
             ),
             Some(500)
         );
-        // Active Listen with client_engine -> 60 ms
+        // Active Listen with meter motion -> 60 ms; idle/DTX silent Listen -> 500 ms
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                WorkspaceTab::Listen,
+                false,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(60)
+        );
         assert_eq!(
             adaptive_repaint_interval_ms(
                 WorkspaceTab::Listen,
@@ -7684,9 +7716,10 @@ pairing_pin=482910
                 false,
                 false,
                 false,
+                false,
                 false
             ),
-            Some(60)
+            Some(500)
         );
         // Active PhoneToPc with meter motion -> 60 ms; silent -> 500 ms
         assert_eq!(
@@ -7697,6 +7730,7 @@ pairing_pin=482910
                 false,
                 true,
                 false,
+                false,
                 true,
                 false
             ),
@@ -7711,6 +7745,7 @@ pairing_pin=482910
                 true,
                 false,
                 false,
+                false,
                 false
             ),
             Some(500)
@@ -7719,6 +7754,7 @@ pairing_pin=482910
         assert_eq!(
             adaptive_repaint_interval_ms(
                 WorkspaceTab::Broadcast,
+                true,
                 true,
                 true,
                 true,
@@ -7739,6 +7775,7 @@ pairing_pin=482910
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             Some(1000)
@@ -7752,6 +7789,7 @@ pairing_pin=482910
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             None
@@ -7759,6 +7797,7 @@ pairing_pin=482910
         assert_eq!(
             adaptive_repaint_interval_ms(
                 WorkspaceTab::Broadcast,
+                false,
                 false,
                 false,
                 false,
@@ -8215,5 +8254,64 @@ manual_lipsync_trim_ms=999
         assert_eq!(app.quality_profile, QualityProfile::SmartAuto);
         assert!(!app.gaming_hard_lock);
         assert!(!app.usb_low_latency_pacing);
+        assert_eq!(app.last_remote_mode_cmd, Some(1));
+    }
+
+    #[test]
+    fn test_listen_remote_mode_cmd_syncs_with_host_state_and_presets() {
+        let mut app = AudioShareApp::test_instance();
+        assert_eq!(app.last_remote_mode_cmd, None);
+
+        // Host running 24-Bit Hi-Res (QualityProfile::StudioLossless24Bit = 4 -> mode cmd 5)
+        let packed_24bit = audioshare_client_engine::ClientTelemetry::pack_host_synced_state(
+            StreamPreset::Audiophile.as_u8(),
+            QualityProfile::StudioLossless24Bit as u8,
+            false,
+            1,
+        );
+        assert!(app.apply_client_host_synced_state(packed_24bit));
+        assert_eq!(app.last_remote_mode_cmd, Some(5));
+
+        // Host switches to Max Range (QualityProfile::MaxStability24Ghz = 3 -> mode cmd 4)
+        let packed_range = audioshare_client_engine::ClientTelemetry::pack_host_synced_state(
+            StreamPreset::Balanced.as_u8(),
+            QualityProfile::MaxStability24Ghz as u8,
+            false,
+            2,
+        );
+        assert!(app.apply_client_host_synced_state(packed_range));
+        assert_eq!(app.last_remote_mode_cmd, Some(4));
+
+        // Transitioning from an active synced rev (rev=2) back to packed == 0 clears synced pill highlight
+        assert!(!app.apply_client_host_synced_state(0));
+        assert_eq!(app.last_client_host_state_rev, 0);
+        assert_eq!(app.last_remote_mode_cmd, None);
+
+        // Legacy/v2 host or pre-beacon state (last_client_host_state_rev == 0):
+        // manual remote-mode pill selection must NOT be wiped by per-frame packed == 0 polls
+        app.last_remote_mode_cmd = Some(5);
+        assert!(!app.apply_client_host_synced_state(0));
+        assert_eq!(app.last_remote_mode_cmd, Some(5));
+        assert_eq!(app.last_client_host_state_rev, 0);
+
+        // StreamPreset default profiles map directly into the 1..=5 Listen remote-mode pills
+        assert_eq!(
+            AudioShareApp::quality_profile_to_remote_mode_cmd(
+                StreamPreset::Balanced.default_quality_profile()
+            ),
+            1
+        );
+        assert_eq!(
+            AudioShareApp::quality_profile_to_remote_mode_cmd(
+                StreamPreset::Gaming.default_quality_profile()
+            ),
+            3
+        );
+        assert_eq!(
+            AudioShareApp::quality_profile_to_remote_mode_cmd(
+                StreamPreset::Audiophile.default_quality_profile()
+            ),
+            2
+        );
     }
 }

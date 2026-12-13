@@ -961,8 +961,9 @@ private fun MainScreenContent(
         }
     }
 
-    // 16 Hz Live Telemetry Poller
+    // 16 Hz Live Telemetry Poller (reuses a single LongArray to avoid 16.6 Hz JNI heap churn)
     LaunchedEffect(state.isConnected, state.castPhoneInternalAudio, state.sharePhoneMic) {
+        val telemetryBuf = LongArray(AudioEngineService.TELEMETRY_ARRAY_LEN)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (vm.uiState.value.isConnected ||
                 vm.uiState.value.castPhoneInternalAudio ||
@@ -972,17 +973,17 @@ private fun MainScreenContent(
                     vm.update { it.copy(isConnected = false) }
                 }
                 val pollAttempt = vm.uiState.value.connectAttemptId
-                val raw = withContext(Dispatchers.IO) {
-                    runCatching { AudioEngineService.nativeGetTelemetry() }.getOrNull()
+                val filled = withContext(Dispatchers.IO) {
+                    runCatching { AudioEngineService.nativeFillTelemetry(telemetryBuf) }.getOrDefault(false)
                 }
                 val snapNow = vm.uiState.value
-                if (raw == null || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
+                if (!filled || pollAttempt != snapNow.connectAttemptId || snapNow.awaitingConnectResult) {
                     delay(60)
                     continue
                 }
-                AudioEngineService.updateProtocolMismatchFromTelemetry(raw)
-                vm.updateTelemetry(raw)
-                val authErrs = raw.getOrElse(5) { 0L }
+                AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                vm.updateTelemetry(telemetryBuf)
+                val authErrs = telemetryBuf.getOrElse(5) { 0L }
                 val afterSnap = vm.uiState.value
                 if (afterSnap.isConnected && !afterSnap.awaitingConnectResult && authErrs > afterSnap.lastHandledAuthFailures) {
                     vm.update {

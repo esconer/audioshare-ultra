@@ -52,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.audioshare.ultra.service.AudioEngineService
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 
 private val SPARKLINE_GRID_FRACS = floatArrayOf(0.25f, 0.5f, 0.75f)
@@ -218,11 +220,16 @@ private fun LatencySparklineCard(
     latencyHistoryFlow: StateFlow<List<Float>>
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
     val history by latencyHistoryFlow.collectAsState()
-    val estMs = t.estimatedLatencyTenthsMs / 10.0
-
     val hasHistory = history.size >= 2
+    val estMs = if (!hasHistory) {
+        val estTenths by remember(telemetryFlow) {
+            telemetryFlow.map { it.estimatedLatencyTenthsMs }.distinctUntilChanged()
+        }.collectAsState(initial = telemetryFlow.value.estimatedLatencyTenthsMs)
+        estTenths / 10.0
+    } else {
+        0.0
+    }
     val p95Ms = remember(history, if (hasHistory) 0.0 else estMs) {
         if (history.isNotEmpty()) {
             val sorted = history.sorted()
@@ -430,8 +437,14 @@ private fun BtCalibrationValueLabel(
     activeOutputRoute: String
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-    val activeBtMs = t.btMs.toInt().coerceIn(0, AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS)
+    val activeBtMs = if (isBtActive && btDelayOverrideMs == 0) {
+        val btMs by remember(telemetryFlow) {
+            telemetryFlow.map { it.btMs }.distinctUntilChanged()
+        }.collectAsState(initial = telemetryFlow.value.btMs)
+        btMs.toInt().coerceIn(0, AudioEngineService.BT_DELAY_OVERRIDE_MAX_MS)
+    } else {
+        0
+    }
     val label = when {
         !isBtActive && btDelayOverrideMs > 0 -> "Saved (${btDelayOverrideMs} ms · $activeOutputRoute)"
         !isBtActive -> "Inactive ($activeOutputRoute)"

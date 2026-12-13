@@ -270,8 +270,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         @JvmStatic
         external fun nativeSetGainDb(gainDb: Float)
 
+        const val TELEMETRY_ARRAY_LEN = 29
+
         @JvmStatic
         external fun nativeGetTelemetry(): LongArray?
+
+        @JvmStatic
+        external fun nativeFillTelemetry(out: LongArray): Boolean
 
         @JvmStatic
         external fun nativeReportBluetoothDelayMs(delayMs: Int)

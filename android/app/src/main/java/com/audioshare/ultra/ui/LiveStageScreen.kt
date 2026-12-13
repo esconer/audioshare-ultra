@@ -116,6 +116,8 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
@@ -141,11 +143,16 @@ internal fun liveCodecModeName(mode: Long): String = when (mode.toInt()) {
     else -> "WIRE V3"
 }
 
-private fun vuPctToDbLabel(pct: Int): String {
-    if (pct <= 1) return "-∞ dB"
-    val db = (20.0 * ln(pct / 100.0) / ln(10.0)).coerceIn(-48.0, 0.0)
-    return "${"%.1f".format(db)} dB"
+private val VU_PCT_DB_LABELS: Array<String> = Array(101) { pct ->
+    if (pct <= 1) {
+        "-∞ dB"
+    } else {
+        val db = (20.0 * ln(pct / 100.0) / ln(10.0)).coerceIn(-48.0, 0.0)
+        "${"%.1f".format(db)} dB"
+    }
 }
+
+private fun vuPctToDbLabel(pct: Int): String = VU_PCT_DB_LABELS[pct.coerceIn(0, 100)]
 
 @Composable
 fun LiveStageScreen(
@@ -677,6 +684,12 @@ fun LiveStageScreen(
     }
 }
 
+private data class TopStatusBarSlice(
+    val estimatedLatencyTenthsMs: Long,
+    val authRejected: Boolean,
+    val hostSilent: Boolean
+)
+
 @Composable
 private fun LiveTopStatusBar(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
@@ -687,12 +700,30 @@ private fun LiveTopStatusBar(
     onDisconnect: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-    val estMs = t.estimatedLatencyTenthsMs / 10.0
+    val statusSlice by remember(telemetryFlow) {
+        telemetryFlow
+            .map {
+                TopStatusBarSlice(
+                    estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
+                    authRejected = it.authErrors > 5L,
+                    hostSilent = it.hostSilenceSec >= 3L
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = telemetryFlow.value.let {
+            TopStatusBarSlice(
+                estimatedLatencyTenthsMs = it.estimatedLatencyTenthsMs,
+                authRejected = it.authErrors > 5L,
+                hostSilent = it.hostSilenceSec >= 3L
+            )
+        }
+    )
+    val estMs = statusSlice.estimatedLatencyTenthsMs / 10.0
     val dotColor = when {
         !isConnected -> tokens.textMuted
-        t.authErrors > 5L -> tokens.danger
-        t.hostSilenceSec >= 3L -> tokens.warn
+        statusSlice.authRejected -> tokens.danger
+        statusSlice.hostSilent -> tokens.warn
         else -> tokens.accent
     }
 
@@ -995,6 +1026,157 @@ private fun SpaceRailTab(
     }
 }
 
+private data class HeroCardTelemetrySlice(
+    val isDtxSilent: Boolean,
+    val codecMode: Long,
+    val hasRxPackets: Boolean,
+    val estimatedLatencyTenthsMs: Long,
+    val btMs: Long,
+    val groupDelayMs: Long,
+    val hostVolumePct: Long,
+    val prebufferReady: Boolean,
+    val authRejected: Boolean,
+    val hostSilenceSecShown: Long,
+    val lossTenthsPct: Int
+)
+
+private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
+    val totalFrames = (rxPackets + wsolaPlc).coerceAtLeast(1L)
+    val lossPct = if (rxPackets == 0L) 0.0 else (wsolaPlc.toDouble() / totalFrames.toDouble()) * 100.0
+    val lossTenths = if (lossPct < 0.05) 0 else (lossPct * 10.0).roundToInt()
+    return HeroCardTelemetrySlice(
+        isDtxSilent = dtxSilent != 0L,
+        codecMode = codecMode,
+        hasRxPackets = rxPackets > 0L,
+        estimatedLatencyTenthsMs = estimatedLatencyTenthsMs,
+        btMs = btMs,
+        groupDelayMs = groupDelayMs,
+        hostVolumePct = hostVolumePct.coerceIn(0L, 100L),
+        prebufferReady = prebufferReady != 0L,
+        authRejected = authErrors > 5L,
+        hostSilenceSecShown = if (hostSilenceSec >= 3L) hostSilenceSec else 0L,
+        lossTenthsPct = lossTenths
+    )
+}
+
+@Composable
+private fun HeroHaloVisualizerLayer(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    haloColor: Color,
+    accent2: Color,
+    isConnected: Boolean,
+    isLocallyMuted: Boolean,
+    isDtxSilent: Boolean,
+    codecMode: Long
+) {
+    val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
+        val pair by remember(telemetryFlow) {
+            telemetryFlow
+                .map {
+                    it.stereoVuLeft.toInt().coerceIn(0, 100) to
+                        it.stereoVuRight.toInt().coerceIn(0, 100)
+                }
+                .distinctUntilChanged()
+        }.collectAsState(
+            initial = telemetryFlow.value.let {
+                it.stereoVuLeft.toInt().coerceIn(0, 100) to
+                    it.stereoVuRight.toInt().coerceIn(0, 100)
+            }
+        )
+        pair
+    } else {
+        0 to 0
+    }
+    val vuLeftRaw = vuPair.first
+    val vuRightRaw = vuPair.second
+    val vuAvg = ((vuLeftRaw + vuRightRaw) / 2f) / 100f
+
+    val smoothEnergyState: State<Float> = animateFloatAsState(
+        targetValue = vuAvg.coerceIn(0f, 1f),
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "haloEnergy"
+    )
+    val smoothLState: State<Float> = animateFloatAsState(
+        targetValue = vuLeftRaw / 100f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "vuL"
+    )
+    val smoothRState: State<Float> = animateFloatAsState(
+        targetValue = vuRightRaw / 100f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "vuR"
+    )
+
+    val haloPhaseState: State<Float> = if (isConnected && !isLocallyMuted && !isDtxSilent && codecMode != 3L) {
+        val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
+        phaseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "haloPhaseAngle"
+        )
+    } else {
+        remember { mutableFloatStateOf(0f) }
+    }
+
+    HeroHaloCanvas(
+        haloColor = haloColor,
+        accent2 = accent2,
+        isConnected = isConnected,
+        isLocallyMuted = isLocallyMuted,
+        phaseProvider = { haloPhaseState.value },
+        energyProvider = { smoothEnergyState.value },
+        leftProvider = { smoothLState.value },
+        rightProvider = { smoothRState.value }
+    )
+}
+
+@Composable
+private fun HeroStereoVuStrip(
+    telemetryFlow: StateFlow<TelemetrySnapshot>,
+    isConnected: Boolean,
+    isLocallyMuted: Boolean,
+    isDtxSilent: Boolean
+) {
+    val vuPair = if (isConnected && !isLocallyMuted && !isDtxSilent) {
+        val pair by remember(telemetryFlow) {
+            telemetryFlow
+                .map {
+                    it.stereoVuLeft.toInt().coerceIn(0, 100) to
+                        it.stereoVuRight.toInt().coerceIn(0, 100)
+                }
+                .distinctUntilChanged()
+        }.collectAsState(
+            initial = telemetryFlow.value.let {
+                it.stereoVuLeft.toInt().coerceIn(0, 100) to
+                    it.stereoVuRight.toInt().coerceIn(0, 100)
+            }
+        )
+        pair
+    } else {
+        0 to 0
+    }
+    val vuLeftRaw = vuPair.first
+    val vuRightRaw = vuPair.second
+    val smoothLState: State<Float> = animateFloatAsState(
+        targetValue = vuLeftRaw / 100f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "vuStripL"
+    )
+    val smoothRState: State<Float> = animateFloatAsState(
+        targetValue = vuRightRaw / 100f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "vuStripR"
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        StereoVuBarRow(label = "L", levelProvider = { smoothLState.value }, rawPct = vuLeftRaw)
+        StereoVuBarRow(label = "R", levelProvider = { smoothRState.value }, rawPct = vuRightRaw)
+    }
+}
+
 @Composable
 private fun HeroAudioHaloCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
@@ -1012,54 +1194,14 @@ private fun HeroAudioHaloCard(
     onOpenManualPin: () -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-
-    val vuLeftRaw = if (isConnected && !isLocallyMuted && t.dtxSilent == 0L) {
-        t.stereoVuLeft.toInt().coerceIn(0, 100)
-    } else 0
-    val vuRightRaw = if (isConnected && !isLocallyMuted && t.dtxSilent == 0L) {
-        t.stereoVuRight.toInt().coerceIn(0, 100)
-    } else 0
-    val vuAvg = ((vuLeftRaw + vuRightRaw) / 2f) / 100f
-
-    // Keep State<Float> handles without reading `.value` here so HeroAudioHaloCard
-    // does NOT recompose at 60-120 Hz during spring/phase animations.
-    val smoothEnergyState: State<Float> = animateFloatAsState(
-        targetValue = vuAvg.coerceIn(0f, 1f),
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-        label = "haloEnergy"
-    )
-    val smoothLState: State<Float> = animateFloatAsState(
-        targetValue = vuLeftRaw / 100f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
-        label = "vuL"
-    )
-    val smoothRState: State<Float> = animateFloatAsState(
-        targetValue = vuRightRaw / 100f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
-        label = "vuR"
-    )
-
-    // Only run the infinite phase animation when actively streaming unmuted, non-DTX audio
-    val haloPhaseState: State<Float> = if (isConnected && !isLocallyMuted && t.dtxSilent == 0L && t.codecMode != 3L) {
-        val phaseTransition = rememberInfiniteTransition(label = "haloPhase")
-        phaseTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 3600, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "haloPhaseAngle"
-        )
-    } else {
-        remember { mutableFloatStateOf(0f) }
-    }
+    val slice by remember(telemetryFlow) {
+        telemetryFlow.map { it.toHeroCardSlice() }.distinctUntilChanged()
+    }.collectAsState(initial = telemetryFlow.value.toHeroCardSlice())
 
     // 5-second No-Audio Watchdog when connected with 0 received packets
     var noAudioWatchdog by remember { mutableStateOf(false) }
-    LaunchedEffect(isConnected, t.rxPackets == 0L) {
-        if (isConnected && t.rxPackets == 0L) {
+    LaunchedEffect(isConnected, !slice.hasRxPackets) {
+        if (isConnected && !slice.hasRxPackets) {
             delay(5000)
             noAudioWatchdog = true
         } else {
@@ -1067,18 +1209,16 @@ private fun HeroAudioHaloCard(
         }
     }
 
-    val estMs = t.estimatedLatencyTenthsMs / 10.0
+    val estMs = slice.estimatedLatencyTenthsMs / 10.0
     val routeLabel = when {
-        activeOutputRoute == "Bluetooth" && t.btMs > 0L -> "BT A2DP (+${t.btMs}ms)"
+        activeOutputRoute == "Bluetooth" && slice.btMs > 0L -> "BT A2DP (+${slice.btMs}ms)"
         activeOutputRoute == "Bluetooth" -> "BT A2DP"
         dolbyEffects -> "$activeOutputRoute · Dolby"
         activeOutputRoute == "USB" -> "USB DAC"
         else -> activeOutputRoute
     }
-    val totalFrames = (t.rxPackets + t.wsolaPlc).coerceAtLeast(1L)
-    val lossPct = if (t.rxPackets == 0L) 0.0 else (t.wsolaPlc.toDouble() / totalFrames.toDouble()) * 100.0
-    val lossText = if (lossPct < 0.05) "0%" else "${"%.1f".format(lossPct)}%"
-    val codecTag = when (t.codecMode.toInt()) {
+    val lossText = if (slice.lossTenthsPct == 0) "0%" else "${"%.1f".format(slice.lossTenthsPct / 10.0)}%"
+    val codecTag = when (slice.codecMode.toInt()) {
         0, 1 -> "BIT-PERFECT"
         2, 4 -> "OPUS"
         3 -> "DTX STANDBY"
@@ -1087,17 +1227,17 @@ private fun HeroAudioHaloCard(
     val subStatus = when {
         !isConnected -> "STANDBY"
         isLocallyMuted -> "LOCAL MUTED"
-        t.authErrors > 5L -> "PIN REJECTED"
-        t.dtxSilent == 1L || t.codecMode == 3L -> "DTX STANDBY"
+        slice.authRejected -> "PIN REJECTED"
+        slice.isDtxSilent || slice.codecMode == 3L -> "DTX STANDBY"
         else -> "$codecTag · $lossText"
     }
     val haloColor = when {
         !isConnected -> tokens.textMuted
         isLocallyMuted -> tokens.warn
-        t.authErrors > 5L -> tokens.danger
+        slice.authRejected -> tokens.danger
         else -> tokens.accent
     }
-    val useSecondaryHaloColor = isConnected && !isLocallyMuted && t.authErrors <= 5L
+    val useSecondaryHaloColor = isConnected && !isLocallyMuted && !slice.authRejected
     val latestOnDoubleTapMute by rememberUpdatedState(onDoubleTapMute)
 
     FlagshipCard(
@@ -1156,7 +1296,7 @@ private fun HeroAudioHaloCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "${channelRoleCode(channelRole)} · ${t.groupDelayMs}ms",
+                            text = "${channelRoleCode(channelRole)} · ${slice.groupDelayMs}ms",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -1180,7 +1320,7 @@ private fun HeroAudioHaloCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = liveCodecModeName(t.codecMode),
+                            text = liveCodecModeName(slice.codecMode),
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
@@ -1200,15 +1340,14 @@ private fun HeroAudioHaloCard(
                 .height(162.dp),
             contentAlignment = Alignment.Center
         ) {
-            HeroHaloCanvas(
+            HeroHaloVisualizerLayer(
+                telemetryFlow = telemetryFlow,
                 haloColor = haloColor,
                 accent2 = if (useSecondaryHaloColor) tokens.accent2 else haloColor,
                 isConnected = isConnected,
                 isLocallyMuted = isLocallyMuted,
-                phaseProvider = { haloPhaseState.value },
-                energyProvider = { smoothEnergyState.value },
-                leftProvider = { smoothLState.value },
-                rightProvider = { smoothRState.value }
+                isDtxSilent = slice.isDtxSilent,
+                codecMode = slice.codecMode
             )
 
             Column(
@@ -1261,8 +1400,8 @@ private fun HeroAudioHaloCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isConnected) {
-                    val hostVolClamped = t.hostVolumePct.coerceIn(0L, 100L)
-                    val prebufReady = t.prebufferReady != 0L
+                    val hostVolClamped = slice.hostVolumePct
+                    val prebufReady = slice.prebufferReady
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = tokens.surface2,
@@ -1324,11 +1463,13 @@ private fun HeroAudioHaloCard(
             }
         }
 
-        // Dual Stereo Precision VU Strip (draw-phase deferred reads)
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            StereoVuBarRow(label = "L", levelProvider = { smoothLState.value }, rawPct = vuLeftRaw)
-            StereoVuBarRow(label = "R", levelProvider = { smoothRState.value }, rawPct = vuRightRaw)
-        }
+        // Dual Stereo Precision VU Strip (isolated 16.6 Hz leaf collector)
+        HeroStereoVuStrip(
+            telemetryFlow = telemetryFlow,
+            isConnected = isConnected,
+            isLocallyMuted = isLocallyMuted,
+            isDtxSilent = slice.isDtxSilent
+        )
 
         // 5-second No-Audio Watchdog Banner
         AnimatedVisibility(visible = noAudioWatchdog && isConnected) {
@@ -1408,7 +1549,7 @@ private fun HeroAudioHaloCard(
         }
 
         // Link Lost Banner (packets previously arrived, now stalled >= 3s outside DTX)
-        AnimatedVisibility(visible = isConnected && t.rxPackets > 0L && t.hostSilenceSec >= 3L && t.dtxSilent == 0L) {
+        AnimatedVisibility(visible = isConnected && slice.hasRxPackets && slice.hostSilenceSecShown >= 3L && !slice.isDtxSilent) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = tokens.warnSoft,
@@ -1416,7 +1557,7 @@ private fun HeroAudioHaloCard(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Host link silent for ${t.hostSilenceSec}s — waiting for audio packets…",
+                    text = "Host link silent for ${slice.hostSilenceSecShown}s — waiting for audio packets…",
                     fontSize = 11.sp,
                     color = tokens.warn,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
@@ -2009,8 +2150,18 @@ private fun WirelessMicVuBar(
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-    val micVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    val micVu = if (sharePhoneMic && !isMicMuted) {
+        val vu by remember(telemetryFlow) {
+            telemetryFlow
+                .map { ((it.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100) }
+                .distinctUntilChanged()
+        }.collectAsState(
+            initial = ((telemetryFlow.value.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+        )
+        vu
+    } else {
+        0
+    }
     // Deferred State<Float> read inside Canvas so only this tiny leaf collects 16 Hz telemetry
     val smoothMicState: State<Float> = animateFloatAsState(
         targetValue = if (sharePhoneMic && !isMicMuted) micVu / 100f else 0f,
@@ -2304,11 +2455,29 @@ private fun PartyBroadcastStatusSubtitle(
 ) {
     val tokens = LocalStudioTokens.current
     val statusText = if (castPhoneInternalAudio) {
-        val t by telemetryFlow.collectAsState()
-        val partyPacked = t.partyPacked
-        val partyListeners = (partyPacked and 0xFFL).toInt()
-        val partyCodec = (partyPacked shr 8) and 0xFFL
-        "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · +${t.partySyncMs}ms"
+        val partyStatus by remember(telemetryFlow) {
+            telemetryFlow
+                .map { t ->
+                    val packed = t.partyPacked
+                    Triple(
+                        (packed and 0xFFL).toInt(),
+                        (packed shr 8) and 0xFFL,
+                        t.partySyncMs
+                    )
+                }
+                .distinctUntilChanged()
+        }.collectAsState(
+            initial = telemetryFlow.value.let { t ->
+                val packed = t.partyPacked
+                Triple(
+                    (packed and 0xFFL).toInt(),
+                    (packed shr 8) and 0xFFL,
+                    t.partySyncMs
+                )
+            }
+        )
+        val (partyListeners, partyCodec, partySyncMs) = partyStatus
+        "$partyListeners Peer(s) · ${liveCodecModeName(partyCodec)} · +${partySyncMs}ms"
     } else {
         "Stream phone apps to peers & $hostLabel"
     }
@@ -2332,8 +2501,13 @@ private fun PartyLiveTelemetrySection(
     onPartySilenceWarning: (Boolean) -> Unit
 ) {
     val tokens = LocalStudioTokens.current
-    val t by telemetryFlow.collectAsState()
-    val partyVu = ((t.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    val partyVu by remember(telemetryFlow) {
+        telemetryFlow
+            .map { ((it.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100) }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = ((telemetryFlow.value.partyPacked ushr 40) and 0xFFL).toInt().coerceIn(0, 100)
+    )
     val latestOnPartySilenceWarning by rememberUpdatedState(onPartySilenceWarning)
 
     LaunchedEffect(partyVu == 0) {

@@ -5,8 +5,12 @@
 //! All icons are painted with `egui::Painter` so no platform font fallback can
 //! ever produce tofu boxes.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use audioshare_protocol::sync_and_eq::ChannelRole;
 use eframe::egui;
@@ -470,35 +474,33 @@ pub fn paint_brand_mark(painter: &egui::Painter, rect: egui::Rect, p: &Palette) 
 
     let arc_stroke = (28.0 * s).max(1.4);
     let arc_r = 140.0 * s;
-    let steps = 16usize;
+    const STEPS: usize = 16;
 
     // Left transmission arc (PC Host): center (220, 256), angles +90 deg -> +270 deg
     let left_center = pt(220.0, 256.0);
-    let left_pts: Vec<egui::Pos2> = (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
-            egui::pos2(left_center.x + arc_r * a.cos(), left_center.y + arc_r * a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        left_pts,
-        egui::Stroke::new(arc_stroke, p.sig_cyan),
-    ));
+    let mut left_pts = [egui::Pos2::ZERO; STEPS + 1];
+    for (i, slot) in left_pts.iter_mut().enumerate() {
+        let t = i as f32 / STEPS as f32;
+        let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+        *slot = egui::pos2(left_center.x + arc_r * a.cos(), left_center.y + arc_r * a.sin());
+    }
+    let left_stroke = egui::Stroke::new(arc_stroke, p.sig_cyan);
+    for pair in left_pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], left_stroke);
+    }
 
     // Right receiver arc (Android Client): center (292, 256), angles -90 deg -> +90 deg
     let right_center = pt(292.0, 256.0);
-    let right_pts: Vec<egui::Pos2> = (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
-            egui::pos2(right_center.x + arc_r * a.cos(), right_center.y + arc_r * a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        right_pts,
-        egui::Stroke::new(arc_stroke, p.sig_emerald),
-    ));
+    let mut right_pts = [egui::Pos2::ZERO; STEPS + 1];
+    for (i, slot) in right_pts.iter_mut().enumerate() {
+        let t = i as f32 / STEPS as f32;
+        let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+        *slot = egui::pos2(right_center.x + arc_r * a.cos(), right_center.y + arc_r * a.sin());
+    }
+    let right_stroke = egui::Stroke::new(arc_stroke, p.sig_emerald);
+    for pair in right_pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], right_stroke);
+    }
 
     // Center stereo lock bars: x in {204, 256, 308}, width 24, heights {96, 184, 96}
     let bar_w = (24.0 * s).max(1.5);
@@ -1446,11 +1448,42 @@ pub fn draw_signal_flow_schematic(
         p.seam_strong
     };
 
-    let nodes = [
-        source_label.to_string(),
-        codec_label.to_string(),
-        format!("UDP {port}"),
-        format!("{peers} {}", if peers == 1 { "Peer" } else { "Peers" }),
+    struct StackBuf<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+    impl<const N: usize> StackBuf<N> {
+        const fn new() -> Self {
+            Self { buf: [0; N], len: 0 }
+        }
+        fn as_str(&self) -> &str {
+            std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        }
+    }
+    impl<const N: usize> std::fmt::Write for StackBuf<N> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = N.saturating_sub(self.len);
+            let n = bytes.len().min(avail);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    let mut udp_buf = StackBuf::<24>::new();
+    let _ = write!(&mut udp_buf, "UDP {port}");
+    let mut peers_buf = StackBuf::<32>::new();
+    let _ = write!(
+        &mut peers_buf,
+        "{peers} {}",
+        if peers == 1 { "Peer" } else { "Peers" }
+    );
+    let nodes: [&str; 4] = [
+        source_label,
+        codec_label,
+        udp_buf.as_str(),
+        peers_buf.as_str(),
     ];
 
     let step = rect.width() / nodes.len() as f32;
@@ -1472,7 +1505,7 @@ pub fn draw_signal_flow_schematic(
         } else {
             p.muted_text
         };
-        let display_text = truncate_schematic_label(text, max_chars);
+        let display_text = truncate_schematic_label_cow(text, max_chars);
         let node_clip = egui::Rect::from_min_max(
             egui::pos2((x0 + 2.0).min(cx), rect.top()),
             egui::pos2((x1 - 2.0).max(cx), rect.bottom()),
@@ -1480,7 +1513,7 @@ pub fn draw_signal_flow_schematic(
         painter.with_clip_rect(node_clip).text(
             egui::pos2(cx, cy),
             egui::Align2::CENTER_CENTER,
-            display_text,
+            display_text.as_ref(),
             egui::FontId::monospace(9.5),
             col,
         );
@@ -1502,22 +1535,32 @@ pub fn draw_signal_flow_schematic(
     }
 }
 
+/// Zero-allocation-when-untruncated variant of [`truncate_schematic_label`].
+pub fn truncate_schematic_label_cow(label: &str, max_chars: usize) -> Cow<'_, str> {
+    if max_chars == 0 {
+        return Cow::Borrowed("");
+    }
+    if label.chars().count() <= max_chars {
+        return Cow::Borrowed(label);
+    }
+    if max_chars == 1 {
+        return Cow::Borrowed("…");
+    }
+    let mut out = String::with_capacity(label.len().min(max_chars * 4));
+    for ch in label.chars().take(max_chars - 1) {
+        out.push(ch);
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out.push('…');
+    Cow::Owned(out)
+}
+
 /// Truncates a signal-flow schematic node label to at most `max_chars` Unicode
 /// scalar values, appending `'…'` when truncated so long isolated app names
 /// never collide with adjacent arrows at minimum window width (760px).
 pub fn truncate_schematic_label(label: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if label.chars().count() <= max_chars {
-        return label.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let prefix: String = label.chars().take(max_chars - 1).collect();
-    let trimmed = prefix.trim_end();
-    format!("{trimmed}…")
+    truncate_schematic_label_cow(label, max_chars).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,34 +1795,86 @@ pub fn draw_parametric_eq(
         egui::Color32::from_rgba_unmultiplied(0x29, 0xB6, 0xF6, 30)
     };
 
-    let weights = eq_curve_weights();
-    let mut curve_pts = Vec::with_capacity(EQ_CURVE_STEPS + 1);
-    for (i, w) in weights.iter().enumerate() {
-        let u = i as f32 / EQ_CURVE_STEPS as f32;
-        let x = rect.left() + pad_l + u * plot_w;
-        let db = if bypass {
-            0.0
-        } else {
-            (bands[0] * w[0] + bands[1] * w[1] + bands[2] * w[2]).clamp(-14.0, 14.0)
-        };
-        let y = db_to_y(db);
-        curve_pts.push(egui::pos2(x, y));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct EqCurveCacheKey {
+        bass_bits: u32,
+        pres_bits: u32,
+        treb_bits: u32,
+        bypass: bool,
+        dark_mode: bool,
+        rect_bits: [u32; 4],
     }
-    // Vertical translucent fill strips between curve and 0 dB line
-    let mut mesh = egui::Mesh::default();
-    for pair in curve_pts.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(a, fill_col);
-        mesh.colored_vertex(b, fill_col);
-        mesh.colored_vertex(egui::pos2(b.x, zero_y), egui::Color32::TRANSPARENT);
-        mesh.colored_vertex(egui::pos2(a.x, zero_y), egui::Color32::TRANSPARENT);
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base, base + 2, base + 3);
+    struct EqCurveCacheEntry {
+        key: EqCurveCacheKey,
+        mesh: Arc<egui::Mesh>,
+        curve_pts: [egui::Pos2; EQ_CURVE_STEPS + 1],
     }
-    painter.add(egui::Shape::mesh(mesh));
-    painter.add(egui::Shape::line(curve_pts, egui::Stroke::new(2.0, curve_col)));
+    thread_local! {
+        static EQ_CURVE_CACHE: RefCell<Option<EqCurveCacheEntry>> = const { RefCell::new(None) };
+    }
+
+    let cache_key = EqCurveCacheKey {
+        bass_bits: bands[0].to_bits(),
+        pres_bits: bands[1].to_bits(),
+        treb_bits: bands[2].to_bits(),
+        bypass,
+        dark_mode,
+        rect_bits: [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ],
+    };
+
+    let (cached_mesh, cached_pts) = EQ_CURVE_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(ref entry) = *slot {
+            if entry.key == cache_key {
+                return (Arc::clone(&entry.mesh), entry.curve_pts);
+            }
+        }
+        let weights = eq_curve_weights();
+        let mut curve_pts = [egui::Pos2::ZERO; EQ_CURVE_STEPS + 1];
+        for (i, w) in weights.iter().enumerate() {
+            let u = i as f32 / EQ_CURVE_STEPS as f32;
+            let x = rect.left() + pad_l + u * plot_w;
+            let db = if bypass {
+                0.0
+            } else {
+                (bands[0] * w[0] + bands[1] * w[1] + bands[2] * w[2]).clamp(-14.0, 14.0)
+            };
+            curve_pts[i] = egui::pos2(x, db_to_y(db));
+        }
+        // Vertical translucent fill strips between curve and 0 dB line
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(EQ_CURVE_STEPS * 4);
+        mesh.indices.reserve(EQ_CURVE_STEPS * 6);
+        for pair in curve_pts.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(a, fill_col);
+            mesh.colored_vertex(b, fill_col);
+            mesh.colored_vertex(egui::pos2(b.x, zero_y), egui::Color32::TRANSPARENT);
+            mesh.colored_vertex(egui::pos2(a.x, zero_y), egui::Color32::TRANSPARENT);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        let mesh_arc = Arc::new(mesh);
+        *slot = Some(EqCurveCacheEntry {
+            key: cache_key,
+            mesh: Arc::clone(&mesh_arc),
+            curve_pts,
+        });
+        (mesh_arc, curve_pts)
+    });
+
+    painter.add(egui::Shape::Mesh(cached_mesh));
+    let curve_stroke = egui::Stroke::new(2.0, curve_col);
+    for pair in cached_pts.windows(2) {
+        painter.line_segment([pair[0], pair[1]], curve_stroke);
+    }
 
     // Direct-drag band nodes + floating drag readout pill
     let updated_nodes = [
@@ -2222,6 +2317,16 @@ mod tests {
         // Edge cases
         assert_eq!(truncate_schematic_label("Hello", 1), "…");
         assert_eq!(truncate_schematic_label("Hello", 0), "");
+
+        // Zero-alloc Cow::Borrowed when within bounds, Cow::Owned when truncated
+        assert!(matches!(
+            truncate_schematic_label_cow("All System", 16),
+            Cow::Borrowed("All System")
+        ));
+        assert!(matches!(
+            truncate_schematic_label_cow("App: Google Chrome Canary", 16),
+            Cow::Owned(_)
+        ));
     }
 
     #[test]
