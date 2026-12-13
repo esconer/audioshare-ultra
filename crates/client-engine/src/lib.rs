@@ -550,6 +550,20 @@ pub fn decay_adaptive_cushion_synced(
     ((adaptive - step).max(floor), false)
 }
 
+/// Raises the Wi-Fi adaptive decay floor above recurring AP batching clumps
+/// when `OwdTracker`'s 95th-percentile jitter (`jitter_p95_us`) is elevated
+/// (`>= 8 ms`), even though the RFC3550 EWMA (`jitter_estimate_us`) ignores
+/// batched packets. Leaves clean Wi-Fi (`jitter_p95_us < 8 ms`) untouched.
+#[inline]
+pub fn wifi_jitter_p95_floor(base_floor: f32, jitter_p95_us: u16, pkt_subframes: u8) -> f32 {
+    if jitter_p95_us < 8_000 {
+        return base_floor;
+    }
+    let jitter_sf = (jitter_p95_us as f32) / 2500.0;
+    let clump_floor = (jitter_sf * 1.5 + (pkt_subframes.max(1) as f32) + 1.5).min(20.0);
+    base_floor.max(clump_floor)
+}
+
 pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
 
 #[inline]
@@ -778,10 +792,14 @@ pub(super) mod rx_state {
                     let mean = (self.win_obs_sum / 200.0) as f32;
                     self.win_obs_sum = 0.0;
                     self.win_obs_count = 0;
-                    if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
+                    let settled_near_expanded_raw = (below_raw || sample.raw_setpoint > anchor + 1.0)
+                        && mean >= sample.raw_setpoint - 2.5
+                        && mean > anchor + 0.8;
+                    if settled_near_expanded_raw
                         || (mean > anchor + 2.5 && sample.raw_setpoint > anchor + 1.0)
                     {
-                        let target_up = mean.clamp(lower_bound, upper_bound);
+                        let target_up =
+                            mean.min(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                         if target_up > anchor {
                             anchor = target_up;
                             resampler.reset_clock_window();
@@ -2481,7 +2499,7 @@ pub mod sim_internals {
         should_advance_client_playhead,
         gaming_base_target_subframes,
         decay_adaptive_cushion_for_link,
-        decay_adaptive_cushion_synced,
+        decay_adaptive_cushion_synced, wifi_jitter_p95_floor,
         adaptive_hold_duration,
         clock_loop_observation,
         fifo_target_subframes,
@@ -5003,9 +5021,18 @@ impl ClientEngine {
                         } else {
                             clean_recovery_windows = 0;
                         }
+                        let decay_floor = if usb_link {
+                            initial_wifi_floor
+                        } else {
+                            wifi_jitter_p95_floor(
+                                initial_wifi_floor,
+                                owd_tracker.last_jitter_p95_us(),
+                                last_pkt_subframe_count,
+                            )
+                        };
                         let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
                             adaptive_wifi_subframes,
-                            initial_wifi_floor,
+                            decay_floor,
                             closed,
                             usb_link,
                             scan_shield_subframes,
@@ -5015,6 +5042,14 @@ impl ClientEngine {
                         if consolidate_trim {
                             clean_recovery_trim_until =
                                 Some(now_fb + Duration::from_millis(400));
+                            resampler.reset_clock_window();
+                            let bt_fb =
+                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            if !usb_link && !bt_fb && scan_shield_subframes > next_adaptive {
+                                scan_shield_until = None;
+                                scan_shield_subframes = 0.0;
+                                scan_shield_clean_windows = 0;
+                            }
                         }
                     } else {
                         clean_recovery_windows = 0;
@@ -6992,13 +7027,15 @@ impl ClientEngine {
                     // Pause clock updates while a shrunken cushion drains to the
                     // new watermark OR while Wi-Fi packet arrival is stalled so
                     // emptying FIFO during a scan never winds integral error negative.
-                    if clock_pause_tracker.should_pause(
-                        fifo_subframes,
-                        wm_subframes,
-                        net_subframes,
-                        last_pkt_subframe_count,
-                        radio_stalled,
-                    ) {
+                    if clean_recovery_trim_until.is_some()
+                        || clock_pause_tracker.should_pause(
+                            fifo_subframes,
+                            wm_subframes,
+                            net_subframes,
+                            last_pkt_subframe_count,
+                            radio_stalled,
+                        )
+                    {
                         resampler.reset_clock_window();
                     } else {
                         let burst_subframes = resampler.samples_to_subframes(hal_burst_samples);
@@ -7012,7 +7049,9 @@ impl ClientEngine {
                             .max(1.0);
                         let obs = clock_loop_observation(net_subframes, fifo_subframes);
                         resampler.set_low_jitter_fast_acq(
-                            jitter_estimate_us < 2000.0 && consecutive_empty_ticks == 0,
+                            jitter_estimate_us < 2000.0
+                                && owd_tracker.last_jitter_p95_us() < 4_000
+                                && consecutive_empty_ticks == 0,
                         );
                         if let Some(clock_setpoint) = clock_anchor.update(
                             ClockAnchorSample {
@@ -11290,6 +11329,49 @@ mod tests {
             let sp = anchor.update(make(19.0, 9.5, 10.0), &mut resampler).unwrap();
             assert!((sp - 9.5).abs() < 1e-4, "anchor ratcheted up to {sp}");
         }
+    }
+
+    #[test]
+    fn test_clock_setpoint_anchor_tracks_expanded_cushion_without_deadzone_windup() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let mut resampler = ClockDriftResampler::new();
+        let make = |obs: f32, raw_sp: f32, wm: f32| ClockAnchorSample {
+            obs,
+            raw_setpoint: raw_sp,
+            base_setpoint: 7.0,
+            wm_sf: wm,
+            hal_burst_sf: 2.0,
+            pkt_subframes: 2,
+        };
+        for _ in 0..224 {
+            let _ = anchor.update(make(15.5, 15.5, 16.0), &mut resampler);
+        }
+        let base = anchor.update(make(15.5, 15.5, 16.0), &mut resampler).unwrap();
+        assert!((base - 15.5).abs() < 1e-4);
+        // Cushion expands to 18.5 and queue depth settles at 17.8 (+2.3 above anchor,
+        // within 2.5 sf of raw_setpoint; previously trapped in the <2.5 dead-zone
+        // causing +285..+552 ppm windup).
+        for _ in 0..199 {
+            let a = anchor.update(make(17.8, 18.5, 19.0), &mut resampler).unwrap();
+            assert!((a - 15.5).abs() < 1e-4);
+        }
+        let lifted = anchor.update(make(17.8, 18.5, 19.0), &mut resampler).unwrap();
+        assert!((lifted - 17.8).abs() < 1e-3, "expected anchor to lift to 17.8, got {lifted}");
+    }
+
+    #[test]
+    fn test_wifi_jitter_p95_floor_leaves_clean_wifi_unchanged_and_shields_clumpy_ap() {
+        // Clean Wi-Fi (< 8 ms p95) stays at base_floor.
+        assert_eq!(wifi_jitter_p95_floor(7.0, 0, 2), 7.0);
+        assert_eq!(wifi_jitter_p95_floor(7.0, 5_000, 2), 7.0);
+        // Clumpy AP (17.16 ms p95 = 6.86 sf) lifts floor to ~13.8 sf (~34.5 ms).
+        let clumpy = wifi_jitter_p95_floor(7.0, 17_159, 2);
+        assert!(
+            (13.0..=15.0).contains(&clumpy),
+            "expected ~13.8 sf for 17.16 ms p95, got {clumpy}"
+        );
+        // Extreme jitter is capped at 20.0 sf (50 ms).
+        assert_eq!(wifi_jitter_p95_floor(7.0, 50_000, 2), 20.0);
     }
 
     #[test]

@@ -194,3 +194,121 @@ fn trace_file_roundtrip_and_wav_dump_outputs_valid_headers() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn real_wifi_clumpy_ap_and_scan_trace_avoids_starvation_and_ppm_runaway() {
+    // Models the real v1.1.0-dev.3 Android Wi-Fi trace: 0% packet loss,
+    // 5 ms Opus RLD (sf=2), 165 ms scan at t=4s, followed by alternating
+    // 7 s calm stretches (6-13 ms micro-clumps, <18 ms spike threshold) and
+    // 4 s active AP-clump waves (18-33 ms clumps, jitter_p95 ~17 ms) over 45 s.
+    let mut records = Vec::with_capacity(9000);
+    let mut seq: u16 = 0;
+    let mut pkt_idx = 0usize;
+    let clump_lens = [4usize, 5, 7, 4, 5, 4, 6];
+    let mut clump_i = 0usize;
+    while pkt_idx < 9000 {
+        // 165 ms Wi-Fi background scan at t = 4.0 s (pkts 800..833)
+        if pkt_idx == 800 {
+            let release_ms = 833.0 * 5.0 + 1.5;
+            for k in 0..33usize {
+                let send_ms = ((pkt_idx + k) as f64) * 5.0;
+                records.push(TracePacketRecord {
+                    seq,
+                    send_ms,
+                    arrival_ms: release_ms + (k as f64) * 0.05,
+                    lost: false,
+                    subframes: 2,
+                    codec_mode: TraceCodecMode::OpusRld(160),
+                });
+                seq = seq.wrapping_add(2);
+            }
+            pkt_idx += 33;
+            continue;
+        }
+        // After t=4.2s, alternate 7.5s calm (1500 pkts) and 4s clumpy waves (800 pkts)
+        let phase = pkt_idx.saturating_sub(833) % 2300;
+        let in_clump_wave = pkt_idx > 833 && phase >= 1500;
+        if in_clump_wave && phase.is_multiple_of(75) && pkt_idx + 8 < 9000 {
+            let len = clump_lens[clump_i % clump_lens.len()];
+            clump_i += 1;
+            let release_ms = ((pkt_idx + len) as f64) * 5.0 + 1.2;
+            for k in 0..len {
+                let send_ms = ((pkt_idx + k) as f64) * 5.0;
+                records.push(TracePacketRecord {
+                    seq,
+                    send_ms,
+                    arrival_ms: release_ms + (k as f64) * 0.05,
+                    lost: false,
+                    subframes: 2,
+                    codec_mode: TraceCodecMode::OpusRld(160),
+                });
+                seq = seq.wrapping_add(2);
+            }
+            pkt_idx += len;
+            continue;
+        }
+        // Even in calm stretches, occasional 10-15 ms micro-clumps (2-3 pkts, <18ms)
+        if !in_clump_wave && pkt_idx > 833 && (phase % 90 == 45) && pkt_idx + 4 < 9000 {
+            let len = 3usize; // 15 ms micro-clump
+            let release_ms = ((pkt_idx + len) as f64) * 5.0 + 1.0;
+            for k in 0..len {
+                let send_ms = ((pkt_idx + k) as f64) * 5.0;
+                records.push(TracePacketRecord {
+                    seq,
+                    send_ms,
+                    arrival_ms: release_ms + (k as f64) * 0.05,
+                    lost: false,
+                    subframes: 2,
+                    codec_mode: TraceCodecMode::OpusRld(160),
+                });
+                seq = seq.wrapping_add(2);
+            }
+            pkt_idx += len;
+            continue;
+        }
+        let send_ms = (pkt_idx as f64) * 5.0;
+        let micro_jitter = ((pkt_idx * 37) % 16) as f64 * 0.1;
+        records.push(TracePacketRecord {
+            seq,
+            send_ms,
+            arrival_ms: send_ms + 1.0 + micro_jitter,
+            lost: false,
+            subframes: 2,
+            codec_mode: TraceCodecMode::OpusRld(160),
+        });
+        seq = seq.wrapping_add(2);
+        pkt_idx += 1;
+    }
+
+    let out = replay_trace(
+        &records,
+        &ReplayConfig {
+            signal: SignalKind::SlowMelody,
+            hal_period_ms: 5.0,
+            ..Default::default()
+        },
+    );
+    let r = &out.report;
+    let c = &r.counters;
+    eprintln!(
+        "CLUMPY_AP_BENCH: plc_total={} plc_live={} plc_gap={} trims={} final_ppm={} final_target_ms={:.2} p95_target_ms={:.2} snr={:.2}dB major_clicks={} xruns={} resyncs={}",
+        c.plc_frames,
+        c.plc_live_frames,
+        c.plc_gap_frames,
+        c.backlog_trims,
+        c.final_locked_ppm,
+        c.final_target_buffer_ms,
+        c.target_buf_p95_ms,
+        r.tracked_snr_db,
+        r.click_count_major,
+        c.xruns,
+        c.resync_stops,
+    );
+    assert_eq!(c.xruns, 0);
+    assert_eq!(c.resync_stops, 0);
+    assert!(
+        c.final_locked_ppm.abs() <= 60,
+        "clumpy AP must not wind up clock drift on a 0 ppm stream, got {} ppm",
+        c.final_locked_ppm
+    );
+}

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use audioshare_client_engine::sim_internals::{
     adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots, OwdTracker,
-    clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_synced,
+    clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_synced, wifi_jitter_p95_floor,
     decay_expired_scan_shield,
     decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
     disarm_non_bt_scan_shield_on_clean_windows,
@@ -2908,20 +2908,24 @@ pub(crate) fn step_rx_clock_sample(
         let base_wm_sf = fifo_target_subframes(cur_base) as f32;
         let base_setpoint = (base_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
         let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
-        if rx.clock_pause_tracker.should_pause(
-            fifo_subframes,
-            cur_wm_sf,
-            net_subframes,
-            rx.last_pkt_subframe_count,
-            rx.consecutive_empty_ticks > 0,
-        ) {
+        if rx.clean_recovery_trim_until.is_some()
+            || rx.clock_pause_tracker.should_pause(
+                fifo_subframes,
+                cur_wm_sf,
+                net_subframes,
+                rx.last_pkt_subframe_count,
+                rx.consecutive_empty_ticks > 0,
+            )
+        {
             rx.resampler.reset_clock_window();
             return;
         }
         let raw_setpoint = (cur_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
         let obs = clock_loop_observation(net_subframes, fifo_subframes);
         rx.resampler.set_low_jitter_fast_acq(
-            rx.jitter_estimate_us < 2000.0 && rx.consecutive_empty_ticks == 0,
+            rx.jitter_estimate_us < 2000.0
+                && rx.owd_tracker.last_jitter_p95_us() < 4_000
+                && rx.consecutive_empty_ticks == 0,
         );
         if let Some(target_sp) = rx.clock_anchor.update(
             ClockAnchorSample {
@@ -2988,7 +2992,16 @@ pub(crate) fn step_rx_feedback_window(
             rx.clean_recovery_windows = 0;
         }
         let bt_floor = bt_coex_floor_for_link(configured_floor, bt_active);
-        let floor = wifi_floor_for_packet(bt_floor, rx.last_pkt_subframe_count);
+        let base_floor = wifi_floor_for_packet(bt_floor, rx.last_pkt_subframe_count);
+        let floor = if usb_link {
+            base_floor
+        } else {
+            wifi_jitter_p95_floor(
+                base_floor,
+                rx.owd_tracker.last_jitter_p95_us(),
+                rx.last_pkt_subframe_count,
+            )
+        };
         let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
             rx.adaptive_wifi_subframes,
             floor,
@@ -3000,6 +3013,12 @@ pub(crate) fn step_rx_feedback_window(
         rx.adaptive_wifi_subframes = next_adaptive;
         if consolidate_trim {
             rx.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
+            rx.resampler.reset_clock_window();
+            if !usb_link && !bt_active && rx.scan_shield_subframes > next_adaptive {
+                rx.scan_shield_until = None;
+                rx.scan_shield_subframes = 0.0;
+                rx.scan_shield_clean_windows = 0;
+            }
         }
     } else {
         rx.clean_recovery_windows = 0;
