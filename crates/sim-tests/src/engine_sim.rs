@@ -10,8 +10,9 @@ use audioshare_client_engine::sim_internals::{
     clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_synced,
     decay_expired_scan_shield,
     decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
+    disarm_non_bt_scan_shield_on_clean_windows,
     effective_link_ceiling, fifo_target_subframes, gaming_base_target_subframes,
-    hal_burst_margin_for_link,
+    hal_burst_margin_for_mode,
     heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
     is_link_jittering, is_usb_link, needs_stream_resync, plc_emergency_watermark_samples,
     opus_post_plc_rail_blowup, primary_is_opus, reset_on_plc_burst_resync,
@@ -1706,6 +1707,7 @@ pub(crate) struct ClientRxState {
     rx_ts_offset_us: u32,
     scan_shield_until: Option<Instant>,
     scan_shield_subframes: f32,
+    scan_shield_clean_windows: u16,
     medium_blackout_relock_until: Option<Instant>,
     medium_blackout_relock_cooldown_until: Option<Instant>,
     pre_blackout_scan_shield_active: bool,
@@ -1767,6 +1769,7 @@ impl ClientRxState {
             rx_ts_offset_us: 0,
             scan_shield_until: None,
             scan_shield_subframes: 0.0,
+            scan_shield_clean_windows: 0,
             medium_blackout_relock_until: None,
             medium_blackout_relock_cooldown_until: None,
             pre_blackout_scan_shield_active: false,
@@ -1882,6 +1885,9 @@ fn try_arm_scan_shield(
         &mut rx.scan_shield_until,
         &mut rx.scan_shield_subframes,
     );
+    if armed {
+        rx.scan_shield_clean_windows = 0;
+    }
     if armed && (was_unarmed || rx.scan_shield_subframes > prev_sf + 0.5) {
         events.push(SimEvent {
             time_ms: t_ms,
@@ -1943,7 +1949,8 @@ pub(crate) fn ingest_arrived_packets(
     let mut summary = BatchSummary::default();
     let mut audio_packets_drained: u32 = 0;
     let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
-    let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
+    let hal_margin_sf =
+        hal_burst_margin_for_mode(hal_burst_sf, usb_link, rx.gaming_mode_hard_lock);
     let pre_batch_latest = rx.latest_rx_seq;
     let pre_batch_audio_rx_instant = rx.last_audio_rx_instant;
 
@@ -1968,6 +1975,7 @@ pub(crate) fn ingest_arrived_packets(
                 rx.consecutive_empty_ticks = 0;
                 rx.scan_shield_until = None;
                 rx.scan_shield_subframes = 0.0;
+                rx.scan_shield_clean_windows = 0;
                 rx.last_spike_instant = None;
                 rx.medium_blackout_relock_until = None;
                 rx.medium_blackout_relock_cooldown_until = None;
@@ -2420,7 +2428,8 @@ pub(crate) fn refill_rx_fifo(
     events: &mut Vec<SimEvent>,
 ) {
     let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
-    let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
+    let hal_margin_sf =
+        hal_burst_margin_for_mode(hal_burst_sf, usb_link, rx.gaming_mode_hard_lock);
     let cur_underruns = rx.ring_underruns;
     let unready = !rx.stream_initialized || !rx.prebuffer_ready || rx.server_dtx_silent;
     let underrun_delta = if unready {
@@ -2942,7 +2951,22 @@ pub(crate) fn step_rx_feedback_window(
     if rx.server_dtx_silent {
         rx.scan_shield_until = None;
         rx.scan_shield_subframes = 0.0;
+        rx.scan_shield_clean_windows = 0;
     } else if !usb_link && rx.prebuffer_ready {
+        if now >= rx.cushion_hold_until && raw == 0 && rx.consecutive_empty_ticks == 0 {
+            rx.scan_shield_clean_windows = rx.scan_shield_clean_windows.saturating_add(1);
+        } else {
+            rx.scan_shield_clean_windows = 0;
+        }
+        if disarm_non_bt_scan_shield_on_clean_windows(
+            bt_active,
+            rx.scan_shield_clean_windows,
+            &mut rx.scan_shield_until,
+            &mut rx.scan_shield_subframes,
+        ) {
+            rx.scan_shield_clean_windows = 0;
+            rx.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
+        }
         decay_expired_scan_shield(
             bt_active,
             rx.last_pkt_subframe_count,
@@ -2951,6 +2975,8 @@ pub(crate) fn step_rx_feedback_window(
             &mut rx.scan_shield_subframes,
             SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
         );
+    } else {
+        rx.scan_shield_clean_windows = 0;
     }
     if raw > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
         rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
@@ -3165,7 +3191,8 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let hal_period_ms = hal_frames as f64 * 1000.0 / config.out_rate_hz as f64;
     let hal_burst_samples = hal_frames * 2;
     let hal_burst_sf_fixed = rx.resampler.samples_to_subframes(hal_burst_samples);
-    let hal_margin_sf_fixed = hal_burst_margin_for_link(hal_burst_sf_fixed, usb_link);
+    let hal_margin_sf_fixed =
+        hal_burst_margin_for_mode(hal_burst_sf_fixed, usb_link, rx.gaming_mode_hard_lock);
     let mut next_hal_ms = hal_period_ms;
     let mut next_rx_poll_ms = 1.0f64;
     let mut next_clock_sample_ms = 2.5f64;

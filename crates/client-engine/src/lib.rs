@@ -1201,6 +1201,46 @@ pub(super) fn quantize_f32_to_i16_tpdf(s: f32, rng: &mut u32) -> i16 {
     scaled.round().clamp(-32768.0, 32767.0) as i16
 }
 
+/// Convert interleaved `f32` samples to `i16` with TPDF dither in a single
+/// bounds-check-free pass, keeping the PRNG state in a local register.
+/// Clamps `+/-Inf` to full scale and maps `NaN` safely to `0`.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn convert_f32_to_i16_tpdf_slice(src: &[f32], dst: &mut [i16], rng: &mut u32) {
+    let mut local_rng = *rng;
+    for (out, &s) in dst.iter_mut().zip(src.iter()) {
+        *out = quantize_f32_to_i16_tpdf(s, &mut local_rng);
+    }
+    *rng = local_rng;
+}
+
+/// Downmix interleaved stereo `f32` frames (`src.len() == 2 * dst.len()`) to
+/// mono `i16` with TPDF dither in a single bounds-check-free pass.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn convert_stereo_f32_to_mono_i16_tpdf_slice(
+    src: &[f32],
+    dst: &mut [i16],
+    rng: &mut u32,
+) {
+    let mut local_rng = *rng;
+    for (out, frame) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        let mono = 0.5 * (frame[0] + frame[1]);
+        *out = quantize_f32_to_i16_tpdf(mono, &mut local_rng);
+    }
+    *rng = local_rng;
+}
+
+/// Downmix interleaved stereo `f32` frames (`src.len() == 2 * dst.len()`) to
+/// mono `f32` in a single bounds-check-free pass.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn downmix_stereo_to_mono_f32(src: &[f32], dst: &mut [f32]) {
+    for (out, frame) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *out = 0.5 * (frame[0] + frame[1]);
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[inline]
 pub(super) fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
@@ -2391,6 +2431,7 @@ pub mod sim_internals {
         bt_coex_floor_for_link,
         wifi_floor_for_packet,
         hal_burst_margin_for_link,
+        hal_burst_margin_for_mode,
         spike_cushion_subframes,
         spike_cushion_subframes_with_hal,
         spike_hold_duration,
@@ -2409,6 +2450,7 @@ pub mod sim_internals {
         trim_post_stall_backlog_with_hal,
         trim_clean_recovery_backlog_with_hal,
         update_scan_shield,
+        disarm_non_bt_scan_shield_on_clean_windows,
         decay_expired_scan_shield,
         should_jump_live_edge_blackout,
         medium_blackout_relock_cushion,
@@ -2783,6 +2825,53 @@ impl PacketTraceRing {
     }
 }
 
+/// Number of trace entries buffered locally on the RX thread before taking a
+/// single non-blocking `try_lock` on [`PacketTraceRing`], cutting mutex RMWs
+/// by 32× (from 400 Hz down to 12.5 Hz) while keeping tracing enabled by default.
+const PACKET_TRACE_BATCH_SIZE: usize = 32;
+
+/// Zero-allocation RX-thread batch buffer for [`PacketTraceRing`].
+struct PacketTraceBatch {
+    entries: [PacketTraceEntry; PACKET_TRACE_BATCH_SIZE],
+    len: usize,
+}
+
+impl Default for PacketTraceBatch {
+    fn default() -> Self {
+        Self {
+            entries: [PacketTraceEntry::default(); PACKET_TRACE_BATCH_SIZE],
+            len: 0,
+        }
+    }
+}
+
+impl PacketTraceBatch {
+    #[inline]
+    fn push(&mut self, entry: PacketTraceEntry, ring: &Mutex<PacketTraceRing>) {
+        if self.len == PACKET_TRACE_BATCH_SIZE {
+            self.flush(ring);
+        }
+        self.entries[self.len] = entry;
+        self.len += 1;
+        if self.len == PACKET_TRACE_BATCH_SIZE {
+            self.flush(ring);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, ring: &Mutex<PacketTraceRing>) {
+        if self.len == 0 {
+            return;
+        }
+        if let Ok(mut guard) = ring.try_lock() {
+            for entry in &self.entries[..self.len] {
+                guard.push(*entry);
+            }
+        }
+        self.len = 0;
+    }
+}
+
 /// Monotonic live RX packet-trace tracker that synthesizes `lost: true` gap
 /// rows without moving the highest-seen sequence backward on out-of-order
 /// arrivals and without stepping gaps by the new packet's subframe count.
@@ -2800,13 +2889,14 @@ impl LivePacketTraceTracker {
         self.highest_subframes = 0;
     }
 
-    fn record_packet(
+    #[inline]
+    fn record_packet_with<F: FnMut(PacketTraceEntry)>(
         &mut self,
-        ring: Option<&mut PacketTraceRing>,
         base_seq: u16,
         subframes: u8,
         codec_mode: CodecMode,
         arrival_ms: f64,
+        mut emit: F,
     ) {
         let step_sf = subframes.max(1);
         let Some(high_seq) = self.highest_seq else {
@@ -2818,16 +2908,14 @@ impl LivePacketTraceTracker {
             } else {
                 step_sf
             };
-            if let Some(ring) = ring {
-                ring.push(PacketTraceEntry {
-                    seq: base_seq,
-                    send_ms: (self.highest_unwrapped.max(0) as f64) * 2.5,
-                    arrival_ms,
-                    lost: false,
-                    subframes,
-                    codec_mode,
-                });
-            }
+            emit(PacketTraceEntry {
+                seq: base_seq,
+                send_ms: (self.highest_unwrapped.max(0) as f64) * 2.5,
+                arrival_ms,
+                lost: false,
+                subframes,
+                codec_mode,
+            });
             return;
         };
 
@@ -2836,32 +2924,30 @@ impl LivePacketTraceTracker {
         let prev_unwrapped = self.highest_unwrapped;
         let prev_step = self.highest_subframes as i64;
 
-        if let Some(ring) = ring {
-            if codec_mode != CodecMode::SilenceHeartbeat && delta > prev_step && delta <= 64 {
-                let mut off = prev_step;
-                while off < delta {
-                    let chunk_sf = ((delta - off).min(step_sf as i64)).max(1) as u8;
-                    let lost_seq = high_seq.wrapping_add(off as u16);
-                    ring.push(PacketTraceEntry {
-                        seq: lost_seq,
-                        send_ms: ((prev_unwrapped + off).max(0) as f64) * 2.5,
-                        arrival_ms,
-                        lost: true,
-                        subframes: chunk_sf,
-                        codec_mode,
-                    });
-                    off += chunk_sf as i64;
-                }
+        if codec_mode != CodecMode::SilenceHeartbeat && delta > prev_step && delta <= 64 {
+            let mut off = prev_step;
+            while off < delta {
+                let chunk_sf = ((delta - off).min(step_sf as i64)).max(1) as u8;
+                let lost_seq = high_seq.wrapping_add(off as u16);
+                emit(PacketTraceEntry {
+                    seq: lost_seq,
+                    send_ms: ((prev_unwrapped + off).max(0) as f64) * 2.5,
+                    arrival_ms,
+                    lost: true,
+                    subframes: chunk_sf,
+                    codec_mode,
+                });
+                off += chunk_sf as i64;
             }
-            ring.push(PacketTraceEntry {
-                seq: base_seq,
-                send_ms: (pkt_unwrapped as f64) * 2.5,
-                arrival_ms,
-                lost: false,
-                subframes,
-                codec_mode,
-            });
         }
+        emit(PacketTraceEntry {
+            seq: base_seq,
+            send_ms: (pkt_unwrapped as f64) * 2.5,
+            arrival_ms,
+            lost: false,
+            subframes,
+            codec_mode,
+        });
 
         if delta > 0 {
             self.highest_seq = Some(base_seq);
@@ -2872,6 +2958,37 @@ impl LivePacketTraceTracker {
             };
             self.highest_unwrapped = pkt_unwrapped;
         }
+    }
+
+    #[cfg(test)]
+    fn record_packet(
+        &mut self,
+        mut ring: Option<&mut PacketTraceRing>,
+        base_seq: u16,
+        subframes: u8,
+        codec_mode: CodecMode,
+        arrival_ms: f64,
+    ) {
+        self.record_packet_with(base_seq, subframes, codec_mode, arrival_ms, |entry| {
+            if let Some(ring) = ring.as_deref_mut() {
+                ring.push(entry);
+            }
+        });
+    }
+
+    #[inline]
+    fn record_packet_batched(
+        &mut self,
+        batch: &mut PacketTraceBatch,
+        ring: &Mutex<PacketTraceRing>,
+        base_seq: u16,
+        subframes: u8,
+        codec_mode: CodecMode,
+        arrival_ms: f64,
+    ) {
+        self.record_packet_with(base_seq, subframes, codec_mode, arrival_ms, |entry| {
+            batch.push(entry, ring);
+        });
     }
 }
 
@@ -2902,7 +3019,6 @@ fn should_reopen_aaudio_soft(
     (bt_route_reopen, exclusive_reclaim)
 }
 
-#[derive(Default)]
 pub struct ClientTelemetry {
     pub packets_received: AtomicU64,
     pub primary_frames_played: AtomicU64,
@@ -3009,6 +3125,83 @@ pub struct ClientTelemetry {
     /// Measured p95 active audio-refill quantum work duration in microseconds
     /// (`0` when idle or in DTX silence), exported to Android ADPF hint sessions.
     pub work_duration_p95_us: AtomicU64,
+    /// Fast atomic gate for the RX `packet_trace` ring recorder. Enabled by
+    /// default (with 32-entry RX-thread batching to cut mutex RMWs by 32×) so
+    /// out-of-the-box CSV export always works; callers may opt out with `false`.
+    pub packet_trace_enabled: AtomicBool,
+}
+
+impl ClientTelemetry {
+    /// Construct a fresh telemetry block with `packet_trace_enabled = true`.
+    pub fn new() -> Self {
+        Self {
+            packets_received: AtomicU64::new(0),
+            primary_frames_played: AtomicU64::new(0),
+            fec_healed_frames: AtomicU64::new(0),
+            plc_extrapolated_frames: AtomicU64::new(0),
+            auth_failures: AtomicU64::new(0),
+            clock_drift_ppm: AtomicI32::new(0),
+            rt_thread_tid: AtomicI32::new(0),
+            preamp_gain_db_tenths: AtomicI32::new(0),
+            eq_bass_db_tenths: AtomicI32::new(0),
+            eq_presence_db_tenths: AtomicI32::new(0),
+            eq_treble_db_tenths: AtomicI32::new(0),
+            channel_role: AtomicU8::new(0),
+            enable_binaural_crossfeed: AtomicBool::new(false),
+            enable_night_mode: AtomicBool::new(false),
+            gaming_mode_hard_lock: AtomicBool::new(false),
+            latency_preset: AtomicU8::new(0),
+            force_rebind_seq: AtomicU32::new(0),
+            enable_dolby_effects: AtomicBool::new(false),
+            reclaim_exclusive_mmap: AtomicBool::new(false),
+            downstream_bt_delay_ms: AtomicU16::new(0),
+            downstream_hw_delay_ms: AtomicU16::new(0),
+            pending_media_command: AtomicU8::new(0),
+            pending_codec_backend_command: AtomicU8::new(0),
+            pending_bitrate_command: AtomicU8::new(0),
+            pending_gaming_lock_command: AtomicU8::new(0),
+            host_volume: AtomicU8::new(0),
+            max_group_delay_ms: AtomicU16::new(0),
+            seconds_since_last_packet: AtomicU16::new(0),
+            server_dtx_silent: AtomicBool::new(false),
+            network_jitter_us: AtomicU32::new(0),
+            adaptive_buffer_us: AtomicU32::new(0),
+            target_buffer_us: AtomicU32::new(0),
+            buffered_audio_us: AtomicU32::new(0),
+            group_sync_extra_us: AtomicU32::new(0),
+            packet_interval_us: AtomicU32::new(0),
+            codec_mode: AtomicU8::new(0),
+            prebuffer_ready: AtomicBool::new(false),
+            client_vu_peak_pct: AtomicU8::new(0),
+            client_vu_peak_lr_packed: AtomicU16::new(0),
+            late_subframes_dropped: AtomicU64::new(0),
+            stream_resyncs: AtomicU64::new(0),
+            backlog_trims: AtomicU64::new(0),
+            plc_live_frames: AtomicU64::new(0),
+            plc_gap_frames: AtomicU64::new(0),
+            max_consecutive_plc: AtomicU16::new(0),
+            aaudio_xrun_count: AtomicU32::new(0),
+            legacy_v2_packets: AtomicU64::new(0),
+            protocol_mismatch: AtomicBool::new(false),
+            ping_chime_trigger: AtomicBool::new(false),
+            scan_shield_active: AtomicBool::new(false),
+            scan_shield_us: AtomicU32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
+            packet_trace_enabled: AtomicBool::new(true),
+        }
+    }
+
+    /// Returns whether live packet-arrival tracing is currently enabled.
+    #[inline]
+    pub fn packet_trace_enabled(&self) -> bool {
+        self.packet_trace_enabled.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for ClientTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Zero-allocation, RT-safe rolling p95 tracker for audio quantum work duration
@@ -3809,6 +4002,7 @@ impl ClientEngine {
             scan_shield_active: AtomicBool::new(false),
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
+            packet_trace_enabled: AtomicBool::new(true),
         });
 
         let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
@@ -3953,6 +4147,21 @@ impl ClientEngine {
         drop(guard);
         self.key_version.fetch_add(1, Ordering::Release);
         self.telemetry.auth_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Enable or disable live packet-arrival tracing into the rolling CSV ring
+    /// buffer. Enabled by default (batched every 32 packets on the RX thread).
+    #[inline]
+    pub fn set_packet_trace_enabled(&self, enabled: bool) {
+        self.telemetry
+            .packet_trace_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether live packet-arrival tracing is currently enabled.
+    #[inline]
+    pub fn packet_trace_enabled(&self) -> bool {
+        self.telemetry.packet_trace_enabled.load(Ordering::Relaxed)
     }
 
     /// Export the rolling packet-arrival trace ring in `sim_probe --trace-in`
@@ -4245,6 +4454,8 @@ impl ClientEngine {
         let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
         let trace_epoch = Instant::now();
         let mut trace_tracker = LivePacketTraceTracker::default();
+        let mut trace_batch = PacketTraceBatch::default();
+        let mut trace_was_enabled = telemetry.packet_trace_enabled.load(Ordering::Relaxed);
         let mut last_audio_codec_mode: Option<CodecMode> = None;
         let mut last_played_codec_mode: Option<CodecMode> = None;
         let mut last_observed_ring_underruns: u32 = 0;
@@ -4689,7 +4900,10 @@ impl ClientEngine {
                         scan_shield_clean_windows = 0;
                     } else if !usb_link && prebuffer_ready {
                         let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        if closed == 0 && consecutive_empty_ticks == 0 {
+                        if now_fb >= cushion_hold_until
+                            && closed == 0
+                            && consecutive_empty_ticks == 0
+                        {
                             scan_shield_clean_windows = scan_shield_clean_windows.saturating_add(1);
                         } else {
                             scan_shield_clean_windows = 0;
@@ -4701,6 +4915,8 @@ impl ClientEngine {
                             &mut scan_shield_subframes,
                         ) {
                             scan_shield_clean_windows = 0;
+                            clean_recovery_trim_until =
+                                Some(now_fb + Duration::from_millis(400));
                         }
                         decay_expired_scan_shield(
                             bt_fb,
@@ -4738,6 +4954,7 @@ impl ClientEngine {
                     } else {
                         clean_recovery_windows = 0;
                     }
+                    trace_batch.flush(&packet_trace);
                     last_feedback = now_fb;
                     closed
                 } else {
@@ -4981,16 +5198,24 @@ impl ClientEngine {
                         last_packet_instant = Instant::now();
                         consecutive_send_route_errors = 0;
                         let base_seq = parsed.header.sequence;
-                        let arrival_ms_now = trace_epoch.elapsed().as_secs_f64() * 1000.0;
-                        let mut trace_guard = packet_trace.try_lock().ok();
-                        trace_tracker.record_packet(
-                            trace_guard.as_deref_mut(),
-                            base_seq,
-                            parsed.header.subframe_count,
-                            parsed.header.mode,
-                            arrival_ms_now,
-                        );
-                        drop(trace_guard);
+                        if telemetry.packet_trace_enabled.load(Ordering::Relaxed) {
+                            if !trace_was_enabled {
+                                trace_tracker.reset_sequence_epoch();
+                                trace_was_enabled = true;
+                            }
+                            let arrival_ms_now = trace_epoch.elapsed().as_secs_f64() * 1000.0;
+                            trace_tracker.record_packet_batched(
+                                &mut trace_batch,
+                                &packet_trace,
+                                base_seq,
+                                parsed.header.subframe_count,
+                                parsed.header.mode,
+                                arrival_ms_now,
+                            );
+                        } else if trace_was_enabled {
+                            trace_batch.flush(&packet_trace);
+                            trace_was_enabled = false;
+                        }
 
                         telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
                         telemetry
@@ -5064,6 +5289,7 @@ impl ClientEngine {
                             late_drop_tracker.reset();
                             last_played_codec_mode = None;
                             clock_anchor.reset();
+                            trace_batch.flush(&packet_trace);
                             trace_tracker.reset_sequence_epoch();
                             clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                             continue;
@@ -5202,6 +5428,7 @@ impl ClientEngine {
                                 resampler.reset_filter_state();
                             }
                             clock_anchor.reset();
+                            trace_batch.flush(&packet_trace);
                             trace_tracker.reset_sequence_epoch();
                             clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                         }
@@ -6727,6 +6954,7 @@ impl ClientEngine {
                 .prebuffer_ready
                 .store(prebuffer_ready, Ordering::Relaxed);
         }
+        trace_batch.flush(&packet_trace);
         telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = active_key {
             k.zeroize();
@@ -7729,6 +7957,100 @@ mod tests {
         // 0.5 * 32767 = 16383.5 rounds to 16384; truncation used to produce
         // 16383 and bias the zero crossing.
         assert_eq!(i16_samples[3], 16384);
+    }
+
+    #[test]
+    fn test_aaudio_i16_slice_conversion_clamping_nan_inf_and_mono() {
+        let src = [
+            1.5f32,
+            -1.5,
+            0.0,
+            0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+        ];
+        let mut stereo_out = [0i16; 8];
+        let mut rng = 0x1234_5678u32;
+        convert_f32_to_i16_tpdf_slice(&src, &mut stereo_out, &mut rng);
+        assert!(stereo_out[0] >= 32766, "positive clamp: {}", stereo_out[0]);
+        assert!(stereo_out[1] <= -32766, "negative clamp: {}", stereo_out[1]);
+        assert!(stereo_out[2].abs() <= 1, "zero dither: {}", stereo_out[2]);
+        assert!((stereo_out[3] - 16384).abs() <= 1, "0.5 scale: {}", stereo_out[3]);
+        assert_eq!(stereo_out[4], 0, "NaN must map safely to 0");
+        assert!(stereo_out[5] >= 32766, "+Inf must clamp to +FS: {}", stereo_out[5]);
+        assert!(stereo_out[6] <= -32766, "-Inf must clamp to -FS: {}", stereo_out[6]);
+        assert!((stereo_out[7] + 16384).abs() <= 1, "-0.5 scale: {}", stereo_out[7]);
+
+        let mono_src = [1.0f32, 0.0, -1.0, -1.0, f32::NAN, 0.5];
+        let mut mono_i16 = [0i16; 3];
+        let mut mono_f32 = [0.0f32; 3];
+        convert_stereo_f32_to_mono_i16_tpdf_slice(&mono_src, &mut mono_i16, &mut rng);
+        downmix_stereo_to_mono_f32(&mono_src, &mut mono_f32);
+        assert!((mono_i16[0] - 16384).abs() <= 1);
+        assert!(mono_i16[1] <= -32766);
+        assert_eq!(mono_i16[2], 0, "NaN stereo pair must downmix safely to 0");
+        assert!((mono_f32[0] - 0.5).abs() < 1e-6);
+        assert!((mono_f32[1] + 1.0).abs() < 1e-6);
+        assert!(mono_f32[2].is_nan());
+    }
+
+    #[test]
+    fn test_packet_trace_enabled_defaults_true_and_batches_flushes() {
+        let tel = ClientTelemetry::new();
+        assert!(tel.packet_trace_enabled());
+        assert!(ClientTelemetry::default().packet_trace_enabled());
+        tel.packet_trace_enabled.store(false, Ordering::Relaxed);
+        assert!(!tel.packet_trace_enabled());
+        tel.packet_trace_enabled.store(true, Ordering::Relaxed);
+        assert!(tel.packet_trace_enabled());
+
+        // Verify out-of-the-box batched recording: 31 packets stay local
+        // (zero mutex RMWs), 32nd flushes the batch, and explicit flush
+        // drains any trailing partial batch for export_csv().
+        let ring = Mutex::new(PacketTraceRing::with_capacity(64));
+        let mut tracker = LivePacketTraceTracker::default();
+        let mut batch = PacketTraceBatch::default();
+
+        for i in 0..31u16 {
+            tracker.record_packet_batched(
+                &mut batch,
+                &ring,
+                i * 2,
+                2,
+                CodecMode::OpusRld,
+                (i as f64) * 5.0,
+            );
+        }
+        assert_eq!(
+            ring.lock().unwrap().len(),
+            0,
+            "first 31 entries must remain in RX-local batch without locking ring"
+        );
+
+        tracker.record_packet_batched(&mut batch, &ring, 62, 2, CodecMode::OpusRld, 155.0);
+        assert_eq!(
+            ring.lock().unwrap().len(),
+            PACKET_TRACE_BATCH_SIZE,
+            "32nd entry must flush the full batch in a single lock"
+        );
+
+        for i in 32..35u16 {
+            tracker.record_packet_batched(
+                &mut batch,
+                &ring,
+                i * 2,
+                2,
+                CodecMode::OpusRld,
+                (i as f64) * 5.0,
+            );
+        }
+        assert_eq!(ring.lock().unwrap().len(), PACKET_TRACE_BATCH_SIZE);
+        batch.flush(&ring);
+        assert_eq!(ring.lock().unwrap().len(), 35);
+        let csv = ring.lock().unwrap().export_csv();
+        assert_eq!(csv.lines().count(), 36); // header + 35 rows
     }
 
     #[test]
@@ -11375,41 +11697,46 @@ pub mod android_aaudio {
                 }
             } else {
                 // Chunked zero-allocation conversion path for PCM_I16 or mono HALs.
+                // Dispatch format/channels once outside the chunk loop and iterate
+                // over disjoint slices so LLVM eliminates per-sample bounds checks.
                 const CHUNK_FRAMES: usize = 256;
                 let mut scratch = [0.0f32; CHUNK_FRAMES * 2];
                 let mut had_underrun = false;
-                let mut offset = 0usize;
-                while offset < frames {
-                    let step = (frames - offset).min(CHUNK_FRAMES);
-                    if !ctx
-                        .fifo
-                        .pop_exact_or_dither(&mut scratch[..step * 2], &mut rng)
-                    {
-                        had_underrun = true;
-                    }
-                    if format == AAUDIO_FORMAT_PCM_FLOAT && channels == 1 {
-                        let out_f32 =
-                            core::slice::from_raw_parts_mut(audio_data as *mut f32, frames);
-                        for i in 0..step {
-                            out_f32[offset + i] =
-                                0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
-                        }
-                    } else if format == AAUDIO_FORMAT_PCM_I16 && channels == 2 {
+                match (format, channels) {
+                    (AAUDIO_FORMAT_PCM_I16, 2) => {
                         let out_i16 =
                             core::slice::from_raw_parts_mut(audio_data as *mut i16, frames * 2);
-                        for i in 0..(step * 2) {
-                            out_i16[offset * 2 + i] =
-                                quantize_f32_to_i16_tpdf(scratch[i], &mut rng);
-                        }
-                    } else if format == AAUDIO_FORMAT_PCM_I16 && channels == 1 {
-                        let out_i16 =
-                            core::slice::from_raw_parts_mut(audio_data as *mut i16, frames);
-                        for i in 0..step {
-                            let mono = 0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
-                            out_i16[offset + i] = quantize_f32_to_i16_tpdf(mono, &mut rng);
+                        for dst in out_i16.chunks_mut(CHUNK_FRAMES * 2) {
+                            let src = &mut scratch[..dst.len()];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            convert_f32_to_i16_tpdf_slice(src, dst, &mut rng);
                         }
                     }
-                    offset += step;
+                    (AAUDIO_FORMAT_PCM_I16, 1) => {
+                        let out_i16 =
+                            core::slice::from_raw_parts_mut(audio_data as *mut i16, frames);
+                        for dst in out_i16.chunks_mut(CHUNK_FRAMES) {
+                            let src = &mut scratch[..dst.len() * 2];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            convert_stereo_f32_to_mono_i16_tpdf_slice(src, dst, &mut rng);
+                        }
+                    }
+                    (AAUDIO_FORMAT_PCM_FLOAT, 1) => {
+                        let out_f32 =
+                            core::slice::from_raw_parts_mut(audio_data as *mut f32, frames);
+                        for dst in out_f32.chunks_mut(CHUNK_FRAMES) {
+                            let src = &mut scratch[..dst.len() * 2];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            downmix_stereo_to_mono_f32(src, dst);
+                        }
+                    }
+                    _ => {}
                 }
                 if had_underrun {
                     ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);

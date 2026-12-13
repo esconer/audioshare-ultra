@@ -1448,8 +1448,6 @@ impl PhoneMicTransmitter {
 
                         let tx_work_start = Instant::now();
                         let base_seq = seq;
-                        let prev_hist = fec_hist;
-                        let prev_hist_len = fec_hist_len;
                         let mut cursor = 0usize;
                         let mut packet_is_silent = true;
                         // Collect the whole packet before choosing a codec. If
@@ -1635,18 +1633,6 @@ impl PhoneMicTransmitter {
                             } else {
                                 packet_codec
                             };
-
-                            if opus_primary {
-                                // A zero-lookahead ADPCM backup would jump the
-                                // waveform by one subframe, so suppress it.
-                                // The FEC slots instead carry the exact prior
-                                // Opus packets (see `f1` / `f2` below).
-                                fec_hist_len = 0;
-                            } else {
-                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
-                                    push_fec_history(&mut fec_hist, &mut fec_hist_len, frame);
-                                }
-                            }
                         }
                         // All `primary_bundle` writes are complete: borrow the
                         // tagged Opus subframes for the RED packer.
@@ -1684,19 +1670,31 @@ impl PhoneMicTransmitter {
                         // four subframes interleaved across the two fields:
                         // [N-1,N-3] / [N-2,N-4]. The first frame of each field
                         // keeps its legacy meaning for old clients.
-                        let (n1_len, n2_len) = if dtx {
+                        let (n1_len, n2_len) = if dtx || codec_mode == CodecMode::OpusRld {
                             (0, 0)
                         } else {
-                            let pair_fec =
-                                subframes_per_pkt == 4 && codec_mode != CodecMode::OpusRld;
+                            let pair_fec = subframes_per_pkt == 4;
                             pack_fec_history(
                                 pair_fec,
-                                &prev_hist,
-                                prev_hist_len,
+                                &fec_hist,
+                                fec_hist_len,
                                 &mut fec_pair_1,
                                 &mut fec_pair_2,
                             )
                         };
+                        if !dtx {
+                            if codec_mode == CodecMode::OpusRld {
+                                // A zero-lookahead ADPCM backup would jump the
+                                // waveform by one subframe, so suppress it.
+                                // The FEC slots instead carry the exact prior
+                                // Opus packets (see `f1` / `f2` below).
+                                fec_hist_len = 0;
+                            } else {
+                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
+                                    push_fec_history(&mut fec_hist, &mut fec_hist_len, frame);
+                                }
+                            }
+                        }
                         // Opus RLD piggybacks the exact prior packets in the
                         // FEC slots; a zero-lookahead ADPCM backup would jump
                         // the waveform by one subframe. Non-Opus mode keeps
