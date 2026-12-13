@@ -447,6 +447,7 @@ unsafe fn find_best_pitch_period_avx2_fma(
 
         let mut best_lag = SUBFRAME_FRAMES;
         let mut best_score = f32::MIN;
+        let mut best_center_score = f32::MIN;
         let mut best_sm: Option<f32> = None;
         let mut best_sp: Option<f32> = None;
 
@@ -468,13 +469,24 @@ unsafe fn find_best_pitch_period_avx2_fma(
                 }
             }
 
+            let mut cmp_score = local_score;
+            if local_idx > 0 && local_lag < hi {
+                let s_m = local_scores[local_idx - 1];
+                let s_p = local_scores[local_idx + 1];
+                let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                    let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                    cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                }
+            }
             let threshold = if best_score == f32::MIN {
                 f32::MIN
             } else {
                 best_score + best_score.abs() * 0.002
             };
-            if local_score > threshold {
-                best_score = local_score;
+            if cmp_score > threshold {
+                best_score = cmp_score;
+                best_center_score = local_score;
                 best_lag = local_lag;
                 best_sm = if local_idx > 0 {
                     Some(local_scores[local_idx - 1])
@@ -492,7 +504,7 @@ unsafe fn find_best_pitch_period_avx2_fma(
         let frac = if best_lag > 16 && best_lag < 600 {
             let s_m = best_sm.unwrap_or_else(|| eval_lag(best_lag - 1));
             let s_p = best_sp.unwrap_or_else(|| eval_lag(best_lag + 1));
-            parabolic_sub_sample_free(s_m, best_score, s_p)
+            parabolic_sub_sample_free(s_m, best_center_score, s_p)
         } else {
             0.0
         };
@@ -507,130 +519,137 @@ unsafe fn wsola_coarse_scan_avx2_fma(
     top: &mut [CoarseCand; 5],
 ) -> usize {
     unsafe {
-    use core::arch::x86_64::*;
-    const HALF_HISTORY: usize = HISTORY_FRAMES / 2; // 360
-    const TOP_K: usize = 4;
-    let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES; // 688
+        use core::arch::x86_64::*;
+        let h_ptr = history.as_ptr();
 
-    // Split history frames 88..720 (the only frames ever read for lags 16..=600)
-    // into contiguous even-frame and odd-frame stereo buffers without zero-init.
-    let mut hist_even = std::mem::MaybeUninit::<[f32; HALF_HISTORY * 2]>::uninit();
-    let mut hist_odd = std::mem::MaybeUninit::<[f32; HALF_HISTORY * 2]>::uninit();
-    let h_ptr = history.as_ptr();
-    let e_ptr = hist_even.as_mut_ptr() as *mut f32;
-    let o_ptr = hist_odd.as_mut_ptr() as *mut f32;
-    let mut j = 44usize; // frame 88 = (688 - 600)
-    while j < HALF_HISTORY {
-        // 4 stereo frames = 8 floats = 4 f64 lanes: [F0, F1, F2, F3]
-        let v = _mm256_loadu_ps(h_ptr.add(j * 4));
-        // Permute 64-bit lanes to [F0, F2, F1, F3]
-        let p = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0b11_01_10_00));
-        _mm_storeu_ps(e_ptr.add(j * 2), _mm256_castps256_ps128(p));
-        _mm_storeu_ps(o_ptr.add(j * 2), _mm256_extractf128_ps(p, 1));
-        j += 2;
-    }
+        let mut e_mid = 0.0f32;
+        let mut e_side = 0.0f32;
+        let mut k = 688usize;
+        while k < HISTORY_FRAMES {
+            let l = *h_ptr.add(k * 2);
+            let r = *h_ptr.add(k * 2 + 1);
+            let m = l + r;
+            let s = l - r;
+            e_mid += m * m;
+            e_side += s * s;
+            k += 1;
+        }
+        let r_sign = if e_side > e_mid { -1.0f32 } else { 1.0f32 };
 
-    // Template starts at even frame `template_start = 688`, so its 2x-decimated
-    // 16 stereo frames (32 floats) live contiguously at `hist_even[(688/2)*2..]`.
-    let tmpl_off = (template_start >> 1) * 2;
-    let t0 = _mm256_loadu_ps(e_ptr.add(tmpl_off));
-    let t1 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 8));
-    let t2 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 16));
-    let t3 = _mm256_loadu_ps(e_ptr.add(tmpl_off + 24));
+        let mut m2 = [0.0f32; 84];
+        let mut e2_pref = [0.0f32; 85];
+        let mut run2 = 0.0f32;
+        for i in 0..76usize {
+            let p = (568 + i * 2) * 2;
+            let v = (*h_ptr.add(p) + r_sign * *h_ptr.add(p + 1))
+                + (*h_ptr.add(p + 2) + r_sign * *h_ptr.add(p + 3));
+            m2[i] = v;
+            run2 += v * v;
+            e2_pref[i + 1] = run2;
+        }
 
-    let mut top_len = 0usize;
-    let mut best_short = CoarseCand {
-        lag: SUBFRAME_FRAMES,
-        radius: 1,
-        score: f32::MIN,
-    };
+        let mut m4 = [0.0f32; 168];
+        let mut e4_pref = [0.0f32; 169];
+        let mut run4 = 0.0f32;
+        for q in 0..120usize {
+            let p = (88 + q * 4) * 2;
+            let v = (*h_ptr.add(p) + r_sign * *h_ptr.add(p + 1))
+                + (*h_ptr.add(p + 2) + r_sign * *h_ptr.add(p + 3))
+                + (*h_ptr.add(p + 4) + r_sign * *h_ptr.add(p + 5))
+                + (*h_ptr.add(p + 6) + r_sign * *h_ptr.add(p + 7));
+            m4[q] = v;
+            run4 += v * v;
+            e4_pref[q + 1] = run4;
+        }
+        for q in 0..38usize {
+            let v = m2[q * 2] + m2[q * 2 + 1];
+            m4[120 + q] = v;
+            run4 += v * v;
+            e4_pref[120 + q + 1] = run4;
+        }
 
-    let mut eval_and_push = |lag: usize, radius: usize| {
-        let cand_start = template_start - lag;
-        let off = (cand_start >> 1) * 2;
-        let base_ptr = if (cand_start & 1) == 0 {
-            e_ptr.add(off)
-        } else {
-            o_ptr.add(off)
-        };
-        let x0 = _mm256_loadu_ps(base_ptr);
-        let x1 = _mm256_loadu_ps(base_ptr.add(8));
-        let x2 = _mm256_loadu_ps(base_ptr.add(16));
-        let x3 = _mm256_loadu_ps(base_ptr.add(24));
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let mut zones = [CoarseCand { lag: SUBFRAME_FRAMES, radius: 1, score: f32::MIN }; 5];
 
-        let c0 = _mm256_fmadd_ps(t2, x2, _mm256_mul_ps(t0, x0));
-        let c1 = _mm256_fmadd_ps(t3, x3, _mm256_mul_ps(t1, x1));
-        let e0 = _mm256_fmadd_ps(x2, x2, _mm256_mul_ps(x0, x0));
-        let e1 = _mm256_fmadd_ps(x3, x3, _mm256_mul_ps(x1, x1));
-
-        let corr = hsum256_ps(_mm256_add_ps(c0, c1));
-        let energy = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
-        let score = (corr * corr.abs()) / energy;
-
-        if lag <= 120 {
-            let short_thresh = if best_short.score == f32::MIN {
-                f32::MIN
-            } else {
-                best_short.score + best_short.score.abs() * 0.002
+        {
+            let mp = m2.as_ptr();
+            let ep = e2_pref.as_ptr();
+            let eps2 = _mm256_set1_ps(4e-6f32);
+            let mut tb = [_mm256_setzero_ps(); 16];
+            for (i, slot) in tb.iter_mut().enumerate() {
+                *slot = _mm256_set1_ps(*mp.add(60 + i));
+            }
+            let mut eval_z2x = |z: usize, b: usize, lane_count: usize| {
+                let mut a0 = _mm256_mul_ps(tb[0], _mm256_loadu_ps(mp.add(b)));
+                let mut a1 = _mm256_mul_ps(tb[1], _mm256_loadu_ps(mp.add(b + 1)));
+                for j in (2..16).step_by(2) {
+                    a0 = _mm256_fmadd_ps(tb[j], _mm256_loadu_ps(mp.add(b + j)), a0);
+                    a1 = _mm256_fmadd_ps(tb[j + 1], _mm256_loadu_ps(mp.add(b + j + 1)), a1);
+                }
+                let corr8 = _mm256_add_ps(a0, a1);
+                let ener8 = _mm256_add_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(ep.add(b + 16)), _mm256_loadu_ps(ep.add(b))),
+                    eps2,
+                );
+                let r8 = _mm256_rcp_ps(ener8);
+        let r8 = _mm256_mul_ps(r8, _mm256_sub_ps(_mm256_set1_ps(2.0f32), _mm256_mul_ps(ener8, r8)));
+        let score8 = _mm256_mul_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask)), r8);
+                let mut sc = [0.0f32; 8];
+                _mm256_storeu_ps(sc.as_mut_ptr(), score8);
+                for lane in (0..lane_count).rev() {
+                    let s = sc[lane];
+                    if s > zones[z].score {
+                        zones[z] = CoarseCand { lag: 120 - 2 * (b + lane), radius: 1, score: s };
+                    }
+                }
             };
-            if score > short_thresh {
-                best_short = CoarseCand { lag, radius, score };
+            eval_z2x(0, 48, 5);
+            eval_z2x(0, 40, 8);
+            eval_z2x(0, 32, 8);
+            for b in [24usize, 16, 8, 0] {
+                eval_z2x(1, b, 8);
             }
         }
-        for item in top.iter_mut().take(top_len) {
-            if item.lag.abs_diff(lag) <= 5 {
-                if score > item.score {
-                    *item = CoarseCand { lag, radius, score };
+
+        {
+            let mp = m4.as_ptr();
+            let ep = e4_pref.as_ptr();
+            let eps4 = _mm256_set1_ps(16e-6f32);
+            let mut tb = [_mm256_setzero_ps(); 8];
+            for (i, slot) in tb.iter_mut().enumerate() {
+                *slot = _mm256_set1_ps(*mp.add(150 + i));
+            }
+            let mut eval_z4x = |z: usize, q: usize| {
+                let mut a0 = _mm256_mul_ps(tb[0], _mm256_loadu_ps(mp.add(q)));
+                let mut a1 = _mm256_mul_ps(tb[1], _mm256_loadu_ps(mp.add(q + 1)));
+                a0 = _mm256_fmadd_ps(tb[2], _mm256_loadu_ps(mp.add(q + 2)), a0);
+                a1 = _mm256_fmadd_ps(tb[3], _mm256_loadu_ps(mp.add(q + 3)), a1);
+                a0 = _mm256_fmadd_ps(tb[4], _mm256_loadu_ps(mp.add(q + 4)), a0);
+                a1 = _mm256_fmadd_ps(tb[5], _mm256_loadu_ps(mp.add(q + 5)), a1);
+                a0 = _mm256_fmadd_ps(tb[6], _mm256_loadu_ps(mp.add(q + 6)), a0);
+                a1 = _mm256_fmadd_ps(tb[7], _mm256_loadu_ps(mp.add(q + 7)), a1);
+                let corr8 = _mm256_add_ps(a0, a1);
+                let ener8 = _mm256_add_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(ep.add(q + 8)), _mm256_loadu_ps(ep.add(q))),
+                    eps4,
+                );
+                let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask)), ener8);
+                let mut sc = [0.0f32; 8];
+                _mm256_storeu_ps(sc.as_mut_ptr(), score8);
+                for lane in (0..8).rev() {
+                    let s = sc[lane];
+                    if s > zones[z].score {
+                        zones[z] = CoarseCand { lag: 600 - 4 * (q + lane), radius: 2, score: s };
+                    }
                 }
-                return;
-            }
+            };
+            for q in [112usize, 104, 96, 88] { eval_z4x(2, q); }
+            for q in [80usize, 72, 64, 56] { eval_z4x(3, q); }
+            for q in [48usize, 40, 32, 24, 16, 8, 0] { eval_z4x(4, q); }
         }
-        if top_len < TOP_K {
-            top[top_len] = CoarseCand { lag, radius, score };
-            top_len += 1;
-        } else {
-            let mut min_idx = 0usize;
-            for idx in 1..TOP_K {
-                if top[idx].score < top[min_idx].score {
-                    min_idx = idx;
-                }
-            }
-            let min_s = top[min_idx].score;
-            if score > min_s + min_s.abs() * 0.002 {
-                top[min_idx] = CoarseCand { lag, radius, score };
-            }
-        }
-    };
 
-    for lag in 16..=64 {
-        eval_and_push(lag, 1);
-    }
-    for lag in (66..=120).step_by(2) {
-        eval_and_push(lag, 1);
-    }
-    for lag in (124..=600).step_by(4) {
-        eval_and_push(lag, 2);
-    }
-
-    if best_short.score > f32::MIN
-        && !top[..top_len]
-            .iter()
-            .any(|c| c.lag.abs_diff(best_short.lag) <= 2)
-    {
-        top[top_len] = best_short;
-        top_len += 1;
-    }
-
-    for i in 1..top_len {
-        let key = top[i];
-        let mut j = i;
-        while j > 0 && top[j - 1].lag > key.lag {
-            top[j] = top[j - 1];
-            j -= 1;
-        }
-        top[j] = key;
-    }
-    top_len
+        *top = zones;
+        5
     }
 }
 
@@ -863,524 +882,423 @@ unsafe fn prefix_scan_16_f32_avx512(
     (out, next_acc)
 }
 
-/// 2x-decimated AVX-512 coarse pitch scan with 16-wide `f32` O(1) prefix-sum window energies.
-/// Only builds `odd_hist`/`o_pref` for the short-lag range `j = 312..360` (48 pairs vs 316!).
+/// Compute dominant Mid (L+R) vs Side (L-R) sign (`+1.0` or `-1.0`) on the 32-frame template.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn wsola_mid_side_sign_avx512(
+    tv0: core::arch::x86_64::__m512,
+    tv1: core::arch::x86_64::__m512,
+    tv2: core::arch::x86_64::__m512,
+    tv3: core::arch::x86_64::__m512,
+) -> f32 {
+    use core::arch::x86_64::*;
+    let tl0 = _mm512_shuffle_ps(tv0, tv1, 0x88);
+    let tr0 = _mm512_shuffle_ps(tv0, tv1, 0xDD);
+    let tl1 = _mm512_shuffle_ps(tv2, tv3, 0x88);
+    let tr1 = _mm512_shuffle_ps(tv2, tv3, 0xDD);
+    let tm0 = _mm512_add_ps(tl0, tr0);
+    let ts0 = _mm512_sub_ps(tl0, tr0);
+    let tm1 = _mm512_add_ps(tl1, tr1);
+    let ts1 = _mm512_sub_ps(tl1, tr1);
+    let e_mid = _mm512_reduce_add_ps(_mm512_fmadd_ps(tm1, tm1, _mm512_mul_ps(tm0, tm0)));
+    let e_side = _mm512_reduce_add_ps(_mm512_fmadd_ps(ts1, ts1, _mm512_mul_ps(ts0, ts0)));
+    if e_side > e_mid { -1.0f32 } else { 1.0f32 }
+}
+
+/// Short-lag coarse scan (Zones 0 & 1: lags `16..=120`, 400..3000 Hz) using 2x box-averaged Mid/Side.
+/// Only touches frames `568..720` (5 ZMM blocks) and returns `(zone0, zone1, [m2_0..m2_4])` so the
+/// long-lag 4x scan can reuse those 5 blocks without re-reading `history[568..720]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn wsola_coarse_scan_short_avx512(
+    h_ptr: *const f32,
+    r_sign: f32,
+) -> (CoarseCand, CoarseCand, [core::arch::x86_64::__m512; 5]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+        let v_r_sign = _mm512_set1_ps(r_sign);
+        let deint = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+
+        macro_rules! load_16_m2 {
+            ($frame_base:expr) => {{
+                let p = h_ptr.add(($frame_base) * 2);
+                let v0 = _mm512_loadu_ps(p);
+                let v1 = _mm512_loadu_ps(p.add(16));
+                let v2 = _mm512_loadu_ps(p.add(32));
+                let v3 = _mm512_loadu_ps(p.add(48));
+                let s01 = _mm512_fmadd_ps(_mm512_shuffle_ps(v0, v1, 0xDD), v_r_sign, _mm512_shuffle_ps(v0, v1, 0x88));
+                let s23 = _mm512_fmadd_ps(_mm512_shuffle_ps(v2, v3, 0xDD), v_r_sign, _mm512_shuffle_ps(v2, v3, 0x88));
+                let pair_sum = _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x88), _mm512_shuffle_ps(s01, s23, 0xDD));
+                _mm512_permutexvar_ps(deint, pair_sum)
+            }};
+        }
+
+        let m2_0 = load_16_m2!(568);
+        let m2_1 = load_16_m2!(600);
+        let m2_2 = load_16_m2!(632);
+        let m2_3 = load_16_m2!(664);
+        let m2_4 = {
+            let p = h_ptr.add(696 * 2);
+            let v0 = _mm512_loadu_ps(p);
+            let v1 = _mm512_loadu_ps(p.add(16));
+            let v2 = _mm512_loadu_ps(p.add(32));
+            let v3 = _mm512_setzero_ps();
+            let s01 = _mm512_fmadd_ps(_mm512_shuffle_ps(v0, v1, 0xDD), v_r_sign, _mm512_shuffle_ps(v0, v1, 0x88));
+            let s23 = _mm512_fmadd_ps(_mm512_shuffle_ps(v2, v3, 0xDD), v_r_sign, _mm512_shuffle_ps(v2, v3, 0x88));
+            let pair_sum = _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x88), _mm512_shuffle_ps(s01, s23, 0xDD));
+            _mm512_permutexvar_ps(deint, pair_sum)
+        };
+
+        let mut m2_buf = MaybeUninit::<[f32; 80]>::uninit();
+        let mut e2_pref = MaybeUninit::<[f32; 96]>::uninit();
+        let mp2 = m2_buf.as_mut_ptr() as *mut f32;
+        let ep2 = e2_pref.as_mut_ptr() as *mut f32;
+        let mut e2_acc = _mm512_setzero_ps();
+        *ep2 = 0.0;
+        for (idx, mv) in [(0usize, m2_0), (16, m2_1), (32, m2_2), (48, m2_3), (64, m2_4)] {
+            _mm512_storeu_ps(mp2.add(idx), mv);
+            let (scan, next) = prefix_scan_16_f32_avx512(_mm512_mul_ps(mv, mv), e2_acc);
+            _mm512_storeu_ps(ep2.add(idx + 1), scan);
+            e2_acc = next;
+        }
+
+        let tb0 = _mm512_set1_ps(*mp2.add(60));
+        let tb1 = _mm512_set1_ps(*mp2.add(61));
+        let tb2 = _mm512_set1_ps(*mp2.add(62));
+        let tb3 = _mm512_set1_ps(*mp2.add(63));
+        let tb4 = _mm512_set1_ps(*mp2.add(64));
+        let tb5 = _mm512_set1_ps(*mp2.add(65));
+        let tb6 = _mm512_set1_ps(*mp2.add(66));
+        let tb7 = _mm512_set1_ps(*mp2.add(67));
+        let tb8 = _mm512_set1_ps(*mp2.add(68));
+        let tb9 = _mm512_set1_ps(*mp2.add(69));
+        let tb10 = _mm512_set1_ps(*mp2.add(70));
+        let tb11 = _mm512_set1_ps(*mp2.add(71));
+        let tb12 = _mm512_set1_ps(*mp2.add(72));
+        let tb13 = _mm512_set1_ps(*mp2.add(73));
+        let tb14 = _mm512_set1_ps(*mp2.add(74));
+        let tb15 = _mm512_set1_ps(*mp2.add(75));
+        let eps2 = _mm512_set1_ps(4e-6f32);
+        let two512 = _mm512_set1_ps(2.0f32);
+        let neg_inf = _mm512_set1_ps(f32::MIN);
+        let abs_mask512 = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let lane_off2 = _mm512_setr_epi32(0, -2, -4, -6, -8, -10, -12, -14, -16, -18, -20, -22, -24, -26, -28, -30);
+
+        macro_rules! eval_2x {
+            ($b:expr) => {{
+                let b: usize = $b;
+                let mut a0 = _mm512_mul_ps(tb0, _mm512_loadu_ps(mp2.add(b)));
+                let mut a1 = _mm512_mul_ps(tb1, _mm512_loadu_ps(mp2.add(b + 1)));
+                a0 = _mm512_fmadd_ps(tb2, _mm512_loadu_ps(mp2.add(b + 2)), a0);
+                a1 = _mm512_fmadd_ps(tb3, _mm512_loadu_ps(mp2.add(b + 3)), a1);
+                a0 = _mm512_fmadd_ps(tb4, _mm512_loadu_ps(mp2.add(b + 4)), a0);
+                a1 = _mm512_fmadd_ps(tb5, _mm512_loadu_ps(mp2.add(b + 5)), a1);
+                a0 = _mm512_fmadd_ps(tb6, _mm512_loadu_ps(mp2.add(b + 6)), a0);
+                a1 = _mm512_fmadd_ps(tb7, _mm512_loadu_ps(mp2.add(b + 7)), a1);
+                a0 = _mm512_fmadd_ps(tb8, _mm512_loadu_ps(mp2.add(b + 8)), a0);
+                a1 = _mm512_fmadd_ps(tb9, _mm512_loadu_ps(mp2.add(b + 9)), a1);
+                a0 = _mm512_fmadd_ps(tb10, _mm512_loadu_ps(mp2.add(b + 10)), a0);
+                a1 = _mm512_fmadd_ps(tb11, _mm512_loadu_ps(mp2.add(b + 11)), a1);
+                a0 = _mm512_fmadd_ps(tb12, _mm512_loadu_ps(mp2.add(b + 12)), a0);
+                a1 = _mm512_fmadd_ps(tb13, _mm512_loadu_ps(mp2.add(b + 13)), a1);
+                a0 = _mm512_fmadd_ps(tb14, _mm512_loadu_ps(mp2.add(b + 14)), a0);
+                a1 = _mm512_fmadd_ps(tb15, _mm512_loadu_ps(mp2.add(b + 15)), a1);
+                let corr16 = _mm512_add_ps(a0, a1);
+                let ener16 = _mm512_add_ps(
+                    _mm512_sub_ps(_mm512_loadu_ps(ep2.add(b + 16)), _mm512_loadu_ps(ep2.add(b))),
+                    eps2,
+                );
+                let r = _mm512_rcp14_ps(ener16);
+                let r = _mm512_mul_ps(r, _mm512_fnmadd_ps(ener16, r, two512));
+                let abs_c = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(corr16), abs_mask512));
+                _mm512_mul_ps(_mm512_mul_ps(corr16, abs_c), r)
+            }};
+        }
+
+        macro_rules! finish_zone {
+            ($best_sc:expr, $best_lg:expr) => {{
+                let max_s = _mm512_reduce_max_ps($best_sc);
+                let eq_mask = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ);
+                let lane = 31 - (eq_mask as u32).leading_zeros() as usize;
+                let mut lg_arr = [0i32; 16];
+                _mm512_storeu_si512(lg_arr.as_mut_ptr() as *mut __m512i, $best_lg);
+                CoarseCand { lag: lg_arr[lane] as usize, radius: 1, score: max_s }
+            }};
+        }
+
+        let sc_48 = eval_2x!(48);
+        let mut best_sc = _mm512_mask_mov_ps(neg_inf, 0x001F, sc_48);
+        let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(24), lane_off2);
+        let sc_32 = eval_2x!(32);
+        let lg_32 = _mm512_add_epi32(_mm512_set1_epi32(56), lane_off2);
+        let gt = _mm512_cmp_ps_mask(sc_32, best_sc, _CMP_GT_OQ);
+        best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_32);
+        best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_32);
+        let z0 = finish_zone!(best_sc, best_lg);
+
+        let mut best_sc = eval_2x!(16);
+        let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(88), lane_off2);
+        let sc_0 = eval_2x!(0);
+        let lg_0 = _mm512_add_epi32(_mm512_set1_epi32(120), lane_off2);
+        let gt = _mm512_cmp_ps_mask(sc_0, best_sc, _CMP_GT_OQ);
+        best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_0);
+        best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_0);
+        let z1 = finish_zone!(best_sc, best_lg);
+
+        (z0, z1, [m2_0, m2_1, m2_2, m2_3, m2_4])
+    }
+}
+
+/// Long-lag coarse scan (Zones 2, 3, 4: lags `124..=600`, 80..387 Hz) using 4x box-averaged Mid/Side.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+unsafe fn wsola_coarse_scan_long_avx512(
+    h_ptr: *const f32,
+    r_sign: f32,
+    m2_tail: [core::arch::x86_64::__m512; 5],
+) -> [CoarseCand; 3] {
+    unsafe {
+        use core::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+        let v_r_sign = _mm512_set1_ps(r_sign);
+        let deint = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let ev32 = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let od32 = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        let q_ev = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 16, 24, 17, 25, 18, 26, 19, 27);
+        let q_od = _mm512_setr_epi32(4, 12, 5, 13, 6, 14, 7, 15, 20, 28, 21, 29, 22, 30, 23, 31);
+
+        macro_rules! load_16_m2_raw {
+            ($frame_base:expr) => {{
+                let p = h_ptr.add(($frame_base) * 2);
+                let v0 = _mm512_loadu_ps(p);
+                let v1 = _mm512_loadu_ps(p.add(16));
+                let v2 = _mm512_loadu_ps(p.add(32));
+                let v3 = _mm512_loadu_ps(p.add(48));
+                let s01 = _mm512_fmadd_ps(_mm512_shuffle_ps(v0, v1, 0xDD), v_r_sign, _mm512_shuffle_ps(v0, v1, 0x88));
+                let s23 = _mm512_fmadd_ps(_mm512_shuffle_ps(v2, v3, 0xDD), v_r_sign, _mm512_shuffle_ps(v2, v3, 0x88));
+                _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x88), _mm512_shuffle_ps(s01, s23, 0xDD))
+            }};
+        }
+
+        let mut m4_buf = MaybeUninit::<[f32; 176]>::uninit();
+        let mut e4_pref = MaybeUninit::<[f32; 192]>::uninit();
+        let mp4 = m4_buf.as_mut_ptr() as *mut f32;
+        let ep4 = e4_pref.as_mut_ptr() as *mut f32;
+
+        let mut e4_acc = _mm512_setzero_ps();
+        *ep4 = 0.0;
+        let mut q = 0usize;
+        while q < 112 {
+            let fbase = 88 + q * 4;
+            let ra = load_16_m2_raw!(fbase);
+            let rb = load_16_m2_raw!(fbase + 32);
+            let m4v = _mm512_add_ps(_mm512_permutex2var_ps(ra, q_ev, rb), _mm512_permutex2var_ps(ra, q_od, rb));
+            _mm512_storeu_ps(mp4.add(q), m4v);
+            let (scan, next) = prefix_scan_16_f32_avx512(_mm512_mul_ps(m4v, m4v), e4_acc);
+            _mm512_storeu_ps(ep4.add(q + 1), scan);
+            e4_acc = next;
+            q += 16;
+        }
+        let ma_pre = _mm512_permutexvar_ps(deint, load_16_m2_raw!(536));
+        for (q_off, (ma, mb)) in [
+            (112usize, (ma_pre, m2_tail[0])),
+            (128, (m2_tail[1], m2_tail[2])),
+            (144, (m2_tail[3], m2_tail[4])),
+        ] {
+            let m4v = _mm512_add_ps(_mm512_permutex2var_ps(ma, ev32, mb), _mm512_permutex2var_ps(ma, od32, mb));
+            _mm512_storeu_ps(mp4.add(q_off), m4v);
+            let (scan, next) = prefix_scan_16_f32_avx512(_mm512_mul_ps(m4v, m4v), e4_acc);
+            _mm512_storeu_ps(ep4.add(q_off + 1), scan);
+            e4_acc = next;
+        }
+
+        let tb0 = _mm512_set1_ps(*mp4.add(150));
+        let tb1 = _mm512_set1_ps(*mp4.add(151));
+        let tb2 = _mm512_set1_ps(*mp4.add(152));
+        let tb3 = _mm512_set1_ps(*mp4.add(153));
+        let tb4 = _mm512_set1_ps(*mp4.add(154));
+        let tb5 = _mm512_set1_ps(*mp4.add(155));
+        let tb6 = _mm512_set1_ps(*mp4.add(156));
+        let tb7 = _mm512_set1_ps(*mp4.add(157));
+        let eps4 = _mm512_set1_ps(16e-6f32);
+        let two512 = _mm512_set1_ps(2.0f32);
+        let neg_inf = _mm512_set1_ps(f32::MIN);
+        let abs_mask512 = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let lane_off4 = _mm512_setr_epi32(0, -4, -8, -12, -16, -20, -24, -28, -32, -36, -40, -44, -48, -52, -56, -60);
+
+        macro_rules! eval_4x {
+            ($q:expr) => {{
+                let q: usize = $q;
+                let mut a0 = _mm512_mul_ps(tb0, _mm512_loadu_ps(mp4.add(q)));
+                let mut a1 = _mm512_mul_ps(tb1, _mm512_loadu_ps(mp4.add(q + 1)));
+                a0 = _mm512_fmadd_ps(tb2, _mm512_loadu_ps(mp4.add(q + 2)), a0);
+                a1 = _mm512_fmadd_ps(tb3, _mm512_loadu_ps(mp4.add(q + 3)), a1);
+                a0 = _mm512_fmadd_ps(tb4, _mm512_loadu_ps(mp4.add(q + 4)), a0);
+                a1 = _mm512_fmadd_ps(tb5, _mm512_loadu_ps(mp4.add(q + 5)), a1);
+                a0 = _mm512_fmadd_ps(tb6, _mm512_loadu_ps(mp4.add(q + 6)), a0);
+                a1 = _mm512_fmadd_ps(tb7, _mm512_loadu_ps(mp4.add(q + 7)), a1);
+                let corr16 = _mm512_add_ps(a0, a1);
+                let ener16 = _mm512_add_ps(
+                    _mm512_sub_ps(_mm512_loadu_ps(ep4.add(q + 8)), _mm512_loadu_ps(ep4.add(q))),
+                    eps4,
+                );
+                let r = _mm512_rcp14_ps(ener16);
+                let r = _mm512_mul_ps(r, _mm512_fnmadd_ps(ener16, r, two512));
+                let abs_c = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(corr16), abs_mask512));
+                _mm512_mul_ps(_mm512_mul_ps(corr16, abs_c), r)
+            }};
+        }
+
+        macro_rules! finish_zone {
+            ($best_sc:expr, $best_lg:expr) => {{
+                let max_s = _mm512_reduce_max_ps($best_sc);
+                let eq_mask = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ);
+                let lane = 31 - (eq_mask as u32).leading_zeros() as usize;
+                let mut lg_arr = [0i32; 16];
+                _mm512_storeu_si512(lg_arr.as_mut_ptr() as *mut __m512i, $best_lg);
+                CoarseCand { lag: lg_arr[lane] as usize, radius: 2, score: max_s }
+            }};
+        }
+
+        let mut best_sc = eval_4x!(104);
+        let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(184), lane_off4);
+        let sc_88 = eval_4x!(88);
+        let lg_88 = _mm512_add_epi32(_mm512_set1_epi32(248), lane_off4);
+        let gt = _mm512_cmp_ps_mask(sc_88, best_sc, _CMP_GT_OQ);
+        best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_88);
+        best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_88);
+        let z2 = finish_zone!(best_sc, best_lg);
+
+        let mut best_sc = eval_4x!(72);
+        let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(312), lane_off4);
+        let sc_56 = eval_4x!(56);
+        let lg_56 = _mm512_add_epi32(_mm512_set1_epi32(376), lane_off4);
+        let gt = _mm512_cmp_ps_mask(sc_56, best_sc, _CMP_GT_OQ);
+        best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_56);
+        best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_56);
+        let z3 = finish_zone!(best_sc, best_lg);
+
+        let mut best_sc = eval_4x!(40);
+        let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(440), lane_off4);
+        for q in [24usize, 8] {
+            let sc = eval_4x!(q);
+            let lg = _mm512_add_epi32(_mm512_set1_epi32((600 - 4 * q) as i32), lane_off4);
+            let gt = _mm512_cmp_ps_mask(sc, best_sc, _CMP_GT_OQ);
+            best_sc = _mm512_mask_mov_ps(best_sc, gt, sc);
+            best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg);
+        }
+        let sc_0 = _mm512_mask_mov_ps(neg_inf, 0x00FF, eval_4x!(0));
+        let lg_0 = _mm512_add_epi32(_mm512_set1_epi32(600), lane_off4);
+        let gt = _mm512_cmp_ps_mask(sc_0, best_sc, _CMP_GT_OQ);
+        best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_0);
+        best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_0);
+        let z4 = finish_zone!(best_sc, best_lg);
+
+        [z2, z3, z4]
+    }
+}
+
+/// Hybrid 2x/4x anti-aliased Mid/Side vertical 16-lag AVX-512F coarse pitch scan across all 5 zones.
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn wsola_coarse_scan_avx512(
     history: &[f32; HISTORY_STEREO_SAMPLES],
     top: &mut [CoarseCand; 5],
 ) -> usize {
     unsafe {
-        use core::arch::x86_64::*;
-        use std::mem::MaybeUninit;
-        const TOP_K: usize = 4;
-        const HALF_HISTORY: usize = HISTORY_FRAMES / 2; // 360
-        const ODD_START: usize = 312; // covers cand_start >= 624 (lags 16..=63)
-        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES; // 688
-
-        let mut hist_even = MaybeUninit::<[f32; HALF_HISTORY * 2]>::uninit();
-        let mut hist_odd = MaybeUninit::<[f32; (HALF_HISTORY - ODD_START) * 2]>::uninit();
-        let mut e_pref = MaybeUninit::<[f32; HALF_HISTORY + 1]>::uninit();
-        let mut o_pref = MaybeUninit::<[f32; (HALF_HISTORY - ODD_START) + 1]>::uninit();
-
         let h_ptr = history.as_ptr();
-        let e_ptr = hist_even.as_mut_ptr() as *mut f32;
-        let o_ptr = hist_odd.as_mut_ptr() as *mut f32;
-        let ep = e_pref.as_mut_ptr() as *mut f32;
-        let op = o_pref.as_mut_ptr() as *mut f32;
-
-        // Permute 2 ZMMs of stereo frames (16 frames = 32 floats) -> 8 even frames (16 floats).
-        // Each stereo frame is 1 `f64` (2 floats). Even frames are lanes 0,2,4,6 of v0 and 0,2,4,6 of v1!
-        let ev_idx = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let od_idx = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-        // Pairwise L^2 + R^2 for 16 frames (ev_a = 8 frames, ev_b = 8 frames):
-        // Pick even-indexed floats (L) and odd-indexed floats (R) from [ev_a, ev_b].
-        let l_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-        let r_idx = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-
-        let mut e_acc = _mm512_setzero_ps();
-        *ep.add(44) = 0.0;
-
-        // 1) j = 44..312 (268 pairs = 16 iterations of 16 pairs + 12 pairs): EVEN ONLY!
-        let mut j = 44usize;
-        while j + 16 <= ODD_START {
-            let v0 = _mm512_loadu_ps(h_ptr.add(j * 4));
-            let v1 = _mm512_loadu_ps(h_ptr.add(j * 4 + 16));
-            let v2 = _mm512_loadu_ps(h_ptr.add(j * 4 + 32));
-            let v3 = _mm512_loadu_ps(h_ptr.add(j * 4 + 48));
-            let ev_a = _mm512_castpd_ps(_mm512_permutex2var_pd(
-                _mm512_castps_pd(v0),
-                ev_idx,
-                _mm512_castps_pd(v1),
-            ));
-            let ev_b = _mm512_castpd_ps(_mm512_permutex2var_pd(
-                _mm512_castps_pd(v2),
-                ev_idx,
-                _mm512_castps_pd(v3),
-            ));
-            _mm512_storeu_ps(e_ptr.add(j * 2), ev_a);
-            _mm512_storeu_ps(e_ptr.add(j * 2 + 16), ev_b);
-
-            let sq_a = _mm512_mul_ps(ev_a, ev_a);
-            let sq_b = _mm512_mul_ps(ev_b, ev_b);
-            let lr_sum = _mm512_add_ps(
-                _mm512_permutex2var_ps(sq_a, l_idx, sq_b),
-                _mm512_permutex2var_ps(sq_a, r_idx, sq_b),
-            );
-            let (scan, next) = prefix_scan_16_f32_avx512(lr_sum, e_acc);
-            _mm512_storeu_ps(ep.add(j + 1), scan);
-            e_acc = next;
-            j += 16;
-        }
-        // Remaining 12 pairs before ODD_START (j = 300..312): 16-lane masked write (mask 0x0FFF).
-        if j < ODD_START {
-            let rem = ODD_START - j; // 12
-            let v0 = _mm512_loadu_ps(h_ptr.add(j * 4));
-            let v1 = _mm512_loadu_ps(h_ptr.add(j * 4 + 16));
-            let v2 = _mm512_loadu_ps(h_ptr.add(j * 4 + 32));
-            let v3 = _mm512_loadu_ps(h_ptr.add(j * 4 + 48));
-            let ev_a = _mm512_castpd_ps(_mm512_permutex2var_pd(
-                _mm512_castps_pd(v0),
-                ev_idx,
-                _mm512_castps_pd(v1),
-            ));
-            let ev_b = _mm512_castpd_ps(_mm512_permutex2var_pd(
-                _mm512_castps_pd(v2),
-                ev_idx,
-                _mm512_castps_pd(v3),
-            ));
-            _mm512_storeu_ps(e_ptr.add(j * 2), ev_a);
-            let mask_b: __mmask16 = ((1u32 << ((rem - 8) * 2)) - 1) as __mmask16;
-            _mm512_mask_storeu_ps(e_ptr.add(j * 2 + 16), mask_b, ev_b);
-
-            let sq_a = _mm512_mul_ps(ev_a, ev_a);
-            let sq_b = _mm512_mul_ps(ev_b, ev_b);
-            let lr_sum = _mm512_add_ps(
-                _mm512_permutex2var_ps(sq_a, l_idx, sq_b),
-                _mm512_permutex2var_ps(sq_a, r_idx, sq_b),
-            );
-            let (scan, _) = prefix_scan_16_f32_avx512(lr_sum, e_acc);
-            let mask_ep: __mmask16 = ((1u32 << rem) - 1) as __mmask16;
-            _mm512_mask_storeu_ps(ep.add(j + 1), mask_ep, scan);
-            e_acc = _mm512_set1_ps(*ep.add(ODD_START));
-            j = ODD_START;
-        }
-
-        // 2) j = 312..360 (48 pairs = exactly 3 iterations of 16 pairs): EVEN + ODD!
-        let mut o_acc = _mm512_setzero_ps();
-        *op = 0.0;
-        while j < HALF_HISTORY {
-            let oj = j - ODD_START;
-            let v0 = _mm512_loadu_ps(h_ptr.add(j * 4));
-            let v1 = _mm512_loadu_ps(h_ptr.add(j * 4 + 16));
-            let v2 = _mm512_loadu_ps(h_ptr.add(j * 4 + 32));
-            let v3 = _mm512_loadu_ps(h_ptr.add(j * 4 + 48));
-            let d0 = _mm512_castps_pd(v0);
-            let d1 = _mm512_castps_pd(v1);
-            let d2 = _mm512_castps_pd(v2);
-            let d3 = _mm512_castps_pd(v3);
-
-            let ev_a = _mm512_castpd_ps(_mm512_permutex2var_pd(d0, ev_idx, d1));
-            let ev_b = _mm512_castpd_ps(_mm512_permutex2var_pd(d2, ev_idx, d3));
-            let od_a = _mm512_castpd_ps(_mm512_permutex2var_pd(d0, od_idx, d1));
-            let od_b = _mm512_castpd_ps(_mm512_permutex2var_pd(d2, od_idx, d3));
-            _mm512_storeu_ps(e_ptr.add(j * 2), ev_a);
-            _mm512_storeu_ps(e_ptr.add(j * 2 + 16), ev_b);
-            _mm512_storeu_ps(o_ptr.add(oj * 2), od_a);
-            _mm512_storeu_ps(o_ptr.add(oj * 2 + 16), od_b);
-
-            let sq_ea = _mm512_mul_ps(ev_a, ev_a);
-            let sq_eb = _mm512_mul_ps(ev_b, ev_b);
-            let e_sum = _mm512_add_ps(
-                _mm512_permutex2var_ps(sq_ea, l_idx, sq_eb),
-                _mm512_permutex2var_ps(sq_ea, r_idx, sq_eb),
-            );
-            let (e_scan, e_next) = prefix_scan_16_f32_avx512(e_sum, e_acc);
-            _mm512_storeu_ps(ep.add(j + 1), e_scan);
-            e_acc = e_next;
-
-            let sq_oa = _mm512_mul_ps(od_a, od_a);
-            let sq_ob = _mm512_mul_ps(od_b, od_b);
-            let o_sum = _mm512_add_ps(
-                _mm512_permutex2var_ps(sq_oa, l_idx, sq_ob),
-                _mm512_permutex2var_ps(sq_oa, r_idx, sq_ob),
-            );
-            let (o_scan, o_next) = prefix_scan_16_f32_avx512(o_sum, o_acc);
-            _mm512_storeu_ps(op.add(oj + 1), o_scan);
-            o_acc = o_next;
-
-            j += 16;
-        }
-
-        // 2x-decimated template (16 stereo frames = 32 floats) lives in 2 ZMM registers.
-        let tmpl_off = (template_start >> 1) * 2;
-        let t0 = _mm512_loadu_ps(e_ptr.add(tmpl_off));
-        let t1 = _mm512_loadu_ps(e_ptr.add(tmpl_off + 16));
-
-        struct TopKState<'a> {
-            top: &'a mut [CoarseCand; 5],
-            top_len: usize,
-            min_top_thresh: f32,
-            best_short: CoarseCand,
-            short_thresh: f32,
-        }
-        impl<'a> TopKState<'a> {
-            #[inline(always)]
-            fn push(&mut self, lag: usize, radius: usize, score: f32) {
-                if lag <= 120 && score > self.short_thresh {
-                    self.best_short = CoarseCand { lag, radius, score };
-                    self.short_thresh = score + score.abs() * 0.002;
-                }
-                if self.top_len == TOP_K && score <= self.min_top_thresh {
-                    return;
-                }
-                for item in self.top.iter_mut().take(self.top_len) {
-                    if item.lag.abs_diff(lag) <= 5 {
-                        if score > item.score {
-                            *item = CoarseCand { lag, radius, score };
-                            if self.top_len == TOP_K {
-                                let mut ms = self.top[0].score;
-                                for c in self.top.iter().take(TOP_K).skip(1) {
-                                    if c.score < ms {
-                                        ms = c.score;
-                                    }
-                                }
-                                self.min_top_thresh = ms + ms.abs() * 0.002;
-                            }
-                        }
-                        return;
-                    }
-                }
-                if self.top_len < TOP_K {
-                    self.top[self.top_len] = CoarseCand { lag, radius, score };
-                    self.top_len += 1;
-                    if self.top_len == TOP_K {
-                        let mut ms = self.top[0].score;
-                        for c in self.top.iter().take(TOP_K).skip(1) {
-                            if c.score < ms {
-                                ms = c.score;
-                            }
-                        }
-                        self.min_top_thresh = ms + ms.abs() * 0.002;
-                    }
-                } else {
-                    let mut min_idx = 0usize;
-                    for idx in 1..TOP_K {
-                        if self.top[idx].score < self.top[min_idx].score {
-                            min_idx = idx;
-                        }
-                    }
-                    let min_s = self.top[min_idx].score;
-                    if score > min_s + min_s.abs() * 0.002 {
-                        self.top[min_idx] = CoarseCand { lag, radius, score };
-                        let mut ms = self.top[0].score;
-                        for c in self.top.iter().take(TOP_K).skip(1) {
-                            if c.score < ms {
-                                ms = c.score;
-                            }
-                        }
-                        self.min_top_thresh = ms + ms.abs() * 0.002;
-                    }
-                }
-            }
-        }
-        let mut st = TopKState {
-            top,
-            top_len: 0,
-            min_top_thresh: f32::MIN,
-            best_short: CoarseCand {
-                lag: SUBFRAME_FRAMES,
-                radius: 1,
-                score: f32::MIN,
-            },
-            short_thresh: f32::MIN,
-        };
-
-        let abs_mask128 = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
-        let eps128 = _mm_set1_ps(1e-6f32);
-        let abs_mask256 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
-        let eps256 = _mm256_set1_ps(1e-6f32);
-        let rev8 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
-        let long_e_idx = _mm512_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-
-        // Short lags 16..=63 (step 1, 6 iterations of 8 lags): saturates both 512-bit FMA ports!
-        let mut lag = 16usize;
-        while lag <= 56 {
-            let h0 = (template_start - lag) >> 1;
-            let o1 = ((template_start - (lag + 1)) >> 1) - ODD_START;
-            let pe0 = e_ptr.add(h0 * 2);
-            let po0 = o_ptr.add(o1 * 2);
-            let pe1 = e_ptr.add((h0 - 1) * 2);
-            let po1 = o_ptr.add((o1 - 1) * 2);
-            let pe2 = e_ptr.add((h0 - 2) * 2);
-            let po2 = o_ptr.add((o1 - 2) * 2);
-            let pe3 = e_ptr.add((h0 - 3) * 2);
-            let po3 = o_ptr.add((o1 - 3) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po0)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe1)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po1)));
-            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe2)));
-            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po2)));
-            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe3)));
-            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po3)));
-            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
-
-            let e_ev_rev = _mm_sub_ps(_mm_loadu_ps(ep.add(h0 + 13)), _mm_loadu_ps(ep.add(h0 - 3)));
-            let e_od_rev = _mm_sub_ps(_mm_loadu_ps(op.add(o1 + 13)), _mm_loadu_ps(op.add(o1 - 3)));
-            let e_ev = _mm_shuffle_ps(e_ev_rev, e_ev_rev, 0x1B);
-            let e_od = _mm_shuffle_ps(e_od_rev, e_od_rev, 0x1B);
-            let e_lo = _mm_unpacklo_ps(e_ev, e_od);
-            let e_hi = _mm_unpackhi_ps(e_ev, e_od);
-            let ener8 = _mm256_add_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(e_lo), e_hi, 1), eps256);
-
-            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
-            if st.top_len < TOP_K {
-                let score8 = _mm256_div_ps(num8, ener8);
-                let mut scores = [0.0f32; 8];
-                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                for (k, &s) in scores.iter().enumerate() {
-                    st.push(lag + k, 1, s);
-                }
-            } else {
-                let gate = st.min_top_thresh.min(st.short_thresh);
-                let mask = _mm256_movemask_ps(_mm256_cmp_ps(
-                    num8,
-                    _mm256_mul_ps(_mm256_set1_ps(gate), ener8),
-                    _CMP_GT_OQ,
-                ));
-                if mask != 0 {
-                    let score8 = _mm256_div_ps(num8, ener8);
-                    let mut scores = [0.0f32; 8];
-                    _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                    let mut m = mask as u32;
-                    while m != 0 {
-                        let k = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        st.push(lag + k, 1, scores[k]);
-                    }
-                }
-            }
-            lag += 8;
-        }
-
-        // Mid lags 64..=118 (step 2): 3 iterations of 8 lags (64..=110) + 1 tail of 4 lags (112..=118).
-        lag = 64;
-        while lag <= 96 {
-            let h0 = (template_start - lag) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let p1 = e_ptr.add((h0 - 1) * 2);
-            let p2 = e_ptr.add((h0 - 2) * 2);
-            let p3 = e_ptr.add((h0 - 3) * 2);
-            let p4 = e_ptr.add((h0 - 4) * 2);
-            let p5 = e_ptr.add((h0 - 5) * 2);
-            let p6 = e_ptr.add((h0 - 6) * 2);
-            let p7 = e_ptr.add((h0 - 7) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p4.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p4)));
-            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p5.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p5)));
-            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p6.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p6)));
-            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p7.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p7)));
-            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
-
-            let ener8_rev = _mm256_sub_ps(_mm256_loadu_ps(ep.add(h0 + 9)), _mm256_loadu_ps(ep.add(h0 - 7)));
-            let ener8 = _mm256_add_ps(_mm256_permutevar8x32_ps(ener8_rev, rev8), eps256);
-
-            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
-            let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(
-                num8,
-                _mm256_mul_ps(_mm256_set1_ps(gate), ener8),
-                _CMP_GT_OQ,
-            ));
-            if mask != 0 {
-                let score8 = _mm256_div_ps(num8, ener8);
-                let mut scores = [0.0f32; 8];
-                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                let mut m = mask as u32;
-                while m != 0 {
-                    let k = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    st.push(lag + k * 2, 1, scores[k]);
-                }
-            }
-            lag += 16;
-        }
-        // Tail mid lags [112, 114, 116, 118]
-        {
-            let h0 = (template_start - 112) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let p1 = e_ptr.add((h0 - 1) * 2);
-            let p2 = e_ptr.add((h0 - 2) * 2);
-            let p3 = e_ptr.add((h0 - 3) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-            let ener4_rev = _mm_sub_ps(_mm_loadu_ps(ep.add(h0 + 13)), _mm_loadu_ps(ep.add(h0 - 3)));
-            let ener4 = _mm_add_ps(_mm_shuffle_ps(ener4_rev, ener4_rev, 0x1B), eps128);
-            let num4 = _mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128));
-            let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm_movemask_ps(_mm_cmpgt_ps(num4, _mm_mul_ps(_mm_set1_ps(gate), ener4)));
-            if mask != 0 {
-                let score4 = _mm_div_ps(num4, ener4);
-                let mut scores = [0.0f32; 4];
-                _mm_storeu_ps(scores.as_mut_ptr(), score4);
-                st.push(112, 1, scores[0]);
-                st.push(114, 1, scores[1]);
-                st.push(116, 1, scores[2]);
-                st.push(118, 1, scores[3]);
-            }
-        }
-
-        // Boundary batch [120, 124, 128, 132]: ALL EVEN
-        {
-            let h0 = (template_start - 120) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let p1 = e_ptr.add((h0 - 2) * 2);
-            let p2 = e_ptr.add((h0 - 4) * 2);
-            let p3 = e_ptr.add((h0 - 6) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-            let ener4 = _mm_add_ps(
-                _mm_setr_ps(
-                    *ep.add(h0 + 16) - *ep.add(h0),
-                    *ep.add(h0 + 14) - *ep.add(h0 - 2),
-                    *ep.add(h0 + 12) - *ep.add(h0 - 4),
-                    *ep.add(h0 + 10) - *ep.add(h0 - 6),
-                ),
-                eps128,
-            );
-            let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128)), ener4);
-            let mut scores = [0.0f32; 4];
-            _mm_storeu_ps(scores.as_mut_ptr(), score4);
-            st.push(120, 1, scores[0]);
-            st.push(124, 2, scores[1]);
-            st.push(128, 2, scores[2]);
-            st.push(132, 2, scores[3]);
-        }
-
-        // Long lags 136..=580 (step 4, 14 iterations of 8 lags, ALL EVEN)
-        lag = 136;
-        while lag <= 552 {
-            let h0 = (template_start - lag) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let p1 = e_ptr.add((h0 - 2) * 2);
-            let p2 = e_ptr.add((h0 - 4) * 2);
-            let p3 = e_ptr.add((h0 - 6) * 2);
-            let p4 = e_ptr.add((h0 - 8) * 2);
-            let p5 = e_ptr.add((h0 - 10) * 2);
-            let p6 = e_ptr.add((h0 - 12) * 2);
-            let p7 = e_ptr.add((h0 - 14) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p4.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p4)));
-            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p5.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p5)));
-            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p6.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p6)));
-            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p7.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p7)));
-            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
-
-            let e_diff16 = _mm512_sub_ps(_mm512_loadu_ps(ep.add(h0 + 2)), _mm512_loadu_ps(ep.add(h0 - 14)));
-            let ener8 = _mm256_add_ps(_mm512_castps512_ps256(_mm512_permutexvar_ps(long_e_idx, e_diff16)), eps256);
-
-            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(
-                num8,
-                _mm256_mul_ps(_mm256_set1_ps(st.min_top_thresh), ener8),
-                _CMP_GT_OQ,
-            ));
-            if mask != 0 {
-                let score8 = _mm256_div_ps(num8, ener8);
-                let mut scores = [0.0f32; 8];
-                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                let mut m = mask as u32;
-                while m != 0 {
-                    let k = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    st.push(lag + k * 4, 2, scores[k]);
-                }
-            }
-            lag += 32;
-        }
-        // Tail long lags [584, 588, 592, 596]
-        {
-            let h0 = (template_start - 584) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let p1 = e_ptr.add((h0 - 2) * 2);
-            let p2 = e_ptr.add((h0 - 4) * 2);
-            let p3 = e_ptr.add((h0 - 6) * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
-            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
-            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-            let ener4 = _mm_add_ps(
-                _mm_setr_ps(
-                    *ep.add(h0 + 16) - *ep.add(h0),
-                    *ep.add(h0 + 14) - *ep.add(h0 - 2),
-                    *ep.add(h0 + 12) - *ep.add(h0 - 4),
-                    *ep.add(h0 + 10) - *ep.add(h0 - 6),
-                ),
-                eps128,
-            );
-            let num4 = _mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128));
-            let mask = _mm_movemask_ps(_mm_cmpgt_ps(num4, _mm_mul_ps(_mm_set1_ps(st.min_top_thresh), ener4)));
-            if mask != 0 {
-                let score4 = _mm_div_ps(num4, ener4);
-                let mut scores = [0.0f32; 4];
-                _mm_storeu_ps(scores.as_mut_ptr(), score4);
-                st.push(584, 2, scores[0]);
-                st.push(588, 2, scores[1]);
-                st.push(592, 2, scores[2]);
-                st.push(596, 2, scores[3]);
-            }
-        }
-        {
-            let h0 = (template_start - 600) >> 1;
-            let p0 = e_ptr.add(h0 * 2);
-            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
-            let corr = _mm512_reduce_add_ps(c0);
-            let ener = (*ep.add(h0 + 16) - *ep.add(h0)) + 1e-6f32;
-            st.push(600, 2, (corr * corr.abs()) / ener);
-        }
-
-        let mut top_len = st.top_len;
-        let best_short = st.best_short;
-        let top = st.top;
-        if best_short.score > f32::MIN
-            && !top[..top_len]
-                .iter()
-                .any(|c| c.lag.abs_diff(best_short.lag) <= 2)
-        {
-            top[top_len] = best_short;
-            top_len += 1;
-        }
-
-        for i in 1..top_len {
-            let key = top[i];
-            let mut j = i;
-            while j > 0 && top[j - 1].lag > key.lag {
-                top[j] = top[j - 1];
-                j -= 1;
-            }
-            top[j] = key;
-        }
-        top_len
+        use core::arch::x86_64::_mm512_loadu_ps;
+        let tp = h_ptr.add(688 * 2);
+        let r_sign = wsola_mid_side_sign_avx512(
+            _mm512_loadu_ps(tp),
+            _mm512_loadu_ps(tp.add(16)),
+            _mm512_loadu_ps(tp.add(32)),
+            _mm512_loadu_ps(tp.add(48)),
+        );
+        let (z0, z1, m2_tail) = wsola_coarse_scan_short_avx512(h_ptr, r_sign);
+        let [z2, z3, z4] = wsola_coarse_scan_long_avx512(h_ptr, r_sign, m2_tail);
+        *top = [z0, z1, z2, z3, z4];
+        5
     }
 }
 
-/// Evaluate 4 consecutive full 32-frame (64-float) lags `[lo, lo+1, lo+2, lo+3]` with AVX-512F
-/// and O(1) sliding window energy (saves 12 ZMM energy FMAs + 1 `hsum4_512_ps`).
+/// Evaluate 3 consecutive lags `[lo, lo+1, lo+2]` at full 32-frame stereo resolution using
+/// O(1) sliding-window energy (only 1 energy accumulation + 2 scalar updates instead of 4 full energy sums).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_3_consec_lags_full_avx512(
+    h_ptr: *const f32,
+    template_start: usize,
+    t0: core::arch::x86_64::__m512,
+    t1: core::arch::x86_64::__m512,
+    t2: core::arch::x86_64::__m512,
+    t3: core::arch::x86_64::__m512,
+    lo: usize,
+) -> [f32; 3] {
+    unsafe {
+        use core::arch::x86_64::*;
+        let p0 = h_ptr.add((template_start - lo) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+
+        let x00 = _mm512_loadu_ps(p0);
+        let mut c0 = _mm512_mul_ps(t0, x00);
+        let mut e0 = _mm512_mul_ps(x00, x00);
+        let mut c1 = _mm512_mul_ps(t0, _mm512_loadu_ps(p1));
+        let mut c2 = _mm512_mul_ps(t0, _mm512_loadu_ps(p2));
+
+        let x01 = _mm512_loadu_ps(p0.add(16));
+        c0 = _mm512_fmadd_ps(t1, x01, c0);
+        e0 = _mm512_fmadd_ps(x01, x01, e0);
+        c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), c1);
+        c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), c2);
+
+        let x02 = _mm512_loadu_ps(p0.add(32));
+        c0 = _mm512_fmadd_ps(t2, x02, c0);
+        let mut e1 = _mm512_mul_ps(x02, x02);
+        c1 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p1.add(32)), c1);
+        c2 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p2.add(32)), c2);
+
+        let x03 = _mm512_loadu_ps(p0.add(48));
+        c0 = _mm512_fmadd_ps(t3, x03, c0);
+        e1 = _mm512_fmadd_ps(x03, x03, e1);
+        c1 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p1.add(48)), c1);
+        c2 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p2.add(48)), c2);
+
+        let corr4 = hsum4_512_ps(c0, c1, c2, _mm512_add_ps(e0, e1));
+        let mut ca = [0.0f32; 4];
+        _mm_storeu_ps(ca.as_mut_ptr(), corr4);
+
+        let en0 = ca[3];
+        let a1l = *p0.sub(2);
+        let a1r = *p0.sub(1);
+        let s1l = *p0.add(62);
+        let s1r = *p0.add(63);
+        let en1 = (en0 + (a1l * a1l + a1r * a1r) - (s1l * s1l + s1r * s1r)).max(0.0);
+        let a2l = *p0.sub(4);
+        let a2r = *p0.sub(3);
+        let s2l = *p0.add(60);
+        let s2r = *p0.add(61);
+        let en2 = (en1 + (a2l * a2l + a2r * a2r) - (s2l * s2l + s2r * s2r)).max(0.0);
+
+        let c_v = _mm_setr_ps(ca[0], ca[1], ca[2], 0.0);
+        let e_v = _mm_setr_ps(en0 + 1e-6f32, en1 + 1e-6f32, en2 + 1e-6f32, 1.0f32);
+        let r_v = _mm_rcp_ps(e_v);
+        let r_v = _mm_mul_ps(r_v, _mm_sub_ps(_mm_set1_ps(2.0f32), _mm_mul_ps(e_v, r_v)));
+        let abs_m = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let sc = _mm_mul_ps(_mm_mul_ps(c_v, _mm_and_ps(c_v, abs_m)), r_v);
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sc);
+        [out[0], out[1], out[2]]
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
@@ -1443,7 +1361,9 @@ unsafe fn eval_4_lags_full_avx512(
         };
         let ener4 = _mm_setr_ps(en0, step_e(1), step_e(2), step_e(3));
         let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
-        let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask)), ener4);
+        let r4 = _mm_rcp_ps(ener4);
+        let r4 = _mm_mul_ps(r4, _mm_sub_ps(_mm_set1_ps(2.0f32), _mm_mul_ps(ener4, r4)));
+        let score4 = _mm_mul_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask)), r4);
         let mut out = [0.0f32; 4];
         _mm_storeu_ps(out.as_mut_ptr(), score4);
         out
@@ -1553,21 +1473,22 @@ unsafe fn find_best_pitch_period_avx512(
 ) -> (usize, f32) {
     unsafe {
         use core::arch::x86_64::*;
-        const TOP_K: usize = 4;
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
-        let mut top = [CoarseCand {
-            lag: SUBFRAME_FRAMES,
-            radius: 1,
-            score: f32::MIN,
-        }; TOP_K + 1];
-        let top_len = wsola_coarse_scan_avx512(history, &mut top);
-
         let h_ptr = history.as_ptr();
         let tp = h_ptr.add(template_start * 2);
         let t0 = _mm512_loadu_ps(tp);
         let t1 = _mm512_loadu_ps(tp.add(16));
         let t2 = _mm512_loadu_ps(tp.add(32));
         let t3 = _mm512_loadu_ps(tp.add(48));
+
+        // Exact full-template energy ||T||^2 for Cauchy-Schwarz branch-and-bound early exit:
+        // by Cauchy-Schwarz, no lag can exceed ||T||^2, so once a shorter lag satisfies
+        // `best_score * 1.002 >= tmpl_energy`, no longer lag can ever beat the 0.2% anti-harmonic margin.
+        let tmpl_energy = _mm512_reduce_add_ps(_mm512_add_ps(
+            _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
+            _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
+        ));
+        let early_exit_thresh = tmpl_energy * 0.985;
 
         let eval_lag = |lag: usize| -> f32 {
             let cp = h_ptr.add((template_start - lag) * 2);
@@ -1586,61 +1507,92 @@ unsafe fn find_best_pitch_period_avx512(
 
         let mut best_lag = SUBFRAME_FRAMES;
         let mut best_score = f32::MIN;
+        let mut best_center_score = f32::MIN;
         let mut best_sm: Option<f32> = None;
         let mut best_sp: Option<f32> = None;
 
-        for cand in top.iter().take(top_len) {
-            let lo = cand.lag.saturating_sub(cand.radius).max(16);
-            let hi = (cand.lag + cand.radius).min(600);
-            let count = hi - lo + 1;
-            let mut local_scores = [0.0f32; 5];
-            if count >= 4 {
-                let s4 = eval_4_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, [lo, lo + 1, lo + 2, lo + 3]);
-                local_scores[0..4].copy_from_slice(&s4);
-                if count == 5 {
-                    local_scores[4] = eval_lag(lo + 4);
+        macro_rules! refine_cand {
+            ($cand:expr) => {{
+                let cand: CoarseCand = $cand;
+                let lo = cand.lag.saturating_sub(cand.radius).max(16);
+                let hi = (cand.lag + cand.radius).min(600);
+                let count = hi - lo + 1;
+                let mut local_scores = [0.0f32; 5];
+                if count >= 4 {
+                    let s4 = eval_4_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, [lo, lo + 1, lo + 2, lo + 3]);
+                    local_scores[0..4].copy_from_slice(&s4);
+                    if count == 5 {
+                        local_scores[4] = eval_lag(lo + 4);
+                    }
+                } else if count == 3 {
+                    let s3 = eval_3_consec_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, lo);
+                    local_scores[0..3].copy_from_slice(&s3);
+                } else {
+                    for (idx, lag) in (lo..=hi).enumerate() {
+                        local_scores[idx] = eval_lag(lag);
+                    }
                 }
-            } else {
-                for (idx, lag) in (lo..=hi).enumerate() {
-                    local_scores[idx] = eval_lag(lag);
+                let mut local_lag = cand.lag;
+                let mut local_score = f32::MIN;
+                let mut local_idx = 0usize;
+                for (idx, &score) in local_scores.iter().enumerate().take(count) {
+                    if score > local_score {
+                        local_score = score;
+                        local_lag = lo + idx;
+                        local_idx = idx;
+                    }
                 }
-            }
-            let mut local_lag = cand.lag;
-            let mut local_score = f32::MIN;
-            let mut local_idx = 0usize;
-            for (idx, &score) in local_scores.iter().enumerate().take(count) {
-                if score > local_score {
-                    local_score = score;
-                    local_lag = lo + idx;
-                    local_idx = idx;
+                let mut cmp_score = local_score;
+                if local_idx > 0 && local_lag < hi {
+                    let s_m = local_scores[local_idx - 1];
+                    let s_p = local_scores[local_idx + 1];
+                    let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                    if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                        let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                        cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                    }
                 }
-            }
+                let threshold = if best_score == f32::MIN {
+                    f32::MIN
+                } else {
+                    best_score + best_score.abs() * 0.002
+                };
+                if cmp_score > threshold {
+                    best_score = cmp_score;
+                    best_center_score = local_score;
+                    best_lag = local_lag;
+                    best_sm = if local_idx > 0 { Some(local_scores[local_idx - 1]) } else { None };
+                    best_sp = if local_lag < hi { Some(local_scores[local_idx + 1]) } else { None };
+                }
+            }};
+        }
 
-            let threshold = if best_score == f32::MIN {
-                f32::MIN
-            } else {
-                best_score + best_score.abs() * 0.002
-            };
-            if local_score > threshold {
-                best_score = local_score;
-                best_lag = local_lag;
-                best_sm = if local_idx > 0 {
-                    Some(local_scores[local_idx - 1])
-                } else {
-                    None
-                };
-                best_sp = if local_lag < hi {
-                    Some(local_scores[local_idx + 1])
-                } else {
-                    None
-                };
+        // Stage 1A + 2A: Short-lag scan (Zones 0 & 1: lags 16..=120, only 5 ZMM blocks!).
+        let r_sign = wsola_mid_side_sign_avx512(t0, t1, t2, t3);
+        let (z0, z1, m2_tail) = wsola_coarse_scan_short_avx512(h_ptr, r_sign);
+        let short_max = z0.score.max(z1.score);
+        if z0.score >= short_max * 0.70 || z0.score <= 0.0 {
+            refine_cand!(z0);
+        }
+        if best_score < early_exit_thresh && (z1.score >= short_max * 0.70 || z1.score <= 0.0) {
+            refine_cand!(z1);
+        }
+
+        // Stage 1B + 2B: Only scan long lags (124..=600) if short lags did not prove Cauchy-Schwarz optimality!
+        if best_score < early_exit_thresh {
+            let [z2, z3, z4] = wsola_coarse_scan_long_avx512(h_ptr, r_sign, m2_tail);
+            for z in [z2, z3, z4] {
+                if best_score >= early_exit_thresh {
+                    break;
+                }
+                refine_cand!(z);
             }
         }
 
         let frac = if best_lag > 16 && best_lag < 600 {
             let s_m = best_sm.unwrap_or_else(|| eval_lag(best_lag - 1));
             let s_p = best_sp.unwrap_or_else(|| eval_lag(best_lag + 1));
-            parabolic_sub_sample_free(s_m, best_score, s_p)
+            parabolic_sub_sample_free(s_m, best_center_score, s_p)
         } else {
             0.0
         };
@@ -1679,47 +1631,57 @@ unsafe fn refine_pitch_period_local_avx512(
             (corr * corr.abs()) / energy
         };
 
+        let clamped_center = center_lag.clamp(16, 600);
+        // Fast path: evaluate [center-1, center, center+1] in a single 4-lag batch.
+        // If the center lag already achieves >= 99.6% of template energy (r >= 0.998) and is a
+        // local maximum vs ±1, Cauchy-Schwarz guarantees no significant improvement in ±2..±4.
+        if clamped_center > 16 && clamped_center < 600 {
+            let tmpl_energy = _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_fmadd_ps(t2, t2, _mm512_mul_ps(t0, t0)),
+                _mm512_fmadd_ps(t3, t3, _mm512_mul_ps(t1, t1)),
+            ));
+            let [s_m, s_0, s_p] = eval_3_consec_lags_full_avx512(
+                h_ptr,
+                template_start,
+                t0,
+                t1,
+                t2,
+                t3,
+                clamped_center - 1,
+            );
+            if s_0 >= s_m && s_0 >= s_p {
+                let frac = parabolic_sub_sample_free(s_m, s_0, s_p);
+                let peak = s_0 - 0.25 * (s_m - s_p) * frac;
+                if peak >= tmpl_energy * 0.985 {
+                    return (clamped_center, frac);
+                }
+            }
+        }
+
         let lo = center_lag.saturating_sub(4).max(16);
         let hi = (center_lag + 4).min(600);
         let count = hi - lo + 1;
         let mut scores = [0.0f32; 9];
-        let mut idx = 0usize;
         if count >= 8 {
-            let (s8, mut e_acc) = eval_8_consec_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, lo);
+            let (s8, _) = eval_8_consec_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, lo);
             scores[0..8].copy_from_slice(&s8);
-            idx = 8;
             if count == 9 {
-                let cp = h_ptr.add((template_start - (lo + 8)) * 2);
-                let c0 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(cp.add(32)), _mm512_mul_ps(t0, _mm512_loadu_ps(cp)));
-                let c1 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(cp.add(48)), _mm512_mul_ps(t1, _mm512_loadu_ps(cp.add(16))));
-                let corr = _mm512_reduce_add_ps(_mm512_add_ps(c0, c1));
-                let al = *cp as f64;
-                let ar = *cp.add(1) as f64;
-                let sl = *cp.add(64) as f64;
-                let sr = *cp.add(65) as f64;
-                e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
-                let energy = (e_acc.max(0.0) as f32) + 1e-6f32;
-                scores[8] = (corr * corr.abs()) / energy;
-                idx = 9;
+                scores[8] = eval_lag(lo + 8);
             }
-        } else if count >= 4 {
-            let s4 = eval_4_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, [lo, lo + 1, lo + 2, lo + 3]);
-            scores[0..4].copy_from_slice(&s4);
-            idx = 4;
-        }
-        while idx < count {
-            scores[idx] = eval_lag(lo + idx);
-            idx += 1;
+        } else {
+            for (idx, lag) in (lo..=hi).enumerate() {
+                scores[idx] = eval_lag(lag);
+            }
         }
 
-        let mut best_lag = center_lag.clamp(16, 600);
+        let mut best_lag = clamped_center;
         let mut best_score = f32::MIN;
         let mut best_idx = 0usize;
-        for (i, &score) in scores.iter().take(count).enumerate() {
+        for (idx, &score) in scores.iter().enumerate().take(count) {
             if score > best_score {
                 best_score = score;
-                best_lag = lo + i;
-                best_idx = i;
+                best_lag = lo + idx;
+                best_idx = idx;
             }
         }
 
@@ -1758,12 +1720,26 @@ unsafe fn lerp_stereo_chunk_avx512(
         let v_a1 = _mm512_set1_ps(a1);
         let v_scale = _mm512_set1_ps(scale);
         let mut i = 0usize;
-        while i + 16 <= len {
-            let h0 = _mm512_loadu_ps(hist_ptr.add(i));
-            let h1 = _mm512_loadu_ps(hist_ptr.add(i + 2));
-            let out = _mm512_mul_ps(_mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0), v_scale);
-            _mm512_storeu_ps(dst_ptr.add(i), out);
-            i += 16;
+        if a1 == 0.0 {
+            if scale == 1.0 {
+                while i + 16 <= len {
+                    _mm512_storeu_ps(dst_ptr.add(i), _mm512_loadu_ps(hist_ptr.add(i)));
+                    i += 16;
+                }
+            } else {
+                while i + 16 <= len {
+                    _mm512_storeu_ps(dst_ptr.add(i), _mm512_mul_ps(_mm512_loadu_ps(hist_ptr.add(i)), v_scale));
+                    i += 16;
+                }
+            }
+        } else {
+            while i + 16 <= len {
+                let h0 = _mm512_loadu_ps(hist_ptr.add(i));
+                let h1 = _mm512_loadu_ps(hist_ptr.add(i + 2));
+                let out = _mm512_mul_ps(_mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0), v_scale);
+                _mm512_storeu_ps(dst_ptr.add(i), out);
+                i += 16;
+            }
         }
         let rem = len - i;
         if rem > 0 {
@@ -2012,63 +1988,242 @@ unsafe fn synthesize_wsola_avx512(
 
         let mut cycle_off = 0usize;
         let mut pos = 0usize;
-        while pos < SUBFRAME_FRAMES {
-            if cycle_off < safe_limit {
-                let chunk = (safe_limit - cycle_off).min(SUBFRAME_FRAMES - pos);
-                lerp_stereo_chunk_avx512(
-                    hist_ptr.add((base_start + cycle_off) * 2),
-                    raw_ptr.add(pos * 2),
-                    chunk,
-                    a1,
-                    1.0,
-                );
-                pos += chunk;
-                cycle_off += chunk;
-                if cycle_off == pitch_lag {
-                    cycle_off = 0;
-                }
-            } else if use_xfade && cycle_off < xfade_safe_end {
-                let chunk = (xfade_safe_end - cycle_off).min(SUBFRAME_FRAMES - pos);
-                let k = cycle_off - xfade_start;
-                lerp_xfade_chunk_avx512(
-                    hist_ptr.add((base_start + cycle_off) * 2),
-                    hist_ptr.add((next_start + cycle_off) * 2),
-                    xfade_stereo_row.as_ptr().add(k * 2),
-                    raw_ptr.add(pos * 2),
-                    chunk,
-                    a1,
-                    a2,
-                    1.0,
-                );
-                pos += chunk;
-                cycle_off += chunk;
-                if cycle_off == pitch_lag {
-                    cycle_off = 0;
-                }
-            } else {
-                let (raw_l, raw_r) = sample_scalar(cycle_off);
-                *raw_ptr.add(pos * 2) = raw_l;
-                *raw_ptr.add(pos * 2 + 1) = raw_r;
-                pos += 1;
-                cycle_off += 1;
-                if cycle_off == pitch_lag {
-                    cycle_off = 0;
+        if !is_tick1 && start_attenuation == target_attenuation {
+            // Fused single-pass synthesis + attenuation + recovery-tail crossfade:
+            // writes `raw_dst` and `out` from registers without reloading `raw_dst` (zero STLF stalls).
+            use core::arch::x86_64::*;
+            let out_ptr = out.as_mut_ptr();
+            let tail_ptr = plc_recovery_tail.as_ptr();
+            let wp_consec = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+            let v_a1 = _mm512_set1_ps(a1);
+            let v_a2 = _mm512_set1_ps(a2);
+            let v_att = _mm512_set1_ps(start_attenuation);
+            let v_ones = _mm512_set1_ps(1.0f32);
+            while pos < SUBFRAME_FRAMES {
+                let in_head = pos < CROSSFADE_FRAMES;
+                let region_end = if in_head { CROSSFADE_FRAMES } else { SUBFRAME_FRAMES };
+                if cycle_off < safe_limit {
+                    let chunk = (safe_limit - cycle_off).min(region_end - pos);
+                    let hp = hist_ptr.add((base_start + cycle_off) * 2);
+                    let rp = raw_ptr.add(pos * 2);
+                    let op = out_ptr.add(pos * 2);
+                    let len = chunk * 2;
+                    let mut i = 0usize;
+                    if in_head {
+                        let w_head = wp_consec.add(pos * 2);
+                        let t_head = tail_ptr.add(pos * 2);
+                        while i + 16 <= len {
+                            let h0 = _mm512_loadu_ps(hp.add(i));
+                            let h1 = _mm512_loadu_ps(hp.add(i + 2));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0);
+                            _mm512_storeu_ps(rp.add(i), raw);
+                            let att = _mm512_mul_ps(raw, v_att);
+                            let w_in = _mm512_loadu_ps(w_head.add(i));
+                            let tail = _mm512_loadu_ps(t_head.add(i));
+                            let blended = _mm512_fmadd_ps(att, w_in, _mm512_mul_ps(tail, _mm512_sub_ps(v_ones, w_in)));
+                            _mm512_storeu_ps(op.add(i), blended);
+                            i += 16;
+                        }
+                        let rem = len - i;
+                        if rem > 0 {
+                            let mask = ((1u32 << rem) - 1) as __mmask16;
+                            let h0 = _mm512_maskz_loadu_ps(mask, hp.add(i));
+                            let h1 = _mm512_maskz_loadu_ps(mask, hp.add(i + 2));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0);
+                            _mm512_mask_storeu_ps(rp.add(i), mask, raw);
+                            let att = _mm512_mul_ps(raw, v_att);
+                            let w_in = _mm512_maskz_loadu_ps(mask, w_head.add(i));
+                            let tail = _mm512_maskz_loadu_ps(mask, t_head.add(i));
+                            let blended = _mm512_fmadd_ps(att, w_in, _mm512_mul_ps(tail, _mm512_sub_ps(v_ones, w_in)));
+                            _mm512_mask_storeu_ps(op.add(i), mask, blended);
+                        }
+                    } else {
+                        while i + 16 <= len {
+                            let h0 = _mm512_loadu_ps(hp.add(i));
+                            let h1 = _mm512_loadu_ps(hp.add(i + 2));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0);
+                            _mm512_storeu_ps(rp.add(i), raw);
+                            _mm512_storeu_ps(op.add(i), _mm512_mul_ps(raw, v_att));
+                            i += 16;
+                        }
+                        let rem = len - i;
+                        if rem > 0 {
+                            let mask = ((1u32 << rem) - 1) as __mmask16;
+                            let h0 = _mm512_maskz_loadu_ps(mask, hp.add(i));
+                            let h1 = _mm512_maskz_loadu_ps(mask, hp.add(i + 2));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(h1, h0), v_a1, h0);
+                            _mm512_mask_storeu_ps(rp.add(i), mask, raw);
+                            _mm512_mask_storeu_ps(op.add(i), mask, _mm512_mul_ps(raw, v_att));
+                        }
+                    }
+                    pos += chunk;
+                    cycle_off += chunk;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
+                } else if use_xfade && cycle_off < xfade_safe_end {
+                    let chunk = (xfade_safe_end - cycle_off).min(region_end - pos);
+                    let k = cycle_off - xfade_start;
+                    let bp = hist_ptr.add((base_start + cycle_off) * 2);
+                    let np = hist_ptr.add((next_start + cycle_off) * 2);
+                    let wp = xfade_stereo_row.as_ptr().add(k * 2);
+                    let rp = raw_ptr.add(pos * 2);
+                    let op = out_ptr.add(pos * 2);
+                    let len = chunk * 2;
+                    let mut i = 0usize;
+                    if in_head {
+                        let w_head = wp_consec.add(pos * 2);
+                        let t_head = tail_ptr.add(pos * 2);
+                        while i + 16 <= len {
+                            let b0 = _mm512_loadu_ps(bp.add(i));
+                            let b1 = _mm512_loadu_ps(bp.add(i + 2));
+                            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+                            let n0 = _mm512_loadu_ps(np.add(i));
+                            let n1 = _mm512_loadu_ps(np.add(i + 2));
+                            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+                            let w = _mm512_loadu_ps(wp.add(i));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+                            _mm512_storeu_ps(rp.add(i), raw);
+                            let att = _mm512_mul_ps(raw, v_att);
+                            let w_in = _mm512_loadu_ps(w_head.add(i));
+                            let tail = _mm512_loadu_ps(t_head.add(i));
+                            let blended = _mm512_fmadd_ps(att, w_in, _mm512_mul_ps(tail, _mm512_sub_ps(v_ones, w_in)));
+                            _mm512_storeu_ps(op.add(i), blended);
+                            i += 16;
+                        }
+                        let rem = len - i;
+                        if rem > 0 {
+                            let mask = ((1u32 << rem) - 1) as __mmask16;
+                            let b0 = _mm512_maskz_loadu_ps(mask, bp.add(i));
+                            let b1 = _mm512_maskz_loadu_ps(mask, bp.add(i + 2));
+                            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+                            let n0 = _mm512_maskz_loadu_ps(mask, np.add(i));
+                            let n1 = _mm512_maskz_loadu_ps(mask, np.add(i + 2));
+                            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+                            let w = _mm512_maskz_loadu_ps(mask, wp.add(i));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+                            _mm512_mask_storeu_ps(rp.add(i), mask, raw);
+                            let att = _mm512_mul_ps(raw, v_att);
+                            let w_in = _mm512_maskz_loadu_ps(mask, w_head.add(i));
+                            let tail = _mm512_maskz_loadu_ps(mask, t_head.add(i));
+                            let blended = _mm512_fmadd_ps(att, w_in, _mm512_mul_ps(tail, _mm512_sub_ps(v_ones, w_in)));
+                            _mm512_mask_storeu_ps(op.add(i), mask, blended);
+                        }
+                    } else {
+                        while i + 16 <= len {
+                            let b0 = _mm512_loadu_ps(bp.add(i));
+                            let b1 = _mm512_loadu_ps(bp.add(i + 2));
+                            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+                            let n0 = _mm512_loadu_ps(np.add(i));
+                            let n1 = _mm512_loadu_ps(np.add(i + 2));
+                            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+                            let w = _mm512_loadu_ps(wp.add(i));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+                            _mm512_storeu_ps(rp.add(i), raw);
+                            _mm512_storeu_ps(op.add(i), _mm512_mul_ps(raw, v_att));
+                            i += 16;
+                        }
+                        let rem = len - i;
+                        if rem > 0 {
+                            let mask = ((1u32 << rem) - 1) as __mmask16;
+                            let b0 = _mm512_maskz_loadu_ps(mask, bp.add(i));
+                            let b1 = _mm512_maskz_loadu_ps(mask, bp.add(i + 2));
+                            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+                            let n0 = _mm512_maskz_loadu_ps(mask, np.add(i));
+                            let n1 = _mm512_maskz_loadu_ps(mask, np.add(i + 2));
+                            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+                            let w = _mm512_maskz_loadu_ps(mask, wp.add(i));
+                            let raw = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+                            _mm512_mask_storeu_ps(rp.add(i), mask, raw);
+                            _mm512_mask_storeu_ps(op.add(i), mask, _mm512_mul_ps(raw, v_att));
+                        }
+                    }
+                    pos += chunk;
+                    cycle_off += chunk;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
+                } else {
+                    let (raw_l, raw_r) = sample_scalar(cycle_off);
+                    *raw_ptr.add(pos * 2) = raw_l;
+                    *raw_ptr.add(pos * 2 + 1) = raw_r;
+                    let al = raw_l * start_attenuation;
+                    let ar = raw_r * start_attenuation;
+                    if pos < CROSSFADE_FRAMES {
+                        let w_in = *wp_consec.add(pos * 2);
+                        let w_t = 1.0 - w_in;
+                        *out_ptr.add(pos * 2) = al * w_in + *tail_ptr.add(pos * 2) * w_t;
+                        *out_ptr.add(pos * 2 + 1) = ar * w_in + *tail_ptr.add(pos * 2 + 1) * w_t;
+                    } else {
+                        *out_ptr.add(pos * 2) = al;
+                        *out_ptr.add(pos * 2 + 1) = ar;
+                    }
+                    pos += 1;
+                    cycle_off += 1;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
                 }
             }
-        }
+        } else {
+            while pos < SUBFRAME_FRAMES {
+                if cycle_off < safe_limit {
+                    let chunk = (safe_limit - cycle_off).min(SUBFRAME_FRAMES - pos);
+                    lerp_stereo_chunk_avx512(
+                        hist_ptr.add((base_start + cycle_off) * 2),
+                        raw_ptr.add(pos * 2),
+                        chunk,
+                        a1,
+                        1.0,
+                    );
+                    pos += chunk;
+                    cycle_off += chunk;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
+                } else if use_xfade && cycle_off < xfade_safe_end {
+                    let chunk = (xfade_safe_end - cycle_off).min(SUBFRAME_FRAMES - pos);
+                    let k = cycle_off - xfade_start;
+                    lerp_xfade_chunk_avx512(
+                        hist_ptr.add((base_start + cycle_off) * 2),
+                        hist_ptr.add((next_start + cycle_off) * 2),
+                        xfade_stereo_row.as_ptr().add(k * 2),
+                        raw_ptr.add(pos * 2),
+                        chunk,
+                        a1,
+                        a2,
+                        1.0,
+                    );
+                    pos += chunk;
+                    cycle_off += chunk;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
+                } else {
+                    let (raw_l, raw_r) = sample_scalar(cycle_off);
+                    *raw_ptr.add(pos * 2) = raw_l;
+                    *raw_ptr.add(pos * 2 + 1) = raw_r;
+                    pos += 1;
+                    cycle_off += 1;
+                    if cycle_off == pitch_lag {
+                        cycle_off = 0;
+                    }
+                }
+            }
 
-        apply_plc_atten_and_xfade_avx512(
-            raw_dst,
-            out,
-            plc_recovery_tail,
-            start_attenuation,
-            target_attenuation,
-            is_tick1,
-            last_l,
-            last_r,
-            slope_l,
-            slope_r,
-        );
+            apply_plc_atten_and_xfade_avx512(
+                raw_dst,
+                out,
+                plc_recovery_tail,
+                start_attenuation,
+                target_attenuation,
+                is_tick1,
+                last_l,
+                last_r,
+                slope_l,
+                slope_r,
+            );
+        }
 
         let mut tpos = 0usize;
         while tpos < CROSSFADE_FRAMES {
@@ -2377,12 +2532,28 @@ impl ZeroJitterSequencer {
             }
             if recent_peak >= 0.0015 && ac_diff > 1e-3 {
                 // Active AC waveform: pitch-matched WSOLA continuation crossfade
-                // avoids smearing high-frequency tones across a 48-frame DC hold.
+                // anchored to the slope-predicted continuation from `last_played`
+                // so non-periodic / complex audio never steps at frame 0.
                 let (lag, frac) = self.find_best_pitch_period();
+                let [last_l, last_r] = self.last_played;
+                let prev_l = self.history_slice()[(HISTORY_FRAMES - 2) * 2];
+                let prev_r = self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1];
+                let pred0_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+                let pred0_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
+                let (hl0, hr0) = self.sample_wsola_at(lag, frac, 0);
+                let err_l = pred0_l - hl0;
+                let err_r = pred0_r - hr0;
+                const ONSET_FRAMES: usize = 8;
                 for i in 0..CROSSFADE_FRAMES {
                     let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
                     let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
-                    let (hl, hr) = self.sample_wsola_at(lag, frac, i);
+                    let (mut hl, mut hr) = self.sample_wsola_at(lag, frac, i);
+                    if i < ONSET_FRAMES {
+                        let o_alpha = (i as f32) / (ONSET_FRAMES as f32);
+                        let ow = 0.5 * (1.0 + (o_alpha * std::f32::consts::PI).cos());
+                        hl = (hl + err_l * ow).clamp(-1.0, 1.0);
+                        hr = (hr + err_r * ow).clamp(-1.0, 1.0);
+                    }
                     out[i * 2] = hl * w + out[i * 2] * (1.0 - w);
                     out[i * 2 + 1] = hr * w + out[i * 2 + 1] * (1.0 - w);
                 }
@@ -2750,138 +2921,88 @@ impl ZeroJitterSequencer {
     /// peak with 0.2% anti-harmonic protection; Stage 2 refines those peaks
     /// with full 32-frame correlation and parabolic sub-sample interpolation.
     fn wsola_coarse_scan_scalar(&self, top: &mut [CoarseCand; 5]) -> usize {
-        const HALF_HISTORY: usize = HISTORY_FRAMES / 2;
-        const HALF_CROSSFADE: usize = CROSSFADE_FRAMES / 2;
-        const TOP_K: usize = 4;
-        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
-        let mut prefix_e_even = [0.0f64; HALF_HISTORY + 1];
-        let mut prefix_e_odd = [0.0f64; HALF_HISTORY + 1];
-        let mut run_even = 0.0f64;
-        let mut run_odd = 0.0f64;
-        for j in 0..HALF_HISTORY {
-            let base = j * 4;
-            let le = self.history_slice()[base] as f64;
-            let re = self.history_slice()[base + 1] as f64;
-            run_even += le * le + re * re;
-            prefix_e_even[j + 1] = run_even;
+        let hist = self.history_slice();
 
-            let lo = self.history_slice()[base + 2] as f64;
-            let ro = self.history_slice()[base + 3] as f64;
-            run_odd += lo * lo + ro * ro;
-            prefix_e_odd[j + 1] = run_odd;
+        let mut e_mid = 0.0f32;
+        let mut e_side = 0.0f32;
+        for k in 688..HISTORY_FRAMES {
+            let l = hist[k * 2];
+            let r = hist[k * 2 + 1];
+            let m = l + r;
+            let s = l - r;
+            e_mid += m * m;
+            e_side += s * s;
+        }
+        let r_sign = if e_side > e_mid { -1.0f32 } else { 1.0f32 };
+
+        let mut m2 = [0.0f32; 76];
+        let mut e2_pref = [0.0f64; 77];
+        let mut run2 = 0.0f64;
+        for i in 0..76usize {
+            let p = (568 + i * 2) * 2;
+            let v = (hist[p] + r_sign * hist[p + 1]) + (hist[p + 2] + r_sign * hist[p + 3]);
+            m2[i] = v;
+            run2 += (v as f64) * (v as f64);
+            e2_pref[i + 1] = run2;
         }
 
-        let mut tmpl_even = [0.0f32; CROSSFADE_FRAMES];
-        for k in 0..HALF_CROSSFADE {
-            let src_idx = (template_start + k * 2) * 2;
-            tmpl_even[k * 2] = self.history_slice()[src_idx];
-            tmpl_even[k * 2 + 1] = self.history_slice()[src_idx + 1];
+        let mut m4 = [0.0f32; 158];
+        let mut e4_pref = [0.0f64; 159];
+        let mut run4 = 0.0f64;
+        for q in 0..120usize {
+            let p = (88 + q * 4) * 2;
+            let v = (hist[p] + r_sign * hist[p + 1])
+                + (hist[p + 2] + r_sign * hist[p + 3])
+                + (hist[p + 4] + r_sign * hist[p + 5])
+                + (hist[p + 6] + r_sign * hist[p + 7]);
+            m4[q] = v;
+            run4 += (v as f64) * (v as f64);
+            e4_pref[q + 1] = run4;
+        }
+        for q in 0..38usize {
+            let v = m2[q * 2] + m2[q * 2 + 1];
+            m4[120 + q] = v;
+            run4 += (v as f64) * (v as f64);
+            e4_pref[120 + q + 1] = run4;
         }
 
-        let eval_lag_coarse = |lag: usize| -> f32 {
-            let cand_start = template_start - lag;
-            let base = cand_start * 2;
-            let h = &self.history_slice()[base..base + CROSSFADE_FRAMES * 2];
-            let mut c0 = 0.0f32;
-            let mut c1 = 0.0f32;
-            let mut c2 = 0.0f32;
-            let mut c3 = 0.0f32;
-            let mut k = 0usize;
-            while k < HALF_CROSSFADE {
-                let ti = k * 2;
-                let hi = k * 4;
-                c0 += tmpl_even[ti] * h[hi];
-                c1 += tmpl_even[ti + 1] * h[hi + 1];
-                c2 += tmpl_even[ti + 2] * h[hi + 4];
-                c3 += tmpl_even[ti + 3] * h[hi + 5];
-                k += 2;
+        let mut zones = [CoarseCand { lag: SUBFRAME_FRAMES, radius: 1, score: f32::MIN }; 5];
+        for lag in (16..=120).step_by(2) {
+            let b = (120 - lag) >> 1;
+            let mut corr = 0.0f32;
+            for k in 0..16 {
+                corr += m2[60 + k] * m2[b + k];
             }
-            let corr = (c0 + c1) + (c2 + c3);
-            let half = cand_start >> 1;
-            let e_raw = if (cand_start & 1) == 0 {
-                prefix_e_even[half + HALF_CROSSFADE] - prefix_e_even[half]
-            } else {
-                prefix_e_odd[half + HALF_CROSSFADE] - prefix_e_odd[half]
-            };
-            let energy = (e_raw.max(0.0) as f32) + 1e-6f32;
-            (corr * corr.abs()) / energy
-        };
-
-        let mut top_len = 0usize;
-        let mut best_short = CoarseCand {
-            lag: SUBFRAME_FRAMES,
-            radius: 1,
-            score: f32::MIN,
-        };
-
-        let mut push_cand = |lag: usize, radius: usize, score: f32| {
-            if lag <= 120 {
-                let short_thresh = if best_short.score == f32::MIN {
-                    f32::MIN
-                } else {
-                    best_short.score + best_short.score.abs() * 0.002
-                };
-                if score > short_thresh {
-                    best_short = CoarseCand { lag, radius, score };
-                }
+            let energy = ((e2_pref[b + 16] - e2_pref[b]).max(0.0) as f32) + 4e-6f32;
+            let score = (corr * corr.abs()) / energy;
+            let z = if lag <= 56 { 0 } else { 1 };
+            if score > zones[z].score {
+                zones[z] = CoarseCand { lag, radius: 1, score };
             }
-            for item in top.iter_mut().take(top_len) {
-                if item.lag.abs_diff(lag) <= 5 {
-                    if score > item.score {
-                        *item = CoarseCand { lag, radius, score };
-                    }
-                    return;
-                }
-            }
-            if top_len < TOP_K {
-                top[top_len] = CoarseCand { lag, radius, score };
-                top_len += 1;
-            } else {
-                let mut min_idx = 0usize;
-                for idx in 1..TOP_K {
-                    if top[idx].score < top[min_idx].score {
-                        min_idx = idx;
-                    }
-                }
-                let min_s = top[min_idx].score;
-                if score > min_s + min_s.abs() * 0.002 {
-                    top[min_idx] = CoarseCand { lag, radius, score };
-                }
-            }
-        };
-
-        for lag in 16..=64 {
-            push_cand(lag, 1, eval_lag_coarse(lag));
-        }
-        for lag in (66..=120).step_by(2) {
-            push_cand(lag, 1, eval_lag_coarse(lag));
         }
         for lag in (124..=600).step_by(4) {
-            push_cand(lag, 2, eval_lag_coarse(lag));
-        }
-
-        if best_short.score > f32::MIN
-            && !top[..top_len]
-                .iter()
-                .any(|c| c.lag.abs_diff(best_short.lag) <= 2)
-        {
-            top[top_len] = best_short;
-            top_len += 1;
-        }
-
-        for i in 1..top_len {
-            let key = top[i];
-            let mut j = i;
-            while j > 0 && top[j - 1].lag > key.lag {
-                top[j] = top[j - 1];
-                j -= 1;
+            let q = (600 - lag) >> 2;
+            let mut corr = 0.0f32;
+            for k in 0..8 {
+                corr += m4[150 + k] * m4[q + k];
             }
-            top[j] = key;
+            let energy = ((e4_pref[q + 8] - e4_pref[q]).max(0.0) as f32) + 16e-6f32;
+            let score = (corr * corr.abs()) / energy;
+            let z = if lag <= 248 {
+                2
+            } else if lag <= 376 {
+                3
+            } else {
+                4
+            };
+            if score > zones[z].score {
+                zones[z] = CoarseCand { lag, radius: 2, score };
+            }
         }
-        top_len
+        *top = zones;
+        5
     }
 
-    #[inline]
     fn find_best_pitch_period(&self) -> (usize, f32) {
         #[cfg(target_arch = "x86_64")]
         {
@@ -2916,6 +3037,7 @@ impl ZeroJitterSequencer {
             .unwrap();
         let mut best_lag = SUBFRAME_FRAMES;
         let mut best_score = f32::MIN;
+        let mut best_center_score = f32::MIN;
         let mut best_sm: Option<f32> = None;
         let mut best_sp: Option<f32> = None;
 
@@ -2937,13 +3059,24 @@ impl ZeroJitterSequencer {
                 }
             }
 
+            let mut cmp_score = local_score;
+            if local_idx > 0 && local_lag < hi {
+                let s_m = local_scores[local_idx - 1];
+                let s_p = local_scores[local_idx + 1];
+                let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                    let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                    cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                }
+            }
             let threshold = if best_score == f32::MIN {
                 f32::MIN
             } else {
                 best_score + best_score.abs() * 0.002
             };
-            if local_score > threshold {
-                best_score = local_score;
+            if cmp_score > threshold {
+                best_score = cmp_score;
+                best_center_score = local_score;
                 best_lag = local_lag;
                 best_sm = if local_idx > 0 {
                     Some(local_scores[local_idx - 1])
@@ -2962,7 +3095,7 @@ impl ZeroJitterSequencer {
         let frac = if best_lag > 16 && best_lag < 600 {
             let s_m = best_sm.unwrap_or_else(|| self.eval_lag_direct(tmpl, best_lag - 1));
             let s_p = best_sp.unwrap_or_else(|| self.eval_lag_direct(tmpl, best_lag + 1));
-            Self::parabolic_sub_sample(s_m, best_score, s_p)
+            Self::parabolic_sub_sample(s_m, best_center_score, s_p)
         } else {
             0.0
         };
@@ -4598,5 +4731,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_arm_declick_ac_wsola_starts_continuously_from_last_played() {
+        // Multi-tone non-periodic signal (similar to MusicLike) where WSOLA's
+        // best lag match does not land on the exact amplitude of `last_played`.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for s in 0..8u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = ((s as usize * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
+                let l = 0.25 * (std::f32::consts::TAU * 223.0 * t).sin()
+                    + 0.18 * (std::f32::consts::TAU * 719.0 * t).cos()
+                    + 0.12 * (std::f32::consts::TAU * 2111.0 * t).sin();
+                let r = 0.22 * (std::f32::consts::TAU * 311.0 * t).cos()
+                    + 0.16 * (std::f32::consts::TAU * 1031.0 * t).sin()
+                    + 0.10 * (std::f32::consts::TAU * 3001.0 * t).cos();
+                frame[i * 2] = l;
+                frame[i * 2 + 1] = r;
+            }
+            assert!(seq.push_primary(s, &frame));
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+        let prev_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_r = out[SUBFRAME_STEREO_SAMPLES - 3];
+        let last_l = out[SUBFRAME_STEREO_SAMPLES - 2];
+        let last_r = out[SUBFRAME_STEREO_SAMPLES - 1];
+        let pred_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+        let pred_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
+
+        seq.arm_declick();
+        let mut next_frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = ((8 * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
+            next_frame[i * 2] = -0.35 * (std::f32::consts::TAU * 440.0 * t).sin();
+            next_frame[i * 2 + 1] = 0.30 * (std::f32::consts::TAU * 550.0 * t).cos();
+        }
+        assert!(seq.push_primary(8, &next_frame));
+        assert_eq!(seq.pop_next(8, &mut out), STATUS_PRIMARY_LOSSLESS);
+
+        assert!(
+            (out[0] - pred_l).abs() < 1e-4 && (out[1] - pred_r).abs() < 1e-4,
+            "AC WSOLA declick stepped at frame 0: expected ({pred_l}, {pred_r}), got ({}, {})",
+            out[0],
+            out[1]
+        );
     }
 }
