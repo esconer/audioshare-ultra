@@ -3001,7 +3001,7 @@ impl AudioShareApp {
             uw::paint_brand_mark(ui.painter(), brand_rect, &p);
             if !narrow {
                 ui.label(
-                    egui::RichText::new("AudioShare")
+                    egui::RichText::new("AudioShare Ultra")
                         .size(13.0)
                         .strong()
                         .color(p.ink_primary),
@@ -4887,7 +4887,7 @@ impl AudioShareApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Scanning LAN & USB for AudioShare beacons… Use 'Manual IP / USB' to connect directly.",
+                        "Scanning LAN & USB for AudioShare Ultra beacons… Use 'Manual IP / USB' to connect directly.",
                     )
                     .size(11.5)
                     .color(p.muted_text),

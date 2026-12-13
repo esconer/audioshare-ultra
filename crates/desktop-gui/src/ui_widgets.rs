@@ -451,28 +451,71 @@ pub fn paint_power_icon(painter: &egui::Painter, center: egui::Pos2, color: egui
     );
 }
 
+/// Paint the AudioShare Ultra "Studio Bridge" brand mark matching
+/// `assets/icons/app-icon-studio-bridge.svg` and `build_studio_window_icon()`:
+/// left cyan transmission arc, right emerald receiver arc, and three center
+/// stereo lock bars (cyan, white, emerald).
 pub fn paint_brand_mark(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
-    painter.rect_filled(rect, egui::CornerRadius::same(4), p.meter_well);
+    let s = rect.width().min(rect.height()) / 512.0;
+    let pt = |x: f32, y: f32| egui::pos2(rect.left() + x * s, rect.top() + y * s);
+    let radius = (112.0 * s).round().clamp(3.0, 255.0) as u8;
+
+    painter.rect_filled(rect, egui::CornerRadius::same(radius), p.meter_well);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(4),
+        egui::CornerRadius::same(radius),
         egui::Stroke::new(1.0, p.seam_strong),
         egui::StrokeKind::Inside,
     );
-    let c = rect.center();
+
+    let arc_stroke = (28.0 * s).max(1.4);
+    let arc_r = 140.0 * s;
+    let steps = 16usize;
+
+    // Left transmission arc (PC Host): center (220, 256), angles +90 deg -> +270 deg
+    let left_center = pt(220.0, 256.0);
+    let left_pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+            egui::pos2(left_center.x + arc_r * a.cos(), left_center.y + arc_r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        left_pts,
+        egui::Stroke::new(arc_stroke, p.sig_cyan),
+    ));
+
+    // Right receiver arc (Android Client): center (292, 256), angles -90 deg -> +90 deg
+    let right_center = pt(292.0, 256.0);
+    let right_pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::PI;
+            egui::pos2(right_center.x + arc_r * a.cos(), right_center.y + arc_r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        right_pts,
+        egui::Stroke::new(arc_stroke, p.sig_emerald),
+    ));
+
+    // Center stereo lock bars: x in {204, 256, 308}, width 24, heights {96, 184, 96}
+    let bar_w = (24.0 * s).max(1.5);
+    let bar_r = (bar_w * 0.5).round().clamp(1.0, 255.0) as u8;
     painter.rect_filled(
-        egui::Rect::from_center_size(egui::pos2(c.x - 4.2, c.y), egui::vec2(2.2, 7.0)),
-        egui::CornerRadius::same(1),
+        egui::Rect::from_center_size(pt(204.0, 256.0), egui::vec2(bar_w, (96.0 * s).max(4.5))),
+        egui::CornerRadius::same(bar_r),
         p.sig_cyan,
     );
     painter.rect_filled(
-        egui::Rect::from_center_size(c, egui::vec2(2.2, 11.5)),
-        egui::CornerRadius::same(1),
+        egui::Rect::from_center_size(pt(256.0, 256.0), egui::vec2(bar_w, (184.0 * s).max(8.5))),
+        egui::CornerRadius::same(bar_r),
         egui::Color32::from_rgb(0xF2, 0xF4, 0xF7),
     );
     painter.rect_filled(
-        egui::Rect::from_center_size(egui::pos2(c.x + 4.2, c.y), egui::vec2(2.2, 7.0)),
-        egui::CornerRadius::same(1),
+        egui::Rect::from_center_size(pt(308.0, 256.0), egui::vec2(bar_w, (96.0 * s).max(4.5))),
+        egui::CornerRadius::same(bar_r),
         p.sig_emerald,
     );
 }
