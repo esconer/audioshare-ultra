@@ -2175,7 +2175,7 @@ pub(super) fn heal_fec_slot(
     } else if decode_fec_subframe_to_f32(payload, &mut pcm_f32) {
         // Legacy 4-bit IMA ADPCM FEC exhibits high-frequency staircase
         // quantization steps (especially at frame onset and when upsampled to
-        // 96 kHz). One zero-phase 3-tap symmetric [0.25, 0.50, 0.25] pass
+        // 96 kHz). One zero-phase 3-tap symmetric [0.15, 0.70, 0.15] pass
         // removes Nyquist staircase clicks while preserving audio-band phase
         // and amplitude (< 0.01 dB loss at 1 kHz).
         let mut prev_l = pcm_f32[0];
