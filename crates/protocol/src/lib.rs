@@ -10,7 +10,7 @@ pub mod sequencer;
 pub mod sync_and_eq;
 pub mod wire;
 
-pub use wire::StreamPreset;
+pub use wire::{HostStatePacket, StreamPreset, HOST_STATE_LEN, HOST_STATE_MAGIC};
 
 /// Standard real-time operating sample rate (48,000 Hz)
 pub const SAMPLE_RATE: u32 = 48_000;

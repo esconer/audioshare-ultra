@@ -2215,10 +2215,12 @@ pub fn android_get_work_duration_us() -> i64 {
 /// - `25`: v1.1 stereo client output VU left peak (`0..=100`)
 /// - `26`: v1.1 stereo client output VU right peak (`0..=100`)
 /// - `27`: v1.1 wire protocol v2/v3 mismatch flag (`0` = ok, `1` = mismatch)
-pub const ANDROID_TELEMETRY_LEN: usize = 28;
+/// - `28`: v1.1 host-synced Stream Feel / Quality Profile state (`ASULHST3`)
+pub const ANDROID_TELEMETRY_LEN: usize = 29;
 pub const TELEMETRY_IDX_STEREO_VU_LEFT: usize = 25;
 pub const TELEMETRY_IDX_STEREO_VU_RIGHT: usize = 26;
 pub const TELEMETRY_IDX_PROTOCOL_MISMATCH: usize = 27;
+pub const TELEMETRY_IDX_HOST_SYNCED_STATE: usize = 28;
 
 #[inline]
 fn write_v11_telemetry_slots(
@@ -2269,6 +2271,8 @@ pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
             c.telemetry.client_vu_peak_lr_packed.load(Ordering::Relaxed),
             c.telemetry.protocol_mismatch.load(Ordering::Relaxed),
         );
+        stats[TELEMETRY_IDX_HOST_SYNCED_STATE] =
+            c.telemetry.host_synced_state_packed.load(Ordering::Acquire) as i64;
     }
     if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
         // Pack Party Host telemetry into slots 22 and 23:
@@ -3610,7 +3614,8 @@ mod tests {
     #[test]
     fn test_v11_telemetry_slots_append_stereo_vu_and_protocol_mismatch() {
         let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
-        assert_eq!(stats.len(), 28);
+        assert_eq!(stats.len(), 29);
+        assert_eq!(TELEMETRY_IDX_HOST_SYNCED_STATE, 28);
 
         // Preserve legacy mono peak in slot 24 while populating v1.1 slots 25..28.
         stats[24] = 88;

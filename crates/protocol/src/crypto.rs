@@ -41,11 +41,12 @@ use pbkdf2::pbkdf2_hmac_array;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::wire::{WireHeader, CONTROL_FEEDBACK_BODY_LEN, HEADER_AAD_LEN, WIRE_MAGIC};
+use crate::wire::{WireHeader, CONTROL_FEEDBACK_BODY_LEN, HEADER_AAD_LEN, HOST_STATE_BODY_LEN, WIRE_MAGIC};
 
 const PIN_KDF_SALT: &[u8] = b"AudioShareUltra-v2-PBKDF2-SHA256";
 const PIN_KDF_ROUNDS: u32 = 65_536;
 const FEEDBACK_MAC_DOMAIN: &[u8] = b"ASULCTR3-MAC";
+const HOST_STATE_MAC_DOMAIN: &[u8] = b"ASULHST3-MAC";
 
 /// Per-session nonce salt length (also transmitted in the AEAD trailer).
 pub const NONCE_SALT_LEN: usize = 4;
@@ -279,6 +280,36 @@ impl SessionKey {
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
         let expected = self.sign_feedback(body_32, feedback_seq);
+        bool::from(expected.ct_eq(tag))
+    }
+
+    /// Compute a domain-separated 128-bit truncated HMAC-SHA256 tag over a
+    /// 16-byte Host -> Client state sync packet (`ASULHST3-MAC`).
+    #[inline]
+    pub fn sign_host_state(
+        &self,
+        body_16: &[u8; HOST_STATE_BODY_LEN],
+        state_seq: u32,
+    ) -> [u8; AEAD_TAG_LEN] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
+        mac.update(HOST_STATE_MAC_DOMAIN);
+        mac.update(&state_seq.to_be_bytes());
+        mac.update(body_16);
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; AEAD_TAG_LEN];
+        out.copy_from_slice(&digest[..AEAD_TAG_LEN]);
+        out
+    }
+
+    /// Constant-time 128-bit HMAC-SHA256 verification for Host -> Client state packets.
+    #[inline]
+    pub fn verify_host_state(
+        &self,
+        body_16: &[u8; HOST_STATE_BODY_LEN],
+        state_seq: u32,
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> bool {
+        let expected = self.sign_host_state(body_16, state_seq);
         bool::from(expected.ct_eq(tag))
     }
 }

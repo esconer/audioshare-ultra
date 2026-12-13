@@ -25,6 +25,14 @@ pub const CONTROL_FEEDBACK_MAGIC_V2: &[u8; 8] = b"ASULCTR2";
 pub const CONTROL_FEEDBACK_BODY_LEN: usize = 32;
 /// Total length of a wire v3 [`ClientFeedbackPacket`] (32 B body + 16 B HMAC-SHA256).
 pub const CONTROL_FEEDBACK_LEN: usize = CONTROL_FEEDBACK_BODY_LEN + AEAD_TAG_LEN;
+/// Protocol v3 Host -> Client state sync magic (`ASULHST3`).
+pub const HOST_STATE_MAGIC: &[u8; 8] = b"ASULHST3";
+/// Length of the authenticated Host -> Client state body before the 16-byte HMAC-SHA256 tag.
+pub const HOST_STATE_BODY_LEN: usize = 16;
+/// Total length of a wire v3 [`HostStatePacket`] (16 B body + 16 B HMAC-SHA256).
+pub const HOST_STATE_LEN: usize = HOST_STATE_BODY_LEN + AEAD_TAG_LEN;
+/// `HostStatePacket` flags bit 0: 5 ms gaming hard-lock active.
+pub const HOST_STATE_FLAG_GAMING_LOCK: u8 = 0x01;
 /// Legacy protocol v2 feedback length (20 B body + 16 B HMAC-SHA256).
 const CONTROL_FEEDBACK_V2_LEN: usize = 36;
 /// Legacy protocol v2 wire header length (14 B body + 2 B CRC-16).
@@ -251,6 +259,87 @@ impl ClientFeedbackPacket {
             }
         } else if packet.auth_tag != [0u8; AEAD_TAG_LEN] {
             // Client has a PIN configured while this host is unencrypted.
+            return None;
+        }
+        Some(packet)
+    }
+}
+
+/// 32-Byte Host -> Client Authenticated State Sync Packet (`ASULHST3`).
+///
+/// Sent on client join and whenever the host changes its [`StreamPreset`] or
+/// [`QualityProfile`], keeping Android / remote client UIs synchronized with
+/// the PC host without adding any per-audio-packet wire overhead. Older v3
+/// clients that do not recognize `ASULHST3` ignore it cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostStatePacket {
+    /// Active [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile).
+    pub stream_preset: u8,
+    /// Active [`QualityProfile`] (`0`..=`4`).
+    pub quality_profile: u8,
+    /// Whether the 5 ms gaming hard-lock is active for this stream state.
+    pub gaming_lock: bool,
+    /// Strictly monotonic per-host state revision (starts at `1`).
+    pub state_seq: u32,
+    /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl HostStatePacket {
+    pub fn encode(&self, out: &mut [u8; HOST_STATE_LEN]) {
+        out[0..8].copy_from_slice(HOST_STATE_MAGIC);
+        out[8] = self.stream_preset;
+        out[9] = self.quality_profile;
+        out[10] = if self.gaming_lock {
+            HOST_STATE_FLAG_GAMING_LOCK
+        } else {
+            0
+        };
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.state_seq.to_be_bytes());
+        out[16..32].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Encode and sign with domain-separated HMAC-SHA256 when a session key is active.
+    pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; HOST_STATE_LEN]) {
+        self.encode(out);
+        let tag = key
+            .map(|k| {
+                let body: &[u8; HOST_STATE_BODY_LEN] = out[..HOST_STATE_BODY_LEN]
+                    .try_into()
+                    .expect("16-byte host state body");
+                k.sign_host_state(body, self.state_seq)
+            })
+            .unwrap_or([0u8; AEAD_TAG_LEN]);
+        out[HOST_STATE_BODY_LEN..HOST_STATE_LEN].copy_from_slice(&tag);
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != HOST_STATE_LEN || &buf[0..8] != HOST_STATE_MAGIC {
+            return None;
+        }
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[HOST_STATE_BODY_LEN..HOST_STATE_LEN]);
+        Some(Self {
+            stream_preset: buf[8],
+            quality_profile: buf[9],
+            gaming_lock: (buf[10] & HOST_STATE_FLAG_GAMING_LOCK) != 0,
+            state_seq: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify the 128-bit HMAC-SHA256 tag (or require a zero tag
+    /// when unencrypted).
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        let packet = Self::decode(buf)?;
+        if let Some(key) = key {
+            let body: &[u8; HOST_STATE_BODY_LEN] =
+                buf[..HOST_STATE_BODY_LEN].try_into().ok()?;
+            if !key.verify_host_state(body, packet.state_seq, &packet.auth_tag) {
+                return None;
+            }
+        } else if packet.auth_tag != [0u8; AEAD_TAG_LEN] {
             return None;
         }
         Some(packet)
@@ -1691,5 +1780,44 @@ mod tests {
                 assert_eq!(decoded.header_crc16, lut_crc);
             }
         }
+    }
+
+    #[test]
+    fn test_host_state_packet_roundtrip_and_hmac_verification() {
+        let pkt = HostStatePacket {
+            stream_preset: StreamPreset::Gaming.as_u8(),
+            quality_profile: QualityProfile::LowLatencyCompressed as u8,
+            gaming_lock: true,
+            state_seq: 7,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+
+        // Unencrypted round-trip
+        let mut raw = [0u8; HOST_STATE_LEN];
+        pkt.encode_signed(None, &mut raw);
+        let decoded = HostStatePacket::decode_verified(&raw, None).expect("unencrypted decode");
+        assert_eq!(decoded.stream_preset, StreamPreset::Gaming.as_u8());
+        assert_eq!(decoded.quality_profile, QualityProfile::LowLatencyCompressed as u8);
+        assert!(decoded.gaming_lock);
+        assert_eq!(decoded.state_seq, 7);
+
+        // Authenticated round-trip
+        let key = SessionKey::from_pin("8492");
+        let wrong_key = SessionKey::from_pin("1111");
+        let mut signed = [0u8; HOST_STATE_LEN];
+        pkt.encode_signed(Some(&key), &mut signed);
+        let verified = HostStatePacket::decode_verified(&signed, Some(&key)).expect("verified");
+        assert_eq!(verified.stream_preset, pkt.stream_preset);
+        assert_eq!(verified.quality_profile, pkt.quality_profile);
+        assert_eq!(verified.gaming_lock, pkt.gaming_lock);
+        assert_eq!(verified.state_seq, pkt.state_seq);
+
+        // Wrong key, missing key, or tampered payload must fail verification
+        assert!(HostStatePacket::decode_verified(&signed, Some(&wrong_key)).is_none());
+        assert!(HostStatePacket::decode_verified(&signed, None).is_none());
+        let mut tampered = signed;
+        tampered[8] = StreamPreset::Audiophile.as_u8();
+        assert!(HostStatePacket::decode_verified(&tampered, Some(&key)).is_none());
+        assert!(HostStatePacket::decode_verified(&signed[..HOST_STATE_LEN - 1], Some(&key)).is_none());
     }
 }

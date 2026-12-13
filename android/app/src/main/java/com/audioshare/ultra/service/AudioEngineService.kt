@@ -1317,11 +1317,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val channelRole = prefs.getInt("channel_role", 0)
         val crossfeed = prefs.getBoolean("crossfeed", false)
         val nightMode = prefs.getBoolean("night_mode", false)
-        val gamingLock = prefs.getBoolean("gaming_lock", false)
-        val streamPreset = prefs.getInt("stream_preset", 0).coerceIn(0, 2)
-        val qualityMode = prefs.getInt("quality_mode", 0)
+        // Connect host-authoritatively: do not push stale local stream_preset,
+        // quality_mode, or gaming_lock onto the PC host on join. The host
+        // immediately sends its authoritative ASULHST3 state, and any mid-session
+        // tap on Android still updates the host live.
         val targetBitrateKbps = prefs.getInt("target_bitrate_kbps", 256)
-        val initialQualityCmd = qualityModeToMediaCmd(qualityMode)
         val initialBitrateCmd = bitrateKbpsToMediaCmd(targetBitrateKbps)
 
         // Creating the native AAudio client blocks while the stream is
@@ -1331,8 +1331,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         runOnEngine {
             runCatching {
                 nativeSetStartupPreferences(
-                    streamPreset,
-                    initialQualityCmd,
+                    0,
+                    0,
                     initialBitrateCmd
                 )
             }
@@ -1349,7 +1349,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     channelRole,
                     crossfeed,
                     nightMode,
-                    gamingLock
+                    false
                 )
             }.getOrDefault(false)
             mainHandler.post { handleClientStartResult(started, hostAddr, gen) }

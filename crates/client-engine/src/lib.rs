@@ -30,8 +30,8 @@ use audioshare_protocol::sequencer::{
 };
 pub use audioshare_protocol::StreamPreset;
 use audioshare_protocol::wire::{
-    is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, ParsedPacket, WireError,
-    CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC,
+    is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, HostStatePacket, ParsedPacket, WireError,
+    CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC, HOST_STATE_LEN, HOST_STATE_MAGIC,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -1476,6 +1476,7 @@ pub(super) struct RxFeedbackCommandState {
     initial_quality_pending: bool,
     last_gaming_lock_state: Option<bool>,
     last_preset_state: Option<StreamPreset>,
+    synced_from_host: bool,
 }
 
 impl RxFeedbackCommandState {
@@ -1490,6 +1491,7 @@ impl RxFeedbackCommandState {
             initial_quality_pending: startup.initial_quality_cmd != 0,
             last_gaming_lock_state: None,
             last_preset_state: None,
+            synced_from_host: false,
         }
     }
 
@@ -1499,11 +1501,24 @@ impl RxFeedbackCommandState {
         preset_now: StreamPreset,
         elapsed_since_last: Duration,
     ) -> Option<u8> {
+        // On initial connect in default (Balanced, gaming_lock=false), seed
+        // local state without emitting `40` so the first handshake packet uses
+        // `requested_mode = 0` and never demotes a PC host that is in Gaming.
+        if self.last_gaming_lock_state.is_none()
+            && self.last_preset_state.is_none()
+            && !gaming_lock_now
+            && preset_now == StreamPreset::Balanced
+        {
+            self.last_gaming_lock_state = Some(false);
+            self.last_preset_state = Some(StreamPreset::Balanced);
+            return None;
+        }
         let preset_changed = self.last_preset_state != Some(preset_now);
         if self.last_preset_state.is_some_and(|p| p != preset_now) {
             self.manual_quality_override = false;
             self.active_quality_cmd = 0;
             self.initial_quality_pending = false;
+            self.synced_from_host = false;
         }
         if self.last_gaming_lock_state == Some(gaming_lock_now)
             && !preset_changed
@@ -1511,7 +1526,11 @@ impl RxFeedbackCommandState {
         {
             return None;
         }
-        let cmd = if !self.manual_quality_override
+        // Only emit a StreamPreset command (42..=44) when the client's preset
+        // actually changed; periodic 2 s heartbeats only refresh gaming-lock
+        // status (40/41) so they never overwrite a PC host-side Stream Feel change.
+        let cmd = if preset_changed
+            && !self.manual_quality_override
             && gaming_lock_now == preset_now.enables_gaming_lock()
             && (preset_now != StreamPreset::Balanced
                 || self.last_preset_state.is_some_and(|p| p != preset_now))
@@ -1530,6 +1549,7 @@ impl RxFeedbackCommandState {
     pub(super) fn on_command_taken(&mut self, cmd: u8) {
         if (1..=5).contains(&cmd) {
             self.active_quality_cmd = cmd;
+            self.synced_from_host = false;
             if self.initial_quality_pending {
                 self.initial_quality_pending = false;
             } else {
@@ -1541,14 +1561,32 @@ impl RxFeedbackCommandState {
             self.manual_quality_override = false;
             self.active_quality_cmd = 0;
             self.initial_quality_pending = false;
+            self.synced_from_host = false;
             self.last_preset_state = Some(preset);
             self.last_gaming_lock_state = Some(preset.enables_gaming_lock());
         }
     }
 
+    /// Synchronize local feedback tracking when the host broadcasts an
+    /// authoritative `ASULHST3` state update so the client does not echo the
+    /// host's own change back.
+    pub(super) fn sync_from_host(&mut self, preset: StreamPreset, gaming_lock: bool) {
+        self.manual_quality_override = false;
+        self.active_quality_cmd = 0;
+        self.initial_quality_pending = false;
+        self.synced_from_host = true;
+        self.last_preset_state = Some(preset);
+        self.last_gaming_lock_state = Some(gaming_lock);
+    }
+
     pub(super) fn on_socket_rebound(&mut self, telemetry: &ClientTelemetry, preset_now: StreamPreset) {
-        self.last_gaming_lock_state = None;
-        self.last_preset_state = None;
+        // If current preset/profile came from the host (`ASULHST3`), keep it
+        // suppressed across socket rebinds so reconnecting does not emit a
+        // synthetic `44` (Audiophile) that downgrades a 24-bit Lossless host.
+        if !self.synced_from_host {
+            self.last_gaming_lock_state = None;
+            self.last_preset_state = None;
+        }
         if self.active_quality_cmd != 0
             && (self.manual_quality_override || preset_now == StreamPreset::Balanced)
             && telemetry.pending_media_command.load(Ordering::Relaxed) == 0
@@ -3038,6 +3076,10 @@ pub struct ClientTelemetry {
     pub gaming_mode_hard_lock: AtomicBool,
     /// Active [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile).
     pub latency_preset: AtomicU8,
+    /// Packed latest host-authoritative state received via `ASULHST3`:
+    /// `(rev << 16) | (gaming_lock << 12) | (quality_profile << 4) | stream_preset`.
+    /// `0` until the first `ASULHST3` packet arrives in the current session.
+    pub host_synced_state_packed: AtomicU64,
     /// Monotonic counter bumped by [`Self::request_socket_rebind`] (e.g. from
     /// Android's `NetworkCallback`) to trigger an immediate (<50 ms) UDP socket
     /// rebind instead of waiting for the 3 s silence blackout timer.
@@ -3151,6 +3193,7 @@ impl ClientTelemetry {
             enable_night_mode: AtomicBool::new(false),
             gaming_mode_hard_lock: AtomicBool::new(false),
             latency_preset: AtomicU8::new(0),
+            host_synced_state_packed: AtomicU64::new(0),
             force_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(false),
             reclaim_exclusive_mmap: AtomicBool::new(false),
@@ -3285,6 +3328,22 @@ impl QuantumWorkTracker {
 impl ClientTelemetry {
     /// Apply a high-level [`StreamPreset`]: updates `latency_preset`, syncs
     /// `gaming_mode_hard_lock` (`preset.enables_gaming_lock()`), and queues the
+    /// Pack an incoming `ASULHST3` state update into a single atomic `u64` for
+    /// lock-free JNI / desktop UI consumption:
+    /// `(rev << 16) | (gaming_lock << 12) | (quality_profile << 4) | stream_preset`.
+    #[inline]
+    pub fn pack_host_synced_state(
+        stream_preset: u8,
+        quality_profile: u8,
+        gaming_lock: bool,
+        rev: u16,
+    ) -> u64 {
+        (u64::from(rev) << 16)
+            | (u64::from(gaming_lock) << 12)
+            | (u64::from(quality_profile & 0x0F) << 4)
+            | u64::from(stream_preset & 0x0F)
+    }
+
     /// wire `preset.to_requested_mode()` feedback command to the host.
     pub fn set_stream_preset(&self, preset: StreamPreset) {
         self.latency_preset.store(preset.as_u8(), Ordering::Relaxed);
@@ -3947,6 +4006,7 @@ impl ClientEngine {
                 options.gaming_mode_hard_lock || options.latency_preset.enables_gaming_lock(),
             ),
             latency_preset: AtomicU8::new(options.latency_preset.as_u8()),
+            host_synced_state_packed: AtomicU64::new(0),
             force_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(config.dolby_effects),
             reclaim_exclusive_mmap: AtomicBool::new(false),
@@ -4496,6 +4556,8 @@ impl ClientEngine {
         let mut clean_recovery_windows: u16 = 0;
         let mut clean_recovery_trim_until: Option<Instant> = None;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
+        let mut last_host_state_seq: u32 = 0;
+        let mut host_state_rev: u16 = 0;
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
@@ -4852,6 +4914,9 @@ impl ClientEngine {
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
             let silence_blackout_now =
                 !dtx_silent_now && last_packet_instant.elapsed() >= Duration::from_secs(3);
+            if silence_blackout_now {
+                last_host_state_seq = 0;
+            }
             let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
                 || silence_blackout_now
             {
@@ -5048,6 +5113,7 @@ impl ClientEngine {
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
+                            last_host_state_seq = 0;
                             if active_key.is_none() {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
@@ -5185,6 +5251,43 @@ impl ClientEngine {
                 }
                 packets_drained = packets_drained.saturating_add(1);
 
+                // Handle authenticated Host -> Client Stream Feel / Quality Profile sync (`ASULHST3`)
+                if len == HOST_STATE_LEN && &recv_buf[..8] == HOST_STATE_MAGIC {
+                    match HostStatePacket::decode_verified(&recv_buf[..len], active_key.as_ref()) {
+                        Some(host_state) => {
+                            let is_newer = last_host_state_seq == 0
+                                || (host_state.state_seq == 1 && last_host_state_seq != 1)
+                                || (host_state.state_seq.wrapping_sub(last_host_state_seq) as i32)
+                                    > 0;
+                            if is_newer {
+                                last_host_state_seq = host_state.state_seq;
+                                let preset = StreamPreset::from_u8(host_state.stream_preset);
+                                let qp = host_state.quality_profile.min(4);
+                                telemetry
+                                    .latency_preset
+                                    .store(preset.as_u8(), Ordering::Relaxed);
+                                telemetry
+                                    .gaming_mode_hard_lock
+                                    .store(host_state.gaming_lock, Ordering::Relaxed);
+                                cmd_state.sync_from_host(preset, host_state.gaming_lock);
+                                host_state_rev = host_state_rev.wrapping_add(1).max(1);
+                                telemetry.host_synced_state_packed.store(
+                                    ClientTelemetry::pack_host_synced_state(
+                                        preset.as_u8(),
+                                        qp,
+                                        host_state.gaming_lock,
+                                        host_state_rev,
+                                    ),
+                                    Ordering::Release,
+                                );
+                            }
+                        }
+                        None => {
+                            telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
                 // Ignore control packets (ASULTRA1 / ASULCTRL) if received on shared port 65530
                 if len >= 8
                     && (&recv_buf[..8] == CONTROL_MAGIC_HELLO
@@ -11303,15 +11406,42 @@ mod tests {
             Some(41)
         );
 
-        // Explicitly applying a new preset clears the manual override and restores preset mode.
+        // Explicitly applying a new preset clears the manual override.
+        // Subsequent 2 s periodic heartbeats only refresh gaming-lock (40/41) so
+        // they never overwrite a PC host-side Stream Feel change.
         state.on_command_taken(StreamPreset::Audiophile.to_requested_mode());
         assert!(!state.manual_quality_override);
         assert_eq!(state.active_quality_cmd, 0);
         assert_eq!(
             state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(3)),
-            Some(StreamPreset::Audiophile.to_requested_mode())
+            Some(40)
+        );
+        // Host-synced state suppresses echo back to the host.
+        state.sync_from_host(StreamPreset::Gaming, true);
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            None
         );
 
+        // Host-synced Audiophile (including 24-bit Lossless) must NOT emit a
+        // synthetic `44` on socket rebind that would downgrade the host to 16-bit.
+        state.sync_from_host(StreamPreset::Audiophile, false);
+        state.on_socket_rebound(&tel, StreamPreset::Audiophile);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(0)),
+            None
+        );
+
+        // Fresh default join (Balanced, gaming_lock=false) must NOT emit `40`
+        // on initial connect so it never clobbers a host in Gaming preset.
+        let mut fresh = RxFeedbackCommandState::new(&ClientStartupOptions::default());
+        assert_eq!(
+            fresh.poll_heartbeat_command(false, StreamPreset::Balanced, Duration::from_secs(0)),
+            None
+        );
+
+        // Client-selected Audiophile (not host-synced) still refreshes on rebind.
+        state.on_command_taken(StreamPreset::Audiophile.to_requested_mode());
         // Rebind on non-Balanced preset without override keeps bitrate (33) and lets preset refresh.
         tel.pending_media_command.store(0, Ordering::Relaxed);
         tel.pending_bitrate_command.store(0, Ordering::Relaxed);

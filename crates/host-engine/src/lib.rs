@@ -24,8 +24,8 @@ use audioshare_protocol::opus_codec::{
 };
 use audioshare_protocol::wire::{
     is_legacy_v2_feedback, is_legacy_v2_packet, pack_datagram_with_key, ClientFeedbackPacket,
-    CodecMode, FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC, HEADER_LEN,
-    MAC_TAG_LEN,
+    CodecMode, FeedbackReplayWindow, HostStatePacket, StreamPreset, WireHeader,
+    CONTROL_FEEDBACK_MAGIC, HEADER_LEN, HOST_STATE_LEN, MAC_TAG_LEN,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -2341,6 +2341,55 @@ pub fn should_broadcast_group_sync(enable_group_sync: bool, active_targets: usiz
     enable_group_sync && active_targets >= 2
 }
 
+/// Derive the matching [`StreamPreset`] when a remote client sends a direct
+/// [`QualityProfile`] command (`1..=5`).
+#[inline]
+pub fn stream_preset_for_quality_profile(
+    profile: QualityProfile,
+    gaming_lock: bool,
+) -> StreamPreset {
+    match profile {
+        QualityProfile::SmartAuto | QualityProfile::MaxStability24Ghz => StreamPreset::Balanced,
+        QualityProfile::StudioLossless | QualityProfile::StudioLossless24Bit => {
+            StreamPreset::Audiophile
+        }
+        QualityProfile::LowLatencyCompressed => {
+            if gaming_lock {
+                StreamPreset::Gaming
+            } else {
+                StreamPreset::Balanced
+            }
+        }
+    }
+}
+
+#[inline]
+fn send_host_state_packet(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    active_key: Option<&SessionKey>,
+    stream_preset: u8,
+    quality_profile: u8,
+    gaming_lock: bool,
+    state_seq: u32,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let pkt = HostStatePacket {
+        stream_preset,
+        quality_profile,
+        gaming_lock,
+        state_seq,
+        auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
+    };
+    let mut raw = [0u8; HOST_STATE_LEN];
+    pkt.encode_signed(active_key, &mut raw);
+    for &addr in targets {
+        let _ = socket.send_to(&raw, addr);
+    }
+}
+
 pub struct HostTelemetry {
     pub packets_sent: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -2350,6 +2399,11 @@ pub struct HostTelemetry {
     pub configured_subframes_per_packet: AtomicU8,
     pub active_codec_mode: AtomicU8,
     pub quality_profile: AtomicU8,
+    /// Active high-level [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+    /// synchronized bidirectionally between host UI and connected receivers via `ASULHST3`.
+    pub stream_preset: AtomicU8,
+    /// Host-side 5 ms gaming hard-lock state paired with `stream_preset` for `ASULHST3` sync.
+    pub host_gaming_lock: AtomicBool,
     /// Opt-in compressed-codec backend switch. `false` (default) keeps the
     /// pure-Rust VBR codec; `true` routes compressed profiles through the
     /// bundled pure-Rust Opus encoder. Lossless profiles ignore this flag.
@@ -2436,6 +2490,8 @@ impl Default for HostTelemetry {
             configured_subframes_per_packet: AtomicU8::new(1),
             active_codec_mode: AtomicU8::new(0),
             quality_profile: AtomicU8::new(QualityProfile::SmartAuto as u8),
+            stream_preset: AtomicU8::new(StreamPreset::Balanced.as_u8()),
+            host_gaming_lock: AtomicBool::new(false),
             prefer_opus: AtomicBool::new(true),
             client_gaming_lock: AtomicBool::new(false),
             any_wifi_client: AtomicBool::new(false),
@@ -2925,6 +2981,8 @@ impl HostEngine {
             configured_subframes_per_packet: AtomicU8::new(config.subframes_per_packet.clamp(1, 4)),
             active_codec_mode: AtomicU8::new(CodecMode::StudioLosslessLpc as u8),
             quality_profile: AtomicU8::new(QualityProfile::SmartAuto as u8),
+            stream_preset: AtomicU8::new(StreamPreset::Balanced.as_u8()),
+            host_gaming_lock: AtomicBool::new(false),
             prefer_opus: AtomicBool::new(true),
             client_gaming_lock: AtomicBool::new(false),
             any_wifi_client: AtomicBool::new(
@@ -4126,6 +4184,13 @@ impl HostEngine {
         let mut last_logged_bitrate_kbps = telemetry.effective_bitrate_kbps.load(Ordering::Relaxed);
         let mut last_profile =
             QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
+        let mut host_state_seq: u32 = 1;
+        let mut last_broadcast_host_state = (
+            telemetry.stream_preset.load(Ordering::Relaxed),
+            telemetry.quality_profile.load(Ordering::Relaxed),
+            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+        );
+        let mut host_state_repeat_at: Option<Instant> = None;
 
         // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
         // every tick avoids ~12 KB of stack zero-initialization.
@@ -4155,6 +4220,41 @@ impl HostEngine {
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
             }
+            let current_host_state = (
+                telemetry.stream_preset.load(Ordering::Relaxed),
+                telemetry.quality_profile.load(Ordering::Relaxed),
+                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            );
+            if current_host_state != last_broadcast_host_state {
+                host_state_seq = host_state_seq.wrapping_add(1).max(1);
+                last_broadcast_host_state = current_host_state;
+                if !cached_targets.is_empty() {
+                    send_host_state_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        current_host_state.0,
+                        current_host_state.1,
+                        current_host_state.2,
+                        host_state_seq,
+                    );
+                    host_state_repeat_at = Some(tick_now + Duration::from_millis(120));
+                }
+            } else if host_state_repeat_at.is_some_and(|at| tick_now >= at) {
+                host_state_repeat_at = None;
+                if !cached_targets.is_empty() {
+                    send_host_state_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        last_broadcast_host_state.0,
+                        last_broadcast_host_state.1,
+                        last_broadcast_host_state.2,
+                        host_state_seq,
+                    );
+                }
+            }
+
             let current_clients_version = clients_version.load(Ordering::Acquire);
             if current_clients_version != clients_version_seen {
                 if let Ok(map) = clients.lock() {
@@ -4432,6 +4532,15 @@ impl HostEngine {
                                 Instant::now() + JOIN_PROFILE_OVERRIDE_GRACE,
                             );
                         }
+                        send_host_state_packet(
+                            &socket,
+                            &[src_addr],
+                            active_key_cache.as_ref(),
+                            telemetry.stream_preset.load(Ordering::Relaxed),
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            host_state_seq,
+                        );
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
                             format!(
@@ -4645,14 +4754,46 @@ impl HostEngine {
                             cmd_now,
                         ) {
                             if let Some(preset) = preset_update {
+                                telemetry
+                                    .stream_preset
+                                    .store(preset.as_u8(), Ordering::Relaxed);
+                                telemetry
+                                    .host_gaming_lock
+                                    .store(preset.enables_gaming_lock(), Ordering::Relaxed);
                                 telemetry.quality_profile.store(
                                     preset.default_quality_profile() as u8,
                                     Ordering::Relaxed,
                                 );
                             } else if (1..=5).contains(&fb.requested_mode) {
+                                let qp = QualityProfile::from_u8(fb.requested_mode - 1);
                                 telemetry
                                     .quality_profile
-                                    .store(fb.requested_mode - 1, Ordering::Relaxed);
+                                    .store(qp as u8, Ordering::Relaxed);
+                                let derived_preset = stream_preset_for_quality_profile(
+                                    qp,
+                                    telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                                );
+                                telemetry
+                                    .stream_preset
+                                    .store(derived_preset.as_u8(), Ordering::Relaxed);
+                            } else if fb.requested_mode == 40
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
+                                if StreamPreset::from_u8(
+                                    telemetry.stream_preset.load(Ordering::Relaxed),
+                                ) == StreamPreset::Gaming
+                                {
+                                    telemetry
+                                        .stream_preset
+                                        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+                                }
+                            } else if fb.requested_mode == 41
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
                             } else {
                                 let kbps = match fb.requested_mode {
                                     30 => Some(96u16),
@@ -4669,6 +4810,17 @@ impl HostEngine {
                         }
                     }
 
+                    if newly_joined || fb.feedback_seq <= 2 {
+                        send_host_state_packet(
+                            &socket,
+                            &[src_addr],
+                            active_key_cache.as_ref(),
+                            telemetry.stream_preset.load(Ordering::Relaxed),
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            host_state_seq,
+                        );
+                    }
                     if newly_joined {
                         audioshare_protocol::diagnostics::info(
                             "host-clients",

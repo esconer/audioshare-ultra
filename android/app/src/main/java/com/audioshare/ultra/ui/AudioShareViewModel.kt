@@ -79,7 +79,8 @@ data class TelemetrySnapshot(
     // v1.1 hooks (gracefully default to vuPeak / false until Wave 1B extends the JNI array)
     val stereoVuLeft: Long = vuPeak,
     val stereoVuRight: Long = vuPeak,
-    val wireProtocolMismatch: Boolean = false
+    val wireProtocolMismatch: Boolean = false,
+    val hostSyncedStatePacked: Long = 0L
 ) {
     operator fun get(index: Int): Long = when (index) {
         0 -> rxPackets
@@ -110,12 +111,13 @@ data class TelemetrySnapshot(
         25 -> stereoVuLeft
         26 -> stereoVuRight
         27 -> if (wireProtocolMismatch) 1L else 0L
+        28 -> hostSyncedStatePacked
         else -> 0L
     }
 
     /** Drop-in replacement for the old `LongArray.getOrElse(i) { default }` reads. */
     fun getOrElse(index: Int, defaultValue: () -> Long): Long =
-        if (index in 0..27) get(index) else defaultValue()
+        if (index in 0..28) get(index) else defaultValue()
 
     companion object {
         fun fromRaw(raw: LongArray): TelemetrySnapshot {
@@ -123,6 +125,7 @@ data class TelemetrySnapshot(
             val vuL = if (raw.size > 25) raw[25] else peak
             val vuR = if (raw.size > 26) raw[26] else peak
             val mismatch = if (raw.size > 27) raw[27] != 0L else false
+            val hostSynced = if (raw.size > 28) raw[28] else 0L
             return TelemetrySnapshot(
                 rxPackets = raw.getOrElse(0) { 0L },
                 losslessFrames = raw.getOrElse(1) { 0L },
@@ -151,7 +154,8 @@ data class TelemetrySnapshot(
                 vuPeak = peak,
                 stereoVuLeft = vuL,
                 stereoVuRight = vuR,
-                wireProtocolMismatch = mismatch
+                wireProtocolMismatch = mismatch,
+                hostSyncedStatePacked = hostSynced
             )
         }
     }
@@ -411,6 +415,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
      * [uiState] unless [AudioShareUiState.btEarbudsDetected] or
      * [AudioShareUiState.wireProtocolMismatch] actually changes.
      */
+    private var lastAppliedHostStateRev: Long = 0L
+    private var wasConnectedForHostSync: Boolean = false
+
     fun updateTelemetry(raw: LongArray) {
         val snap = TelemetrySnapshot.fromRaw(raw)
         _telemetry.value = snap
@@ -424,13 +431,53 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         }
         val btDetected = snap.btMs > 0L
         val mismatch = snap.wireProtocolMismatch
-        if (_uiState.value.btEarbudsDetected != btDetected ||
+        val isConnectedNow = _uiState.value.isConnected
+        val justConnected = isConnectedNow && !wasConnectedForHostSync
+        wasConnectedForHostSync = isConnectedNow
+        val hostPacked = snap.hostSyncedStatePacked
+        if (!isConnectedNow || hostPacked == 0L) {
+            lastAppliedHostStateRev = 0L
+        }
+        val hostRev = (hostPacked ushr 16) and 0xFFFFL
+        val applyHostState = isConnectedNow &&
+            hostRev != 0L &&
+            hostRev != lastAppliedHostStateRev
+        if (applyHostState) {
+            lastAppliedHostStateRev = hostRev
+        }
+        // On a fresh connect before ASULHST3 arrives (or on legacy hosts that
+        // never send ASULHST3), align live session UI to the native engine's
+        // neutral startup state (Balanced, Auto, gamingLock=false) without
+        // modifying SharedPreferences.
+        val resetForFreshConnect = justConnected && !applyHostState
+        val hostPreset = (hostPacked and 0x0FL).toInt().coerceIn(0, 2)
+        val hostQuality = ((hostPacked ushr 4) and 0x0FL).toInt().coerceIn(0, 4)
+        val hostGamingLock = ((hostPacked ushr 12) and 0x1L) != 0L
+
+        if (applyHostState ||
+            resetForFreshConnect ||
+            _uiState.value.btEarbudsDetected != btDetected ||
             _uiState.value.wireProtocolMismatch != mismatch
         ) {
             _uiState.update { st ->
                 st.copy(
                     btEarbudsDetected = btDetected,
-                    wireProtocolMismatch = mismatch
+                    wireProtocolMismatch = mismatch,
+                    streamPreset = when {
+                        applyHostState -> hostPreset
+                        resetForFreshConnect -> 0
+                        else -> st.streamPreset
+                    },
+                    qualityMode = when {
+                        applyHostState -> hostQuality
+                        resetForFreshConnect -> 0
+                        else -> st.qualityMode
+                    },
+                    gamingLock = when {
+                        applyHostState -> hostGamingLock
+                        resetForFreshConnect -> false
+                        else -> st.gamingLock
+                    }
                 )
             }
         }
