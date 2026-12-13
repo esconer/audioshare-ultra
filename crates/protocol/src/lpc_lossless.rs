@@ -522,6 +522,7 @@ fn clamp_i16_fast(v: i32) -> i32 {
 }
 
 /// Fast bit-exact 1-bit BFP VBR encode step (`min_step == VBR_MIN_STEP`).
+#[allow(dead_code)]
 #[inline(always)]
 fn vbr_enc_step_w1(s: i32, prev1: &mut i32, step: &mut i32, prev_bit: &mut u8) -> u64 {
     let st = *step;
