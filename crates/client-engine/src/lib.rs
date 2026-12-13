@@ -1456,6 +1456,63 @@ pub fn trim_clean_recovery_backlog_with_hal(
 /// any slot is non-zero) instead of the later store overwriting the earlier
 /// one. Gaming lock is last because it is refreshed every two seconds and must
 /// never delay a one-shot user action.
+/// Account for a primary entry whose starting sequence `s` is already behind
+/// `next_play_seq`. For a single native multi-subframe Opus frame (`span > 1`,
+/// e.g. 5.0 ms = 2 sf or 10.0 ms = 4 sf), counts and consumes every covered
+/// subframe `k in 0..span` that is behind `next_play_seq` so late-drop metrics
+/// and `LateDropCushionTracker::missed_ring` never undercount or leak slots.
+#[inline]
+pub(super) fn account_late_primary_entry(
+    s: u16,
+    next_play_seq: u16,
+    single_native_opus_span: u16,
+    window: &mut LossWindow,
+    late_drop_tracker: &mut LateDropCushionTracker,
+) -> (u32, u16) {
+    let span = single_native_opus_span.max(1);
+    let mut dropped: u32 = 0;
+    let mut max_late_sf: u16 = 0;
+    for k in 0..span {
+        let sk = s.wrapping_add(k);
+        if (sk.wrapping_sub(next_play_seq) as i16) < 0 {
+            dropped += 1;
+            if let Some(late_sf) = late_drop_tracker.consume_missed_late_arrival(sk, next_play_seq)
+            {
+                max_late_sf = max_late_sf.max(late_sf);
+            }
+        }
+    }
+    if dropped > 0 {
+        window.record_late_drop(dropped);
+    }
+    (dropped, max_late_sf)
+}
+
+/// Returns `true` when any outbound control command slot is non-zero.
+#[inline]
+pub(super) fn has_pending_outbound_commands(telemetry: &ClientTelemetry) -> bool {
+    telemetry.pending_media_command.load(Ordering::Relaxed) != 0
+        || telemetry
+            .pending_codec_backend_command
+            .load(Ordering::Relaxed)
+            != 0
+        || telemetry.pending_bitrate_command.load(Ordering::Relaxed) != 0
+        || telemetry
+            .pending_gaming_lock_command
+            .load(Ordering::Relaxed)
+            != 0
+}
+
+/// Returns `true` when the RX loop should sleep in `wait_udp_readable`.
+/// Skips sleeping while refill can make progress OR while outbound commands
+/// remain queued (each loop pass drains 1 of the 4 atomic slots via
+/// `take_pending_command`, so multi-command bursts flush in <0.1 ms with zero
+/// busy-spin).
+#[inline]
+pub(super) fn should_poll_udp_socket(refill_poll: bool, has_pending_commands: bool) -> bool {
+    !refill_poll && !has_pending_commands
+}
+
 #[inline]
 pub(super) fn take_pending_command(
     media: &AtomicU8,
@@ -1487,6 +1544,7 @@ pub(super) fn preset_default_quality_cmd(preset: StreamPreset) -> u8 {
 /// the client RX thread so mid-session overrides are neither clobbered by the
 /// 2 s preset refresh nor overwritten with stale connect-time startup options on
 /// a UDP socket rebind.
+#[derive(Clone, Copy)]
 pub(super) struct RxFeedbackCommandState {
     pub(super) active_quality_cmd: u8,
     pub(super) active_bitrate_cmd: u8,
@@ -1620,6 +1678,46 @@ impl RxFeedbackCommandState {
                 .pending_bitrate_command
                 .store(self.active_bitrate_cmd, Ordering::Relaxed);
         }
+    }
+}
+
+/// Install a polled heartbeat/preset command into `pending_gaming_lock_command`
+/// only if the slot is still empty (`0`), using a CAS so a concurrent UI
+/// `set_stream_preset` (`42..=44`) is never clobbered.
+#[inline]
+pub(super) fn try_install_heartbeat_command(
+    pending_gaming_lock_command: &AtomicU8,
+    cmd: u8,
+) -> bool {
+    pending_gaming_lock_command
+        .compare_exchange(0, cmd, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Poll `cmd_state` and atomically install the resulting command if
+/// `pending_gaming_lock_command` is still `0`. On CAS failure (concurrent UI
+/// command), rolls back `cmd_state` and returns `false`.
+#[inline]
+pub(super) fn try_queue_heartbeat_command(
+    cmd_state: &mut RxFeedbackCommandState,
+    pending_gaming_lock_command: &AtomicU8,
+    gaming_lock_now: bool,
+    preset_now: StreamPreset,
+    elapsed_since_last: Duration,
+) -> bool {
+    if pending_gaming_lock_command.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    let prev_state = *cmd_state;
+    let Some(cmd) = cmd_state.poll_heartbeat_command(gaming_lock_now, preset_now, elapsed_since_last)
+    else {
+        return false;
+    };
+    if try_install_heartbeat_command(pending_gaming_lock_command, cmd) {
+        true
+    } else {
+        *cmd_state = prev_state;
+        false
     }
 }
 
@@ -3014,6 +3112,60 @@ impl PacketTraceBatch {
             }
         }
         self.len = 0;
+    }
+}
+
+/// Number of 2.5 ms subframes buffered locally on the RX thread before taking
+/// a single non-blocking `try_lock` on [`AudioSnapshotRing`], cutting mutex
+/// RMWs 16× (from 400 Hz down to 25 Hz = 40 ms batches) with zero RT-path
+/// heap allocations.
+const AUDIO_SNAPSHOT_BATCH_SIZE: usize = 16;
+
+/// Zero-RT-allocation RX-thread batch buffer for [`AudioSnapshotRing`].
+/// Backed by a single pre-allocated boxed slice so the RX loop stack frame
+/// stays small on Android threads.
+struct AudioSnapshotBatch {
+    subframes: Box<[[f32; SUBFRAME_STEREO_SAMPLES]]>,
+    len: usize,
+}
+
+impl AudioSnapshotBatch {
+    fn new() -> Self {
+        Self {
+            subframes: vec![[0.0f32; SUBFRAME_STEREO_SAMPLES]; AUDIO_SNAPSHOT_BATCH_SIZE]
+                .into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, subframe: &[f32; SUBFRAME_STEREO_SAMPLES], ring: &Mutex<AudioSnapshotRing>) {
+        if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            self.flush(ring);
+        }
+        self.subframes[self.len] = *subframe;
+        self.len += 1;
+        if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            self.flush(ring);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, ring: &Mutex<AudioSnapshotRing>) {
+        if self.len == 0 {
+            return;
+        }
+        if let Ok(mut guard) = ring.try_lock() {
+            for sf in &self.subframes[..self.len] {
+                guard.push_subframe(sf);
+            }
+            self.len = 0;
+        } else if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            // Ring is momentarily contended (e.g. `export_snapshot_wav()` is
+            // copying the 30 s WAV buffer). Drop the full batch rather than
+            // blocking the RT thread or overflowing `self.subframes`.
+            self.len = 0;
+        }
     }
 }
 
@@ -4622,6 +4774,7 @@ impl ClientEngine {
         let trace_epoch = Instant::now();
         let mut trace_tracker = LivePacketTraceTracker::default();
         let mut trace_batch = PacketTraceBatch::default();
+        let mut snapshot_batch = AudioSnapshotBatch::new();
         let mut trace_was_enabled = telemetry.packet_trace_enabled.load(Ordering::Relaxed);
         let mut last_audio_codec_mode: Option<CodecMode> = None;
         let mut last_played_codec_mode: Option<CodecMode> = None;
@@ -4759,6 +4912,7 @@ impl ClientEngine {
         let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {
+            let mut pass_now = Instant::now();
             let current_key_version = key_version.load(Ordering::Acquire);
             if current_key_version != cached_key_version {
                 cached_key_version = current_key_version;
@@ -4813,7 +4967,7 @@ impl ClientEngine {
                     .unwrap_or(false);
                 let retry_due = desktop_stream.is_none()
                     && last_desktop_open_attempt
-                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                        .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_millis(500))
                         .unwrap_or(true);
                 if failed || retry_due {
                     *desktop_stream = None;
@@ -4825,7 +4979,9 @@ impl ClientEngine {
                         *desktop_stream =
                             Some((stream, rate, err, observed_frames, ring_underruns));
                     }
-                    last_desktop_open_attempt = Some(Instant::now());
+                    let reopened_now = Instant::now();
+                    last_desktop_open_attempt = Some(reopened_now);
+                    pass_now = reopened_now;
                     finish_output_reopen!();
                 }
             }
@@ -4841,7 +4997,9 @@ impl ClientEngine {
                 let bt_active = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                 let retry_due = aaudio_guard.is_none()
                     && last_aaudio_open_attempt
-                        .map(|attempt| attempt.elapsed() >= Duration::from_millis(500))
+                        .map(|attempt| {
+                            pass_now.saturating_duration_since(attempt) >= Duration::from_millis(500)
+                        })
                         .unwrap_or(true);
                 let disconnected = aaudio_guard
                     .as_ref()
@@ -4857,7 +5015,9 @@ impl ClientEngine {
                 // handled immediately.
                 let route_change = bt_active != last_bt_active;
                 let recent_open = last_aaudio_open_attempt
-                    .map(|attempt| attempt.elapsed() < Duration::from_millis(300))
+                    .map(|attempt| {
+                        pass_now.saturating_duration_since(attempt) < Duration::from_millis(300)
+                    })
                     .unwrap_or(false);
                 // While Dolby is ON, AAudio is already on the shared normal
                 // mixer, and when leaving BT for speaker/wired while already on
@@ -4937,6 +5097,7 @@ impl ClientEngine {
                     // Re-anchor debounce AFTER the blocking HAL open completes so a
                     // 300+ ms open cannot expire its own 300 ms debounce window.
                     let opened_now = Instant::now();
+                    pass_now = opened_now;
                     last_aaudio_open_attempt = Some(opened_now);
                     aaudio_opened_at = opened_now;
                     last_xrun_tune_poll = opened_now;
@@ -4949,7 +5110,7 @@ impl ClientEngine {
                     // stale BT `max_group_delay_ms` instead of echoing it for
                     // up to 500 ms and injecting spurious Group Sync silence.
                     telemetry.downstream_hw_delay_ms.store(0, Ordering::Relaxed);
-                    if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(1)) {
+                    if let Some(earlier) = opened_now.checked_sub(Duration::from_secs(1)) {
                         last_feedback = earlier;
                     }
                 }
@@ -4960,8 +5121,10 @@ impl ClientEngine {
             // any initial 1x-burst XRun recovers within ~100 ms instead of 500 ms.
             #[cfg(target_os = "android")]
             {
-                if last_hw_latency_poll.elapsed() >= Duration::from_millis(500) {
-                    last_hw_latency_poll = Instant::now();
+                if pass_now.saturating_duration_since(last_hw_latency_poll)
+                    >= Duration::from_millis(500)
+                {
+                    last_hw_latency_poll = pass_now;
                     if let Some(delay_ms) = aaudio_guard
                         .as_ref()
                         .and_then(|guard| guard.measure_hardware_latency_ms())
@@ -4971,13 +5134,15 @@ impl ClientEngine {
                             .store(delay_ms, Ordering::Relaxed);
                     }
                 }
-                let tune_interval = if aaudio_opened_at.elapsed() < Duration::from_secs(5) {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_millis(500)
-                };
-                if last_xrun_tune_poll.elapsed() >= tune_interval {
-                    last_xrun_tune_poll = Instant::now();
+                let tune_interval =
+                    if pass_now.saturating_duration_since(aaudio_opened_at) < Duration::from_secs(5)
+                    {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(500)
+                    };
+                if pass_now.saturating_duration_since(last_xrun_tune_poll) >= tune_interval {
+                    last_xrun_tune_poll = pass_now;
                     if let Some(guard) = aaudio_guard.as_mut() {
                         telemetry.aaudio_xrun_count.store(
                             aaudio_xrun_base.saturating_add(guard.xrun_count()),
@@ -4999,17 +5164,14 @@ impl ClientEngine {
             let gaming_lock_now = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
             let preset_now =
                 StreamPreset::from_u8(telemetry.latency_preset.load(Ordering::Relaxed));
-            if telemetry.pending_gaming_lock_command.load(Ordering::Acquire) == 0 {
-                if let Some(cmd) = cmd_state.poll_heartbeat_command(
-                    gaming_lock_now,
-                    preset_now,
-                    last_gaming_feedback.elapsed(),
-                ) {
-                    telemetry
-                        .pending_gaming_lock_command
-                        .store(cmd, Ordering::Release);
-                    last_gaming_feedback = Instant::now();
-                }
+            if try_queue_heartbeat_command(
+                &mut cmd_state,
+                &telemetry.pending_gaming_lock_command,
+                gaming_lock_now,
+                preset_now,
+                pass_now.saturating_duration_since(last_gaming_feedback),
+            ) {
+                last_gaming_feedback = pass_now;
             }
 
             // While connecting (0 packets received) or recovering from a
@@ -5019,8 +5181,8 @@ impl ClientEngine {
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
             let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
-            let silence_blackout_now =
-                !dtx_silent_now && last_packet_instant.elapsed() >= Duration::from_secs(3);
+            let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
+            let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
             if silence_blackout_now {
                 last_host_state_seq = 0;
             }
@@ -5031,22 +5193,13 @@ impl ClientEngine {
             } else {
                 Duration::from_millis(500)
             };
-            let periodic_due = last_feedback.elapsed() >= feedback_interval;
+            let periodic_due = pass_now.saturating_duration_since(last_feedback) >= feedback_interval;
             if periodic_due
                 || forced_rebind_requested
-                || telemetry.pending_media_command.load(Ordering::Relaxed) != 0
-                || telemetry
-                    .pending_codec_backend_command
-                    .load(Ordering::Relaxed)
-                    != 0
-                || telemetry.pending_bitrate_command.load(Ordering::Relaxed) != 0
-                || telemetry
-                    .pending_gaming_lock_command
-                    .load(Ordering::Relaxed)
-                    != 0
+                || has_pending_outbound_commands(&telemetry)
             {
                 telemetry.seconds_since_last_packet.store(
-                    last_packet_instant.elapsed().as_secs().min(65535) as u16,
+                    since_last_packet.as_secs().min(65535) as u16,
                     Ordering::Relaxed,
                 );
 
@@ -5063,7 +5216,7 @@ impl ClientEngine {
                     // expires and the link is healthy enough that FEC is
                     // keeping up. Holding for 8 s after elevated loss removes
                     // periodic sawtooth underrun crackles on fluctuating Wi-Fi.
-                    let now_fb = Instant::now();
+                    let now_fb = pass_now;
                     let dtx_silent = telemetry.server_dtx_silent.load(Ordering::Relaxed);
                     let dtx_or_unready = !prebuffer_ready || dtx_silent;
                     if dtx_silent {
@@ -5144,6 +5297,7 @@ impl ClientEngine {
                         clean_recovery_windows = 0;
                     }
                     trace_batch.flush(&packet_trace);
+                    snapshot_batch.flush(&audio_snapshot);
                     last_feedback = now_fb;
                     closed
                 } else {
@@ -5228,10 +5382,12 @@ impl ClientEngine {
                     && (forced_rebind_requested
                         || ((route_error_triggered || silence_blackout_now)
                             && last_socket_rebind
-                                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                .map(|t| {
+                                    pass_now.saturating_duration_since(t) >= Duration::from_secs(3)
+                                })
                                 .unwrap_or(true)));
                 if rebind_due {
-                    last_socket_rebind = Some(Instant::now());
+                    last_socket_rebind = Some(pass_now);
                     match rebind_client_udp_socket(config.server_addr) {
                         Ok(new_socket) => {
                             socket = new_socket;
@@ -5296,7 +5452,7 @@ impl ClientEngine {
                 in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
             let plc_pace_ok = last_plc_emit
-                .map(|t| t.elapsed() >= Duration::from_micros(2_500))
+                .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_micros(2_500))
                 .unwrap_or(true);
             let can_refill_now = !should_hold_missing_slot(
                 !has_primary_now,
@@ -5311,13 +5467,17 @@ impl ClientEngine {
                 && fifo_free_now >= min_refill_free_now
                 && can_refill_now;
 
-            // When refill does not need the CPU, wait at most 1 ms for the
+            // When refill does not need the CPU and no outbound commands remain
+            // queued, wait at most 1 ms (or 10 ms in standby/DTX) for the
             // socket to become readable instead of spinning on non-blocking
-            // recv. Reuse libc's poll binding (already used by host-engine)
-            // so no new dependency is needed. Platforms without libc here
-            // fall back to a 1 ms sleep; the socket stays non-blocking either
-            // way, so a spurious wake never stalls the decoupler.
-            if !refill_poll {
+            // recv. Skipping the sleep while outbound commands remain queued
+            // flushes multi-command startup/rebind bursts in <0.1 ms instead
+            // of waiting 10-30 ms per command.
+            let polled_udp = should_poll_udp_socket(
+                refill_poll,
+                has_pending_outbound_commands(&telemetry),
+            );
+            if polled_udp {
                 // During DTX silence or pre-stream standby, wait up to 10 ms in
                 // poll() (wakes immediately on POLLIN when the first audio
                 // packet arrives) to cut idle mobile wakeups from 1000 Hz to 100 Hz.
@@ -5330,6 +5490,8 @@ impl ClientEngine {
                 };
                 wait_udp_readable(&socket, Duration::from_millis(poll_timeout_ms as u64));
             }
+            let after_poll_now = if polled_udp { Instant::now() } else { pass_now };
+            let mut latest_pass_now = after_poll_now;
 
             // Route-aware Wi-Fi cushion ceiling (28 sf = 70 ms non-BT 2-sf,
             // 36 sf = 90 ms non-BT 4-sf, 48 sf = 120 ms BT, or up to 110 sf
@@ -5342,7 +5504,7 @@ impl ClientEngine {
                 usb_link,
                 bt_pass,
                 last_pkt_subframe_count,
-                Instant::now(),
+                after_poll_now,
                 &mut scan_shield_until,
                 &mut scan_shield_subframes,
                 last_hal_burst_sf,
@@ -5430,7 +5592,9 @@ impl ClientEngine {
                 match ParsedPacket::parse_and_decrypt(&mut recv_buf[..len], active_key.as_ref()) {
                     Ok(parsed) => {
                         telemetry.protocol_mismatch.store(false, Ordering::Relaxed);
-                        last_packet_instant = Instant::now();
+                        let pkt_now = Instant::now();
+                        last_packet_instant = pkt_now;
+                        latest_pass_now = pkt_now;
                         consecutive_send_route_errors = 0;
                         let base_seq = parsed.header.sequence;
                         if telemetry.packet_trace_enabled.load(Ordering::Relaxed) {
@@ -5438,7 +5602,10 @@ impl ClientEngine {
                                 trace_tracker.reset_sequence_epoch();
                                 trace_was_enabled = true;
                             }
-                            let arrival_ms_now = trace_epoch.elapsed().as_secs_f64() * 1000.0;
+                            let arrival_ms_now = pkt_now
+                                .saturating_duration_since(trace_epoch)
+                                .as_secs_f64()
+                                * 1000.0;
                             trace_tracker.record_packet_batched(
                                 &mut trace_batch,
                                 &packet_trace,
@@ -5525,6 +5692,7 @@ impl ClientEngine {
                             last_played_codec_mode = None;
                             clock_anchor.reset();
                             trace_batch.flush(&packet_trace);
+                            snapshot_batch.flush(&audio_snapshot);
                             trace_tracker.reset_sequence_epoch();
                             clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                             continue;
@@ -5665,6 +5833,7 @@ impl ClientEngine {
                             }
                             clock_anchor.reset();
                             trace_batch.flush(&packet_trace);
+                            snapshot_batch.flush(&audio_snapshot);
                             trace_tracker.reset_sequence_epoch();
                             clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                         }
@@ -5706,7 +5875,9 @@ impl ClientEngine {
                             // already queued in the socket would otherwise report a
                             // near-zero receive gap against a full sender interval.
                             audio_packets_drained = audio_packets_drained.saturating_add(1);
-                            let rx_now_us = start_instant.elapsed().as_micros() as u32;
+                            let rx_now_us = pkt_now
+                                .saturating_duration_since(start_instant)
+                                .as_micros() as u32;
                             let tx_now_us = parsed.header.tx_timestamp_us;
                             let mut raw_spike_us = 0.0f32;
                             if let Some(raw_delta) = owd_tracker.observe(
@@ -5731,7 +5902,7 @@ impl ClientEngine {
                             // AND react immediately to single-packet >=12 ms Wi-Fi bar-drop
                             // stalls so the arriving recovery burst lands inside the cushion
                             // instead of triggering a post-stall audio skip.
-                            let now_rx = Instant::now();
+                            let now_rx = pkt_now;
                             let hal_margin_now =
                                 hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
                             let hal_floor_now = last_hal_burst_sf + hal_margin_now;
@@ -5837,15 +6008,27 @@ impl ClientEngine {
                             // skipping so diagnostics can separate true late
                             // arrivals from generic out-of-window duplicates.
                             if seq_delta_to_playhead < 0 {
-                                window.record_late_drop(1);
+                                let payload = &prim[cursor..cursor + sub_len];
+                                let native_opus_span = if sub_idx == 0
+                                    && cursor + sub_len == prim.len()
+                                    && parsed.header.subframe_count > 1
+                                    && payload.first() == Some(&TAG_OPUS_RLD)
+                                {
+                                    parsed.header.subframe_count as u16
+                                } else {
+                                    1
+                                };
+                                let (dropped, late_sf) = account_late_primary_entry(
+                                    s,
+                                    next_play_seq,
+                                    native_opus_span,
+                                    &mut window,
+                                    &mut late_drop_tracker,
+                                );
                                 telemetry
                                     .late_subframes_dropped
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if let Some(late_sf) =
-                                    late_drop_tracker.consume_missed_late_arrival(s, next_play_seq)
-                                {
-                                    pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
-                                }
+                                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                                pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
                                 cursor += sub_len;
                                 continue;
                             }
@@ -6004,7 +6187,7 @@ impl ClientEngine {
                         let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
                         if late_lift > 0.0 {
                             late_drop_tracker.credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
-                            let now_late = Instant::now();
+                            let now_late = pkt_now;
                             let bt_late =
                                 telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                             let hal_margin_late =
@@ -6102,7 +6285,7 @@ impl ClientEngine {
             // (preserving `effective_target` frames of arriving clumps instead
             // of stalling behind packet #1 of a burst).
             if batch_packets > 0 && !batch_was_dtx {
-                let now_jump = Instant::now();
+                let now_jump = latest_pass_now;
                 let relock_window_active =
                     medium_blackout_relock_until.is_some_and(|until| now_jump < until);
                 if pre_batch_empty_ticks >= 16 || relock_window_active {
@@ -6284,7 +6467,7 @@ impl ClientEngine {
                         usb_link,
                         false,
                         last_pkt_subframe_count,
-                        Instant::now(),
+                        latest_pass_now,
                         &mut scan_shield_until,
                         &mut scan_shield_subframes,
                         hal_burst_sf,
@@ -6296,12 +6479,12 @@ impl ClientEngine {
                 };
                 let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
                 adaptive_wifi_subframes = (growth_base + 2.0).min(underrun_ceiling);
-                cushion_hold_until = Instant::now() + adaptive_hold_duration(usb_link, 6_000);
+                cushion_hold_until = latest_pass_now + adaptive_hold_duration(usb_link, 6_000);
             }
 
             // 4. Multi-Phone Group Sync Alignment + Competitive Gaming Hard-Lock
             let relock_cap_active =
-                medium_blackout_relock_until.is_some_and(|until| Instant::now() < until);
+                medium_blackout_relock_until.is_some_and(|until| latest_pass_now < until);
             let effective_adaptive = if relock_cap_active {
                 adaptive_wifi_subframes.min(medium_blackout_relock_cushion(
                     initial_wifi_floor,
@@ -6497,7 +6680,7 @@ impl ClientEngine {
                 let old_play_seq = next_play_seq;
                 let effective_trim_target =
                     target_buf.max(resampler.samples_to_subframes(fifo_watermark));
-                let now_trim = Instant::now();
+                let now_trim = latest_pass_now;
                 let mut trimmed_now = false;
                 if let Some(deadline) = clean_recovery_trim_until {
                     if fifo_sf <= effective_trim_target + 1.0 || now_trim >= deadline {
@@ -6545,6 +6728,7 @@ impl ClientEngine {
                 }
             }
 
+            let mut did_refill = false;
             while stream_initialized
                 && prebuffer_ready
                 && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
@@ -6607,6 +6791,7 @@ impl ClientEngine {
                     // WSOLA PLC or consuming lossy FEC/RED.
                     break;
                 }
+                did_refill = true;
                 let quantum_work_start = Instant::now();
                 // Playhead-aligned codec-switch detection: arm the 1.0 ms
                 // raised-cosine declick splice on the exact transition frame
@@ -6772,7 +6957,7 @@ impl ClientEngine {
                                 adaptive_wifi_subframes =
                                     (adaptive_wifi_subframes + 0.45).min(adaptive_ceiling);
                                 cushion_hold_until =
-                                    Instant::now() + adaptive_hold_duration(usb_link, 6_000);
+                                    quantum_work_start + adaptive_hold_duration(usb_link, 6_000);
                             } else {
                                 adaptive_wifi_subframes =
                                     (adaptive_wifi_subframes + 0.15).min(adaptive_ceiling);
@@ -6801,10 +6986,11 @@ impl ClientEngine {
                             was_live_edge = true;
                         }
                         consecutive_empty_ticks = consecutive_empty_ticks.saturating_add(1);
+                        let now_empty = Instant::now();
                         // Start the real-time pacing window only on live-edge
                         // misses; known past gaps refill immediately.
                         last_plc_emit = if was_live_edge {
-                            Some(Instant::now())
+                            Some(now_empty)
                         } else {
                             None
                         };
@@ -6819,7 +7005,6 @@ impl ClientEngine {
                         // +1.0 subframe, clamped to the route-aware ceiling.
                         let bt_now = !usb_link
                             && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        let now_empty = Instant::now();
                         cushion_hold_until = now_empty + adaptive_hold_duration(usb_link, 4_000);
                         if consecutive_empty_ticks == 1 {
                             pre_blackout_scan_shield_active =
@@ -6990,10 +7175,9 @@ impl ClientEngine {
                     .client_vu_peak_pct
                     .store(vu_l.max(vu_r), Ordering::Relaxed);
 
-                // Feed 30s PCM16 WAV snapshot ring without blocking the RT path.
-                if let Ok(mut snap) = audio_snapshot.try_lock() {
-                    snap.push_subframe(&raw_subframe);
-                }
+                // Feed 30s PCM16 WAV snapshot ring in 16-subframe (40 ms)
+                // batches without blocking the RT path (400 Hz -> 25 Hz RMWs).
+                snapshot_batch.push(&raw_subframe, &audio_snapshot);
 
                 // Move the popped subframe through the resampler and into the
                 // decoupler before measuring either queue. Measuring first
@@ -7103,6 +7287,12 @@ impl ClientEngine {
                 last_observed_ring_underruns = current_ring_underruns!();
             }
 
+            let post_refill_now = if did_refill {
+                Instant::now()
+            } else {
+                latest_pass_now
+            };
+
             // Feed the clock-drift controller once per pass, using the planned
             // cushion rather than the decoupler level the output callback just
             // drained. A whole AAudio/CPAL burst (4-20 ms on Bluetooth) makes
@@ -7124,21 +7314,27 @@ impl ClientEngine {
                 // Sample on a fixed 2.5 ms cadence. Polling at the socket
                 // timeout rate injected fake error spikes; the windowed-mean
                 // controller assumes evenly spaced observations.
-                if last_clock_sample.elapsed() >= Duration::from_micros(2_500) {
+                if post_refill_now.saturating_duration_since(last_clock_sample)
+                    >= Duration::from_micros(2_500)
+                {
                     // Advance the deadline instead of resetting to "now" so a
                     // few late passes do not accumulate into a slower sample
                     // cadence. After a long stall (suspend/route change) the
                     // accumulated debt is meaningless, so re-anchor once.
                     last_clock_sample += Duration::from_micros(2_500);
-                    if last_clock_sample.elapsed() > Duration::from_millis(25) {
-                        last_clock_sample = Instant::now();
+                    if post_refill_now.saturating_duration_since(last_clock_sample)
+                        > Duration::from_millis(25)
+                    {
+                        last_clock_sample = post_refill_now;
                     }
                     let wm_subframes = resampler.samples_to_subframes(fifo_watermark);
                     let pkt_interval_ms = (last_pkt_subframe_count.max(1) as f32) * 2.5;
                     let stall_thresh =
                         Duration::from_secs_f32((pkt_interval_ms + 20.0).max(20.0) / 1000.0);
                     let radio_stalled = !usb_link
-                        && last_audio_rx_instant.is_some_and(|rx_at| rx_at.elapsed() >= stall_thresh);
+                        && last_audio_rx_instant.is_some_and(|rx_at| {
+                            post_refill_now.saturating_duration_since(rx_at) >= stall_thresh
+                        });
                     // Pause clock updates while a shrunken cushion drains to the
                     // new watermark OR while Wi-Fi packet arrival is stalled so
                     // emptying FIFO during a scan never winds integral error negative.
@@ -7194,12 +7390,11 @@ impl ClientEngine {
                 (adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
                 Ordering::Relaxed,
             );
-            let now_tel = Instant::now();
             telemetry.scan_shield_active.store(
                 is_scan_shield_reported_active(
                     scan_shield_until,
                     scan_shield_subframes,
-                    now_tel,
+                    post_refill_now,
                 ),
                 Ordering::Relaxed,
             );
@@ -7212,6 +7407,7 @@ impl ClientEngine {
                 .store(prebuffer_ready, Ordering::Relaxed);
         }
         trace_batch.flush(&packet_trace);
+        snapshot_batch.flush(&audio_snapshot);
         telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = active_key {
             k.zeroize();
@@ -11970,6 +12166,170 @@ mod tests {
             snap_trim_target_to_packet_boundary(100, 110, 123, &pcm_seq, &empty_opus),
             110
         );
+    }
+
+    #[test]
+    fn r2_client_01_native_opus_late_drop_counts_full_span_and_clears_missed_ring() {
+        // Native 10 ms (4 sf) Opus packet at seq 100..=103 arriving when next_play_seq == 104.
+        let mut window = LossWindow::default();
+        let mut tracker = LateDropCushionTracker::new();
+        for seq in 100u16..104 {
+            tracker.record_played_concealed(seq);
+        }
+        let (dropped, max_late) =
+            account_late_primary_entry(100, 104, 4, &mut window, &mut tracker);
+        assert_eq!(dropped, 4);
+        assert_eq!(max_late, 4);
+        // Every covered slot in missed_ring must now be consumed (no leak).
+        for seq in 100u16..104 {
+            assert_eq!(tracker.consume_missed_late_arrival(seq, 104), None);
+        }
+        for _ in 0..96 {
+            window.record_primary();
+        }
+        window.close();
+        assert_eq!(window.last_late_drop_permille(), 40);
+
+        // Partial overlap across u16 wraparound: native 4-sf packet at 65534..=1, playhead at 0.
+        let mut wrap_window = LossWindow::default();
+        let mut wrap_tracker = LateDropCushionTracker::new();
+        wrap_tracker.record_played_concealed(65534);
+        wrap_tracker.record_played_concealed(65535);
+        let (wrap_dropped, wrap_max_late) =
+            account_late_primary_entry(65534, 0, 4, &mut wrap_window, &mut wrap_tracker);
+        assert_eq!(wrap_dropped, 2);
+        assert_eq!(wrap_max_late, 2);
+        assert_eq!(wrap_tracker.consume_missed_late_arrival(65534, 0), None);
+        assert_eq!(wrap_tracker.consume_missed_late_arrival(65535, 0), None);
+
+        // Native 5 ms (2 sf) Opus packet at seq 20..=21 when playhead is at 23.
+        let mut w5 = LossWindow::default();
+        let mut t5 = LateDropCushionTracker::new();
+        t5.record_played_concealed(20);
+        t5.record_played_concealed(21);
+        let (d5, m5) = account_late_primary_entry(20, 23, 2, &mut w5, &mut t5);
+        assert_eq!(d5, 2);
+        assert_eq!(m5, 3);
+        assert_eq!(t5.consume_missed_late_arrival(20, 23), None);
+        assert_eq!(t5.consume_missed_late_arrival(21, 23), None);
+    }
+
+    #[test]
+    fn r2_client_02_heartbeat_cas_does_not_clobber_concurrent_stream_preset() {
+        let telemetry = ClientTelemetry::new();
+        let mut cmd_state = RxFeedbackCommandState::new(&ClientStartupOptions::default());
+
+        // Seed Balanced state on first connect.
+        assert!(!try_queue_heartbeat_command(
+            &mut cmd_state,
+            &telemetry.pending_gaming_lock_command,
+            false,
+            StreamPreset::Balanced,
+            Duration::from_secs(0),
+        ));
+        assert_eq!(telemetry.pending_gaming_lock_command.load(Ordering::Acquire), 0);
+
+        // Simulate TOCTOU race: UI calls `set_stream_preset(StreamPreset::Gaming)` (cmd 42)
+        // after RX saw 0 and polled heartbeat `40`, right before CAS install.
+        telemetry.set_stream_preset(StreamPreset::Gaming);
+        assert!(!try_install_heartbeat_command(
+            &telemetry.pending_gaming_lock_command,
+            40,
+        ));
+        // Concurrent user preset command 42 must survive intact.
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Acquire),
+            StreamPreset::Gaming.to_requested_mode()
+        );
+
+        // When slot is empty (0), 2 s heartbeat CAS succeeds and installs 40.
+        telemetry.pending_gaming_lock_command.store(0, Ordering::Release);
+        assert!(try_queue_heartbeat_command(
+            &mut cmd_state,
+            &telemetry.pending_gaming_lock_command,
+            false,
+            StreamPreset::Balanced,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(telemetry.pending_gaming_lock_command.load(Ordering::Acquire), 40);
+    }
+
+    #[test]
+    fn r2_client_04_audio_snapshot_batch_flushes_at_16_and_on_explicit_flush() {
+        let ring = Mutex::new(AudioSnapshotRing::new());
+        let mut batch = AudioSnapshotBatch::new();
+        let frame = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Pushing 15 subframes stays buffered locally (0 mutex writes).
+        for _ in 0..(AUDIO_SNAPSHOT_BATCH_SIZE - 1) {
+            batch.push(&frame, &ring);
+        }
+        assert_eq!(ring.lock().unwrap().len_samples(), 0);
+
+        // 16th subframe triggers automatic batch flush into the ring.
+        batch.push(&frame, &ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            AUDIO_SNAPSHOT_BATCH_SIZE * SUBFRAME_STEREO_SAMPLES
+        );
+
+        // Partial batch flushes cleanly on explicit flush (DTX / feedback / exit).
+        batch.push(&frame, &ring);
+        batch.push(&frame, &ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            AUDIO_SNAPSHOT_BATCH_SIZE * SUBFRAME_STEREO_SAMPLES
+        );
+        batch.flush(&ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            (AUDIO_SNAPSHOT_BATCH_SIZE + 2) * SUBFRAME_STEREO_SAMPLES
+        );
+
+        // Under lock contention (simulated WAV export), batch never blocks and drops cleanly when full.
+        let held = ring.lock().unwrap();
+        for _ in 0..AUDIO_SNAPSHOT_BATCH_SIZE {
+            batch.push(&frame, &ring);
+        }
+        drop(held);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            (AUDIO_SNAPSHOT_BATCH_SIZE + 2) * SUBFRAME_STEREO_SAMPLES
+        );
+    }
+
+    #[test]
+    fn r2_client_04_skip_udp_poll_when_outbound_commands_pending_and_drain_terminates() {
+        let telemetry = ClientTelemetry::new();
+        assert!(!has_pending_outbound_commands(&telemetry));
+        assert!(should_poll_udp_socket(false, has_pending_outbound_commands(&telemetry)));
+
+        // Queue 3 simultaneous outbound commands (startup / post-rebind burst).
+        telemetry.pending_media_command.store(2, Ordering::Relaxed);
+        telemetry.pending_bitrate_command.store(32, Ordering::Relaxed);
+        telemetry.pending_gaming_lock_command.store(42, Ordering::Release);
+
+        let mut drained = Vec::new();
+        let mut passes = 0usize;
+        while has_pending_outbound_commands(&telemetry) {
+            assert!(!should_poll_udp_socket(
+                false,
+                has_pending_outbound_commands(&telemetry)
+            ));
+            let cmd = take_pending_command(
+                &telemetry.pending_media_command,
+                &telemetry.pending_bitrate_command,
+                &telemetry.pending_codec_backend_command,
+                &telemetry.pending_gaming_lock_command,
+            );
+            assert_ne!(cmd, 0);
+            drained.push(cmd);
+            passes += 1;
+            assert!(passes <= 4, "pending command drain must terminate in <= 4 passes");
+        }
+        assert_eq!(drained, vec![2, 32, 42]);
+        // Once drained, UDP poll resumes immediately (zero busy-spin).
+        assert!(should_poll_udp_socket(false, has_pending_outbound_commands(&telemetry)));
     }
 }
 
