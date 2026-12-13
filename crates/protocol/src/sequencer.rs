@@ -74,6 +74,23 @@ fn plc_xfade_cos_lut() -> &'static [[f32; 16]; 17] {
     })
 }
 
+#[inline]
+fn plc_xfade_cos_lut_stereo() -> &'static [[f32; 32]; 17] {
+    static LUT: OnceLock<[[f32; 32]; 17]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let base = plc_xfade_cos_lut();
+        let mut table = [[0.0f32; 32]; 17];
+        for xfade in 4..=16 {
+            for k in 0..xfade {
+                let w = base[xfade][k];
+                table[xfade][k * 2] = w;
+                table[xfade][k * 2 + 1] = w;
+            }
+        }
+        table
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -643,13 +660,39 @@ unsafe fn hsum4_512_ps(
         _mm512_castps512_ps256(c3),
         _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(c3), 1)),
     );
-    let h01 = _mm256_hadd_ps(y0, y1);
-    let h23 = _mm256_hadd_ps(y2, y3);
-    let h0123 = _mm256_hadd_ps(h01, h23);
-    _mm_add_ps(
-        _mm256_castps256_ps128(h0123),
-        _mm256_extractf128_ps(h0123, 1),
-    )
+    let x0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps(y0, 1));
+    let x1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps(y1, 1));
+    let x2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1));
+    let x3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps(y3, 1));
+    let t0 = _mm_unpacklo_ps(x0, x1);
+    let t1 = _mm_unpackhi_ps(x0, x1);
+    let t2 = _mm_unpacklo_ps(x2, x3);
+    let t3 = _mm_unpackhi_ps(x2, x3);
+    let s0 = _mm_add_ps(t0, t1);
+    let s1 = _mm_add_ps(t2, t3);
+    _mm_add_ps(_mm_movelh_ps(s0, s1), _mm_movehl_ps(s1, s0))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn hsum8_512_ps(
+    c0: core::arch::x86_64::__m512,
+    c1: core::arch::x86_64::__m512,
+    c2: core::arch::x86_64::__m512,
+    c3: core::arch::x86_64::__m512,
+    c4: core::arch::x86_64::__m512,
+    c5: core::arch::x86_64::__m512,
+    c6: core::arch::x86_64::__m512,
+    c7: core::arch::x86_64::__m512,
+) -> core::arch::x86_64::__m256 {
+    unsafe {
+        use core::arch::x86_64::*;
+        let lo = hsum4_512_ps(c0, c1, c2, c3);
+        let hi = hsum4_512_ps(c4, c5, c6, c7);
+        _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -662,8 +705,10 @@ unsafe fn max_abs_f32_avx512(slice: &[f32]) -> f32 {
         let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
         let mut m0 = _mm512_setzero_ps();
         let mut m1 = _mm512_setzero_ps();
+        let mut m2 = _mm512_setzero_ps();
+        let mut m3 = _mm512_setzero_ps();
         let mut i = 0usize;
-        while i + 32 <= len {
+        while i + 64 <= len {
             let v0 = _mm512_castsi512_ps(_mm512_and_si512(
                 _mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))),
                 abs_mask,
@@ -672,11 +717,21 @@ unsafe fn max_abs_f32_avx512(slice: &[f32]) -> f32 {
                 _mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 16))),
                 abs_mask,
             ));
+            let v2 = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 32))),
+                abs_mask,
+            ));
+            let v3 = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(_mm512_loadu_ps(ptr.add(i + 48))),
+                abs_mask,
+            ));
             m0 = _mm512_max_ps(m0, v0);
             m1 = _mm512_max_ps(m1, v1);
-            i += 32;
+            m2 = _mm512_max_ps(m2, v2);
+            m3 = _mm512_max_ps(m3, v3);
+            i += 64;
         }
-        if i + 16 <= len {
+        while i + 16 <= len {
             let v = _mm512_castsi512_ps(_mm512_and_si512(
                 _mm512_castps_si512(_mm512_loadu_ps(ptr.add(i))),
                 abs_mask,
@@ -693,7 +748,9 @@ unsafe fn max_abs_f32_avx512(slice: &[f32]) -> f32 {
             ));
             m0 = _mm512_max_ps(m0, v);
         }
-        _mm512_reduce_max_ps(_mm512_max_ps(m0, m1))
+        let m01 = _mm512_max_ps(m0, m1);
+        let m23 = _mm512_max_ps(m2, m3);
+        _mm512_reduce_max_ps(_mm512_max_ps(m01, m23))
     }
 }
 
@@ -801,7 +858,8 @@ unsafe fn prefix_scan_16_f32_avx512(
     let p8 = _mm512_add_ps(p4, _mm512_castsi512_ps(s8));
     let out = _mm512_add_ps(p8, running_acc);
     let idx15 = _mm512_set1_epi32(15);
-    let next_acc = _mm512_permutexvar_ps(idx15, out);
+    let block_sum = _mm512_permutexvar_ps(idx15, p8);
+    let next_acc = _mm512_add_ps(running_acc, block_sum);
     (out, next_acc)
 }
 
@@ -1041,50 +1099,113 @@ unsafe fn wsola_coarse_scan_avx512(
 
         let abs_mask128 = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
         let eps128 = _mm_set1_ps(1e-6f32);
+        let abs_mask256 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let eps256 = _mm256_set1_ps(1e-6f32);
+        let rev8 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let long_e_idx = _mm512_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
-        // Short lags 16..=63 (step 1): pattern [even, odd, even, odd] -> ZERO branches!
+        // Short lags 16..=63 (step 1, 6 iterations of 8 lags): saturates both 512-bit FMA ports!
         let mut lag = 16usize;
-        while lag <= 60 {
+        while lag <= 56 {
             let h0 = (template_start - lag) >> 1;
             let o1 = ((template_start - (lag + 1)) >> 1) - ODD_START;
-            let h2 = h0 - 1;
-            let o3 = o1 - 1;
+            let pe0 = e_ptr.add(h0 * 2);
+            let po0 = o_ptr.add(o1 * 2);
+            let pe1 = e_ptr.add((h0 - 1) * 2);
+            let po1 = o_ptr.add((o1 - 1) * 2);
+            let pe2 = e_ptr.add((h0 - 2) * 2);
+            let po2 = o_ptr.add((o1 - 2) * 2);
+            let pe3 = e_ptr.add((h0 - 3) * 2);
+            let po3 = o_ptr.add((o1 - 3) * 2);
+            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe0)));
+            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po0)));
+            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe1)));
+            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po1)));
+            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe2)));
+            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po2)));
+            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(pe3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(pe3)));
+            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(po3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(po3)));
+            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
+
+            let e_ev_rev = _mm_sub_ps(_mm_loadu_ps(ep.add(h0 + 13)), _mm_loadu_ps(ep.add(h0 - 3)));
+            let e_od_rev = _mm_sub_ps(_mm_loadu_ps(op.add(o1 + 13)), _mm_loadu_ps(op.add(o1 - 3)));
+            let e_ev = _mm_shuffle_ps(e_ev_rev, e_ev_rev, 0x1B);
+            let e_od = _mm_shuffle_ps(e_od_rev, e_od_rev, 0x1B);
+            let e_lo = _mm_unpacklo_ps(e_ev, e_od);
+            let e_hi = _mm_unpackhi_ps(e_ev, e_od);
+            let ener8 = _mm256_add_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(e_lo), e_hi, 1), eps256);
+
+            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
+            let gate = st.min_top_thresh.min(st.short_thresh);
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(gate), _CMP_GT_OQ));
+            if st.top_len < TOP_K {
+                let mut scores = [0.0f32; 8];
+                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
+                for (k, &s) in scores.iter().enumerate() {
+                    st.push(lag + k, 1, s);
+                }
+            } else if mask != 0 {
+                let mut scores = [0.0f32; 8];
+                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
+                let mut m = mask as u32;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    st.push(lag + k, 1, scores[k]);
+                }
+            }
+            lag += 8;
+        }
+
+        // Mid lags 64..=118 (step 2): 3 iterations of 8 lags (64..=110) + 1 tail of 4 lags (112..=118).
+        lag = 64;
+        while lag <= 96 {
+            let h0 = (template_start - lag) >> 1;
             let p0 = e_ptr.add(h0 * 2);
-            let p1 = o_ptr.add(o1 * 2);
-            let p2 = e_ptr.add(h2 * 2);
-            let p3 = o_ptr.add(o3 * 2);
+            let p1 = e_ptr.add((h0 - 1) * 2);
+            let p2 = e_ptr.add((h0 - 2) * 2);
+            let p3 = e_ptr.add((h0 - 3) * 2);
+            let p4 = e_ptr.add((h0 - 4) * 2);
+            let p5 = e_ptr.add((h0 - 5) * 2);
+            let p6 = e_ptr.add((h0 - 6) * 2);
+            let p7 = e_ptr.add((h0 - 7) * 2);
             let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
             let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
             let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
             let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
-            let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-            let ener4 = _mm_add_ps(
-                _mm_setr_ps(
-                    *ep.add(h0 + 16) - *ep.add(h0),
-                    *op.add(o1 + 16) - *op.add(o1),
-                    *ep.add(h2 + 16) - *ep.add(h2),
-                    *op.add(o3 + 16) - *op.add(o3),
-                ),
-                eps128,
-            );
-            let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128)), ener4);
-            let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm_movemask_ps(_mm_cmpgt_ps(score4, _mm_set1_ps(gate)));
-            if mask != 0 || st.top_len < TOP_K {
-                let mut scores = [0.0f32; 4];
-                _mm_storeu_ps(scores.as_mut_ptr(), score4);
-                st.push(lag, 1, scores[0]);
-                st.push(lag + 1, 1, scores[1]);
-                st.push(lag + 2, 1, scores[2]);
-                st.push(lag + 3, 1, scores[3]);
-            }
-            lag += 4;
-        }
+            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p4.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p4)));
+            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p5.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p5)));
+            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p6.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p6)));
+            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p7.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p7)));
+            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
 
-        // Mid lags 64..=118 (step 2): ALL EVEN -> ZERO branches!
-        lag = 64;
-        while lag <= 112 {
-            let h0 = (template_start - lag) >> 1;
+            let ener8_rev = _mm256_sub_ps(_mm256_loadu_ps(ep.add(h0 + 9)), _mm256_loadu_ps(ep.add(h0 - 7)));
+            let ener8 = _mm256_add_ps(_mm256_permutevar8x32_ps(ener8_rev, rev8), eps256);
+
+            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
+            let gate = st.min_top_thresh.min(st.short_thresh);
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(gate), _CMP_GT_OQ));
+            if mask != 0 || st.top_len < TOP_K {
+                let mut scores = [0.0f32; 8];
+                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
+                if st.top_len < TOP_K {
+                    for (k, &s) in scores.iter().enumerate() {
+                        st.push(lag + k * 2, 1, s);
+                    }
+                } else {
+                    let mut m = mask as u32;
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        st.push(lag + k * 2, 1, scores[k]);
+                    }
+                }
+            }
+            lag += 16;
+        }
+        // Tail mid lags [112, 114, 116, 118]
+        {
+            let h0 = (template_start - 112) >> 1;
             let p0 = e_ptr.add(h0 * 2);
             let p1 = e_ptr.add((h0 - 1) * 2);
             let p2 = e_ptr.add((h0 - 2) * 2);
@@ -1094,27 +1215,19 @@ unsafe fn wsola_coarse_scan_avx512(
             let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
             let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
             let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-            let ener4 = _mm_add_ps(
-                _mm_setr_ps(
-                    *ep.add(h0 + 16) - *ep.add(h0),
-                    *ep.add(h0 + 15) - *ep.add(h0 - 1),
-                    *ep.add(h0 + 14) - *ep.add(h0 - 2),
-                    *ep.add(h0 + 13) - *ep.add(h0 - 3),
-                ),
-                eps128,
-            );
+            let ener4_rev = _mm_sub_ps(_mm_loadu_ps(ep.add(h0 + 13)), _mm_loadu_ps(ep.add(h0 - 3)));
+            let ener4 = _mm_add_ps(_mm_shuffle_ps(ener4_rev, ener4_rev, 0x1B), eps128);
             let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128)), ener4);
             let gate = st.min_top_thresh.min(st.short_thresh);
             let mask = _mm_movemask_ps(_mm_cmpgt_ps(score4, _mm_set1_ps(gate)));
             if mask != 0 || st.top_len < TOP_K {
                 let mut scores = [0.0f32; 4];
                 _mm_storeu_ps(scores.as_mut_ptr(), score4);
-                st.push(lag, 1, scores[0]);
-                st.push(lag + 2, 1, scores[1]);
-                st.push(lag + 4, 1, scores[2]);
-                st.push(lag + 6, 1, scores[3]);
+                st.push(112, 1, scores[0]);
+                st.push(114, 1, scores[1]);
+                st.push(116, 1, scores[2]);
+                st.push(118, 1, scores[3]);
             }
-            lag += 8;
         }
 
         // Boundary batch [120, 124, 128, 132]: ALL EVEN
@@ -1147,10 +1260,54 @@ unsafe fn wsola_coarse_scan_avx512(
             st.push(132, 2, scores[3]);
         }
 
-        // Long lags 136..=596 (step 4, ALL EVEN)
+        // Long lags 136..=580 (step 4, 14 iterations of 8 lags, ALL EVEN)
         lag = 136;
-        while lag <= 584 {
+        while lag <= 552 {
             let h0 = (template_start - lag) >> 1;
+            let p0 = e_ptr.add(h0 * 2);
+            let p1 = e_ptr.add((h0 - 2) * 2);
+            let p2 = e_ptr.add((h0 - 4) * 2);
+            let p3 = e_ptr.add((h0 - 6) * 2);
+            let p4 = e_ptr.add((h0 - 8) * 2);
+            let p5 = e_ptr.add((h0 - 10) * 2);
+            let p6 = e_ptr.add((h0 - 12) * 2);
+            let p7 = e_ptr.add((h0 - 14) * 2);
+            let c0 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p0.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p0)));
+            let c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p1)));
+            let c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p2)));
+            let c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p3)));
+            let c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p4.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p4)));
+            let c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p5.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p5)));
+            let c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p6.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p6)));
+            let c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p7.add(16)), _mm512_mul_ps(t0, _mm512_loadu_ps(p7)));
+            let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
+
+            let e_diff16 = _mm512_sub_ps(_mm512_loadu_ps(ep.add(h0 + 2)), _mm512_loadu_ps(ep.add(h0 - 14)));
+            let ener8 = _mm256_add_ps(_mm512_castps512_ps256(_mm512_permutexvar_ps(long_e_idx, e_diff16)), eps256);
+
+            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(st.min_top_thresh), _CMP_GT_OQ));
+            if mask != 0 || st.top_len < TOP_K {
+                let mut scores = [0.0f32; 8];
+                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
+                if st.top_len < TOP_K {
+                    for (k, &s) in scores.iter().enumerate() {
+                        st.push(lag + k * 4, 2, s);
+                    }
+                } else {
+                    let mut m = mask as u32;
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        st.push(lag + k * 4, 2, scores[k]);
+                    }
+                }
+            }
+            lag += 32;
+        }
+        // Tail long lags [584, 588, 592, 596]
+        {
+            let h0 = (template_start - 584) >> 1;
             let p0 = e_ptr.add(h0 * 2);
             let p1 = e_ptr.add((h0 - 2) * 2);
             let p2 = e_ptr.add((h0 - 4) * 2);
@@ -1174,12 +1331,11 @@ unsafe fn wsola_coarse_scan_avx512(
             if mask != 0 || st.top_len < TOP_K {
                 let mut scores = [0.0f32; 4];
                 _mm_storeu_ps(scores.as_mut_ptr(), score4);
-                st.push(lag, 2, scores[0]);
-                st.push(lag + 4, 2, scores[1]);
-                st.push(lag + 8, 2, scores[2]);
-                st.push(lag + 12, 2, scores[3]);
+                st.push(584, 2, scores[0]);
+                st.push(588, 2, scores[1]);
+                st.push(592, 2, scores[2]);
+                st.push(596, 2, scores[3]);
             }
-            lag += 16;
         }
         {
             let h0 = (template_start - 600) >> 1;
@@ -1215,7 +1371,8 @@ unsafe fn wsola_coarse_scan_avx512(
     }
 }
 
-/// Evaluate 4 full 32-frame (64-float) lags simultaneously with AVX-512F.
+/// Evaluate 4 consecutive full 32-frame (64-float) lags `[lo, lo+1, lo+2, lo+3]` with AVX-512F
+/// and O(1) sliding window energy (saves 12 ZMM energy FMAs + 1 `hsum4_512_ps`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
@@ -1231,46 +1388,149 @@ unsafe fn eval_4_lags_full_avx512(
     unsafe {
         use core::arch::x86_64::*;
         let p0 = h_ptr.add((template_start - lags[0]) * 2);
-        let p1 = h_ptr.add((template_start - lags[1]) * 2);
-        let p2 = h_ptr.add((template_start - lags[2]) * 2);
-        let p3 = h_ptr.add((template_start - lags[3]) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+        let p3 = p0.sub(6);
 
-        let mut c0 = _mm512_setzero_ps();
-        let mut e0 = _mm512_setzero_ps();
-        let mut c1 = _mm512_setzero_ps();
-        let mut e1 = _mm512_setzero_ps();
-        let mut c2 = _mm512_setzero_ps();
-        let mut e2 = _mm512_setzero_ps();
-        let mut c3 = _mm512_setzero_ps();
-        let mut e3 = _mm512_setzero_ps();
+        let x00 = _mm512_loadu_ps(p0);
+        let mut c0 = _mm512_mul_ps(t0, x00);
+        let mut e0 = _mm512_mul_ps(x00, x00);
+        let mut c1 = _mm512_mul_ps(t0, _mm512_loadu_ps(p1));
+        let mut c2 = _mm512_mul_ps(t0, _mm512_loadu_ps(p2));
+        let mut c3 = _mm512_mul_ps(t0, _mm512_loadu_ps(p3));
 
-        let x = _mm512_loadu_ps(p0); c0 = _mm512_fmadd_ps(t0, x, c0); e0 = _mm512_fmadd_ps(x, x, e0);
-        let x = _mm512_loadu_ps(p1); c1 = _mm512_fmadd_ps(t0, x, c1); e1 = _mm512_fmadd_ps(x, x, e1);
-        let x = _mm512_loadu_ps(p2); c2 = _mm512_fmadd_ps(t0, x, c2); e2 = _mm512_fmadd_ps(x, x, e2);
-        let x = _mm512_loadu_ps(p3); c3 = _mm512_fmadd_ps(t0, x, c3); e3 = _mm512_fmadd_ps(x, x, e3);
+        let x01 = _mm512_loadu_ps(p0.add(16));
+        c0 = _mm512_fmadd_ps(t1, x01, c0);
+        e0 = _mm512_fmadd_ps(x01, x01, e0);
+        c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), c1);
+        c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), c2);
+        c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), c3);
 
-        let x = _mm512_loadu_ps(p0.add(16)); c0 = _mm512_fmadd_ps(t1, x, c0); e0 = _mm512_fmadd_ps(x, x, e0);
-        let x = _mm512_loadu_ps(p1.add(16)); c1 = _mm512_fmadd_ps(t1, x, c1); e1 = _mm512_fmadd_ps(x, x, e1);
-        let x = _mm512_loadu_ps(p2.add(16)); c2 = _mm512_fmadd_ps(t1, x, c2); e2 = _mm512_fmadd_ps(x, x, e2);
-        let x = _mm512_loadu_ps(p3.add(16)); c3 = _mm512_fmadd_ps(t1, x, c3); e3 = _mm512_fmadd_ps(x, x, e3);
+        let x02 = _mm512_loadu_ps(p0.add(32));
+        c0 = _mm512_fmadd_ps(t2, x02, c0);
+        let mut e1 = _mm512_mul_ps(x02, x02);
+        c1 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p1.add(32)), c1);
+        c2 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p2.add(32)), c2);
+        c3 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p3.add(32)), c3);
 
-        let x = _mm512_loadu_ps(p0.add(32)); c0 = _mm512_fmadd_ps(t2, x, c0); e0 = _mm512_fmadd_ps(x, x, e0);
-        let x = _mm512_loadu_ps(p1.add(32)); c1 = _mm512_fmadd_ps(t2, x, c1); e1 = _mm512_fmadd_ps(x, x, e1);
-        let x = _mm512_loadu_ps(p2.add(32)); c2 = _mm512_fmadd_ps(t2, x, c2); e2 = _mm512_fmadd_ps(x, x, e2);
-        let x = _mm512_loadu_ps(p3.add(32)); c3 = _mm512_fmadd_ps(t2, x, c3); e3 = _mm512_fmadd_ps(x, x, e3);
-
-        let x = _mm512_loadu_ps(p0.add(48)); c0 = _mm512_fmadd_ps(t3, x, c0); e0 = _mm512_fmadd_ps(x, x, e0);
-        let x = _mm512_loadu_ps(p1.add(48)); c1 = _mm512_fmadd_ps(t3, x, c1); e1 = _mm512_fmadd_ps(x, x, e1);
-        let x = _mm512_loadu_ps(p2.add(48)); c2 = _mm512_fmadd_ps(t3, x, c2); e2 = _mm512_fmadd_ps(x, x, e2);
-        let x = _mm512_loadu_ps(p3.add(48)); c3 = _mm512_fmadd_ps(t3, x, c3); e3 = _mm512_fmadd_ps(x, x, e3);
+        let x03 = _mm512_loadu_ps(p0.add(48));
+        c0 = _mm512_fmadd_ps(t3, x03, c0);
+        e1 = _mm512_fmadd_ps(x03, x03, e1);
+        c1 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p1.add(48)), c1);
+        c2 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p2.add(48)), c2);
+        c3 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p3.add(48)), c3);
 
         let corr4 = hsum4_512_ps(c0, c1, c2, c3);
-        let ener4 = _mm_add_ps(hsum4_512_ps(e0, e1, e2, e3), _mm_set1_ps(1e-6f32));
+        let mut e_acc = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1)) as f64;
+        let en0 = (e_acc.max(0.0) as f32) + 1e-6f32;
+        let mut step_e = |k: usize| -> f32 {
+            let add_p = p0.sub(k * 2);
+            let sub_p = p0.add(64 - k * 2);
+            let al = *add_p as f64;
+            let ar = *add_p.add(1) as f64;
+            let sl = *sub_p as f64;
+            let sr = *sub_p.add(1) as f64;
+            e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
+            (e_acc.max(0.0) as f32) + 1e-6f32
+        };
+        let ener4 = _mm_setr_ps(en0, step_e(1), step_e(2), step_e(3));
         let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
         let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask)), ener4);
         let mut out = [0.0f32; 4];
         _mm_storeu_ps(out.as_mut_ptr(), score4);
         out
+    }
+}
+
+/// Evaluate 8 consecutive full 32-frame (64-float) lags `[lo..lo+8]` with AVX-512F
+/// and O(1) sliding window energy (saturates both 512-bit FMA ports, saves 28 ZMM energy FMAs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn eval_8_consec_lags_full_avx512(
+    h_ptr: *const f32,
+    template_start: usize,
+    t0: core::arch::x86_64::__m512,
+    t1: core::arch::x86_64::__m512,
+    t2: core::arch::x86_64::__m512,
+    t3: core::arch::x86_64::__m512,
+    lo: usize,
+) -> ([f32; 8], f64) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let p0 = h_ptr.add((template_start - lo) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+        let p3 = p0.sub(6);
+        let p4 = p0.sub(8);
+        let p5 = p0.sub(10);
+        let p6 = p0.sub(12);
+        let p7 = p0.sub(14);
+
+        let x00 = _mm512_loadu_ps(p0);
+        let mut c0 = _mm512_mul_ps(t0, x00);
+        let mut e0 = _mm512_mul_ps(x00, x00);
+        let mut c1 = _mm512_mul_ps(t0, _mm512_loadu_ps(p1));
+        let mut c2 = _mm512_mul_ps(t0, _mm512_loadu_ps(p2));
+        let mut c3 = _mm512_mul_ps(t0, _mm512_loadu_ps(p3));
+        let mut c4 = _mm512_mul_ps(t0, _mm512_loadu_ps(p4));
+        let mut c5 = _mm512_mul_ps(t0, _mm512_loadu_ps(p5));
+        let mut c6 = _mm512_mul_ps(t0, _mm512_loadu_ps(p6));
+        let mut c7 = _mm512_mul_ps(t0, _mm512_loadu_ps(p7));
+
+        let x01 = _mm512_loadu_ps(p0.add(16));
+        c0 = _mm512_fmadd_ps(t1, x01, c0);
+        e0 = _mm512_fmadd_ps(x01, x01, e0);
+        c1 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p1.add(16)), c1);
+        c2 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p2.add(16)), c2);
+        c3 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p3.add(16)), c3);
+        c4 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p4.add(16)), c4);
+        c5 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p5.add(16)), c5);
+        c6 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p6.add(16)), c6);
+        c7 = _mm512_fmadd_ps(t1, _mm512_loadu_ps(p7.add(16)), c7);
+
+        let x02 = _mm512_loadu_ps(p0.add(32));
+        c0 = _mm512_fmadd_ps(t2, x02, c0);
+        let mut e1 = _mm512_mul_ps(x02, x02);
+        c1 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p1.add(32)), c1);
+        c2 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p2.add(32)), c2);
+        c3 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p3.add(32)), c3);
+        c4 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p4.add(32)), c4);
+        c5 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p5.add(32)), c5);
+        c6 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p6.add(32)), c6);
+        c7 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(p7.add(32)), c7);
+
+        let x03 = _mm512_loadu_ps(p0.add(48));
+        c0 = _mm512_fmadd_ps(t3, x03, c0);
+        e1 = _mm512_fmadd_ps(x03, x03, e1);
+        c1 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p1.add(48)), c1);
+        c2 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p2.add(48)), c2);
+        c3 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p3.add(48)), c3);
+        c4 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p4.add(48)), c4);
+        c5 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p5.add(48)), c5);
+        c6 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p6.add(48)), c6);
+        c7 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p7.add(48)), c7);
+
+        let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
+        let mut e_acc = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1)) as f64;
+        let mut en = [0.0f32; 8];
+        en[0] = (e_acc.max(0.0) as f32) + 1e-6f32;
+        for (k, en_slot) in en.iter_mut().enumerate().skip(1) {
+            let add_p = p0.sub(k * 2);
+            let sub_p = p0.add(64 - k * 2);
+            let al = *add_p as f64;
+            let ar = *add_p.add(1) as f64;
+            let sl = *sub_p as f64;
+            let sr = *sub_p.add(1) as f64;
+            e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
+            *en_slot = (e_acc.max(0.0) as f32) + 1e-6f32;
+        }
+        let ener8 = _mm256_loadu_ps(en.as_ptr());
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask)), ener8);
+        let mut out = [0.0f32; 8];
+        _mm256_storeu_ps(out.as_mut_ptr(), score8);
+        (out, e_acc)
     }
 }
 
@@ -1412,11 +1672,28 @@ unsafe fn refine_pitch_period_local_avx512(
         let count = hi - lo + 1;
         let mut scores = [0.0f32; 9];
         let mut idx = 0usize;
-        while idx + 4 <= count {
-            let l = lo + idx;
-            let s4 = eval_4_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, [l, l + 1, l + 2, l + 3]);
-            scores[idx..idx + 4].copy_from_slice(&s4);
-            idx += 4;
+        if count >= 8 {
+            let (s8, mut e_acc) = eval_8_consec_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, lo);
+            scores[0..8].copy_from_slice(&s8);
+            idx = 8;
+            if count == 9 {
+                let cp = h_ptr.add((template_start - (lo + 8)) * 2);
+                let c0 = _mm512_fmadd_ps(t2, _mm512_loadu_ps(cp.add(32)), _mm512_mul_ps(t0, _mm512_loadu_ps(cp)));
+                let c1 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(cp.add(48)), _mm512_mul_ps(t1, _mm512_loadu_ps(cp.add(16))));
+                let corr = _mm512_reduce_add_ps(_mm512_add_ps(c0, c1));
+                let al = *cp as f64;
+                let ar = *cp.add(1) as f64;
+                let sl = *cp.add(64) as f64;
+                let sr = *cp.add(65) as f64;
+                e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
+                let energy = (e_acc.max(0.0) as f32) + 1e-6f32;
+                scores[8] = (corr * corr.abs()) / energy;
+                idx = 9;
+            }
+        } else if count >= 4 {
+            let s4 = eval_4_lags_full_avx512(h_ptr, template_start, t0, t1, t2, t3, [lo, lo + 1, lo + 2, lo + 3]);
+            scores[0..4].copy_from_slice(&s4);
+            idx = 4;
         }
         while idx < count {
             scores[idx] = eval_lag(lo + idx);
@@ -1455,6 +1732,7 @@ unsafe fn refine_pitch_period_local_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
+#[inline]
 unsafe fn lerp_stereo_chunk_avx512(
     hist_ptr: *const f32,
     dst_ptr: *mut f32,
@@ -1488,6 +1766,56 @@ unsafe fn lerp_stereo_chunk_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn lerp_xfade_chunk_avx512(
+    base_ptr: *const f32,
+    next_ptr: *const f32,
+    w_ptr: *const f32,
+    dst_ptr: *mut f32,
+    frames: usize,
+    a1: f32,
+    a2: f32,
+    scale: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let len = frames * 2;
+        let v_a1 = _mm512_set1_ps(a1);
+        let v_a2 = _mm512_set1_ps(a2);
+        let v_scale = _mm512_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let b0 = _mm512_loadu_ps(base_ptr.add(i));
+            let b1 = _mm512_loadu_ps(base_ptr.add(i + 2));
+            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+            let n0 = _mm512_loadu_ps(next_ptr.add(i));
+            let n1 = _mm512_loadu_ps(next_ptr.add(i + 2));
+            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+            let w = _mm512_loadu_ps(w_ptr.add(i));
+            let out = _mm512_mul_ps(_mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0), v_scale);
+            _mm512_storeu_ps(dst_ptr.add(i), out);
+            i += 16;
+        }
+        let rem = len - i;
+        if rem > 0 {
+            let mask = ((1u32 << rem) - 1) as __mmask16;
+            let b0 = _mm512_maskz_loadu_ps(mask, base_ptr.add(i));
+            let b1 = _mm512_maskz_loadu_ps(mask, base_ptr.add(i + 2));
+            let s0 = _mm512_fmadd_ps(_mm512_sub_ps(b1, b0), v_a1, b0);
+            let n0 = _mm512_maskz_loadu_ps(mask, next_ptr.add(i));
+            let n1 = _mm512_maskz_loadu_ps(mask, next_ptr.add(i + 2));
+            let s1 = _mm512_fmadd_ps(_mm512_sub_ps(n1, n0), v_a2, n0);
+            let w = _mm512_maskz_loadu_ps(mask, w_ptr.add(i));
+            let out = _mm512_mul_ps(_mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0), v_scale);
+            _mm512_mask_storeu_ps(dst_ptr.add(i), mask, out);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_plc_atten_and_xfade_avx512(
     raw_plc: &[f32; SUBFRAME_STEREO_SAMPLES],
@@ -1569,6 +1897,187 @@ unsafe fn apply_plc_atten_and_xfade_avx512(
                 let cur = _mm512_loadu_ps(op.add(off));
                 let tail = _mm512_loadu_ps(tp.add(off));
                 _mm512_storeu_ps(op.add(off), _mm512_fmadd_ps(cur, w_in, _mm512_mul_ps(tail, w_tail)));
+            }
+        }
+    }
+}
+
+/// Single-entry fused AVX-512 WSOLA synthesis + attenuation/crossfade + continuation tail.
+/// Eliminates repeated `is_x86_feature_detected!` checks and cross-target-feature call overhead,
+/// and writes directly into `raw_dst` (which can alias the disjoint next slot of `history_buf`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn synthesize_wsola_avx512(
+    hist: &[f32],
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    pitch_lag: usize,
+    base_start: usize,
+    a1: f32,
+    clamp_last: bool,
+    use_xfade: bool,
+    xfade_start: usize,
+    xfade_row: &[f32; 16],
+    xfade_stereo_row: &[f32; 32],
+    next_start: usize,
+    a2: f32,
+    start_attenuation: f32,
+    target_attenuation: f32,
+    is_tick1: bool,
+    last_l: f32,
+    last_r: f32,
+    slope_l: f32,
+    slope_r: f32,
+) {
+    unsafe {
+        let hist_ptr = hist.as_ptr();
+        let raw_ptr = raw_dst.as_mut_ptr();
+        let safe_limit = if use_xfade {
+            xfade_start
+        } else if clamp_last {
+            (HISTORY_FRAMES - 1).saturating_sub(base_start).min(pitch_lag)
+        } else {
+            pitch_lag
+        };
+        let xfade_safe_end = if use_xfade {
+            if clamp_last {
+                (HISTORY_FRAMES - 1).saturating_sub(base_start).min(pitch_lag)
+            } else {
+                pitch_lag
+            }
+        } else {
+            0
+        };
+
+        let sample_scalar = |off: usize| -> (f32, f32) {
+            let idx = base_start + off;
+            let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                (*hist_ptr.add((HISTORY_FRAMES - 1) * 2), *hist_ptr.add((HISTORY_FRAMES - 1) * 2 + 1))
+            } else {
+                let p = idx * 2;
+                let hl0 = *hist_ptr.add(p);
+                let hr0 = *hist_ptr.add(p + 1);
+                (hl0 + (*hist_ptr.add(p + 2) - hl0) * a1, hr0 + (*hist_ptr.add(p + 3) - hr0) * a1)
+            };
+            if use_xfade && off >= xfade_start {
+                let k = off - xfade_start;
+                let w_in = xfade_row[k];
+                let p2 = (next_start + off) * 2;
+                let n_l0 = *hist_ptr.add(p2);
+                let n_r0 = *hist_ptr.add(p2 + 1);
+                let l1 = n_l0 + (*hist_ptr.add(p2 + 2) - n_l0) * a2;
+                let r1 = n_r0 + (*hist_ptr.add(p2 + 3) - n_r0) * a2;
+                (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+            } else {
+                (l0, r0)
+            }
+        };
+
+        let mut cycle_off = 0usize;
+        let mut pos = 0usize;
+        while pos < SUBFRAME_FRAMES {
+            if cycle_off < safe_limit {
+                let chunk = (safe_limit - cycle_off).min(SUBFRAME_FRAMES - pos);
+                lerp_stereo_chunk_avx512(
+                    hist_ptr.add((base_start + cycle_off) * 2),
+                    raw_ptr.add(pos * 2),
+                    chunk,
+                    a1,
+                    1.0,
+                );
+                pos += chunk;
+                cycle_off += chunk;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else if use_xfade && cycle_off < xfade_safe_end {
+                let chunk = (xfade_safe_end - cycle_off).min(SUBFRAME_FRAMES - pos);
+                let k = cycle_off - xfade_start;
+                lerp_xfade_chunk_avx512(
+                    hist_ptr.add((base_start + cycle_off) * 2),
+                    hist_ptr.add((next_start + cycle_off) * 2),
+                    xfade_stereo_row.as_ptr().add(k * 2),
+                    raw_ptr.add(pos * 2),
+                    chunk,
+                    a1,
+                    a2,
+                    1.0,
+                );
+                pos += chunk;
+                cycle_off += chunk;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else {
+                let (raw_l, raw_r) = sample_scalar(cycle_off);
+                *raw_ptr.add(pos * 2) = raw_l;
+                *raw_ptr.add(pos * 2 + 1) = raw_r;
+                pos += 1;
+                cycle_off += 1;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            }
+        }
+
+        apply_plc_atten_and_xfade_avx512(
+            raw_dst,
+            out,
+            plc_recovery_tail,
+            start_attenuation,
+            target_attenuation,
+            is_tick1,
+            last_l,
+            last_r,
+            slope_l,
+            slope_r,
+        );
+
+        let mut tpos = 0usize;
+        while tpos < CROSSFADE_FRAMES {
+            if cycle_off < safe_limit {
+                let chunk = (safe_limit - cycle_off).min(CROSSFADE_FRAMES - tpos);
+                lerp_stereo_chunk_avx512(
+                    hist_ptr.add((base_start + cycle_off) * 2),
+                    plc_recovery_tail.as_mut_ptr().add(tpos * 2),
+                    chunk,
+                    a1,
+                    target_attenuation,
+                );
+                tpos += chunk;
+                cycle_off += chunk;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else if use_xfade && cycle_off < xfade_safe_end {
+                let chunk = (xfade_safe_end - cycle_off).min(CROSSFADE_FRAMES - tpos);
+                let k = cycle_off - xfade_start;
+                lerp_xfade_chunk_avx512(
+                    hist_ptr.add((base_start + cycle_off) * 2),
+                    hist_ptr.add((next_start + cycle_off) * 2),
+                    xfade_stereo_row.as_ptr().add(k * 2),
+                    plc_recovery_tail.as_mut_ptr().add(tpos * 2),
+                    chunk,
+                    a1,
+                    a2,
+                    target_attenuation,
+                );
+                tpos += chunk;
+                cycle_off += chunk;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else {
+                let (rl, rr) = sample_scalar(cycle_off);
+                plc_recovery_tail[tpos * 2] = rl * target_attenuation;
+                plc_recovery_tail[tpos * 2 + 1] = rr * target_attenuation;
+                tpos += 1;
+                cycle_off += 1;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
             }
         }
     }
@@ -2530,8 +3039,92 @@ impl ZeroJitterSequencer {
         } else {
             (0usize, 0.0f32)
         };
-        let hist = &self.history_buf[self.hist_head..self.hist_head + HISTORY_FRAMES * 2];
+        let is_tick1 = self.consecutive_plc_count == 1;
 
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
+                let xfade_stereo_row = if use_xfade {
+                    &plc_xfade_cos_lut_stereo()[xfade]
+                } else {
+                    &[0.0f32; 32]
+                };
+                if self.hist_head < MAX_HEAD {
+                    // Zero-copy direct-to-history synthesis (15/16 of subframes!):
+                    // `hist` (`[hist_head..hist_head+1440]`) and `dst` (`[hist_head+1440..hist_head+1680]`)
+                    // are strictly disjoint slices of `self.history_buf`.
+                    let split = self.hist_head + HISTORY_STEREO_SAMPLES;
+                    let (head_slice, tail_slice) = self.history_buf.split_at_mut(split);
+                    let hist = &head_slice[self.hist_head..];
+                    let raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES] =
+                        (&mut tail_slice[..SUBFRAME_STEREO_SAMPLES]).try_into().unwrap();
+                    unsafe {
+                        synthesize_wsola_avx512(
+                            hist,
+                            raw_dst,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            pitch_lag,
+                            base_start,
+                            a1,
+                            clamp_last,
+                            use_xfade,
+                            xfade_start,
+                            xfade_row,
+                            xfade_stereo_row,
+                            next_start,
+                            a2,
+                            start_attenuation,
+                            target_attenuation,
+                            is_tick1,
+                            last_l,
+                            last_r,
+                            slope_l,
+                            slope_r,
+                        );
+                    }
+                    self.hist_head += SUBFRAME_STEREO_SAMPLES;
+                } else {
+                    let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let hist = &self.history_buf[self.hist_head..self.hist_head + HISTORY_STEREO_SAMPLES];
+                    unsafe {
+                        synthesize_wsola_avx512(
+                            hist,
+                            &mut raw_plc,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            pitch_lag,
+                            base_start,
+                            a1,
+                            clamp_last,
+                            use_xfade,
+                            xfade_start,
+                            xfade_row,
+                            xfade_stereo_row,
+                            next_start,
+                            a2,
+                            start_attenuation,
+                            target_attenuation,
+                            is_tick1,
+                            last_l,
+                            last_r,
+                            slope_l,
+                            slope_r,
+                        );
+                    }
+                    self.append_to_history(&raw_plc);
+                }
+                self.last_pop_was_fec = false;
+                self.last_played = [
+                    out[SUBFRAME_STEREO_SAMPLES - 2],
+                    out[SUBFRAME_STEREO_SAMPLES - 1],
+                ];
+                return STATUS_EMPTY;
+            }
+        }
+
+        let hist = &self.history_buf[self.hist_head..self.hist_head + HISTORY_FRAMES * 2];
         let sample_cycle_fast = |off: usize| -> (f32, f32) {
             let idx = base_start + off;
             let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
@@ -2556,158 +3149,55 @@ impl ZeroJitterSequencer {
             }
         };
 
-        // Keep an unattenuated copy of the extrapolated waveform so `self.history`
-        // does not compound `0.85^k` volume collapse across consecutive PLC ticks.
         let mut raw_plc_uninit = std::mem::MaybeUninit::<[f32; SUBFRAME_STEREO_SAMPLES]>::uninit();
         let mut cycle_off = 0usize;
-        let is_tick1 = self.consecutive_plc_count == 1;
-
-        #[cfg(target_arch = "x86_64")]
-        let used_avx512_synth = if std::arch::is_x86_feature_detected!("avx512f") {
-            let raw_ptr = raw_plc_uninit.as_mut_ptr() as *mut f32;
-            let mut pos = 0usize;
-            let safe_limit = if use_xfade {
-                xfade_start
-            } else if clamp_last {
-                (HISTORY_FRAMES - 1).saturating_sub(base_start).min(pitch_lag)
-            } else {
-                pitch_lag
-            };
-            while pos < SUBFRAME_FRAMES {
-                if cycle_off < safe_limit {
-                    let chunk = (safe_limit - cycle_off).min(SUBFRAME_FRAMES - pos);
-                    // SAFETY: `base_start + cycle_off + chunk <= HISTORY_FRAMES - 1` (so `+ 2` floats
-                    // for `h1` is strictly within `history[..HISTORY_STEREO_SAMPLES]`), and
-                    // `pos + chunk <= SUBFRAME_FRAMES`.
-                    unsafe {
-                        lerp_stereo_chunk_avx512(
-                            hist.as_ptr().add((base_start + cycle_off) * 2),
-                            raw_ptr.add(pos * 2),
-                            chunk,
-                            a1,
-                            1.0,
-                        );
-                    }
-                    pos += chunk;
-                    cycle_off += chunk;
-                    if cycle_off == pitch_lag {
-                        cycle_off = 0;
-                    }
-                } else {
-                    let (raw_l, raw_r) = sample_cycle_fast(cycle_off);
-                    unsafe {
-                        *raw_ptr.add(pos * 2) = raw_l;
-                        *raw_ptr.add(pos * 2 + 1) = raw_r;
-                    }
-                    pos += 1;
-                    cycle_off += 1;
-                    if cycle_off == pitch_lag {
-                        cycle_off = 0;
-                    }
-                }
+        let raw_ptr = raw_plc_uninit.as_mut_ptr() as *mut f32;
+        let atten_step =
+            (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
+        let mut attenuation = start_attenuation;
+        for i in 0..SUBFRAME_FRAMES {
+            let (raw_l, raw_r) = sample_cycle_fast(cycle_off);
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
             }
-            // SAFETY: All 240 elements of `raw_plc_uninit` were written above.
-            let raw_plc_ref = unsafe { raw_plc_uninit.assume_init_ref() };
             unsafe {
-                apply_plc_atten_and_xfade_avx512(
-                    raw_plc_ref,
-                    out,
-                    &self.plc_recovery_tail,
-                    start_attenuation,
-                    target_attenuation,
-                    is_tick1,
-                    last_l,
-                    last_r,
-                    slope_l,
-                    slope_r,
-                );
-            }
-            // Prepare continuation tail at the current output attenuation (fused scale).
-            let mut tpos = 0usize;
-            while tpos < CROSSFADE_FRAMES {
-                if cycle_off < safe_limit {
-                    let chunk = (safe_limit - cycle_off).min(CROSSFADE_FRAMES - tpos);
-                    unsafe {
-                        lerp_stereo_chunk_avx512(
-                            hist.as_ptr().add((base_start + cycle_off) * 2),
-                            self.plc_recovery_tail.as_mut_ptr().add(tpos * 2),
-                            chunk,
-                            a1,
-                            target_attenuation,
-                        );
-                    }
-                    tpos += chunk;
-                    cycle_off += chunk;
-                    if cycle_off == pitch_lag {
-                        cycle_off = 0;
-                    }
-                } else {
-                    let (rl, rr) = sample_cycle_fast(cycle_off);
-                    self.plc_recovery_tail[tpos * 2] = rl * target_attenuation;
-                    self.plc_recovery_tail[tpos * 2 + 1] = rr * target_attenuation;
-                    tpos += 1;
-                    cycle_off += 1;
-                    if cycle_off == pitch_lag {
-                        cycle_off = 0;
-                    }
-                }
-            }
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let used_avx512_synth = false;
-
-        if !used_avx512_synth {
-            let raw_ptr = raw_plc_uninit.as_mut_ptr() as *mut f32;
-            let atten_step =
-                (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
-            let mut attenuation = start_attenuation;
-            for i in 0..SUBFRAME_FRAMES {
-                let (raw_l, raw_r) = sample_cycle_fast(cycle_off);
-                cycle_off += 1;
-                if cycle_off == pitch_lag {
-                    cycle_off = 0;
-                }
-                unsafe {
-                    *raw_ptr.add(i * 2) = raw_l;
-                    *raw_ptr.add(i * 2 + 1) = raw_r;
-                }
-
-                let mut l = raw_l * attenuation;
-                let mut r = raw_r * attenuation;
-                attenuation += atten_step;
-
-                if is_tick1 {
-                    if i < PLC_ONSET_SPLICE_FRAMES {
-                        let w_in = PLC_ONSET_COS_LUT[i];
-                        let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
-                        let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
-                        l = pred_l * (1.0 - w_in) + l * w_in;
-                        r = pred_r * (1.0 - w_in) + r * w_in;
-                    }
-                } else if i < CROSSFADE_FRAMES {
-                    let w_in = PLC_CONSEC_COS_LUT[i];
-                    l = self.plc_recovery_tail[i * 2] * (1.0 - w_in) + l * w_in;
-                    r = self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in) + r * w_in;
-                }
-
-                out[i * 2] = l;
-                out[i * 2 + 1] = r;
+                *raw_ptr.add(i * 2) = raw_l;
+                *raw_ptr.add(i * 2 + 1) = raw_r;
             }
 
-            // Prepare continuation tail at the current output attenuation for the next
-            // PLC frame or real packet recovery.
-            for i in 0..CROSSFADE_FRAMES {
-                let (rl, rr) = sample_cycle_fast(cycle_off);
-                cycle_off += 1;
-                if cycle_off == pitch_lag {
-                    cycle_off = 0;
+            let mut l = raw_l * attenuation;
+            let mut r = raw_r * attenuation;
+            attenuation += atten_step;
+
+            if is_tick1 {
+                if i < PLC_ONSET_SPLICE_FRAMES {
+                    let w_in = PLC_ONSET_COS_LUT[i];
+                    let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
+                    let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
+                    l = pred_l * (1.0 - w_in) + l * w_in;
+                    r = pred_r * (1.0 - w_in) + r * w_in;
                 }
-                self.plc_recovery_tail[i * 2] = rl * target_attenuation;
-                self.plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
+            } else if i < CROSSFADE_FRAMES {
+                let w_in = PLC_CONSEC_COS_LUT[i];
+                l = self.plc_recovery_tail[i * 2] * (1.0 - w_in) + l * w_in;
+                r = self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in) + r * w_in;
             }
+
+            out[i * 2] = l;
+            out[i * 2 + 1] = r;
+        }
+
+        // Prepare continuation tail at the current output attenuation for the next
+        // PLC frame or real packet recovery.
+        for i in 0..CROSSFADE_FRAMES {
+            let (rl, rr) = sample_cycle_fast(cycle_off);
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+            self.plc_recovery_tail[i * 2] = rl * target_attenuation;
+            self.plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
         }
 
         self.last_pop_was_fec = false;
@@ -2715,8 +3205,8 @@ impl ZeroJitterSequencer {
             out[SUBFRAME_STEREO_SAMPLES - 2],
             out[SUBFRAME_STEREO_SAMPLES - 1],
         ];
-        let raw_plc = unsafe { raw_plc_uninit.assume_init() };
-        self.append_to_history(&raw_plc);
+        // SAFETY: All 240 elements of `raw_plc_uninit` were written above.
+        self.append_to_history(unsafe { raw_plc_uninit.assume_init_ref() });
         STATUS_EMPTY
     }
 
