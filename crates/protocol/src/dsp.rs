@@ -3931,7 +3931,15 @@ unsafe fn vu_peak_lr_packed_avx512_240(ptr: *const f32) -> u16 {
         a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(208)));
         a2 = _mm512_range_ps::<ABS_MAX_POS>(a2, _mm512_loadu_ps(ptr.add(224)));
 
-        let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
+        // Merge with VRANGEPS::<0x0B> and floor against +0.0 so an all-NaN lane
+        // never overwrites finite peaks in VMAXPS or poisons horizontal reduction.
+        let m16 = _mm512_range_ps::<ABS_MAX_POS>(
+            _mm512_range_ps::<ABS_MAX_POS>(
+                _mm512_range_ps::<ABS_MAX_POS>(a0, a1),
+                _mm512_range_ps::<ABS_MAX_POS>(a2, a3),
+            ),
+            _mm512_setzero_ps(),
+        );
         let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
         let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
         let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
@@ -3965,57 +3973,40 @@ unsafe fn vu_peak_lr_packed_avx512(samples: &[f32]) -> u16 {
         let ptr = samples.as_ptr();
         let len = samples.len();
 
-        let m2 = if len == 240 {
-            let mut a0 = _mm512_range_ps::<ABS_MAX_POS>(_mm512_loadu_ps(ptr), _mm512_loadu_ps(ptr.add(64)));
-            let mut a1 = _mm512_range_ps::<ABS_MAX_POS>(_mm512_loadu_ps(ptr.add(16)), _mm512_loadu_ps(ptr.add(80)));
-            let mut a2 = _mm512_range_ps::<ABS_MAX_POS>(_mm512_loadu_ps(ptr.add(32)), _mm512_loadu_ps(ptr.add(96)));
-            let mut a3 = _mm512_range_ps::<ABS_MAX_POS>(_mm512_loadu_ps(ptr.add(48)), _mm512_loadu_ps(ptr.add(112)));
+        if len == 240 {
+            return vu_peak_lr_packed_avx512_240(ptr);
+        }
 
-            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(128)));
-            a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(144)));
-            a2 = _mm512_range_ps::<ABS_MAX_POS>(a2, _mm512_loadu_ps(ptr.add(160)));
-            a3 = _mm512_range_ps::<ABS_MAX_POS>(a3, _mm512_loadu_ps(ptr.add(176)));
-
-            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(192)));
-            a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(208)));
-            a2 = _mm512_range_ps::<ABS_MAX_POS>(a2, _mm512_loadu_ps(ptr.add(224)));
-
-            let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
-            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
-            let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
-            _mm_max_ps(m4, _mm_movehl_ps(m4, m4))
-        } else {
-            let mut a0 = _mm512_setzero_ps();
-            let mut a1 = _mm512_setzero_ps();
-            let mut a2 = _mm512_setzero_ps();
-            let mut a3 = _mm512_setzero_ps();
-            let mut i = 0usize;
-            while i + 64 <= len {
-                a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
-                a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(i + 16)));
-                a2 = _mm512_range_ps::<ABS_MAX_POS>(a2, _mm512_loadu_ps(ptr.add(i + 32)));
-                a3 = _mm512_range_ps::<ABS_MAX_POS>(a3, _mm512_loadu_ps(ptr.add(i + 48)));
-                i += 64;
-            }
-            if i + 32 <= len {
-                a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
-                a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(i + 16)));
-                i += 32;
-            }
-            if i + 16 <= len {
-                a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
-                i += 16;
-            }
-            let rem = len - i;
-            if rem > 0 {
-                let mask = ((1u32 << rem) - 1) as __mmask16;
-                a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_maskz_loadu_ps(mask, ptr.add(i)));
-            }
-            let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
-            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
-            let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
-            _mm_max_ps(m4, _mm_movehl_ps(m4, m4))
-        };
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let mut a3 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 64 <= len {
+            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
+            a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(i + 16)));
+            a2 = _mm512_range_ps::<ABS_MAX_POS>(a2, _mm512_loadu_ps(ptr.add(i + 32)));
+            a3 = _mm512_range_ps::<ABS_MAX_POS>(a3, _mm512_loadu_ps(ptr.add(i + 48)));
+            i += 64;
+        }
+        if i + 32 <= len {
+            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
+            a1 = _mm512_range_ps::<ABS_MAX_POS>(a1, _mm512_loadu_ps(ptr.add(i + 16)));
+            i += 32;
+        }
+        if i + 16 <= len {
+            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_loadu_ps(ptr.add(i)));
+            i += 16;
+        }
+        let rem = len - i;
+        if rem > 0 {
+            let mask = ((1u32 << rem) - 1) as __mmask16;
+            a0 = _mm512_range_ps::<ABS_MAX_POS>(a0, _mm512_maskz_loadu_ps(mask, ptr.add(i)));
+        }
+        let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
+        let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
+        let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+        let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
 
         let lr_bits = _mm_cvtsi128_si64(_mm_castps_si128(m2)) as u64;
         let l_bits = lr_bits as u32;
@@ -7546,4 +7537,60 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn proto_01_vu_peak_avx512_240_preserves_finite_peak_on_all_nan_lane() {
+        // Case 1: all loads into a3 lane 0 (offsets 48, 112, 176) are NaN, while a2 lane 0 has 0.90.
+        let mut buf = [0.0f32; 240];
+        buf[32] = 0.90;
+        buf[48] = f32::NAN;
+        buf[112] = f32::NAN;
+        buf[176] = f32::NAN;
+        assert_eq!(
+            unpack_vu_lr(vu_peak_lr_packed(&buf)),
+            (90, 0),
+            "all-NaN a3 lane must not clobber finite peak in a2"
+        );
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+        {
+            assert_eq!(
+                unpack_vu_lr(unsafe { vu_peak_lr_packed_avx512(&buf) }),
+                (90, 0),
+                "vu_peak_lr_packed_avx512 len==240 branch must preserve finite peak"
+            );
+        }
+
+        // Case 2: all 15 loads of SIMD lane 8 (indices 8, 24, ..., 232) are NaN, while lane 0 has 0.85.
+        let mut buf_lane8 = [0.0f32; 240];
+        buf_lane8[0] = 0.85;
+        let mut idx = 8usize;
+        while idx < 240 {
+            buf_lane8[idx] = f32::NAN;
+            idx += 16;
+        }
+        assert_eq!(
+            unpack_vu_lr(vu_peak_lr_packed(&buf_lane8)),
+            (85, 0),
+            "all-NaN SIMD lane 8 must not poison horizontal reduction against lane 0"
+        );
+
+        // Case 3: mixed NaN + +/-Inf + finite peak (must match vu_peak_lr_filtered_cold).
+        let mut buf_mixed = [0.0f32; 240];
+        buf_mixed[32] = -0.72;
+        buf_mixed[33] = 0.64;
+        buf_mixed[48] = f32::NAN;
+        buf_mixed[112] = f32::NAN;
+        buf_mixed[176] = f32::NAN;
+        buf_mixed[64] = f32::INFINITY;
+        buf_mixed[65] = f32::NEG_INFINITY;
+        let (lb, rb) = vu_peak_lr_filtered_cold(&buf_mixed);
+        let expected = (
+            (f32::from_bits(lb).min(1.0) * 100.0).round() as u8,
+            (f32::from_bits(rb).min(1.0) * 100.0).round() as u8,
+        );
+        assert_eq!(expected, (72, 64));
+        assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&buf_mixed)), expected);
+    }
 }

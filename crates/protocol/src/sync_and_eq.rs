@@ -2536,6 +2536,7 @@ impl PingChimeGenerator {
                 self.osc_im = next_osc_im;
                 self.env_re = next_env_re;
                 self.env_im = next_env_im;
+                self.canonical_subframe = self.canonical_subframe.saturating_add(1);
                 self.remaining_frames -= crate::SUBFRAME_FRAMES;
                 return;
             }
@@ -2601,6 +2602,11 @@ impl PingChimeGenerator {
         self.osc_im = osc_im;
         self.env_re = env_re;
         self.env_im = env_im;
+        if frames_to_gen == crate::SUBFRAME_FRAMES {
+            self.canonical_subframe = self.canonical_subframe.saturating_add(1);
+        } else {
+            self.canonical_subframe = u8::MAX;
+        }
         self.remaining_frames -= frames_to_gen;
     }
 }
@@ -4230,4 +4236,125 @@ mod tests {
         assert_eq!(dst_s, dst_d, "NSQ scalar vs SIMD should be bit-exact with round_ties_even");
     }
 
+
+    #[test]
+    fn proto_02_ping_chime_retrigger_preserves_phase_across_all_backends() {
+        // Build reference output using scalar, AVX2+FMA (if supported), and default (AVX-512 on AVX-512 CPUs).
+        let mut chime_scalar = PingChimeGenerator::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            chime_scalar.has_avx512f_dq = false;
+            chime_scalar.has_avx2_fma = false;
+        }
+
+        let mut chime_default = PingChimeGenerator::new();
+
+        #[cfg(target_arch = "x86_64")]
+        let mut chime_avx2 = if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut c = PingChimeGenerator::new();
+            c.has_avx512f_dq = false;
+            c.has_avx2_fma = true;
+            Some(c)
+        } else {
+            None
+        };
+
+        // Sequence: trigger -> 1 subframe (odd: 2.5 cycles -> phase flips to -1.0) -> retrigger
+        // -> 2 subframes (even: phase stays -1.0) -> retrigger
+        // -> 3 subframes (odd: phase flips back to +1.0) -> retrigger -> 2 subframes.
+        let steps: &[(usize, f64)] = &[
+            (1, -1.0), // after 1 subframe, retrigger must keep osc_re == -1.0
+            (2, -1.0), // after 2 more subframes, retrigger must keep osc_re == -1.0
+            (3, 1.0),  // after 3 more subframes, retrigger must flip osc_re to +1.0
+        ];
+
+        chime_scalar.trigger(ChannelRole::Stereo);
+        chime_default.trigger(ChannelRole::Stereo);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ref mut c) = chime_avx2 {
+            c.trigger(ChannelRole::Stereo);
+        }
+
+        for &(num_subframes, expected_osc_re) in steps {
+            for _ in 0..num_subframes {
+                let mut out_s = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                let mut out_d = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                chime_scalar.mix_into_subframe(&mut out_s);
+                chime_default.mix_into_subframe(&mut out_d);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(ref mut c) = chime_avx2 {
+                    let mut out_a2 = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                    c.mix_into_subframe(&mut out_a2);
+                    for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+                        assert!(
+                            (out_s[i] - out_a2[i]).abs() <= 1.0e-3,
+                            "scalar vs avx2 mismatch before retrigger at i={i}: s={} a2={}",
+                            out_s[i],
+                            out_a2[i]
+                        );
+                    }
+                }
+                for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+                    assert!(
+                        (out_s[i] - out_d[i]).abs() <= 1.0e-3,
+                        "scalar vs default mismatch before retrigger at i={i}: s={} d={}",
+                        out_s[i],
+                        out_d[i]
+                    );
+                }
+            }
+
+            // Re-trigger while active: carrier phase must remain continuous.
+            chime_scalar.trigger(ChannelRole::Stereo);
+            chime_default.trigger(ChannelRole::Stereo);
+            assert!(
+                (chime_scalar.osc_re - expected_osc_re).abs() < 1.0e-6,
+                "scalar osc_re phase jump after {num_subframes} subframes: got {}, expected {expected_osc_re}",
+                chime_scalar.osc_re
+            );
+            assert!(
+                (chime_default.osc_re - expected_osc_re).abs() < 1.0e-6,
+                "default osc_re phase jump after {num_subframes} subframes: got {}, expected {expected_osc_re}",
+                chime_default.osc_re
+            );
+            #[cfg(target_arch = "x86_64")]
+            if let Some(ref mut c) = chime_avx2 {
+                c.trigger(ChannelRole::Stereo);
+                assert!(
+                    (c.osc_re - expected_osc_re).abs() < 1.0e-6,
+                    "avx2 osc_re phase jump after {num_subframes} subframes: got {}, expected {expected_osc_re}",
+                    c.osc_re
+                );
+            }
+        }
+
+        // Verify post-retrigger output parity across all backends.
+        let mut out_s = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        let mut out_d = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        chime_scalar.mix_into_subframe(&mut out_s);
+        chime_default.mix_into_subframe(&mut out_d);
+        for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+            assert!(
+                (out_s[i] - out_d[i]).abs() <= 1.0e-3,
+                "post-retrigger scalar vs default mismatch at i={i}: s={} d={}",
+                out_s[i],
+                out_d[i]
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ref mut c) = chime_avx2 {
+            let mut out_a2 = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+            c.mix_into_subframe(&mut out_a2);
+            for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
+                assert!(
+                    (out_s[i] - out_a2[i]).abs() <= 1.0e-3,
+                    "post-retrigger scalar vs avx2 mismatch at i={i}: s={} a2={}",
+                    out_s[i],
+                    out_a2[i]
+                );
+            }
+        }
+    }
 }
