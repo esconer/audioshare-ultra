@@ -1369,6 +1369,297 @@ pub const PING_CHIME_DURATION_MS: usize = 180;
 pub const PING_CHIME_FRAMES: usize =
     (crate::SAMPLE_RATE as usize * PING_CHIME_DURATION_MS) / 1_000;
 
+struct PingChimeTables {
+    osc_cos: [f32; 128],
+    osc_sin: [f32; 128],
+    env_cos: [f32; 128],
+    env_sin: [f32; 128],
+    osc_cos_120: f64,
+    osc_sin_120: f64,
+    env_cos_120: f64,
+    env_sin_120: f64,
+}
+
+#[inline]
+fn ping_chime_tables() -> &'static PingChimeTables {
+    static TABLES: std::sync::OnceLock<PingChimeTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let w_osc = std::f64::consts::TAU * PING_CHIME_FREQ_HZ / (crate::SAMPLE_RATE as f64);
+        let w_env = std::f64::consts::TAU / ((PING_CHIME_FRAMES - 1) as f64);
+        let mut osc_cos = [0.0f32; 128];
+        let mut osc_sin = [0.0f32; 128];
+        let mut env_cos = [0.0f32; 128];
+        let mut env_sin = [0.0f32; 128];
+        for k in 0..crate::SUBFRAME_FRAMES {
+            let kf = k as f64;
+            osc_cos[k] = (kf * w_osc).cos() as f32;
+            osc_sin[k] = (kf * w_osc).sin() as f32;
+            env_cos[k] = (kf * w_env).cos() as f32;
+            env_sin[k] = (kf * w_env).sin() as f32;
+        }
+        let n = crate::SUBFRAME_FRAMES as f64;
+        PingChimeTables {
+            osc_cos,
+            osc_sin,
+            env_cos,
+            env_sin,
+            osc_cos_120: (n * w_osc).cos(),
+            osc_sin_120: (n * w_osc).sin(),
+            env_cos_120: (n * w_env).cos(),
+            env_sin_120: (n * w_env).sin(),
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mix_ping_chime_120_avx512(
+    out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES],
+    tbl: &PingChimeTables,
+    osc_re: f32,
+    osc_im: f32,
+    env_re: f32,
+    env_im: f32,
+    gain_l: f32,
+    gain_r: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const NON_FINITE_IMM: i32 = 0x99;
+
+        let out_ptr = out.as_mut_ptr();
+        let oc_ptr = tbl.osc_cos.as_ptr();
+        let os_ptr = tbl.osc_sin.as_ptr();
+        let ec_ptr = tbl.env_cos.as_ptr();
+        let es_ptr = tbl.env_sin.as_ptr();
+
+        let v_osc_re = _mm512_set1_ps(osc_re);
+        let v_osc_im = _mm512_set1_ps(osc_im);
+        // Pre-scale env phasor by 0.25 so `0.25 - 0.25 * env_re_k` directly equals `0.5 * env * PEAK_GAIN`!
+        let v_env_re = _mm512_set1_ps(env_re * 0.25);
+        let v_env_im = _mm512_set1_ps(env_im * 0.25);
+        let v_qtr = _mm512_set1_ps(0.25);
+        let v_half = _mm512_set1_ps(0.5);
+        let v_neg_half = _mm512_set1_ps(-0.5);
+        let v_zero = _mm512_setzero_ps();
+        let v_one = _mm512_set1_ps(1.0);
+        let v_neg_one = _mm512_set1_ps(-1.0);
+        let dup_lo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+        let dup_hi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
+
+        if gain_l == 1.0 && gain_r == 1.0 {
+            // Fast path for Stereo / CenterDialogue: zero gain multiply, unmasked clamp, fused mask-add!
+            macro_rules! mix16_unity {
+                ($k:expr) => {{
+                    let osc_k = _mm512_fmadd_ps(
+                        v_osc_re,
+                        _mm512_loadu_ps(os_ptr.add($k)),
+                        _mm512_mul_ps(v_osc_im, _mm512_loadu_ps(oc_ptr.add($k))),
+                    );
+                    let env_s = _mm512_fmadd_ps(
+                        v_env_im,
+                        _mm512_loadu_ps(es_ptr.add($k)),
+                        _mm512_fnmadd_ps(v_env_re, _mm512_loadu_ps(ec_ptr.add($k)), v_qtr),
+                    );
+                    let tone = _mm512_mul_ps(osc_k, env_s);
+
+                    let st_lo = _mm512_permutexvar_ps(dup_lo, tone);
+                    let st_hi = _mm512_permutexvar_ps(dup_hi, tone);
+                    let o0 = _mm512_loadu_ps(out_ptr.add($k * 2));
+                    let o1 = _mm512_loadu_ps(out_ptr.add($k * 2 + 16));
+                    let nf0 = _mm512_fpclass_ps_mask(o0, NON_FINITE_IMM);
+                    let nf1 = _mm512_fpclass_ps_mask(o1, NON_FINITE_IMM);
+                    let m0 = _mm512_mask_add_ps(st_lo, !nf0, o0, st_lo);
+                    let m1 = _mm512_mask_add_ps(st_hi, !nf1, o1, st_hi);
+                    _mm512_storeu_ps(out_ptr.add($k * 2), _mm512_min_ps(_mm512_max_ps(m0, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($k * 2 + 16), _mm512_min_ps(_mm512_max_ps(m1, v_neg_one), v_one));
+                }};
+            }
+            mix16_unity!(0);
+            mix16_unity!(16);
+            mix16_unity!(32);
+            mix16_unity!(48);
+            mix16_unity!(64);
+            mix16_unity!(80);
+            mix16_unity!(96);
+            {
+                let k = 112usize;
+                let osc_k = _mm512_fmadd_ps(
+                    v_osc_re,
+                    _mm512_loadu_ps(os_ptr.add(k)),
+                    _mm512_mul_ps(v_osc_im, _mm512_loadu_ps(oc_ptr.add(k))),
+                );
+                let env_s = _mm512_fmadd_ps(
+                    v_env_im,
+                    _mm512_loadu_ps(es_ptr.add(k)),
+                    _mm512_fnmadd_ps(v_env_re, _mm512_loadu_ps(ec_ptr.add(k)), v_qtr),
+                );
+                let tone = _mm512_mul_ps(osc_k, env_s);
+                let st_lo = _mm512_permutexvar_ps(dup_lo, tone);
+                let o0 = _mm512_loadu_ps(out_ptr.add(224));
+                let nf0 = _mm512_fpclass_ps_mask(o0, NON_FINITE_IMM);
+                let m0 = _mm512_mask_add_ps(st_lo, !nf0, o0, st_lo);
+                _mm512_storeu_ps(out_ptr.add(224), _mm512_min_ps(_mm512_max_ps(m0, v_neg_one), v_one));
+            }
+            return;
+        }
+
+        let v_gains = _mm512_setr_ps(
+            gain_l, gain_r, gain_l, gain_r, gain_l, gain_r, gain_l, gain_r,
+            gain_l, gain_r, gain_l, gain_r, gain_l, gain_r, gain_l, gain_r,
+        );
+        let active_mask: __mmask16 = match (gain_l != 0.0, gain_r != 0.0) {
+            (true, true) => 0xFFFF,
+            (true, false) => 0x5555,
+            (false, true) => 0xAAAA,
+            (false, false) => 0x0000,
+        };
+
+        macro_rules! mix16 {
+            ($k:expr) => {{
+                let osc_k = _mm512_fmadd_ps(
+                    v_osc_re,
+                    _mm512_loadu_ps(os_ptr.add($k)),
+                    _mm512_mul_ps(v_osc_im, _mm512_loadu_ps(oc_ptr.add($k))),
+                );
+                let env_re_q = _mm512_fnmadd_ps(
+                    v_env_im,
+                    _mm512_loadu_ps(es_ptr.add($k)),
+                    _mm512_mul_ps(v_env_re, _mm512_loadu_ps(ec_ptr.add($k))),
+                );
+                let env_s = _mm512_min_ps(_mm512_max_ps(_mm512_sub_ps(v_qtr, env_re_q), v_zero), v_half);
+                let tone = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(osc_k, env_s), v_neg_half), v_half);
+
+                let st_lo = _mm512_mul_ps(_mm512_permutexvar_ps(dup_lo, tone), v_gains);
+                let st_hi = _mm512_mul_ps(_mm512_permutexvar_ps(dup_hi, tone), v_gains);
+
+                let o0 = _mm512_loadu_ps(out_ptr.add($k * 2));
+                let o1 = _mm512_loadu_ps(out_ptr.add($k * 2 + 16));
+                let nf0 = _mm512_fpclass_ps_mask(o0, NON_FINITE_IMM);
+                let nf1 = _mm512_fpclass_ps_mask(o1, NON_FINITE_IMM);
+                let m0 = _mm512_mask_add_ps(st_lo, !nf0, o0, st_lo);
+                let m1 = _mm512_mask_add_ps(st_hi, !nf1, o1, st_hi);
+                let r0 = _mm512_mask_min_ps(m0, active_mask, _mm512_max_ps(m0, v_neg_one), v_one);
+                let r1 = _mm512_mask_min_ps(m1, active_mask, _mm512_max_ps(m1, v_neg_one), v_one);
+                _mm512_storeu_ps(out_ptr.add($k * 2), r0);
+                _mm512_storeu_ps(out_ptr.add($k * 2 + 16), r1);
+            }};
+        }
+
+        mix16!(0);
+        mix16!(16);
+        mix16!(32);
+        mix16!(48);
+        mix16!(64);
+        mix16!(80);
+        mix16!(96);
+        {
+            let k = 112usize;
+            let osc_k = _mm512_fmadd_ps(
+                v_osc_re,
+                _mm512_loadu_ps(os_ptr.add(k)),
+                _mm512_mul_ps(v_osc_im, _mm512_loadu_ps(oc_ptr.add(k))),
+            );
+            let env_re_q = _mm512_fnmadd_ps(
+                v_env_im,
+                _mm512_loadu_ps(es_ptr.add(k)),
+                _mm512_mul_ps(v_env_re, _mm512_loadu_ps(ec_ptr.add(k))),
+            );
+            let env_s = _mm512_min_ps(_mm512_max_ps(_mm512_sub_ps(v_qtr, env_re_q), v_zero), v_half);
+            let tone = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(osc_k, env_s), v_neg_half), v_half);
+            let st_lo = _mm512_mul_ps(_mm512_permutexvar_ps(dup_lo, tone), v_gains);
+            let o0 = _mm512_loadu_ps(out_ptr.add(224));
+            let nf0 = _mm512_fpclass_ps_mask(o0, NON_FINITE_IMM);
+            let m0 = _mm512_mask_add_ps(st_lo, !nf0, o0, st_lo);
+            let r0 = _mm512_mask_min_ps(m0, active_mask, _mm512_max_ps(m0, v_neg_one), v_one);
+            _mm512_storeu_ps(out_ptr.add(224), r0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mix_ping_chime_120_avx2_fma(
+    out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES],
+    tbl: &PingChimeTables,
+    osc_re: f32,
+    osc_im: f32,
+    env_re: f32,
+    env_im: f32,
+    gain_l: f32,
+    gain_r: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let out_ptr = out.as_mut_ptr();
+        let oc_ptr = tbl.osc_cos.as_ptr();
+        let os_ptr = tbl.osc_sin.as_ptr();
+        let ec_ptr = tbl.env_cos.as_ptr();
+        let es_ptr = tbl.env_sin.as_ptr();
+
+        let v_osc_re = _mm256_set1_ps(osc_re);
+        let v_osc_im = _mm256_set1_ps(osc_im);
+        let v_env_re = _mm256_set1_ps(env_re);
+        let v_env_im = _mm256_set1_ps(env_im);
+        let v_half = _mm256_set1_ps(0.5);
+        let v_neg_half = _mm256_set1_ps(-0.5);
+        let v_zero = _mm256_setzero_ps();
+        let v_one = _mm256_set1_ps(1.0);
+        let v_neg_one = _mm256_set1_ps(-1.0);
+        let sign_mask = _mm256_set1_ps(-0.0);
+        let inf = _mm256_set1_ps(f32::INFINITY);
+        let v_gains = _mm256_setr_ps(gain_l, gain_r, gain_l, gain_r, gain_l, gain_r, gain_l, gain_r);
+        let active_mask = _mm256_castsi256_ps(_mm256_setr_epi32(
+            if gain_l != 0.0 { -1 } else { 0 },
+            if gain_r != 0.0 { -1 } else { 0 },
+            if gain_l != 0.0 { -1 } else { 0 },
+            if gain_r != 0.0 { -1 } else { 0 },
+            if gain_l != 0.0 { -1 } else { 0 },
+            if gain_r != 0.0 { -1 } else { 0 },
+            if gain_l != 0.0 { -1 } else { 0 },
+            if gain_r != 0.0 { -1 } else { 0 },
+        ));
+        let dup_lo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+        let dup_hi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
+
+        let mut k = 0usize;
+        while k < crate::SUBFRAME_FRAMES {
+            let oc = _mm256_loadu_ps(oc_ptr.add(k));
+            let os = _mm256_loadu_ps(os_ptr.add(k));
+            let ec = _mm256_loadu_ps(ec_ptr.add(k));
+            let es = _mm256_loadu_ps(es_ptr.add(k));
+            let osc_k = _mm256_fmadd_ps(v_osc_re, os, _mm256_mul_ps(v_osc_im, oc));
+            let env_re_k = _mm256_fnmadd_ps(v_env_im, es, _mm256_mul_ps(v_env_re, ec));
+            let env_k = _mm256_min_ps(
+                _mm256_max_ps(_mm256_fnmadd_ps(v_half, env_re_k, v_half), v_zero),
+                v_one,
+            );
+            let tone = _mm256_min_ps(
+                _mm256_max_ps(_mm256_mul_ps(_mm256_mul_ps(osc_k, env_k), v_half), v_neg_half),
+                v_half,
+            );
+            let st_lo = _mm256_mul_ps(_mm256_permutevar8x32_ps(tone, dup_lo), v_gains);
+            let st_hi = _mm256_mul_ps(_mm256_permutevar8x32_ps(tone, dup_hi), v_gains);
+
+            let o0 = _mm256_loadu_ps(out_ptr.add(k * 2));
+            let o1 = _mm256_loadu_ps(out_ptr.add(k * 2 + 8));
+            let f0 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, o0), inf, _CMP_LT_OQ);
+            let f1 = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, o1), inf, _CMP_LT_OQ);
+            let s0 = _mm256_and_ps(o0, f0);
+            let s1 = _mm256_and_ps(o1, f1);
+            let m0 = _mm256_add_ps(s0, st_lo);
+            let m1 = _mm256_add_ps(s1, st_hi);
+            let c0 = _mm256_min_ps(_mm256_max_ps(m0, v_neg_one), v_one);
+            let c1 = _mm256_min_ps(_mm256_max_ps(m1, v_neg_one), v_one);
+            _mm256_storeu_ps(out_ptr.add(k * 2), _mm256_blendv_ps(m0, c0, active_mask));
+            _mm256_storeu_ps(out_ptr.add(k * 2 + 8), _mm256_blendv_ps(m1, c1, active_mask));
+            k += 8;
+        }
+    }
+}
+
 pub struct PingChimeGenerator {
     osc_re: f64,
     osc_im: f64,
@@ -1380,12 +1671,18 @@ pub struct PingChimeGenerator {
     env_sin: f64,
     remaining_frames: usize,
     role: ChannelRole,
+    tbl: &'static PingChimeTables,
+    #[cfg(target_arch = "x86_64")]
+    has_avx512f_dq: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl PingChimeGenerator {
     pub fn new() -> Self {
         let w_osc = std::f64::consts::TAU * PING_CHIME_FREQ_HZ / (crate::SAMPLE_RATE as f64);
         let w_env = std::f64::consts::TAU / ((PING_CHIME_FRAMES - 1) as f64);
+        let tbl = ping_chime_tables();
         Self {
             osc_re: 1.0,
             osc_im: 0.0,
@@ -1397,6 +1694,13 @@ impl PingChimeGenerator {
             env_sin: w_env.sin(),
             remaining_frames: 0,
             role: ChannelRole::Stereo,
+            tbl,
+            #[cfg(target_arch = "x86_64")]
+            has_avx512f_dq: std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq"),
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -1451,6 +1755,62 @@ impl PingChimeGenerator {
 
         let frames_to_gen = self.remaining_frames.min(crate::SUBFRAME_FRAMES);
         let (gain_l, gain_r) = Self::role_gains(self.role);
+
+        #[cfg(target_arch = "x86_64")]
+        if frames_to_gen == crate::SUBFRAME_FRAMES {
+            if self.has_avx512f_dq {
+                let tbl = self.tbl;
+                // SAFETY: Fixed-size 240-sample buffer and gated by AVX-512F+DQ detection.
+                unsafe {
+                    mix_ping_chime_120_avx512(
+                        out,
+                        tbl,
+                        self.osc_re as f32,
+                        self.osc_im as f32,
+                        self.env_re as f32,
+                        self.env_im as f32,
+                        gain_l,
+                        gain_r,
+                    );
+                }
+                let next_osc_re = self.osc_re * tbl.osc_cos_120 - self.osc_im * tbl.osc_sin_120;
+                let next_osc_im = self.osc_re * tbl.osc_sin_120 + self.osc_im * tbl.osc_cos_120;
+                let next_env_re = self.env_re * tbl.env_cos_120 - self.env_im * tbl.env_sin_120;
+                let next_env_im = self.env_re * tbl.env_sin_120 + self.env_im * tbl.env_cos_120;
+                self.osc_re = next_osc_re;
+                self.osc_im = next_osc_im;
+                self.env_re = next_env_re;
+                self.env_im = next_env_im;
+                self.remaining_frames -= crate::SUBFRAME_FRAMES;
+                return;
+            }
+            if self.has_avx2_fma {
+                let tbl = self.tbl;
+                // SAFETY: Fixed-size 240-sample buffer and gated by AVX2+FMA detection.
+                unsafe {
+                    mix_ping_chime_120_avx2_fma(
+                        out,
+                        tbl,
+                        self.osc_re as f32,
+                        self.osc_im as f32,
+                        self.env_re as f32,
+                        self.env_im as f32,
+                        gain_l,
+                        gain_r,
+                    );
+                }
+                let next_osc_re = self.osc_re * tbl.osc_cos_120 - self.osc_im * tbl.osc_sin_120;
+                let next_osc_im = self.osc_re * tbl.osc_sin_120 + self.osc_im * tbl.osc_cos_120;
+                let next_env_re = self.env_re * tbl.env_cos_120 - self.env_im * tbl.env_sin_120;
+                let next_env_im = self.env_re * tbl.env_sin_120 + self.env_im * tbl.env_cos_120;
+                self.osc_re = next_osc_re;
+                self.osc_im = next_osc_im;
+                self.env_re = next_env_re;
+                self.env_im = next_env_im;
+                self.remaining_frames -= crate::SUBFRAME_FRAMES;
+                return;
+            }
+        }
 
         let mut osc_re = self.osc_re;
         let mut osc_im = self.osc_im;

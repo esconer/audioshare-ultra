@@ -507,10 +507,21 @@ impl WireHeader {
     pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("pclmulqdq")
-                && std::arch::is_x86_feature_detected!("ssse3")
-            {
-                // SAFETY: Fixed 16-byte array and gated by PCLMULQDQ+SSSE3 runtime detection.
+            use std::sync::atomic::{AtomicU8, Ordering};
+            static CRC_FEAT_CACHE: AtomicU8 = AtomicU8::new(0);
+            let mut f = CRC_FEAT_CACHE.load(Ordering::Relaxed);
+            if f == 0 {
+                f = if std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                {
+                    2
+                } else {
+                    1
+                };
+                CRC_FEAT_CACHE.store(f, Ordering::Relaxed);
+            }
+            if f == 2 {
+                // SAFETY: Fixed 16-byte array and gated 1-to-1 by PCLMULQDQ+SSSE3 runtime detection.
                 return unsafe { Self::compute_crc16_pclmulqdq(bytes_16) };
             }
         }

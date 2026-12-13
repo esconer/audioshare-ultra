@@ -1,5 +1,41 @@
 use crate::{SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 
+#[cfg(target_arch = "x86_64")]
+const CPU_FEAT_INIT: u8 = 0x80;
+#[cfg(target_arch = "x86_64")]
+const CPU_FEAT_AVX512_F_BW_VL: u8 = 0x01;
+#[cfg(target_arch = "x86_64")]
+const CPU_FEAT_AVX2: u8 = 0x02;
+
+#[cfg(target_arch = "x86_64")]
+static CPU_FEAT_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_cpu_feat_cache() -> u8 {
+    let mut flags = CPU_FEAT_INIT;
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+    {
+        flags |= CPU_FEAT_AVX512_F_BW_VL;
+    }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        flags |= CPU_FEAT_AVX2;
+    }
+    CPU_FEAT_CACHE.store(flags, std::sync::atomic::Ordering::Relaxed);
+    flags
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn cpu_feat_flags() -> u8 {
+    let f = CPU_FEAT_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 { f } else { init_cpu_feat_cache() }
+}
+
+
 /// Maximum encoded size for a 2.5ms lossless subframe (1 byte tag + 480 bytes raw fallback)
 pub const MAX_LOSSLESS_SUBFRAME_BYTES: usize = 481;
 
@@ -1669,13 +1705,13 @@ unsafe fn encode_lossless_subframe_avx512(
                 // General SIMD 2-stage lane packing in YMM (extracts only 2 u64s instead of 4!).
                 let bw = bit_width as u32;
                 let mask_lo32 = _mm256_set1_epi64x(0x0000_0000_FFFF_FFFFu64 as i64);
-                let v_bw = _mm256_set1_epi64x(bw as i64);
+                let c_bw = _mm_cvtsi32_si128(bw as i32);
                 let p = _mm256_or_si256(
                     _mm256_and_si256(zz, mask_lo32),
-                    _mm256_sllv_epi64(_mm256_srli_epi64(zz, 32), v_bw),
+                    _mm256_sll_epi64(_mm256_srli_epi64(zz, 32), c_bw),
                 );
-                let v_bw2 = _mm256_set1_epi64x((bw << 1) as i64);
-                let q = _mm256_or_si256(p, _mm256_sllv_epi64(_mm256_bsrli_epi128(p, 8), v_bw2));
+                let c_bw2 = _mm_add_epi32(c_bw, c_bw);
+                let q = _mm256_or_si256(p, _mm256_sll_epi64(_mm256_bsrli_epi128(p, 8), c_bw2));
                 let lo4 = _mm_cvtsi128_si64(_mm256_castsi256_si128(q)) as u64;
                 let hi4 = _mm_cvtsi128_si64(_mm256_extracti128_si256(q, 1)) as u64;
 
@@ -1784,7 +1820,40 @@ unsafe fn encode_lossless_subframe_avx512(
             481
         };
 
-        for (vecs, order) in [(&m_vecs, m_order), (&s_vecs, s_order)] {
+        for (vecs, order, ch_e0, ch_e1, ch_s0) in [
+            (&m_vecs, m_order, m_e0, m_e1, m0),
+            (&s_vecs, s_order, s_e0, s_e1, s0),
+        ] {
+            if ch_e0 == 0 {
+                block_idx += 15;
+                continue;
+            }
+            if order >= 1 && ch_e1 == ch_s0.unsigned_abs() {
+                // All samples equal `ch_s0`: only sample 0 is non-zero; blocks 1..15 are all zero.
+                let zz0 = ((ch_s0 << 1) ^ (ch_s0 >> 31)) as u32;
+                let raw_bw = (32 - zz0.leading_zeros()) as u8;
+                let bw = if raw_bw == 15 { 16 } else { raw_bw };
+                let block_bytes = bw as usize;
+                if bw > 16 || cursor + block_bytes >= 480 {
+                    return fallback_raw(out);
+                }
+                let nib = (if bw == 16 { 15 } else { bw }) as u128;
+                nibs |= nib << (block_idx * 4);
+                let bytes = (zz0 as u64).to_le_bytes();
+                if cursor + 16 <= MAX_LOSSLESS_SUBFRAME_BYTES {
+                    (out_ptr.add(cursor) as *mut u64).write_unaligned((zz0 as u64).to_le());
+                    if block_bytes > 8 {
+                        (out_ptr.add(cursor + 8) as *mut u64).write_unaligned(0);
+                    }
+                } else {
+                    let mut tmp = [0u8; 16];
+                    tmp[..8].copy_from_slice(&bytes);
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), out_ptr.add(cursor), block_bytes);
+                }
+                cursor += block_bytes;
+                block_idx += 15;
+                continue;
+            }
             match order {
                 0 => {
                     for &cur in vecs.iter().take(7) {
@@ -1917,15 +1986,13 @@ pub fn encode_lossless_subframe(
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-        {
-            // SAFETY: Fixed-size arrays and gated by AVX-512F+BW+VL detection.
+        let f = cpu_feat_flags();
+        if (f & CPU_FEAT_AVX512_F_BW_VL) != 0 {
+            // SAFETY: Fixed-size arrays and gated by 1-to-1 AVX-512F+BW+VL detection.
             return unsafe { encode_lossless_subframe_avx512(pcm_stereo, out) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Fixed-size arrays and gated by AVX2 detection.
+        if (f & CPU_FEAT_AVX2) != 0 {
+            // SAFETY: Fixed-size arrays and gated by 1-to-1 AVX2 detection.
             return unsafe { encode_lossless_subframe_avx2(pcm_stereo, out) };
         }
     }
@@ -1994,6 +2061,200 @@ fn encode_lossless_subframe_scalar(
     cursor
 }
 
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+unsafe fn decode_lossless_adaptive_avx512(
+    encoded: &[u8],
+    m_ord: u8,
+    s_ord: u8,
+    out_pcm: &mut [i16; SUBFRAME_STEREO_SAMPLES],
+) -> Result<(), &'static str> {
+    unsafe {
+        use core::arch::x86_64::*;
+
+        // Precomputed per-bit-width ZMM right-shift counts for 8 lanes:
+        // - For bw in 1..=7: all 8 lanes come from a single u64 at `ptr`: shifts [0, bw, 2*bw, ..., 7*bw].
+        // - For bw in 9..=14: lanes 0..4 come from u64 at `ptr` (shifts [0, bw, 2*bw, 3*bw]),
+        //   lanes 4..8 come from u64 at `ptr + (4*bw)/8` (shifts [rem, rem+bw, rem+2*bw, rem+3*bw], rem = (4*bw)&7).
+        #[repr(align(64))]
+        struct ShiftLut([[i64; 8]; 15]);
+        static SHIFT_LUT: ShiftLut = ShiftLut([
+            [0, 0, 0, 0, 0, 0, 0, 0],       // 0 (unused)
+            [0, 1, 2, 3, 4, 5, 6, 7],       // 1
+            [0, 2, 4, 6, 8, 10, 12, 14],    // 2
+            [0, 3, 6, 9, 12, 15, 18, 21],   // 3
+            [0, 4, 8, 12, 16, 20, 24, 28],  // 4
+            [0, 5, 10, 15, 20, 25, 30, 35], // 5
+            [0, 6, 12, 18, 24, 30, 36, 42], // 6
+            [0, 7, 14, 21, 28, 35, 42, 49], // 7
+            [0, 0, 0, 0, 0, 0, 0, 0],       // 8 (vpmovzxbd fast path)
+            [0, 9, 18, 27, 4, 13, 22, 31],  // 9  (4*9=36 -> off=4, rem=4)
+            [0, 10, 20, 30, 0, 10, 20, 30], // 10 (4*10=40 -> off=5, rem=0)
+            [0, 11, 22, 33, 4, 15, 26, 37], // 11 (4*11=44 -> off=5, rem=4)
+            [0, 12, 24, 36, 0, 12, 24, 36], // 12 (4*12=48 -> off=6, rem=0)
+            [0, 13, 26, 39, 4, 17, 30, 43], // 13 (4*13=52 -> off=6, rem=4)
+            [0, 14, 28, 42, 0, 14, 28, 42], // 14 (4*14=56 -> off=7, rem=0)
+        ]);
+
+        let zero256 = _mm256_setzero_si256();
+        let ones256 = _mm256_set1_epi32(1);
+        let enc_ptr = encoded.as_ptr();
+        let enc_len = encoded.len();
+
+        // Unpack 8 zigzag-encoded samples and un-zigzag into 8 signed i32 lanes in YMM.
+        #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+        #[inline]
+        unsafe fn unpack_unzigzag8(
+            enc_ptr: *const u8,
+            enc_len: usize,
+            cursor: &mut usize,
+            bw: u8,
+            zero256: __m256i,
+            ones256: __m256i,
+        ) -> Result<__m256i, &'static str> {
+            unsafe {
+                if bw == 0 {
+                    return Ok(zero256);
+                }
+                let c = *cursor;
+                let block_bytes = bw as usize;
+                if c + block_bytes > enc_len {
+                    return Err("Truncated adaptive LPC block payload");
+                }
+                *cursor = c + block_bytes;
+                let p = enc_ptr.add(c);
+                let zz: __m256i = if bw == 8 {
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(p as *const __m128i))
+                } else if bw == 16 {
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i))
+                } else if bw < 8 {
+                    let w = if c + 8 <= enc_len {
+                        u64::from_le((p as *const u64).read_unaligned())
+                    } else {
+                        let mut tmp = [0u8; 8];
+                        core::ptr::copy_nonoverlapping(p, tmp.as_mut_ptr(), block_bytes);
+                        u64::from_le_bytes(tmp)
+                    };
+                    let shifts = _mm512_load_si512(SHIFT_LUT.0[block_bytes].as_ptr() as *const __m512i);
+                    let shifted = _mm512_srlv_epi64(_mm512_set1_epi64(w as i64), shifts);
+                    let mask = _mm256_set1_epi32(((1u32 << bw) - 1) as i32);
+                    _mm256_and_si256(_mm512_cvtepi64_epi32(shifted), mask)
+                } else {
+                    // bw in 9..=14
+                    let off = (block_bytes * 4) >> 3;
+                    let (w0, w1) = if c + off + 8 <= enc_len {
+                        (
+                            u64::from_le((p as *const u64).read_unaligned()),
+                            u64::from_le((p.add(off) as *const u64).read_unaligned()),
+                        )
+                    } else {
+                        let mut tmp = [0u8; 16];
+                        core::ptr::copy_nonoverlapping(p, tmp.as_mut_ptr(), block_bytes);
+                        (
+                            u64::from_le((tmp.as_ptr() as *const u64).read_unaligned()),
+                            u64::from_le((tmp.as_ptr().add(off) as *const u64).read_unaligned()),
+                        )
+                    };
+                    let v0 = _mm512_set1_epi64(w0 as i64);
+                    let v = _mm512_mask_mov_epi64(v0, 0xF0, _mm512_set1_epi64(w1 as i64));
+                    let shifts = _mm512_load_si512(SHIFT_LUT.0[block_bytes].as_ptr() as *const __m512i);
+                    let shifted = _mm512_srlv_epi64(v, shifts);
+                    let mask = _mm256_set1_epi32(((1u32 << bw) - 1) as i32);
+                    _mm256_and_si256(_mm512_cvtepi64_epi32(shifted), mask)
+                };
+                // Un-zigzag: (zz >> 1) ^ -(zz & 1)
+                Ok(_mm256_xor_si256(
+                    _mm256_srli_epi32(zz, 1),
+                    _mm256_sub_epi32(zero256, _mm256_and_si256(zz, ones256)),
+                ))
+            }
+        }
+
+        // 8-lane inclusive wrapping i32 prefix sum in YMM (4 instructions!).
+        #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+        #[inline]
+        unsafe fn prefix_sum8_epi32(v: __m256i, carry: __m256i, zero256: __m256i) -> (__m256i, __m256i) {
+            let s1 = _mm256_add_epi32(v, _mm256_slli_si256(v, 4));
+                let s2 = _mm256_add_epi32(s1, _mm256_slli_si256(s1, 8));
+                let lo3 = _mm256_shuffle_epi32(s2, 0xFF);
+                let hi_add = _mm256_permute2x128_si256(zero256, lo3, 0x20);
+                let pref = _mm256_add_epi32(_mm256_add_epi32(s2, hi_add), carry);
+            let last = _mm256_permutexvar_epi32(_mm256_set1_epi32(7), pref);
+            (pref, last)
+        }
+
+        let mut mid_buf = [0i32; SUBFRAME_FRAMES];
+        let mut side_buf = [0i32; SUBFRAME_FRAMES];
+        let mut cursor = 17usize;
+        let mut block_idx = 0usize;
+
+        for (out_ch, order) in [(&mut mid_buf, m_ord), (&mut side_buf, s_ord)] {
+            let ch_ptr = out_ch.as_mut_ptr();
+            let mut next_bw = || -> u8 {
+                let packed_w = *enc_ptr.add(2 + (block_idx >> 1));
+                let nib = if (block_idx & 1) == 0 {
+                    packed_w & 0x0F
+                } else {
+                    packed_w >> 4
+                };
+                block_idx += 1;
+                if nib == 15 { 16 } else { nib }
+            };
+
+            match order {
+                0 => {
+                    for b in 0..15usize {
+                        let bw = next_bw();
+                        let v = unpack_unzigzag8(enc_ptr, enc_len, &mut cursor, bw, zero256, ones256)?;
+                        _mm256_storeu_si256(ch_ptr.add(b * 8) as *mut __m256i, v);
+                    }
+                }
+                1 => {
+                    let mut carry = zero256;
+                    for b in 0..15usize {
+                        let bw = next_bw();
+                        let res = unpack_unzigzag8(enc_ptr, enc_len, &mut cursor, bw, zero256, ones256)?;
+                        let (vals, next_carry) = prefix_sum8_epi32(res, carry, zero256);
+                        _mm256_storeu_si256(ch_ptr.add(b * 8) as *mut __m256i, vals);
+                        carry = next_carry;
+                    }
+                }
+                _ => {
+                    // Block 0: res[0] = x[0], res[1] = d1[1], res[2..8] = d1[k] - d1[k-1].
+                    let bw0 = next_bw();
+                    let res0 = unpack_unzigzag8(enc_ptr, enc_len, &mut cursor, bw0, zero256, ones256)?;
+                    let x0_bcast = _mm256_permutexvar_epi32(zero256, res0);
+                    let d1_in0 = _mm256_maskz_mov_epi32(0xFE, res0);
+                    let (d1_0, mut carry_d1) = prefix_sum8_epi32(d1_in0, zero256, zero256);
+                    let (x_0, mut carry_x) = prefix_sum8_epi32(d1_0, x0_bcast, zero256);
+                    _mm256_storeu_si256(ch_ptr as *mut __m256i, x_0);
+
+                    for b in 1..15usize {
+                        let bw = next_bw();
+                        let res = unpack_unzigzag8(enc_ptr, enc_len, &mut cursor, bw, zero256, ones256)?;
+                        let (d1, next_d1) = prefix_sum8_epi32(res, carry_d1, zero256);
+                        let (x, next_x) = prefix_sum8_epi32(d1, carry_x, zero256);
+                        _mm256_storeu_si256(ch_ptr.add(b * 8) as *mut __m256i, x);
+                        carry_d1 = next_d1;
+                        carry_x = next_x;
+                    }
+                }
+            }
+        }
+
+        if cursor != enc_len {
+            return Err("Trailing bytes after adaptive LPC subframe");
+        }
+
+        let range_or = reconstruct_mid_side_avx512(&mid_buf, &side_buf, out_pcm);
+        if range_or > 65_535 {
+            return Err("Corrupt LPC residual out of i16 range");
+        }
+        Ok(())
+    }
+}
+
 /// Decode a lossless subframe (`TAG_RAW_PCM16`, `TAG_LPC_PACKED`, or
 /// `TAG_LPC_ADAPTIVE`) back into 240 bit-exact stereo i16 samples.
 pub fn decode_lossless_subframe(
@@ -2028,6 +2289,14 @@ pub fn decode_lossless_subframe(
         let s_ord = (orders >> 2) & 0x03;
         if m_ord > 2 || s_ord > 2 {
             return Err("Invalid adaptive LPC predictor order");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if (cpu_feat_flags() & CPU_FEAT_AVX512_F_BW_VL) != 0 {
+                // SAFETY: Validated header + orders; gated by 1-to-1 AVX-512F+BW+VL detection.
+                return unsafe { decode_lossless_adaptive_avx512(encoded, m_ord, s_ord, out_pcm) };
+            }
         }
 
         let mut mid_buf = [0i32; SUBFRAME_FRAMES];

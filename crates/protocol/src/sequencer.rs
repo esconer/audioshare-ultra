@@ -1135,23 +1135,31 @@ unsafe fn wsola_coarse_scan_avx512(
             let e_hi = _mm_unpackhi_ps(e_ev, e_od);
             let ener8 = _mm256_add_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(e_lo), e_hi, 1), eps256);
 
-            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
-            let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(gate), _CMP_GT_OQ));
+            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
             if st.top_len < TOP_K {
+                let score8 = _mm256_div_ps(num8, ener8);
                 let mut scores = [0.0f32; 8];
                 _mm256_storeu_ps(scores.as_mut_ptr(), score8);
                 for (k, &s) in scores.iter().enumerate() {
                     st.push(lag + k, 1, s);
                 }
-            } else if mask != 0 {
-                let mut scores = [0.0f32; 8];
-                _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                let mut m = mask as u32;
-                while m != 0 {
-                    let k = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    st.push(lag + k, 1, scores[k]);
+            } else {
+                let gate = st.min_top_thresh.min(st.short_thresh);
+                let mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                    num8,
+                    _mm256_mul_ps(_mm256_set1_ps(gate), ener8),
+                    _CMP_GT_OQ,
+                ));
+                if mask != 0 {
+                    let score8 = _mm256_div_ps(num8, ener8);
+                    let mut scores = [0.0f32; 8];
+                    _mm256_storeu_ps(scores.as_mut_ptr(), score8);
+                    let mut m = mask as u32;
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        st.push(lag + k, 1, scores[k]);
+                    }
                 }
             }
             lag += 8;
@@ -1182,23 +1190,22 @@ unsafe fn wsola_coarse_scan_avx512(
             let ener8_rev = _mm256_sub_ps(_mm256_loadu_ps(ep.add(h0 + 9)), _mm256_loadu_ps(ep.add(h0 - 7)));
             let ener8 = _mm256_add_ps(_mm256_permutevar8x32_ps(ener8_rev, rev8), eps256);
 
-            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
+            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
             let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(gate), _CMP_GT_OQ));
-            if mask != 0 || st.top_len < TOP_K {
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                num8,
+                _mm256_mul_ps(_mm256_set1_ps(gate), ener8),
+                _CMP_GT_OQ,
+            ));
+            if mask != 0 {
+                let score8 = _mm256_div_ps(num8, ener8);
                 let mut scores = [0.0f32; 8];
                 _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                if st.top_len < TOP_K {
-                    for (k, &s) in scores.iter().enumerate() {
-                        st.push(lag + k * 2, 1, s);
-                    }
-                } else {
-                    let mut m = mask as u32;
-                    while m != 0 {
-                        let k = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        st.push(lag + k * 2, 1, scores[k]);
-                    }
+                let mut m = mask as u32;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    st.push(lag + k * 2, 1, scores[k]);
                 }
             }
             lag += 16;
@@ -1217,10 +1224,11 @@ unsafe fn wsola_coarse_scan_avx512(
             let corr4 = hsum4_512_ps(c0, c1, c2, c3);
             let ener4_rev = _mm_sub_ps(_mm_loadu_ps(ep.add(h0 + 13)), _mm_loadu_ps(ep.add(h0 - 3)));
             let ener4 = _mm_add_ps(_mm_shuffle_ps(ener4_rev, ener4_rev, 0x1B), eps128);
-            let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128)), ener4);
+            let num4 = _mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128));
             let gate = st.min_top_thresh.min(st.short_thresh);
-            let mask = _mm_movemask_ps(_mm_cmpgt_ps(score4, _mm_set1_ps(gate)));
-            if mask != 0 || st.top_len < TOP_K {
+            let mask = _mm_movemask_ps(_mm_cmpgt_ps(num4, _mm_mul_ps(_mm_set1_ps(gate), ener4)));
+            if mask != 0 {
+                let score4 = _mm_div_ps(num4, ener4);
                 let mut scores = [0.0f32; 4];
                 _mm_storeu_ps(scores.as_mut_ptr(), score4);
                 st.push(112, 1, scores[0]);
@@ -1285,22 +1293,21 @@ unsafe fn wsola_coarse_scan_avx512(
             let e_diff16 = _mm512_sub_ps(_mm512_loadu_ps(ep.add(h0 + 2)), _mm512_loadu_ps(ep.add(h0 - 14)));
             let ener8 = _mm256_add_ps(_mm512_castps512_ps256(_mm512_permutexvar_ps(long_e_idx, e_diff16)), eps256);
 
-            let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256)), ener8);
-            let mask = _mm256_movemask_ps(_mm256_cmp_ps(score8, _mm256_set1_ps(st.min_top_thresh), _CMP_GT_OQ));
-            if mask != 0 || st.top_len < TOP_K {
+            let num8 = _mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask256));
+            let mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                num8,
+                _mm256_mul_ps(_mm256_set1_ps(st.min_top_thresh), ener8),
+                _CMP_GT_OQ,
+            ));
+            if mask != 0 {
+                let score8 = _mm256_div_ps(num8, ener8);
                 let mut scores = [0.0f32; 8];
                 _mm256_storeu_ps(scores.as_mut_ptr(), score8);
-                if st.top_len < TOP_K {
-                    for (k, &s) in scores.iter().enumerate() {
-                        st.push(lag + k * 4, 2, s);
-                    }
-                } else {
-                    let mut m = mask as u32;
-                    while m != 0 {
-                        let k = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        st.push(lag + k * 4, 2, scores[k]);
-                    }
+                let mut m = mask as u32;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    st.push(lag + k * 4, 2, scores[k]);
                 }
             }
             lag += 32;
@@ -1326,9 +1333,10 @@ unsafe fn wsola_coarse_scan_avx512(
                 ),
                 eps128,
             );
-            let score4 = _mm_div_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128)), ener4);
-            let mask = _mm_movemask_ps(_mm_cmpgt_ps(score4, _mm_set1_ps(st.min_top_thresh)));
-            if mask != 0 || st.top_len < TOP_K {
+            let num4 = _mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask128));
+            let mask = _mm_movemask_ps(_mm_cmpgt_ps(num4, _mm_mul_ps(_mm_set1_ps(st.min_top_thresh), ener4)));
+            if mask != 0 {
+                let score4 = _mm_div_ps(num4, ener4);
                 let mut scores = [0.0f32; 4];
                 _mm_storeu_ps(scores.as_mut_ptr(), score4);
                 st.push(584, 2, scores[0]);
@@ -1512,24 +1520,28 @@ unsafe fn eval_8_consec_lags_full_avx512(
         c7 = _mm512_fmadd_ps(t3, _mm512_loadu_ps(p7.add(48)), c7);
 
         let corr8 = hsum8_512_ps(c0, c1, c2, c3, c4, c5, c6, c7);
-        let mut e_acc = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1)) as f64;
-        let mut en = [0.0f32; 8];
-        en[0] = (e_acc.max(0.0) as f32) + 1e-6f32;
-        for (k, en_slot) in en.iter_mut().enumerate().skip(1) {
-            let add_p = p0.sub(k * 2);
-            let sub_p = p0.add(64 - k * 2);
-            let al = *add_p as f64;
-            let ar = *add_p.add(1) as f64;
-            let sl = *sub_p as f64;
-            let sr = *sub_p.add(1) as f64;
-            e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
-            *en_slot = (e_acc.max(0.0) as f32) + 1e-6f32;
-        }
-        let ener8 = _mm256_loadu_ps(en.as_ptr());
+        let e_base = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1));
+        let add_v = _mm512_loadu_ps(p0.sub(16));
+        let sub_v = _mm512_loadu_ps(p0.add(48));
+        let diff_sq = _mm512_fmsub_ps(add_v, add_v, _mm512_mul_ps(sub_v, sub_v));
+        let lo_h = _mm512_castps512_ps256(diff_sq);
+        let hi_h = _mm512_extractf32x8_ps(diff_sq, 1);
+        let pair = _mm256_hadd_ps(lo_h, hi_h);
+        let d_ord = _mm256_permutevar8x32_ps(pair, _mm256_setr_epi32(0, 7, 6, 3, 2, 5, 4, 1));
+        let z256 = _mm256_setzero_ps();
+        let d_zero0 = _mm256_blend_ps(d_ord, z256, 0x01);
+        let s1 = _mm256_add_ps(d_zero0, _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(d_zero0), 4)));
+        let s2 = _mm256_add_ps(s1, _mm256_castsi256_ps(_mm256_slli_si256(_mm256_castps_si256(s1), 8)));
+        let hi_carry = _mm256_permute2f128_ps(z256, _mm256_permute_ps(s2, 0xFF), 0x20);
+        let pref = _mm256_add_ps(s2, hi_carry);
+        let e_raw8 = _mm256_add_ps(_mm256_set1_ps(e_base), pref);
+        let ener8 = _mm256_add_ps(_mm256_max_ps(e_raw8, z256), _mm256_set1_ps(1e-6f32));
         let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
         let score8 = _mm256_div_ps(_mm256_mul_ps(corr8, _mm256_and_ps(corr8, abs_mask)), ener8);
         let mut out = [0.0f32; 8];
         _mm256_storeu_ps(out.as_mut_ptr(), score8);
+        let hi128 = _mm256_extractf128_ps(e_raw8, 1);
+        let e_acc = _mm_cvtss_f32(_mm_shuffle_ps(hi128, hi128, 0xFF)) as f64;
         (out, e_acc)
     }
 }
@@ -1835,6 +1847,29 @@ unsafe fn apply_plc_atten_and_xfade_avx512(
         let op = out.as_mut_ptr();
         if start_attenuation == target_attenuation {
             let v_att = _mm512_set1_ps(start_attenuation);
+            if !is_tick1 {
+                let tp = plc_recovery_tail.as_ptr();
+                let wp = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+                let ones = _mm512_set1_ps(1.0);
+                for blk in 0..4usize {
+                    let off = blk * 16;
+                    let w_in = _mm512_loadu_ps(wp.add(off));
+                    let w_tail = _mm512_sub_ps(ones, w_in);
+                    let cur = _mm512_mul_ps(_mm512_loadu_ps(rp.add(off)), v_att);
+                    let tail = _mm512_loadu_ps(tp.add(off));
+                    _mm512_storeu_ps(op.add(off), _mm512_fmadd_ps(cur, w_in, _mm512_mul_ps(tail, w_tail)));
+                }
+                let mut i = 64usize;
+                while i + 32 <= SUBFRAME_STEREO_SAMPLES {
+                    _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(rp.add(i)), v_att));
+                    _mm512_storeu_ps(op.add(i + 16), _mm512_mul_ps(_mm512_loadu_ps(rp.add(i + 16)), v_att));
+                    i += 32;
+                }
+                if i + 16 <= SUBFRAME_STEREO_SAMPLES {
+                    _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(rp.add(i)), v_att));
+                }
+                return;
+            }
             let mut i = 0usize;
             while i + 32 <= SUBFRAME_STEREO_SAMPLES {
                 _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(rp.add(i)), v_att));
@@ -2083,6 +2118,112 @@ unsafe fn synthesize_wsola_avx512(
     }
 }
 
+
+/// Single-entry fused AVX-512F WSOLA PLC tick: recent-peak check + pitch search/refinement +
+/// synthesis + attenuation/crossfade + continuation tail inside ONE `#[target_feature(enable = "avx512f")]`
+/// boundary (eliminates 2-3 `vzeroupper`s and repeated feature/LUT checks per PLC tick).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn plc_step_avx512(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    consecutive_plc_count: u32,
+    last_pitch_lag: Option<usize>,
+    last_l: f32,
+    last_r: f32,
+    xfade_lut: &[[f32; 16]; 17],
+    xfade_stereo_lut: &[[f32; 32]; 17],
+) -> Option<usize> {
+    unsafe {
+        let recent_peak = max_abs_f32_avx512(&hist[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]);
+        if recent_peak < 0.0015 {
+            return None;
+        }
+        let (start_attenuation, target_attenuation) = if consecutive_plc_count == 1 {
+            (1.0f32, 0.90f32)
+        } else if consecutive_plc_count <= 16 {
+            (0.85f32, 0.85f32)
+        } else if consecutive_plc_count <= 24 {
+            let prev_frac = ((consecutive_plc_count - 17) as f32) / 8.0;
+            let next_frac = ((consecutive_plc_count - 16) as f32) / 8.0;
+            ((1.0 - prev_frac) * 0.85, (1.0 - next_frac) * 0.85)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let (pitch_lag, pitch_frac) = if consecutive_plc_count > 1 {
+            if let Some(prev_lag) = last_pitch_lag {
+                refine_pitch_period_local_avx512(hist, prev_lag)
+            } else {
+                find_best_pitch_period_avx512(hist)
+            }
+        } else {
+            find_best_pitch_period_avx512(hist)
+        };
+        let prev_l = hist[(HISTORY_FRAMES - 2) * 2];
+        let prev_r = hist[(HISTORY_FRAMES - 2) * 2 + 1];
+        let slope_l = last_l - prev_l;
+        let slope_r = last_r - prev_r;
+        let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
+            (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
+        } else {
+            (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
+        };
+        let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
+        let xfade = if use_xfade {
+            (pitch_lag / 3).clamp(4, 16)
+        } else {
+            0
+        };
+        let xfade_start = pitch_lag - xfade;
+        let xfade_row = if use_xfade {
+            &xfade_lut[xfade]
+        } else {
+            &[0.0f32; 16]
+        };
+        let xfade_stereo_row = if use_xfade {
+            &xfade_stereo_lut[xfade]
+        } else {
+            &[0.0f32; 32]
+        };
+        let (next_start, a2) = if use_xfade {
+            if pitch_frac > 0.0 {
+                (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
+            } else {
+                (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
+            }
+        } else {
+            (0usize, 0.0f32)
+        };
+        synthesize_wsola_avx512(
+            hist,
+            raw_dst,
+            out,
+            plc_recovery_tail,
+            pitch_lag,
+            base_start,
+            a1,
+            clamp_last,
+            use_xfade,
+            xfade_start,
+            xfade_row,
+            xfade_stereo_row,
+            next_start,
+            a2,
+            start_attenuation,
+            target_attenuation,
+            consecutive_plc_count == 1,
+            last_l,
+            last_r,
+            slope_l,
+            slope_r,
+        );
+        Some(pitch_lag)
+    }
+}
+
 #[repr(align(64))]
 pub struct SequencerSlot {
     state: AtomicU32,
@@ -2120,6 +2261,13 @@ pub struct ZeroJitterSequencer {
     /// Arm a short splice from the last played sample on the next subframe
     /// (post-stall fast-forward / codec switch), preventing a discontinuity.
     pending_declick: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_avx512f: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
+    xfade_lut: &'static [[f32; 16]; 17],
+    #[cfg(target_arch = "x86_64")]
+    xfade_stereo_lut: &'static [[f32; 32]; 17],
 }
 
 impl ZeroJitterSequencer {
@@ -2142,6 +2290,14 @@ impl ZeroJitterSequencer {
             last_pop_was_fec: false,
             pending_fade_in: true,
             pending_declick: false,
+            #[cfg(target_arch = "x86_64")]
+            has_avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
+            xfade_lut: plc_xfade_cos_lut(),
+            #[cfg(target_arch = "x86_64")]
+            xfade_stereo_lut: plc_xfade_cos_lut_stereo(),
         }
     }
 
@@ -2459,7 +2615,7 @@ impl ZeroJitterSequencer {
             let dst_off = self.hist_head + HISTORY_STEREO_SAMPLES;
             #[cfg(target_arch = "x86_64")]
             {
-                if std::arch::is_x86_feature_detected!("avx512f") {
+                if self.has_avx512f {
                     // SAFETY: `dst_off + SUBFRAME_STEREO_SAMPLES <= HISTORY_BUF_LEN`.
                     unsafe {
                         fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(dst_off));
@@ -2476,7 +2632,7 @@ impl ZeroJitterSequencer {
             let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
             #[cfg(target_arch = "x86_64")]
             {
-                if std::arch::is_x86_feature_detected!("avx512f") {
+                if self.has_avx512f {
                     unsafe {
                         compact_history_1200_avx512(
                             self.history_buf.as_ptr().add(src_off),
@@ -2532,13 +2688,11 @@ impl ZeroJitterSequencer {
     fn refine_pitch_period_local(&self, center_lag: usize) -> (usize, f32) {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if self.has_avx512f {
                 // SAFETY: Fixed-size history [f32; 1440] and gated by AVX-512F detection.
                 return unsafe { refine_pitch_period_local_avx512(self.history_slice(), center_lag) };
             }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if self.has_avx2_fma {
                 // SAFETY: Fixed-size history [f32; 1440] and gated by AVX2+FMA detection.
                 return unsafe { refine_pitch_period_local_avx2_fma(self.history_slice(), center_lag) };
             }
@@ -2731,13 +2885,11 @@ impl ZeroJitterSequencer {
     fn find_best_pitch_period(&self) -> (usize, f32) {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if self.has_avx512f {
                 // SAFETY: Fixed-size history [f32; 1440] and gated by AVX-512F detection.
                 return unsafe { find_best_pitch_period_avx512(self.history_slice()) };
             }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if self.has_avx2_fma {
                 // SAFETY: Fixed-size history [f32; 1440] and gated by AVX2+FMA detection.
                 return unsafe { find_best_pitch_period_avx2_fma(self.history_slice()) };
             }
@@ -2954,6 +3106,73 @@ impl ZeroJitterSequencer {
             self.last_played = [0.0; 2];
             self.append_to_history(out);
             return STATUS_EMPTY;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.has_avx512f {
+                const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
+                let [last_l, last_r] = self.last_played;
+                if self.hist_head < MAX_HEAD {
+                    let split = self.hist_head + HISTORY_STEREO_SAMPLES;
+                    let (head_slice, tail_slice) = self.history_buf.split_at_mut(split);
+                    let hist: &[f32; HISTORY_STEREO_SAMPLES] =
+                        (&head_slice[self.hist_head..]).try_into().unwrap();
+                    let raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES] =
+                        (&mut tail_slice[..SUBFRAME_STEREO_SAMPLES]).try_into().unwrap();
+                    if let Some(pitch_lag) = unsafe {
+                        plc_step_avx512(
+                            hist,
+                            raw_dst,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            last_l,
+                            last_r,
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
+                    } {
+                        self.last_pitch_lag = Some(pitch_lag);
+                        self.hist_head += SUBFRAME_STEREO_SAMPLES;
+                        self.last_pop_was_fec = false;
+                        self.last_played = [
+                            out[SUBFRAME_STEREO_SAMPLES - 2],
+                            out[SUBFRAME_STEREO_SAMPLES - 1],
+                        ];
+                        return STATUS_EMPTY;
+                    }
+                } else {
+                    let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let hist: &[f32; HISTORY_STEREO_SAMPLES] =
+                        (&self.history_buf[self.hist_head..self.hist_head + HISTORY_STEREO_SAMPLES])
+                            .try_into()
+                            .unwrap();
+                    if let Some(pitch_lag) = unsafe {
+                        plc_step_avx512(
+                            hist,
+                            &mut raw_plc,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            last_l,
+                            last_r,
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
+                    } {
+                        self.last_pitch_lag = Some(pitch_lag);
+                        self.append_to_history(&raw_plc);
+                        self.last_pop_was_fec = false;
+                        self.last_played = [
+                            out[SUBFRAME_STEREO_SAMPLES - 2],
+                            out[SUBFRAME_STEREO_SAMPLES - 1],
+                        ];
+                        return STATUS_EMPTY;
+                    }
+                }
+            }
         }
         // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
         let recent_peak = max_abs_f32(&self.history_slice()[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]);
