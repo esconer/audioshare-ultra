@@ -2333,6 +2333,14 @@ impl Default for HostConfig {
     }
 }
 
+/// Returns `true` only when Multi-Room Group Sync is enabled **and** at least
+/// two receivers are actively streaming. A single connected receiver never pays
+/// group-sync alignment or manual trim latency.
+#[inline]
+pub fn should_broadcast_group_sync(enable_group_sync: bool, active_targets: usize) -> bool {
+    enable_group_sync && active_targets >= 2
+}
+
 pub struct HostTelemetry {
     pub packets_sent: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -2923,7 +2931,7 @@ impl HostEngine {
                 initial_targets.iter().any(|a| !is_usb_subnet_ip(a.ip())),
             ),
             all_clients_usb: AtomicBool::new(false),
-            enable_group_sync: AtomicBool::new(true),
+            enable_group_sync: AtomicBool::new(false),
             manual_group_sync_trim_ms: AtomicU16::new(0),
             manual_lipsync_trim_ms: AtomicI16::new(0),
             target_bitrate_kbps: AtomicU16::new(256),
@@ -5498,9 +5506,10 @@ impl HostEngine {
                         host_volume: telemetry.host_volume.load(Ordering::Relaxed),
                         // Broadcast max group delay (in 2ms units) when Multi-Device Acoustic Sync is enabled,
                         // or 0 when Independent Lowest-Latency Mode is selected!
-                        stream_id: if telemetry.enable_group_sync.load(Ordering::Relaxed)
-                            && (cached_targets.len() >= 2
-                                || telemetry.manual_group_sync_trim_ms.load(Ordering::Relaxed) > 0)
+                        stream_id: if should_broadcast_group_sync(
+                            telemetry.enable_group_sync.load(Ordering::Relaxed),
+                            cached_targets.len(),
+                        )
                         {
                             let total_sync_ms = telemetry
                                 .max_client_downstream_delay_ms
@@ -5559,9 +5568,10 @@ impl HostEngine {
                     host_volume: telemetry.host_volume.load(Ordering::Relaxed),
                     // Broadcast max group delay (in 2ms units) when Multi-Device Acoustic Sync is enabled,
                     // or 0 when Independent Lowest-Latency Mode is selected!
-                    stream_id: if telemetry.enable_group_sync.load(Ordering::Relaxed)
-                        && (cached_targets.len() >= 2
-                            || telemetry.manual_group_sync_trim_ms.load(Ordering::Relaxed) > 0)
+                    stream_id: if should_broadcast_group_sync(
+                        telemetry.enable_group_sync.load(Ordering::Relaxed),
+                        cached_targets.len(),
+                    )
                     {
                         let total_sync_ms = telemetry
                             .max_client_downstream_delay_ms
@@ -10138,5 +10148,17 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(&usb_addr));
         assert!(!map.contains_key(&wifi_addr));
+    }
+
+    #[test]
+    fn test_group_sync_requires_enabled_and_two_or_more_clients() {
+        assert!(!HostTelemetry::default().enable_group_sync.load(Ordering::Relaxed));
+        assert!(!should_broadcast_group_sync(false, 0));
+        assert!(!should_broadcast_group_sync(false, 1));
+        assert!(!should_broadcast_group_sync(false, 2));
+        assert!(!should_broadcast_group_sync(true, 0));
+        assert!(!should_broadcast_group_sync(true, 1));
+        assert!(should_broadcast_group_sync(true, 2));
+        assert!(should_broadcast_group_sync(true, 4));
     }
 }

@@ -1089,7 +1089,7 @@ impl AudioShareApp {
             enable_virtual_speaker: false,
             auto_bt_video_lipsync: true,
             manual_lipsync_trim_ms: 0,
-            enable_group_sync: true,
+            enable_group_sync: false,
             group_sync_trim_ms: DEFAULT_GROUP_SYNC_TRIM_MS,
             lipsync_tracker: LipsyncSessionTracker::new(),
             broadcast_zero_peers_since: None,
@@ -1350,7 +1350,7 @@ impl AudioShareApp {
                     "enable_smart_dtx" => self.enable_smart_dtx = v.trim() == "true",
                     "enable_virtual_speaker" => self.enable_virtual_speaker = v.trim() == "true",
                     "auto_bt_video_lipsync" => self.auto_bt_video_lipsync = v.trim() == "true",
-                    "enable_group_sync" => self.enable_group_sync = v.trim() != "false",
+                    "enable_group_sync" => self.enable_group_sync = v.trim() == "true",
                     "group_sync_trim_ms" => {
                         if let Ok(n) = v.trim().parse::<u16>() {
                             self.group_sync_trim_ms = n.min(120);
@@ -4534,6 +4534,45 @@ impl AudioShareApp {
                         host.kick_client(addr);
                     }
                 }
+
+                if should_recommend_group_sync(clients.len(), self.enable_group_sync) {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(p.warn_bg)
+                        .stroke(egui::Stroke::new(1.0, p.sig_amber))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    egui::RichText::new(
+                                        "2+ receivers connected — turn on Multi-Room Group Sync to keep playback in sync.",
+                                    )
+                                    .size(11.0)
+                                    .color(p.warn_fg),
+                                );
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("Enable Group Sync")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(p.ink_primary),
+                                    )
+                                    .clicked()
+                                {
+                                    self.enable_group_sync = true;
+                                    if let Some(ref host) = self.host_engine {
+                                        host.telemetry
+                                            .enable_group_sync
+                                            .store(true, Ordering::Relaxed);
+                                    }
+                                    self.save_persistent_config();
+                                    self.show_toast("Multi-Room Group Sync enabled".to_string());
+                                }
+                            });
+                        });
+                }
             }
         });
 
@@ -6453,6 +6492,13 @@ impl AudioShareApp {
     }
 }
 
+/// Recommend enabling Multi-Room Group Sync whenever 2+ receivers are
+/// connected while Group Sync is currently turned off.
+#[inline]
+fn should_recommend_group_sync(client_count: usize, enable_group_sync: bool) -> bool {
+    client_count >= 2 && !enable_group_sync
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7960,7 +8006,18 @@ manual_lipsync_trim_ms=999
     #[test]
     fn test_group_sync_trim_default_is_zero_ms() {
         let app = AudioShareApp::test_instance();
+        assert!(!app.enable_group_sync, "Group Sync should default to OFF");
         assert_eq!(DEFAULT_GROUP_SYNC_TRIM_MS, 0);
         assert_eq!(app.group_sync_trim_ms, DEFAULT_GROUP_SYNC_TRIM_MS);
+    }
+
+    #[test]
+    fn test_group_sync_recommendation_banner_triggers_for_two_or_more_clients() {
+        assert!(!should_recommend_group_sync(0, false));
+        assert!(!should_recommend_group_sync(1, false));
+        assert!(should_recommend_group_sync(2, false));
+        assert!(should_recommend_group_sync(3, false));
+        assert!(!should_recommend_group_sync(2, true));
+        assert!(!should_recommend_group_sync(3, true));
     }
 }
