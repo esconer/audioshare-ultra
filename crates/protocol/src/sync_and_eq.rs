@@ -1301,41 +1301,179 @@ impl NightModeCompressor {
         }
     }
 
-    #[inline]
-    pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        let n_frames = stereo.len() / 2;
-        #[cfg(target_arch = "x86_64")]
-        if n_frames >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2 detection.
-            unsafe {
-                sanitize_audio_slice_avx2(&mut stereo[..n_frames * 2], 0.0);
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_chunk_avx2_fma(
+        frames_buf: &mut [f32],
+        n_frames: usize,
+        env: &mut f32,
+        gain_env: &mut f32,
+    ) {
+        unsafe {
+            use core::arch::x86_64::*;
+            const ENV_ATT: f32 = 0.014;
+            const ENV_REL: f32 = 0.00028;
+            const ONE_MINUS_ENV_ATT_F64: f64 = 1.0 - (ENV_ATT as f64);
+            const ONE_MINUS_ENV_REL_F64: f64 = 1.0 - (ENV_REL as f64);
+            const GAIN_ATT: f32 = 0.5;
+            const ONE_MINUS_GAIN_ATT: f32 = 1.0 - GAIN_ATT;
+            const GAIN_REL: f32 = 0.0018;
+            const ONE_MINUS_GAIN_REL: f32 = 1.0 - GAIN_REL;
+
+            debug_assert!(n_frames <= 128 && frames_buf.len() >= n_frames * 2);
+
+            let ptr = frames_buf.as_mut_ptr();
+            let neg_lim = _mm256_set1_ps(-1.0e6);
+            let pos_lim = _mm256_set1_ps(1.0e6);
+            let sign_bit = _mm256_set1_ps(-0.0);
+            let v_inf = _mm256_set1_ps(f32::INFINITY);
+            let v_eps4 = _mm_set1_ps(1.0e-25);
+            let v_ea4 = _mm_set1_ps(ENV_ATT);
+            let v_er4 = _mm_set1_ps(ENV_REL);
+
+            let mut buf_peaks = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+            let mut buf_att = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+            let mut buf_rel = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+            let mut buf_gains = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+            let peaks_ptr = buf_peaks.as_mut_ptr() as *mut f32;
+            let att_ptr = buf_att.as_mut_ptr() as *mut f32;
+            let rel_ptr = buf_rel.as_mut_ptr() as *mut f32;
+            let gains_ptr = buf_gains.as_mut_ptr() as *mut f32;
+
+            // Pass 1: AVX2 sanitize (zero-write on clean finite audio) + stereo peaks + env att/rel terms.
+            let mut v_max_peak = _mm_setzero_ps();
+            let mut f = 0usize;
+            while f + 4 <= n_frames {
+                let i = f * 2;
+                let v = _mm256_loadu_ps(ptr.add(i));
+                let abs_v = _mm256_andnot_ps(sign_bit, v);
+                let fin = _mm256_cmp_ps(abs_v, v_inf, _CMP_LT_OQ);
+                let bad = _mm256_movemask_ps(fin) != 0xFF
+                    || _mm256_movemask_ps(_mm256_cmp_ps(abs_v, pos_lim, _CMP_GT_OQ)) != 0;
+                let abs_s = if bad {
+                    let san = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(v, neg_lim), pos_lim), fin);
+                    _mm256_storeu_ps(ptr.add(i), san);
+                    _mm256_andnot_ps(sign_bit, san)
+                } else {
+                    abs_v
+                };
+                let swapped = _mm256_permute_ps::<0xB1>(abs_s);
+                let pair_max = _mm256_max_ps(abs_s, swapped);
+                let lo = _mm256_castps256_ps128(pair_max);
+                let hi = _mm256_extractf128_ps(pair_max, 1);
+                let p4 = _mm_add_ps(_mm_shuffle_ps::<0x88>(lo, hi), v_eps4);
+                v_max_peak = _mm_max_ps(v_max_peak, p4);
+                _mm_storeu_ps(peaks_ptr.add(f), p4);
+                _mm_storeu_ps(att_ptr.add(f), _mm_mul_ps(p4, v_ea4));
+                _mm_storeu_ps(rel_ptr.add(f), _mm_mul_ps(p4, v_er4));
+                f += 4;
             }
-            let mut env = self.env;
-            let mut gain_env = self.gain_env;
-            for frame in stereo.as_chunks_mut::<2>().0 {
-                let l = frame[0];
-                let r = frame[1];
-                let peak = l.abs().max(r.abs()) + 1.0e-25;
-
-                let env_coeff = if peak > env { 0.014 } else { 0.00028 };
-                env += env_coeff * (peak - env);
-
-                let level = env.max(peak);
-                let target_gain = night_mode_target_gain(level);
-
-                let coeff = if target_gain < gain_env { 0.5 } else { 0.0018 };
-                gain_env += coeff * (target_gain - gain_env);
-                if peak * gain_env > 0.82 {
-                    gain_env = 0.82 / peak;
+            let m2 = _mm_max_ps(v_max_peak, _mm_movehl_ps(v_max_peak, v_max_peak));
+            let mut max_peak = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps::<0x55>(m2, m2)));
+            while f < n_frames {
+                let i = f * 2;
+                let l = sanitize_audio_sample(*ptr.add(i));
+                let r = sanitize_audio_sample(*ptr.add(i + 1));
+                *ptr.add(i) = l;
+                *ptr.add(i + 1) = r;
+                let p = l.abs().max(r.abs()) + 1.0e-25;
+                if p > max_peak {
+                    max_peak = p;
                 }
-
-                frame[0] = (l * gain_env).clamp(-0.84, 0.84);
-                frame[1] = (r * gain_env).clamp(-0.84, 0.84);
+                *peaks_ptr.add(f) = p;
+                *att_ptr.add(f) = p * ENV_ATT;
+                *rel_ptr.add(f) = p * ENV_REL;
+                f += 1;
             }
-            self.env = env;
-            self.gain_env = gain_env;
-            return;
+
+            // Pass 2: Fused branchless FMA recurrence so `env[k+1]` overlaps with
+            // `night_mode_target_gain(level[k])` and `gain_env[k]` in OoO execution.
+            let mut v_env = _mm_set_sd(*env as f64);
+            let v_ea_om = _mm_set_sd(ONE_MINUS_ENV_ATT_F64);
+            let v_er_om = _mm_set_sd(ONE_MINUS_ENV_REL_F64);
+            let v_zero_d = _mm_setzero_pd();
+            let v_zero_s = _mm_setzero_ps();
+            let mut v_gain = _mm_set_ss(*gain_env);
+            let v_ga_om = _mm_set_ss(ONE_MINUS_GAIN_ATT);
+            let v_gr_om = _mm_set_ss(ONE_MINUS_GAIN_REL);
+            let cap_possible = max_peak * NIGHT_MAX_BOOST > 0.82;
+
+            if !cap_possible {
+                for k in 0..n_frames {
+                    let vp = _mm_load_ss(peaks_ptr.add(k));
+                    let va = _mm_cvtss_sd(v_zero_d, _mm_load_ss(att_ptr.add(k)));
+                    let vr = _mm_cvtss_sd(v_zero_d, _mm_load_ss(rel_ptr.add(k)));
+                    v_env = _mm_max_sd(
+                        _mm_fmadd_sd(v_ea_om, v_env, va),
+                        _mm_fmadd_sd(v_er_om, v_env, vr),
+                    );
+                    let lv = _mm_cvtss_f32(_mm_max_ss(_mm_cvtsd_ss(v_zero_s, v_env), vp));
+                    let tg = night_mode_target_gain(lv);
+                    let g_att = _mm_fmadd_ss(v_ga_om, v_gain, _mm_set_ss(GAIN_ATT * tg));
+                    let g_rel = _mm_fmadd_ss(v_gr_om, v_gain, _mm_set_ss(GAIN_REL * tg));
+                    v_gain = _mm_min_ss(g_att, g_rel);
+                    _mm_store_ss(gains_ptr.add(k), v_gain);
+                }
+            } else {
+                for k in 0..n_frames {
+                    let p = *peaks_ptr.add(k);
+                    let vp = _mm_set_ss(p);
+                    let va = _mm_cvtss_sd(v_zero_d, _mm_load_ss(att_ptr.add(k)));
+                    let vr = _mm_cvtss_sd(v_zero_d, _mm_load_ss(rel_ptr.add(k)));
+                    v_env = _mm_max_sd(
+                        _mm_fmadd_sd(v_ea_om, v_env, va),
+                        _mm_fmadd_sd(v_er_om, v_env, vr),
+                    );
+                    let lv = _mm_cvtss_f32(_mm_max_ss(_mm_cvtsd_ss(v_zero_s, v_env), vp));
+                    let tg = night_mode_target_gain(lv);
+                    let g_att = _mm_fmadd_ss(v_ga_om, v_gain, _mm_set_ss(GAIN_ATT * tg));
+                    let g_rel = _mm_fmadd_ss(v_gr_om, v_gain, _mm_set_ss(GAIN_REL * tg));
+                    v_gain = _mm_min_ss(g_att, g_rel);
+                    let gf = _mm_cvtss_f32(v_gain);
+                    if p * gf > 0.82 {
+                        v_gain = _mm_set_ss(0.82 / p);
+                    }
+                    _mm_store_ss(gains_ptr.add(k), v_gain);
+                }
+            }
+            *env = _mm_cvtsd_f64(v_env) as f32;
+            *gain_env = _mm_cvtss_f32(v_gain);
+
+            // Pass 3: 8-frame-wide AVX2 stereo scale + [-0.84, 0.84] clamp.
+            let v_neg_ceil = _mm256_set1_ps(-0.84);
+            let v_pos_ceil = _mm256_set1_ps(0.84);
+            let mut k = 0usize;
+            while k + 8 <= n_frames {
+                let gv = _mm256_loadu_ps(gains_ptr.add(k));
+                let g_lo128 = _mm256_castps256_ps128(gv);
+                let g_hi128 = _mm256_extractf128_ps(gv, 1);
+                let g_lo = _mm256_set_m128(
+                    _mm_unpackhi_ps(g_lo128, g_lo128),
+                    _mm_unpacklo_ps(g_lo128, g_lo128),
+                );
+                let g_hi = _mm256_set_m128(
+                    _mm_unpackhi_ps(g_hi128, g_hi128),
+                    _mm_unpacklo_ps(g_hi128, g_hi128),
+                );
+                let x0 = _mm256_loadu_ps(ptr.add(k * 2));
+                let x1 = _mm256_loadu_ps(ptr.add(k * 2 + 8));
+                let y0 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(x0, g_lo), v_neg_ceil), v_pos_ceil);
+                let y1 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(x1, g_hi), v_neg_ceil), v_pos_ceil);
+                _mm256_storeu_ps(ptr.add(k * 2), y0);
+                _mm256_storeu_ps(ptr.add(k * 2 + 8), y1);
+                k += 8;
+            }
+            while k < n_frames {
+                let gv = *gains_ptr.add(k);
+                *ptr.add(k * 2) = (*ptr.add(k * 2) * gv).clamp(-0.84, 0.84);
+                *ptr.add(k * 2 + 1) = (*ptr.add(k * 2 + 1) * gv).clamp(-0.84, 0.84);
+                k += 1;
+            }
         }
+    }
+
+    #[inline]
+    fn process_in_place_scalar(&mut self, stereo: &mut [f32]) {
         let mut env = self.env;
         let mut gain_env = self.gain_env;
         for frame in stereo.as_chunks_mut::<2>().0 {
@@ -1360,6 +1498,37 @@ impl NightModeCompressor {
         }
         self.env = env;
         self.gain_env = gain_env;
+    }
+
+    #[inline]
+    pub fn process_in_place(&mut self, stereo: &mut [f32]) {
+        let n_frames = stereo.len() / 2;
+        #[cfg(target_arch = "x86_64")]
+        if n_frames >= 8
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut env = self.env;
+            let mut gain_env = self.gain_env;
+            let mut offset = 0usize;
+            while offset < n_frames {
+                let n = (n_frames - offset).min(128);
+                // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated by AVX2+FMA detection.
+                unsafe {
+                    Self::process_chunk_avx2_fma(
+                        &mut stereo[offset * 2..(offset + n) * 2],
+                        n,
+                        &mut env,
+                        &mut gain_env,
+                    );
+                }
+                offset += n;
+            }
+            self.env = env;
+            self.gain_env = gain_env;
+            return;
+        }
+        self.process_in_place_scalar(stereo);
     }
 }
 
@@ -1657,51 +1826,53 @@ impl NoiseShapedQuantizer {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2", enable = "fma")]
-    unsafe fn quantize_stereo_subframe_avx2_fma(
+    #[cold]
+    #[inline(never)]
+    unsafe fn quantize_stereo_subframe_avx2_fma_fallback(
         &mut self,
         src_f32: &[f32; 240],
         dst_i16: &mut [i16; 240],
+        needs_sanitize: bool,
     ) -> i16 {
         unsafe {
             use core::arch::x86_64::*;
             const INV_65535: f32 = 1.0 / 65535.0;
 
-            // Bulk-sanitize and clamp src_f32 into a 240-float stack buffer using 8-wide AVX2.
-            let mut clean = [0.0f32; 240];
-            {
+            let sp = src_f32.as_ptr();
+            let dst_ptr = dst_i16.as_mut_ptr();
+            let mut clean_buf = [0.0f32; 240];
+            let clean_ptr = if !needs_sanitize {
+                sp
+            } else {
                 let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
                 let v_inf = _mm256_set1_ps(f32::INFINITY);
                 let v_one = _mm256_set1_ps(1.0);
                 let v_neg_one = _mm256_set1_ps(-1.0);
-                let sp = src_f32.as_ptr();
-                let cp = clean.as_mut_ptr();
-                let mut k = 0usize;
-                while k < 240 {
-                    let x0 = _mm256_loadu_ps(sp.add(k));
-                    let x1 = _mm256_loadu_ps(sp.add(k + 8));
+                let cp = clean_buf.as_mut_ptr();
+                let mut j = 0usize;
+                while j < 240 {
+                    let x0 = _mm256_loadu_ps(sp.add(j));
+                    let x1 = _mm256_loadu_ps(sp.add(j + 8));
                     let m0 = _mm256_cmp_ps(_mm256_and_ps(x0, v_abs_mask), v_inf, _CMP_LT_OQ);
                     let m1 = _mm256_cmp_ps(_mm256_and_ps(x1, v_abs_mask), v_inf, _CMP_LT_OQ);
                     let c0 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(x0, v_neg_one), v_one), m0);
                     let c1 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(x1, v_neg_one), v_one), m1);
-                    _mm256_storeu_ps(cp.add(k), c0);
-                    _mm256_storeu_ps(cp.add(k + 8), c1);
-                    k += 16;
+                    _mm256_storeu_ps(cp.add(j), c0);
+                    _mm256_storeu_ps(cp.add(j + 8), c1);
+                    j += 16;
                 }
-            }
+                cp as *const f32
+            };
 
             let v_scale = _mm_set1_ps(32766.0);
             let v_fb = _mm_set1_ps(0.85);
             let v_min = _mm_set1_ps(-32767.0);
             let v_max = _mm_set1_ps(32767.0);
             let v_zero = _mm_setzero_ps();
-
             let mut v_err = _mm_set_ps(0.0, 0.0, self.err_r, self.err_l);
             let mut prev_diff_abs = self.prev_diff_abs;
             let mut rng = self.rng;
             let mut v_max_abs = _mm_setzero_si128();
-
-            let clean_ptr = clean.as_ptr();
-            let dst_ptr = dst_i16.as_mut_ptr();
 
             for i in 0..120 {
                 let in_l = *clean_ptr.add(i * 2);
@@ -1725,7 +1896,6 @@ impl NoiseShapedQuantizer {
                 let sustained_mono = diff_abs < 1.0e-5 && prev_diff_abs < 1.0e-5;
                 prev_diff_abs = diff_abs;
                 let dither_r = if sustained_mono {
-                    // Broadcast err_l into both lanes
                     v_err = _mm_moveldup_ps(v_err);
                     dither_l
                 } else {
@@ -1734,16 +1904,11 @@ impl NoiseShapedQuantizer {
 
                 let v_in = _mm_castpd_ps(_mm_load_sd(clean_ptr.add(i * 2) as *const f64));
                 let v_dith = _mm_set_ps(0.0, 0.0, dither_r, dither_l);
-                // Shortened recurrence:
-                //   v_scaled = in * 32766.0             (independent of v_err)
-                //   v_base   = v_scaled + v_dith        (independent of v_err)
-                //   v_sum    = v_base - 0.85 * v_err    (1 FMA on critical path!)
                 let v_scaled = _mm_mul_ps(v_in, v_scale);
                 let v_base = _mm_add_ps(v_scaled, v_dith);
                 let v_sum = _mm_fnmadd_ps(v_fb, v_err, v_base);
                 let v_rnd = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v_sum);
                 let v_q = _mm_min_ps(_mm_max_ps(v_rnd, v_min), v_max);
-                // err_next = q - (v_sum - dither) = (q - v_sum) + dither
                 v_err = _mm_add_ps(_mm_sub_ps(v_q, v_sum), v_dith);
 
                 let v_i32 = _mm_cvttps_epi32(v_q);
@@ -1758,6 +1923,171 @@ impl NoiseShapedQuantizer {
             self.rng = rng;
             let max_l = _mm_cvtsi128_si32(v_max_abs);
             let max_r = _mm_extract_epi32::<1>(v_max_abs);
+            max_l.max(max_r) as i16
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn quantize_stereo_subframe_avx2_fma(
+        &mut self,
+        src_f32: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        unsafe {
+            use core::arch::x86_64::*;
+            const INV_65535: f32 = 1.0 / 65535.0;
+
+            let sp = src_f32.as_ptr();
+            let dst_ptr = dst_i16.as_mut_ptr();
+
+            // Hoisted single-pass AVX2 scan: detect |s| > 0.999 or NaN/Inf, silent frames,
+            // and near-mono frames. When |s| <= 0.999 and |err| <= 2.0, |sum| <= 32736 < 32767
+            // so clamp(-32767, 32767) is provably a no-op (saves 8 cycles/frame on critical path!).
+            let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+            let v_safe_lim = _mm256_set1_ps(0.999);
+            let v_one = _mm256_set1_ps(1.0);
+            let v_sil = _mm256_set1_ps(1.0e-7);
+            let v_mono = _mm256_set1_ps(1.0e-5);
+            let mut acc_gt_safe = _mm256_setzero_ps();
+            let mut acc_bad = _mm256_setzero_ps();
+            let mut acc_sil = _mm256_setzero_ps();
+            let mut acc_mono = _mm256_setzero_ps();
+            let mut k = 0usize;
+            while k < 240 {
+                let x0 = _mm256_loadu_ps(sp.add(k));
+                let x1 = _mm256_loadu_ps(sp.add(k + 8));
+                let a0 = _mm256_and_ps(x0, v_abs_mask);
+                let a1 = _mm256_and_ps(x1, v_abs_mask);
+                acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a0, v_safe_lim, _CMP_NLE_UQ));
+                acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a1, v_safe_lim, _CMP_NLE_UQ));
+                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a0, v_one, _CMP_NLE_UQ));
+                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a1, v_one, _CMP_NLE_UQ));
+                let s0 = _mm256_cmp_ps(a0, v_sil, _CMP_LT_OQ);
+                let s1 = _mm256_cmp_ps(a1, v_sil, _CMP_LT_OQ);
+                acc_sil = _mm256_or_ps(acc_sil, _mm256_and_ps(s0, _mm256_permute_ps::<0xB1>(s0)));
+                acc_sil = _mm256_or_ps(acc_sil, _mm256_and_ps(s1, _mm256_permute_ps::<0xB1>(s1)));
+                let d0 = _mm256_and_ps(_mm256_sub_ps(x0, _mm256_permute_ps::<0xB1>(x0)), v_abs_mask);
+                let d1 = _mm256_and_ps(_mm256_sub_ps(x1, _mm256_permute_ps::<0xB1>(x1)), v_abs_mask);
+                acc_mono = _mm256_or_ps(acc_mono, _mm256_cmp_ps(d0, v_mono, _CMP_LT_OQ));
+                acc_mono = _mm256_or_ps(acc_mono, _mm256_cmp_ps(d1, v_mono, _CMP_LT_OQ));
+                k += 16;
+            }
+
+            let fast_flags = _mm256_movemask_ps(_mm256_or_ps(acc_gt_safe, _mm256_or_ps(acc_sil, acc_mono)));
+            if fast_flags != 0 || self.err_l.abs() > 2.0 || self.err_r.abs() > 2.0 {
+                return self.quantize_stereo_subframe_avx2_fma_fallback(
+                    src_f32,
+                    dst_i16,
+                    _mm256_movemask_ps(acc_bad) != 0,
+                );
+            }
+
+            // Zero-copy, branchless, clamp-free 8-frame-batched AVX2 dither/base + unrolled SSE feedback.
+            let v_mask_ffff = _mm256_set1_epi32(0xFFFF);
+            let v_inv = _mm256_set1_ps(INV_65535);
+            let v_half = _mm256_set1_ps(0.5);
+            let v_scale8 = _mm256_set1_ps(32766.0);
+            let v_fb = _mm_set1_ps(0.85);
+            let mut v_err = _mm_set_ps(0.0, 0.0, self.err_r, self.err_l);
+            let mut rng = self.rng;
+            let mut v_max_abs = _mm_setzero_si128();
+
+            macro_rules! step_rng {
+                ($r:ident) => {{
+                    $r ^= $r << 13;
+                    $r ^= $r >> 17;
+                    $r ^= $r << 5;
+                    $r as i32
+                }};
+            }
+
+            macro_rules! step_frame_unclamped {
+                ($vb:expr, $vd:expr) => {{
+                    let v_sum = _mm_fnmadd_ps(v_fb, v_err, $vb);
+                    let v_i32 = _mm_cvtps_epi32(v_sum);
+                    let v_q = _mm_cvtepi32_ps(v_i32);
+                    v_err = _mm_add_ps(_mm_sub_ps(v_q, v_sum), $vd);
+                    v_i32
+                }};
+            }
+
+            let mut off = 0usize;
+            while off < 240 {
+                let r0 = step_rng!(rng);
+                let r1 = step_rng!(rng);
+                let r2 = step_rng!(rng);
+                let r3 = step_rng!(rng);
+                let r4 = step_rng!(rng);
+                let r5 = step_rng!(rng);
+                let r6 = step_rng!(rng);
+                let r7 = step_rng!(rng);
+
+                let v_rng = _mm256_setr_epi32(r0, r1, r2, r3, r4, r5, r6, r7);
+                let f_lo = _mm256_cvtepi32_ps(_mm256_and_si256(v_rng, v_mask_ffff));
+                let f_hi = _mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(v_rng));
+                let t1 = _mm256_sub_ps(_mm256_mul_ps(f_lo, v_inv), v_half);
+                let t2 = _mm256_sub_ps(_mm256_mul_ps(f_hi, v_inv), v_half);
+                let dl = _mm256_add_ps(t1, t2);
+                let dr = _mm256_sub_ps(t1, t2);
+                let u_lo = _mm256_unpacklo_ps(dl, dr);
+                let u_hi = _mm256_unpackhi_ps(dl, dr);
+                let dith0 = _mm256_permute2f128_ps::<0x20>(u_lo, u_hi);
+                let dith1 = _mm256_permute2f128_ps::<0x31>(u_lo, u_hi);
+
+                let in0 = _mm256_loadu_ps(sp.add(off));
+                let in1 = _mm256_loadu_ps(sp.add(off + 8));
+                let base0 = _mm256_add_ps(_mm256_mul_ps(in0, v_scale8), dith0);
+                let base1 = _mm256_add_ps(_mm256_mul_ps(in1, v_scale8), dith1);
+
+                // Frames 0..4
+                let b01 = _mm256_castps256_ps128(base0);
+                let d01 = _mm256_castps256_ps128(dith0);
+                let b23 = _mm256_extractf128_ps(base0, 1);
+                let d23 = _mm256_extractf128_ps(dith0, 1);
+
+                let q0 = step_frame_unclamped!(b01, d01);
+                let q1 = step_frame_unclamped!(_mm_movehl_ps(b01, b01), _mm_movehl_ps(d01, d01));
+                let q2 = step_frame_unclamped!(b23, d23);
+                let q3 = step_frame_unclamped!(_mm_movehl_ps(b23, b23), _mm_movehl_ps(d23, d23));
+
+                let q01 = _mm_unpacklo_epi64(q0, q1);
+                let q23 = _mm_unpacklo_epi64(q2, q3);
+                v_max_abs = _mm_max_epi32(v_max_abs, _mm_abs_epi32(q01));
+                v_max_abs = _mm_max_epi32(v_max_abs, _mm_abs_epi32(q23));
+                _mm_storeu_si128(dst_ptr.add(off) as *mut __m128i, _mm_packs_epi32(q01, q23));
+
+                // Frames 4..8
+                let b45 = _mm256_castps256_ps128(base1);
+                let d45 = _mm256_castps256_ps128(dith1);
+                let b67 = _mm256_extractf128_ps(base1, 1);
+                let d67 = _mm256_extractf128_ps(dith1, 1);
+
+                let q4 = step_frame_unclamped!(b45, d45);
+                let q5 = step_frame_unclamped!(_mm_movehl_ps(b45, b45), _mm_movehl_ps(d45, d45));
+                let q6 = step_frame_unclamped!(b67, d67);
+                let q7 = step_frame_unclamped!(_mm_movehl_ps(b67, b67), _mm_movehl_ps(d67, d67));
+
+                let q45 = _mm_unpacklo_epi64(q4, q5);
+                let q67 = _mm_unpacklo_epi64(q6, q7);
+                v_max_abs = _mm_max_epi32(v_max_abs, _mm_abs_epi32(q45));
+                v_max_abs = _mm_max_epi32(v_max_abs, _mm_abs_epi32(q67));
+                _mm_storeu_si128(
+                    dst_ptr.add(off + 8) as *mut __m128i,
+                    _mm_packs_epi32(q45, q67),
+                );
+
+                off += 16;
+            }
+
+            self.err_l = _mm_cvtss_f32(v_err);
+            self.err_r = _mm_cvtss_f32(_mm_movehdup_ps(v_err));
+            self.prev_diff_abs = (*sp.add(238) - *sp.add(239)).abs();
+            self.rng = rng;
+            let hi = _mm_unpackhi_epi64(v_max_abs, v_max_abs);
+            let m2 = _mm_max_epi32(v_max_abs, hi);
+            let max_l = _mm_cvtsi128_si32(m2);
+            let max_r = _mm_extract_epi32::<1>(m2);
             max_l.max(max_r) as i16
         }
     }
@@ -4117,6 +4447,111 @@ mod tests {
             );
         }
         assert!((peak_simd as i32 - peak_scalar as i32).abs() <= 1);
+    }
+
+    #[test]
+    fn test_night_mode_simd_matches_scalar_parity() {
+        // Test across all 5 transfer zones (gate, smoothstep, whisper, loud, explosion),
+        // NaN/Inf sanitization, and both 120-frame and odd-length buffers.
+        let mut base = vec![0.0f32; 240];
+        for f in 0..120 {
+            let amp = match f {
+                0..=14 => 0.0002,   // below gate
+                15..=34 => 0.0020,  // gate smoothstep
+                35..=59 => 0.05,    // whisper zone
+                60..=84 => 0.22,    // loud zone
+                85..=104 => 0.95,   // explosion + cap
+                _ => 0.008,         // recovery
+            };
+            let t = f as f32;
+            base[f * 2] = (t * 0.23).sin() * amp;
+            base[f * 2 + 1] = (t * 0.37).cos() * amp;
+        }
+        // First verify strict <= 1e-6 absolute parity on normal finite audio across all 5 zones.
+        {
+            let mut nm_sc = NightModeCompressor::new();
+            let mut nm_sm = NightModeCompressor::new();
+            for _ in 0..5 {
+                let mut b_sc = base.clone();
+                let mut b_sm = base.clone();
+                nm_sc.process_in_place_scalar(&mut b_sc);
+                nm_sm.process_in_place(&mut b_sm);
+                for (idx, (&a, &b)) in b_sc.iter().zip(b_sm.iter()).enumerate() {
+                    assert!((a - b).abs() <= 1.0e-6, "NightMode finite mismatch at idx={idx}: {a} vs {b}");
+                }
+                assert!((nm_sc.env - nm_sm.env).abs() <= 1.0e-6);
+                assert!((nm_sc.gain_env - nm_sm.gain_env).abs() <= 1.0e-6);
+            }
+        }
+        base[190] = f32::NAN;
+        base[191] = f32::INFINITY;
+        base[192] = f32::NEG_INFINITY;
+        base[193] = 2.0e6;
+
+        let mut nm_scalar = NightModeCompressor::new();
+        let mut nm_simd = NightModeCompressor::new();
+        for _ in 0..5 {
+            let mut b_sc = base.clone();
+            let mut b_sm = base.clone();
+            nm_scalar.process_in_place_scalar(&mut b_sc);
+            nm_simd.process_in_place(&mut b_sm);
+            for (idx, (&a, &b)) in b_sc.iter().zip(b_sm.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1.0e-6,
+                    "NightMode SIMD/scalar mismatch at idx={idx}: scalar={a}, simd={b}"
+                );
+            }
+            assert!((nm_scalar.env - nm_simd.env).abs() <= 5.0e-6 * nm_scalar.env.abs().max(1.0), "env mismatch: scalar={} simd={}", nm_scalar.env, nm_simd.env);
+            assert!((nm_scalar.gain_env - nm_simd.gain_env).abs() <= 1.0e-6);
+        }
+
+        // Also explicitly verify AVX2+FMA tier if supported, and non-multiple-of-16 lengths (23 frames).
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut b_sc = base[..46].to_vec();
+            let mut b_a2 = base[..46].to_vec();
+            let mut nm_sc = NightModeCompressor::new();
+            let nm_a2 = NightModeCompressor::new();
+            nm_sc.process_in_place_scalar(&mut b_sc);
+            let mut env = nm_a2.env;
+            let mut gain_env = nm_a2.gain_env;
+            unsafe {
+                NightModeCompressor::process_chunk_avx2_fma(&mut b_a2, 23, &mut env, &mut gain_env);
+            }
+            for (idx, (&a, &b)) in b_sc.iter().zip(b_a2.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1.0e-6,
+                    "NightMode AVX2/scalar mismatch at idx={idx}: scalar={a}, avx2={b}"
+                );
+            }
+            assert!((nm_sc.env - env).abs() <= 1.0e-6);
+            assert!((nm_sc.gain_env - gain_env).abs() <= 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn test_noise_shaped_quantizer_fast_path_bit_exact_vs_scalar() {
+        // Pure stereo in [-1.0, 1.0] with no silence and no mono -> triggers zero-copy AVX2 fast path.
+        let mut q_simd = NoiseShapedQuantizer::new();
+        let mut q_scalar = NoiseShapedQuantizer::new();
+        for blk in 0..8 {
+            let mut src = [0.0f32; 240];
+            for i in 0..120 {
+                let t = (blk * 120 + i) as f32;
+                src[i * 2] = (t * 0.11).sin() * 0.6 + 0.15;
+                src[i * 2 + 1] = (t * 0.29).cos() * 0.5 - 0.22;
+            }
+            let mut dst_simd = [0i16; 240];
+            let mut dst_scalar = [0i16; 240];
+            let p_simd = q_simd.quantize_stereo_subframe(&src, &mut dst_simd);
+            let p_scalar = q_scalar.quantize_stereo_subframe_scalar(&src, &mut dst_scalar);
+            assert_eq!(dst_simd, dst_scalar, "fast path mismatch on block {blk}");
+            assert_eq!(p_simd, p_scalar, "fast path peak mismatch on block {blk}");
+            assert_eq!(q_simd.rng, q_scalar.rng);
+            assert!((q_simd.prev_diff_abs - q_scalar.prev_diff_abs).abs() <= 1.0e-6);
+        }
     }
 
     #[test]

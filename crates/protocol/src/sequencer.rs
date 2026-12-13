@@ -1204,7 +1204,7 @@ const M2_BUF_LEN: usize = M2_HISTORY_LEN + HIST_SLACK_SLOTS * M2_SUBFRAME_LEN + 
 const M4_BUF_LEN: usize = M4_HISTORY_LEN + HIST_SLACK_SLOTS * M4_SUBFRAME_LEN + 16;
 
 /// Persistent incremental 2x/4x Mid & Side downsampled history cache aligned with `history_buf`.
-/// Real packets update both Mid & Side eagerly in a single pass; PLC ticks only shift 6-bit dirty masks.
+/// Both real packets (`append_to_history`) and PLC ticks update 6-bit dirty masks lazily so 0%-loss streaming never touches the cache.
 struct CoarseHistoryCache {
     m2_mid: [f32; M2_BUF_LEN],
     m2_side: [f32; M2_BUF_LEN],
@@ -1233,100 +1233,6 @@ impl CoarseHistoryCache {
         self.m4_side.fill(0.0);
         self.dirty_mid_mask = 0;
         self.dirty_side_mask = 0;
-    }
-}
-
-/// Downsample 120 stereo frames (240 floats) into 60 m2_mid, 60 m2_side, 30 m4_mid, 30 m4_side in one pass.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn downsample_subframe_both_avx512(
-    src: *const f32,
-    m2_mid_dst: *mut f32,
-    m2_side_dst: *mut f32,
-    m4_mid_dst: *mut f32,
-    m4_side_dst: *mut f32,
-) {
-    unsafe {
-        use core::arch::x86_64::*;
-        let deint = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-        let ev32 = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-        let od32 = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-
-        macro_rules! load_16_m2_pair {
-            ($off:expr) => {{
-                let p = src.add($off);
-                let v0 = _mm512_loadu_ps(p);
-                let v1 = _mm512_loadu_ps(p.add(16));
-                let v2 = _mm512_loadu_ps(p.add(32));
-                let v3 = _mm512_loadu_ps(p.add(48));
-                let l01 = _mm512_shuffle_ps(v0, v1, 0x88);
-                let r01 = _mm512_shuffle_ps(v0, v1, 0xDD);
-                let l23 = _mm512_shuffle_ps(v2, v3, 0x88);
-                let r23 = _mm512_shuffle_ps(v2, v3, 0xDD);
-                let m01 = _mm512_add_ps(l01, r01);
-                let m23 = _mm512_add_ps(l23, r23);
-                let s01 = _mm512_sub_ps(l01, r01);
-                let s23 = _mm512_sub_ps(l23, r23);
-                let mm = _mm512_permutexvar_ps(
-                    deint,
-                    _mm512_add_ps(_mm512_shuffle_ps(m01, m23, 0x88), _mm512_shuffle_ps(m01, m23, 0xDD)),
-                );
-                let ss = _mm512_permutexvar_ps(
-                    deint,
-                    _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x88), _mm512_shuffle_ps(s01, s23, 0xDD)),
-                );
-                (mm, ss)
-            }};
-        }
-
-        let (m0, s0) = load_16_m2_pair!(0);
-        let (m1, s1) = load_16_m2_pair!(64);
-        let (m2, s2) = load_16_m2_pair!(128);
-        // Last 24 frames = 48 floats (12 m2 samples, 6 m4 samples): load 3 ZMMs (0..48) + zero 4th.
-        let p3 = src.add(192);
-        let v0 = _mm512_loadu_ps(p3);
-        let v1 = _mm512_loadu_ps(p3.add(16));
-        let v2 = _mm512_loadu_ps(p3.add(32));
-        let v3 = _mm512_setzero_ps();
-        let l01 = _mm512_shuffle_ps(v0, v1, 0x88);
-        let r01 = _mm512_shuffle_ps(v0, v1, 0xDD);
-        let l23 = _mm512_shuffle_ps(v2, v3, 0x88);
-        let r23 = _mm512_shuffle_ps(v2, v3, 0xDD);
-        let m01 = _mm512_add_ps(l01, r01);
-        let m23 = _mm512_add_ps(l23, r23);
-        let s01 = _mm512_sub_ps(l01, r01);
-        let s23 = _mm512_sub_ps(l23, r23);
-        let m3 = _mm512_permutexvar_ps(
-            deint,
-            _mm512_add_ps(_mm512_shuffle_ps(m01, m23, 0x88), _mm512_shuffle_ps(m01, m23, 0xDD)),
-        );
-        let s3 = _mm512_permutexvar_ps(
-            deint,
-            _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x88), _mm512_shuffle_ps(s01, s23, 0xDD)),
-        );
-
-        let mask12: __mmask16 = 0x0FFF;
-        _mm512_storeu_ps(m2_mid_dst, m0);
-        _mm512_storeu_ps(m2_mid_dst.add(16), m1);
-        _mm512_storeu_ps(m2_mid_dst.add(32), m2);
-        _mm512_mask_storeu_ps(m2_mid_dst.add(48), mask12, m3);
-
-        _mm512_storeu_ps(m2_side_dst, s0);
-        _mm512_storeu_ps(m2_side_dst.add(16), s1);
-        _mm512_storeu_ps(m2_side_dst.add(32), s2);
-        _mm512_mask_storeu_ps(m2_side_dst.add(48), mask12, s3);
-
-        let mask14: __mmask16 = 0x3FFF;
-        let qm0 = _mm512_add_ps(_mm512_permutex2var_ps(m0, ev32, m1), _mm512_permutex2var_ps(m0, od32, m1));
-        let qm1 = _mm512_add_ps(_mm512_permutex2var_ps(m2, ev32, m3), _mm512_permutex2var_ps(m2, od32, m3));
-        _mm512_storeu_ps(m4_mid_dst, qm0);
-        _mm512_mask_storeu_ps(m4_mid_dst.add(16), mask14, qm1);
-
-        let qs0 = _mm512_add_ps(_mm512_permutex2var_ps(s0, ev32, s1), _mm512_permutex2var_ps(s0, od32, s1));
-        let qs1 = _mm512_add_ps(_mm512_permutex2var_ps(s2, ev32, s3), _mm512_permutex2var_ps(s2, od32, s3));
-        _mm512_storeu_ps(m4_side_dst, qs0);
-        _mm512_mask_storeu_ps(m4_side_dst.add(16), mask14, qs1);
     }
 }
 
@@ -3578,75 +3484,6 @@ unsafe fn plc_step_avx512(
 //          and Portable Scalar (Android ARM64 NEON auto-vectorizable)
 // ============================================================================
 
-/// Downsample 120 stereo frames (240 floats) into 60 m2_mid, 60 m2_side, 30 m4_mid, 30 m4_side
-/// in a single AVX2+FMA pass (strictly `avx2,fma`, zero AVX-512 instructions).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-#[inline]
-unsafe fn downsample_subframe_both_avx2_fma(
-    src: *const f32,
-    m2_mid_dst: *mut f32,
-    m2_side_dst: *mut f32,
-    m4_mid_dst: *mut f32,
-    m4_side_dst: *mut f32,
-) {
-    unsafe {
-        use core::arch::x86_64::*;
-        let deint = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-
-        // 7 blocks of 16 stereo frames (32 floats) -> 8 m2 + 4 m4 each (112 frames total).
-        for blk in 0..7usize {
-            let p = src.add(blk * 32);
-            let v0 = _mm256_loadu_ps(p);
-            let v1 = _mm256_loadu_ps(p.add(8));
-            let v2 = _mm256_loadu_ps(p.add(16));
-            let v3 = _mm256_loadu_ps(p.add(24));
-            let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
-            let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
-            let l23 = _mm256_shuffle_ps(v2, v3, 0x88);
-            let r23 = _mm256_shuffle_ps(v2, v3, 0xDD);
-            let m01 = _mm256_add_ps(l01, r01);
-            let m23 = _mm256_add_ps(l23, r23);
-            let s01 = _mm256_sub_ps(l01, r01);
-            let s23 = _mm256_sub_ps(l23, r23);
-
-            // sum_m = [p0, p2, p4, p6 | p1, p3, p5, p7] where p_k = m_{2k} + m_{2k+1}.
-            let sum_m = _mm256_add_ps(_mm256_shuffle_ps(m01, m23, 0x88), _mm256_shuffle_ps(m01, m23, 0xDD));
-            let sum_s = _mm256_add_ps(_mm256_shuffle_ps(s01, s23, 0x88), _mm256_shuffle_ps(s01, s23, 0xDD));
-
-            let m2_m = _mm256_permutevar8x32_ps(sum_m, deint);
-            let m2_s = _mm256_permutevar8x32_ps(sum_s, deint);
-            _mm256_storeu_ps(m2_mid_dst.add(blk * 8), m2_m);
-            _mm256_storeu_ps(m2_side_dst.add(blk * 8), m2_s);
-
-            let m4_m = _mm_add_ps(_mm256_castps256_ps128(sum_m), _mm256_extractf128_ps(sum_m, 1));
-            let m4_s = _mm_add_ps(_mm256_castps256_ps128(sum_s), _mm256_extractf128_ps(sum_s, 1));
-            _mm_storeu_ps(m4_mid_dst.add(blk * 4), m4_m);
-            _mm_storeu_ps(m4_side_dst.add(blk * 4), m4_s);
-        }
-
-        // Tail: remaining 8 stereo frames (16 floats -> 4 m2 + 2 m4).
-        let p = src.add(224);
-        let v0 = _mm256_loadu_ps(p);
-        let v1 = _mm256_loadu_ps(p.add(8));
-        let z = _mm256_setzero_ps();
-        let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
-        let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
-        let m01 = _mm256_add_ps(l01, r01);
-        let s01 = _mm256_sub_ps(l01, r01);
-        let sum_m = _mm256_add_ps(_mm256_shuffle_ps(m01, z, 0x88), _mm256_shuffle_ps(m01, z, 0xDD));
-        let sum_s = _mm256_add_ps(_mm256_shuffle_ps(s01, z, 0x88), _mm256_shuffle_ps(s01, z, 0xDD));
-        let m2_m = _mm256_permutevar8x32_ps(sum_m, deint);
-        let m2_s = _mm256_permutevar8x32_ps(sum_s, deint);
-        _mm_storeu_ps(m2_mid_dst.add(56), _mm256_castps256_ps128(m2_m));
-        _mm_storeu_ps(m2_side_dst.add(56), _mm256_castps256_ps128(m2_s));
-        let m4_m = _mm_add_ps(_mm256_castps256_ps128(sum_m), _mm256_extractf128_ps(sum_m, 1));
-        let m4_s = _mm_add_ps(_mm256_castps256_ps128(sum_s), _mm256_extractf128_ps(sum_s, 1));
-        _mm_storel_epi64(m4_mid_dst.add(28) as *mut __m128i, _mm_castps_si128(m4_m));
-        _mm_storel_epi64(m4_side_dst.add(28) as *mut __m128i, _mm_castps_si128(m4_s));
-    }
-}
-
 /// Downsample 120 stereo frames into 60 m2 and 30 m4 samples for one sign (`r_sign = ±1.0`) via AVX2+FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -4975,37 +4812,6 @@ unsafe fn plc_step_avx2_fma(
 // ----------------------------------------------------------------------------
 
 #[inline]
-fn downsample_subframe_both_scalar(
-    src: &[f32; SUBFRAME_STEREO_SAMPLES],
-    m2_mid: &mut [f32],
-    m2_side: &mut [f32],
-    m4_mid: &mut [f32],
-    m4_side: &mut [f32],
-) {
-    for k in 0..M4_SUBFRAME_LEN {
-        let base = k * 8;
-        let l0 = src[base];
-        let r0 = src[base + 1];
-        let l1 = src[base + 2];
-        let r1 = src[base + 3];
-        let l2 = src[base + 4];
-        let r2 = src[base + 5];
-        let l3 = src[base + 6];
-        let r3 = src[base + 7];
-        let m0 = (l0 + r0) + (l1 + r1);
-        let m1 = (l2 + r2) + (l3 + r3);
-        let s0 = (l0 - r0) + (l1 - r1);
-        let s1 = (l2 - r2) + (l3 - r3);
-        m2_mid[k * 2] = m0;
-        m2_mid[k * 2 + 1] = m1;
-        m2_side[k * 2] = s0;
-        m2_side[k * 2 + 1] = s1;
-        m4_mid[k] = m0 + m1;
-        m4_side[k] = s0 + s1;
-    }
-}
-
-#[inline]
 fn downsample_subframe_signed_scalar(
     src: &[f32],
     r_sign: f32,
@@ -6220,116 +6026,49 @@ impl ZeroJitterSequencer {
         const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
         if self.hist_head < MAX_HEAD {
             let dst_off = self.hist_head + HISTORY_STEREO_SAMPLES;
-            let m2_dst = self.hist_head / 4 + M2_HISTORY_LEN;
-            let m4_dst = self.hist_head / 8 + M4_HISTORY_LEN;
             #[cfg(target_arch = "x86_64")]
-            {
-                if self.has_avx512f {
-                    unsafe {
-                        fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(dst_off));
-                        downsample_subframe_both_avx512(
-                            frame.as_ptr(),
-                            self.coarse_cache.m2_mid.as_mut_ptr().add(m2_dst),
-                            self.coarse_cache.m2_side.as_mut_ptr().add(m2_dst),
-                            self.coarse_cache.m4_mid.as_mut_ptr().add(m4_dst),
-                            self.coarse_cache.m4_side.as_mut_ptr().add(m4_dst),
-                        );
-                    }
-                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
-                    self.hist_head += SUBFRAME_STEREO_SAMPLES;
-                    return;
+            if self.has_avx512f {
+                // SAFETY: `dst_off + 240 <= history_buf.len()` and gated by AVX-512F detection.
+                unsafe {
+                    fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(dst_off));
                 }
-                if self.has_avx2_fma {
-                    self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
-                    unsafe {
-                        downsample_subframe_both_avx2_fma(
-                            frame.as_ptr(),
-                            self.coarse_cache.m2_mid.as_mut_ptr().add(m2_dst),
-                            self.coarse_cache.m2_side.as_mut_ptr().add(m2_dst),
-                            self.coarse_cache.m4_mid.as_mut_ptr().add(m4_dst),
-                            self.coarse_cache.m4_side.as_mut_ptr().add(m4_dst),
-                        );
-                    }
-                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
-                    self.hist_head += SUBFRAME_STEREO_SAMPLES;
-                    return;
-                }
+            } else {
+                self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
             }
-            self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
-            downsample_subframe_both_scalar(
-                frame,
-                &mut self.coarse_cache.m2_mid[m2_dst..m2_dst + M2_SUBFRAME_LEN],
-                &mut self.coarse_cache.m2_side[m2_dst..m2_dst + M2_SUBFRAME_LEN],
-                &mut self.coarse_cache.m4_mid[m4_dst..m4_dst + M4_SUBFRAME_LEN],
-                &mut self.coarse_cache.m4_side[m4_dst..m4_dst + M4_SUBFRAME_LEN],
-            );
-            self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-            self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
+            }
+            self.coarse_cache.dirty_mid_mask =
+                ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
+            self.coarse_cache.dirty_side_mask =
+                ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
             self.hist_head += SUBFRAME_STEREO_SAMPLES;
         } else {
             const KEEP: usize = HISTORY_STEREO_SAMPLES - SUBFRAME_STEREO_SAMPLES;
-            const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
-            const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
             let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
-            let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
-            let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
-            self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
-            self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
-            self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
-            self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
             #[cfg(target_arch = "x86_64")]
-            {
-                if self.has_avx512f {
-                    unsafe {
-                        compact_history_1200_avx512(
-                            self.history_buf.as_ptr().add(src_off),
-                            self.history_buf.as_mut_ptr(),
-                        );
-                        fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(KEEP));
-                        downsample_subframe_both_avx512(
-                            frame.as_ptr(),
-                            self.coarse_cache.m2_mid.as_mut_ptr().add(M2_KEEP),
-                            self.coarse_cache.m2_side.as_mut_ptr().add(M2_KEEP),
-                            self.coarse_cache.m4_mid.as_mut_ptr().add(M4_KEEP),
-                            self.coarse_cache.m4_side.as_mut_ptr().add(M4_KEEP),
-                        );
-                    }
-                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
-                    self.hist_head = 0;
-                    return;
+            if self.has_avx512f {
+                // SAFETY: `src_off + KEEP <= history_buf.len()` and gated by AVX-512F detection.
+                unsafe {
+                    compact_history_1200_avx512(
+                        self.history_buf.as_ptr().add(src_off),
+                        self.history_buf.as_mut_ptr(),
+                    );
+                    fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(KEEP));
                 }
-                if self.has_avx2_fma {
-                    self.history_buf.copy_within(src_off..src_off + KEEP, 0);
-                    self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
-                    unsafe {
-                        downsample_subframe_both_avx2_fma(
-                            frame.as_ptr(),
-                            self.coarse_cache.m2_mid.as_mut_ptr().add(M2_KEEP),
-                            self.coarse_cache.m2_side.as_mut_ptr().add(M2_KEEP),
-                            self.coarse_cache.m4_mid.as_mut_ptr().add(M4_KEEP),
-                            self.coarse_cache.m4_side.as_mut_ptr().add(M4_KEEP),
-                        );
-                    }
-                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
-                    self.hist_head = 0;
-                    return;
-                }
+            } else {
+                self.history_buf.copy_within(src_off..src_off + KEEP, 0);
+                self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
             }
-            self.history_buf.copy_within(src_off..src_off + KEEP, 0);
-            self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
-            downsample_subframe_both_scalar(
-                frame,
-                &mut self.coarse_cache.m2_mid[M2_KEEP..M2_HISTORY_LEN],
-                &mut self.coarse_cache.m2_side[M2_KEEP..M2_HISTORY_LEN],
-                &mut self.coarse_cache.m4_mid[M4_KEEP..M4_HISTORY_LEN],
-                &mut self.coarse_cache.m4_side[M4_KEEP..M4_HISTORY_LEN],
-            );
-            self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
-            self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.history_buf.copy_within(src_off..src_off + KEEP, 0);
+                self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
+            }
+            // Skip 4x coarse_cache copy_within (3.6 KB); mark all 6 subframes dirty lazily.
+            self.coarse_cache.dirty_mid_mask = 0x3F;
+            self.coarse_cache.dirty_side_mask = 0x3F;
             self.hist_head = 0;
         }
     }
@@ -8523,11 +8262,8 @@ mod tests {
                     s.last_played = saved_last[idx];
                     s.consecutive_plc_count = 0;
                     s.last_pitch_lag = None;
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        s.coarse_cache.dirty_mid_mask = 0;
-                        s.coarse_cache.dirty_side_mask = 0;
-                    }
+                    s.coarse_cache.dirty_mid_mask = 0x3F;
+                    s.coarse_cache.dirty_side_mask = 0x3F;
                     s.pop_next(1000u16.wrapping_add(it as u16), black_box(&mut out));
                     acc += out[0];
                 }
@@ -8545,11 +8281,8 @@ mod tests {
                     s.last_played = saved_last[idx];
                     s.consecutive_plc_count = 0;
                     s.last_pitch_lag = None;
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        s.coarse_cache.dirty_mid_mask = 0;
-                        s.coarse_cache.dirty_side_mask = 0;
-                    }
+                    s.coarse_cache.dirty_mid_mask = 0x3F;
+                    s.coarse_cache.dirty_side_mask = 0x3F;
                     for k in 0..4u16 {
                         s.pop_next(2000u16.wrapping_add((it * 4) as u16 + k), black_box(&mut out));
                         acc_b += out[0];
@@ -8578,6 +8311,106 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f") {
             measure_backend("avx512f", true, true);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_append_to_history_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut seq = ZeroJitterSequencer::new();
+        let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in frame.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.13).sin() * 0.5;
+        }
+        const TRIALS: usize = 21;
+        const ITERS: usize = 10_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                seq.append_to_history(black_box(&frame));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(seq.hist_head);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH R2] ZeroJitterSequencer::append_to_history median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    fn test_wsola_lazy_history_bit_exact_across_compaction() {
+        // Push 40 real subframes (crossing the 32-subframe compaction boundary),
+        // then trigger 4 consecutive WSOLA PLC ticks across all pitch zones and anti-phase stereo,
+        // verifying AVX-512 / AVX2+FMA / scalar produce matching PLC output with lazy dirty refresh.
+        for &(freq, r_sign) in &[(1500.0f32, 1.0f32), (440.0, 1.0), (100.0, 1.0), (440.0, -1.0)] {
+            let run_case = |use_512: bool, use_avx2: bool| -> Vec<[f32; SUBFRAME_STEREO_SAMPLES]> {
+                let mut seq = ZeroJitterSequencer::new();
+                #[cfg(target_arch = "x86_64")]
+                {
+                    seq.has_avx512f = use_512;
+                    seq.has_avx2_fma = use_avx2;
+                }
+                let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for s in 0..40u16 {
+                    let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    for i in 0..SUBFRAME_FRAMES {
+                        let n = (s as usize) * SUBFRAME_FRAMES + i;
+                        let t = (n as f32) / 48_000.0;
+                        let v = 0.45 * (std::f32::consts::TAU * freq * t).sin()
+                            + 0.12 * (std::f32::consts::TAU * freq * 2.0 * t).cos();
+                        buf[i * 2] = v;
+                        buf[i * 2 + 1] = v * r_sign;
+                    }
+                    seq.push_primary(s, &buf);
+                    seq.pop_next(s, &mut out);
+                }
+                assert_eq!(seq.coarse_cache.dirty_mid_mask, 0x3F);
+                assert_eq!(seq.coarse_cache.dirty_side_mask, 0x3F);
+
+                let mut plc_outs = Vec::new();
+                for k in 0..4u16 {
+                    let mut plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let st = seq.pop_next(40 + k, &mut plc);
+                    assert_eq!(st, STATUS_EMPTY);
+                    plc_outs.push(plc);
+                }
+                plc_outs
+            };
+
+            let ref_out = run_case(false, false);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let a2_out = run_case(false, true);
+                for (tick, (a, b)) in ref_out.iter().zip(a2_out.iter()).enumerate() {
+                    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                        assert!(
+                            (x - y).abs() <= 1.0e-5,
+                            "WSOLA lazy cache AVX2 mismatch (freq={freq}, r_sign={r_sign}, tick={tick}, i={i}): {x} vs {y}"
+                        );
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let a512_out = run_case(true, true);
+                for (tick, (a, b)) in ref_out.iter().zip(a512_out.iter()).enumerate() {
+                    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                        assert!(
+                            (x - y).abs() <= 1.0e-5,
+                            "WSOLA lazy cache AVX-512 mismatch (freq={freq}, r_sign={r_sign}, tick={tick}, i={i}): {x} vs {y}"
+                        );
+                    }
+                }
+            }
         }
     }
 

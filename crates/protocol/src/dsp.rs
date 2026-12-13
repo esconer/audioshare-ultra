@@ -2438,6 +2438,133 @@ pub struct TruePeakLimiter {
     has_avx2_fma: bool,
 }
 
+/// Unified AVX2 below-knee fast path (~10 ns SIMD finite+max-abs scan + optional SIMD scale +
+/// direct branch-predicted envelope update, bit-exact with scalar).
+/// Returns `true` if handled below-knee, or `false` if active limiting / sanitization is needed.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn limiter_try_below_knee_avx2(
+    stereo_samples: &mut [f32],
+    gain: f32,
+    knee_start: f32,
+    envelope: &mut f32,
+) -> bool {
+    unsafe {
+        use core::arch::x86_64::*;
+        const ATTACK: f32 = 0.25;
+        const RELEASE: f32 = 0.0005;
+
+        let mut env = *envelope;
+        if env > knee_start {
+            return false;
+        }
+
+        let len = stereo_samples.len();
+        let ptr = stereo_samples.as_mut_ptr();
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let v_lim = _mm256_set1_ps(1.0e6);
+        let mut v_max0 = _mm256_setzero_ps();
+        let mut v_max1 = _mm256_setzero_ps();
+        let mut v_bad = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let a0 = _mm256_andnot_ps(sign_bit, _mm256_loadu_ps(ptr.add(i)));
+            let a1 = _mm256_andnot_ps(sign_bit, _mm256_loadu_ps(ptr.add(i + 8)));
+            v_bad = _mm256_or_ps(v_bad, _mm256_cmp_ps(a0, v_lim, _CMP_NLE_UQ));
+            v_bad = _mm256_or_ps(v_bad, _mm256_cmp_ps(a1, v_lim, _CMP_NLE_UQ));
+            v_max0 = _mm256_max_ps(v_max0, a0);
+            v_max1 = _mm256_max_ps(v_max1, a1);
+            i += 16;
+        }
+        while i + 8 <= len {
+            let a0 = _mm256_andnot_ps(sign_bit, _mm256_loadu_ps(ptr.add(i)));
+            v_bad = _mm256_or_ps(v_bad, _mm256_cmp_ps(a0, v_lim, _CMP_NLE_UQ));
+            v_max0 = _mm256_max_ps(v_max0, a0);
+            i += 8;
+        }
+        if _mm256_movemask_ps(v_bad) != 0 {
+            return false;
+        }
+        let v_max = _mm256_max_ps(v_max0, v_max1);
+        let m4 = _mm_max_ps(
+            _mm256_castps256_ps128(v_max),
+            _mm256_extractf128_ps(v_max, 1),
+        );
+        let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        let mut max_in = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps::<0x55>(m2, m2)));
+        while i < len {
+            let s = *ptr.add(i);
+            if !s.is_finite() || s.abs() > 1.0e6 {
+                return false;
+            }
+            let a = s.abs();
+            if a > max_in {
+                max_in = a;
+            }
+            i += 1;
+        }
+
+        if max_in * gain > knee_start {
+            return false;
+        }
+
+        if gain != 1.0 {
+            let vg = _mm256_set1_ps(gain);
+            let mut j = 0usize;
+            while j + 16 <= len {
+                let v0 = _mm256_loadu_ps(ptr.add(j));
+                let v1 = _mm256_loadu_ps(ptr.add(j + 8));
+                _mm256_storeu_ps(ptr.add(j), _mm256_mul_ps(v0, vg));
+                _mm256_storeu_ps(ptr.add(j + 8), _mm256_mul_ps(v1, vg));
+                j += 16;
+            }
+            while j + 8 <= len {
+                let v0 = _mm256_loadu_ps(ptr.add(j));
+                _mm256_storeu_ps(ptr.add(j), _mm256_mul_ps(v0, vg));
+                j += 8;
+            }
+            while j < len {
+                *ptr.add(j) *= gain;
+                j += 1;
+            }
+        }
+
+        if max_in == 0.0 && env == 0.0 {
+            *envelope = 0.0;
+            return true;
+        }
+
+        // Keep `if env < 1.0e-15` inside the release arm so LLVM preserves the predicted
+        // branch on `peak > env` instead of if-converting it onto the serial `env` critical path.
+        let (frames, rem) = stereo_samples.as_chunks::<2>();
+        for frame in frames {
+            let peak = frame[0].abs().max(frame[1].abs());
+            if peak > env {
+                env += ATTACK * (peak - env);
+            } else {
+                env += RELEASE * (peak - env);
+                if env < 1.0e-15 {
+                    env = 0.0;
+                }
+            }
+        }
+        if let Some(&tail) = rem.first() {
+            let peak = tail.abs();
+            if peak > env {
+                env += ATTACK * (peak - env);
+            } else {
+                env += RELEASE * (peak - env);
+                if env < 1.0e-15 {
+                    env = 0.0;
+                }
+            }
+        }
+        *envelope = env;
+        true
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
 unsafe fn limiter_steady_chunk_avx512_fma(
@@ -2878,6 +3005,18 @@ impl TruePeakLimiter {
                 || (self.has_avx2_fma && stereo_samples.len() >= 8)
             {
                 let use_avx512 = self.has_avx512f_dq_fma && stereo_samples.len() >= 16;
+                // Hoisted ~10 ns AVX2 finite+max-abs below-knee fast path (bit-exact with scalar,
+                // bypasses 3-array 1.5 KB stack spill and ZMM transitions on default 0 dB playback).
+                // SAFETY: `self.has_avx2_fma` (or `self.has_avx512f_dq_fma` on Xeon) guarantees AVX2.
+                if self.has_avx2_fma
+                    && unsafe {
+                        limiter_try_below_knee_avx2(stereo_samples, gain, knee_start, &mut env)
+                    }
+                {
+                    self.envelope = env;
+                    return;
+                }
+
                 let total_frames = stereo_samples.len() / 2;
                 let mut offset = 0usize;
                 while offset < total_frames {
@@ -7592,5 +7731,45 @@ mod tests {
         );
         assert_eq!(expected, (72, 64));
         assert_eq!(unpack_vu_lr(vu_peak_lr_packed(&buf_mixed)), expected);
+    }
+
+    #[test]
+    fn test_true_peak_limiter_unity_below_knee_bit_exact_vs_scalar() {
+        for &gain_db in &[0.0f32, -3.0, -60.0] {
+            let mut lim_simd = TruePeakLimiter::new(gain_db);
+            let mut lim_scalar = TruePeakLimiter::new(gain_db);
+            #[cfg(target_arch = "x86_64")]
+            {
+                lim_scalar.has_avx512f_dq_fma = false;
+                lim_scalar.has_avx2_fma = false;
+            }
+
+            // Cover silence, denormal boundary, normal below-knee sine, and odd-length tail.
+            let blocks: Vec<Vec<f32>> = vec![
+                vec![0.0f32; 240],
+                (0..240).map(|i| ((i as f32) * 0.13).sin() * 0.45).collect(),
+                (0..240).map(|i| ((i as f32) * 0.27).cos() * 0.85).collect(),
+                (0..241).map(|i| ((i as f32) * 0.19).sin() * 0.30).collect(),
+            ];
+
+            for (b_idx, block) in blocks.iter().enumerate() {
+                let mut b_simd = block.clone();
+                let mut b_sc = block.clone();
+                lim_simd.process_in_place(&mut b_simd);
+                lim_scalar.process_in_place(&mut b_sc);
+                for (i, (&a, &b)) in b_simd.iter().zip(b_sc.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "TruePeakLimiter below-knee mismatch (gain={gain_db}dB, blk={b_idx}, i={i}): simd={a}, scalar={b}"
+                    );
+                }
+                assert_eq!(
+                    lim_simd.envelope.to_bits(),
+                    lim_scalar.envelope.to_bits(),
+                    "TruePeakLimiter envelope mismatch (gain={gain_db}dB, blk={b_idx})"
+                );
+            }
+        }
     }
 }
