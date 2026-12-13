@@ -11,7 +11,8 @@ use audioshare_host_engine::discovery_and_os::{
     AdbUsbWatcher, DiscoveryBeacon, VirtualSpeakerAndRadioGuard,
 };
 use audioshare_host_engine::{
-    is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostEngine, DEFAULT_PORT,
+    is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostEngine, HostTelemetry,
+    DEFAULT_PORT,
 };
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::{BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter};
@@ -329,6 +330,20 @@ fn parse_client_target(raw: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("Invalid host address '{}' (expected IP or IP:PORT)", raw))
 }
 
+/// Apply a CLI `--preset` selection to host telemetry so `ASULHST3` broadcasts
+/// and the TX loop's `effective_raw_gaming_lock` reflect the selected preset.
+fn apply_host_preset_telemetry(telemetry: &HostTelemetry, preset: StreamPreset) {
+    telemetry
+        .quality_profile
+        .store(preset.default_quality_profile() as u8, Ordering::Relaxed);
+    telemetry
+        .stream_preset
+        .store(preset.as_u8(), Ordering::Relaxed);
+    telemetry
+        .host_gaming_lock
+        .store(preset.enables_gaming_lock(), Ordering::Relaxed);
+}
+
 fn run_host(args: &[String]) {
     if has_help_flag(args) {
         print_usage();
@@ -401,9 +416,7 @@ fn run_host(args: &[String]) {
         }
     };
     host.telemetry.prefer_opus.store(use_opus, Ordering::Relaxed);
-    host.telemetry
-        .quality_profile
-        .store(preset.default_quality_profile() as u8, Ordering::Relaxed);
+    apply_host_preset_telemetry(&host.telemetry, preset);
     let beacon_encrypted = Arc::new(AtomicBool::new(pin.is_some()));
     let _beacon = DiscoveryBeacon::start_with_encryption_flag(
         DEFAULT_PORT,
@@ -1629,6 +1642,33 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn test_apply_host_preset_telemetry_sets_profile_preset_and_gaming_lock() {
+        for preset in [
+            StreamPreset::Balanced,
+            StreamPreset::Gaming,
+            StreamPreset::Audiophile,
+        ] {
+            let telemetry = HostTelemetry::default();
+            apply_host_preset_telemetry(&telemetry, preset);
+            assert_eq!(
+                telemetry.quality_profile.load(Ordering::Relaxed),
+                preset.default_quality_profile() as u8,
+                "quality_profile mismatch for {preset:?}"
+            );
+            assert_eq!(
+                telemetry.stream_preset.load(Ordering::Relaxed),
+                preset.as_u8(),
+                "stream_preset mismatch for {preset:?}"
+            );
+            assert_eq!(
+                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                preset.enables_gaming_lock(),
+                "host_gaming_lock mismatch for {preset:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_benchmark_and_soak_return_130_when_stop_flag_set() {

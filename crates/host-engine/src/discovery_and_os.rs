@@ -921,37 +921,106 @@ fn udp_recv_nonblocking(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<u
     }
 }
 
+#[inline]
+fn adb_payload_subframes(payload: &[u8]) -> usize {
+    if payload.len() >= 2 && payload[0] == audioshare_protocol::wire::WIRE_MAGIC {
+        ((payload[1] >> 3) & 0x07).clamp(1, 4) as usize
+    } else {
+        1
+    }
+}
+
+/// Stamp the 2-byte big-endian length prefix in-place ahead of a UDP payload
+/// already received into `&mut direct_buf[2..2 + payload_len]`.
+/// Returns `Some((framed_len, subframes))`, or `None` if `payload_len` is out of range.
+#[inline]
+fn stamp_adb_frame_prefix(
+    direct_buf: &mut [u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD],
+    payload_len: usize,
+) -> Option<(usize, usize)> {
+    if payload_len == 0 || payload_len > crate::MAX_SAFE_UDP_PAYLOAD {
+        return None;
+    }
+    let subframes = adb_payload_subframes(&direct_buf[2..2 + payload_len]);
+    direct_buf[0..2].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    Some((2 + payload_len, subframes))
+}
+
 #[derive(Clone)]
 struct AdbQueuedFrame {
     subframes: usize,
-    framed_len: usize,
-    framed: [u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD],
+    write_offset: usize,
+    framed: Vec<u8>,
 }
 
 impl AdbQueuedFrame {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_udp_payload(payload: &[u8]) -> Option<Self> {
+        Self::from_udp_payload_reusing(payload, None)
+    }
+
+    fn from_udp_payload_reusing(payload: &[u8], reuse: Option<Vec<u8>>) -> Option<Self> {
         let len = payload.len();
         if len == 0 || len > crate::MAX_SAFE_UDP_PAYLOAD {
             return None;
         }
-        let subframes = if len >= 2 && payload[0] == audioshare_protocol::wire::WIRE_MAGIC {
-            ((payload[1] >> 3) & 0x07).clamp(1, 4) as usize
-        } else {
-            1
-        };
-        let mut framed = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
-        framed[0..2].copy_from_slice(&(len as u16).to_be_bytes());
-        framed[2..2 + len].copy_from_slice(payload);
+        let subframes = adb_payload_subframes(payload);
+        let mut framed = reuse.unwrap_or_else(|| Vec::with_capacity(2 + len));
+        framed.clear();
+        framed.extend_from_slice(&(len as u16).to_be_bytes());
+        framed.extend_from_slice(payload);
         Some(Self {
             subframes,
-            framed_len: 2 + len,
+            write_offset: 0,
             framed,
         })
+    }
+
+    fn from_framed_slice_reusing(
+        framed_slice: &[u8],
+        subframes: usize,
+        write_offset: usize,
+        reuse: Option<Vec<u8>>,
+    ) -> Self {
+        let mut framed = reuse.unwrap_or_else(|| Vec::with_capacity(framed_slice.len()));
+        framed.clear();
+        framed.extend_from_slice(framed_slice);
+        Self {
+            subframes,
+            write_offset,
+            framed,
+        }
+    }
+}
+
+#[inline]
+fn recycle_adb_buf(free_bufs: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if free_bufs.len() < ADB_OUT_QUEUE_CAP {
+        buf.clear();
+        free_bufs.push(buf);
+    }
+}
+
+/// Pop the oldest *unsent* frame (`write_offset == 0`) so a partially-written
+/// head frame already on the TCP wire is never dropped mid-frame.
+#[inline]
+fn pop_oldest_sheddable_adb_frame(
+    queue: &mut VecDeque<AdbQueuedFrame>,
+) -> Option<AdbQueuedFrame> {
+    if queue.front().is_some_and(|f| f.write_offset > 0) {
+        if queue.len() > 1 {
+            queue.remove(1)
+        } else {
+            None
+        }
+    } else {
+        queue.pop_front()
     }
 }
 
 /// Push one datagram into the bounded outbound ADB queue and shed the oldest
-/// whole datagrams whenever queued audio exceeds `max_subframes`.
+/// whole unsent datagrams whenever queued audio exceeds `max_subframes`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn push_and_shed_adb_frame(
     queue: &mut VecDeque<AdbQueuedFrame>,
     queued_subframes: &mut usize,
@@ -959,10 +1028,24 @@ fn push_and_shed_adb_frame(
     max_subframes: usize,
     max_cap: usize,
 ) -> usize {
+    push_and_shed_adb_frame_reusing(queue, queued_subframes, frame, max_subframes, max_cap, None)
+}
+
+fn push_and_shed_adb_frame_reusing(
+    queue: &mut VecDeque<AdbQueuedFrame>,
+    queued_subframes: &mut usize,
+    frame: AdbQueuedFrame,
+    max_subframes: usize,
+    max_cap: usize,
+    mut free_bufs: Option<&mut Vec<Vec<u8>>>,
+) -> usize {
     let mut dropped = 0usize;
     while queue.len() >= max_cap {
-        if let Some(old) = queue.pop_front() {
+        if let Some(old) = pop_oldest_sheddable_adb_frame(queue) {
             *queued_subframes = queued_subframes.saturating_sub(old.subframes);
+            if let Some(pool) = free_bufs.as_deref_mut() {
+                recycle_adb_buf(pool, old.framed);
+            }
             dropped += 1;
         } else {
             break;
@@ -970,15 +1053,93 @@ fn push_and_shed_adb_frame(
     }
     *queued_subframes += frame.subframes;
     queue.push_back(frame);
-    while *queued_subframes > max_subframes && queue.len() > 1 {
-        if let Some(old) = queue.pop_front() {
+    let min_keep = if queue.front().is_some_and(|f| f.write_offset > 0) {
+        2
+    } else {
+        1
+    };
+    while *queued_subframes > max_subframes && queue.len() > min_keep {
+        if let Some(old) = pop_oldest_sheddable_adb_frame(queue) {
             *queued_subframes = queued_subframes.saturating_sub(old.subframes);
+            if let Some(pool) = free_bufs.as_deref_mut() {
+                recycle_adb_buf(pool, old.framed);
+            }
             dropped += 1;
         } else {
             break;
         }
     }
     dropped
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectWriteOutcome {
+    Complete,
+    Queued,
+    Partial(usize),
+}
+
+/// Attempt a zero-copy direct write of an already-framed packet (`[u16_be len][payload]`)
+/// when the outbound queue is empty. Falls back to `queue` only on `WouldBlock` or
+/// a partial write (`0 < n < framed.len()`).
+#[allow(clippy::too_many_arguments)]
+fn try_write_adb_frame_direct<W: Write>(
+    writer: &mut W,
+    framed: &[u8],
+    subframes: usize,
+    queue: &mut VecDeque<AdbQueuedFrame>,
+    queued_subframes: &mut usize,
+    free_bufs: &mut Vec<Vec<u8>>,
+    alive: &AtomicBool,
+    running: &AtomicBool,
+) -> std::io::Result<DirectWriteOutcome> {
+    loop {
+        if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "ADB TCP session stopping",
+            ));
+        }
+        match writer.write(framed) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "ADB TCP write returned 0 bytes",
+                ));
+            }
+            Ok(n) if n >= framed.len() => return Ok(DirectWriteOutcome::Complete),
+            Ok(n) => {
+                let frame = AdbQueuedFrame::from_framed_slice_reusing(
+                    framed,
+                    subframes,
+                    n,
+                    free_bufs.pop(),
+                );
+                *queued_subframes += frame.subframes;
+                queue.push_back(frame);
+                return Ok(DirectWriteOutcome::Partial(n));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let frame = AdbQueuedFrame::from_framed_slice_reusing(
+                    framed,
+                    subframes,
+                    0,
+                    free_bufs.pop(),
+                );
+                push_and_shed_adb_frame_reusing(
+                    queue,
+                    queued_subframes,
+                    frame,
+                    ADB_OUT_MAX_QUEUED_SUBFRAMES,
+                    ADB_OUT_QUEUE_CAP,
+                    Some(free_bufs),
+                );
+                return Ok(DirectWriteOutcome::Queued);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Bridge one `adb reverse` TCP connection to the local UDP `HostEngine`
@@ -1117,24 +1278,15 @@ fn spawn_host_adb_tcp_session(
         .name("as-ultra-adb-out".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
-            let mut pkt_buf = [0u8; crate::MAX_SAFE_UDP_PAYLOAD];
+            let mut direct_buf = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
             let mut queue: VecDeque<AdbQueuedFrame> = VecDeque::with_capacity(ADB_OUT_QUEUE_CAP);
+            let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(ADB_OUT_QUEUE_CAP);
             let mut queued_subframes: usize = 0;
 
             while alive_out.load(Ordering::Relaxed) && run_out.load(Ordering::Relaxed) {
                 if queue.is_empty() {
-                    match udp_rx.recv(&mut pkt_buf) {
-                        Ok(len) => {
-                            if let Some(frame) = AdbQueuedFrame::from_udp_payload(&pkt_buf[..len]) {
-                                push_and_shed_adb_frame(
-                                    &mut queue,
-                                    &mut queued_subframes,
-                                    frame,
-                                    ADB_OUT_MAX_QUEUED_SUBFRAMES,
-                                    ADB_OUT_QUEUE_CAP,
-                                );
-                            }
-                        }
+                    let len = match udp_rx.recv(&mut direct_buf[2..]) {
+                        Ok(len) => len,
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::TimedOut
@@ -1144,21 +1296,44 @@ fn spawn_host_adb_tcp_session(
                             continue;
                         }
                         Err(_) => break,
+                    };
+                    let Some((framed_len, subframes)) =
+                        stamp_adb_frame_prefix(&mut direct_buf, len)
+                    else {
+                        continue;
+                    };
+                    match try_write_adb_frame_direct(
+                        &mut tcp_writer,
+                        &direct_buf[..framed_len],
+                        subframes,
+                        &mut queue,
+                        &mut queued_subframes,
+                        &mut free_bufs,
+                        &alive_out,
+                        &run_out,
+                    ) {
+                        Ok(DirectWriteOutcome::Complete) => continue,
+                        Ok(DirectWriteOutcome::Queued | DirectWriteOutcome::Partial(_)) => {}
+                        Err(_) => break,
                     }
                 }
 
                 // Drain any additional buffered UDP datagrams and shed oldest
-                // whole datagrams above ~35 ms before starting a TCP write.
+                // whole unsent datagrams above ~35 ms before flushing the queued head.
                 for _ in 0..64 {
-                    match udp_recv_nonblocking(&udp_rx, &mut pkt_buf) {
+                    match udp_recv_nonblocking(&udp_rx, &mut direct_buf[2..]) {
                         Ok(len) => {
-                            if let Some(frame) = AdbQueuedFrame::from_udp_payload(&pkt_buf[..len]) {
-                                push_and_shed_adb_frame(
+                            if let Some(frame) = AdbQueuedFrame::from_udp_payload_reusing(
+                                &direct_buf[2..2 + len],
+                                free_bufs.pop(),
+                            ) {
+                                push_and_shed_adb_frame_reusing(
                                     &mut queue,
                                     &mut queued_subframes,
                                     frame,
                                     ADB_OUT_MAX_QUEUED_SUBFRAMES,
                                     ADB_OUT_QUEUE_CAP,
+                                    Some(&mut free_bufs),
                                 );
                             }
                         }
@@ -1175,14 +1350,14 @@ fn spawn_host_adb_tcp_session(
 
                 if let Some(front) = queue.pop_front() {
                     queued_subframes = queued_subframes.saturating_sub(front.subframes);
-                    if write_all_interruptible(
+                    let res = write_all_interruptible(
                         &mut tcp_writer,
-                        &front.framed[..front.framed_len],
+                        &front.framed[front.write_offset..],
                         &alive_out,
                         &run_out,
-                    )
-                    .is_err()
-                    {
+                    );
+                    recycle_adb_buf(&mut free_bufs, front.framed);
+                    if res.is_err() {
                         break;
                     }
                 }
@@ -3137,6 +3312,160 @@ mod tests {
             assert_eq!(frame_len, 32);
             assert_eq!(item.framed[4], expected_seq);
         }
+    }
+
+    #[test]
+    fn test_adb_direct_write_fast_path_and_length_framing() {
+        let mut direct_buf = [0xAAu8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
+        let payload = [audioshare_protocol::wire::WIRE_MAGIC, 2 << 3, 0x11, 0x22, 0x33];
+        direct_buf[2..2 + payload.len()].copy_from_slice(&payload);
+
+        let (framed_len, subframes) =
+            stamp_adb_frame_prefix(&mut direct_buf, payload.len()).expect("valid payload");
+        assert_eq!(framed_len, 2 + payload.len());
+        assert_eq!(subframes, 2);
+        assert_eq!(&direct_buf[0..2], &(payload.len() as u16).to_be_bytes());
+        assert_eq!(&direct_buf[2..framed_len], &payload);
+
+        // Out-of-range lengths must be rejected cleanly.
+        assert!(stamp_adb_frame_prefix(&mut direct_buf, 0).is_none());
+        assert!(stamp_adb_frame_prefix(&mut direct_buf, crate::MAX_SAFE_UDP_PAYLOAD + 1).is_none());
+
+        // Uncontested direct write must emit framed bytes and leave queue untouched.
+        let mut wire = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut queued_subframes = 0usize;
+        let mut free_bufs = Vec::new();
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+
+        let outcome = try_write_adb_frame_direct(
+            &mut wire,
+            &direct_buf[..framed_len],
+            subframes,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("direct write");
+
+        assert_eq!(outcome, DirectWriteOutcome::Complete);
+        assert!(queue.is_empty());
+        assert_eq!(queued_subframes, 0);
+        assert_eq!(wire, &direct_buf[..framed_len]);
+    }
+
+    #[test]
+    fn test_adb_direct_write_partial_and_wouldblock_fallback_to_queue() {
+        struct MockWriter {
+            mode: &'static str,
+            out: Vec<u8>,
+        }
+        impl Write for MockWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.mode {
+                    "wouldblock" => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                    "partial3" => {
+                        let n = buf.len().min(3);
+                        self.out.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    _ => {
+                        self.out.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+
+        // 1) WouldBlock falls back to queue with write_offset == 0.
+        let mut direct_buf = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
+        let p1 = [audioshare_protocol::wire::WIRE_MAGIC, 1 << 3, 0xDE, 0xAD, 0xBE, 0xEF];
+        direct_buf[2..2 + p1.len()].copy_from_slice(&p1);
+        let (fl1, sf1) = stamp_adb_frame_prefix(&mut direct_buf, p1.len()).unwrap();
+
+        let mut writer = MockWriter {
+            mode: "wouldblock",
+            out: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        let mut queued_subframes = 0usize;
+        let mut free_bufs = Vec::new();
+
+        let outcome = try_write_adb_frame_direct(
+            &mut writer,
+            &direct_buf[..fl1],
+            sf1,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("wouldblock fallback");
+        assert_eq!(outcome, DirectWriteOutcome::Queued);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].write_offset, 0);
+        assert_eq!(queue[0].framed, &direct_buf[..fl1]);
+        assert!(writer.out.is_empty());
+
+        // 2) Partial write queues remaining tail with write_offset == n, and shedding
+        // must never evict the partially-written head frame.
+        queue.clear();
+        queued_subframes = 0;
+        writer.mode = "partial3";
+
+        let outcome = try_write_adb_frame_direct(
+            &mut writer,
+            &direct_buf[..fl1],
+            sf1,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("partial write fallback");
+        assert_eq!(outcome, DirectWriteOutcome::Partial(3));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].write_offset, 3);
+        assert_eq!(writer.out, &direct_buf[..3]);
+
+        // Push extra frames exceeding max_subframes; head (write_offset=3) must stay intact.
+        for seq in 0..10u8 {
+            let pkt = [audioshare_protocol::wire::WIRE_MAGIC, 2 << 3, seq, 0x55];
+            let frame = AdbQueuedFrame::from_udp_payload_reusing(&pkt, free_bufs.pop()).unwrap();
+            push_and_shed_adb_frame_reusing(
+                &mut queue,
+                &mut queued_subframes,
+                frame,
+                4,
+                ADB_OUT_QUEUE_CAP,
+                Some(&mut free_bufs),
+            );
+        }
+        assert_eq!(queue[0].write_offset, 3, "in-flight head frame must never be shed");
+        assert_eq!(queue[0].framed, &direct_buf[..fl1]);
+
+        // Flushing the head completes the exact wire frame with zero corruption.
+        writer.mode = "full";
+        let front = queue.pop_front().unwrap();
+        write_all_interruptible(
+            &mut writer,
+            &front.framed[front.write_offset..],
+            &alive,
+            &running,
+        )
+        .expect("flush partial tail");
+        assert_eq!(writer.out, &direct_buf[..fl1]);
     }
 
     #[cfg(target_os = "linux")]

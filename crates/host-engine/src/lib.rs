@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use audioshare_protocol::crypto::{SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
@@ -826,40 +826,59 @@ fn stability_bitrate_kbps(selected_kbps: u16, worst_loss_permille: u16) -> u16 {
 }
 
 /// Wait-free producer wakeup from OS audio capture callbacks to `realtime_tx_loop`.
-/// Never blocks the RT capture callback; falls back to a bounded timeout on rare
-/// lock contention so lost wakeups are impossible.
+/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with an
+/// atomic sequence counter and `RwLock<Option<Thread>>` consumer registration:
+/// `notify()` never blocks the RT capture callback and cannot lose a wakeup.
 pub(crate) struct CaptureWakeup {
     seq: AtomicU64,
-    mu: Mutex<()>,
-    cv: Condvar,
+    waiter: RwLock<Option<std::thread::Thread>>,
 }
 
 impl CaptureWakeup {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            mu: Mutex::new(()),
-            cv: Condvar::new(),
+            waiter: RwLock::new(None),
         }
     }
 
     #[inline]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn notify(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        if let Ok(_g) = self.mu.try_lock() {
-            self.cv.notify_one();
-        } else {
-            // Consumer is inside the ~50 ns check window; wake anyway.
-            self.cv.notify_one();
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(guard) = self.waiter.try_read() {
+            if let Some(ref waiter) = *guard {
+                waiter.unpark();
+            }
         }
     }
 
     #[inline]
     pub fn wait_bounded(&self, seen_seq: u64, max_wait: Duration) {
-        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) == seen_seq {
-            let _ = self.cv.wait_timeout(guard, max_wait);
+        if self.seq.load(Ordering::Acquire) != seen_seq {
+            return;
+        }
+        let current_id = std::thread::current().id();
+        let needs_register = {
+            let guard = self.waiter.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|t| t.id()) != Some(current_id)
+        };
+        if needs_register {
+            let mut guard = self.waiter.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(std::thread::current());
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.seq.load(Ordering::SeqCst) != seen_seq {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::park_timeout(remaining);
         }
     }
 
@@ -7884,6 +7903,54 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(elapsed >= Duration::from_millis(15), "returned too early");
         assert!(elapsed < Duration::from_secs(1), "bounded wait hung");
+    }
+
+    #[test]
+    fn test_capture_wakeup_zero_lost_wakeups_under_rapid_contention() {
+        use std::sync::Barrier;
+
+        let wakeup = Arc::new(CaptureWakeup::new());
+        let iters = 4000usize;
+        let max_wait = Duration::from_millis(25);
+        let stall_threshold = Duration::from_millis(18);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let prod_wakeup = Arc::clone(&wakeup);
+        let prod_barrier = Arc::clone(&barrier);
+        let producer = std::thread::spawn(move || {
+            for i in 0..iters {
+                prod_barrier.wait();
+                // Spin a tiny, varying number of iterations so notify() collides
+                // directly with wait_bounded()'s check-then-park window.
+                let spins = (i * 17) % 128;
+                for _ in 0..spins {
+                    std::hint::spin_loop();
+                }
+                prod_wakeup.notify();
+            }
+        });
+
+        let mut stalls = 0usize;
+        let mut worst = Duration::ZERO;
+        for _ in 0..iters {
+            let seen = wakeup.current_seq();
+            barrier.wait();
+            let t0 = Instant::now();
+            wakeup.wait_bounded(seen, max_wait);
+            let dt = t0.elapsed();
+            if dt > worst {
+                worst = dt;
+            }
+            if dt >= stall_threshold {
+                stalls += 1;
+            }
+        }
+
+        producer.join().expect("producer thread panicked");
+        assert_eq!(
+            stalls, 0,
+            "lost wakeup detected: {stalls}/{iters} cycles stalled >= {stall_threshold:?} (worst={worst:?})"
+        );
     }
 
     #[test]
