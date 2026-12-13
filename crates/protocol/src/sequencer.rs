@@ -2512,7 +2512,7 @@ unsafe fn lerp_xfade_chunk_avx512(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_plc_atten_and_xfade_avx512(
-    raw_plc: &[f32; SUBFRAME_STEREO_SAMPLES],
+    raw_plc: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     plc_recovery_tail: &[f32; CROSSFADE_FRAMES * 2],
     start_attenuation: f32,
@@ -2525,7 +2525,7 @@ unsafe fn apply_plc_atten_and_xfade_avx512(
 ) {
     unsafe {
         use core::arch::x86_64::*;
-        let rp = raw_plc.as_ptr();
+        let rp = raw_plc.as_mut_ptr();
         let op = out.as_mut_ptr();
         if start_attenuation == target_attenuation {
             let v_att = _mm512_set1_ps(start_attenuation);
@@ -2597,6 +2597,10 @@ unsafe fn apply_plc_atten_and_xfade_avx512(
             for (i, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
                 let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
                 let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let raw_l = *rp.add(i * 2);
+                let raw_r = *rp.add(i * 2 + 1);
+                *rp.add(i * 2) = pred_l * (1.0 - w_in) + raw_l * w_in;
+                *rp.add(i * 2 + 1) = pred_r * (1.0 - w_in) + raw_r * w_in;
                 let l = *op.add(i * 2);
                 let r = *op.add(i * 2 + 1);
                 *op.add(i * 2) = pred_l * (1.0 - w_in) + l * w_in;
@@ -3061,6 +3065,10 @@ unsafe fn synthesize_wsola_avx512(
             for (k, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
                 let pred_l = (last_l + slope_l * ((k + 1) as f32)).clamp(-1.0, 1.0);
                 let pred_r = (last_r + slope_r * ((k + 1) as f32)).clamp(-1.0, 1.0);
+                let raw_l = *raw_ptr.add(k * 2);
+                let raw_r = *raw_ptr.add(k * 2 + 1);
+                *raw_ptr.add(k * 2) = pred_l * (1.0 - w_in) + raw_l * w_in;
+                *raw_ptr.add(k * 2 + 1) = pred_r * (1.0 - w_in) + raw_r * w_in;
                 let l = *out_ptr.add(k * 2);
                 let r = *out_ptr.add(k * 2 + 1);
                 *out_ptr.add(k * 2) = pred_l * (1.0 - w_in) + l * w_in;
@@ -4782,14 +4790,10 @@ impl ZeroJitterSequencer {
             (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
         let mut attenuation = start_attenuation;
         for i in 0..SUBFRAME_FRAMES {
-            let (raw_l, raw_r) = sample_cycle_fast(cycle_off);
+            let (mut raw_l, mut raw_r) = sample_cycle_fast(cycle_off);
             cycle_off += 1;
             if cycle_off == pitch_lag {
                 cycle_off = 0;
-            }
-            unsafe {
-                *raw_ptr.add(i * 2) = raw_l;
-                *raw_ptr.add(i * 2 + 1) = raw_r;
             }
 
             let mut l = raw_l * attenuation;
@@ -4801,6 +4805,8 @@ impl ZeroJitterSequencer {
                     let w_in = PLC_ONSET_COS_LUT[i];
                     let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
                     let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                    raw_l = pred_l * (1.0 - w_in) + raw_l * w_in;
+                    raw_r = pred_r * (1.0 - w_in) + raw_r * w_in;
                     l = pred_l * (1.0 - w_in) + l * w_in;
                     r = pred_r * (1.0 - w_in) + r * w_in;
                 }
@@ -4810,6 +4816,10 @@ impl ZeroJitterSequencer {
                 r = self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in) + r * w_in;
             }
 
+            unsafe {
+                *raw_ptr.add(i * 2) = raw_l;
+                *raw_ptr.add(i * 2 + 1) = raw_r;
+            }
             out[i * 2] = l;
             out[i * 2 + 1] = r;
         }
@@ -6149,11 +6159,12 @@ mod tests {
                 raw_plc[i * 2] = 0.25 * ((i as f32) * 0.05).cos();
                 raw_plc[i * 2 + 1] = -0.20 * ((i as f32) * 0.05).sin();
             }
+            let orig_raw_plc = raw_plc;
             let tail = [0.0f32; CROSSFADE_FRAMES * 2];
             let mut avx_atten_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             unsafe {
                 apply_plc_atten_and_xfade_avx512(
-                    &raw_plc,
+                    &mut raw_plc,
                     &mut avx_atten_out,
                     &tail,
                     1.0,
@@ -6171,8 +6182,17 @@ mod tests {
                 let w_in = PLC_ONSET_COS_LUT[i];
                 let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
                 let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
-                let ref_l = pred_l * (1.0 - w_in) + (raw_plc[i * 2] * att) * w_in;
-                let ref_r = pred_r * (1.0 - w_in) + (raw_plc[i * 2 + 1] * att) * w_in;
+                let ref_raw_l = pred_l * (1.0 - w_in) + orig_raw_plc[i * 2] * w_in;
+                let ref_raw_r = pred_r * (1.0 - w_in) + orig_raw_plc[i * 2 + 1] * w_in;
+                let ref_l = pred_l * (1.0 - w_in) + (orig_raw_plc[i * 2] * att) * w_in;
+                let ref_r = pred_r * (1.0 - w_in) + (orig_raw_plc[i * 2 + 1] * att) * w_in;
+                assert!(
+                    (raw_plc[i * 2] - ref_raw_l).abs() < 1e-6
+                        && (raw_plc[i * 2 + 1] - ref_raw_r).abs() < 1e-6,
+                    "apply_plc_atten_and_xfade_avx512 raw_plc mismatch at frame {i}: got ({}, {}), expected ({ref_raw_l}, {ref_raw_r})",
+                    raw_plc[i * 2],
+                    raw_plc[i * 2 + 1]
+                );
                 assert!(
                     (avx_atten_out[i * 2] - ref_l).abs() < 1e-6
                         && (avx_atten_out[i * 2 + 1] - ref_r).abs() < 1e-6,
@@ -6227,8 +6247,20 @@ mod tests {
                 let w_in = PLC_ONSET_COS_LUT[i];
                 let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
                 let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
-                let ref_l = pred_l * (1.0 - w_in) + (fused_raw[i * 2] * att) * w_in;
-                let ref_r = pred_r * (1.0 - w_in) + (fused_raw[i * 2 + 1] * att) * w_in;
+                let p = (base_start + i) * 2;
+                let orig_raw_l = hist[p] + (hist[p + 2] - hist[p]) * a1;
+                let orig_raw_r = hist[p + 1] + (hist[p + 3] - hist[p + 1]) * a1;
+                let ref_raw_l = pred_l * (1.0 - w_in) + orig_raw_l * w_in;
+                let ref_raw_r = pred_r * (1.0 - w_in) + orig_raw_r * w_in;
+                let ref_l = pred_l * (1.0 - w_in) + (orig_raw_l * att) * w_in;
+                let ref_r = pred_r * (1.0 - w_in) + (orig_raw_r * att) * w_in;
+                assert!(
+                    (fused_raw[i * 2] - ref_raw_l).abs() < 1e-6
+                        && (fused_raw[i * 2 + 1] - ref_raw_r).abs() < 1e-6,
+                    "synthesize_wsola_avx512 fused raw mismatch at frame {i}: got ({}, {}), expected ({ref_raw_l}, {ref_raw_r})",
+                    fused_raw[i * 2],
+                    fused_raw[i * 2 + 1]
+                );
                 assert!(
                     (fused_out[i * 2] - ref_l).abs() < 1e-6
                         && (fused_out[i * 2 + 1] - ref_r).abs() < 1e-6,
@@ -6238,6 +6270,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_wsola_tick1_history_onset_splice_prevents_tick3_click() {
+        let mut seq = ZeroJitterSequencer::new();
+
+        // Feed 8 subframes (960 frames) of a 272-sample periodic carrier (176.47 Hz) plus a smooth
+        // 20-sample transient dip at the end of subframe 7 so pitch detection locks near ~272 while
+        // R[-1] and R[-272] differ by > 0.40.
+        for seq_num in 0u16..8 {
+            let mut sub = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for f in 0..SUBFRAME_FRAMES {
+                let n = (seq_num as usize) * SUBFRAME_FRAMES + f;
+                let t = (n as f32) / 48_000.0;
+                let dip = if n >= 940 {
+                    let u = ((n - 940) as f32) / 19.0;
+                    -0.45 * 0.5 * (1.0 - (std::f32::consts::PI * u).cos())
+                } else {
+                    0.0
+                };
+                sub[f * 2] = 0.40 * (std::f32::consts::TAU * (48_000.0 / 272.0) * t).cos() + dip;
+                sub[f * 2 + 1] =
+                    0.40 * (std::f32::consts::TAU * (48_000.0 / 272.0) * t + 0.3).cos() + dip;
+            }
+            assert!(seq.push_primary(seq_num, &sub));
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(seq_num, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        // Pop 4 consecutive PLC subframes (480 samples > pitch_lag) so tick 3 reads directly across
+        // the history_buf boundary between last real sample R[-1] and tick-1 raw[0].
+        let mut burst = Vec::with_capacity(4 * SUBFRAME_STEREO_SAMPLES);
+        for k in 0u16..4 {
+            let mut plc_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert_eq!(seq.pop_next(8 + k, &mut plc_out), STATUS_EMPTY);
+            burst.extend_from_slice(&plc_out);
+        }
+
+        // Before the tick-1 history onset splice fix, tick 3 exhibited a d2 spike > 0.46 at the
+        // +pitch_lag wrap across history_buf. After the fix, d2 remains smooth (< 0.12).
+        let mut max_d2_l = 0.0f32;
+        let mut max_d2_r = 0.0f32;
+        let mut max_idx = 0usize;
+        let total_frames = burst.len() / 2;
+        for f in SUBFRAME_FRAMES..(total_frames - 1) {
+            let d2_l =
+                ((burst[(f + 1) * 2] - burst[f * 2]) - (burst[f * 2] - burst[(f - 1) * 2])).abs();
+            let d2_r = ((burst[(f + 1) * 2 + 1] - burst[f * 2 + 1])
+                - (burst[f * 2 + 1] - burst[(f - 1) * 2 + 1]))
+                .abs();
+            if d2_l > max_d2_l {
+                max_d2_l = d2_l;
+                max_idx = f;
+            }
+            if d2_r > max_d2_r {
+                max_d2_r = d2_r;
+                if d2_r >= max_d2_l {
+                    max_idx = f;
+                }
+            }
+        }
+        assert!(
+            max_d2_l < 0.12 && max_d2_r < 0.12,
+            "multi-tick WSOLA PLC history boundary click detected at frame {max_idx}: max_d2_l={max_d2_l:.5}, max_d2_r={max_d2_r:.5}"
+        );
     }
 
 }
