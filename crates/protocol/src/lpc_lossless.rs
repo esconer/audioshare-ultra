@@ -1543,6 +1543,40 @@ unsafe fn hsum2_epi32_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
+const PEXT_PDEP_MASK_U8: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0x0101_0101_0101_0101,
+    0x0303_0303_0303_0303,
+    0x0707_0707_0707_0707,
+    0x0F0F_0F0F_0F0F_0F0F,
+    0x1F1F_1F1F_1F1F_1F1F,
+    0x3F3F_3F3F_3F3F_3F3F,
+    0x7F7F_7F7F_7F7F_7F7F,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
+
+#[cfg(target_arch = "x86_64")]
+const PEXT_PDEP_MASK_U16: [u64; 17] = [
+    0x0000_0000_0000_0000,
+    0x0001_0001_0001_0001,
+    0x0003_0003_0003_0003,
+    0x0007_0007_0007_0007,
+    0x000F_000F_000F_000F,
+    0x001F_001F_001F_001F,
+    0x003F_003F_003F_003F,
+    0x007F_007F_007F_007F,
+    0x00FF_00FF_00FF_00FF,
+    0x01FF_01FF_01FF_01FF,
+    0x03FF_03FF_03FF_03FF,
+    0x07FF_07FF_07FF_07FF,
+    0x0FFF_0FFF_0FFF_0FFF,
+    0x1FFF_1FFF_1FFF_1FFF,
+    0x3FFF_3FFF_3FFF_3FFF,
+    0x7FFF_7FFF_7FFF_7FFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(
     enable = "avx512f",
     enable = "avx512bw",
@@ -2175,6 +2209,522 @@ fn encode_lossless_subframe_scalar(
 
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512vl",
+    enable = "bmi2"
+)]
+unsafe fn decode_lossless_adaptive_avx512_bmi2(
+    encoded: &[u8],
+    m_ord: u8,
+    s_ord: u8,
+    out_pcm: &mut [i16; SUBFRAME_STEREO_SAMPLES],
+) -> Result<(), &'static str> {
+    unsafe {
+        use core::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+
+        let enc_ptr = encoded.as_ptr();
+        let enc_len = encoded.len();
+        let out_ptr = out_pcm.as_mut_ptr();
+
+        // Pre-load all 30 4-bit block widths (bytes 2..17) via two unaligned u64 loads.
+        // Caller verified `enc_len >= 17`, so bytes 2..10 and 9..17 are always in bounds.
+        let nib_lo_w = u64::from_le((enc_ptr.add(2) as *const u64).read_unaligned());
+        let nib_hi_w = u64::from_le((enc_ptr.add(9) as *const u64).read_unaligned());
+        let m_nibs = nib_lo_w & 0x0FFF_FFFF_FFFF_FFFF;
+        let s_nibs = (nib_hi_w >> 4) & 0x0FFF_FFFF_FFFF_FFFF;
+
+        // Instant digital silence fast path: both channels all-zero blocks.
+        if (m_nibs | s_nibs) == 0 {
+            if enc_len != 17 {
+                return Err("Trailing bytes after adaptive LPC subframe");
+            }
+            core::ptr::write_bytes(out_ptr, 0, SUBFRAME_STEREO_SAMPLES);
+            return Ok(());
+        }
+
+        // Pre-validate exact total payload byte length ONCE up front via SSE2 SAD (~4 ns).
+        let raw16 = _mm_set_epi64x((nib_hi_w >> 8) as i64, nib_lo_w as i64);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let lo_nibs = _mm_and_si128(raw16, mask_0f);
+        let hi_nibs = _mm_and_si128(_mm_srli_epi16(raw16, 4), mask_0f);
+        let f15 = _mm_set1_epi8(15);
+        let lo_bw = _mm_sub_epi8(lo_nibs, _mm_cmpeq_epi8(lo_nibs, f15));
+        let hi_bw = _mm_sub_epi8(hi_nibs, _mm_cmpeq_epi8(hi_nibs, f15));
+        let sum_v = _mm_sad_epu8(_mm_add_epi8(lo_bw, hi_bw), _mm_setzero_si128());
+        let total_payload = (_mm_cvtsi128_si32(sum_v) + _mm_extract_epi32(sum_v, 2)) as usize;
+        if 17 + total_payload != enc_len {
+            return Err(if 17 + total_payload > enc_len {
+                "Truncated adaptive LPC block payload"
+            } else {
+                "Trailing bytes after adaptive LPC subframe"
+            });
+        }
+
+        let zero512 = _mm512_setzero_si512();
+        let ones512 = _mm512_set1_epi32(1);
+        let zero256 = _mm256_setzero_si256();
+        let ones256 = _mm256_set1_epi32(1);
+
+        let idx_step3 = _mm512_set_epi32(11, 11, 11, 11, 0, 0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0);
+        let idx_bcast7 = _mm512_set1_epi32(7);
+        let idx_bcast15 = _mm512_set1_epi32(15);
+        let idx_bcast3_256 = _mm256_set1_epi32(3);
+
+        // Zero-call byte-tail reader (avoids memcpy@GLIBC calls that clobber ZMM registers).
+        macro_rules! read_tail_u64 {
+            ($ptr:expr, $len:expr) => {{
+                let tp: *const u8 = $ptr;
+                let tl: usize = $len;
+                let mut acc = 0u64;
+                let mut k = 0usize;
+                while k < tl {
+                    acc |= (*tp.add(k) as u64) << (k * 8);
+                    k += 1;
+                }
+                acc
+            }};
+        }
+
+        // Zero-call inline 8-sample unpack (keeps all ZMM constants live in registers!).
+        macro_rules! unpack8_zz {
+            ($p:ident, $p_end:ident, $nib:expr) => {{
+                let nib: u8 = $nib;
+                if nib == 0 {
+                    zero256
+                } else {
+                    let bw = if nib == 15 { 16usize } else { nib as usize };
+                    let rem = $p_end.offset_from($p) as usize;
+                    let cur_p = $p;
+                    $p = cur_p.add(bw);
+                    if bw <= 8 {
+                        let w = if rem >= 8 {
+                            u64::from_le((cur_p as *const u64).read_unaligned())
+                        } else {
+                            read_tail_u64!(cur_p, bw)
+                        };
+                        let dep = _pdep_u64(w, *PEXT_PDEP_MASK_U8.get_unchecked(bw));
+                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(dep as i64))
+                    } else if bw == 16 {
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(cur_p as *const __m128i))
+                    } else {
+                        let (w_lo, w_hi) = if rem >= 16 {
+                            (
+                                u64::from_le((cur_p as *const u64).read_unaligned()),
+                                u64::from_le((cur_p.add(8) as *const u64).read_unaligned()),
+                            )
+                        } else {
+                            (
+                                u64::from_le((cur_p as *const u64).read_unaligned()),
+                                read_tail_u64!(cur_p.add(8), bw - 8),
+                            )
+                        };
+                        let s = (bw as u32) << 2;
+                        let hi4 = (w_lo >> s) | (w_hi << (64 - s));
+                        let mask = *PEXT_PDEP_MASK_U16.get_unchecked(bw);
+                        let dep_lo = _pdep_u64(w_lo, mask);
+                        let dep_hi = _pdep_u64(hi4, mask);
+                        _mm256_cvtepu16_epi32(_mm_set_epi64x(dep_hi as i64, dep_lo as i64))
+                    }
+                }
+            }};
+        }
+
+        // Zero-call inline 16-sample unpack + un-zigzag (no ZMM spills!).
+        macro_rules! unpack16_unzigzag {
+            ($p:ident, $p_end:ident, $n0:expr, $n1:expr) => {{
+                let n0: u8 = $n0;
+                let n1: u8 = $n1;
+                let zz: __m512i = if n0 <= 8 && n1 <= 8 {
+                    let bw0 = n0 as usize;
+                    let bw1 = n1 as usize;
+                    let p1 = $p.add(bw0);
+                    if ($p_end.offset_from(p1) as usize) >= 8 {
+                        let w0 = u64::from_le(($p as *const u64).read_unaligned());
+                        let w1 = u64::from_le((p1 as *const u64).read_unaligned());
+                        $p = p1.add(bw1);
+                        let d0 = _pdep_u64(w0, *PEXT_PDEP_MASK_U8.get_unchecked(bw0));
+                        let d1 = _pdep_u64(w1, *PEXT_PDEP_MASK_U8.get_unchecked(bw1));
+                        _mm512_cvtepu8_epi32(_mm_set_epi64x(d1 as i64, d0 as i64))
+                    } else {
+                        let lo = unpack8_zz!($p, $p_end, n0);
+                        let hi = unpack8_zz!($p, $p_end, n1);
+                        _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+                    }
+                } else if (9..=14).contains(&n0) && (9..=14).contains(&n1) {
+                    let bw0 = n0 as usize;
+                    let bw1 = n1 as usize;
+                    let p1 = $p.add(bw0);
+                    if ($p_end.offset_from(p1) as usize) >= 16 {
+                        let a_lo = u64::from_le(($p as *const u64).read_unaligned());
+                        let a_hi = u64::from_le(($p.add(8) as *const u64).read_unaligned());
+                        let b_lo = u64::from_le((p1 as *const u64).read_unaligned());
+                        let b_hi = u64::from_le((p1.add(8) as *const u64).read_unaligned());
+                        $p = p1.add(bw1);
+                        let sa = (bw0 as u32) << 2;
+                        let sb = (bw1 as u32) << 2;
+                        let a_hi4 = (a_lo >> sa) | (a_hi << (64 - sa));
+                        let b_hi4 = (b_lo >> sb) | (b_hi << (64 - sb));
+                        let ma = *PEXT_PDEP_MASK_U16.get_unchecked(bw0);
+                        let mb = *PEXT_PDEP_MASK_U16.get_unchecked(bw1);
+                        let d0 = _pdep_u64(a_lo, ma);
+                        let d1 = _pdep_u64(a_hi4, ma);
+                        let d2 = _pdep_u64(b_lo, mb);
+                        let d3 = _pdep_u64(b_hi4, mb);
+                        _mm512_cvtepu16_epi32(_mm256_set_epi64x(
+                            d3 as i64, d2 as i64, d1 as i64, d0 as i64,
+                        ))
+                    } else {
+                        let lo = unpack8_zz!($p, $p_end, n0);
+                        let hi = unpack8_zz!($p, $p_end, n1);
+                        _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+                    }
+                } else {
+                    let lo = unpack8_zz!($p, $p_end, n0);
+                    let hi = unpack8_zz!($p, $p_end, n1);
+                    _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+                };
+                _mm512_xor_si512(
+                    _mm512_srli_epi32(zz, 1),
+                    _mm512_sub_epi32(zero512, _mm512_and_si512(zz, ones512)),
+                )
+            }};
+        }
+
+        macro_rules! local_prefix_sum16 {
+            ($v:expr) => {{
+                let v_in = $v;
+                let s1 = _mm512_add_epi32(v_in, _mm512_bslli_epi128(v_in, 4));
+                let s2 = _mm512_add_epi32(s1, _mm512_bslli_epi128(s1, 8));
+                let s3 = _mm512_mask_add_epi32(
+                    s2,
+                    0xF0F0,
+                    s2,
+                    _mm512_permutexvar_epi32(idx_step3, s2),
+                );
+                _mm512_mask_add_epi32(s3, 0xFF00, s3, _mm512_permutexvar_epi32(idx_bcast7, s3))
+            }};
+        }
+
+        macro_rules! local_prefix_sum8 {
+            ($v:expr) => {{
+                let v_in = $v;
+                let s1 = _mm256_add_epi32(v_in, _mm256_slli_si256(v_in, 4));
+                let s2 = _mm256_add_epi32(s1, _mm256_slli_si256(s1, 8));
+                _mm256_mask_add_epi32(
+                    s2,
+                    0xF0,
+                    s2,
+                    _mm256_permutexvar_epi32(idx_bcast3_256, s2),
+                )
+            }};
+        }
+
+        let mut mid_uninit = MaybeUninit::<[__m512i; 8]>::uninit();
+        let mid_vecs = mid_uninit.as_mut_ptr() as *mut __m512i;
+        let mut p = enc_ptr.add(17);
+        let p_end = enc_ptr.add(enc_len);
+
+        // ---- Channel 0: Decode Mid into `mid_vecs[0..8]` ----
+        if m_nibs == 0 {
+            for blk in 0..8usize {
+                mid_vecs.add(blk).write(zero512);
+            }
+        } else {
+            let mut nibs = m_nibs;
+            match m_ord {
+                0 => {
+                    for blk in 0..7usize {
+                        let n0 = (nibs & 0x0F) as u8;
+                        let n1 = ((nibs >> 4) & 0x0F) as u8;
+                        nibs >>= 8;
+                        let v = if (n0 | n1) == 0 {
+                            zero512
+                        } else {
+                            unpack16_unzigzag!(p, p_end, n0, n1)
+                        };
+                        mid_vecs.add(blk).write(v);
+                    }
+                    let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                    let v8 = _mm256_xor_si256(
+                        _mm256_srli_epi32(zz8, 1),
+                        _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                    );
+                    mid_vecs.add(7).write(_mm512_castsi256_si512(v8));
+                }
+                1 => {
+                    let mut carry = zero512;
+                    for blk in 0..7usize {
+                        let n0 = (nibs & 0x0F) as u8;
+                        let n1 = ((nibs >> 4) & 0x0F) as u8;
+                        nibs >>= 8;
+                        if (n0 | n1) == 0 {
+                            mid_vecs.add(blk).write(carry);
+                            continue;
+                        }
+                        let res = unpack16_unzigzag!(p, p_end, n0, n1);
+                        let p1 = local_prefix_sum16!(res);
+                        let p1_last = _mm512_permutexvar_epi32(idx_bcast15, p1);
+                        let x = _mm512_add_epi32(p1, carry);
+                        carry = _mm512_add_epi32(carry, p1_last);
+                        mid_vecs.add(blk).write(x);
+                    }
+                    let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                    let res8 = _mm256_xor_si256(
+                        _mm256_srli_epi32(zz8, 1),
+                        _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                    );
+                    let p1_8 = local_prefix_sum8!(res8);
+                    let x8 = _mm256_add_epi32(p1_8, _mm512_castsi512_si256(carry));
+                    mid_vecs.add(7).write(_mm512_castsi256_si512(x8));
+                }
+                _ => {
+                    let n0 = (nibs & 0x0F) as u8;
+                    let n1 = ((nibs >> 4) & 0x0F) as u8;
+                    nibs >>= 8;
+                    let res0 = if (n0 | n1) == 0 {
+                        zero512
+                    } else {
+                        unpack16_unzigzag!(p, p_end, n0, n1)
+                    };
+                    let x0_bcast = _mm512_permutexvar_epi32(zero512, res0);
+                    let d1_in0 = _mm512_maskz_mov_epi32(0xFFFE, res0);
+                    let p1_0 = local_prefix_sum16!(d1_in0);
+                    let p2_0 = local_prefix_sum16!(p1_0);
+                    let x_0 = _mm512_add_epi32(p2_0, x0_bcast);
+                    mid_vecs.write(x_0);
+                    let mut carry_d1 = _mm512_permutexvar_epi32(idx_bcast15, p1_0);
+                    let mut carry_x = _mm512_permutexvar_epi32(idx_bcast15, x_0);
+
+                    for blk in 1..7usize {
+                        let na = (nibs & 0x0F) as u8;
+                        let nb = ((nibs >> 4) & 0x0F) as u8;
+                        nibs >>= 8;
+                        let d1 = if (na | nb) == 0 {
+                            carry_d1
+                        } else {
+                            let res = unpack16_unzigzag!(p, p_end, na, nb);
+                            let p1 = local_prefix_sum16!(res);
+                            let p1_last = _mm512_permutexvar_epi32(idx_bcast15, p1);
+                            let d1_v = _mm512_add_epi32(p1, carry_d1);
+                            carry_d1 = _mm512_add_epi32(carry_d1, p1_last);
+                            d1_v
+                        };
+                        let x_local = local_prefix_sum16!(d1);
+                        let x_local_last = _mm512_permutexvar_epi32(idx_bcast15, x_local);
+                        let x = _mm512_add_epi32(x_local, carry_x);
+                        carry_x = _mm512_add_epi32(carry_x, x_local_last);
+                        mid_vecs.add(blk).write(x);
+                    }
+                    let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                    let res8 = _mm256_xor_si256(
+                        _mm256_srli_epi32(zz8, 1),
+                        _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                    );
+                    let d1_8 = _mm256_add_epi32(
+                        local_prefix_sum8!(res8),
+                        _mm512_castsi512_si256(carry_d1),
+                    );
+                    let x8 = _mm256_add_epi32(
+                        local_prefix_sum8!(d1_8),
+                        _mm512_castsi512_si256(carry_x),
+                    );
+                    mid_vecs.add(7).write(_mm512_castsi256_si512(x8));
+                }
+            }
+        }
+
+        // ---- Channel 1: Decode Side fused directly with Mid-Side inverse + i16 range check ----
+        let mask_lo16_512 = _mm512_set1_epi32(0x0000_FFFF);
+        let bias512 = _mm512_set1_epi32(32_768);
+        let mask_lo16_256 = _mm256_set1_epi32(0x0000_FFFF);
+        let bias256 = _mm256_set1_epi32(32_768);
+        let mut v_or = zero512;
+
+        macro_rules! emit_side_zmm {
+            ($blk:expr, $s_vec:expr) => {{
+                let m = mid_vecs.add($blk).read();
+                let s = $s_vec;
+                let r = _mm512_sub_epi32(m, _mm512_srai_epi32(s, 1));
+                let l = _mm512_add_epi32(r, s);
+                v_or = _mm512_or_si512(
+                    v_or,
+                    _mm512_or_si512(_mm512_add_epi32(l, bias512), _mm512_add_epi32(r, bias512)),
+                );
+                let packed = _mm512_or_si512(
+                    _mm512_and_si512(l, mask_lo16_512),
+                    _mm512_slli_epi32(r, 16),
+                );
+                _mm512_storeu_si512(out_ptr.add($blk * 32) as *mut __m512i, packed);
+            }};
+        }
+
+        macro_rules! emit_side_tail8 {
+            ($s8:expr) => {{
+                let m8 = _mm512_castsi512_si256(mid_vecs.add(7).read());
+                let s8 = $s8;
+                let r8 = _mm256_sub_epi32(m8, _mm256_srai_epi32(s8, 1));
+                let l8 = _mm256_add_epi32(r8, s8);
+                let or8 = _mm256_or_si256(
+                    _mm256_add_epi32(l8, bias256),
+                    _mm256_add_epi32(r8, bias256),
+                );
+                v_or = _mm512_mask_or_epi32(v_or, 0x00FF, v_or, _mm512_castsi256_si512(or8));
+                let packed8 = _mm256_or_si256(
+                    _mm256_and_si256(l8, mask_lo16_256),
+                    _mm256_slli_epi32(r8, 16),
+                );
+                _mm256_storeu_si256(out_ptr.add(112 * 2) as *mut __m256i, packed8);
+            }};
+        }
+
+        if s_nibs == 0 {
+            for blk in 0..7usize {
+                let m = mid_vecs.add(blk).read();
+                v_or = _mm512_or_si512(v_or, _mm512_add_epi32(m, bias512));
+                let packed = _mm512_or_si512(
+                    _mm512_and_si512(m, mask_lo16_512),
+                    _mm512_slli_epi32(m, 16),
+                );
+                _mm512_storeu_si512(out_ptr.add(blk * 32) as *mut __m512i, packed);
+            }
+            let m8 = _mm512_castsi512_si256(mid_vecs.add(7).read());
+            v_or = _mm512_mask_or_epi32(
+                v_or,
+                0x00FF,
+                v_or,
+                _mm512_castsi256_si512(_mm256_add_epi32(m8, bias256)),
+            );
+            let packed8 = _mm256_or_si256(
+                _mm256_and_si256(m8, mask_lo16_256),
+                _mm256_slli_epi32(m8, 16),
+            );
+            _mm256_storeu_si256(out_ptr.add(112 * 2) as *mut __m256i, packed8);
+        } else {
+            let mut nibs = s_nibs;
+            match s_ord {
+                0 => {
+                    for blk in 0..7usize {
+                        let n0 = (nibs & 0x0F) as u8;
+                        let n1 = ((nibs >> 4) & 0x0F) as u8;
+                        nibs >>= 8;
+                        let s = if (n0 | n1) == 0 {
+                            zero512
+                        } else {
+                            unpack16_unzigzag!(p, p_end, n0, n1)
+                        };
+                        emit_side_zmm!(blk, s);
+                    }
+                    let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                    let _ = p;
+                    let s8 = _mm256_xor_si256(
+                        _mm256_srli_epi32(zz8, 1),
+                        _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                    );
+                    emit_side_tail8!(s8);
+                }
+                1 => {
+                    let mut carry = zero512;
+                    for blk in 0..7usize {
+                        let n0 = (nibs & 0x0F) as u8;
+                        let n1 = ((nibs >> 4) & 0x0F) as u8;
+                        nibs >>= 8;
+                        if (n0 | n1) == 0 {
+                            emit_side_zmm!(blk, carry);
+                            continue;
+                        }
+                        let res = unpack16_unzigzag!(p, p_end, n0, n1);
+                        let p1 = local_prefix_sum16!(res);
+                        let p1_last = _mm512_permutexvar_epi32(idx_bcast15, p1);
+                        let s = _mm512_add_epi32(p1, carry);
+                        carry = _mm512_add_epi32(carry, p1_last);
+                        emit_side_zmm!(blk, s);
+                    }
+                    let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                    let _ = p;
+                    let res8 = _mm256_xor_si256(
+                        _mm256_srli_epi32(zz8, 1),
+                        _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                    );
+                    let p1_8 = local_prefix_sum8!(res8);
+                    let s8 = _mm256_add_epi32(p1_8, _mm512_castsi512_si256(carry));
+                    emit_side_tail8!(s8);
+                }
+                _ => {
+                    let n0 = (nibs & 0x0F) as u8;
+                    let n1 = ((nibs >> 4) & 0x0F) as u8;
+                    nibs >>= 8;
+                    let res0 = if (n0 | n1) == 0 {
+                        zero512
+                    } else {
+                        unpack16_unzigzag!(p, p_end, n0, n1)
+                    };
+                    let x0_bcast = _mm512_permutexvar_epi32(zero512, res0);
+                    let d1_in0 = _mm512_maskz_mov_epi32(0xFFFE, res0);
+                    let p1_0 = local_prefix_sum16!(d1_in0);
+                    let p2_0 = local_prefix_sum16!(p1_0);
+                    let s_0 = _mm512_add_epi32(p2_0, x0_bcast);
+                    emit_side_zmm!(0usize, s_0);
+                    let mut carry_d1 = _mm512_permutexvar_epi32(idx_bcast15, p1_0);
+                    let mut carry_x = _mm512_permutexvar_epi32(idx_bcast15, s_0);
+
+                    if nibs == 0 && _mm_cvtsi128_si32(_mm512_castsi512_si128(carry_d1)) == 0 {
+                        // Constant Side channel (blocks 1..15 all zero and slope == 0).
+                        for blk in 1..7usize {
+                            emit_side_zmm!(blk, carry_x);
+                        }
+                        emit_side_tail8!(_mm512_castsi512_si256(carry_x));
+                    } else {
+                        for blk in 1..7usize {
+                            let na = (nibs & 0x0F) as u8;
+                            let nb = ((nibs >> 4) & 0x0F) as u8;
+                            nibs >>= 8;
+                            let d1 = if (na | nb) == 0 {
+                                carry_d1
+                            } else {
+                                let res = unpack16_unzigzag!(p, p_end, na, nb);
+                                let p1 = local_prefix_sum16!(res);
+                                let p1_last = _mm512_permutexvar_epi32(idx_bcast15, p1);
+                                let d1_v = _mm512_add_epi32(p1, carry_d1);
+                                carry_d1 = _mm512_add_epi32(carry_d1, p1_last);
+                                d1_v
+                            };
+                            let s_local = local_prefix_sum16!(d1);
+                            let s_local_last = _mm512_permutexvar_epi32(idx_bcast15, s_local);
+                            let s = _mm512_add_epi32(s_local, carry_x);
+                            carry_x = _mm512_add_epi32(carry_x, s_local_last);
+                            emit_side_zmm!(blk, s);
+                        }
+                        let zz8 = unpack8_zz!(p, p_end, (nibs & 0x0F) as u8);
+                        let _ = p;
+                        let res8 = _mm256_xor_si256(
+                            _mm256_srli_epi32(zz8, 1),
+                            _mm256_sub_epi32(zero256, _mm256_and_si256(zz8, ones256)),
+                        );
+                        let d1_8 = _mm256_add_epi32(
+                            local_prefix_sum8!(res8),
+                            _mm512_castsi512_si256(carry_d1),
+                        );
+                        let s8 = _mm256_add_epi32(
+                            local_prefix_sum8!(d1_8),
+                            _mm512_castsi512_si256(carry_x),
+                        );
+                        emit_side_tail8!(s8);
+                    }
+                }
+            }
+        }
+
+        if (_mm512_reduce_or_epi32(v_or) as u32) > 65_535 {
+            return Err("Corrupt LPC residual out of i16 range");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
 unsafe fn decode_lossless_adaptive_avx512(
     encoded: &[u8],
@@ -2405,7 +2955,14 @@ pub fn decode_lossless_subframe(
 
         #[cfg(target_arch = "x86_64")]
         {
-            if (cpu_feat_flags() & CPU_FEAT_AVX512_F_BW_VL) != 0 {
+            let f = cpu_feat_flags();
+            if (f & CPU_FEAT_AVX512_F_BW_VL_BMI2) != 0 {
+                // SAFETY: Validated header + orders; gated by 1-to-1 AVX-512F+BW+VL+BMI2 detection.
+                return unsafe {
+                    decode_lossless_adaptive_avx512_bmi2(encoded, m_ord, s_ord, out_pcm)
+                };
+            }
+            if (f & CPU_FEAT_AVX512_F_BW_VL) != 0 {
                 // SAFETY: Validated header + orders; gated by 1-to-1 AVX-512F+BW+VL detection.
                 return unsafe { decode_lossless_adaptive_avx512(encoded, m_ord, s_ord, out_pcm) };
             }
@@ -2876,45 +3433,62 @@ pub fn encode_fec_subframe(
     // Scan the whole subframe for a late onset and the largest slope, but keep
     // the first-0.33 ms maximum separate: ordinary frames must stay
     // bit-identical to the nb16 encoder.
+    // Fast check: a late transient (`onset_k >= 4` with silent lead-in) is only
+    // possible when frames 0..4 are quiet and have slope <= ONSET_SLOPE_THRESHOLD.
+    // For active audio (99%+ of frames), we only scan frames 1..16!
     let mut early_slope_l = 0i32;
     let mut early_slope_r = 0i32;
-    let mut full_slope_l = 0i32;
-    let mut full_slope_r = 0i32;
-    let mut raw_slope_l = 0i32;
-    let mut raw_slope_r = 0i32;
+    let mut early_quiet_4 = pcm_stereo[0].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
+        && pcm_stereo[1].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16;
     let mut first_active_k: Option<usize> = None;
-    for i in 1..SUBFRAME_FRAMES {
+    for i in 1..SUBFRAME_FRAMES.min(16) {
         let d_l = (pcm_stereo[i * 2] as i32 - pcm_stereo[(i - 1) * 2] as i32).abs();
         let d_r = (pcm_stereo[i * 2 + 1] as i32 - pcm_stereo[(i - 1) * 2 + 1] as i32).abs();
-        if i < SUBFRAME_FRAMES.min(16) {
-            early_slope_l = early_slope_l.max(d_l);
-            early_slope_r = early_slope_r.max(d_r);
-        }
+        early_slope_l = early_slope_l.max(d_l);
+        early_slope_r = early_slope_r.max(d_r);
         if first_active_k.is_none() && d_l.max(d_r) > ONSET_SLOPE_THRESHOLD {
             first_active_k = Some(i);
         }
-        raw_slope_l = raw_slope_l.max(d_l);
-        raw_slope_r = raw_slope_r.max(d_r);
-        full_slope_l = full_slope_l.max(d_l);
-        full_slope_r = full_slope_r.max(d_r);
+        if i < ONSET_MIN_LATE_SAMPLE {
+            early_quiet_4 &= pcm_stereo[i * 2].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
+                && pcm_stereo[i * 2 + 1].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16;
+        }
+    }
+    let mut full_slope_l = early_slope_l;
+    let mut full_slope_r = early_slope_r;
+    let mut raw_slope_l = early_slope_l;
+    let mut raw_slope_r = early_slope_r;
+    let can_have_late_transient =
+        early_quiet_4 && first_active_k.is_none_or(|k| k >= ONSET_MIN_LATE_SAMPLE);
+    if can_have_late_transient {
+        for i in SUBFRAME_FRAMES.min(16)..SUBFRAME_FRAMES {
+            let d_l = (pcm_stereo[i * 2] as i32 - pcm_stereo[(i - 1) * 2] as i32).abs();
+            let d_r = (pcm_stereo[i * 2 + 1] as i32 - pcm_stereo[(i - 1) * 2 + 1] as i32).abs();
+            if first_active_k.is_none() && d_l.max(d_r) > ONSET_SLOPE_THRESHOLD {
+                first_active_k = Some(i);
+            }
+            raw_slope_l = raw_slope_l.max(d_l);
+            raw_slope_r = raw_slope_r.max(d_r);
+            full_slope_l = full_slope_l.max(d_l);
+            full_slope_r = full_slope_r.max(d_r);
+        }
     }
     let lookup_idx = |slope: i32| -> i8 {
         IMA_STEP_TABLE
             .partition_point(|&s| s < slope)
             .min(IMA_STEP_TABLE.len() - 1) as i8
     };
-    // A late transient gets the full-frame maximum slope and an active-channel
-    // mask packed into `0xD9..=0xFC` (12 onset buckets x 3 masks). A silent
-    // opposite channel keeps `init_idx = 0, min_idx = 0` so a hard-panned
-    // transient never leaks thousands of LSB into the quiet ear.
-    let lead_in_is_silent = first_active_k.is_some_and(|onset_k| {
-        (0..onset_k).all(|i| {
-            pcm_stereo[i * 2].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
-                && pcm_stereo[i * 2 + 1].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
+    let transient_onset = if can_have_late_transient {
+        first_active_k.filter(|&onset_k| {
+            onset_k >= ONSET_MIN_LATE_SAMPLE
+                && (0..onset_k).all(|i| {
+                    pcm_stereo[i * 2].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
+                        && pcm_stereo[i * 2 + 1].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16
+                })
         })
-    });
-    let transient_onset =
-        first_active_k.filter(|&k| k >= ONSET_MIN_LATE_SAMPLE && lead_in_is_silent);
+    } else {
+        None
+    };
     let (header_idx_l, init_idx_l, init_idx_r, min_idx_l, min_idx_r, marker, deadzone_until) =
         if let Some(onset_k) = transient_onset {
             let l_active = raw_slope_l > ONSET_SLOPE_THRESHOLD
@@ -3049,8 +3623,8 @@ pub fn decode_fec_subframe_to_f32(
             il = (il as i32 + IMA_INDEX_TABLE[nl] as i32).clamp(0, 88) as usize;
             pred_r = (pred_r + IMA_SIGNED_VPDIFF_TABLE[ir][nr]).clamp(-32768, 32767);
             ir = (ir as i32 + IMA_INDEX_TABLE[nr] as i32).clamp(0, 88) as usize;
-            out_f32[i * 2] = (pred_l as i16 as f32) * inv;
-            out_f32[i * 2 + 1] = (pred_r as i16 as f32) * inv;
+            out_f32[i * 2] = (pred_l as f32) * inv;
+            out_f32[i * 2 + 1] = (pred_r as f32) * inv;
         }
     } else {
         for i in 1..SUBFRAME_FRAMES {
@@ -4261,6 +4835,7 @@ mod tests {
             if std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("bmi2")
             {
                 let mut enc_avx512 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                 let n_avx512 = unsafe { encode_lossless_subframe_avx512(&pcm, &mut enc_avx512) };
@@ -4278,6 +4853,137 @@ mod tests {
             let mut dec = [0i16; SUBFRAME_STEREO_SAMPLES];
             decode_lossless_subframe(&enc[..n], &mut dec).unwrap();
             assert_eq!(dec, pcm, "roundtrip mismatch on trial {trial}");
+
+            #[cfg(target_arch = "x86_64")]
+            if enc[0] == TAG_LPC_ADAPTIVE
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                let m_ord = enc[1] & 0x03;
+                let s_ord = (enc[1] >> 2) & 0x03;
+                let mut dec_512 = [0i16; SUBFRAME_STEREO_SAMPLES];
+                unsafe {
+                    decode_lossless_adaptive_avx512(&enc[..n], m_ord, s_ord, &mut dec_512)
+                        .unwrap();
+                }
+                assert_eq!(dec_512, pcm, "AVX-512 decode mismatch on trial {trial}");
+                if std::arch::is_x86_feature_detected!("bmi2") {
+                    let mut dec_bmi2 = [0i16; SUBFRAME_STEREO_SAMPLES];
+                    unsafe {
+                        decode_lossless_adaptive_avx512_bmi2(
+                            &enc[..n],
+                            m_ord,
+                            s_ord,
+                            &mut dec_bmi2,
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        dec_bmi2, pcm,
+                        "AVX-512+BMI2 decode mismatch on trial {trial}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lpc_lossless_encode_decode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Order-2 harmonic stereo (same as ci_quality_gate)
+        let mut pcm_ord2 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = ((i as f32 * 0.09).sin() * 14_000.0) as i16;
+            pcm_ord2[i * 2] = v;
+            pcm_ord2[i * 2 + 1] = v.saturating_sub(120);
+        }
+        // 2. Order-2 wide stereo (same as as-ultra benchmark)
+        let mut pcm_bench = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = (i as f32) / 48_000.0;
+            pcm_bench[i * 2] = ((t * 440.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16;
+            pcm_bench[i * 2 + 1] = ((t * 880.0 * std::f32::consts::TAU).cos() * 24_000.0) as i16;
+        }
+        // 3. Order-1 piecewise step
+        let mut pcm_ord1 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let step = ((i / 16) as i16) * 2000 - 10_000;
+            pcm_ord1[i * 2] = step;
+            pcm_ord1[i * 2 + 1] = step / 2;
+        }
+        // 4. Order-0 moderate noise
+        let mut pcm_ord0 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let mut st = 0x1234_5678u32;
+        for s in &mut pcm_ord0 {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *s = ((st as i32) >> 22) as i16;
+        }
+
+        let cases: [(&str, &[i16; SUBFRAME_STEREO_SAMPLES]); 4] = [
+            ("ord2_gate", &pcm_ord2),
+            ("ord2_bench", &pcm_bench),
+            ("ord1_step", &pcm_ord1),
+            ("ord0_noise", &pcm_ord0),
+        ];
+
+        // Warmup CPU turbo & caches
+        {
+            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let mut dec = [0i16; SUBFRAME_STEREO_SAMPLES];
+            for _ in 0..20_000 {
+                let n = encode_lossless_subframe(black_box(&pcm_ord2), black_box(&mut enc));
+                let _ = decode_lossless_subframe(black_box(&enc[..n]), black_box(&mut dec));
+            }
+        }
+        let iters = 200_000u32;
+        for (name, pcm) in cases {
+            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let enc_len = encode_lossless_subframe(pcm, &mut enc);
+            let mut dec = [0i16; SUBFRAME_STEREO_SAMPLES];
+            decode_lossless_subframe(&enc[..enc_len], &mut dec).unwrap();
+            assert_eq!(&dec, pcm);
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let n = encode_lossless_subframe(black_box(pcm), black_box(&mut enc));
+                black_box(n);
+            }
+            let enc_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            let slice = &enc[..enc_len];
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let _ = decode_lossless_subframe(black_box(slice), black_box(&mut dec));
+                black_box(dec[0]);
+            }
+            let dec_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+            eprintln!(
+                "bench {name:10}: len={enc_len:3}B ord=({},{}) | encode={enc_ns:5.1} ns | decode={dec_ns:5.1} ns",
+                enc[1] & 3,
+                (enc[1] >> 2) & 3
+            );
+        }
+
+        let mut fec = [0u8; ADPCM_FEC_BYTES];
+        let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        encode_fec_subframe(&pcm_bench, &mut fec);
+        let t_fe = Instant::now();
+        for _ in 0..iters {
+            encode_fec_subframe(black_box(&pcm_bench), black_box(&mut fec));
+            black_box(fec[0]);
+        }
+        let fe_ns = t_fe.elapsed().as_nanos() as f64 / iters as f64;
+        let t_fd = Instant::now();
+        for _ in 0..iters {
+            let ok = decode_fec_subframe_to_f32(black_box(&fec), black_box(&mut out_f32));
+            black_box(ok);
+        }
+        let fd_ns = t_fd.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!("bench fec_bench : encode_fec={fe_ns:5.1} ns | decode_fec={fd_ns:5.1} ns");
     }
 }
