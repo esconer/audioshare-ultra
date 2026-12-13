@@ -107,6 +107,10 @@ const OPUS_ENCODER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Grace window during which a newcomer joining an already-active multi-peer
 /// session cannot override the host's quality profile or target bitrate.
 const JOIN_PROFILE_OVERRIDE_GRACE: Duration = Duration::from_secs(2);
+/// Grace window after a host-side or peer-initiated `ASULHST3` state change
+/// during which stale in-flight 2 s periodic `40`/`41` heartbeats cannot
+/// mutate `host_gaming_lock` or `stream_preset`.
+const LEGACY_GAMING_LOCK_SUPPRESS_WINDOW: Duration = Duration::from_millis(2500);
 /// Any loss above 0.5% immediately steps back from 24-bit Master to 16-bit
 /// Lossless (zero-click, identical CodecMode::StudioLosslessLpc & 0 ms lookahead).
 const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
@@ -456,6 +460,7 @@ fn update_smart_auto_governor(
 /// while staying armed across multi-spike inter-spike gaps (e.g. 4 s).
 const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
 const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
+const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
 
 #[derive(Debug)]
 struct HighLossWindowGate {
@@ -476,8 +481,27 @@ impl HighLossWindowGate {
     }
 
     /// Feed one window's worst *raw* client report plus the governor's paced
-    /// estimate. Returns whether 4-subframe framing is permitted.
+    /// estimate (assuming low jitter). Returns whether 4-subframe framing is permitted.
+    #[cfg(any(test, feature = "sim-internals"))]
     fn observe(&mut self, raw_loss_permille: u16, governed_loss_permille: u16, now: Instant) -> bool {
+        self.observe_with_jitter(raw_loss_permille, governed_loss_permille, 0, now)
+    }
+
+    /// Feed one window's worst *raw* client report, the governor's paced
+    /// estimate, and the worst active client's 95th-percentile jitter in
+    /// microseconds. Returns whether 4-subframe framing is permitted.
+    ///
+    /// The 6 s fast clean release (`sf=4 -> sf=2` while the governor is still
+    /// holding high loss) requires both `raw_loss_permille <= 15‰` and
+    /// `jitter_p95_us < 8_000` (8 ms) so clumpy Wi-Fi APs do not flap
+    /// `sf=4 <-> sf=2` every 6 s.
+    fn observe_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        governed_loss_permille: u16,
+        jitter_p95_us: u16,
+        now: Instant,
+    ) -> bool {
         if self
             .last_observed_at
             .map(|t| now.saturating_duration_since(t) < SMART_AUTO_FEEDBACK_WINDOW)
@@ -500,7 +524,9 @@ impl HighLossWindowGate {
             self.consecutive_clean_windows = 0;
         } else {
             self.consecutive_windows = 0;
-            if raw_loss_permille <= SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE {
+            if raw_loss_permille <= SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE
+                && jitter_p95_us < SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US
+            {
                 self.consecutive_clean_windows = self.consecutive_clean_windows.saturating_add(1);
             } else {
                 self.consecutive_clean_windows = 0;
@@ -663,6 +689,56 @@ impl OpusEncoderRetry {
 #[inline]
 fn should_apply_remote_profile_cmd(grace_until: Option<Instant>, now: Instant) -> bool {
     grace_until.map(|until| now >= until).unwrap_or(true)
+}
+
+/// True when a legacy `40`/`41` gaming-lock heartbeat is permitted to mutate
+/// session-wide `host_gaming_lock` / `stream_preset`.
+///
+/// Requires both:
+/// - `now` is outside any recent `ASULHST3` state-change suppression window, and
+/// - the heartbeat represents an actual per-peer `gaming_lock` transition
+///   (not a repeated steady-state 2 s heartbeat).
+#[inline]
+fn should_apply_legacy_gaming_lock_to_host_state(
+    suppress_until: Option<Instant>,
+    now: Instant,
+    prev_peer_gaming_lock: bool,
+    requested_gaming_lock: bool,
+) -> bool {
+    let outside_suppress = suppress_until.map(|until| now >= until).unwrap_or(true);
+    outside_suppress && prev_peer_gaming_lock != requested_gaming_lock
+}
+
+/// Combine per-client and host-side gaming lock flags for TX pacing and profile selection.
+#[inline]
+fn effective_raw_gaming_lock(client_gaming_lock: bool, host_gaming_lock: bool) -> bool {
+    client_gaming_lock || host_gaming_lock
+}
+
+/// Advance `(host_state_seq, last_broadcast_host_state)` when the host's
+/// authoritative `(stream_preset, quality_profile, host_gaming_lock)` changes.
+/// Returns `true` when an `ASULHST3` broadcast should be sent to active targets.
+///
+/// When `has_targets` is `false` (e.g. startup preset restoration before any
+/// client connects), `last_broadcast_host_state` tracks the new state without
+/// incrementing `host_state_seq` so the first broadcast keeps `state_seq == 1`.
+#[inline]
+fn advance_host_state_broadcast(
+    current_host_state: (u8, u8, bool),
+    last_broadcast_host_state: &mut (u8, u8, bool),
+    host_state_seq: &mut u32,
+    has_targets: bool,
+) -> bool {
+    if current_host_state == *last_broadcast_host_state {
+        return false;
+    }
+    *last_broadcast_host_state = current_host_state;
+    if has_targets {
+        *host_state_seq = host_state_seq.wrapping_add(1).max(1);
+        true
+    } else {
+        false
+    }
 }
 
 /// Advance a warm Opus encoder with one live subframe while Smart Auto is in
@@ -4191,6 +4267,7 @@ impl HostEngine {
             telemetry.host_gaming_lock.load(Ordering::Relaxed),
         );
         let mut host_state_repeat_at: Option<Instant> = None;
+        let mut legacy_gaming_lock_suppress_until: Option<Instant> = None;
 
         // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
         // every tick avoids ~12 KB of stack zero-initialization.
@@ -4225,21 +4302,24 @@ impl HostEngine {
                 telemetry.quality_profile.load(Ordering::Relaxed),
                 telemetry.host_gaming_lock.load(Ordering::Relaxed),
             );
-            if current_host_state != last_broadcast_host_state {
-                host_state_seq = host_state_seq.wrapping_add(1).max(1);
-                last_broadcast_host_state = current_host_state;
-                if !cached_targets.is_empty() {
-                    send_host_state_packet(
-                        &socket,
-                        &cached_targets,
-                        active_key_cache.as_ref(),
-                        current_host_state.0,
-                        current_host_state.1,
-                        current_host_state.2,
-                        host_state_seq,
-                    );
-                    host_state_repeat_at = Some(tick_now + Duration::from_millis(120));
-                }
+            if advance_host_state_broadcast(
+                current_host_state,
+                &mut last_broadcast_host_state,
+                &mut host_state_seq,
+                !cached_targets.is_empty(),
+            ) {
+                send_host_state_packet(
+                    &socket,
+                    &cached_targets,
+                    active_key_cache.as_ref(),
+                    current_host_state.0,
+                    current_host_state.1,
+                    current_host_state.2,
+                    host_state_seq,
+                );
+                host_state_repeat_at = Some(tick_now + Duration::from_millis(120));
+                legacy_gaming_lock_suppress_until =
+                    Some(tick_now + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
             } else if host_state_repeat_at.is_some_and(|at| tick_now >= at) {
                 host_state_repeat_at = None;
                 if !cached_targets.is_empty() {
@@ -4572,11 +4652,6 @@ impl HostEngine {
                     // unadmitted peer at MAX_CONNECTED_CLIENTS nor a kicked/muted
                     // peer can bypass replay tracking or issue global commands.
                     let preset_update = StreamPreset::from_requested_mode(fb.requested_mode);
-                    let gaming_lock_update = match fb.requested_mode {
-                        40 => Some(false),
-                        41 => Some(true),
-                        _ => preset_update.map(StreamPreset::enables_gaming_lock),
-                    };
                     let usb_cache = UsbSubnetCache::global();
                     usb_cache.maybe_trigger_background_refresh();
                     let current_usb_gen = usb_cache.generation();
@@ -4584,6 +4659,9 @@ impl HostEngine {
                     let mut newly_joined = false;
                     let mut newly_joined_usb = false;
                     let allow_remote_commands: bool;
+                    let prev_entry_gaming_lock: bool;
+                    let cmd_now: Instant;
+                    let remote_profile_cmd_allowed: bool;
                     {
                         let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = map.get_mut(&src_addr) {
@@ -4603,9 +4681,7 @@ impl HostEngine {
                             entry.bluetooth_delay_ms = fb.bluetooth_delay_ms;
                             entry.hardware_delay_ms = fb.hardware_delay_ms;
                             entry.client_volume = fb.client_volume;
-                            if let Some(gaming_lock) = gaming_lock_update {
-                                entry.gaming_lock = gaming_lock;
-                            }
+                            prev_entry_gaming_lock = entry.gaming_lock;
                             allow_remote_commands = !entry.muted;
                         } else {
                             // Reject continuing heartbeats (`feedback_seq > 8`)
@@ -4652,6 +4728,7 @@ impl HostEngine {
                             newly_joined = true;
                             newly_joined_usb = is_usb;
                             allow_remote_commands = true;
+                            prev_entry_gaming_lock = false;
                             if had_other_active {
                                 join_override_grace.insert(
                                     src_addr.ip(),
@@ -4673,11 +4750,40 @@ impl HostEngine {
                                     bluetooth_delay_ms: fb.bluetooth_delay_ms,
                                     hardware_delay_ms: fb.hardware_delay_ms,
                                     client_volume: fb.client_volume,
-                                    gaming_lock: gaming_lock_update.unwrap_or(false),
+                                    gaming_lock: false,
                                     feedback_window: accepted_window,
                                     consecutive_send_errors: 0,
                                 },
                             );
+                        }
+
+                        // Gate per-peer `gaming_lock` mutations on the same
+                        // muted / join_override_grace / `feedback_seq > 2` guards
+                        // as remote profile commands so muted peers, newcomers
+                        // under grace, and connect-time `40`/`41` packets never
+                        // flip session-wide `client_gaming_lock`.
+                        cmd_now = Instant::now();
+                        remote_profile_cmd_allowed = allow_remote_commands
+                            && should_apply_remote_profile_cmd(
+                                join_override_grace.get(&src_addr.ip()).copied(),
+                                cmd_now,
+                            );
+                        if remote_profile_cmd_allowed {
+                            let peer_gaming_lock_update = if let Some(preset) = preset_update {
+                                Some(preset.enables_gaming_lock())
+                            } else if (fb.requested_mode == 40 || fb.requested_mode == 41)
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                Some(fb.requested_mode == 41)
+                            } else {
+                                None
+                            };
+                            if let Some(gaming_lock) = peer_gaming_lock_update {
+                                if let Some(entry) = map.get_mut(&src_addr) {
+                                    entry.gaming_lock = gaming_lock;
+                                }
+                            }
                         }
 
                         if usb_gen_changed {
@@ -4712,8 +4818,16 @@ impl HostEngine {
                                 now_fb,
                             );
                             // Raw report drives the consecutive-window counter;
-                            // the paced estimate keeps it armed through the hold.
-                            high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
+                            // the paced estimate keeps it armed through the hold,
+                            // and elevated p95 jitter blocks the 6 s fast release.
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            high_loss_gate.observe_with_jitter(
+                                raw_worst,
+                                loss_governor.value,
+                                max_jitter_p95_us,
+                                now_fb,
+                            );
                         }
                         clean_link_promoter.update(
                             raw_worst,
@@ -4748,11 +4862,12 @@ impl HostEngine {
 
                         // Remote StreamPreset (42..=44), legacy quality-mode (1..=5),
                         // and bitrate (30..=34) selection.
-                        let cmd_now = Instant::now();
-                        if should_apply_remote_profile_cmd(
-                            join_override_grace.get(&src_addr.ip()).copied(),
-                            cmd_now,
-                        ) {
+                        if remote_profile_cmd_allowed {
+                            let host_state_before = (
+                                telemetry.stream_preset.load(Ordering::Relaxed),
+                                telemetry.quality_profile.load(Ordering::Relaxed),
+                                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            );
                             if let Some(preset) = preset_update {
                                 telemetry
                                     .stream_preset
@@ -4780,20 +4895,34 @@ impl HostEngine {
                                 && !newly_joined
                                 && fb.feedback_seq > 2
                             {
-                                telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
-                                if StreamPreset::from_u8(
-                                    telemetry.stream_preset.load(Ordering::Relaxed),
-                                ) == StreamPreset::Gaming
-                                {
-                                    telemetry
-                                        .stream_preset
-                                        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+                                if should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    false,
+                                ) {
+                                    telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
+                                    if StreamPreset::from_u8(
+                                        telemetry.stream_preset.load(Ordering::Relaxed),
+                                    ) == StreamPreset::Gaming
+                                    {
+                                        telemetry
+                                            .stream_preset
+                                            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+                                    }
                                 }
                             } else if fb.requested_mode == 41
                                 && !newly_joined
                                 && fb.feedback_seq > 2
                             {
-                                telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+                                if should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    true,
+                                ) {
+                                    telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+                                }
                             } else {
                                 let kbps = match fb.requested_mode {
                                     30 => Some(96u16),
@@ -4806,6 +4935,15 @@ impl HostEngine {
                                 if let Some(kbps) = kbps {
                                     telemetry.target_bitrate_kbps.store(kbps, Ordering::Relaxed);
                                 }
+                            }
+                            let host_state_after = (
+                                telemetry.stream_preset.load(Ordering::Relaxed),
+                                telemetry.quality_profile.load(Ordering::Relaxed),
+                                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            );
+                            if host_state_after != host_state_before {
+                                legacy_gaming_lock_suppress_until =
+                                    Some(cmd_now + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
                             }
                         }
                     }
@@ -4964,7 +5102,10 @@ impl HostEngine {
             // estimate, not the raw last report, so a post-hold release walks
             // through Tier 1 instead of jumping straight from Tier 2 back to
             // lossless.
-            let raw_gaming_lock = telemetry.client_gaming_lock.load(Ordering::Relaxed);
+            let raw_gaming_lock = effective_raw_gaming_lock(
+                telemetry.client_gaming_lock.load(Ordering::Relaxed),
+                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            );
             let bt_active = telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0;
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
@@ -6325,6 +6466,21 @@ pub mod sim_internals {
             now: Instant,
         ) -> bool {
             self.0.observe(raw_loss_permille, governed_loss_permille, now)
+        }
+
+        pub fn observe_with_jitter(
+            &mut self,
+            raw_loss_permille: u16,
+            governed_loss_permille: u16,
+            jitter_p95_us: u16,
+            now: Instant,
+        ) -> bool {
+            self.0.observe_with_jitter(
+                raw_loss_permille,
+                governed_loss_permille,
+                jitter_p95_us,
+                now,
+            )
         }
 
         pub fn sync_governor(&mut self, governed_loss_permille: u16) {
@@ -10313,4 +10469,426 @@ mod tests {
         assert!(should_broadcast_group_sync(true, 2));
         assert!(should_broadcast_group_sync(true, 4));
     }
+    #[test]
+    fn test_host01_stale_periodic_40_41_does_not_revert_asulhst3_state() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut seq = 1u32;
+
+        let send_mode = |mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            peer.send_to(&pkt, dest).unwrap();
+        };
+
+        let recv_host_state = |want_gaming: bool| -> Option<HostStatePacket> {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                    if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                        if st.gaming_lock == want_gaming {
+                            return Some(st);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Connect Peer A in Balanced and advance past seq <= 2.
+        send_mode(StreamPreset::Balanced.to_requested_mode(), &mut seq);
+        send_mode(0, &mut seq);
+        send_mode(40, &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 1
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 1);
+
+        // Host UI switches to Gaming -> ASULHST3 broadcast.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::LowLatencyCompressed as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+        assert!(
+            recv_host_state(true).is_some(),
+            "peer should receive ASULHST3 gaming_lock=true"
+        );
+
+        // Stale in-flight 2 s periodic `40` heartbeat arrives -> must NOT revert host state.
+        send_mode(40, &mut seq);
+        send_mode(40, &mut seq);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            "stale periodic 40 must not revert host_gaming_lock"
+        );
+        assert_eq!(
+            engine.telemetry.stream_preset.load(Ordering::Relaxed),
+            StreamPreset::Gaming.as_u8(),
+            "stale periodic 40 must not demote stream_preset"
+        );
+
+        // Reverse: Host UI switches back to Balanced; stale in-flight `41` must NOT re-enable gaming lock.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::SmartAuto as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(false, Ordering::Relaxed);
+        assert!(
+            recv_host_state(false).is_some(),
+            "peer should receive ASULHST3 gaming_lock=false"
+        );
+
+        send_mode(41, &mut seq);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            "stale in-flight 41 must not re-enable host_gaming_lock during suppression window"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host02_raw_gaming_lock_includes_host_and_gates_entry_gaming_lock() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let send_mode = |sock: &UdpSocket, mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            sock.send_to(&pkt, dest).unwrap();
+        };
+
+        // 1. Peer A joins in Balanced.
+        let mut seq_a = 1u32;
+        send_mode(&peer_a, StreamPreset::Balanced.to_requested_mode(), &mut seq_a);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 1
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 1);
+
+        // 2. Peer B joins active session under join_override_grace with Gaming (43) and legacy (41).
+        // Neither may flip client_gaming_lock or host_gaming_lock.
+        let mut seq_b = 1u32;
+        send_mode(&peer_b, StreamPreset::Gaming.to_requested_mode(), &mut seq_b);
+        send_mode(&peer_b, 41, &mut seq_b);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 2);
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "newcomer under join_override_grace must not flip client_gaming_lock"
+        );
+        assert!(!engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
+
+        // 3. Muted peer sending 43 must not mutate entry.gaming_lock / client_gaming_lock.
+        let peer_a_addr = peer_a.local_addr().unwrap();
+        engine.set_client_muted(peer_a_addr, true);
+        send_mode(&peer_a, StreamPreset::Gaming.to_requested_mode(), &mut seq_a);
+        std::thread::sleep(Duration::from_millis(80));
+        engine.set_client_muted(peer_a_addr, false);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "muted peer command must not latch entry.gaming_lock after unmute"
+        );
+
+        // 4. Host-side host_gaming_lock=true must immediately clamp SmartAuto high-loss
+        // 4-sf framing down to 2-sf even while client_gaming_lock == false.
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::SmartAuto as u8, Ordering::Relaxed);
+        engine.telemetry.use_test_tone.store(true, Ordering::Relaxed);
+        // Wait for DTX to clear and for a fresh SMART_AUTO_FEEDBACK_WINDOW (500 ms).
+        std::thread::sleep(Duration::from_millis(550));
+        let fb_loss = ClientFeedbackPacket {
+            feedback_seq: seq_a,
+            fec_rate_permille: 500,
+            true_loss_permille: 500,
+            requested_mode: 0,
+            client_volume: 100,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+        fb_loss.encode(&mut pkt);
+        peer_a.send_to(&pkt, dest).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed) != 4
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed),
+            4,
+            "severe loss in SmartAuto with gaming_lock=false should escalate to 4-sf"
+        );
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed) != 2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "client_gaming_lock remains false"
+        );
+        assert_eq!(
+            engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed),
+            2,
+            "TX loop must honor telemetry.host_gaming_lock even when client_gaming_lock is false"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host04_startup_preset_without_targets_keeps_host_state_seq_one() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+
+        // Simulate desktop-gui applying saved non-default preset at startup before any client connects.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Audiophile.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // First client connects -> initial ASULHST3 must carry state_seq == 1.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let fb = ClientFeedbackPacket {
+            feedback_seq: 1,
+            requested_mode: 0,
+            client_volume: 100,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+        fb.encode(&mut pkt);
+        peer.send_to(&pkt, dest).unwrap();
+
+        let mut buf = [0u8; 2048];
+        let mut first_state = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                    first_state = Some(st);
+                    break;
+                }
+            }
+        }
+        let st1 = first_state.expect("should receive initial ASULHST3 on join");
+        assert_eq!(
+            st1.state_seq, 1,
+            "startup preset change with empty targets must not bump host_state_seq above 1"
+        );
+        assert_eq!(st1.stream_preset, StreamPreset::Audiophile.as_u8());
+
+        // Subsequent host change WITH an active target must bump state_seq to 2.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::LowLatencyCompressed as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+
+        let mut second_state = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                    if st.stream_preset == StreamPreset::Gaming.as_u8() {
+                        second_state = Some(st);
+                        break;
+                    }
+                }
+            }
+        }
+        let st2 = second_state.expect("should receive updated ASULHST3");
+        assert_eq!(st2.state_seq, 2);
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host01_legacy_gaming_lock_helper_enforces_suppress_window_and_transition() {
+        let t0 = Instant::now();
+        let suppress_until = Some(t0 + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
+
+        // Inside suppression window: even a real transition is blocked.
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_millis(500),
+            false,
+            true,
+        ));
+        // Outside suppression window, repeated steady-state heartbeat (false -> false or true -> true) is blocked.
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_secs(3),
+            false,
+            false,
+        ));
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_secs(3),
+            true,
+            true,
+        ));
+        // Outside suppression window with an actual transition -> allowed.
+        assert!(should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW,
+            false,
+            true,
+        ));
+        assert!(should_apply_legacy_gaming_lock_to_host_state(
+            None,
+            t0,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_host02_effective_raw_gaming_lock_helper() {
+        assert!(!effective_raw_gaming_lock(false, false));
+        assert!(effective_raw_gaming_lock(true, false));
+        assert!(effective_raw_gaming_lock(false, true));
+        assert!(effective_raw_gaming_lock(true, true));
+    }
+
+    #[test]
+    fn test_host03_high_loss_window_gate_jitter_blocks_fast_clean_release() {
+        let mut gate = HighLossWindowGate::new();
+        let mut now = Instant::now();
+        let step = Duration::from_millis(500);
+
+        // Arm the gate with 2 consecutive high-loss windows.
+        assert!(!gate.observe_with_jitter(150, 150, 30_000, now));
+        now += step;
+        assert!(gate.observe_with_jitter(150, 150, 30_000, now));
+
+        // 15 clean-loss windows with clumpy jitter (25 ms and boundary 8 ms) must NOT release sf=4->2
+        // while LossGovernor is still holding > 120‰.
+        for i in 0..15 {
+            now += step;
+            let jitter_us = if i < 10 { 25_000 } else { 8_000 };
+            assert!(
+                gate.observe_with_jitter(0, 150, jitter_us, now),
+                "high jitter ({jitter_us} us) must block 6 s clean release at window {i}"
+            );
+        }
+
+        // Once jitter drops strictly below 8 ms (< 8_000 us), 11 clean windows hold and the 12th releases.
+        for i in 0..11 {
+            now += step;
+            assert!(
+                gate.observe_with_jitter(0, 150, 7_999, now),
+                "should remain armed before 12 consecutive low-jitter clean windows (window {i})"
+            );
+        }
+        now += step;
+        assert!(
+            !gate.observe_with_jitter(0, 150, 7_999, now),
+            "12th consecutive clean low-jitter window must release sf=4 -> sf=2"
+        );
+
+        // Backward-compatible `observe(...)` still works identically (assumes jitter=0).
+        let mut legacy_gate = HighLossWindowGate::new();
+        let mut t = Instant::now();
+        assert!(!legacy_gate.observe(150, 150, t));
+        t += step;
+        assert!(legacy_gate.observe(150, 150, t));
+        for _ in 0..11 {
+            t += step;
+            assert!(legacy_gate.observe(0, 150, t));
+        }
+        t += step;
+        assert!(!legacy_gate.observe(0, 150, t));
+    }
+
+    #[test]
+    fn test_host04_advance_host_state_broadcast_helper() {
+        let mut last = (0u8, 0u8, false);
+        let mut seq = 1u32;
+
+        // No targets: state updates without bumping seq.
+        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, false));
+        assert_eq!(last, (2, 2, false));
+        assert_eq!(seq, 1);
+
+        // Unchanged state with targets: no broadcast, no bump.
+        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, true));
+        assert_eq!(seq, 1);
+
+        // Changed state with active targets: broadcasts and bumps 1 -> 2.
+        assert!(advance_host_state_broadcast((1, 4, true), &mut last, &mut seq, true));
+        assert_eq!(last, (1, 4, true));
+        assert_eq!(seq, 2);
+    }
+
 }
