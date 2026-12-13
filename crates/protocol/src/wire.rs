@@ -532,32 +532,20 @@ impl WireHeader {
     pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
         let flags = ((self.mode as u8) & 0x07)
             | ((self.subframe_count & 0x07) << 3)
-            | (if self.encrypted { 0x40 } else { 0 });
+            | ((self.encrypted as u8) << 6);
 
-        let seq_be = self.sequence.to_be_bytes();
-        let ts_be = self.tx_timestamp_us.to_be_bytes();
-        let prim_be = self.primary_len.to_be_bytes();
-        let fec1_be = self.fec_n1_len.to_be_bytes();
-        let fec2_be = self.fec_n2_len.to_be_bytes();
-
-        let first_16: [u8; HEADER_AAD_LEN] = [
-            WIRE_MAGIC,
-            flags,
-            seq_be[0],
-            seq_be[1],
-            ts_be[0],
-            ts_be[1],
-            ts_be[2],
-            ts_be[3],
-            prim_be[0],
-            prim_be[1],
-            fec1_be[0],
-            fec1_be[1],
-            fec2_be[0],
-            fec2_be[1],
-            self.host_volume,
-            self.stream_id,
-        ];
+        // Build the 16-byte AAD header as a single u128 so CRC-16's 16-byte SIMD load
+        // avoids a store-to-load forwarding stall from split 8-byte stores.
+        let w0: u64 = ((WIRE_MAGIC as u64) << 56)
+            | ((flags as u64) << 48)
+            | ((self.sequence as u64) << 32)
+            | (self.tx_timestamp_us as u64);
+        let w1: u64 = ((self.primary_len as u64) << 48)
+            | ((self.fec_n1_len as u64) << 32)
+            | ((self.fec_n2_len as u64) << 16)
+            | ((self.host_volume as u64) << 8)
+            | (self.stream_id as u64);
+        let first_16: [u8; HEADER_AAD_LEN] = (((w0 as u128) << 64) | (w1 as u128)).to_be_bytes();
 
         let crc = Self::compute_crc16(&first_16).to_be_bytes();
         out[..HEADER_AAD_LEN].copy_from_slice(&first_16);
@@ -573,18 +561,19 @@ impl WireHeader {
         if buf.len() > MAX_SAFE_UDP_PAYLOAD {
             return Err(WireError::PacketExceedsMtu);
         }
-        if buf[0] != WIRE_MAGIC {
+        let hdr: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
+        if hdr[0] != WIRE_MAGIC {
             return Err(WireError::InvalidMagic);
         }
 
-        let first_16: &[u8; HEADER_AAD_LEN] = buf[..HEADER_AAD_LEN].try_into().unwrap();
+        let first_16: &[u8; HEADER_AAD_LEN] = hdr[..HEADER_AAD_LEN].try_into().unwrap();
         let expected_crc = Self::compute_crc16(first_16);
-        let actual_crc = u16::from_be_bytes([buf[16], buf[17]]);
+        let actual_crc = u16::from_be_bytes([hdr[16], hdr[17]]);
         if expected_crc != actual_crc {
             return Err(WireError::HeaderCrcMismatch);
         }
 
-        let flags = buf[1];
+        let flags = hdr[1];
         let mode = CodecMode::from_u8(flags & 0x07).ok_or(WireError::InvalidCodecMode)?;
         let subframe_count = (flags >> 3) & 0x07;
         // The host bundles at most four 2.5ms subframes per datagram, and a
@@ -595,13 +584,19 @@ impl WireHeader {
         }
         let encrypted = (flags & 0x40) != 0;
 
-        let sequence = u16::from_be_bytes([buf[2], buf[3]]);
-        let tx_timestamp_us = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let primary_len = u16::from_be_bytes([buf[8], buf[9]]);
-        let fec_n1_len = u16::from_be_bytes([buf[10], buf[11]]);
-        let fec_n2_len = u16::from_be_bytes([buf[12], buf[13]]);
-        let host_volume = buf[14];
-        let stream_id = buf[15];
+        let w0 = u64::from_be_bytes([
+            hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+        ]);
+        let w1 = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        let sequence = (w0 >> 32) as u16;
+        let tx_timestamp_us = w0 as u32;
+        let primary_len = (w1 >> 48) as u16;
+        let fec_n1_len = (w1 >> 32) as u16;
+        let fec_n2_len = (w1 >> 16) as u16;
+        let host_volume = (w1 >> 8) as u8;
+        let stream_id = w1 as u8;
 
         let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
         let total_expected = HEADER_LEN
@@ -746,22 +741,27 @@ pub fn pack_datagram_with_key(
     header.fec_n1_len = fec_n1.len() as u16;
     header.fec_n2_len = fec_n2.len() as u16;
 
-    let mut hdr_bytes = [0u8; HEADER_LEN];
-    header.encode(&mut hdr_bytes);
-    out_buf[..HEADER_LEN].copy_from_slice(&hdr_bytes);
+    {
+        let hdr_slot: &mut [u8; HEADER_LEN] = (&mut out_buf[..HEADER_LEN]).try_into().unwrap();
+        header.encode(hdr_slot);
+    }
 
     let mut cursor = HEADER_LEN;
-    out_buf[cursor..cursor + primary.len()].copy_from_slice(primary);
-    cursor += primary.len();
-
-    out_buf[cursor..cursor + fec_n1.len()].copy_from_slice(fec_n1);
-    cursor += fec_n1.len();
-
-    out_buf[cursor..cursor + fec_n2.len()].copy_from_slice(fec_n2);
-    cursor += fec_n2.len();
+    if !primary.is_empty() {
+        out_buf[cursor..cursor + primary.len()].copy_from_slice(primary);
+        cursor += primary.len();
+    }
+    if !fec_n1.is_empty() {
+        out_buf[cursor..cursor + fec_n1.len()].copy_from_slice(fec_n1);
+        cursor += fec_n1.len();
+    }
+    if !fec_n2.is_empty() {
+        out_buf[cursor..cursor + fec_n2.len()].copy_from_slice(fec_n2);
+        cursor += fec_n2.len();
+    }
 
     if let Some(key) = session_key {
-        let header_16: [u8; HEADER_AAD_LEN] = hdr_bytes[..HEADER_AAD_LEN]
+        let header_16: [u8; HEADER_AAD_LEN] = out_buf[..HEADER_AAD_LEN]
             .try_into()
             .expect("16-byte wire header prefix");
         let (salt, tag) =
@@ -1508,5 +1508,188 @@ mod tests {
         // Pre-wrap values after wrapping to 1 must be rejected as replays.
         assert!(feedback_is_replay(true, u32::MAX, 1));
         assert!(feedback_is_replay(true, u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wire_header_encode_decode_ns() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 1234,
+            tx_timestamp_us: 987_654_321,
+            primary_len: 320,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 7,
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN + 320];
+        let mut hdr_buf = [0u8; HEADER_LEN];
+        hdr.encode(&mut hdr_buf);
+        raw[..HEADER_LEN].copy_from_slice(&hdr_buf);
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 50_000;
+
+        let mut enc_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for i in 0..ITERS {
+                let mut h = hdr;
+                h.sequence = i as u16;
+                h.encode(black_box(&mut hdr_buf));
+                black_box(&hdr_buf);
+            }
+            enc_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        enc_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let mut dec_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let d = WireHeader::decode(black_box(&raw)).unwrap();
+                black_box(d);
+            }
+            dec_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        dec_samples.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[BENCH C7] WireHeader::encode median = {:.2} ns/pkt | WireHeader::decode median = {:.2} ns/pkt",
+            enc_samples[TRIALS / 2],
+            dec_samples[TRIALS / 2],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wire_pack_parse_ns() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 42,
+            tx_timestamp_us: 123_456,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let primary = [0xABu8; 320];
+        let mut out = [0u8; MAX_SAFE_UDP_PAYLOAD];
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 25_000;
+
+        let mut pack_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for i in 0..ITERS {
+                let mut h = hdr;
+                h.sequence = i as u16;
+                let n = pack_datagram(h, black_box(&primary), &[], &[], black_box(&mut out)).unwrap();
+                black_box(n);
+            }
+            pack_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        pack_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let n = pack_datagram(hdr, &primary, &[], &[], &mut out).unwrap();
+        let pkt = &out[..n];
+        let mut parse_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let p = ParsedPacket::parse(black_box(pkt)).unwrap();
+                black_box(p.primary_payload.len());
+            }
+            parse_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        parse_samples.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[BENCH C7] pack_datagram median = {:.2} ns/pkt | ParsedPacket::parse median = {:.2} ns/pkt",
+            pack_samples[TRIALS / 2],
+            parse_samples[TRIALS / 2],
+        );
+    }
+
+    #[test]
+    fn test_wire_header_encode_decode_bit_exact_vectors() {
+        let modes = [
+            (CodecMode::StudioLosslessLpc, 1u8),
+            (CodecMode::RawPcm16, 2u8),
+            (CodecMode::CompressedLowDelay, 3u8),
+            (CodecMode::SilenceHeartbeat, 0u8),
+            (CodecMode::OpusRld, 4u8),
+        ];
+        for (idx, &(mode, sf_cnt)) in modes.iter().enumerate() {
+            for &encrypted in &[false, true] {
+                let hdr = WireHeader {
+                    mode,
+                    subframe_count: sf_cnt,
+                    encrypted,
+                    sequence: 0x1234u16.wrapping_add(idx as u16 * 0x1111),
+                    tx_timestamp_us: 0xDEAD_BEEFu32.wrapping_add(idx as u32),
+                    primary_len: if mode == CodecMode::SilenceHeartbeat { 0 } else { 128 + idx as u16 },
+                    fec_n1_len: if idx % 2 == 0 { 0 } else { 32 },
+                    fec_n2_len: if idx % 3 == 0 { 0 } else { 16 },
+                    host_volume: (idx as u8 * 25).min(100),
+                    stream_id: 0xA0 + idx as u8,
+                    header_crc16: 0,
+                };
+                let mut encoded = [0u8; HEADER_LEN];
+                hdr.encode(&mut encoded);
+
+                // Bit-exact byte-by-byte verification of big-endian wire v3 layout
+                let expected_flags = ((mode as u8) & 0x07)
+                    | ((sf_cnt & 0x07) << 3)
+                    | (if encrypted { 0x40 } else { 0 });
+                assert_eq!(encoded[0], WIRE_MAGIC);
+                assert_eq!(encoded[1], expected_flags);
+                assert_eq!(&encoded[2..4], &hdr.sequence.to_be_bytes());
+                assert_eq!(&encoded[4..8], &hdr.tx_timestamp_us.to_be_bytes());
+                assert_eq!(&encoded[8..10], &hdr.primary_len.to_be_bytes());
+                assert_eq!(&encoded[10..12], &hdr.fec_n1_len.to_be_bytes());
+                assert_eq!(&encoded[12..14], &hdr.fec_n2_len.to_be_bytes());
+                assert_eq!(encoded[14], hdr.host_volume);
+                assert_eq!(encoded[15], hdr.stream_id);
+                let lut_crc = WireHeader::compute_crc16_lut(encoded[..16].try_into().unwrap());
+                assert_eq!(&encoded[16..18], &lut_crc.to_be_bytes());
+
+                // Full datagram decode round-trip
+                let total = HEADER_LEN
+                    + hdr.primary_len as usize
+                    + hdr.fec_n1_len as usize
+                    + hdr.fec_n2_len as usize
+                    + if encrypted { MAC_TAG_LEN } else { 0 };
+                let mut pkt = vec![0x5Au8; total];
+                pkt[..HEADER_LEN].copy_from_slice(&encoded);
+                let decoded = WireHeader::decode(&pkt).expect("valid wire v3 packet");
+                assert_eq!(decoded.mode, hdr.mode);
+                assert_eq!(decoded.subframe_count, hdr.subframe_count);
+                assert_eq!(decoded.encrypted, hdr.encrypted);
+                assert_eq!(decoded.sequence, hdr.sequence);
+                assert_eq!(decoded.tx_timestamp_us, hdr.tx_timestamp_us);
+                assert_eq!(decoded.primary_len, hdr.primary_len);
+                assert_eq!(decoded.fec_n1_len, hdr.fec_n1_len);
+                assert_eq!(decoded.fec_n2_len, hdr.fec_n2_len);
+                assert_eq!(decoded.host_volume, hdr.host_volume);
+                assert_eq!(decoded.stream_id, hdr.stream_id);
+                assert_eq!(decoded.header_crc16, lut_crc);
+            }
+        }
     }
 }

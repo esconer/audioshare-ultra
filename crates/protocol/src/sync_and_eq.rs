@@ -11,6 +11,49 @@ fn sanitize_audio_sample(s: f32) -> f32 {
     }
 }
 
+/// Bulk branchless AVX2 sanitization: replaces NaN/Inf with `0.0`, clamps
+/// finite samples to `[-1.0e6, 1.0e6]`, and adds `anti_denormal`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sanitize_audio_slice_avx2(samples: &mut [f32], anti_denormal: f32) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let len = samples.len();
+        let ptr = samples.as_mut_ptr();
+        let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let v_inf = _mm256_set1_ps(f32::INFINITY);
+        let v_max = _mm256_set1_ps(1.0e6);
+        let v_min = _mm256_set1_ps(-1.0e6);
+        let v_ad = _mm256_set1_ps(anti_denormal);
+
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let x0 = _mm256_loadu_ps(ptr.add(i));
+            let x1 = _mm256_loadu_ps(ptr.add(i + 8));
+            let m0 = _mm256_cmp_ps(_mm256_and_ps(x0, v_abs_mask), v_inf, _CMP_LT_OQ);
+            let m1 = _mm256_cmp_ps(_mm256_and_ps(x1, v_abs_mask), v_inf, _CMP_LT_OQ);
+            let c0 = _mm256_min_ps(_mm256_max_ps(x0, v_min), v_max);
+            let c1 = _mm256_min_ps(_mm256_max_ps(x1, v_min), v_max);
+            let r0 = _mm256_add_ps(_mm256_and_ps(c0, m0), v_ad);
+            let r1 = _mm256_add_ps(_mm256_and_ps(c1, m1), v_ad);
+            _mm256_storeu_ps(ptr.add(i), r0);
+            _mm256_storeu_ps(ptr.add(i + 8), r1);
+            i += 16;
+        }
+        while i + 8 <= len {
+            let x0 = _mm256_loadu_ps(ptr.add(i));
+            let m0 = _mm256_cmp_ps(_mm256_and_ps(x0, v_abs_mask), v_inf, _CMP_LT_OQ);
+            let c0 = _mm256_min_ps(_mm256_max_ps(x0, v_min), v_max);
+            _mm256_storeu_ps(ptr.add(i), _mm256_add_ps(_mm256_and_ps(c0, m0), v_ad));
+            i += 8;
+        }
+        while i < len {
+            *ptr.add(i) = sanitize_audio_sample(*ptr.add(i)) + anti_denormal;
+            i += 1;
+        }
+    }
+}
+
 /// 1. Spatial Channel Role for Multi-Phone Stereo Pairing & 5.1/7.1 Rear Surround
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,33 +267,19 @@ impl BauerCrossfeedFilter {
 
         // Steady-state fast path: fully wet and enabled (no per-sample ramp/branch).
         if enabled && self.wet_mix >= 1.0 {
-            let mut lp_l = self.lp_l;
-            let mut lp_r = self.lp_r;
-            let mut idx = self.idx;
-            for frame in stereo.as_chunks_mut::<2>().0 {
-                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
-                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
-
-                lp_l += ALPHA_700HZ * (in_l - lp_l);
-                lp_r += ALPHA_700HZ * (in_r - lp_r);
-
-                self.delay_l[idx] = lp_l;
-                self.delay_r[idx] = lp_r;
-
-                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
-                let cross_from_l = self.delay_l[delayed_idx];
-                let cross_from_r = self.delay_r[delayed_idx];
-
-                let hf_l = in_l - lp_l;
-                let hf_r = in_r - lp_r;
-                frame[0] = in_l * DIRECT_GAIN + (hf_l + cross_from_r) * CROSS_GAIN;
-                frame[1] = in_r * DIRECT_GAIN + (hf_r + cross_from_l) * CROSS_GAIN;
-
-                idx = (idx + 1) & 15;
+            let n_frames = stereo.len() / 2;
+            #[cfg(target_arch = "x86_64")]
+            if n_frames >= 8
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                unsafe {
+                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                }
+                return;
             }
-            self.lp_l = lp_l;
-            self.lp_r = lp_r;
-            self.idx = idx;
+            self.process_steady_scalar(stereo);
             return;
         }
 
@@ -294,6 +323,92 @@ impl BauerCrossfeedFilter {
             }
 
             self.idx = (self.idx + 1) & 15;
+        }
+    }
+    #[inline]
+    fn process_steady_scalar(&mut self, stereo: &mut [f32]) {
+        const ANTI_DENORMAL: f32 = 1.0e-25;
+        const ALPHA_700HZ: f32 = 0.0875;
+        const DIRECT_GAIN: f32 = 0.78;
+        const CROSS_GAIN: f32 = 0.22;
+        const ITD_SAMPLES: usize = 7;
+
+        let mut lp_l = self.lp_l;
+        let mut lp_r = self.lp_r;
+        let mut idx = self.idx;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+            let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+
+            lp_l += ALPHA_700HZ * (in_l - lp_l);
+            lp_r += ALPHA_700HZ * (in_r - lp_r);
+
+            self.delay_l[idx] = lp_l;
+            self.delay_r[idx] = lp_r;
+
+            let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
+            let cross_from_l = self.delay_l[delayed_idx];
+            let cross_from_r = self.delay_r[delayed_idx];
+
+            let hf_l = in_l - lp_l;
+            let hf_r = in_r - lp_r;
+            frame[0] = in_l * DIRECT_GAIN + (hf_l + cross_from_r) * CROSS_GAIN;
+            frame[1] = in_r * DIRECT_GAIN + (hf_r + cross_from_l) * CROSS_GAIN;
+
+            idx = (idx + 1) & 15;
+        }
+        self.lp_l = lp_l;
+        self.lp_r = lp_r;
+        self.idx = idx;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_steady_avx2_fma(&mut self, stereo: &mut [f32]) {
+        unsafe {
+            use core::arch::x86_64::*;
+            const ANTI_DENORMAL: f32 = 1.0e-25;
+            const ALPHA_700HZ: f32 = 0.0875;
+            const ONE_MINUS_ALPHA: f32 = 1.0 - ALPHA_700HZ;
+            const CROSS_GAIN: f32 = 0.22;
+            const ITD_SAMPLES: usize = 7;
+
+            sanitize_audio_slice_avx2(stereo, ANTI_DENORMAL);
+
+            let v_alpha = _mm_set1_ps(ALPHA_700HZ);
+            let v_oma = _mm_set1_ps(ONE_MINUS_ALPHA);
+            let v_cross = _mm_set1_ps(CROSS_GAIN);
+
+            let mut v_lp = _mm_set_ps(0.0, 0.0, self.lp_r, self.lp_l);
+            let mut idx = self.idx;
+            let n_frames = stereo.len() / 2;
+            let ptr = stereo.as_mut_ptr();
+            let dl_ptr = self.delay_l.as_mut_ptr();
+            let dr_ptr = self.delay_r.as_mut_ptr();
+
+            for k in 0..n_frames {
+                let fp = ptr.add(k * 2);
+                let v_in = _mm_castpd_ps(_mm_load_sd(fp as *const f64));
+                // lp = alpha * in + (1 - alpha) * lp
+                v_lp = _mm_fmadd_ps(v_alpha, v_in, _mm_mul_ps(v_oma, v_lp));
+
+                let lp_l = _mm_cvtss_f32(v_lp);
+                let lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+                *dl_ptr.add(idx) = lp_l;
+                *dr_ptr.add(idx) = lp_r;
+
+                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
+                // cross_swapped = [delay_r[delayed], delay_l[delayed], 0, 0]
+                let v_cross_in = _mm_set_ps(0.0, 0.0, *dl_ptr.add(delayed_idx), *dr_ptr.add(delayed_idx));
+                // in * 0.78 + ((in - lp) + cross_swapped) * 0.22 == in + (cross_swapped - lp) * 0.22
+                let v_out = _mm_fmadd_ps(_mm_sub_ps(v_cross_in, v_lp), v_cross, v_in);
+                _mm_store_sd(fp as *mut f64, _mm_castps_pd(v_out));
+
+                idx = (idx + 1) & 15;
+            }
+            self.lp_l = _mm_cvtss_f32(v_lp);
+            self.lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+            self.idx = idx;
         }
     }
 }
@@ -550,32 +665,19 @@ impl StereoBiquad {
 
         // Steady-state fast path: settled coefficients and fully wet (99.9% of audio).
         if !self.slewing && !self.target_flat && self.wet_mix >= 1.0 {
-            let b0 = self.b0;
-            let b1 = self.b1;
-            let b2 = self.b2;
-            let a1 = self.a1;
-            let a2 = self.a2;
-            let mut z1_l = self.z1_l;
-            let mut z2_l = self.z2_l;
-            let mut z1_r = self.z1_r;
-            let mut z2_r = self.z2_r;
-            for frame in stereo.as_chunks_mut::<2>().0 {
-                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
-                let out_l = b0 * in_l + z1_l;
-                z1_l = b1 * in_l - a1 * out_l + z2_l;
-                z2_l = b2 * in_l - a2 * out_l;
-                frame[0] = out_l;
-
-                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
-                let out_r = b0 * in_r + z1_r;
-                z1_r = b1 * in_r - a1 * out_r + z2_r;
-                z2_r = b2 * in_r - a2 * out_r;
-                frame[1] = out_r;
+            let n_frames = stereo.len() / 2;
+            #[cfg(target_arch = "x86_64")]
+            if n_frames >= 8
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                unsafe {
+                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                }
+                return;
             }
-            self.z1_l = z1_l;
-            self.z2_l = z2_l;
-            self.z1_r = z1_r;
-            self.z2_r = z2_r;
+            self.process_steady_scalar(stereo);
             return;
         }
 
@@ -643,6 +745,72 @@ impl StereoBiquad {
             self.z2_r = 0.0;
         }
     }
+    #[inline]
+    fn process_steady_scalar(&mut self, stereo: &mut [f32]) {
+        const ANTI_DENORMAL: f32 = 1.0e-25;
+        let b0 = self.b0;
+        let b1 = self.b1;
+        let b2 = self.b2;
+        let a1 = self.a1;
+        let a2 = self.a2;
+        let mut z1_l = self.z1_l;
+        let mut z2_l = self.z2_l;
+        let mut z1_r = self.z1_r;
+        let mut z2_r = self.z2_r;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+            let out_l = b0 * in_l + z1_l;
+            z1_l = b1 * in_l - a1 * out_l + z2_l;
+            z2_l = b2 * in_l - a2 * out_l;
+            frame[0] = out_l;
+
+            let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+            let out_r = b0 * in_r + z1_r;
+            z1_r = b1 * in_r - a1 * out_r + z2_r;
+            z2_r = b2 * in_r - a2 * out_r;
+            frame[1] = out_r;
+        }
+        self.z1_l = z1_l;
+        self.z2_l = z2_l;
+        self.z1_r = z1_r;
+        self.z2_r = z2_r;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_steady_avx2_fma(&mut self, stereo: &mut [f32]) {
+        unsafe {
+            use core::arch::x86_64::*;
+            const ANTI_DENORMAL: f32 = 1.0e-25;
+            sanitize_audio_slice_avx2(stereo, ANTI_DENORMAL);
+
+            let v_b0 = _mm_set1_ps(self.b0);
+            let v_b1 = _mm_set1_ps(self.b1);
+            let v_b2 = _mm_set1_ps(self.b2);
+            let v_na1 = _mm_set1_ps(-self.a1);
+            let v_na2 = _mm_set1_ps(-self.a2);
+            let mut v_z1 = _mm_set_ps(0.0, 0.0, self.z1_r, self.z1_l);
+            let mut v_z2 = _mm_set_ps(0.0, 0.0, self.z2_r, self.z2_l);
+
+            let n_frames = stereo.len() / 2;
+            let ptr = stereo.as_mut_ptr();
+            for k in 0..n_frames {
+                let fp = ptr.add(k * 2);
+                let x = _mm_castpd_ps(_mm_load_sd(fp as *const f64));
+                let y = _mm_fmadd_ps(v_b0, x, v_z1);
+                let t1 = _mm_fmadd_ps(v_b1, x, v_z2);
+                let t2 = _mm_mul_ps(v_b2, x);
+                v_z1 = _mm_fmadd_ps(v_na1, y, t1);
+                v_z2 = _mm_fmadd_ps(v_na2, y, t2);
+                _mm_store_sd(fp as *mut f64, _mm_castps_pd(y));
+            }
+
+            self.z1_l = _mm_cvtss_f32(v_z1);
+            self.z1_r = _mm_cvtss_f32(_mm_movehdup_ps(v_z1));
+            self.z2_l = _mm_cvtss_f32(v_z2);
+            self.z2_r = _mm_cvtss_f32(_mm_movehdup_ps(v_z2));
+        }
+    }
 }
 
 /// 5. 3-Band Studio Parametric Equalizer (Bass 90Hz, Vocal Presence 2.5kHz, Treble Air 10kHz)
@@ -708,7 +876,128 @@ impl StudioEqualizer {
             && !self.treble.target_flat
             && self.treble.wet_mix >= 1.0
         {
+            let n_frames = stereo.len() / 2;
+            #[cfg(target_arch = "x86_64")]
+            if n_frames >= 4
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
+                unsafe {
+                    self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+                }
+                return;
+            }
+            self.process_3band_scalar(stereo);
+            return;
+        }
+        if self.bass.is_active() {
+            self.bass.process_stereo_in_place(stereo);
+        }
+        if self.presence.is_active() {
+            self.presence.process_stereo_in_place(stereo);
+        }
+        if self.treble.is_active() {
+            self.treble.process_stereo_in_place(stereo);
+        }
+    }
+    #[inline]
+    fn process_3band_scalar(&mut self, stereo: &mut [f32]) {
+        const ANTI_DENORMAL: f32 = 1.0e-25;
+        let (bb0, bb1, bb2, ba1, ba2) = (
+            self.bass.b0,
+            self.bass.b1,
+            self.bass.b2,
+            self.bass.a1,
+            self.bass.a2,
+        );
+        let (pb0, pb1, pb2, pa1, pa2) = (
+            self.presence.b0,
+            self.presence.b1,
+            self.presence.b2,
+            self.presence.a1,
+            self.presence.a2,
+        );
+        let (tb0, tb1, tb2, ta1, ta2) = (
+            self.treble.b0,
+            self.treble.b1,
+            self.treble.b2,
+            self.treble.a1,
+            self.treble.a2,
+        );
+        let (mut bz1_l, mut bz2_l, mut bz1_r, mut bz2_r) = (
+            self.bass.z1_l,
+            self.bass.z2_l,
+            self.bass.z1_r,
+            self.bass.z2_r,
+        );
+        let (mut pz1_l, mut pz2_l, mut pz1_r, mut pz2_r) = (
+            self.presence.z1_l,
+            self.presence.z2_l,
+            self.presence.z1_r,
+            self.presence.z2_r,
+        );
+        let (mut tz1_l, mut tz2_l, mut tz1_r, mut tz2_r) = (
+            self.treble.z1_l,
+            self.treble.z2_l,
+            self.treble.z1_r,
+            self.treble.z2_r,
+        );
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+            let b_l = bb0 * in_l + bz1_l;
+            bz1_l = bb1 * in_l - ba1 * b_l + bz2_l;
+            bz2_l = bb2 * in_l - ba2 * b_l;
+            let p_l = pb0 * b_l + pz1_l;
+            pz1_l = pb1 * b_l - pa1 * p_l + pz2_l;
+            pz2_l = pb2 * b_l - pa2 * p_l;
+            let t_l = tb0 * p_l + tz1_l;
+            tz1_l = tb1 * p_l - ta1 * t_l + tz2_l;
+            tz2_l = tb2 * p_l - ta2 * t_l;
+            frame[0] = t_l;
+
+            let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+            let b_r = bb0 * in_r + bz1_r;
+            bz1_r = bb1 * in_r - ba1 * b_r + bz2_r;
+            bz2_r = bb2 * in_r - ba2 * b_r;
+            let p_r = pb0 * b_r + pz1_r;
+            pz1_r = pb1 * b_r - pa1 * p_r + pz2_r;
+            pz2_r = pb2 * b_r - pa2 * p_r;
+            let t_r = tb0 * p_r + tz1_r;
+            tz1_r = tb1 * p_r - ta1 * t_r + tz2_r;
+            tz2_r = tb2 * p_r - ta2 * t_r;
+            frame[1] = t_r;
+        }
+        self.bass.z1_l = bz1_l;
+        self.bass.z2_l = bz2_l;
+        self.bass.z1_r = bz1_r;
+        self.bass.z2_r = bz2_r;
+        self.presence.z1_l = pz1_l;
+        self.presence.z2_l = pz2_l;
+        self.presence.z1_r = pz1_r;
+        self.presence.z2_r = pz2_r;
+        self.treble.z1_l = tz1_l;
+        self.treble.z2_l = tz2_l;
+        self.treble.z1_r = tz1_r;
+        self.treble.z2_r = tz2_r;
+    }
+
+    /// 6-lane software-pipelined AVX2+FMA 3-band stereo biquad cascade.
+    ///
+    /// Packs `[Bass_L, Bass_R, Pres_L, Pres_R, Treb_L, Treb_R, 0, 0]` into a single
+    /// `__m256` so all 3 bands x 2 channels advance in 5 vector FMA/mul instructions
+    /// per stereo frame with 1x recurrence depth instead of 3x cascaded serial latency.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_3band_pipelined_avx2_fma(&mut self, stereo: &mut [f32]) {
+        unsafe {
+            use core::arch::x86_64::*;
             const ANTI_DENORMAL: f32 = 1.0e-25;
+            let n_frames = stereo.len() / 2;
+            debug_assert!(n_frames >= 4);
+
+            sanitize_audio_slice_avx2(stereo, ANTI_DENORMAL);
+
             let (bb0, bb1, bb2, ba1, ba2) = (
                 self.bass.b0,
                 self.bass.b1,
@@ -730,6 +1019,7 @@ impl StudioEqualizer {
                 self.treble.a1,
                 self.treble.a2,
             );
+
             let (mut bz1_l, mut bz2_l, mut bz1_r, mut bz2_r) = (
                 self.bass.z1_l,
                 self.bass.z2_l,
@@ -742,59 +1032,140 @@ impl StudioEqualizer {
                 self.presence.z1_r,
                 self.presence.z2_r,
             );
-            let (mut tz1_l, mut tz2_l, mut tz1_r, mut tz2_r) = (
-                self.treble.z1_l,
-                self.treble.z2_l,
-                self.treble.z1_r,
-                self.treble.z2_r,
-            );
-            for frame in stereo.as_chunks_mut::<2>().0 {
-                let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
-                let b_l = bb0 * in_l + bz1_l;
-                bz1_l = bb1 * in_l - ba1 * b_l + bz2_l;
-                bz2_l = bb2 * in_l - ba2 * b_l;
-                let p_l = pb0 * b_l + pz1_l;
-                pz1_l = pb1 * b_l - pa1 * p_l + pz2_l;
-                pz2_l = pb2 * b_l - pa2 * p_l;
-                let t_l = tb0 * p_l + tz1_l;
-                tz1_l = tb1 * p_l - ta1 * t_l + tz2_l;
-                tz2_l = tb2 * p_l - ta2 * t_l;
-                frame[0] = t_l;
 
-                let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
-                let b_r = bb0 * in_r + bz1_r;
-                bz1_r = bb1 * in_r - ba1 * b_r + bz2_r;
-                bz2_r = bb2 * in_r - ba2 * b_r;
-                let p_r = pb0 * b_r + pz1_r;
-                pz1_r = pb1 * b_r - pa1 * p_r + pz2_r;
-                pz2_r = pb2 * b_r - pa2 * p_r;
-                let t_r = tb0 * p_r + tz1_r;
-                tz1_r = tb1 * p_r - ta1 * t_r + tz2_r;
-                tz2_r = tb2 * p_r - ta2 * t_r;
-                frame[1] = t_r;
+            let ptr = stereo.as_mut_ptr();
+
+            // Prologue frame 0: Bass(in[0]) -> b0
+            let in0_l = *ptr;
+            let in0_r = *ptr.add(1);
+            let b0_l = bb0 * in0_l + bz1_l;
+            bz1_l = bb1 * in0_l - ba1 * b0_l + bz2_l;
+            bz2_l = bb2 * in0_l - ba2 * b0_l;
+            let b0_r = bb0 * in0_r + bz1_r;
+            bz1_r = bb1 * in0_r - ba1 * b0_r + bz2_r;
+            bz2_r = bb2 * in0_r - ba2 * b0_r;
+
+            // Prologue frame 1: Bass(in[1]) -> b1, Presence(b0) -> p0
+            let in1_l = *ptr.add(2);
+            let in1_r = *ptr.add(3);
+            let b1_l = bb0 * in1_l + bz1_l;
+            bz1_l = bb1 * in1_l - ba1 * b1_l + bz2_l;
+            bz2_l = bb2 * in1_l - ba2 * b1_l;
+            let b1_r = bb0 * in1_r + bz1_r;
+            bz1_r = bb1 * in1_r - ba1 * b1_r + bz2_r;
+            bz2_r = bb2 * in1_r - ba2 * b1_r;
+
+            let p0_l = pb0 * b0_l + pz1_l;
+            pz1_l = pb1 * b0_l - pa1 * p0_l + pz2_l;
+            pz2_l = pb2 * b0_l - pa2 * p0_l;
+            let p0_r = pb0 * b0_r + pz1_r;
+            pz1_r = pb1 * b0_r - pa1 * p0_r + pz2_r;
+            pz2_r = pb2 * b0_r - pa2 * p0_r;
+
+            // Load 6-lane coefficient and state vectors
+            let v_b0 = _mm256_setr_ps(bb0, bb0, pb0, pb0, tb0, tb0, 0.0, 0.0);
+            let v_b1 = _mm256_setr_ps(bb1, bb1, pb1, pb1, tb1, tb1, 0.0, 0.0);
+            let v_b2 = _mm256_setr_ps(bb2, bb2, pb2, pb2, tb2, tb2, 0.0, 0.0);
+            let v_na1 = _mm256_setr_ps(-ba1, -ba1, -pa1, -pa1, -ta1, -ta1, 0.0, 0.0);
+            let v_na2 = _mm256_setr_ps(-ba2, -ba2, -pa2, -pa2, -ta2, -ta2, 0.0, 0.0);
+
+            let mut v_z1 = _mm256_setr_ps(
+                bz1_l,
+                bz1_r,
+                pz1_l,
+                pz1_r,
+                self.treble.z1_l,
+                self.treble.z1_r,
+                0.0,
+                0.0,
+            );
+            let mut v_z2 = _mm256_setr_ps(
+                bz2_l,
+                bz2_r,
+                pz2_l,
+                pz2_r,
+                self.treble.z2_l,
+                self.treble.z2_r,
+                0.0,
+                0.0,
+            );
+
+            // Seed previous stage outputs `[b1_l, b1_r, p0_l, p0_r]` in the low 128-bit lane
+            let mut prev_bp = _mm_setr_ps(b1_l, b1_r, p0_l, p0_r);
+
+            // Steady-state pipelined loop: k = 2..n_frames
+            // Produces b[k], p[k-1], t[k-2] in parallel; writes t[k-2] to frame[k-2].
+            for k in 2..n_frames {
+                let in_k = _mm_castpd_ps(_mm_load_sd(ptr.add(k * 2) as *const f64));
+                let x_lo = _mm_movelh_ps(in_k, prev_bp);
+                let x_hi = _mm_movehl_ps(prev_bp, prev_bp);
+                let x = _mm256_insertf128_ps(_mm256_castps128_ps256(x_lo), x_hi, 1);
+
+                let y = _mm256_fmadd_ps(v_b0, x, v_z1);
+                let t1 = _mm256_fmadd_ps(v_b1, x, v_z2);
+                let t2 = _mm256_mul_ps(v_b2, x);
+                v_z1 = _mm256_fmadd_ps(v_na1, y, t1);
+                v_z2 = _mm256_fmadd_ps(v_na2, y, t2);
+
+                prev_bp = _mm256_castps256_ps128(y);
+                let y_hi = _mm256_extractf128_ps(y, 1);
+                _mm_store_sd(ptr.add((k - 2) * 2) as *mut f64, _mm_castps_pd(y_hi));
             }
-            self.bass.z1_l = bz1_l;
-            self.bass.z2_l = bz2_l;
-            self.bass.z1_r = bz1_r;
-            self.bass.z2_r = bz2_r;
+
+            // Unpack state vectors and finish the final 2 pipeline stages
+            let mut z1_arr = [0.0f32; 8];
+            let mut z2_arr = [0.0f32; 8];
+            let mut bp_arr = [0.0f32; 4];
+            _mm256_storeu_ps(z1_arr.as_mut_ptr(), v_z1);
+            _mm256_storeu_ps(z2_arr.as_mut_ptr(), v_z2);
+            _mm_storeu_ps(bp_arr.as_mut_ptr(), prev_bp);
+
+            let (b_last_l, b_last_r, p_prev_l, p_prev_r) =
+                (bp_arr[0], bp_arr[1], bp_arr[2], bp_arr[3]);
+            let (mut pz1_l, mut pz1_r, mut pz2_l, mut pz2_r) =
+                (z1_arr[2], z1_arr[3], z2_arr[2], z2_arr[3]);
+            let (mut tz1_l, mut tz1_r, mut tz2_l, mut tz2_r) =
+                (z1_arr[4], z1_arr[5], z2_arr[4], z2_arr[5]);
+
+            // Epilogue step 1: Presence(b[n-1]) -> p[n-1], Treble(p[n-2]) -> t[n-2]
+            let p_last_l = pb0 * b_last_l + pz1_l;
+            pz1_l = pb1 * b_last_l - pa1 * p_last_l + pz2_l;
+            pz2_l = pb2 * b_last_l - pa2 * p_last_l;
+            let p_last_r = pb0 * b_last_r + pz1_r;
+            pz1_r = pb1 * b_last_r - pa1 * p_last_r + pz2_r;
+            pz2_r = pb2 * b_last_r - pa2 * p_last_r;
+
+            let t_prev_l = tb0 * p_prev_l + tz1_l;
+            tz1_l = tb1 * p_prev_l - ta1 * t_prev_l + tz2_l;
+            tz2_l = tb2 * p_prev_l - ta2 * t_prev_l;
+            let t_prev_r = tb0 * p_prev_r + tz1_r;
+            tz1_r = tb1 * p_prev_r - ta1 * t_prev_r + tz2_r;
+            tz2_r = tb2 * p_prev_r - ta2 * t_prev_r;
+            *ptr.add((n_frames - 2) * 2) = t_prev_l;
+            *ptr.add((n_frames - 2) * 2 + 1) = t_prev_r;
+
+            // Epilogue step 2: Treble(p[n-1]) -> t[n-1]
+            let t_last_l = tb0 * p_last_l + tz1_l;
+            tz1_l = tb1 * p_last_l - ta1 * t_last_l + tz2_l;
+            tz2_l = tb2 * p_last_l - ta2 * t_last_l;
+            let t_last_r = tb0 * p_last_r + tz1_r;
+            tz1_r = tb1 * p_last_r - ta1 * t_last_r + tz2_r;
+            tz2_r = tb2 * p_last_r - ta2 * t_last_r;
+            *ptr.add((n_frames - 1) * 2) = t_last_l;
+            *ptr.add((n_frames - 1) * 2 + 1) = t_last_r;
+
+            self.bass.z1_l = z1_arr[0];
+            self.bass.z1_r = z1_arr[1];
+            self.bass.z2_l = z2_arr[0];
+            self.bass.z2_r = z2_arr[1];
             self.presence.z1_l = pz1_l;
-            self.presence.z2_l = pz2_l;
             self.presence.z1_r = pz1_r;
+            self.presence.z2_l = pz2_l;
             self.presence.z2_r = pz2_r;
             self.treble.z1_l = tz1_l;
-            self.treble.z2_l = tz2_l;
             self.treble.z1_r = tz1_r;
+            self.treble.z2_l = tz2_l;
             self.treble.z2_r = tz2_r;
-            return;
-        }
-        if self.bass.is_active() {
-            self.bass.process_stereo_in_place(stereo);
-        }
-        if self.presence.is_active() {
-            self.presence.process_stereo_in_place(stereo);
-        }
-        if self.treble.is_active() {
-            self.treble.process_stereo_in_place(stereo);
         }
     }
 }
@@ -833,21 +1204,25 @@ const NIGHT_LOUD_GAIN: f32 = 1.35;
 /// negative output slope near 0.25 and was corrected to 1.35.
 #[inline(always)]
 fn night_mode_target_gain(level: f32) -> f32 {
+    const INV_GATE_SPAN: f32 = 1.0 / (NIGHT_NOISE_FLOOR - NIGHT_GATE_START);
+    const INV_WHISPER_SPAN: f32 = 1.0 / (NIGHT_WHISPER_ZONE - NIGHT_NOISE_FLOOR);
+    const INV_LOUD_SPAN: f32 = 1.0 / (NIGHT_LOUD_THRESH - NIGHT_WHISPER_ZONE);
+    const LOUD_BASE: f32 = NIGHT_LOUD_THRESH * (NIGHT_LOUD_GAIN - 0.25);
+
     if level <= NIGHT_GATE_START {
         1.0
     } else if level < NIGHT_NOISE_FLOOR {
-        let t = (level - NIGHT_GATE_START) / (NIGHT_NOISE_FLOOR - NIGHT_GATE_START);
+        let t = (level - NIGHT_GATE_START) * INV_GATE_SPAN;
         let smooth = t * t * (3.0 - 2.0 * t);
         1.0 + (NIGHT_MAX_BOOST - 1.0) * smooth
     } else if level < NIGHT_WHISPER_ZONE {
-        let t = (level - NIGHT_NOISE_FLOOR) / (NIGHT_WHISPER_ZONE - NIGHT_NOISE_FLOOR);
+        let t = (level - NIGHT_NOISE_FLOOR) * INV_WHISPER_SPAN;
         NIGHT_MAX_BOOST - (NIGHT_MAX_BOOST - NIGHT_WHISPER_GAIN) * t
     } else if level <= NIGHT_LOUD_THRESH {
-        let t = (level - NIGHT_WHISPER_ZONE) / (NIGHT_LOUD_THRESH - NIGHT_WHISPER_ZONE);
+        let t = (level - NIGHT_WHISPER_ZONE) * INV_LOUD_SPAN;
         NIGHT_WHISPER_GAIN - (NIGHT_WHISPER_GAIN - NIGHT_LOUD_GAIN) * t
     } else {
-        let target = NIGHT_LOUD_THRESH * NIGHT_LOUD_GAIN + (level - NIGHT_LOUD_THRESH) * 0.25;
-        target / level
+        LOUD_BASE / level + 0.25
     }
 }
 
@@ -899,43 +1274,63 @@ impl NightModeCompressor {
 
     #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
+        let n_frames = stereo.len() / 2;
+        #[cfg(target_arch = "x86_64")]
+        if n_frames >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2 detection.
+            unsafe {
+                sanitize_audio_slice_avx2(&mut stereo[..n_frames * 2], 0.0);
+            }
+            let mut env = self.env;
+            let mut gain_env = self.gain_env;
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let l = frame[0];
+                let r = frame[1];
+                let peak = l.abs().max(r.abs()) + 1.0e-25;
+
+                let env_coeff = if peak > env { 0.014 } else { 0.00028 };
+                env += env_coeff * (peak - env);
+
+                let level = env.max(peak);
+                let target_gain = night_mode_target_gain(level);
+
+                let coeff = if target_gain < gain_env { 0.5 } else { 0.0018 };
+                gain_env += coeff * (target_gain - gain_env);
+                if peak * gain_env > 0.82 {
+                    gain_env = 0.82 / peak;
+                }
+
+                frame[0] = (l * gain_env).clamp(-0.84, 0.84);
+                frame[1] = (r * gain_env).clamp(-0.84, 0.84);
+            }
+            self.env = env;
+            self.gain_env = gain_env;
+            return;
+        }
+        let mut env = self.env;
+        let mut gain_env = self.gain_env;
         for frame in stereo.as_chunks_mut::<2>().0 {
             let l = sanitize_audio_sample(frame[0]);
             let r = sanitize_audio_sample(frame[1]);
             let peak = l.abs().max(r.abs()) + 1.0e-25;
 
-            // 1.5 ms attack, ~74 ms release: preserves <2% 100 Hz bass THD
-            // while recovering faster so whispers after loud hits stay audible.
-            if peak > self.env {
-                self.env += 0.014 * (peak - self.env);
-            } else {
-                self.env += 0.00028 * (peak - self.env);
-            }
+            let env_coeff = if peak > env { 0.014 } else { 0.00028 };
+            env += env_coeff * (peak - env);
 
-            // Feed-forward peak: a transient on top of a quiet envelope must
-            // be compressed immediately instead of receiving whisper boost
-            // on its leading edge.
-            let level = self.env.max(peak);
+            let level = env.max(peak);
             let target_gain = night_mode_target_gain(level);
 
-            // Reach 75% of a downward target in two samples, but recover
-            // slowly enough not to pump. This also smooths the residual
-            // envelope ripple that used to distort bass.
-            let coeff = if target_gain < self.gain_env {
-                0.5
-            } else {
-                0.0018
-            };
-            self.gain_env += coeff * (target_gain - self.gain_env);
-            // Prevent a whisper-boosted gain_env (up to 3.5x) from hard-clipping
-            // a sudden loud onset against the +/-0.84 ceiling on sample 0.
-            if peak * self.gain_env > 0.82 {
-                self.gain_env = 0.82 / peak;
+            let coeff = if target_gain < gain_env { 0.5 } else { 0.0018 };
+            gain_env += coeff * (target_gain - gain_env);
+            if peak * gain_env > 0.82 {
+                gain_env = 0.82 / peak;
             }
 
-            frame[0] = (l * self.gain_env).clamp(-0.84, 0.84);
-            frame[1] = (r * self.gain_env).clamp(-0.84, 0.84);
+            frame[0] = (l * gain_env).clamp(-0.84, 0.84);
+            frame[1] = (r * gain_env).clamp(-0.84, 0.84);
         }
+        self.env = env;
+        self.gain_env = gain_env;
     }
 }
 
@@ -1139,68 +1534,57 @@ impl NoiseShapedQuantizer {
     }
 
     #[inline]
-    pub fn quantize_stereo_subframe(
+    fn quantize_stereo_subframe_scalar(
         &mut self,
         src_f32: &[f32; 240],
         dst_i16: &mut [i16; 240],
     ) -> i16 {
+        let mut err_l = self.err_l;
+        let mut err_r = self.err_r;
+        let mut prev_diff_abs = self.prev_diff_abs;
+        let mut rng = self.rng;
         let mut max_abs: i16 = 0;
-        for i in 0..120 {
-            // One non-finite sample would otherwise poison the 0.85 error
-            // integrator and silence that channel for the rest of the
-            // stream (or pin it to full scale for +Inf).
-            let in_l = if src_f32[i * 2].is_finite() {
-                src_f32[i * 2].clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let in_r = if src_f32[i * 2 + 1].is_finite() {
-                src_f32[i * 2 + 1].clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+        const INV_65535: f32 = 1.0 / 65535.0;
 
-            // Exact digital silence must stay exactly zero: dither here would
-            // allocate bits in the lossless encoder and keep DTX from reaching
-            // a genuinely silent stream.
+        for i in 0..120 {
+            let s0 = src_f32[i * 2];
+            let s1 = src_f32[i * 2 + 1];
+            let in_l = if s0.is_finite() { s0.clamp(-1.0, 1.0) } else { 0.0 };
+            let in_r = if s1.is_finite() { s1.clamp(-1.0, 1.0) } else { 0.0 };
+
             if in_l.abs() < 1.0e-7 && in_r.abs() < 1.0e-7 {
-                self.err_l = 0.0;
-                self.err_r = 0.0;
-                self.prev_diff_abs = 0.0;
+                err_l = 0.0;
+                err_r = 0.0;
+                prev_diff_abs = 0.0;
                 dst_i16[i * 2] = 0;
                 dst_i16[i * 2 + 1] = 0;
                 continue;
             }
 
-            self.rng ^= self.rng << 13;
-            self.rng ^= self.rng >> 17;
-            self.rng ^= self.rng << 5;
-            let r1 = ((self.rng & 0xFFFF) as f32 / 65535.0) - 0.5;
-            let r2 = (((self.rng >> 16) & 0xFFFF) as f32 / 65535.0) - 0.5;
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let r1 = ((rng & 0xFFFF) as f32 * INV_65535) - 0.5;
+            let r2 = (((rng >> 16) & 0xFFFF) as f32 * INV_65535) - 0.5;
             let dither_l = r1 + r2;
-            // Require sustained centered correlation (`|L-R| < 1e-5` across
-            // consecutive samples) before converging `err_r = err_l`, so a
-            // single-sample stereo waveform crossing never clobbers `err_r`.
             let diff_abs = (in_l - in_r).abs();
-            let sustained_mono = diff_abs < 1.0e-5 && self.prev_diff_abs < 1.0e-5;
-            self.prev_diff_abs = diff_abs;
+            let sustained_mono = diff_abs < 1.0e-5 && prev_diff_abs < 1.0e-5;
+            prev_diff_abs = diff_abs;
             let dither_r = if sustained_mono {
-                self.err_r = self.err_l;
+                err_r = err_l;
                 dither_l
             } else {
                 r1 - r2
             };
 
-            // Left channel with 0.85 high-pass error feedback
-            let shaped_l = in_l * 32766.0 - 0.85 * self.err_l;
+            let shaped_l = in_l * 32766.0 - 0.85 * err_l;
             let q_l = (shaped_l + dither_l).round().clamp(-32767.0, 32767.0);
-            self.err_l = q_l - shaped_l;
+            err_l = q_l - shaped_l;
             let out_l = q_l as i16;
 
-            // Right channel with 0.85 high-pass error feedback
-            let shaped_r = in_r * 32766.0 - 0.85 * self.err_r;
+            let shaped_r = in_r * 32766.0 - 0.85 * err_r;
             let q_r = (shaped_r + dither_r).round().clamp(-32767.0, 32767.0);
-            self.err_r = q_r - shaped_r;
+            err_r = q_r - shaped_r;
             let out_r = q_r as i16;
 
             dst_i16[i * 2] = out_l;
@@ -1209,7 +1593,134 @@ impl NoiseShapedQuantizer {
                 .max(out_l.saturating_abs())
                 .max(out_r.saturating_abs());
         }
+        self.err_l = err_l;
+        self.err_r = err_r;
+        self.prev_diff_abs = prev_diff_abs;
+        self.rng = rng;
         max_abs
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn quantize_stereo_subframe_avx2_fma(
+        &mut self,
+        src_f32: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        unsafe {
+            use core::arch::x86_64::*;
+            const INV_65535: f32 = 1.0 / 65535.0;
+
+            // Bulk-sanitize and clamp src_f32 into a 240-float stack buffer using 8-wide AVX2.
+            let mut clean = [0.0f32; 240];
+            {
+                let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+                let v_inf = _mm256_set1_ps(f32::INFINITY);
+                let v_one = _mm256_set1_ps(1.0);
+                let v_neg_one = _mm256_set1_ps(-1.0);
+                let sp = src_f32.as_ptr();
+                let cp = clean.as_mut_ptr();
+                let mut k = 0usize;
+                while k < 240 {
+                    let x0 = _mm256_loadu_ps(sp.add(k));
+                    let x1 = _mm256_loadu_ps(sp.add(k + 8));
+                    let m0 = _mm256_cmp_ps(_mm256_and_ps(x0, v_abs_mask), v_inf, _CMP_LT_OQ);
+                    let m1 = _mm256_cmp_ps(_mm256_and_ps(x1, v_abs_mask), v_inf, _CMP_LT_OQ);
+                    let c0 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(x0, v_neg_one), v_one), m0);
+                    let c1 = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(x1, v_neg_one), v_one), m1);
+                    _mm256_storeu_ps(cp.add(k), c0);
+                    _mm256_storeu_ps(cp.add(k + 8), c1);
+                    k += 16;
+                }
+            }
+
+            let v_scale = _mm_set1_ps(32766.0);
+            let v_fb = _mm_set1_ps(0.85);
+            let v_min = _mm_set1_ps(-32767.0);
+            let v_max = _mm_set1_ps(32767.0);
+            let v_zero = _mm_setzero_ps();
+
+            let mut v_err = _mm_set_ps(0.0, 0.0, self.err_r, self.err_l);
+            let mut prev_diff_abs = self.prev_diff_abs;
+            let mut rng = self.rng;
+            let mut v_max_abs = _mm_setzero_si128();
+
+            let clean_ptr = clean.as_ptr();
+            let dst_ptr = dst_i16.as_mut_ptr();
+
+            for i in 0..120 {
+                let in_l = *clean_ptr.add(i * 2);
+                let in_r = *clean_ptr.add(i * 2 + 1);
+
+                if in_l.abs() < 1.0e-7 && in_r.abs() < 1.0e-7 {
+                    v_err = v_zero;
+                    prev_diff_abs = 0.0;
+                    *dst_ptr.add(i * 2) = 0;
+                    *dst_ptr.add(i * 2 + 1) = 0;
+                    continue;
+                }
+
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let r1 = ((rng & 0xFFFF) as f32 * INV_65535) - 0.5;
+                let r2 = (((rng >> 16) & 0xFFFF) as f32 * INV_65535) - 0.5;
+                let dither_l = r1 + r2;
+                let diff_abs = (in_l - in_r).abs();
+                let sustained_mono = diff_abs < 1.0e-5 && prev_diff_abs < 1.0e-5;
+                prev_diff_abs = diff_abs;
+                let dither_r = if sustained_mono {
+                    // Broadcast err_l into both lanes
+                    v_err = _mm_moveldup_ps(v_err);
+                    dither_l
+                } else {
+                    r1 - r2
+                };
+
+                let v_in = _mm_castpd_ps(_mm_load_sd(clean_ptr.add(i * 2) as *const f64));
+                let v_dith = _mm_set_ps(0.0, 0.0, dither_r, dither_l);
+                // Shortened recurrence:
+                //   v_scaled = in * 32766.0             (independent of v_err)
+                //   v_base   = v_scaled + v_dith        (independent of v_err)
+                //   v_sum    = v_base - 0.85 * v_err    (1 FMA on critical path!)
+                let v_scaled = _mm_mul_ps(v_in, v_scale);
+                let v_base = _mm_add_ps(v_scaled, v_dith);
+                let v_sum = _mm_fnmadd_ps(v_fb, v_err, v_base);
+                let v_rnd = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v_sum);
+                let v_q = _mm_min_ps(_mm_max_ps(v_rnd, v_min), v_max);
+                // err_next = q - (v_sum - dither) = (q - v_sum) + dither
+                v_err = _mm_add_ps(_mm_sub_ps(v_q, v_sum), v_dith);
+
+                let v_i32 = _mm_cvttps_epi32(v_q);
+                v_max_abs = _mm_max_epi32(v_max_abs, _mm_abs_epi32(v_i32));
+                let packed = _mm_packs_epi32(v_i32, v_i32);
+                core::ptr::write_unaligned(dst_ptr.add(i * 2) as *mut i32, _mm_cvtsi128_si32(packed));
+            }
+
+            self.err_l = _mm_cvtss_f32(v_err);
+            self.err_r = _mm_cvtss_f32(_mm_movehdup_ps(v_err));
+            self.prev_diff_abs = prev_diff_abs;
+            self.rng = rng;
+            let max_l = _mm_cvtsi128_si32(v_max_abs);
+            let max_r = _mm_extract_epi32::<1>(v_max_abs);
+            max_l.max(max_r) as i16
+        }
+    }
+
+    #[inline]
+    pub fn quantize_stereo_subframe(
+        &mut self,
+        src_f32: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Fixed 240-element arrays and gated 1-to-1 by AVX2+FMA detection.
+            return unsafe { self.quantize_stereo_subframe_avx2_fma(src_f32, dst_i16) };
+        }
+        self.quantize_stereo_subframe_scalar(src_f32, dst_i16)
     }
 }
 
@@ -1471,6 +1982,8 @@ unsafe fn mix_canonical_chime_240_avx512(
         let tone_ptr = tone_f16.as_ptr();
         let v_one = _mm512_set1_ps(1.0);
         let v_neg_one = _mm512_set1_ps(-1.0);
+        // AVX-512DQ VRANGEPS imm8 = 0x02: min(|m|, 1.0) preserving sign of m == clamp(m, -1.0, 1.0) in 1 instruction.
+        const CLAMP_UNIT_IMM: i32 = 0x02;
 
         if gain_l == 1.0 && gain_r == 1.0 && !negate {
             macro_rules! mix4 {
@@ -1491,10 +2004,10 @@ unsafe fn mix_canonical_chime_240_avx512(
                     let m1 = _mm512_mask_add_ps(t1, !nf1, o1, t1);
                     let m2 = _mm512_mask_add_ps(t2, !nf2, o2, t2);
                     let m3 = _mm512_mask_add_ps(t3, !nf3, o3, t3);
-                    _mm512_storeu_ps(out_ptr.add($off), _mm512_min_ps(_mm512_max_ps(m0, v_neg_one), v_one));
-                    _mm512_storeu_ps(out_ptr.add($off + 16), _mm512_min_ps(_mm512_max_ps(m1, v_neg_one), v_one));
-                    _mm512_storeu_ps(out_ptr.add($off + 32), _mm512_min_ps(_mm512_max_ps(m2, v_neg_one), v_one));
-                    _mm512_storeu_ps(out_ptr.add($off + 48), _mm512_min_ps(_mm512_max_ps(m3, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($off), _mm512_range_ps::<CLAMP_UNIT_IMM>(m0, v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 16), _mm512_range_ps::<CLAMP_UNIT_IMM>(m1, v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 32), _mm512_range_ps::<CLAMP_UNIT_IMM>(m2, v_one));
+                    _mm512_storeu_ps(out_ptr.add($off + 48), _mm512_range_ps::<CLAMP_UNIT_IMM>(m3, v_one));
                 }};
             }
             mix4!(0);
@@ -1506,7 +2019,7 @@ unsafe fn mix_canonical_chime_240_avx512(
                     let o = _mm512_loadu_ps(out_ptr.add($off));
                     let nf = _mm512_fpclass_ps_mask(o, NON_FINITE_IMM);
                     let m = _mm512_mask_add_ps(t, !nf, o, t);
-                    _mm512_storeu_ps(out_ptr.add($off), _mm512_min_ps(_mm512_max_ps(m, v_neg_one), v_one));
+                    _mm512_storeu_ps(out_ptr.add($off), _mm512_range_ps::<CLAMP_UNIT_IMM>(m, v_one));
                 }};
             }
             mix1!(192);
@@ -1536,7 +2049,8 @@ unsafe fn mix_canonical_chime_240_avx512(
             let o = _mm512_loadu_ps(out_ptr.add(off));
             let nf = _mm512_fpclass_ps_mask(o, NON_FINITE_IMM);
             let m = _mm512_mask_add_ps(t, !nf, o, t);
-            let r = _mm512_mask_min_ps(m, active_mask, _mm512_max_ps(m, v_neg_one), v_one);
+            let _ = v_neg_one;
+            let r = _mm512_mask_range_ps::<CLAMP_UNIT_IMM>(m, active_mask, m, v_one);
             _mm512_storeu_ps(out_ptr.add(off), r);
             off += 16;
         }
@@ -3181,5 +3695,366 @@ mod tests {
                 "dot_product_f32 SIMD/scalar mismatch at shift={shift}: scalar={scalar}, simd={dispatched}"
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_studio_eq_3band_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut eq = StudioEqualizer::new();
+        eq.update_if_changed(45, -20, 35);
+        // Settle wet_mix ramp to 1.0 (steady-state audio path).
+        let mut warmup = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..8 {
+            eq.process(&mut warmup);
+        }
+
+        let mut template = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in template.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.13).sin() * 0.35 + ((i as f32) * 0.47).cos() * 0.15;
+        }
+        let mut buf = template;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                buf.copy_from_slice(&template);
+                eq.process(black_box(&mut buf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&buf);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH C7] StudioEqualizer::process(3-band) median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_stereo_biquad_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut bq = StereoBiquad::passthrough();
+        bq.set_peaking_eq(90.0, 0.707, 4.5);
+        let mut warmup = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..8 {
+            bq.process_stereo_in_place(&mut warmup);
+        }
+
+        let mut template = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in template.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.13).sin() * 0.35 + ((i as f32) * 0.47).cos() * 0.15;
+        }
+        let mut buf = template;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                buf.copy_from_slice(&template);
+                bq.process_stereo_in_place(black_box(&mut buf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&buf);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH C7] StereoBiquad::process_stereo_in_place median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_night_mode_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut nm = NightModeCompressor::new();
+        let mut template = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in template.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.17).sin() * 0.25 + ((i as f32) * 0.31).cos() * 0.10;
+        }
+        let mut buf = template;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                buf.copy_from_slice(&template);
+                nm.process_in_place(black_box(&mut buf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&buf);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH C7] NightModeCompressor::process_in_place median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_bauer_crossfeed_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut cf = BauerCrossfeedFilter::new();
+        let mut template = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in template.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.19).sin() * 0.4 + ((i as f32) * 0.53).cos() * 0.15;
+        }
+        let mut buf = template;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                buf.copy_from_slice(&template);
+                cf.process_in_place(black_box(&mut buf));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&buf);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH C7] BauerCrossfeedFilter::process_in_place median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_noise_shaped_quantizer_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut q = NoiseShapedQuantizer::new();
+        let mut src = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.11).sin() * 0.5 + ((i as f32) * 0.29).cos() * 0.2;
+        }
+        let mut dst = [0i16; crate::SUBFRAME_STEREO_SAMPLES];
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+        let mut samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                black_box(q.quantize_stereo_subframe(black_box(&src), black_box(&mut dst)));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            black_box(&dst);
+            samples.push(ns);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[BENCH C7] NoiseShapedQuantizer::quantize_stereo_subframe median = {:.1} ns/sf",
+            samples[TRIALS / 2]
+        );
+    }
+
+    #[test]
+    fn test_studio_eq_3band_simd_matches_scalar_parity() {
+        let mut eq_simd = StudioEqualizer::new();
+        let mut eq_scalar = StudioEqualizer::new();
+        eq_simd.update_if_changed(55, -30, 40);
+        eq_scalar.update_if_changed(55, -30, 40);
+
+        // Warm up past wet_mix ramp so both enter the settled 3-band fast path.
+        let mut w1 = [0.0f32; 240];
+        let mut w2 = [0.0f32; 240];
+        for _ in 0..8 {
+            eq_simd.process(&mut w1);
+            eq_scalar.process(&mut w2);
+        }
+
+        let mut peak_seen = 1.0f32;
+        for block in 0..6 {
+            let mut buf_simd = [0.0f32; 240];
+            for (i, slot) in buf_simd.iter_mut().enumerate() {
+                let t = (block * 240 + i) as f32;
+                *slot = (t * 0.07).sin() * 0.45 + (t * 0.31).cos() * 0.25;
+            }
+            if block == 3 {
+                // Inject NaN, +/-Inf, and extreme finite glitches
+                buf_simd[0] = f32::NAN;
+                buf_simd[1] = f32::INFINITY;
+                buf_simd[14] = f32::NEG_INFINITY;
+                buf_simd[15] = 1.0e12;
+                buf_simd[238] = -1.0e12;
+                buf_simd[239] = f32::NAN;
+            }
+            let mut buf_scalar = buf_simd;
+
+            eq_simd.process(&mut buf_simd);
+            eq_scalar.process_3band_scalar(&mut buf_scalar);
+
+            let mut max_diff = 0.0f32;
+            for (i, (&a, &b)) in buf_simd.iter().zip(buf_scalar.iter()).enumerate() {
+                assert!(a.is_finite() && b.is_finite(), "non-finite at block={block} i={i}");
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            // Block 0 (1 subframe of normal audio) stays < 1e-5 absolute; blocks 1..2
+            // (360 frames of 90 Hz resonant IIR) stay < 5e-5 (<-86 dB); blocks 3..5
+            // (after a 1e6 clamped glitch where 1 f32 ULP = 0.0625) stay < 5e-5 relative.
+            let max_mag = buf_scalar.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+            peak_seen = peak_seen.max(max_mag);
+            let tol = if block == 0 {
+                1.0e-5
+            } else if block < 3 {
+                5.0e-5
+            } else {
+                5.0e-5 * peak_seen
+            };
+            assert!(
+                max_diff < tol,
+                "StudioEqualizer 3-band SIMD vs scalar mismatch at block={block}: max_diff={max_diff} (tol={tol}, max_mag={max_mag})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_stereo_biquad_simd_matches_scalar_parity() {
+        let mut bq_simd = StereoBiquad::passthrough();
+        let mut bq_scalar = StereoBiquad::passthrough();
+        bq_simd.set_peaking_eq(2500.0, 1.2, 6.0);
+        bq_scalar.set_peaking_eq(2500.0, 1.2, 6.0);
+
+        let mut w1 = [0.0f32; 240];
+        let mut w2 = [0.0f32; 240];
+        for _ in 0..8 {
+            bq_simd.process_stereo_in_place(&mut w1);
+            bq_scalar.process_stereo_in_place(&mut w2);
+        }
+
+        let mut buf_simd = [0.0f32; 240];
+        for (i, slot) in buf_simd.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.19).sin() * 0.4 + ((i as f32) * 0.41).cos() * 0.2;
+        }
+        buf_simd[10] = f32::NAN;
+        buf_simd[11] = f32::NEG_INFINITY;
+        let mut buf_scalar = buf_simd;
+
+        bq_simd.process_stereo_in_place(&mut buf_simd);
+        bq_scalar.process_steady_scalar(&mut buf_scalar);
+
+        for (i, (&a, &b)) in buf_simd.iter().zip(buf_scalar.iter()).enumerate() {
+            assert!(a.is_finite() && b.is_finite(), "non-finite at i={i}");
+            assert!(
+                (a - b).abs() < 1.0e-5,
+                "StereoBiquad SIMD/scalar mismatch at i={i}: simd={a}, scalar={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bauer_crossfeed_simd_matches_scalar_parity() {
+        let mut cf_simd = BauerCrossfeedFilter::new();
+        let mut cf_scalar = BauerCrossfeedFilter::new();
+        cf_simd.wet_mix = 1.0;
+        cf_scalar.wet_mix = 1.0;
+
+        for block in 0..4 {
+            let mut buf_simd = [0.0f32; 240];
+            for (i, slot) in buf_simd.iter_mut().enumerate() {
+                let t = (block * 240 + i) as f32;
+                *slot = if i % 2 == 0 {
+                    (t * 0.11).sin() * 0.5
+                } else {
+                    (t * 0.23).cos() * 0.35
+                };
+            }
+            if block == 2 {
+                buf_simd[4] = f32::NAN;
+                buf_simd[5] = f32::INFINITY;
+            }
+            let mut buf_scalar = buf_simd;
+            cf_simd.process_with_enable(&mut buf_simd, true);
+            cf_scalar.process_steady_scalar(&mut buf_scalar);
+
+            for (i, (&a, &b)) in buf_simd.iter().zip(buf_scalar.iter()).enumerate() {
+                assert!(a.is_finite() && b.is_finite(), "non-finite at block={block} i={i}");
+                assert!(
+                    (a - b).abs() < 1.0e-5,
+                    "BauerCrossfeedFilter SIMD/scalar mismatch at block={block} i={i}: simd={a}, scalar={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_noise_shaped_quantizer_simd_matches_scalar_parity() {
+        let mut q_simd = NoiseShapedQuantizer::new();
+        let mut q_scalar = NoiseShapedQuantizer::new();
+
+        // 1. Dynamic stereo + silence + mono convergence + NaN/Inf
+        let mut src = [0.0f32; 240];
+        for i in 0..40 {
+            src[i * 2] = ((i as f32) * 0.13).sin() * 0.6;
+            src[i * 2 + 1] = ((i as f32) * 0.29).cos() * 0.4;
+        }
+        // Frames 40..50: exact silence
+        // Frames 50..80: centered mono
+        for i in 50..80 {
+            let v = ((i as f32) * 0.17).sin() * 0.5;
+            src[i * 2] = v;
+            src[i * 2 + 1] = v;
+        }
+        // Frames 80..85: non-finite & over-range
+        src[160] = f32::NAN;
+        src[161] = f32::INFINITY;
+        src[162] = f32::NEG_INFINITY;
+        src[163] = 2.5;
+        src[164] = -2.5;
+        for i in 85..120 {
+            src[i * 2] = ((i as f32) * 0.09).sin() * 0.8;
+            src[i * 2 + 1] = ((i as f32) * 0.19).cos() * 0.7;
+        }
+
+        let mut dst_simd = [0i16; 240];
+        let mut dst_scalar = [0i16; 240];
+        let peak_simd = q_simd.quantize_stereo_subframe(&src, &mut dst_simd);
+        let peak_scalar = q_scalar.quantize_stereo_subframe_scalar(&src, &mut dst_scalar);
+
+        // Silence frames must be exact zero on both paths
+        for i in 40..50 {
+            assert_eq!(dst_simd[i * 2], 0);
+            assert_eq!(dst_simd[i * 2 + 1], 0);
+        }
+        // Output samples match within <= 1 LSB (round-to-nearest-even vs ties-away-from-zero)
+        for i in 0..240 {
+            let diff = (dst_simd[i] as i32 - dst_scalar[i] as i32).abs();
+            assert!(
+                diff <= 1,
+                "NoiseShapedQuantizer SIMD/scalar mismatch at i={i}: simd={}, scalar={}",
+                dst_simd[i],
+                dst_scalar[i]
+            );
+        }
+        assert!((peak_simd as i32 - peak_scalar as i32).abs() <= 1);
     }
 }
