@@ -5966,6 +5966,37 @@ impl ZeroJitterSequencer {
         }
     }
 
+    /// Apply a C1 cubic-Hermite position+slope error-decay splice over `frames`
+    /// stereo frames at the start of `out`, matching both the slope-predicted
+    /// onset `pred0 = 2*last - prev` and incoming slope `m_prev = last - prev`
+    /// while leaving samples at `>= frames` untouched.
+    #[inline]
+    fn apply_c1_hermite_splice(out: &mut [f32], prev: [f32; 2], last: [f32; 2], frames: usize) {
+        let n = frames.min(out.len() / 2);
+        if n < 2 {
+            return;
+        }
+        let m_prev_l = last[0] - prev[0];
+        let m_prev_r = last[1] - prev[1];
+        let pred0_l = (last[0] + m_prev_l).clamp(-1.0, 1.0);
+        let pred0_r = (last[1] + m_prev_r).clamp(-1.0, 1.0);
+        let e0_l = pred0_l - out[0];
+        let e0_r = pred0_r - out[1];
+        let de_l = m_prev_l - (out[2] - out[0]);
+        let de_r = m_prev_r - (out[3] - out[1]);
+        let len_f = (n - 1) as f32;
+        let inv_len = 1.0 / len_f;
+        for i in 0..n {
+            let t = (i as f32) * inv_len;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10_l = (t3 - 2.0 * t2 + t) * len_f;
+            out[i * 2] = (out[i * 2] + e0_l * h00 + de_l * h10_l).clamp(-1.0, 1.0);
+            out[i * 2 + 1] = (out[i * 2 + 1] + e0_r * h00 + de_r * h10_l).clamp(-1.0, 1.0);
+        }
+    }
+
     /// Smoothly integrate a frame decoded outside `ZeroJitterSequencer`
     /// (decode-at-pop Opus / CELT PLC), keeping history and crossfades coherent.
     #[inline]
@@ -5989,19 +6020,19 @@ impl ZeroJitterSequencer {
         }
         if is_plc {
             // Mirror WSOLA's 40..60 ms fade-to-silence window on sustained
-            // external CELT PLC runs so extended outages decay cleanly instead
-            // of looping residual buzz, and declick the first recovery frame.
+            // external CELT PLC runs using a C1 raised-cosine envelope so
+            // extended outages decay smoothly without linear-ramp corners.
             self.consecutive_external_plc_count =
                 self.consecutive_external_plc_count.saturating_add(1);
             let cnt = self.consecutive_external_plc_count;
             if cnt > 24 {
                 out.fill(0.0);
             } else if cnt > 16 {
-                let prev_gain = 1.0 - ((cnt - 17) as f32) / 8.0;
-                let next_gain = 1.0 - ((cnt - 16) as f32) / 8.0;
-                let denom = (SUBFRAME_FRAMES - 1).max(1) as f32;
+                let total_steps = (8 * SUBFRAME_FRAMES - 1) as f32;
+                let base_idx = ((cnt - 17) as usize) * SUBFRAME_FRAMES;
                 for i in 0..SUBFRAME_FRAMES {
-                    let g = prev_gain + (next_gain - prev_gain) * ((i as f32) / denom);
+                    let u = ((base_idx + i) as f32) / total_steps;
+                    let g = 0.5 * (1.0 + (u * std::f32::consts::PI).cos());
                     out[i * 2] *= g;
                     out[i * 2 + 1] *= g;
                 }
@@ -6009,10 +6040,31 @@ impl ZeroJitterSequencer {
         } else if self.consecutive_external_plc_count > 0 {
             if self.consecutive_external_plc_count > 16 {
                 self.pending_declick = true;
+            } else if !self.pending_fade_in && !self.pending_declick {
+                // Short CELT PLC recovery (1..=16): leave continuous MDCT
+                // overlap untouched, but smoothly splice divergent boundaries.
+                let last = self.last_played;
+                let prev = [
+                    self.history_slice()[(HISTORY_FRAMES - 2) * 2],
+                    self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
+                ];
+                let m_prev_l = last[0] - prev[0];
+                let m_prev_r = last[1] - prev[1];
+                let pred0_l = (last[0] + m_prev_l).clamp(-1.0, 1.0);
+                let pred0_r = (last[1] + m_prev_r).clamp(-1.0, 1.0);
+                let jump = (pred0_l - out[0]).abs().max((pred0_r - out[1]).abs());
+                let slope_jump = (m_prev_l - (out[2] - out[0]))
+                    .abs()
+                    .max((m_prev_r - (out[3] - out[1])).abs());
+                if jump > 0.25 {
+                    self.pending_declick = true;
+                } else if jump > 0.035 || slope_jump > 0.08 {
+                    Self::apply_c1_hermite_splice(out, prev, last, 16);
+                }
             }
             self.consecutive_external_plc_count = 0;
         }
-        if !is_plc {
+        if !is_plc || self.pending_declick || self.pending_fade_in {
             self.apply_boundary_ramps(out);
         }
         self.last_pop_was_fec = false;
@@ -6635,22 +6687,15 @@ impl ZeroJitterSequencer {
                     } else if (cur_status == STATUS_HEALED_BY_FEC || self.last_pop_was_fec)
                         && self.consecutive_external_plc_count <= 16
                     {
-                        // Splice primary <-> FEC and FEC <-> FEC boundaries by fading
-                        // the slope-predicted boundary error to zero over 0.17 ms,
-                        // preserving the incoming waveform's slope without DC flat-spots.
-                        let [last_l, last_r] = self.last_played;
-                        let prev_l = self.history_slice()[(HISTORY_FRAMES - 2) * 2];
-                        let prev_r = self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1];
-                        let pred0_l = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
-                        let pred0_r = (last_r + (last_r - prev_r)).clamp(-1.0, 1.0);
-                        let err_l = pred0_l - out[0];
-                        let err_r = pred0_r - out[1];
-                        for i in 0..FEC_DECLICK_FRAMES {
-                            let alpha = (i as f32) / ((FEC_DECLICK_FRAMES - 1) as f32);
-                            let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
-                            out[i * 2] = (out[i * 2] + err_l * w).clamp(-1.0, 1.0);
-                            out[i * 2 + 1] = (out[i * 2 + 1] + err_r * w).clamp(-1.0, 1.0);
-                        }
+                        // C1 cubic-Hermite position+slope splice across primary <-> FEC
+                        // and FEC <-> FEC boundaries over 0.17 ms, suppressing both the
+                        // i=0 step and the ADPCM init_l/r i=1 slope overshoot kink.
+                        let last = self.last_played;
+                        let prev = [
+                            self.history_slice()[(HISTORY_FRAMES - 2) * 2],
+                            self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
+                        ];
+                        Self::apply_c1_hermite_splice(out, prev, last, FEC_DECLICK_FRAMES);
                         self.pending_declick = false;
                     }
 
@@ -8688,5 +8733,64 @@ mod tests {
                 expected_pred
             );
         }
+    }
+
+    #[test]
+    fn c10_q1_finalize_external_plc_runs_declick_when_armed() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut prime = [0.6f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut prime, false);
+        seq.arm_declick();
+        let mut plc = [-0.6f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut plc, true);
+        assert!(
+            (plc[0] - 0.6).abs() < 0.05,
+            "Q1: armed declick was skipped on is_plc=true (plc[0]={})",
+            plc[0]
+        );
+        assert!((plc[SUBFRAME_STEREO_SAMPLES - 2] + 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn c10_q2_short_external_plc_recovery_splices_large_jump() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut prime = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut prime, false);
+        for _ in 0..3 {
+            let mut plc = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut plc, true);
+        }
+        let mut rec = [-0.5f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut rec, false);
+        let step0 = (rec[0] - 0.5).abs();
+        assert!(
+            step0 < 0.05,
+            "Q2: short external PLC recovery left raw jump at sample 0: step0={step0}"
+        );
+        assert!((rec[SUBFRAME_STEREO_SAMPLES - 2] + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn c10_q3_fec_c1_hermite_splice_suppresses_i1_slope_kink() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let zero = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(seq.push_primary(0, &zero));
+        assert_eq!(seq.pop_next(0, &mut out), STATUS_PRIMARY_LOSSLESS);
+        assert!(seq.push_primary(1, &zero));
+        assert_eq!(seq.pop_next(1, &mut out), STATUS_PRIMARY_LOSSLESS);
+
+        let mut fec = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        fec[0] = 0.0;
+        fec[1] = 0.0;
+        assert!(seq.try_heal_with_fec(2, &fec));
+        assert_eq!(seq.pop_next(2, &mut out), STATUS_HEALED_BY_FEC);
+
+        let d2_i1 = (out[2] - 2.0 * out[0] + 0.0).abs();
+        assert!(
+            d2_i1 < 0.08,
+            "Q3: FEC boundary left large i=1 slope kink d2_i1={d2_i1}"
+        );
+        assert!((out[FEC_DECLICK_FRAMES * 2] - 0.25).abs() < 1e-6);
     }
 }

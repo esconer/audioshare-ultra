@@ -314,16 +314,21 @@ impl OpusRedHistory {
     /// with exact Opus frames instead of silently sending zero redundancy.
     #[inline]
     pub fn push_packet(&mut self, base_seq: u16, subframes: &[&[u8]]) {
-        let mut packed = [0u8; MAX_OPUS_RED_BYTES];
-        if let Some(packed_len) = pack_opus_red_blob(base_seq, subframes, &mut packed) {
+        let next_head = if self.split_active {
+            0
+        } else {
+            (self.head + 1) % RED_HISTORY_SLOTS
+        };
+        if let Some(packed_len) =
+            pack_opus_red_blob(base_seq, subframes, &mut self.slots[next_head])
+        {
             if self.split_active {
                 self.lens.fill(0);
                 self.split_active = false;
                 self.split_len = 0;
             }
-            self.head = (self.head + 1) % RED_HISTORY_SLOTS;
-            self.slots[self.head][..packed_len].copy_from_slice(&packed[..packed_len]);
-            self.lens[self.head] = packed_len;
+            self.head = next_head;
+            self.lens[next_head] = packed_len;
         } else if subframes.len() >= 2 {
             self.lens.fill(0);
             self.head = 0;
@@ -805,6 +810,9 @@ pub struct OpusStreamDecoder {
     /// reconstruction. This tracker lets [`Self::decode_subframe_at_seq`]
     /// reject duplicates/late frames and advance the codec across gaps.
     last_seq: Option<u16>,
+    /// Last two stereo frames emitted by this decoder `(prev, last)` for
+    /// C1 boundary smoothing when internal gaps or `delta > 24` resets occur.
+    last_tail: Option<([f32; 2], [f32; 2])>,
 }
 
 impl OpusStreamDecoder {
@@ -815,7 +823,51 @@ impl OpusStreamDecoder {
             .map(|inner| Self {
                 inner,
                 last_seq: None,
+                last_tail: None,
             })
+    }
+
+    #[inline]
+    fn record_tail(&mut self, samples: &[f32]) {
+        if samples.len() >= 4 {
+            let n = samples.len();
+            self.last_tail = Some((
+                [samples[n - 4], samples[n - 3]],
+                [samples[n - 2], samples[n - 1]],
+            ));
+        }
+    }
+
+    #[inline]
+    fn smooth_hidden_gap_boundary(out: &mut [f32], prev: [f32; 2], last: [f32; 2]) {
+        if out.len() < 4 {
+            return;
+        }
+        let m_prev_l = last[0] - prev[0];
+        let m_prev_r = last[1] - prev[1];
+        let pred0_l = (last[0] + m_prev_l).clamp(-1.0, 1.0);
+        let pred0_r = (last[1] + m_prev_r).clamp(-1.0, 1.0);
+        let e0_l = pred0_l - out[0];
+        let e0_r = pred0_r - out[1];
+        let de_l = m_prev_l - (out[2] - out[0]);
+        let de_r = m_prev_r - (out[3] - out[1]);
+        let jump = e0_l.abs().max(e0_r.abs());
+        let slope_jump = de_l.abs().max(de_r.abs());
+        if jump <= 0.035 && slope_jump <= 0.08 {
+            return;
+        }
+        let splice_frames = if jump > 0.25 { 32 } else { 16 }.min(out.len() / 2);
+        let len_f = (splice_frames - 1) as f32;
+        let inv_len = 1.0 / len_f;
+        for i in 0..splice_frames {
+            let t = (i as f32) * inv_len;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10_l = (t3 - 2.0 * t2 + t) * len_f;
+            out[i * 2] = (out[i * 2] + e0_l * h00 + de_l * h10_l).clamp(-1.0, 1.0);
+            out[i * 2 + 1] = (out[i * 2 + 1] + e0_r * h00 + de_r * h10_l).clamp(-1.0, 1.0);
+        }
     }
 
     /// Reset CELT decoder state and sequence tracking on DTX wake or resync.
@@ -862,6 +914,7 @@ impl OpusStreamDecoder {
             .unwrap_or(false);
         if ok {
             Self::sanitize_decoded_samples(out_f32);
+            self.record_tail(out_f32);
         }
         ok
     }
@@ -885,7 +938,19 @@ impl OpusStreamDecoder {
         encoded: &[u8],
         out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     ) -> bool {
-        self.decode_subframe_with_plc(seq, encoded, out_f32, |_, _| {})
+        let prior_tail = self.last_tail;
+        let had_gap = self
+            .last_seq
+            .map(|prev| (seq.wrapping_sub(prev) as i16) > 1)
+            .unwrap_or(false);
+        let ok = self.decode_subframe_with_plc(seq, encoded, out_f32, |_, _| {});
+        if ok && had_gap {
+            if let Some((prev, last)) = prior_tail {
+                Self::smooth_hidden_gap_boundary(out_f32, prev, last);
+                self.record_tail(out_f32);
+            }
+        }
+        ok
     }
 
     /// Decode `seq` while handing any intermediate CELT PLC frames to
@@ -929,10 +994,15 @@ impl OpusStreamDecoder {
             if delta > 24 {
                 // Decode on a fresh decoder first so a failing payload cannot
                 // wipe the live CELT state or `last_seq`.
+                let prior_tail = self.last_tail;
                 let Some(mut fresh) = Self::new() else {
                     return false;
                 };
                 if fresh.decode_subframe(encoded, out_f32) {
+                    if let Some((prev, last)) = prior_tail {
+                        Self::smooth_hidden_gap_boundary(out_f32, prev, last);
+                        fresh.record_tail(out_f32);
+                    }
                     fresh.last_seq = Some(seq);
                     *self = fresh;
                     return true;
@@ -990,6 +1060,7 @@ impl OpusStreamDecoder {
             .unwrap_or(false);
         if ok {
             Self::sanitize_decoded_samples(out_f32);
+            self.record_tail(out_f32);
             self.last_seq = Some(seq);
         }
         ok
@@ -1015,6 +1086,7 @@ impl OpusStreamDecoder {
             .ok()?;
         OpusFrameSize::from_frames(frames)?;
         Self::sanitize_decoded_samples(&mut out_f32[..frames * CHANNELS]);
+        self.record_tail(&out_f32[..frames * CHANNELS]);
         Some(frames)
     }
 
@@ -1046,6 +1118,8 @@ impl OpusStreamDecoder {
         if expected_frames > max_frames || OpusFrameSize::from_frames(expected_frames).is_none() {
             return None;
         }
+        let prior_tail = self.last_tail;
+        let mut had_hidden_gap = false;
         if let Some(previous) = self.last_seq {
             let delta = seq.wrapping_sub(previous) as i16;
             if delta <= 0 {
@@ -1056,11 +1130,17 @@ impl OpusStreamDecoder {
                 // wipe the live CELT state or `last_seq`.
                 let mut fresh = Self::new()?;
                 let frames = fresh.decode_frame(encoded, out_f32)?;
+                if let Some((prev, last)) = prior_tail {
+                    let samples = frames * CHANNELS;
+                    Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
+                    fresh.record_tail(&out_f32[..samples]);
+                }
                 let subframes = frames / SUBFRAME_FRAMES;
                 fresh.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
                 *self = fresh;
                 return Some(frames);
             } else if delta > 1 {
+                had_hidden_gap = true;
                 let missed = ((delta - 1) as usize).min(4);
                 let start_miss_seq = seq.wrapping_sub(missed as u16);
                 let mut discard = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1072,6 +1152,13 @@ impl OpusStreamDecoder {
             }
         }
         let frames = self.decode_frame(encoded, out_f32)?;
+        if had_hidden_gap {
+            if let Some((prev, last)) = prior_tail {
+                let samples = frames * CHANNELS;
+                Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
+                self.record_tail(&out_f32[..samples]);
+            }
+        }
         let subframes = frames / SUBFRAME_FRAMES;
         self.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
         Some(frames)
@@ -2130,5 +2217,94 @@ mod tests {
             peak > 0.15,
             "decoded audio after reset_state() should have strong signal, got peak={peak}"
         );
+    }
+
+    #[test]
+    fn c10_q2_decode_frame_at_seq_reset_smooths_boundary_step() {
+        let mut enc = OpusStreamEncoder::new(192).expect("create Opus encoder");
+        let mut dec = OpusStreamDecoder::new().expect("create Opus decoder");
+        let mut pkt = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+        let mut out = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+
+        // Encode steady +0.5 DC-like low-frequency wave so last decoded sample is high (+0.45+).
+        let mut frame_pos = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+        for i in 0..OpusFrameSize::Ms5.frames_per_channel() {
+            frame_pos[i * 2] = 0.6;
+            frame_pos[i * 2 + 1] = 0.6;
+        }
+        let mut seq = 0u16;
+        for _ in 0..6 {
+            let len = enc
+                .encode_frame_f32(&frame_pos, OpusFrameSize::Ms5, 192, &mut pkt)
+                .unwrap();
+            assert_eq!(
+                dec.decode_frame_at_seq(seq, &pkt[..len], &mut out),
+                Some(OpusFrameSize::Ms5.frames_per_channel())
+            );
+            seq = seq.wrapping_add(2);
+        }
+        let last_l = out[OpusFrameSize::Ms5.stereo_samples() - 2];
+        assert!(last_l > 0.35, "expected positive steady output, got {last_l}");
+
+        // Encode opposite-polarity frame and jump delta > 24 (forces fresh decoder reset).
+        let mut frame_neg = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+        for i in 0..OpusFrameSize::Ms5.frames_per_channel() {
+            frame_neg[i * 2] = -0.6;
+            frame_neg[i * 2 + 1] = -0.6;
+        }
+        let mut neg_len = 0usize;
+        for _ in 0..4 {
+            neg_len = enc
+                .encode_frame_f32(&frame_neg, OpusFrameSize::Ms5, 192, &mut pkt)
+                .unwrap();
+        }
+        assert_eq!(
+            dec.decode_frame_at_seq(seq.wrapping_add(40), &pkt[..neg_len], &mut out),
+            Some(OpusFrameSize::Ms5.frames_per_channel())
+        );
+        let jump0 = (out[0] - last_l).abs();
+        assert!(
+            jump0 < 0.08,
+            "Q2: decode_frame_at_seq delta>24 reset left raw step jump0={jump0} (last_l={last_l}, out[0]={})",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn c10_s4_opus_red_history_in_place_pack_ring_and_split() {
+        let mut hist = OpusRedHistory::new();
+        // Push 7 normal packets to wrap the 5-slot ring in-place.
+        for pkt in 0u16..7 {
+            let p = [0x30 | (pkt as u8); 16];
+            hist.push_packet(pkt * 2, &[&p[..]]);
+        }
+        let (n1, n2) = hist.fec_slices_with_strides(1, 5);
+        let mut s1 = None;
+        let mut s5 = None;
+        assert!(unpack_opus_red_blob(n1, |seq, _| s1 = Some(seq)));
+        assert!(unpack_opus_red_blob(n2, |seq, _| s5 = Some(seq)));
+        assert_eq!(s1, Some(6 * 2));
+        assert_eq!(s5, Some(2 * 2));
+
+        // Push an oversized 2-subframe packet (> 660 B total) to trigger split_active.
+        let big1 = [0xAAu8; 400];
+        let big2 = [0xBBu8; 400];
+        hist.push_packet(100, &[&big1[..], &big2[..]]);
+        let (sp1, sp2) = hist.fec_slices_with_strides(2, 5);
+        let mut sp_s1 = None;
+        let mut sp_s2 = None;
+        assert!(unpack_opus_red_blob(sp1, |seq, _| sp_s1 = Some(seq)));
+        assert!(unpack_opus_red_blob(sp2, |seq, _| sp_s2 = Some(seq)));
+        assert_eq!(sp_s1, Some(100));
+        assert_eq!(sp_s2, Some(101));
+
+        // Transition back from split_active to normal single-slot packing.
+        let small = [0xCCu8; 20];
+        hist.push_packet(200, &[&small[..]]);
+        let (r1, r2) = hist.fec_slices();
+        let mut rs1 = None;
+        assert!(unpack_opus_red_blob(r1, |seq, _| rs1 = Some(seq)));
+        assert_eq!(rs1, Some(200));
+        assert!(r2.is_empty(), "older split history must be cleared on return to normal ring");
     }
 }
