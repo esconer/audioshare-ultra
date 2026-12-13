@@ -447,6 +447,7 @@ struct AudioShareApp {
     client_connected_addr: Option<SocketAddr>,
     last_client_addr: Option<(SocketAddr, bool)>,
     last_remote_mode_cmd: Option<u8>,
+    last_client_host_state_rev: u16,
     /// Transient banner text plus the instant it was raised. Cleared after 2.5 s.
     toast: Option<(String, Instant)>,
     /// Detached worker results (firewall / hotspot) are marshalled back here
@@ -1051,6 +1052,7 @@ impl AudioShareApp {
             client_connected_addr: None,
             last_client_addr: None,
             last_remote_mode_cmd: None,
+            last_client_host_state_rev: 0,
             toast: None,
             bg_task_tx,
             bg_task_rx,
@@ -1567,6 +1569,7 @@ impl AudioShareApp {
         self.client_connected_with_pin = false;
         self.client_connected_addr = None;
         self.last_remote_mode_cmd = None;
+        self.last_client_host_state_rev = 0;
         self.client_ppm.reset();
     }
 
@@ -1606,6 +1609,10 @@ impl AudioShareApp {
         } else {
             (self.eq_bass_db, self.eq_presence_db, self.eq_treble_db)
         };
+        // Connect host-authoritatively: never push stale local stream_preset,
+        // quality_profile, bitrate, or gaming_hard_lock onto a remote host on
+        // join. The host immediately sends ASULHST3 and any explicit mid-session
+        // UI change still updates the host live.
         ClientStartupOptions {
             eq_bass_db_tenths: (bass * 10.0).round() as i32,
             eq_presence_db_tenths: (pres * 10.0).round() as i32,
@@ -1613,18 +1620,40 @@ impl AudioShareApp {
             channel_role: self.channel_role as u8,
             enable_binaural_crossfeed: !self.dsp_bypass && self.binaural_crossfeed,
             enable_night_mode: !self.dsp_bypass && self.night_mode_drc,
-            gaming_mode_hard_lock: self.gaming_hard_lock,
-            latency_preset: if self.stream_preset == StreamPreset::Gaming && !self.gaming_hard_lock
-            {
-                StreamPreset::Balanced
-            } else {
-                self.stream_preset
-            },
+            gaming_mode_hard_lock: false,
+            latency_preset: StreamPreset::Balanced,
             ..ClientStartupOptions::default()
         }
     }
 
+    fn apply_client_host_synced_state(&mut self, packed: u64) -> bool {
+        if packed == 0 {
+            self.last_client_host_state_rev = 0;
+            return false;
+        }
+        let rev = ((packed >> 16) & 0xFFFF) as u16;
+        if rev == 0 || rev == self.last_client_host_state_rev {
+            return false;
+        }
+        self.last_client_host_state_rev = rev;
+        let preset = StreamPreset::from_u8((packed & 0x0F) as u8);
+        let profile = QualityProfile::from_u8(((packed >> 4) & 0x0F) as u8);
+        let gaming_lock = ((packed >> 12) & 1) != 0;
+        self.stream_preset = preset;
+        self.quality_profile = profile;
+        self.gaming_hard_lock = gaming_lock;
+        self.usb_low_latency_pacing = matches!(preset, StreamPreset::Gaming);
+        true
+    }
+
     fn sync_client_dsp_atomics(&self, c: &ClientEngine) {
+        self.sync_client_dsp_atomics_to_telemetry(&c.telemetry);
+    }
+
+    fn sync_client_dsp_atomics_to_telemetry(
+        &self,
+        telemetry: &audioshare_client_engine::ClientTelemetry,
+    ) {
         let (pre, bass, pres, treb) = if self.dsp_bypass {
             (0.0, 0.0, 0.0, 0.0)
         } else {
@@ -1635,28 +1664,28 @@ impl AudioShareApp {
                 self.eq_treble_db,
             )
         };
-        c.telemetry
+        telemetry
             .preamp_gain_db_tenths
             .store((pre * 10.0).round() as i32, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .eq_bass_db_tenths
             .store((bass * 10.0).round() as i32, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .eq_presence_db_tenths
             .store((pres * 10.0).round() as i32, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .eq_treble_db_tenths
             .store((treb * 10.0).round() as i32, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .channel_role
             .store(self.channel_role as u8, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .enable_binaural_crossfeed
             .store(!self.dsp_bypass && self.binaural_crossfeed, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .enable_night_mode
             .store(!self.dsp_bypass && self.night_mode_drc, Ordering::Relaxed);
-        c.telemetry
+        telemetry
             .gaming_mode_hard_lock
             .store(self.gaming_hard_lock, Ordering::Relaxed);
     }
@@ -1726,23 +1755,37 @@ impl AudioShareApp {
         }
     }
 
-    /// Demote `StreamPreset::Gaming` when the user explicitly toggles Gaming
-    /// Hard Lock OFF so reconnecting does not silently re-enable it.
+    /// Synchronize `host.telemetry.host_gaming_lock` on every toggle, and demote
+    /// `StreamPreset::Gaming` when the user explicitly toggles Gaming Hard Lock
+    /// OFF so reconnecting does not silently re-enable it.
     fn on_gaming_hard_lock_toggled(&mut self) {
-        if !self.gaming_hard_lock && self.stream_preset == StreamPreset::Gaming {
+        let host_tel = self.host_engine.as_ref().map(|h| Arc::clone(&h.telemetry));
+        self.apply_gaming_hard_lock_toggle_with_host(host_tel.as_deref());
+    }
+
+    fn apply_gaming_hard_lock_toggle_with_host(
+        &mut self,
+        host_telemetry: Option<&audioshare_host_engine::HostTelemetry>,
+    ) {
+        let demote_gaming = !self.gaming_hard_lock && self.stream_preset == StreamPreset::Gaming;
+        if demote_gaming {
             self.stream_preset = StreamPreset::Balanced;
             self.usb_low_latency_pacing = false;
-            if let Some(ref host) = self.host_engine {
-                host.telemetry
+        }
+        if let Some(host_tel) = host_telemetry {
+            host_tel
+                .host_gaming_lock
+                .store(self.gaming_hard_lock, Ordering::Relaxed);
+            if demote_gaming {
+                host_tel
                     .stream_preset
                     .store(self.stream_preset.as_u8(), Ordering::Relaxed);
-                host.telemetry
-                    .host_gaming_lock
-                    .store(self.gaming_hard_lock, Ordering::Relaxed);
-                host.telemetry
+                host_tel
                     .configured_subframes_per_packet
                     .store(2, Ordering::Relaxed);
             }
+        }
+        if demote_gaming {
             if let Some(ref client) = self.client_engine {
                 client.set_stream_preset(StreamPreset::Balanced);
                 self.last_remote_mode_cmd = Some(StreamPreset::Balanced.to_requested_mode());
@@ -2595,13 +2638,24 @@ impl eframe::App for AudioShareApp {
 
         // Sample the clock-drift scope on a fixed 100 ms cadence in logic()
         // instead of at the arbitrary (frame-rate dependent) render rate.
-        if let Some(ref client) = self.client_engine {
+        let client_host_packed = if let Some(ref client) = self.client_engine {
             if self.last_drift_sample.elapsed() >= Duration::from_millis(100) {
                 let drift_now = client.telemetry.clock_drift_ppm.load(Ordering::Relaxed);
                 self.drift_history.pop_front();
                 self.drift_history.push_back(drift_now as f32);
                 self.last_drift_sample = Instant::now();
             }
+            Some(
+                client
+                    .telemetry
+                    .host_synced_state_packed
+                    .load(Ordering::Acquire),
+            )
+        } else {
+            None
+        };
+        if let Some(packed) = client_host_packed {
+            self.apply_client_host_synced_state(packed);
         }
 
         if let Some(ref host) = self.host_engine {
@@ -6877,7 +6931,8 @@ pairing_pin=482910
         assert_eq!(opts.channel_role, ChannelRole::RightMono as u8);
         assert!(opts.enable_binaural_crossfeed);
         assert!(opts.enable_night_mode);
-        assert!(opts.gaming_mode_hard_lock);
+        // Host-authoritative connect: stale local gaming_hard_lock must not be pushed on join.
+        assert!(!opts.gaming_mode_hard_lock);
     }
 
     #[test]
@@ -7822,8 +7877,10 @@ pairing_pin=482910
         assert!(app.usb_low_latency_pacing);
 
         let opts = app.build_client_startup_options();
-        assert_eq!(opts.latency_preset, StreamPreset::Gaming);
-        assert!(opts.gaming_mode_hard_lock);
+        assert_eq!(opts.latency_preset, StreamPreset::Balanced);
+        assert!(!opts.gaming_mode_hard_lock);
+        assert_eq!(opts.initial_quality_cmd, 0);
+        assert_eq!(opts.initial_bitrate_cmd, 0);
 
         app.apply_stream_preset(StreamPreset::Audiophile);
         assert_eq!(app.stream_preset, StreamPreset::Audiophile);
@@ -8038,5 +8095,125 @@ manual_lipsync_trim_ms=999
         assert!(should_recommend_group_sync(3, false));
         assert!(!should_recommend_group_sync(2, true));
         assert!(!should_recommend_group_sync(3, true));
+    }
+
+    #[test]
+    fn test_client_startup_options_are_host_authoritative() {
+        let mut app = AudioShareApp::test_instance();
+        app.apply_stream_preset(StreamPreset::Gaming);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert!(app.gaming_hard_lock);
+
+        let opts = app.build_client_startup_options();
+        assert_eq!(
+            opts.latency_preset,
+            StreamPreset::Balanced,
+            "Listen startup must stay host-authoritative (Balanced), not push stale local Gaming"
+        );
+        assert!(
+            !opts.gaming_mode_hard_lock,
+            "Listen startup must not push stale local gaming_hard_lock onto remote host"
+        );
+        assert_eq!(opts.initial_quality_cmd, 0);
+        assert_eq!(opts.initial_bitrate_cmd, 0);
+    }
+
+    #[test]
+    fn test_gaming_hard_lock_toggle_updates_host_telemetry_in_all_presets() {
+        let mut app = AudioShareApp::test_instance();
+        let host_tel = audioshare_host_engine::HostTelemetry::default();
+
+        // Start in Balanced with gaming lock OFF; toggling ON must update host_gaming_lock
+        // so the next logic() frame does not snap the switch back to false.
+        app.stream_preset = StreamPreset::Balanced;
+        app.gaming_hard_lock = true;
+        app.apply_gaming_hard_lock_toggle_with_host(Some(&host_tel));
+        assert!(
+            host_tel.host_gaming_lock.load(Ordering::Relaxed),
+            "toggling Gaming Hard Lock ON in Balanced must write host.telemetry.host_gaming_lock"
+        );
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+
+        // Toggling OFF in Audiophile while host_gaming_lock is true must also clear host_gaming_lock.
+        app.stream_preset = StreamPreset::Audiophile;
+        host_tel.host_gaming_lock.store(true, Ordering::Relaxed);
+        app.gaming_hard_lock = false;
+        app.apply_gaming_hard_lock_toggle_with_host(Some(&host_tel));
+        assert!(
+            !host_tel.host_gaming_lock.load(Ordering::Relaxed),
+            "toggling Gaming Hard Lock OFF in Audiophile must clear host.telemetry.host_gaming_lock"
+        );
+        assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+
+        // Toggling OFF in Gaming still demotes preset to Balanced and resets pacing to 2 subframes.
+        app.apply_stream_preset(StreamPreset::Gaming);
+        host_tel.host_gaming_lock.store(true, Ordering::Relaxed);
+        host_tel
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        host_tel
+            .configured_subframes_per_packet
+            .store(1, Ordering::Relaxed);
+        app.gaming_hard_lock = false;
+        app.apply_gaming_hard_lock_toggle_with_host(Some(&host_tel));
+        assert!(!host_tel.host_gaming_lock.load(Ordering::Relaxed));
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert_eq!(
+            StreamPreset::from_u8(host_tel.stream_preset.load(Ordering::Relaxed)),
+            StreamPreset::Balanced
+        );
+        assert_eq!(
+            host_tel
+                .configured_subframes_per_packet
+                .load(Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn test_listen_host_synced_state_prevents_dsp_tweak_clobber_and_resets_on_disconnect() {
+        let mut app = AudioShareApp::test_instance();
+        let client_tel = audioshare_client_engine::ClientTelemetry::default();
+        assert!(!app.gaming_hard_lock);
+
+        // Remote Host switches to Gaming via ASULHST3 (rev=1).
+        let packed_gaming = audioshare_client_engine::ClientTelemetry::pack_host_synced_state(
+            StreamPreset::Gaming.as_u8(),
+            QualityProfile::LowLatencyCompressed as u8,
+            true,
+            1,
+        );
+        assert!(app.apply_client_host_synced_state(packed_gaming));
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(app.quality_profile, QualityProfile::LowLatencyCompressed);
+        assert!(app.gaming_hard_lock);
+        assert!(app.usb_low_latency_pacing);
+
+        // Same revision is a no-op.
+        assert!(!app.apply_client_host_synced_state(packed_gaming));
+
+        // Tweaking a Listen DSP control must NOT clobber host-synced gaming_mode_hard_lock.
+        app.binaural_crossfeed = true;
+        app.sync_client_dsp_atomics_to_telemetry(&client_tel);
+        assert!(
+            client_tel.gaming_mode_hard_lock.load(Ordering::Relaxed),
+            "Listen DSP tweak must preserve ASULHST3-synced gaming_mode_hard_lock"
+        );
+        assert!(client_tel.enable_binaural_crossfeed.load(Ordering::Relaxed));
+
+        // Disconnecting resets last_client_host_state_rev so a fresh session's rev=1 is applied.
+        app.disconnect_client();
+        assert_eq!(app.last_client_host_state_rev, 0);
+        let packed_balanced = audioshare_client_engine::ClientTelemetry::pack_host_synced_state(
+            StreamPreset::Balanced.as_u8(),
+            QualityProfile::SmartAuto as u8,
+            false,
+            1,
+        );
+        assert!(app.apply_client_host_synced_state(packed_balanced));
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert_eq!(app.quality_profile, QualityProfile::SmartAuto);
+        assert!(!app.gaming_hard_lock);
+        assert!(!app.usb_low_latency_pacing);
     }
 }

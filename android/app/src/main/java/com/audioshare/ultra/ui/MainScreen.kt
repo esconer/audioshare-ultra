@@ -336,7 +336,7 @@ private fun MainScreenContent(
         val prevPreset = prev.streamPreset
         val nextPreset = when (prevPreset) {
             1 -> if (mode == 2) 1 else 0
-            2 -> if (mode == 1) 2 else 0
+            2 -> if (mode == 1 || mode == 4) 2 else 0
             else -> 0
         }
         val presetChanged = nextPreset != prevPreset

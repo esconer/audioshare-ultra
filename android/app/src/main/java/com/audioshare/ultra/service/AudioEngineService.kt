@@ -857,7 +857,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // `bluetooth_delay_ms` does not stay stuck on Samsung's 290 ms
             // normal-mixer Dolby delay after toggling Dolby OFF.
             if (isStreaming) {
-                applyDspFromPrefs()
+                applyDspFromPrefs(gamingLock = liveGamingLockFromTelemetry())
                 reportBluetoothRoute()
                 mainHandler.postDelayed({
                     if (!serviceDestroyed && isStreaming) reportBluetoothRoute()
@@ -1318,11 +1318,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val crossfeed = prefs.getBoolean("crossfeed", false)
         val nightMode = prefs.getBoolean("night_mode", false)
         // Connect host-authoritatively: do not push stale local stream_preset,
-        // quality_mode, or gaming_lock onto the PC host on join. The host
-        // immediately sends its authoritative ASULHST3 state, and any mid-session
-        // tap on Android still updates the host live.
-        val targetBitrateKbps = prefs.getInt("target_bitrate_kbps", 256)
-        val initialBitrateCmd = bitrateKbpsToMediaCmd(targetBitrateKbps)
+        // quality_mode, gaming_lock, or target_bitrate_kbps onto the PC host on
+        // join. The host immediately sends its authoritative ASULHST3 state, and
+        // any mid-session tap on Android still updates the host live.
 
         // Creating the native AAudio client blocks while the stream is
         // negotiated. The foreground notification is already up (synchronously,
@@ -1330,11 +1328,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val gen = connectGen.incrementAndGet()
         runOnEngine {
             runCatching {
-                nativeSetStartupPreferences(
-                    0,
-                    0,
-                    initialBitrateCmd
-                )
+                nativeSetStartupPreferences(0, 0, 0)
             }
             val started = runCatching {
                 nativeStartClientConfigured(
@@ -1401,7 +1395,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // ClientEngine exists, and refresh DSP prefs in case the user adjusted
         // controls while the AAudio open was blocking.
         reportBluetoothRoute(forceSync = true)
-        applyDspFromPrefs()
+        applyDspFromPrefs(gamingLock = liveGamingLockFromTelemetry())
         refreshAdpfHintSession()
         scheduleAdpfRefresh()
     }
@@ -1853,7 +1847,18 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    private fun applyDspFromPrefs() {
+    /**
+     * Reads the live host-authoritative `gaming_lock` bit from native telemetry
+     * slot 28 (`hostSyncedStatePacked`). Returns `false` (neutral startup) when
+     * no `ASULHST3` packet has been received yet.
+     */
+    private fun liveGamingLockFromTelemetry(): Boolean {
+        val raw = runCatching { nativeGetTelemetry() }.getOrNull() ?: return false
+        val hostPacked = if (raw.size > 28) raw[28] else 0L
+        return hostPacked != 0L && (((hostPacked ushr 12) and 1L) != 0L)
+    }
+
+    private fun applyDspFromPrefs(gamingLock: Boolean = false) {
         runCatching {
             val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
             AudioEngineService.nativeConfigureDsp(
@@ -1863,7 +1868,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 prefs.getInt("channel_role", 0),
                 prefs.getBoolean("crossfeed", false),
                 prefs.getBoolean("night_mode", false),
-                prefs.getBoolean("gaming_lock", false),
+                gamingLock,
                 prefs.getBoolean("dolby_fx", dolbyEffects)
             )
         }
