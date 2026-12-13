@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::process;
 
 use audioshare_sim_tests::engine_sim::{
-    build_preset, presets, run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
+    run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
 };
+use audioshare_sim_tests::{all_scenario_presets, resolve_scenario_preset};
 use audioshare_sim_tests::metrics::{write_wav, QualityReport, WavFormat};
 use audioshare_protocol::wire::StreamPreset;
 use audioshare_sim_tests::signals::SignalKind;
@@ -48,7 +49,7 @@ OPTIONS:
 
 fn print_list() {
     println!("Presets (--scenario <id>):");
-    for p in presets() {
+    for p in all_scenario_presets() {
         println!("  {:<30} {}", p.id, p.description);
     }
     println!("\nTransports (--transport <name>):");
@@ -271,7 +272,7 @@ fn main() {
         match arg {
             "--preset" | "--scenario" => {
                 let id = next_val(&mut i, arg);
-                let Some(p) = build_preset(&id) else {
+                let Some(p) = resolve_scenario_preset(&id) else {
                     eprintln!("error: unknown scenario '{id}' (use --list)");
                     process::exit(2);
                 };
