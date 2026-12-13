@@ -230,13 +230,13 @@ where
 }
 
 /// Number of past Opus packets retained for adaptive stride interleaving
-/// (`[P-1]` through `[P-5]`, enabling up to 5-packet / 50 ms burst survival
+/// (`[P-1]` through `[P-6]`, enabling up to 6-packet / 60 ms burst survival
 /// with zero extra wire bytes or format changes).
-pub const RED_HISTORY_SLOTS: usize = 5;
+pub const RED_HISTORY_SLOTS: usize = 6;
 
-/// Zero-allocation 5-slot ring history for Opus REDundancy blobs (`[P-1]`..`[P-5]`).
+/// Zero-allocation 6-slot ring history for Opus REDundancy blobs (`[P-1]`..`[P-6]`).
 /// Supports both default `[P-1]/[P-2]` packing and loss-adaptive wider strides
-/// (`(1, 4)` for 4-packet / 40 ms bursts, `(2, 5)` for 5-packet / 50 ms bursts),
+/// (`(1, 4)` for 4-packet / 40 ms bursts, `(2, 6)` for 6-packet / 60 ms bursts),
 /// while preserving the split-across-both-slots fallback for >255 B packets.
 pub struct OpusRedHistory {
     slots: [[u8; MAX_OPUS_RED_BYTES]; RED_HISTORY_SLOTS],
@@ -283,7 +283,7 @@ impl OpusRedHistory {
         self.fec_slices_with_strides(1, 2)
     }
 
-    /// Return `(fec_n1, fec_n2)` for 1-based packet offsets `(d1, d2)` in `1..=5`.
+    /// Return `(fec_n1, fec_n2)` for 1-based packet offsets `(d1, d2)` in `1..=6`.
     /// When the last packet was split across both slots (>255 B), returns both
     /// halves of `[P-1]` regardless of requested strides.
     #[inline]
@@ -1719,6 +1719,27 @@ mod tests {
         assert!(unpack_opus_red_blob(m2, |seq, _| r2 = Some(seq)));
         assert_eq!(r1, Some(6 * 4));
         assert_eq!(r2, Some(3 * 4));
+    }
+
+    #[test]
+    fn test_opus_red_history_six_slot_ring_supports_extreme_loss_strides() {
+        let mut hist = OpusRedHistory::new();
+        for pkt in 0u16..10 {
+            let payload = [0xB0 | (pkt as u8); 12];
+            hist.push_packet(pkt * 4, &[&payload[..]]);
+        }
+        // Most recent pushed packet is pkt 9 ([P-1]); [P-2] is pkt 8, [P-6] is pkt 4.
+        let (n1, n2) = hist.fec_slices_with_strides(2, 6);
+        let mut s1 = None;
+        let mut s2 = None;
+        assert!(unpack_opus_red_blob(n1, |seq, _| s1 = Some(seq)));
+        assert!(unpack_opus_red_blob(n2, |seq, _| s2 = Some(seq)));
+        assert_eq!(s1, Some(8 * 4));
+        assert_eq!(s2, Some(4 * 4));
+
+        // Out-of-range offset beyond RED_HISTORY_SLOTS returns an empty slice.
+        let (_, oob) = hist.fec_slices_with_strides(1, RED_HISTORY_SLOTS + 1);
+        assert!(oob.is_empty());
     }
 
     #[test]

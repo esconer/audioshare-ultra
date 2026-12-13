@@ -68,6 +68,10 @@ const SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE: u16 = 120;
 /// Above this loss even the 2.4 GHz stability framing steps down to the
 /// 96 kbps rung. 200 permille = 20% packet loss.
 const CRITICAL_LOSS_THRESHOLD_PERMILLE: u16 = 200;
+/// Above this sustained loss (25%), 10 ms Opus RED widens strides from `(1, 4)`
+/// to `(2, 6)` to decorrelate both redundancy copies across 5-6 packet bursts
+/// without regressing low-latency 5 ms links.
+const EXTREME_LOSS_STRIDE_THRESHOLD_PERMILLE: u16 = 250;
 /// Severe/slow networks (above 28% loss) no longer drop to a 64 kbps survival
 /// rung. Exact [P-1]/[P-2] Opus RED still fits at the floors below, so the
 /// stability ladder keeps audio continuous without the audible 64 kbps floor.
@@ -873,8 +877,10 @@ fn encode_lossless_side_fec(
 /// active so low-latency 2.5/5 ms links remain untouched:
 /// - `<= 12%` loss: `(1, 2)` -> heals 1-2 consecutive drops in 10-20 ms.
 /// - `12%..=20%` loss: `(1, 3)` -> heals single drops in 10 ms and 3-packet (30 ms) bursts.
-/// - `> 20%` loss: `(1, 4)` -> heals single drops in 10 ms and 4-packet (40 ms) bursts
+/// - `20%..=25%` loss: `(1, 4)` -> heals single drops in 10 ms and 4-packet (40 ms) bursts
 ///   while staying inside typical 45-60 ms BT/Wi-Fi cushions.
+/// - `> 25%` loss: `(2, 6)` -> decorrelates both RED copies across 5-6 packet (50-60 ms)
+///   Gilbert-Elliott bursts while keeping the first copy within 20 ms.
 #[inline]
 pub(crate) fn opus_red_strides_for_loss(
     worst_loss_permille: u16,
@@ -883,7 +889,9 @@ pub(crate) fn opus_red_strides_for_loss(
     if subframes_per_pkt < 4 {
         return (1, 2);
     }
-    if worst_loss_permille > CRITICAL_LOSS_THRESHOLD_PERMILLE {
+    if worst_loss_permille > EXTREME_LOSS_STRIDE_THRESHOLD_PERMILLE {
+        (2, 6)
+    } else if worst_loss_permille > CRITICAL_LOSS_THRESHOLD_PERMILLE {
         (1, 4)
     } else if worst_loss_permille > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
         (1, 3)
@@ -9655,6 +9663,11 @@ mod tests {
         // BT 2.4 GHz coex on 10 ms framing widens RED to (1, 3) even at low loss.
         assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, true), (1, 3));
         assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, false), (1, 2));
+        // Extreme bursty loss (>25%) widens 10 ms RED to (2, 6) while keeping 5 ms at (1, 2).
+        assert_eq!(opus_red_strides_for_loss(200, 4), (1, 3));
+        assert_eq!(opus_red_strides_for_loss(250, 4), (1, 4));
+        assert_eq!(opus_red_strides_for_loss(251, 4), (2, 6));
+        assert_eq!(opus_red_strides_for_loss(320, 2), (1, 2));
         // SmartAuto on Wi-Fi + BT switches to 10 ms (sf=4) when loss >= 2.0%.
         assert_eq!(
             select_tx_profile(QualityProfile::SmartAuto, 2, 256, 20, false, true, true, false),
