@@ -175,6 +175,22 @@ pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
     }
 }
 
+/// Mode-aware HAL headroom in subframes above `hal_burst_sf`.
+///
+/// Strictly inside `StreamPreset::Gaming` (`gaming_lock = true`) on clean wired
+/// USB links with `hal <= 5 ms` (`hal_burst_sf <= 2.0`), tightens headroom to
+/// `2.0 sf` (`5.0 ms`) so `hal_burst_sf + hal_margin_sf = 4.0 sf` (`10.0 ms`)
+/// aligns with `gaming_base_target_subframes(1, 0.0)` and prebuffers at `4.0 sf`
+/// without affecting Balanced or Audiophile/Hi-Fi modes.
+#[inline]
+pub fn hal_burst_margin_for_mode(hal_burst_sf: f32, usb_link: bool, gaming_lock: bool) -> f32 {
+    if gaming_lock && usb_link && hal_burst_sf <= 2.0 {
+        2.0
+    } else {
+        hal_burst_margin_for_link(hal_burst_sf, usb_link)
+    }
+}
+
 /// Fast-attack cushion expansion for single-packet Wi-Fi stalls (signal-bar
 /// drops, 802.11 MCS rate shifts, and AP recovery bursts).
 ///
@@ -1532,7 +1548,8 @@ pub fn update_scan_shield(
     shield_until: &mut Option<Instant>,
     shield_subframes: &mut f32,
 ) -> bool {
-    let trigger = if bt_active || pkt_subframes >= 4 {
+    let _ = pkt_subframes;
+    let trigger = if bt_active {
         consecutive_empty_ticks >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
     } else {
         consecutive_empty_ticks >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
@@ -1639,6 +1656,33 @@ pub fn should_relock_medium_blackout(
     blackout_armed
         && seq_delta_max > relock_target_subframes.saturating_add(8)
         && seq_delta_max <= resync_ahead
+}
+
+/// Consecutive `0‰` clean 500 ms feedback windows (3.0 s) required to disarm a
+/// non-BT Wi-Fi `scan_shield` early instead of waiting out the 25 s hold and
+/// 1.0 ms/s decay tail. Bluetooth coexistence keeps its full hold window.
+pub const SCAN_SHIELD_CLEAN_DISARM_WINDOWS: u16 = 6;
+
+/// Disarm a non-BT `scan_shield` cleanly once `clean_windows` consecutive `0‰`
+/// feedback windows have elapsed with zero empty ticks. Returns `true` when an
+/// active or decaying non-BT shield was cleared; always leaves BT coex shielded.
+#[inline]
+pub fn disarm_non_bt_scan_shield_on_clean_windows(
+    bt_active: bool,
+    clean_windows: u16,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    if bt_active || clean_windows < SCAN_SHIELD_CLEAN_DISARM_WINDOWS {
+        return false;
+    }
+    if shield_until.is_some() || *shield_subframes > 0.0 {
+        *shield_until = None;
+        *shield_subframes = 0.0;
+        true
+    } else {
+        false
+    }
 }
 
 /// Decay step per 500 ms feedback window once `SCAN_SHIELD_HOLD` expires during
@@ -2577,13 +2621,13 @@ fn aaudio_latency_tuner_growth(
 /// Minimum XRun-free cooldown before `AAudioOutputGuard::tune_buffer_on_xrun`
 /// steps a previously grown low-latency buffer back down by one burst.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const AAUDIO_SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+const AAUDIO_SHRINK_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// Pure decision core for conservative AAudio `LatencyTuner` shrink-back.
 ///
 /// When a low-latency stream (`!normal_mixer`) previously grew above
 /// `initial_buf_frames` due to transient XRuns and has stayed XRun-free
-/// (`xruns == last_xrun_count`) for at least 60 seconds, step the buffer down
+/// (`xruns == last_xrun_count`) for at least 20 seconds, step the buffer down
 /// by one burst, never below `initial_buf_frames`.
 #[inline]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -4284,6 +4328,7 @@ impl ClientEngine {
         // (4-subframe) 2.4 GHz streams, cleared on DTX or after the hold expires.
         let mut scan_shield_until: Option<Instant> = None;
         let mut scan_shield_subframes: f32 = 0.0;
+        let mut scan_shield_clean_windows: u16 = 0;
         let mut medium_blackout_relock_until: Option<Instant> = None;
         let mut medium_blackout_relock_cooldown_until: Option<Instant> = None;
         let mut pre_blackout_scan_shield_active = false;
@@ -4641,8 +4686,22 @@ impl ClientEngine {
                     if dtx_silent {
                         scan_shield_until = None;
                         scan_shield_subframes = 0.0;
+                        scan_shield_clean_windows = 0;
                     } else if !usb_link && prebuffer_ready {
                         let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                        if closed == 0 && consecutive_empty_ticks == 0 {
+                            scan_shield_clean_windows = scan_shield_clean_windows.saturating_add(1);
+                        } else {
+                            scan_shield_clean_windows = 0;
+                        }
+                        if disarm_non_bt_scan_shield_on_clean_windows(
+                            bt_fb,
+                            scan_shield_clean_windows,
+                            &mut scan_shield_until,
+                            &mut scan_shield_subframes,
+                        ) {
+                            scan_shield_clean_windows = 0;
+                        }
                         decay_expired_scan_shield(
                             bt_fb,
                             last_pkt_subframe_count,
@@ -4651,6 +4710,8 @@ impl ClientEngine {
                             &mut scan_shield_subframes,
                             SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
                         );
+                    } else {
+                        scan_shield_clean_windows = 0;
                     }
                     if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
                         cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
@@ -4715,7 +4776,10 @@ impl ClientEngine {
                 } else {
                     adaptive_wifi_subframes
                 })
-                .max(last_hal_burst_sf + hal_burst_margin_for_link(last_hal_burst_sf, usb_link));
+                .max(
+                    last_hal_burst_sf
+                        + hal_burst_margin_for_mode(last_hal_burst_sf, usb_link, gaming_lock_now),
+                );
                 let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
                 let effective_hw_delay_ms = effective_unaligned_delay_ms(
                     base_fifo_for_fb,
@@ -5733,7 +5797,8 @@ impl ClientEngine {
             }
             let hal_burst_sf = resampler.samples_to_subframes(hal_burst_samples);
             last_hal_burst_sf = hal_burst_sf;
-            let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
+            let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
+            let hal_margin_sf = hal_burst_margin_for_mode(hal_burst_sf, usb_link, gaming_lock);
             // Detect silent `BurstDecouplerRing` partial/empty underruns from
             // the audio callback (invisible to HAL XRun counts because the
             // callback returns CONTINUE with faded/zero-filled samples). When
@@ -5772,7 +5837,6 @@ impl ClientEngine {
             }
 
             // 4. Multi-Phone Group Sync Alignment + Competitive Gaming Hard-Lock
-            let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
             let relock_cap_active =
                 medium_blackout_relock_until.is_some_and(|until| Instant::now() < until);
             let effective_adaptive = if relock_cap_active {
@@ -6330,6 +6394,7 @@ impl ClientEngine {
                         let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
                         adaptive_wifi_subframes = (growth_base + 1.0).min(wifi_ceiling);
                         if shield_armed {
+                            scan_shield_clean_windows = 0;
                             // Grow cushion immediately so Hit #1's arriving packet clump is
                             // retained in the FIFO and shields Hits #2..#12 of the scan.
                             adaptive_wifi_subframes =
@@ -7809,14 +7874,14 @@ mod tests {
 
     #[test]
     fn test_aaudio_shrink_target_frames() {
-        // Below 60 s cooldown: must not shrink.
+        // Below 20 s cooldown: must not shrink.
         assert_eq!(
-            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(59)),
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(19)),
             None
         );
-        // At 60 s XRun-free cooldown: step down by 1 burst.
+        // At 20 s XRun-free cooldown: step down by 1 burst.
         assert_eq!(
-            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(60)),
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(20)),
             Some((768, 576))
         );
         // Second step down reaches initial_buf_frames floor.
@@ -8335,6 +8400,86 @@ mod tests {
         }
         assert_eq!(effective_wifi_ceiling(true, 2, later, &mut until, &mut shield), 48.0);
         assert_eq!(shield, 0.0);
+    }
+
+    #[test]
+    fn test_scan_shield_non_bt_4sf_requires_48_ticks() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+
+        // Non-BT 4-sf Wi-Fi must NOT fast-arm at 20..47 empty ticks (50..117.5 ms).
+        assert!(!update_scan_shield(false, 4, 20, now, &mut until, &mut shield));
+        assert!(!update_scan_shield(false, 4, 47, now, &mut until, &mut shield));
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+
+        // Non-BT 4-sf Wi-Fi arms at >= 48 empty ticks (120 ms).
+        assert!(update_scan_shield(false, 4, 48, now, &mut until, &mut shield));
+        assert_eq!(shield, 60.0);
+
+        // BT coex still fast-arms at 20 empty ticks (50 ms).
+        let mut bt_until = None;
+        let mut bt_shield = 0.0f32;
+        assert!(update_scan_shield(true, 4, 20, now, &mut bt_until, &mut bt_shield));
+        assert_eq!(bt_shield, 32.0);
+    }
+
+    #[test]
+    fn test_non_bt_scan_shield_disarms_after_6_clean_windows() {
+        let now = Instant::now();
+        let mut until = Some(now + SCAN_SHIELD_HOLD);
+        let mut shield = 80.0f32;
+
+        // Non-BT shield stays armed through 5 consecutive clean windows.
+        for clean in 1..SCAN_SHIELD_CLEAN_DISARM_WINDOWS {
+            assert!(!disarm_non_bt_scan_shield_on_clean_windows(
+                false,
+                clean,
+                &mut until,
+                &mut shield
+            ));
+            assert!(until.is_some());
+            assert_eq!(shield, 80.0);
+        }
+
+        // At 6 consecutive 0‰ clean windows, non-BT shield disarms cleanly.
+        assert!(disarm_non_bt_scan_shield_on_clean_windows(
+            false,
+            SCAN_SHIELD_CLEAN_DISARM_WINDOWS,
+            &mut until,
+            &mut shield
+        ));
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+
+        // BT coex remains shielded even after 12 consecutive clean windows.
+        let mut bt_until = Some(now + SCAN_SHIELD_HOLD);
+        let mut bt_shield = 102.0f32;
+        assert!(!disarm_non_bt_scan_shield_on_clean_windows(
+            true,
+            12,
+            &mut bt_until,
+            &mut bt_shield
+        ));
+        assert!(bt_until.is_some());
+        assert_eq!(bt_shield, 102.0);
+    }
+
+    #[test]
+    fn test_gaming_usb_hal_margin_tightens_only_for_gaming_small_hal() {
+        // Gaming + USB + hal <= 5 ms (2.0 sf): tightened to 2.0 sf so base_target = 4.0 sf (10 ms).
+        let gaming_margin = hal_burst_margin_for_mode(2.0, true, true);
+        assert_eq!(gaming_margin, 2.0);
+        let gaming_target = gaming_base_target_subframes(1, 0.0).max(2.0 + gaming_margin);
+        assert_eq!(gaming_target, 4.0);
+
+        // Balanced/Audiophile on USB stays untouched at 3.0 sf.
+        assert_eq!(hal_burst_margin_for_mode(2.0, true, false), 3.0);
+        // Gaming on Wi-Fi stays untouched at 4.0 sf.
+        assert_eq!(hal_burst_margin_for_mode(2.0, false, true), 4.0);
+        // Large HAL bursts (>= 15 ms / 6.0 sf) stay untouched at 7.0 sf even in Gaming USB.
+        assert_eq!(hal_burst_margin_for_mode(8.0, true, true), 7.0);
     }
 
     #[test]

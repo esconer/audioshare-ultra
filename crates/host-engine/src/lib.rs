@@ -446,9 +446,17 @@ fn update_smart_auto_governor(
 /// reports high loss (its 12-90 s hold), so framing does not flap back to 5 ms
 /// during the hold. It disarms only after the estimate falls below the
 /// high-loss tier.
+/// Clean feedback threshold (`<= 15‰`) and consecutive window count (`12` = 6.0 s)
+/// to step Smart Auto framing back from `Opus sf=4` to `Opus sf=2` after a roam
+/// or storm recovery without waiting for `LossGovernor`'s 12 s hold + crawl,
+/// while staying armed across multi-spike inter-spike gaps (e.g. 4 s).
+const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
+const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
+
 #[derive(Debug)]
 struct HighLossWindowGate {
     consecutive_windows: u8,
+    consecutive_clean_windows: u8,
     armed: bool,
     last_observed_at: Option<Instant>,
 }
@@ -457,6 +465,7 @@ impl HighLossWindowGate {
     fn new() -> Self {
         Self {
             consecutive_windows: 0,
+            consecutive_clean_windows: 0,
             armed: false,
             last_observed_at: None,
         }
@@ -484,13 +493,23 @@ impl HighLossWindowGate {
                 .consecutive_windows
                 .saturating_add(step)
                 .min(SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS);
+            self.consecutive_clean_windows = 0;
         } else {
             self.consecutive_windows = 0;
+            if raw_loss_permille <= SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE {
+                self.consecutive_clean_windows = self.consecutive_clean_windows.saturating_add(1);
+            } else {
+                self.consecutive_clean_windows = 0;
+            }
         }
         if self.consecutive_windows >= SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS {
             self.armed = true;
+            self.consecutive_clean_windows = 0;
         }
-        if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
+        if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            || (self.armed
+                && self.consecutive_clean_windows >= SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS)
+        {
             self.armed = false;
         }
         self.armed
@@ -502,6 +521,7 @@ impl HighLossWindowGate {
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
             self.armed = false;
             self.consecutive_windows = 0;
+            self.consecutive_clean_windows = 0;
         }
     }
 
@@ -1851,6 +1871,7 @@ const CAPTURE_SMOOTH_GAP_PER_SUBFRAME_US: u64 = 2_125;
 /// permanent latency without dumping the whole burst in under 2 ms.
 const CAPTURE_CATCHUP_GAP_PER_SUBFRAME_US: u64 = 1_100;
 const CAPTURE_CATCHUP_BACKLOG_SUBFRAMES: usize = 8;
+const CAPTURE_CATCHUP_BACKLOG_GAMING_SUBFRAMES: usize = 4;
 
 /// DTX heartbeat cadence. The heartbeat keeps the receiver's NAT mapping and
 /// clock alive while the host is silent; it must not depend on the sequence
@@ -1863,13 +1884,28 @@ fn dtx_heartbeat_due(last: Instant, now: Instant) -> bool {
 }
 
 #[inline]
-fn capture_min_gap_us(subframes_per_pkt: usize, remaining_subframes: usize) -> u64 {
+fn capture_min_gap_us_for_mode(
+    subframes_per_pkt: usize,
+    remaining_subframes: usize,
+    gaming_lock: bool,
+) -> u64 {
     let count = subframes_per_pkt.max(1) as u64;
-    if remaining_subframes > CAPTURE_CATCHUP_BACKLOG_SUBFRAMES {
+    let threshold = if gaming_lock {
+        CAPTURE_CATCHUP_BACKLOG_GAMING_SUBFRAMES
+    } else {
+        CAPTURE_CATCHUP_BACKLOG_SUBFRAMES
+    };
+    if remaining_subframes > threshold {
         count * CAPTURE_CATCHUP_GAP_PER_SUBFRAME_US
     } else {
         count * CAPTURE_SMOOTH_GAP_PER_SUBFRAME_US
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn capture_min_gap_us(subframes_per_pkt: usize, remaining_subframes: usize) -> u64 {
+    capture_min_gap_us_for_mode(subframes_per_pkt, remaining_subframes, false)
 }
 
 /// Datagram layout decision for one encoded packet.
@@ -4945,9 +4981,10 @@ impl HostEngine {
                     // TX queue to overflow, so draining a callback burst at
                     // full speed only lowers latency.
                     let remaining_subframes = avail / SUBFRAME_STEREO_SAMPLES;
-                    let min_gap = Duration::from_micros(capture_min_gap_us(
+                    let min_gap = Duration::from_micros(capture_min_gap_us_for_mode(
                         subframes_per_pkt,
                         remaining_subframes,
+                        raw_gaming_lock && !bt_active,
                     ));
                     let since_tx = last_tx_instant.elapsed();
                     if since_tx < min_gap {
@@ -8697,6 +8734,83 @@ mod tests {
         assert!(synced.allows_four_subframes());
         synced.sync_governor(40);
         assert!(!synced.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_high_loss_window_gate_fast_clean_release_after_dwell() {
+        let t = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Severe roam/storm (830‰) arms 4-sf immediately.
+        assert!(gate.observe(830, 830, t));
+        assert!(gate.allows_four_subframes());
+
+        // Oscillating loss (clean windows interrupted by 20‰) resets the dwell counter.
+        assert!(gate.observe(0, 830, t + Duration::from_millis(500)));
+        assert!(gate.observe(10, 830, t + Duration::from_millis(1_000)));
+        assert!(gate.observe(20, 830, t + Duration::from_millis(1_500)));
+        assert!(gate.allows_four_subframes());
+
+        // First 11 consecutive clean windows (<= 15‰, 5.5 s) still hold 4-sf.
+        for i in 1..=11u64 {
+            let raw = if i % 3 == 0 { 15 } else { 0 };
+            assert!(
+                gate.observe(raw, 830, t + Duration::from_millis(1_500 + i * 500)),
+                "must stay armed on clean window {i}"
+            );
+            assert!(gate.allows_four_subframes());
+        }
+
+        // 12th consecutive clean window (6.0 s) releases 4-sf -> 2-sf cleanly
+        // even while LossGovernor still holds governed_loss at 830‰.
+        assert!(!gate.observe(0, 830, t + Duration::from_millis(1_500 + 12 * 500)));
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_high_loss_window_gate_multi_spike_inter_gap_does_not_flap() {
+        let t = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Spike #1 arms 4-sf on the 2nd consecutive high-loss window.
+        assert!(!gate.observe(280, 280, t));
+        assert!(gate.observe(280, 280, t + Duration::from_millis(500)));
+        assert!(gate.allows_four_subframes());
+
+        // 4.0 s inter-spike clean gap (8 consecutive 0‰ windows) must NOT flap 4-sf -> 2-sf.
+        for i in 1..=8u64 {
+            assert!(
+                gate.observe(0, 280, t + Duration::from_millis(500 + i * 500)),
+                "must not flap during 4 s inter-spike gap (window {i})"
+            );
+            assert!(gate.allows_four_subframes());
+        }
+
+        // Spike #2 hits and resets the clean-release dwell counter.
+        let spike2_t = t + Duration::from_millis(5_000);
+        assert!(gate.observe(190, 280, spike2_t));
+        assert!(gate.allows_four_subframes());
+
+        // Post-Spike #2 sustained clean recovery (12 windows = 6.0 s) releases 4-sf -> 2-sf.
+        for i in 1..=11u64 {
+            assert!(gate.observe(0, 280, spike2_t + Duration::from_millis(i * 500)));
+        }
+        assert!(!gate.observe(0, 280, spike2_t + Duration::from_millis(12 * 500)));
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_capture_min_gap_us_gaming_catches_up_above_4_subframes() {
+        // Non-Gaming keeps 8-subframe catchup threshold unchanged.
+        assert_eq!(capture_min_gap_us_for_mode(2, 4, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 5, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 8, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 9, false), 2_200);
+
+        // Gaming catches up once backlog exceeds 4 subframes (10 ms).
+        assert_eq!(capture_min_gap_us_for_mode(2, 4, true), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 5, true), 2_200);
+        assert_eq!(capture_min_gap_us_for_mode(1, 5, true), 1_100);
     }
 
     #[test]
