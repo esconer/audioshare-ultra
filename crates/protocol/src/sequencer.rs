@@ -174,7 +174,7 @@ unsafe fn eval_lag_direct_avx2_fma(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn max_abs_f32_avx2(slice: &[f32]) -> f32 {
     unsafe {
@@ -202,21 +202,7 @@ unsafe fn max_abs_f32_avx2(slice: &[f32]) -> f32 {
     }
 }
 
-#[inline]
-fn max_abs_f32(slice: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: Bounds checked (`slice.len()`) and gated by AVX-512F detection.
-            return unsafe { max_abs_f32_avx512(slice) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Bounds checked (`slice.len()`) and gated by AVX2 detection.
-            return unsafe { max_abs_f32_avx2(slice) };
-        }
-    }
-    slice.iter().fold(0.0f32, |m, s| m.max(s.abs()))
-}
+
 
 #[derive(Clone, Copy)]
 struct CoarseCand {
@@ -288,7 +274,7 @@ fn parabolic_sub_sample_free(s_m: f32, best_score: f32, s_p: f32) -> f32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn refine_pitch_period_local_avx2_fma(
     history: &[f32; HISTORY_STEREO_SAMPLES],
@@ -692,7 +678,7 @@ unsafe fn hsum4_512_ps(
     _mm_add_ps(_mm_movelh_ps(s0, s1), _mm_movehl_ps(s1, s0))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1210,22 +1196,15 @@ unsafe fn wsola_coarse_scan_long_avx512(
 }
 
 
-#[cfg(target_arch = "x86_64")]
 const M2_SUBFRAME_LEN: usize = SUBFRAME_FRAMES / 2; // 60
-#[cfg(target_arch = "x86_64")]
 const M4_SUBFRAME_LEN: usize = SUBFRAME_FRAMES / 4; // 30
-#[cfg(target_arch = "x86_64")]
 const M2_HISTORY_LEN: usize = HISTORY_FRAMES / 2; // 360
-#[cfg(target_arch = "x86_64")]
 const M4_HISTORY_LEN: usize = HISTORY_FRAMES / 4; // 180
-#[cfg(target_arch = "x86_64")]
 const M2_BUF_LEN: usize = M2_HISTORY_LEN + HIST_SLACK_SLOTS * M2_SUBFRAME_LEN + 16;
-#[cfg(target_arch = "x86_64")]
 const M4_BUF_LEN: usize = M4_HISTORY_LEN + HIST_SLACK_SLOTS * M4_SUBFRAME_LEN + 16;
 
 /// Persistent incremental 2x/4x Mid & Side downsampled history cache aligned with `history_buf`.
 /// Real packets update both Mid & Side eagerly in a single pass; PLC ticks only shift 6-bit dirty masks.
-#[cfg(target_arch = "x86_64")]
 struct CoarseHistoryCache {
     m2_mid: [f32; M2_BUF_LEN],
     m2_side: [f32; M2_BUF_LEN],
@@ -1235,7 +1214,6 @@ struct CoarseHistoryCache {
     dirty_side_mask: u8,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl CoarseHistoryCache {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
@@ -2078,7 +2056,7 @@ unsafe fn eval_4_lags_full_avx512(
 
 /// Evaluate 8 consecutive full 32-frame (64-float) lags `[lo..lo+8]` with AVX-512F
 /// and O(1) sliding window energy (saturates both 512-bit FMA ports, saves 28 ZMM energy FMAs).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn eval_8_consec_lags_full_avx512(
@@ -2306,7 +2284,7 @@ unsafe fn find_best_pitch_period_avx512(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn refine_pitch_period_local_avx512(
     history: &[f32; HISTORY_STEREO_SAMPLES],
@@ -3595,6 +3573,2190 @@ unsafe fn plc_step_avx512(
     }
 }
 
+// ============================================================================
+// Cycle 9: Cached WSOLA PLC for AVX2+FMA (Ryzen 5000 / Intel 12th-14th Gen)
+//          and Portable Scalar (Android ARM64 NEON auto-vectorizable)
+// ============================================================================
+
+/// Downsample 120 stereo frames (240 floats) into 60 m2_mid, 60 m2_side, 30 m4_mid, 30 m4_side
+/// in a single AVX2+FMA pass (strictly `avx2,fma`, zero AVX-512 instructions).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn downsample_subframe_both_avx2_fma(
+    src: *const f32,
+    m2_mid_dst: *mut f32,
+    m2_side_dst: *mut f32,
+    m4_mid_dst: *mut f32,
+    m4_side_dst: *mut f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let deint = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+        // 7 blocks of 16 stereo frames (32 floats) -> 8 m2 + 4 m4 each (112 frames total).
+        for blk in 0..7usize {
+            let p = src.add(blk * 32);
+            let v0 = _mm256_loadu_ps(p);
+            let v1 = _mm256_loadu_ps(p.add(8));
+            let v2 = _mm256_loadu_ps(p.add(16));
+            let v3 = _mm256_loadu_ps(p.add(24));
+            let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+            let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let l23 = _mm256_shuffle_ps(v2, v3, 0x88);
+            let r23 = _mm256_shuffle_ps(v2, v3, 0xDD);
+            let m01 = _mm256_add_ps(l01, r01);
+            let m23 = _mm256_add_ps(l23, r23);
+            let s01 = _mm256_sub_ps(l01, r01);
+            let s23 = _mm256_sub_ps(l23, r23);
+
+            // sum_m = [p0, p2, p4, p6 | p1, p3, p5, p7] where p_k = m_{2k} + m_{2k+1}.
+            let sum_m = _mm256_add_ps(_mm256_shuffle_ps(m01, m23, 0x88), _mm256_shuffle_ps(m01, m23, 0xDD));
+            let sum_s = _mm256_add_ps(_mm256_shuffle_ps(s01, s23, 0x88), _mm256_shuffle_ps(s01, s23, 0xDD));
+
+            let m2_m = _mm256_permutevar8x32_ps(sum_m, deint);
+            let m2_s = _mm256_permutevar8x32_ps(sum_s, deint);
+            _mm256_storeu_ps(m2_mid_dst.add(blk * 8), m2_m);
+            _mm256_storeu_ps(m2_side_dst.add(blk * 8), m2_s);
+
+            let m4_m = _mm_add_ps(_mm256_castps256_ps128(sum_m), _mm256_extractf128_ps(sum_m, 1));
+            let m4_s = _mm_add_ps(_mm256_castps256_ps128(sum_s), _mm256_extractf128_ps(sum_s, 1));
+            _mm_storeu_ps(m4_mid_dst.add(blk * 4), m4_m);
+            _mm_storeu_ps(m4_side_dst.add(blk * 4), m4_s);
+        }
+
+        // Tail: remaining 8 stereo frames (16 floats -> 4 m2 + 2 m4).
+        let p = src.add(224);
+        let v0 = _mm256_loadu_ps(p);
+        let v1 = _mm256_loadu_ps(p.add(8));
+        let z = _mm256_setzero_ps();
+        let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+        let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+        let m01 = _mm256_add_ps(l01, r01);
+        let s01 = _mm256_sub_ps(l01, r01);
+        let sum_m = _mm256_add_ps(_mm256_shuffle_ps(m01, z, 0x88), _mm256_shuffle_ps(m01, z, 0xDD));
+        let sum_s = _mm256_add_ps(_mm256_shuffle_ps(s01, z, 0x88), _mm256_shuffle_ps(s01, z, 0xDD));
+        let m2_m = _mm256_permutevar8x32_ps(sum_m, deint);
+        let m2_s = _mm256_permutevar8x32_ps(sum_s, deint);
+        _mm_storeu_ps(m2_mid_dst.add(56), _mm256_castps256_ps128(m2_m));
+        _mm_storeu_ps(m2_side_dst.add(56), _mm256_castps256_ps128(m2_s));
+        let m4_m = _mm_add_ps(_mm256_castps256_ps128(sum_m), _mm256_extractf128_ps(sum_m, 1));
+        let m4_s = _mm_add_ps(_mm256_castps256_ps128(sum_s), _mm256_extractf128_ps(sum_s, 1));
+        _mm_storel_epi64(m4_mid_dst.add(28) as *mut __m128i, _mm_castps_si128(m4_m));
+        _mm_storel_epi64(m4_side_dst.add(28) as *mut __m128i, _mm_castps_si128(m4_s));
+    }
+}
+
+/// Downsample 120 stereo frames into 60 m2 and 30 m4 samples for one sign (`r_sign = ±1.0`) via AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn downsample_subframe_signed_avx2_fma(
+    src: *const f32,
+    r_sign: f32,
+    m2_dst: *mut f32,
+    m4_dst: *mut f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let deint = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let sgn = _mm256_set1_ps(r_sign);
+        for blk in 0..7usize {
+            let p = src.add(blk * 32);
+            let v0 = _mm256_loadu_ps(p);
+            let v1 = _mm256_loadu_ps(p.add(8));
+            let v2 = _mm256_loadu_ps(p.add(16));
+            let v3 = _mm256_loadu_ps(p.add(24));
+            let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+            let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let l23 = _mm256_shuffle_ps(v2, v3, 0x88);
+            let r23 = _mm256_shuffle_ps(v2, v3, 0xDD);
+            let m01 = _mm256_fmadd_ps(r01, sgn, l01);
+            let m23 = _mm256_fmadd_ps(r23, sgn, l23);
+            let sum = _mm256_add_ps(_mm256_shuffle_ps(m01, m23, 0x88), _mm256_shuffle_ps(m01, m23, 0xDD));
+            _mm256_storeu_ps(m2_dst.add(blk * 8), _mm256_permutevar8x32_ps(sum, deint));
+            let m4 = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            _mm_storeu_ps(m4_dst.add(blk * 4), m4);
+        }
+        let p = src.add(224);
+        let v0 = _mm256_loadu_ps(p);
+        let v1 = _mm256_loadu_ps(p.add(8));
+        let z = _mm256_setzero_ps();
+        let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+        let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+        let m01 = _mm256_fmadd_ps(r01, sgn, l01);
+        let sum = _mm256_add_ps(_mm256_shuffle_ps(m01, z, 0x88), _mm256_shuffle_ps(m01, z, 0xDD));
+        _mm_storeu_ps(m2_dst.add(56), _mm256_castps256_ps128(_mm256_permutevar8x32_ps(sum, deint)));
+        let m4 = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        _mm_storel_epi64(m4_dst.add(28) as *mut __m128i, _mm_castps_si128(m4));
+    }
+}
+
+/// Downsample 120 stereo frames into 30 m4 samples only for one sign via AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn downsample_subframe_m4_only_avx2_fma(src: *const f32, r_sign: f32, m4_dst: *mut f32) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let sgn = _mm256_set1_ps(r_sign);
+        for blk in 0..7usize {
+            let p = src.add(blk * 32);
+            let v0 = _mm256_loadu_ps(p);
+            let v1 = _mm256_loadu_ps(p.add(8));
+            let v2 = _mm256_loadu_ps(p.add(16));
+            let v3 = _mm256_loadu_ps(p.add(24));
+            let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+            let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let l23 = _mm256_shuffle_ps(v2, v3, 0x88);
+            let r23 = _mm256_shuffle_ps(v2, v3, 0xDD);
+            let m01 = _mm256_fmadd_ps(r01, sgn, l01);
+            let m23 = _mm256_fmadd_ps(r23, sgn, l23);
+            let sum = _mm256_add_ps(_mm256_shuffle_ps(m01, m23, 0x88), _mm256_shuffle_ps(m01, m23, 0xDD));
+            let m4 = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            _mm_storeu_ps(m4_dst.add(blk * 4), m4);
+        }
+        let p = src.add(224);
+        let v0 = _mm256_loadu_ps(p);
+        let v1 = _mm256_loadu_ps(p.add(8));
+        let z = _mm256_setzero_ps();
+        let l01 = _mm256_shuffle_ps(v0, v1, 0x88);
+        let r01 = _mm256_shuffle_ps(v0, v1, 0xDD);
+        let m01 = _mm256_fmadd_ps(r01, sgn, l01);
+        let sum = _mm256_add_ps(_mm256_shuffle_ps(m01, z, 0x88), _mm256_shuffle_ps(m01, z, 0xDD));
+        let m4 = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        _mm_storel_epi64(m4_dst.add(28) as *mut __m128i, _mm_castps_si128(m4));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn hmax256_ps(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let m = _mm_max_ps(lo, hi);
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    _mm_cvtss_f32(m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn wsola_mid_side_sign_avx2_fma(
+    t: &[core::arch::x86_64::__m256; 8],
+) -> f32 {
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut em = _mm256_setzero_ps();
+        let mut es = _mm256_setzero_ps();
+        for blk in 0..4usize {
+            let v0 = t[blk * 2];
+            let v1 = t[blk * 2 + 1];
+            let l = _mm256_shuffle_ps(v0, v1, 0x88);
+            let r = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let m = _mm256_add_ps(l, r);
+            let s = _mm256_sub_ps(l, r);
+            em = _mm256_fmadd_ps(m, m, em);
+            es = _mm256_fmadd_ps(s, s, es);
+        }
+        let e_mid = hsum256_ps(em);
+        let e_side = hsum256_ps(es);
+        if e_side > e_mid * 4.0 { -1.0 } else { 1.0 }
+    }
+}
+
+/// Zero-prefix-scan short-lag cached coarse scan (Zones 0 & 1: lags `16..=120`, 2x step) via AVX2+FMA.
+/// NaN-safe zone reduction ensures NaN inputs never corrupt lag indices.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn wsola_coarse_scan_short_cached_avx2_fma(m2_hist_ptr: *const f32) -> (CoarseCand, CoarseCand) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let mp2 = m2_hist_ptr.add(284);
+        let eps2 = _mm256_set1_ps(4e-6f32);
+        let two = _mm256_set1_ps(2.0f32);
+        let neg_inf = _mm256_set1_ps(f32::MIN);
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let lane_off2 = _mm256_setr_epi32(0, -2, -4, -6, -8, -10, -12, -14);
+
+        macro_rules! score_2x {
+            ($c:expr, $e:expr) => {{
+                let ener = _mm256_add_ps($e, eps2);
+                let r0 = _mm256_rcp_ps(ener);
+                let r = _mm256_mul_ps(r0, _mm256_fnmadd_ps(ener, r0, two));
+                let abs_c = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256($c), abs_mask));
+                _mm256_mul_ps(_mm256_mul_ps($c, abs_c), r)
+            }};
+        }
+
+        macro_rules! finish_zone_avx2 {
+            ($best_sc:expr, $best_lg:expr) => {{
+                let is_ord = _mm256_cmp_ps($best_sc, $best_sc, _CMP_ORD_Q);
+                let clean_sc = _mm256_blendv_ps(neg_inf, $best_sc, is_ord);
+                let max_s = hmax256_ps(clean_sc);
+                let eq = _mm256_movemask_ps(_mm256_and_ps(
+                    is_ord,
+                    _mm256_cmp_ps(clean_sc, _mm256_set1_ps(max_s), _CMP_EQ_OQ),
+                )) as u32;
+                let mut lgs = [0i32; 8];
+                _mm256_storeu_si256(lgs.as_mut_ptr() as *mut __m256i, $best_lg);
+                let lane = if eq == 0 { 0usize } else { (31 - eq.leading_zeros()) as usize };
+                CoarseCand {
+                    lag: lgs[lane] as usize,
+                    radius: 1,
+                    score: if eq == 0 { f32::MIN } else { max_s },
+                }
+            }};
+        }
+
+        // Zone 0: lags 16..=56 (offsets 48 [5 valid lanes], 40, 32).
+        let tb0 = _mm256_set1_ps(*mp2.add(60));
+        let v48 = _mm256_loadu_ps(mp2.add(48));
+        let v40 = _mm256_loadu_ps(mp2.add(40));
+        let v32 = _mm256_loadu_ps(mp2.add(32));
+        let mut c48 = _mm256_mul_ps(tb0, v48);
+        let mut e48 = _mm256_mul_ps(v48, v48);
+        let mut c40 = _mm256_mul_ps(tb0, v40);
+        let mut e40 = _mm256_mul_ps(v40, v40);
+        let mut c32 = _mm256_mul_ps(tb0, v32);
+        let mut e32 = _mm256_mul_ps(v32, v32);
+        for k in 1..16usize {
+            let tb = _mm256_set1_ps(*mp2.add(60 + k));
+            let v48 = _mm256_loadu_ps(mp2.add(48 + k));
+            let v40 = _mm256_loadu_ps(mp2.add(40 + k));
+            let v32 = _mm256_loadu_ps(mp2.add(32 + k));
+            c48 = _mm256_fmadd_ps(tb, v48, c48);
+            e48 = _mm256_fmadd_ps(v48, v48, e48);
+            c40 = _mm256_fmadd_ps(tb, v40, c40);
+            e40 = _mm256_fmadd_ps(v40, v40, e40);
+            c32 = _mm256_fmadd_ps(tb, v32, c32);
+            e32 = _mm256_fmadd_ps(v32, v32, e32);
+        }
+        let mask5 = _mm256_castsi256_ps(_mm256_setr_epi32(-1, -1, -1, -1, -1, 0, 0, 0));
+        let sc48 = _mm256_blendv_ps(neg_inf, score_2x!(c48, e48), mask5);
+        let sc40 = score_2x!(c40, e40);
+        let sc32 = score_2x!(c32, e32);
+
+        let mut best_sc = sc32;
+        let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(56), lane_off2);
+        let lg40 = _mm256_add_epi32(_mm256_set1_epi32(40), lane_off2);
+        let gt = _mm256_cmp_ps(sc40, best_sc, _CMP_GT_OQ);
+        best_sc = _mm256_blendv_ps(best_sc, sc40, gt);
+        best_lg = _mm256_blendv_epi8(best_lg, lg40, _mm256_castps_si256(gt));
+        let lg48 = _mm256_add_epi32(_mm256_set1_epi32(24), lane_off2);
+        let gt = _mm256_cmp_ps(sc48, best_sc, _CMP_GT_OQ);
+        best_sc = _mm256_blendv_ps(best_sc, sc48, gt);
+        best_lg = _mm256_blendv_epi8(best_lg, lg48, _mm256_castps_si256(gt));
+        let z0 = finish_zone_avx2!(best_sc, best_lg);
+
+        // Zone 1: lags 58..=120 (offsets 24, 16, 8, 0).
+        let v24 = _mm256_loadu_ps(mp2.add(24));
+        let v16 = _mm256_loadu_ps(mp2.add(16));
+        let v8 = _mm256_loadu_ps(mp2.add(8));
+        let v0 = _mm256_loadu_ps(mp2);
+        let mut c24 = _mm256_mul_ps(tb0, v24);
+        let mut e24 = _mm256_mul_ps(v24, v24);
+        let mut c16 = _mm256_mul_ps(tb0, v16);
+        let mut e16 = _mm256_mul_ps(v16, v16);
+        let mut c8 = _mm256_mul_ps(tb0, v8);
+        let mut e8 = _mm256_mul_ps(v8, v8);
+        let mut c0 = _mm256_mul_ps(tb0, v0);
+        let mut e0 = _mm256_mul_ps(v0, v0);
+        for k in 1..16usize {
+            let tb = _mm256_set1_ps(*mp2.add(60 + k));
+            let v24 = _mm256_loadu_ps(mp2.add(24 + k));
+            let v16 = _mm256_loadu_ps(mp2.add(16 + k));
+            let v8 = _mm256_loadu_ps(mp2.add(8 + k));
+            let v0 = _mm256_loadu_ps(mp2.add(k));
+            c24 = _mm256_fmadd_ps(tb, v24, c24);
+            e24 = _mm256_fmadd_ps(v24, v24, e24);
+            c16 = _mm256_fmadd_ps(tb, v16, c16);
+            e16 = _mm256_fmadd_ps(v16, v16, e16);
+            c8 = _mm256_fmadd_ps(tb, v8, c8);
+            e8 = _mm256_fmadd_ps(v8, v8, e8);
+            c0 = _mm256_fmadd_ps(tb, v0, c0);
+            e0 = _mm256_fmadd_ps(v0, v0, e0);
+        }
+        let sc24 = score_2x!(c24, e24);
+        let sc16 = score_2x!(c16, e16);
+        let sc8 = score_2x!(c8, e8);
+        let sc0 = score_2x!(c0, e0);
+
+        let mut best_sc = sc24;
+        let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(72), lane_off2);
+        let lg16 = _mm256_add_epi32(_mm256_set1_epi32(88), lane_off2);
+        let gt = _mm256_cmp_ps(sc16, best_sc, _CMP_GT_OQ);
+        best_sc = _mm256_blendv_ps(best_sc, sc16, gt);
+        best_lg = _mm256_blendv_epi8(best_lg, lg16, _mm256_castps_si256(gt));
+        let lg8 = _mm256_add_epi32(_mm256_set1_epi32(104), lane_off2);
+        let gt = _mm256_cmp_ps(sc8, best_sc, _CMP_GT_OQ);
+        best_sc = _mm256_blendv_ps(best_sc, sc8, gt);
+        best_lg = _mm256_blendv_epi8(best_lg, lg8, _mm256_castps_si256(gt));
+        let lg0 = _mm256_add_epi32(_mm256_set1_epi32(120), lane_off2);
+        let gt = _mm256_cmp_ps(sc0, best_sc, _CMP_GT_OQ);
+        best_sc = _mm256_blendv_ps(best_sc, sc0, gt);
+        best_lg = _mm256_blendv_epi8(best_lg, lg0, _mm256_castps_si256(gt));
+        let z1 = finish_zone_avx2!(best_sc, best_lg);
+
+        (z0, z1)
+    }
+}
+
+/// Zero-prefix-scan long-lag cached coarse scan (Zones 2, 3, 4: lags `124..=600`, 4x step) via AVX2+FMA
+/// with 4x neighbor-guided narrowing (`radius = 1`) and NaN-safe zone reduction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [CoarseCand; 3] {
+    unsafe {
+        use core::arch::x86_64::*;
+        let mp4 = m4_hist_ptr.add(22);
+        let eps4 = _mm256_set1_ps(16e-6f32);
+        let two = _mm256_set1_ps(2.0f32);
+        let neg_inf = _mm256_set1_ps(f32::MIN);
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let lane_off4 = _mm256_setr_epi32(0, -4, -8, -12, -16, -20, -24, -28);
+
+        macro_rules! score_4x {
+            ($c:expr, $e:expr) => {{
+                let ener = _mm256_add_ps($e, eps4);
+                let r0 = _mm256_rcp_ps(ener);
+                let r = _mm256_mul_ps(r0, _mm256_fnmadd_ps(ener, r0, two));
+                let abs_c = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256($c), abs_mask));
+                _mm256_mul_ps(_mm256_mul_ps($c, abs_c), r)
+            }};
+        }
+
+        macro_rules! scan_4vecs {
+            ($o0:expr, $o1:expr, $o2:expr, $o3:expr) => {{
+                let tb0 = _mm256_set1_ps(*mp4.add(150));
+                let v0 = _mm256_loadu_ps(mp4.add($o0));
+                let v1 = _mm256_loadu_ps(mp4.add($o1));
+                let v2 = _mm256_loadu_ps(mp4.add($o2));
+                let v3 = _mm256_loadu_ps(mp4.add($o3));
+                let mut c0 = _mm256_mul_ps(tb0, v0);
+                let mut e0 = _mm256_mul_ps(v0, v0);
+                let mut c1 = _mm256_mul_ps(tb0, v1);
+                let mut e1 = _mm256_mul_ps(v1, v1);
+                let mut c2 = _mm256_mul_ps(tb0, v2);
+                let mut e2 = _mm256_mul_ps(v2, v2);
+                let mut c3 = _mm256_mul_ps(tb0, v3);
+                let mut e3 = _mm256_mul_ps(v3, v3);
+                for k in 1..8usize {
+                    let tb = _mm256_set1_ps(*mp4.add(150 + k));
+                    let v0 = _mm256_loadu_ps(mp4.add($o0 + k));
+                    let v1 = _mm256_loadu_ps(mp4.add($o1 + k));
+                    let v2 = _mm256_loadu_ps(mp4.add($o2 + k));
+                    let v3 = _mm256_loadu_ps(mp4.add($o3 + k));
+                    c0 = _mm256_fmadd_ps(tb, v0, c0);
+                    e0 = _mm256_fmadd_ps(v0, v0, e0);
+                    c1 = _mm256_fmadd_ps(tb, v1, c1);
+                    e1 = _mm256_fmadd_ps(v1, v1, e1);
+                    c2 = _mm256_fmadd_ps(tb, v2, c2);
+                    e2 = _mm256_fmadd_ps(v2, v2, e2);
+                    c3 = _mm256_fmadd_ps(tb, v3, c3);
+                    e3 = _mm256_fmadd_ps(v3, v3, e3);
+                }
+                (score_4x!(c0, e0), score_4x!(c1, e1), score_4x!(c2, e2), score_4x!(c3, e3))
+            }};
+        }
+
+        let mut sc_tbl = [f32::MIN; 120];
+        let sp = sc_tbl.as_mut_ptr();
+
+        // Zone 2: offsets 112, 104, 96, 88 (lags 124..=248)
+        let (sc112, sc104, sc96, sc88) = scan_4vecs!(112, 104, 96, 88);
+        _mm256_storeu_ps(sp.add(112), sc112);
+        _mm256_storeu_ps(sp.add(104), sc104);
+        _mm256_storeu_ps(sp.add(96), sc96);
+        _mm256_storeu_ps(sp.add(88), sc88);
+
+        // Zone 3: offsets 80, 72, 64, 56 (lags 252..=376)
+        let (sc80, sc72, sc64, sc56) = scan_4vecs!(80, 72, 64, 56);
+        _mm256_storeu_ps(sp.add(80), sc80);
+        _mm256_storeu_ps(sp.add(72), sc72);
+        _mm256_storeu_ps(sp.add(64), sc64);
+        _mm256_storeu_ps(sp.add(56), sc56);
+
+        // Zone 4: offsets 48, 40, 32, 24 and 16, 8, 0 (lags 380..=600)
+        let (sc48, sc40, sc32, sc24) = scan_4vecs!(48, 40, 32, 24);
+        _mm256_storeu_ps(sp.add(48), sc48);
+        _mm256_storeu_ps(sp.add(40), sc40);
+        _mm256_storeu_ps(sp.add(32), sc32);
+        _mm256_storeu_ps(sp.add(24), sc24);
+
+        let tb0 = _mm256_set1_ps(*mp4.add(150));
+        let v16 = _mm256_loadu_ps(mp4.add(16));
+        let v8 = _mm256_loadu_ps(mp4.add(8));
+        let v0 = _mm256_loadu_ps(mp4);
+        let mut c16 = _mm256_mul_ps(tb0, v16);
+        let mut e16 = _mm256_mul_ps(v16, v16);
+        let mut c8 = _mm256_mul_ps(tb0, v8);
+        let mut e8 = _mm256_mul_ps(v8, v8);
+        let mut c0 = _mm256_mul_ps(tb0, v0);
+        let mut e0 = _mm256_mul_ps(v0, v0);
+        for k in 1..8usize {
+            let tb = _mm256_set1_ps(*mp4.add(150 + k));
+            let v16 = _mm256_loadu_ps(mp4.add(16 + k));
+            let v8 = _mm256_loadu_ps(mp4.add(8 + k));
+            let v0 = _mm256_loadu_ps(mp4.add(k));
+            c16 = _mm256_fmadd_ps(tb, v16, c16);
+            e16 = _mm256_fmadd_ps(v16, v16, e16);
+            c8 = _mm256_fmadd_ps(tb, v8, c8);
+            e8 = _mm256_fmadd_ps(v8, v8, e8);
+            c0 = _mm256_fmadd_ps(tb, v0, c0);
+            e0 = _mm256_fmadd_ps(v0, v0, e0);
+        }
+        let sc16 = score_4x!(c16, e16);
+        let sc8 = score_4x!(c8, e8);
+        let sc0 = score_4x!(c0, e0);
+        _mm256_storeu_ps(sp.add(16), sc16);
+        _mm256_storeu_ps(sp.add(8), sc8);
+        _mm256_storeu_ps(sp, sc0);
+
+        macro_rules! finish_zone_long_avx2 {
+            ($best_sc:expr, $best_lg:expr) => {{
+                let is_ord = _mm256_cmp_ps($best_sc, $best_sc, _CMP_ORD_Q);
+                let clean_sc = _mm256_blendv_ps(neg_inf, $best_sc, is_ord);
+                let max_s = hmax256_ps(clean_sc);
+                let eq = _mm256_movemask_ps(_mm256_and_ps(
+                    is_ord,
+                    _mm256_cmp_ps(clean_sc, _mm256_set1_ps(max_s), _CMP_EQ_OQ),
+                )) as u32;
+                let mut lgs = [0i32; 8];
+                _mm256_storeu_si256(lgs.as_mut_ptr() as *mut __m256i, $best_lg);
+                let lane = if eq == 0 { 0usize } else { (31 - eq.leading_zeros()) as usize };
+                let raw_lag = lgs[lane] as usize;
+                let (narrow_lag, radius) = if eq != 0 && (124..=600).contains(&raw_lag) {
+                    let idx = (600 - raw_lag) / 4;
+                    let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
+                    let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
+                    if s_lo > s_hi {
+                        (raw_lag - 1, 1usize)
+                    } else {
+                        ((raw_lag + 1).min(600), 1usize)
+                    }
+                } else {
+                    (raw_lag, 2usize)
+                };
+                CoarseCand {
+                    lag: narrow_lag,
+                    radius,
+                    score: if eq == 0 { f32::MIN } else { max_s },
+                }
+            }};
+        }
+
+        macro_rules! merge_vec {
+            ($best_sc:expr, $best_lg:expr, $sc:expr, $base_lag:expr) => {{
+                let lg = _mm256_add_epi32(_mm256_set1_epi32($base_lag), lane_off4);
+                let gt = _mm256_cmp_ps($sc, $best_sc, _CMP_GT_OQ);
+                $best_sc = _mm256_blendv_ps($best_sc, $sc, gt);
+                $best_lg = _mm256_blendv_epi8($best_lg, lg, _mm256_castps_si256(gt));
+            }};
+        }
+
+        // Zone 2: 112 (152..124), 104 (184..156), 96 (216..188), 88 (248..220)
+        let mut best_sc = sc112;
+        let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(152), lane_off4);
+        merge_vec!(best_sc, best_lg, sc104, 184);
+        merge_vec!(best_sc, best_lg, sc96, 216);
+        merge_vec!(best_sc, best_lg, sc88, 248);
+        let z2 = finish_zone_long_avx2!(best_sc, best_lg);
+
+        // Zone 3: 80 (280..252), 72 (312..284), 64 (344..316), 56 (376..348)
+        let mut best_sc = sc80;
+        let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(280), lane_off4);
+        merge_vec!(best_sc, best_lg, sc72, 312);
+        merge_vec!(best_sc, best_lg, sc64, 344);
+        merge_vec!(best_sc, best_lg, sc56, 376);
+        let z3 = finish_zone_long_avx2!(best_sc, best_lg);
+
+        // Zone 4: 48 (408..380) .. 0 (600..572)
+        let mut best_sc = sc48;
+        let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(408), lane_off4);
+        merge_vec!(best_sc, best_lg, sc40, 440);
+        merge_vec!(best_sc, best_lg, sc32, 472);
+        merge_vec!(best_sc, best_lg, sc24, 504);
+        merge_vec!(best_sc, best_lg, sc16, 536);
+        merge_vec!(best_sc, best_lg, sc8, 568);
+        merge_vec!(best_sc, best_lg, sc0, 600);
+        let z4 = finish_zone_long_avx2!(best_sc, best_lg);
+
+        [z2, z3, z4]
+    }
+}
+
+/// Evaluate 3 consecutive lags `[lo, lo+1, lo+2]` at full 32-frame stereo resolution via AVX2+FMA
+/// with O(1) sliding-window energy.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn eval_3_consec_lags_full_avx2_fma(
+    h_ptr: *const f32,
+    template_start: usize,
+    t: &[core::arch::x86_64::__m256; 8],
+    lo: usize,
+) -> [f32; 3] {
+    unsafe {
+        use core::arch::x86_64::*;
+        let p0 = h_ptr.add((template_start - lo) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+
+        let mut c0 = _mm256_setzero_ps();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut e0 = _mm256_setzero_ps();
+        for (blk, &tv) in t.iter().enumerate() {
+            let off = blk * 8;
+            let x0 = _mm256_loadu_ps(p0.add(off));
+            let x1 = _mm256_loadu_ps(p1.add(off));
+            let x2 = _mm256_loadu_ps(p2.add(off));
+            c0 = _mm256_fmadd_ps(tv, x0, c0);
+            c1 = _mm256_fmadd_ps(tv, x1, c1);
+            c2 = _mm256_fmadd_ps(tv, x2, c2);
+            e0 = _mm256_fmadd_ps(x0, x0, e0);
+        }
+
+        let corr0 = hsum256_ps(c0);
+        let corr1 = hsum256_ps(c1);
+        let corr2 = hsum256_ps(c2);
+        let ener0 = hsum256_ps(e0);
+
+        let a1_l = *p1;
+        let a1_r = *p1.add(1);
+        let d1_l = *p0.add(62);
+        let d1_r = *p0.add(63);
+        let ener1 = (ener0 + (a1_l * a1_l + a1_r * a1_r) - (d1_l * d1_l + d1_r * d1_r)).max(0.0);
+
+        let a2_l = *p2;
+        let a2_r = *p2.add(1);
+        let d2_l = *p0.add(60);
+        let d2_r = *p0.add(61);
+        let ener2 = (ener1 + (a2_l * a2_l + a2_r * a2_r) - (d2_l * d2_l + d2_r * d2_r)).max(0.0);
+
+        [
+            (corr0 * corr0.abs()) / (ener0 + 1e-6f32),
+            (corr1 * corr1.abs()) / (ener1 + 1e-6f32),
+            (corr2 * corr2.abs()) / (ener2 + 1e-6f32),
+        ]
+    }
+}
+
+/// Evaluate 4 lags at full 32-frame stereo resolution via AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn eval_4_lags_full_avx2_fma(
+    h_ptr: *const f32,
+    template_start: usize,
+    t: &[core::arch::x86_64::__m256; 8],
+    lags: [usize; 4],
+) -> [f32; 4] {
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut out = [0.0f32; 4];
+        for (idx, &lag) in lags.iter().enumerate() {
+            let cp = h_ptr.add((template_start - lag) * 2);
+            let mut c = _mm256_setzero_ps();
+            let mut e = _mm256_setzero_ps();
+            for (blk, &tv) in t.iter().enumerate() {
+                let x = _mm256_loadu_ps(cp.add(blk * 8));
+                c = _mm256_fmadd_ps(tv, x, c);
+                e = _mm256_fmadd_ps(x, x, e);
+            }
+            let corr = hsum256_ps(c);
+            let ener = hsum256_ps(e) + 1e-6f32;
+            out[idx] = (corr * corr.abs()) / ener;
+        }
+        out
+    }
+}
+
+/// Cached AVX2+FMA pitch period finder: lazily syncs only dirty subframes of `CoarseHistoryCache`
+/// for the chosen Mid/Side sign, reusing already-loaded template vectors `t[0..8]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline(never)]
+unsafe fn find_best_pitch_period_cached_avx2_fma(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+    t: &[core::arch::x86_64::__m256; 8],
+) -> (usize, f32) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let h_ptr = history.as_ptr();
+
+        let mut te0 = _mm256_mul_ps(t[0], t[0]);
+        let mut te1 = _mm256_mul_ps(t[1], t[1]);
+        te0 = _mm256_fmadd_ps(t[2], t[2], te0);
+        te1 = _mm256_fmadd_ps(t[3], t[3], te1);
+        te0 = _mm256_fmadd_ps(t[4], t[4], te0);
+        te1 = _mm256_fmadd_ps(t[5], t[5], te1);
+        te0 = _mm256_fmadd_ps(t[6], t[6], te0);
+        te1 = _mm256_fmadd_ps(t[7], t[7], te1);
+        let tmpl_energy = hsum256_ps(_mm256_add_ps(te0, te1));
+        let early_exit_thresh = tmpl_energy * 0.985;
+
+        let eval_lag = |lag: usize| -> f32 {
+            let cp = h_ptr.add((template_start - lag) * 2);
+            let mut c0 = _mm256_setzero_ps();
+            let mut c1 = _mm256_setzero_ps();
+            let mut e0 = _mm256_setzero_ps();
+            let mut e1 = _mm256_setzero_ps();
+            for blk in 0..4usize {
+                let x0 = _mm256_loadu_ps(cp.add(blk * 16));
+                let x1 = _mm256_loadu_ps(cp.add(blk * 16 + 8));
+                c0 = _mm256_fmadd_ps(t[blk * 2], x0, c0);
+                c1 = _mm256_fmadd_ps(t[blk * 2 + 1], x1, c1);
+                e0 = _mm256_fmadd_ps(x0, x0, e0);
+                e1 = _mm256_fmadd_ps(x1, x1, e1);
+            }
+            let corr = hsum256_ps(_mm256_add_ps(c0, c1));
+            let ener = hsum256_ps(_mm256_add_ps(e0, e1)) + 1e-6f32;
+            (corr * corr.abs()) / ener
+        };
+
+        let mut best_lag = SUBFRAME_FRAMES;
+        let mut best_score = f32::MIN;
+        let mut best_center_score = f32::MIN;
+        let mut best_sm: Option<f32> = None;
+        let mut best_sp: Option<f32> = None;
+
+        macro_rules! refine_cand {
+            ($cand:expr) => {{
+                let cand: CoarseCand = $cand;
+                let lo = cand.lag.saturating_sub(cand.radius).max(16);
+                let hi = (cand.lag + cand.radius).min(600);
+                let count = hi - lo + 1;
+                let mut local_scores = [0.0f32; 5];
+                if count == 3 {
+                    let s3 = eval_3_consec_lags_full_avx2_fma(h_ptr, template_start, t, lo);
+                    local_scores[0..3].copy_from_slice(&s3);
+                } else if count == 4 {
+                    let s4 = eval_4_lags_full_avx2_fma(h_ptr, template_start, t, [lo, lo + 1, lo + 2, lo + 3]);
+                    local_scores[0..4].copy_from_slice(&s4);
+                } else {
+                    for (idx, lag) in (lo..=hi).enumerate() {
+                        local_scores[idx] = eval_lag(lag);
+                    }
+                }
+                let mut local_lag = cand.lag;
+                let mut local_score = f32::MIN;
+                let mut local_idx = 0usize;
+                for (idx, &score) in local_scores.iter().enumerate().take(count) {
+                    if score > local_score {
+                        local_score = score;
+                        local_lag = lo + idx;
+                        local_idx = idx;
+                    }
+                }
+                let mut cmp_score = local_score;
+                if local_idx > 0 && local_lag < hi {
+                    let s_m = local_scores[local_idx - 1];
+                    let s_p = local_scores[local_idx + 1];
+                    let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                    if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                        let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                        cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                    }
+                }
+                let threshold = if best_score == f32::MIN {
+                    f32::MIN
+                } else {
+                    best_score + best_score.abs() * 0.002
+                };
+                if cmp_score > threshold {
+                    best_score = cmp_score;
+                    best_center_score = local_score;
+                    best_lag = local_lag;
+                    best_sm = if local_idx > 0 { Some(local_scores[local_idx - 1]) } else { None };
+                    best_sp = if local_lag < hi { Some(local_scores[local_idx + 1]) } else { None };
+                }
+            }};
+        }
+
+        let r_sign = wsola_mid_side_sign_avx2_fma(t);
+        let m2_head = hist_head / 4;
+        let m4_head = hist_head / 8;
+        let (m2_ptr, m4_ptr, dirty_mask) = if r_sign > 0.0 {
+            (
+                coarse.m2_mid.as_mut_ptr().add(m2_head),
+                coarse.m4_mid.as_mut_ptr().add(m4_head),
+                &mut coarse.dirty_mid_mask,
+            )
+        } else {
+            (
+                coarse.m2_side.as_mut_ptr().add(m2_head),
+                coarse.m4_side.as_mut_ptr().add(m4_head),
+                &mut coarse.dirty_side_mask,
+            )
+        };
+
+        let short_dirty = *dirty_mask & 0x03;
+        if short_dirty != 0 {
+            if (short_dirty & 0x01) != 0 {
+                downsample_subframe_signed_avx2_fma(
+                    h_ptr.add(5 * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m2_ptr.add(5 * M2_SUBFRAME_LEN),
+                    m4_ptr.add(5 * M4_SUBFRAME_LEN),
+                );
+            }
+            if (short_dirty & 0x02) != 0 {
+                downsample_subframe_signed_avx2_fma(
+                    h_ptr.add(4 * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m2_ptr.add(4 * M2_SUBFRAME_LEN),
+                    m4_ptr.add(4 * M4_SUBFRAME_LEN),
+                );
+            }
+            *dirty_mask &= !0x03;
+        }
+
+        let (z0, z1) = wsola_coarse_scan_short_cached_avx2_fma(m2_ptr);
+        let short_max = z0.score.max(z1.score);
+        if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
+            refine_cand!(z0);
+        }
+        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+            refine_cand!(z1);
+        }
+
+        if best_score < early_exit_thresh {
+            let mut rem = *dirty_mask & 0x3F;
+            while rem != 0 {
+                let b = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let s = 5 - b;
+                downsample_subframe_m4_only_avx2_fma(
+                    h_ptr.add(s * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m4_ptr.add(s * M4_SUBFRAME_LEN),
+                );
+            }
+            *dirty_mask = 0;
+
+            let [z2, z3, z4] = wsola_coarse_scan_long_cached_avx2_fma(m4_ptr);
+            let long_max = z2.score.max(z3.score).max(z4.score);
+            let mut refined_coarse = f32::MIN;
+            for z in [z2, z3, z4] {
+                if best_score >= early_exit_thresh {
+                    break;
+                }
+                if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
+                    refine_cand!(z);
+                    if z.score > refined_coarse {
+                        refined_coarse = z.score;
+                    }
+                }
+            }
+        }
+
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = best_sm.unwrap_or_else(|| eval_lag(best_lag - 1));
+            let s_p = best_sp.unwrap_or_else(|| eval_lag(best_lag + 1));
+            parabolic_sub_sample_free(s_m, best_center_score, s_p)
+        } else {
+            0.0
+        };
+        (best_lag, frac)
+    }
+}
+
+/// Vectorized AVX2+FMA stereo linear interpolation for `n_frames` frames (`n_frames * 2` floats).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn lerp_stereo_chunk_avx2_fma(
+    src_ptr: *const f32,
+    dst_ptr: *mut f32,
+    n_frames: usize,
+    a1: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let n_floats = n_frames * 2;
+        if a1 == 0.0 {
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, n_floats);
+            return;
+        }
+        let va = _mm256_set1_ps(a1);
+        let mut i = 0usize;
+        while i + 8 <= n_floats {
+            let h0 = _mm256_loadu_ps(src_ptr.add(i));
+            let h1 = _mm256_loadu_ps(src_ptr.add(i + 2));
+            _mm256_storeu_ps(dst_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), va, h0));
+            i += 8;
+        }
+        while i < n_floats {
+            let h0 = *src_ptr.add(i);
+            *dst_ptr.add(i) = h0 + (*src_ptr.add(i + 2) - h0) * a1;
+            i += 1;
+        }
+    }
+}
+
+/// Vectorized AVX2+FMA crossfade blend of two interpolated stereo segments.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn lerp_xfade_chunk_avx2_fma(
+    src0_ptr: *const f32,
+    src1_ptr: *const f32,
+    w_ptr: *const f32,
+    dst_ptr: *mut f32,
+    n_frames: usize,
+    a1: f32,
+    a2: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let n_floats = n_frames * 2;
+        let va1 = _mm256_set1_ps(a1);
+        let va2 = _mm256_set1_ps(a2);
+        let mut i = 0usize;
+        while i + 8 <= n_floats {
+            let b0 = _mm256_loadu_ps(src0_ptr.add(i));
+            let b1 = _mm256_loadu_ps(src0_ptr.add(i + 2));
+            let v0 = _mm256_fmadd_ps(_mm256_sub_ps(b1, b0), va1, b0);
+            let n0 = _mm256_loadu_ps(src1_ptr.add(i));
+            let n1 = _mm256_loadu_ps(src1_ptr.add(i + 2));
+            let v1 = _mm256_fmadd_ps(_mm256_sub_ps(n1, n0), va2, n0);
+            let w = _mm256_loadu_ps(w_ptr.add(i));
+            _mm256_storeu_ps(dst_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(v1, v0), w, v0));
+            i += 8;
+        }
+        while i < n_floats {
+            let b0 = *src0_ptr.add(i);
+            let v0 = b0 + (*src0_ptr.add(i + 2) - b0) * a1;
+            let n0 = *src1_ptr.add(i);
+            let v1 = n0 + (*src1_ptr.add(i + 2) - n0) * a2;
+            let w = *w_ptr.add(i);
+            *dst_ptr.add(i) = v0 + (v1 - v0) * w;
+            i += 1;
+        }
+    }
+}
+
+/// Straight-line consecutive PLC fast path for AVX2+FMA (`pitch_lag >= 120`, constant attenuation).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn synthesize_wsola_consec_fast_avx2_fma(
+    hist_ptr: *const f32,
+    raw_ptr: *mut f32,
+    out_ptr: *mut f32,
+    tail_ptr: *mut f32,
+    pitch_lag: usize,
+    base_start: usize,
+    safe_limit: usize,
+    a1: f32,
+    att_val: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let wp_consec = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+        let hp = hist_ptr.add(base_start * 2);
+        let v_a1 = _mm256_set1_ps(a1);
+        let v_att = _mm256_set1_ps(att_val);
+
+        if a1 == 0.0 {
+            for blk in 0..8usize {
+                let i = blk * 8;
+                let raw = _mm256_loadu_ps(hp.add(i));
+                _mm256_storeu_ps(raw_ptr.add(i), raw);
+                let att = _mm256_mul_ps(raw, v_att);
+                let w_in = _mm256_loadu_ps(wp_consec.add(i));
+                let tail = _mm256_loadu_ps(tail_ptr.add(i));
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(att, tail), w_in, tail));
+            }
+            let mut i = 64usize;
+            while i < SUBFRAME_STEREO_SAMPLES {
+                let raw = _mm256_loadu_ps(hp.add(i));
+                _mm256_storeu_ps(raw_ptr.add(i), raw);
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_mul_ps(raw, v_att));
+                i += 8;
+            }
+            let tail_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+            if tail_off + CROSSFADE_FRAMES <= safe_limit {
+                let thp = hist_ptr.add((base_start + tail_off) * 2);
+                for blk in 0..8usize {
+                    let j = blk * 8;
+                    _mm256_storeu_ps(tail_ptr.add(j), _mm256_mul_ps(_mm256_loadu_ps(thp.add(j)), v_att));
+                }
+                return;
+            }
+        } else {
+            for blk in 0..8usize {
+                let i = blk * 8;
+                let h0 = _mm256_loadu_ps(hp.add(i));
+                let h1 = _mm256_loadu_ps(hp.add(i + 2));
+                let raw = _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), v_a1, h0);
+                _mm256_storeu_ps(raw_ptr.add(i), raw);
+                let att = _mm256_mul_ps(raw, v_att);
+                let w_in = _mm256_loadu_ps(wp_consec.add(i));
+                let tail = _mm256_loadu_ps(tail_ptr.add(i));
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(att, tail), w_in, tail));
+            }
+            let mut i = 64usize;
+            while i < SUBFRAME_STEREO_SAMPLES {
+                let h0 = _mm256_loadu_ps(hp.add(i));
+                let h1 = _mm256_loadu_ps(hp.add(i + 2));
+                let raw = _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), v_a1, h0);
+                _mm256_storeu_ps(raw_ptr.add(i), raw);
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_mul_ps(raw, v_att));
+                i += 8;
+            }
+            let tail_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+            if tail_off + CROSSFADE_FRAMES <= safe_limit {
+                let thp = hist_ptr.add((base_start + tail_off) * 2);
+                for blk in 0..8usize {
+                    let j = blk * 8;
+                    let h0 = _mm256_loadu_ps(thp.add(j));
+                    let h1 = _mm256_loadu_ps(thp.add(j + 2));
+                    let raw = _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), v_a1, h0);
+                    _mm256_storeu_ps(tail_ptr.add(j), _mm256_mul_ps(raw, v_att));
+                }
+                return;
+            }
+        }
+
+        // Tail wraps across pitch_lag or hits end of history: scalar fallback for the 32-frame tail.
+        let mut cycle_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+        for i in 0..CROSSFADE_FRAMES {
+            let idx = base_start + cycle_off;
+            let (rl, rr) = if idx >= HISTORY_FRAMES - 1 {
+                (*hist_ptr.add((HISTORY_FRAMES - 1) * 2), *hist_ptr.add((HISTORY_FRAMES - 1) * 2 + 1))
+            } else {
+                let p = idx * 2;
+                let hl0 = *hist_ptr.add(p);
+                let hr0 = *hist_ptr.add(p + 1);
+                (
+                    hl0 + (*hist_ptr.add(p + 2) - hl0) * a1,
+                    hr0 + (*hist_ptr.add(p + 3) - hr0) * a1,
+                )
+            };
+            *tail_ptr.add(i * 2) = rl * att_val;
+            *tail_ptr.add(i * 2 + 1) = rr * att_val;
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        }
+    }
+}
+
+/// General AVX2+FMA WSOLA synthesizer (tick-1, wrap, fade-out) with tick-1 onset splice applied
+/// to BOTH `raw_dst` AND `out` so tick-3 history never inherits an unspliced step.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn synthesize_wsola_avx2_fma(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    pitch_lag: usize,
+    base_start: usize,
+    a1: f32,
+    clamp_last: bool,
+    use_xfade: bool,
+    xfade_start: usize,
+    xfade_row: &[f32; 16],
+    xfade_stereo_row: &[f32; 32],
+    next_start: usize,
+    a2: f32,
+    start_attenuation: f32,
+    target_attenuation: f32,
+    is_tick1: bool,
+    last_l: f32,
+    last_r: f32,
+    slope_l: f32,
+    slope_r: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let h_ptr = hist.as_ptr();
+        let raw_ptr = raw_dst.as_mut_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let tail_ptr = plc_recovery_tail.as_mut_ptr();
+
+        let safe_limit = if clamp_last {
+            (HISTORY_FRAMES - 1).saturating_sub(base_start).min(pitch_lag)
+        } else {
+            pitch_lag
+        };
+
+        // 1. Fill raw_dst[0..240] using vectorized contiguous chunks.
+        let mut written = 0usize;
+        let mut cycle_off = 0usize;
+        while written < SUBFRAME_FRAMES {
+            let rem = SUBFRAME_FRAMES - written;
+            if !use_xfade && cycle_off < safe_limit {
+                let n = rem.min(safe_limit - cycle_off);
+                lerp_stereo_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    raw_ptr.add(written * 2),
+                    n,
+                    a1,
+                );
+                written += n;
+                cycle_off += n;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else if use_xfade && cycle_off < xfade_start && cycle_off < safe_limit {
+                let n = rem.min(xfade_start - cycle_off).min(safe_limit - cycle_off);
+                lerp_stereo_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    raw_ptr.add(written * 2),
+                    n,
+                    a1,
+                );
+                written += n;
+                cycle_off += n;
+            } else if use_xfade && cycle_off >= xfade_start && cycle_off < safe_limit {
+                let n = rem.min(safe_limit - cycle_off);
+                let k0 = cycle_off - xfade_start;
+                lerp_xfade_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    h_ptr.add((next_start + cycle_off) * 2),
+                    xfade_stereo_row.as_ptr().add(k0 * 2),
+                    raw_ptr.add(written * 2),
+                    n,
+                    a1,
+                    a2,
+                );
+                written += n;
+                cycle_off += n;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else {
+                // Single clamped frame at end of history.
+                let idx = base_start + cycle_off;
+                let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                    (*h_ptr.add((HISTORY_FRAMES - 1) * 2), *h_ptr.add((HISTORY_FRAMES - 1) * 2 + 1))
+                } else {
+                    let p = idx * 2;
+                    let hl0 = *h_ptr.add(p);
+                    let hr0 = *h_ptr.add(p + 1);
+                    (
+                        hl0 + (*h_ptr.add(p + 2) - hl0) * a1,
+                        hr0 + (*h_ptr.add(p + 3) - hr0) * a1,
+                    )
+                };
+                let (rl, rr) = if use_xfade && cycle_off >= xfade_start {
+                    let w_in = xfade_row[cycle_off - xfade_start];
+                    let p2 = (next_start + cycle_off) * 2;
+                    let nl0 = *h_ptr.add(p2);
+                    let nr0 = *h_ptr.add(p2 + 1);
+                    let l1 = nl0 + (*h_ptr.add(p2 + 2) - nl0) * a2;
+                    let r1 = nr0 + (*h_ptr.add(p2 + 3) - nr0) * a2;
+                    (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+                } else {
+                    (l0, r0)
+                };
+                *raw_ptr.add(written * 2) = rl;
+                *raw_ptr.add(written * 2 + 1) = rr;
+                written += 1;
+                cycle_off += 1;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            }
+        }
+
+        // 2. Apply attenuation ramp + tick-1 onset splice OR consecutive crossfade (reads old tail).
+        let atten_step = (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
+        let v_step8 = _mm256_set1_ps(atten_step * 4.0);
+        let mut v_att = _mm256_add_ps(
+            _mm256_set1_ps(start_attenuation),
+            _mm256_mul_ps(
+                _mm256_set1_ps(atten_step),
+                _mm256_setr_ps(0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0),
+            ),
+        );
+        if is_tick1 {
+            for blk in 0..30usize {
+                let i = blk * 8;
+                let raw = _mm256_loadu_ps(raw_ptr.add(i));
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_mul_ps(raw, v_att));
+                v_att = _mm256_add_ps(v_att, v_step8);
+            }
+            for (k, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
+                let pred_l = (last_l + slope_l * ((k + 1) as f32)).clamp(-1.0, 1.0);
+                let pred_r = (last_r + slope_r * ((k + 1) as f32)).clamp(-1.0, 1.0);
+                let rl = *raw_ptr.add(k * 2);
+                let rr = *raw_ptr.add(k * 2 + 1);
+                let ol = *out_ptr.add(k * 2);
+                let or = *out_ptr.add(k * 2 + 1);
+                *raw_ptr.add(k * 2) = pred_l * (1.0 - w_in) + rl * w_in;
+                *raw_ptr.add(k * 2 + 1) = pred_r * (1.0 - w_in) + rr * w_in;
+                *out_ptr.add(k * 2) = pred_l * (1.0 - w_in) + ol * w_in;
+                *out_ptr.add(k * 2 + 1) = pred_r * (1.0 - w_in) + or * w_in;
+            }
+        } else {
+            let wp = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+            for blk in 0..8usize {
+                let i = blk * 8;
+                let raw = _mm256_loadu_ps(raw_ptr.add(i));
+                let att = _mm256_mul_ps(raw, v_att);
+                let w_in = _mm256_loadu_ps(wp.add(i));
+                let tail = _mm256_loadu_ps(tail_ptr.add(i));
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(att, tail), w_in, tail));
+                v_att = _mm256_add_ps(v_att, v_step8);
+            }
+            for blk in 8..30usize {
+                let i = blk * 8;
+                let raw = _mm256_loadu_ps(raw_ptr.add(i));
+                _mm256_storeu_ps(out_ptr.add(i), _mm256_mul_ps(raw, v_att));
+                v_att = _mm256_add_ps(v_att, v_step8);
+            }
+        }
+
+        // 3. Populate new continuation tail (32 frames * target_attenuation).
+        let mut tw = 0usize;
+        while tw < CROSSFADE_FRAMES {
+            let rem = CROSSFADE_FRAMES - tw;
+            if !use_xfade && cycle_off < safe_limit {
+                let n = rem.min(safe_limit - cycle_off);
+                lerp_stereo_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    tail_ptr.add(tw * 2),
+                    n,
+                    a1,
+                );
+                tw += n;
+                cycle_off += n;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else if use_xfade && cycle_off < xfade_start && cycle_off < safe_limit {
+                let n = rem.min(xfade_start - cycle_off).min(safe_limit - cycle_off);
+                lerp_stereo_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    tail_ptr.add(tw * 2),
+                    n,
+                    a1,
+                );
+                tw += n;
+                cycle_off += n;
+            } else if use_xfade && cycle_off >= xfade_start && cycle_off < safe_limit {
+                let n = rem.min(safe_limit - cycle_off);
+                let k0 = cycle_off - xfade_start;
+                lerp_xfade_chunk_avx2_fma(
+                    h_ptr.add((base_start + cycle_off) * 2),
+                    h_ptr.add((next_start + cycle_off) * 2),
+                    xfade_stereo_row.as_ptr().add(k0 * 2),
+                    tail_ptr.add(tw * 2),
+                    n,
+                    a1,
+                    a2,
+                );
+                tw += n;
+                cycle_off += n;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            } else {
+                let idx = base_start + cycle_off;
+                let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                    (*h_ptr.add((HISTORY_FRAMES - 1) * 2), *h_ptr.add((HISTORY_FRAMES - 1) * 2 + 1))
+                } else {
+                    let p = idx * 2;
+                    let hl0 = *h_ptr.add(p);
+                    let hr0 = *h_ptr.add(p + 1);
+                    (
+                        hl0 + (*h_ptr.add(p + 2) - hl0) * a1,
+                        hr0 + (*h_ptr.add(p + 3) - hr0) * a1,
+                    )
+                };
+                let (rl, rr) = if use_xfade && cycle_off >= xfade_start {
+                    let w_in = xfade_row[cycle_off - xfade_start];
+                    let p2 = (next_start + cycle_off) * 2;
+                    let nl0 = *h_ptr.add(p2);
+                    let nr0 = *h_ptr.add(p2 + 1);
+                    let l1 = nl0 + (*h_ptr.add(p2 + 2) - nl0) * a2;
+                    let r1 = nr0 + (*h_ptr.add(p2 + 3) - nr0) * a2;
+                    (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+                } else {
+                    (l0, r0)
+                };
+                *tail_ptr.add(tw * 2) = rl;
+                *tail_ptr.add(tw * 2 + 1) = rr;
+                tw += 1;
+                cycle_off += 1;
+                if cycle_off == pitch_lag {
+                    cycle_off = 0;
+                }
+            }
+        }
+        let v_tgt = _mm256_set1_ps(target_attenuation);
+        for blk in 0..8usize {
+            let j = blk * 8;
+            _mm256_storeu_ps(tail_ptr.add(j), _mm256_mul_ps(_mm256_loadu_ps(tail_ptr.add(j)), v_tgt));
+        }
+    }
+}
+
+/// Single-entry fused AVX2+FMA WSOLA PLC tick (strictly `avx2,fma`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn plc_step_avx2_fma(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    consecutive_plc_count: u32,
+    last_pitch_lag: Option<usize>,
+    last_pitch_frac: f32,
+    last_l: f32,
+    last_r: f32,
+    xfade_lut: &[[f32; 16]; 17],
+    xfade_stereo_lut: &[[f32; 32]; 17],
+) -> Option<(usize, f32)> {
+    unsafe {
+        use core::arch::x86_64::*;
+        let tp = hist.as_ptr().add((HISTORY_FRAMES - CROSSFADE_FRAMES) * 2);
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let t = [
+            _mm256_loadu_ps(tp),
+            _mm256_loadu_ps(tp.add(8)),
+            _mm256_loadu_ps(tp.add(16)),
+            _mm256_loadu_ps(tp.add(24)),
+            _mm256_loadu_ps(tp.add(32)),
+            _mm256_loadu_ps(tp.add(40)),
+            _mm256_loadu_ps(tp.add(48)),
+            _mm256_loadu_ps(tp.add(56)),
+        ];
+        let mut m0 = _mm256_setzero_ps();
+        let mut m1 = _mm256_setzero_ps();
+        for blk in 0..4usize {
+            let a0 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(t[blk * 2]), abs_mask));
+            let a1 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(t[blk * 2 + 1]), abs_mask));
+            m0 = _mm256_max_ps(m0, a0);
+            m1 = _mm256_max_ps(m1, a1);
+        }
+        if hmax256_ps(_mm256_max_ps(m0, m1)) < 0.0015 {
+            let p_rem = hist.as_ptr().add((HISTORY_FRAMES - SUBFRAME_FRAMES) * 2);
+            let mut mr = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i < (SUBFRAME_FRAMES - CROSSFADE_FRAMES) * 2 {
+                let v = _mm256_loadu_ps(p_rem.add(i));
+                mr = _mm256_max_ps(mr, _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(v), abs_mask)));
+                i += 8;
+            }
+            if hmax256_ps(mr) < 0.0015 {
+                return None;
+            }
+        }
+
+        if consecutive_plc_count > 1 && consecutive_plc_count <= 16 {
+            if let Some(prev_lag) = last_pitch_lag {
+                if prev_lag >= SUBFRAME_FRAMES {
+                    let (base_start, a1, clamp_last) = if last_pitch_frac > 0.0 {
+                        (HISTORY_FRAMES - prev_lag - 1, 1.0 - last_pitch_frac, false)
+                    } else {
+                        (HISTORY_FRAMES - prev_lag, -last_pitch_frac, true)
+                    };
+                    let safe_limit = if clamp_last {
+                        (HISTORY_FRAMES - 1).saturating_sub(base_start).min(prev_lag)
+                    } else {
+                        prev_lag
+                    };
+                    if safe_limit >= SUBFRAME_FRAMES {
+                        synthesize_wsola_consec_fast_avx2_fma(
+                            hist.as_ptr(),
+                            raw_dst.as_mut_ptr(),
+                            out.as_mut_ptr(),
+                            plc_recovery_tail.as_mut_ptr(),
+                            prev_lag,
+                            base_start,
+                            safe_limit,
+                            a1,
+                            0.85f32,
+                        );
+                        return Some((prev_lag, last_pitch_frac));
+                    }
+                }
+            }
+        }
+
+        let (start_attenuation, target_attenuation) = if consecutive_plc_count == 1 {
+            (1.0f32, 0.90f32)
+        } else if consecutive_plc_count <= 16 {
+            (0.85f32, 0.85f32)
+        } else if consecutive_plc_count <= 24 {
+            let prev_frac = ((consecutive_plc_count - 17) as f32) / 8.0;
+            let next_frac = ((consecutive_plc_count - 16) as f32) / 8.0;
+            ((1.0 - prev_frac) * 0.85, (1.0 - next_frac) * 0.85)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let (pitch_lag, pitch_frac) = if consecutive_plc_count > 1 {
+            if let Some(prev_lag) = last_pitch_lag {
+                (prev_lag, last_pitch_frac)
+            } else {
+                find_best_pitch_period_cached_avx2_fma(hist, hist_head, coarse, &t)
+            }
+        } else {
+            find_best_pitch_period_cached_avx2_fma(hist, hist_head, coarse, &t)
+        };
+        let (slope_l, slope_r) = if consecutive_plc_count == 1 {
+            let prev_l = hist[(HISTORY_FRAMES - 2) * 2];
+            let prev_r = hist[(HISTORY_FRAMES - 2) * 2 + 1];
+            (last_l - prev_l, last_r - prev_r)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
+            (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
+        } else {
+            (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
+        };
+        let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
+        let xfade = if use_xfade { (pitch_lag / 3).clamp(4, 16) } else { 0 };
+        let xfade_start = pitch_lag - xfade;
+        let xfade_row = if use_xfade { &xfade_lut[xfade] } else { &[0.0f32; 16] };
+        let xfade_stereo_row = if use_xfade { &xfade_stereo_lut[xfade] } else { &[0.0f32; 32] };
+        let (next_start, a2) = if use_xfade {
+            if pitch_frac > 0.0 {
+                (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
+            } else {
+                (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
+            }
+        } else {
+            (0usize, 0.0f32)
+        };
+        synthesize_wsola_avx2_fma(
+            hist,
+            raw_dst,
+            out,
+            plc_recovery_tail,
+            pitch_lag,
+            base_start,
+            a1,
+            clamp_last,
+            use_xfade,
+            xfade_start,
+            xfade_row,
+            xfade_stereo_row,
+            next_start,
+            a2,
+            start_attenuation,
+            target_attenuation,
+            consecutive_plc_count == 1,
+            last_l,
+            last_r,
+            slope_l,
+            slope_r,
+        );
+        Some((pitch_lag, pitch_frac))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Portable Scalar Cached WSOLA PLC (zero `unsafe`, auto-vectorizable to NEON)
+// ----------------------------------------------------------------------------
+
+#[inline]
+fn downsample_subframe_both_scalar(
+    src: &[f32; SUBFRAME_STEREO_SAMPLES],
+    m2_mid: &mut [f32],
+    m2_side: &mut [f32],
+    m4_mid: &mut [f32],
+    m4_side: &mut [f32],
+) {
+    for k in 0..M4_SUBFRAME_LEN {
+        let base = k * 8;
+        let l0 = src[base];
+        let r0 = src[base + 1];
+        let l1 = src[base + 2];
+        let r1 = src[base + 3];
+        let l2 = src[base + 4];
+        let r2 = src[base + 5];
+        let l3 = src[base + 6];
+        let r3 = src[base + 7];
+        let m0 = (l0 + r0) + (l1 + r1);
+        let m1 = (l2 + r2) + (l3 + r3);
+        let s0 = (l0 - r0) + (l1 - r1);
+        let s1 = (l2 - r2) + (l3 - r3);
+        m2_mid[k * 2] = m0;
+        m2_mid[k * 2 + 1] = m1;
+        m2_side[k * 2] = s0;
+        m2_side[k * 2 + 1] = s1;
+        m4_mid[k] = m0 + m1;
+        m4_side[k] = s0 + s1;
+    }
+}
+
+#[inline]
+fn downsample_subframe_signed_scalar(
+    src: &[f32],
+    r_sign: f32,
+    m2_dst: &mut [f32],
+    m4_dst: &mut [f32],
+) {
+    for k in 0..M4_SUBFRAME_LEN {
+        let base = k * 8;
+        let m0 = (src[base] + src[base + 1] * r_sign) + (src[base + 2] + src[base + 3] * r_sign);
+        let m1 = (src[base + 4] + src[base + 5] * r_sign) + (src[base + 6] + src[base + 7] * r_sign);
+        m2_dst[k * 2] = m0;
+        m2_dst[k * 2 + 1] = m1;
+        m4_dst[k] = m0 + m1;
+    }
+}
+
+#[inline]
+fn downsample_subframe_m4_only_scalar(src: &[f32], r_sign: f32, m4_dst: &mut [f32]) {
+    for (k, dst) in m4_dst.iter_mut().enumerate().take(M4_SUBFRAME_LEN) {
+        let base = k * 8;
+        let m0 = (src[base] + src[base + 1] * r_sign) + (src[base + 2] + src[base + 3] * r_sign);
+        let m1 = (src[base + 4] + src[base + 5] * r_sign) + (src[base + 6] + src[base + 7] * r_sign);
+        *dst = m0 + m1;
+    }
+}
+
+#[inline]
+fn wsola_mid_side_sign_scalar(tmpl: &[f32]) -> f32 {
+    let mut e_mid = 0.0f32;
+    let mut e_side = 0.0f32;
+    for i in 0..CROSSFADE_FRAMES {
+        let l = tmpl[i * 2];
+        let r = tmpl[i * 2 + 1];
+        let m = l + r;
+        let s = l - r;
+        e_mid += m * m;
+        e_side += s * s;
+    }
+    if e_side > e_mid * 4.0 { -1.0 } else { 1.0 }
+}
+
+/// Auto-vectorizable portable scalar short-lag cached coarse scan (Zones 0 & 1: lags `16..=120`).
+#[inline]
+fn wsola_coarse_scan_short_cached_scalar(m2_hist: &[f32]) -> (CoarseCand, CoarseCand) {
+    let mp2 = &m2_hist[284..360];
+    let tmpl = &mp2[60..76];
+
+    // Evaluate 8 consecutive m2 offsets at a time so LLVM emits 2x4-wide NEON FMA on ARM64.
+    let eval_blk8 = |off: usize| -> [f32; 8] {
+        let mut corr = [0.0f32; 8];
+        let mut ener = [0.0f32; 8];
+        for (k, &tb) in tmpl.iter().enumerate() {
+            let row = &mp2[off + k..off + k + 8];
+            for j in 0..8 {
+                let v = row[j];
+                corr[j] += tb * v;
+                ener[j] += v * v;
+            }
+        }
+        let mut sc = [0.0f32; 8];
+        for j in 0..8 {
+            let c = corr[j];
+            sc[j] = (c * c.abs()) / (ener[j] + 4e-6f32);
+        }
+        sc
+    };
+
+    // Zone 0: lags 16..=56 (off=32: 56..=42, off=40: 40..=26, off=48: 24..=16 [5 lanes]).
+    let mut z0_best_s = f32::MIN;
+    let mut z0_best_lag = 56usize;
+    for (off, base_lag, valid) in [(32usize, 56usize, 8usize), (40, 40, 8), (48, 24, 5)] {
+        let sc = eval_blk8(off);
+        for (j, &s) in sc.iter().enumerate().take(valid) {
+            if s > z0_best_s {
+                z0_best_s = s;
+                z0_best_lag = base_lag - j * 2;
+            }
+        }
+    }
+    let z0 = CoarseCand { lag: z0_best_lag, radius: 1, score: z0_best_s };
+
+    // Zone 1: lags 58..=120 (off=24, 16, 8, 0).
+    let mut z1_best_s = f32::MIN;
+    let mut z1_best_lag = 72usize;
+    for (off, base_lag) in [(24usize, 72usize), (16, 88), (8, 104), (0, 120)] {
+        let sc = eval_blk8(off);
+        for (j, &s) in sc.iter().enumerate() {
+            if s > z1_best_s {
+                z1_best_s = s;
+                z1_best_lag = base_lag - j * 2;
+            }
+        }
+    }
+    let z1 = CoarseCand { lag: z1_best_lag, radius: 1, score: z1_best_s };
+    (z0, z1)
+}
+
+/// Auto-vectorizable portable scalar long-lag cached coarse scan (Zones 2, 3, 4: lags `124..=600`).
+#[inline]
+fn wsola_coarse_scan_long_cached_scalar(m4_hist: &[f32]) -> [CoarseCand; 3] {
+    let mp4 = &m4_hist[22..180];
+    let tmpl = &mp4[150..158];
+    let mut sc_tbl = [f32::MIN; 120];
+
+    for blk in 0..15usize {
+        let off = blk * 8;
+        let mut corr = [0.0f32; 8];
+        let mut ener = [0.0f32; 8];
+        for (k, &tb) in tmpl.iter().enumerate() {
+            let row = &mp4[off + k..off + k + 8];
+            for j in 0..8 {
+                let v = row[j];
+                corr[j] += tb * v;
+                ener[j] += v * v;
+            }
+        }
+        for j in 0..8 {
+            let c = corr[j];
+            sc_tbl[off + j] = (c * c.abs()) / (ener[j] + 16e-6f32);
+        }
+    }
+
+    let finish_zone = |idx_start: usize, idx_end: usize, default_lag: usize| -> CoarseCand {
+        let mut best_s = f32::MIN;
+        let mut best_idx = None;
+        for (idx, &s) in sc_tbl.iter().enumerate().take(idx_end).skip(idx_start) {
+            if s > best_s {
+                best_s = s;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let raw_lag = 600 - idx * 4;
+            let s_hi = if idx > 0 { sc_tbl[idx - 1] } else { f32::MIN };
+            let s_lo = if idx + 1 < 120 { sc_tbl[idx + 1] } else { f32::MIN };
+            let narrow_lag = if s_lo > s_hi {
+                raw_lag - 1
+            } else {
+                (raw_lag + 1).min(600)
+            };
+            CoarseCand { lag: narrow_lag, radius: 1, score: best_s }
+        } else {
+            CoarseCand { lag: default_lag, radius: 2, score: f32::MIN }
+        }
+    };
+
+    // idx = (600 - lag) / 4:
+    // Zone 2: lags 124..=248 -> idx 88..120
+    // Zone 3: lags 252..=376 -> idx 56..88
+    // Zone 4: lags 380..=600 -> idx 0..56
+    let z2 = finish_zone(88, 120, 152);
+    let z3 = finish_zone(56, 88, 280);
+    let z4 = finish_zone(0, 56, 408);
+    [z2, z3, z4]
+}
+
+/// Auto-vectorizable portable scalar 3-consecutive-lag full evaluator with O(1) sliding energy.
+#[inline]
+fn eval_3_consec_lags_full_scalar(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    template_start: usize,
+    tmpl: &[f32],
+    lo: usize,
+) -> [f32; 3] {
+    let base0 = (template_start - lo) * 2;
+    let s0 = &history[base0..base0 + CROSSFADE_FRAMES * 2];
+    let s1 = &history[base0 - 2..base0 - 2 + CROSSFADE_FRAMES * 2];
+    let s2 = &history[base0 - 4..base0 - 4 + CROSSFADE_FRAMES * 2];
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+    let mut c2 = 0.0f32;
+    let mut e0 = 0.0f32;
+    for i in 0..(CROSSFADE_FRAMES * 2) {
+        let tv = tmpl[i];
+        let x0 = s0[i];
+        c0 += tv * x0;
+        c1 += tv * s1[i];
+        c2 += tv * s2[i];
+        e0 += x0 * x0;
+    }
+    let ener1 = (e0 + (s1[0] * s1[0] + s1[1] * s1[1]) - (s0[62] * s0[62] + s0[63] * s0[63])).max(0.0);
+    let ener2 = (ener1 + (s2[0] * s2[0] + s2[1] * s2[1]) - (s0[60] * s0[60] + s0[61] * s0[61])).max(0.0);
+    [
+        (c0 * c0.abs()) / (e0 + 1e-6f32),
+        (c1 * c1.abs()) / (ener1 + 1e-6f32),
+        (c2 * c2.abs()) / (ener2 + 1e-6f32),
+    ]
+}
+
+#[inline]
+fn eval_lag_full_scalar(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    template_start: usize,
+    tmpl: &[f32],
+    lag: usize,
+) -> f32 {
+    let base = (template_start - lag) * 2;
+    let s = &history[base..base + CROSSFADE_FRAMES * 2];
+    let mut corr = 0.0f32;
+    let mut ener = 0.0f32;
+    for i in 0..(CROSSFADE_FRAMES * 2) {
+        let x = s[i];
+        corr += tmpl[i] * x;
+        ener += x * x;
+    }
+    (corr * corr.abs()) / (ener + 1e-6f32)
+}
+
+/// Cached portable scalar pitch period finder (zero `unsafe`).
+#[inline(never)]
+fn find_best_pitch_period_cached_scalar(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+) -> (usize, f32) {
+    let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+    let tmpl = &history[template_start * 2..HISTORY_STEREO_SAMPLES];
+
+    let mut tmpl_energy = 0.0f32;
+    for &v in tmpl {
+        tmpl_energy += v * v;
+    }
+    let early_exit_thresh = tmpl_energy * 0.985;
+
+    let mut best_lag = SUBFRAME_FRAMES;
+    let mut best_score = f32::MIN;
+    let mut best_center_score = f32::MIN;
+    let mut best_sm: Option<f32> = None;
+    let mut best_sp: Option<f32> = None;
+
+    macro_rules! refine_cand {
+        ($cand:expr) => {{
+            let cand: CoarseCand = $cand;
+            let lo = cand.lag.saturating_sub(cand.radius).max(16);
+            let hi = (cand.lag + cand.radius).min(600);
+            let count = hi - lo + 1;
+            let mut local_scores = [0.0f32; 5];
+            if count == 3 {
+                let s3 = eval_3_consec_lags_full_scalar(history, template_start, tmpl, lo);
+                local_scores[0..3].copy_from_slice(&s3);
+            } else {
+                for (idx, lag) in (lo..=hi).enumerate() {
+                    local_scores[idx] = eval_lag_full_scalar(history, template_start, tmpl, lag);
+                }
+            }
+            let mut local_lag = cand.lag;
+            let mut local_score = f32::MIN;
+            let mut local_idx = 0usize;
+            for (idx, &score) in local_scores.iter().enumerate().take(count) {
+                if score > local_score {
+                    local_score = score;
+                    local_lag = lo + idx;
+                    local_idx = idx;
+                }
+            }
+            let mut cmp_score = local_score;
+            if local_idx > 0 && local_lag < hi {
+                let s_m = local_scores[local_idx - 1];
+                let s_p = local_scores[local_idx + 1];
+                let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                    let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                    cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                }
+            }
+            let threshold = if best_score == f32::MIN {
+                f32::MIN
+            } else {
+                best_score + best_score.abs() * 0.002
+            };
+            if cmp_score > threshold {
+                best_score = cmp_score;
+                best_center_score = local_score;
+                best_lag = local_lag;
+                best_sm = if local_idx > 0 { Some(local_scores[local_idx - 1]) } else { None };
+                best_sp = if local_lag < hi { Some(local_scores[local_idx + 1]) } else { None };
+            }
+        }};
+    }
+
+    let r_sign = wsola_mid_side_sign_scalar(tmpl);
+    let m2_head = hist_head / 4;
+    let m4_head = hist_head / 8;
+    let (m2_slice, m4_slice, dirty_mask) = if r_sign > 0.0 {
+        (
+            &mut coarse.m2_mid[m2_head..m2_head + M2_HISTORY_LEN],
+            &mut coarse.m4_mid[m4_head..m4_head + M4_HISTORY_LEN],
+            &mut coarse.dirty_mid_mask,
+        )
+    } else {
+        (
+            &mut coarse.m2_side[m2_head..m2_head + M2_HISTORY_LEN],
+            &mut coarse.m4_side[m4_head..m4_head + M4_HISTORY_LEN],
+            &mut coarse.dirty_side_mask,
+        )
+    };
+
+    let short_dirty = *dirty_mask & 0x03;
+    if short_dirty != 0 {
+        if (short_dirty & 0x01) != 0 {
+            downsample_subframe_signed_scalar(
+                &history[5 * SUBFRAME_STEREO_SAMPLES..6 * SUBFRAME_STEREO_SAMPLES],
+                r_sign,
+                &mut m2_slice[5 * M2_SUBFRAME_LEN..6 * M2_SUBFRAME_LEN],
+                &mut m4_slice[5 * M4_SUBFRAME_LEN..6 * M4_SUBFRAME_LEN],
+            );
+        }
+        if (short_dirty & 0x02) != 0 {
+            downsample_subframe_signed_scalar(
+                &history[4 * SUBFRAME_STEREO_SAMPLES..5 * SUBFRAME_STEREO_SAMPLES],
+                r_sign,
+                &mut m2_slice[4 * M2_SUBFRAME_LEN..5 * M2_SUBFRAME_LEN],
+                &mut m4_slice[4 * M4_SUBFRAME_LEN..5 * M4_SUBFRAME_LEN],
+            );
+        }
+        *dirty_mask &= !0x03;
+    }
+
+    let (z0, z1) = wsola_coarse_scan_short_cached_scalar(m2_slice);
+    let short_max = z0.score.max(z1.score);
+    if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
+        refine_cand!(z0);
+    }
+    if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+        refine_cand!(z1);
+    }
+
+    if best_score < early_exit_thresh {
+        let mut rem = *dirty_mask & 0x3F;
+        while rem != 0 {
+            let b = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let s = 5 - b;
+            downsample_subframe_m4_only_scalar(
+                &history[s * SUBFRAME_STEREO_SAMPLES..(s + 1) * SUBFRAME_STEREO_SAMPLES],
+                r_sign,
+                &mut m4_slice[s * M4_SUBFRAME_LEN..(s + 1) * M4_SUBFRAME_LEN],
+            );
+        }
+        *dirty_mask = 0;
+
+        let [z2, z3, z4] = wsola_coarse_scan_long_cached_scalar(m4_slice);
+        let long_max = z2.score.max(z3.score).max(z4.score);
+        let mut refined_coarse = f32::MIN;
+        for z in [z2, z3, z4] {
+            if best_score >= early_exit_thresh {
+                break;
+            }
+            if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
+                refine_cand!(z);
+                if z.score > refined_coarse {
+                    refined_coarse = z.score;
+                }
+            }
+        }
+    }
+
+    let frac = if best_lag > 16 && best_lag < 600 {
+        let s_m = best_sm.unwrap_or_else(|| eval_lag_full_scalar(history, template_start, tmpl, best_lag - 1));
+        let s_p = best_sp.unwrap_or_else(|| eval_lag_full_scalar(history, template_start, tmpl, best_lag + 1));
+        parabolic_sub_sample_free(s_m, best_center_score, s_p)
+    } else {
+        0.0
+    };
+    (best_lag, frac)
+}
+
+#[inline]
+fn lerp_stereo_chunk_scalar(src: &[f32], dst: &mut [f32], a1: f32) {
+    let n = dst.len();
+    if a1 == 0.0 {
+        dst.copy_from_slice(&src[..n]);
+        return;
+    }
+    let s0 = &src[..n];
+    let s1 = &src[2..n + 2];
+    for i in 0..n {
+        let h0 = s0[i];
+        dst[i] = h0 + (s1[i] - h0) * a1;
+    }
+}
+
+#[inline]
+fn lerp_xfade_chunk_scalar(src0: &[f32], src1: &[f32], w: &[f32], dst: &mut [f32], a1: f32, a2: f32) {
+    let n = dst.len();
+    let b0 = &src0[..n];
+    let b1 = &src0[2..n + 2];
+    let n0 = &src1[..n];
+    let n1 = &src1[2..n + 2];
+    for i in 0..n {
+        let v0 = b0[i] + (b1[i] - b0[i]) * a1;
+        let v1 = n0[i] + (n1[i] - n0[i]) * a2;
+        dst[i] = v0 + (v1 - v0) * w[i];
+    }
+}
+
+/// Portable scalar WSOLA synthesizer (zero `unsafe`, auto-vectorizable to NEON on ARM64).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn synthesize_wsola_scalar(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    pitch_lag: usize,
+    base_start: usize,
+    a1: f32,
+    clamp_last: bool,
+    use_xfade: bool,
+    xfade_start: usize,
+    xfade_row: &[f32; 16],
+    xfade_stereo_row: &[f32; 32],
+    next_start: usize,
+    a2: f32,
+    start_attenuation: f32,
+    target_attenuation: f32,
+    is_tick1: bool,
+    last_l: f32,
+    last_r: f32,
+    slope_l: f32,
+    slope_r: f32,
+) {
+    let safe_limit = if clamp_last {
+        (HISTORY_FRAMES - 1).saturating_sub(base_start).min(pitch_lag)
+    } else {
+        pitch_lag
+    };
+
+    // Fast straight-line consecutive path (pitch_lag >= 120, constant attenuation, no wrap).
+    if !is_tick1 && !use_xfade && safe_limit >= SUBFRAME_FRAMES && start_attenuation == target_attenuation {
+        let hp = &hist[base_start * 2..];
+        lerp_stereo_chunk_scalar(hp, raw_dst, a1);
+        for i in 0..(CROSSFADE_FRAMES * 2) {
+            let att = raw_dst[i] * target_attenuation;
+            let tail = plc_recovery_tail[i];
+            out[i] = tail + (att - tail) * PLC_CONSEC_COS_LUT_STEREO[i];
+        }
+        for i in (CROSSFADE_FRAMES * 2)..SUBFRAME_STEREO_SAMPLES {
+            out[i] = raw_dst[i] * target_attenuation;
+        }
+        let tail_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+        if tail_off + CROSSFADE_FRAMES <= safe_limit {
+            let thp = &hist[(base_start + tail_off) * 2..];
+            lerp_stereo_chunk_scalar(thp, plc_recovery_tail, a1);
+            for v in plc_recovery_tail.iter_mut() {
+                *v *= target_attenuation;
+            }
+            return;
+        }
+        let mut cycle_off = tail_off;
+        for i in 0..CROSSFADE_FRAMES {
+            let idx = base_start + cycle_off;
+            let (rl, rr) = if idx >= HISTORY_FRAMES - 1 {
+                (hist[(HISTORY_FRAMES - 1) * 2], hist[(HISTORY_FRAMES - 1) * 2 + 1])
+            } else {
+                let p = idx * 2;
+                let hl0 = hist[p];
+                let hr0 = hist[p + 1];
+                (hl0 + (hist[p + 2] - hl0) * a1, hr0 + (hist[p + 3] - hr0) * a1)
+            };
+            plc_recovery_tail[i * 2] = rl * target_attenuation;
+            plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        }
+        return;
+    }
+
+    // 1. Fill raw_dst in contiguous auto-vectorizable chunks.
+    let mut written = 0usize;
+    let mut cycle_off = 0usize;
+    while written < SUBFRAME_FRAMES {
+        let rem = SUBFRAME_FRAMES - written;
+        if !use_xfade && cycle_off < safe_limit {
+            let n = rem.min(safe_limit - cycle_off);
+            lerp_stereo_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &mut raw_dst[written * 2..(written + n) * 2],
+                a1,
+            );
+            written += n;
+            cycle_off += n;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        } else if use_xfade && cycle_off < xfade_start && cycle_off < safe_limit {
+            let n = rem.min(xfade_start - cycle_off).min(safe_limit - cycle_off);
+            lerp_stereo_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &mut raw_dst[written * 2..(written + n) * 2],
+                a1,
+            );
+            written += n;
+            cycle_off += n;
+        } else if use_xfade && cycle_off >= xfade_start && cycle_off < safe_limit {
+            let n = rem.min(safe_limit - cycle_off);
+            let k0 = cycle_off - xfade_start;
+            lerp_xfade_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &hist[(next_start + cycle_off) * 2..],
+                &xfade_stereo_row[k0 * 2..(k0 + n) * 2],
+                &mut raw_dst[written * 2..(written + n) * 2],
+                a1,
+                a2,
+            );
+            written += n;
+            cycle_off += n;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        } else {
+            let idx = base_start + cycle_off;
+            let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                (hist[(HISTORY_FRAMES - 1) * 2], hist[(HISTORY_FRAMES - 1) * 2 + 1])
+            } else {
+                let p = idx * 2;
+                let hl0 = hist[p];
+                let hr0 = hist[p + 1];
+                (hl0 + (hist[p + 2] - hl0) * a1, hr0 + (hist[p + 3] - hr0) * a1)
+            };
+            let (rl, rr) = if use_xfade && cycle_off >= xfade_start {
+                let w_in = xfade_row[cycle_off - xfade_start];
+                let p2 = (next_start + cycle_off) * 2;
+                let nl0 = hist[p2];
+                let nr0 = hist[p2 + 1];
+                let l1 = nl0 + (hist[p2 + 2] - nl0) * a2;
+                let r1 = nr0 + (hist[p2 + 3] - nr0) * a2;
+                (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+            } else {
+                (l0, r0)
+            };
+            raw_dst[written * 2] = rl;
+            raw_dst[written * 2 + 1] = rr;
+            written += 1;
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        }
+    }
+
+    // 2. Apply attenuation ramp + tick-1 onset splice (to BOTH raw_dst and out) OR consecutive crossfade.
+    let atten_step = (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
+    if is_tick1 {
+        for i in 0..SUBFRAME_FRAMES {
+            let att = start_attenuation + atten_step * (i as f32);
+            out[i * 2] = raw_dst[i * 2] * att;
+            out[i * 2 + 1] = raw_dst[i * 2 + 1] * att;
+        }
+        for (k, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
+            let pred_l = (last_l + slope_l * ((k + 1) as f32)).clamp(-1.0, 1.0);
+            let pred_r = (last_r + slope_r * ((k + 1) as f32)).clamp(-1.0, 1.0);
+            raw_dst[k * 2] = pred_l * (1.0 - w_in) + raw_dst[k * 2] * w_in;
+            raw_dst[k * 2 + 1] = pred_r * (1.0 - w_in) + raw_dst[k * 2 + 1] * w_in;
+            out[k * 2] = pred_l * (1.0 - w_in) + out[k * 2] * w_in;
+            out[k * 2 + 1] = pred_r * (1.0 - w_in) + out[k * 2 + 1] * w_in;
+        }
+    } else {
+        for i in 0..CROSSFADE_FRAMES {
+            let att = start_attenuation + atten_step * (i as f32);
+            let w_in = PLC_CONSEC_COS_LUT[i];
+            let tl = plc_recovery_tail[i * 2];
+            let tr = plc_recovery_tail[i * 2 + 1];
+            out[i * 2] = tl + (raw_dst[i * 2] * att - tl) * w_in;
+            out[i * 2 + 1] = tr + (raw_dst[i * 2 + 1] * att - tr) * w_in;
+        }
+        for i in CROSSFADE_FRAMES..SUBFRAME_FRAMES {
+            let att = start_attenuation + atten_step * (i as f32);
+            out[i * 2] = raw_dst[i * 2] * att;
+            out[i * 2 + 1] = raw_dst[i * 2 + 1] * att;
+        }
+    }
+
+    // 3. Populate new continuation tail (32 frames * target_attenuation).
+    let mut tw = 0usize;
+    while tw < CROSSFADE_FRAMES {
+        let rem = CROSSFADE_FRAMES - tw;
+        if !use_xfade && cycle_off < safe_limit {
+            let n = rem.min(safe_limit - cycle_off);
+            lerp_stereo_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &mut plc_recovery_tail[tw * 2..(tw + n) * 2],
+                a1,
+            );
+            tw += n;
+            cycle_off += n;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        } else if use_xfade && cycle_off < xfade_start && cycle_off < safe_limit {
+            let n = rem.min(xfade_start - cycle_off).min(safe_limit - cycle_off);
+            lerp_stereo_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &mut plc_recovery_tail[tw * 2..(tw + n) * 2],
+                a1,
+            );
+            tw += n;
+            cycle_off += n;
+        } else if use_xfade && cycle_off >= xfade_start && cycle_off < safe_limit {
+            let n = rem.min(safe_limit - cycle_off);
+            let k0 = cycle_off - xfade_start;
+            lerp_xfade_chunk_scalar(
+                &hist[(base_start + cycle_off) * 2..],
+                &hist[(next_start + cycle_off) * 2..],
+                &xfade_stereo_row[k0 * 2..(k0 + n) * 2],
+                &mut plc_recovery_tail[tw * 2..(tw + n) * 2],
+                a1,
+                a2,
+            );
+            tw += n;
+            cycle_off += n;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        } else {
+            let idx = base_start + cycle_off;
+            let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
+                (hist[(HISTORY_FRAMES - 1) * 2], hist[(HISTORY_FRAMES - 1) * 2 + 1])
+            } else {
+                let p = idx * 2;
+                let hl0 = hist[p];
+                let hr0 = hist[p + 1];
+                (hl0 + (hist[p + 2] - hl0) * a1, hr0 + (hist[p + 3] - hr0) * a1)
+            };
+            let (rl, rr) = if use_xfade && cycle_off >= xfade_start {
+                let w_in = xfade_row[cycle_off - xfade_start];
+                let p2 = (next_start + cycle_off) * 2;
+                let nl0 = hist[p2];
+                let nr0 = hist[p2 + 1];
+                let l1 = nl0 + (hist[p2 + 2] - nl0) * a2;
+                let r1 = nr0 + (hist[p2 + 3] - nr0) * a2;
+                (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
+            } else {
+                (l0, r0)
+            };
+            plc_recovery_tail[tw * 2] = rl;
+            plc_recovery_tail[tw * 2 + 1] = rr;
+            tw += 1;
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        }
+    }
+    for v in plc_recovery_tail.iter_mut() {
+        *v *= target_attenuation;
+    }
+}
+
+/// Single-entry fused portable scalar WSOLA PLC tick (zero `unsafe`).
+#[allow(clippy::too_many_arguments)]
+fn plc_step_scalar(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    consecutive_plc_count: u32,
+    last_pitch_lag: Option<usize>,
+    last_pitch_frac: f32,
+    last_l: f32,
+    last_r: f32,
+    xfade_lut: &[[f32; 16]; 17],
+    xfade_stereo_lut: &[[f32; 32]; 17],
+) -> Option<(usize, f32)> {
+    let mut peak = 0.0f32;
+    for &v in &hist[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..HISTORY_STEREO_SAMPLES] {
+        let a = v.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    if peak < 0.0015 {
+        return None;
+    }
+
+    let (start_attenuation, target_attenuation) = if consecutive_plc_count == 1 {
+        (1.0f32, 0.90f32)
+    } else if consecutive_plc_count <= 16 {
+        (0.85f32, 0.85f32)
+    } else if consecutive_plc_count <= 24 {
+        let prev_frac = ((consecutive_plc_count - 17) as f32) / 8.0;
+        let next_frac = ((consecutive_plc_count - 16) as f32) / 8.0;
+        ((1.0 - prev_frac) * 0.85, (1.0 - next_frac) * 0.85)
+    } else {
+        (0.0f32, 0.0f32)
+    };
+    let (pitch_lag, pitch_frac) = if consecutive_plc_count > 1 {
+        if let Some(prev_lag) = last_pitch_lag {
+            (prev_lag, last_pitch_frac)
+        } else {
+            find_best_pitch_period_cached_scalar(hist, hist_head, coarse)
+        }
+    } else {
+        find_best_pitch_period_cached_scalar(hist, hist_head, coarse)
+    };
+    let (slope_l, slope_r) = if consecutive_plc_count == 1 {
+        let prev_l = hist[(HISTORY_FRAMES - 2) * 2];
+        let prev_r = hist[(HISTORY_FRAMES - 2) * 2 + 1];
+        (last_l - prev_l, last_r - prev_r)
+    } else {
+        (0.0f32, 0.0f32)
+    };
+    let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
+        (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
+    } else {
+        (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
+    };
+    let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
+    let xfade = if use_xfade { (pitch_lag / 3).clamp(4, 16) } else { 0 };
+    let xfade_start = pitch_lag - xfade;
+    let xfade_row = if use_xfade { &xfade_lut[xfade] } else { &[0.0f32; 16] };
+    let xfade_stereo_row = if use_xfade { &xfade_stereo_lut[xfade] } else { &[0.0f32; 32] };
+    let (next_start, a2) = if use_xfade {
+        if pitch_frac > 0.0 {
+            (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
+        } else {
+            (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
+        }
+    } else {
+        (0usize, 0.0f32)
+    };
+    synthesize_wsola_scalar(
+        hist,
+        raw_dst,
+        out,
+        plc_recovery_tail,
+        pitch_lag,
+        base_start,
+        a1,
+        clamp_last,
+        use_xfade,
+        xfade_start,
+        xfade_row,
+        xfade_stereo_row,
+        next_start,
+        a2,
+        start_attenuation,
+        target_attenuation,
+        consecutive_plc_count == 1,
+        last_l,
+        last_r,
+        slope_l,
+        slope_r,
+    );
+    Some((pitch_lag, pitch_frac))
+}
+
 #[repr(align(64))]
 pub struct SequencerSlot {
     state: AtomicU32,
@@ -3638,9 +5800,7 @@ pub struct ZeroJitterSequencer {
     #[cfg(target_arch = "x86_64")]
     has_avx2_fma: bool,
     xfade_lut: &'static [[f32; 16]; 17],
-    #[cfg(target_arch = "x86_64")]
     xfade_stereo_lut: &'static [[f32; 32]; 17],
-    #[cfg(target_arch = "x86_64")]
     coarse_cache: Box<CoarseHistoryCache>,
 }
 
@@ -3671,9 +5831,7 @@ impl ZeroJitterSequencer {
             has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma"),
             xfade_lut: plc_xfade_cos_lut(),
-            #[cfg(target_arch = "x86_64")]
             xfade_stereo_lut: plc_xfade_cos_lut_stereo(),
-            #[cfg(target_arch = "x86_64")]
             coarse_cache: CoarseHistoryCache::new_boxed(),
         }
     }
@@ -3691,7 +5849,6 @@ impl ZeroJitterSequencer {
         }
         self.history_buf.fill(0.0);
         self.hist_head = 0;
-        #[cfg(target_arch = "x86_64")]
         self.coarse_cache.reset();
         self.last_played = [0.0; 2];
         self.plc_recovery_tail.fill(0.0);
@@ -3715,6 +5872,8 @@ impl ZeroJitterSequencer {
 
     #[cfg(test)]
     fn history_mut(&mut self) -> &mut [f32; HISTORY_STEREO_SAMPLES] {
+        self.coarse_cache.dirty_mid_mask = 0x3F;
+        self.coarse_cache.dirty_side_mask = 0x3F;
         unsafe {
             &mut *(self.history_buf.as_mut_ptr().add(self.hist_head)
                 as *mut [f32; HISTORY_STEREO_SAMPLES])
@@ -4009,12 +6168,11 @@ impl ZeroJitterSequencer {
         const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
         if self.hist_head < MAX_HEAD {
             let dst_off = self.hist_head + HISTORY_STEREO_SAMPLES;
+            let m2_dst = self.hist_head / 4 + M2_HISTORY_LEN;
+            let m4_dst = self.hist_head / 8 + M4_HISTORY_LEN;
             #[cfg(target_arch = "x86_64")]
             {
                 if self.has_avx512f {
-                    // SAFETY: `dst_off + SUBFRAME_STEREO_SAMPLES <= HISTORY_BUF_LEN`.
-                    let m2_dst = self.hist_head / 4 + M2_HISTORY_LEN;
-                    let m4_dst = self.hist_head / 8 + M4_HISTORY_LEN;
                     unsafe {
                         fast_copy_240_avx512(frame.as_ptr(), self.history_buf.as_mut_ptr().add(dst_off));
                         downsample_subframe_both_avx512(
@@ -4030,24 +6188,48 @@ impl ZeroJitterSequencer {
                     self.hist_head += SUBFRAME_STEREO_SAMPLES;
                     return;
                 }
+                if self.has_avx2_fma {
+                    self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
+                    unsafe {
+                        downsample_subframe_both_avx2_fma(
+                            frame.as_ptr(),
+                            self.coarse_cache.m2_mid.as_mut_ptr().add(m2_dst),
+                            self.coarse_cache.m2_side.as_mut_ptr().add(m2_dst),
+                            self.coarse_cache.m4_mid.as_mut_ptr().add(m4_dst),
+                            self.coarse_cache.m4_side.as_mut_ptr().add(m4_dst),
+                        );
+                    }
+                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
+                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
+                    self.hist_head += SUBFRAME_STEREO_SAMPLES;
+                    return;
+                }
             }
             self.history_buf[dst_off..dst_off + SUBFRAME_STEREO_SAMPLES].copy_from_slice(frame);
+            downsample_subframe_both_scalar(
+                frame,
+                &mut self.coarse_cache.m2_mid[m2_dst..m2_dst + M2_SUBFRAME_LEN],
+                &mut self.coarse_cache.m2_side[m2_dst..m2_dst + M2_SUBFRAME_LEN],
+                &mut self.coarse_cache.m4_mid[m4_dst..m4_dst + M4_SUBFRAME_LEN],
+                &mut self.coarse_cache.m4_side[m4_dst..m4_dst + M4_SUBFRAME_LEN],
+            );
+            self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
+            self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
             self.hist_head += SUBFRAME_STEREO_SAMPLES;
         } else {
-            // Compact once every 16 subframes: copy last 1,200 floats to index 0, append 240.
             const KEEP: usize = HISTORY_STEREO_SAMPLES - SUBFRAME_STEREO_SAMPLES;
+            const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
+            const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
             let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
+            let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
+            let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
+            self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
+            self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
+            self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
+            self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
             #[cfg(target_arch = "x86_64")]
             {
                 if self.has_avx512f {
-                    const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
-                    const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
-                    let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
-                    let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
-                    self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                    self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                    self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
-                    self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
                     unsafe {
                         compact_history_1200_avx512(
                             self.history_buf.as_ptr().add(src_off),
@@ -4067,9 +6249,35 @@ impl ZeroJitterSequencer {
                     self.hist_head = 0;
                     return;
                 }
+                if self.has_avx2_fma {
+                    self.history_buf.copy_within(src_off..src_off + KEEP, 0);
+                    self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
+                    unsafe {
+                        downsample_subframe_both_avx2_fma(
+                            frame.as_ptr(),
+                            self.coarse_cache.m2_mid.as_mut_ptr().add(M2_KEEP),
+                            self.coarse_cache.m2_side.as_mut_ptr().add(M2_KEEP),
+                            self.coarse_cache.m4_mid.as_mut_ptr().add(M4_KEEP),
+                            self.coarse_cache.m4_side.as_mut_ptr().add(M4_KEEP),
+                        );
+                    }
+                    self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
+                    self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
+                    self.hist_head = 0;
+                    return;
+                }
             }
             self.history_buf.copy_within(src_off..src_off + KEEP, 0);
             self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(frame);
+            downsample_subframe_both_scalar(
+                frame,
+                &mut self.coarse_cache.m2_mid[M2_KEEP..M2_HISTORY_LEN],
+                &mut self.coarse_cache.m2_side[M2_KEEP..M2_HISTORY_LEN],
+                &mut self.coarse_cache.m4_mid[M4_KEEP..M4_HISTORY_LEN],
+                &mut self.coarse_cache.m4_side[M4_KEEP..M4_HISTORY_LEN],
+            );
+            self.coarse_cache.dirty_mid_mask = (self.coarse_cache.dirty_mid_mask << 1) & 0x3F;
+            self.coarse_cache.dirty_side_mask = (self.coarse_cache.dirty_side_mask << 1) & 0x3F;
             self.hist_head = 0;
         }
     }
@@ -4086,9 +6294,7 @@ impl ZeroJitterSequencer {
             .unwrap();
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if self.has_avx2_fma {
                 // SAFETY: Fixed-size [f32; 64] arrays and gated by AVX2+FMA detection.
                 return unsafe { eval_lag_direct_avx2_fma(tmpl, cand) };
             }
@@ -4106,25 +6312,10 @@ impl ZeroJitterSequencer {
         }
     }
 
-    /// Fast ±4 lag local refinement around a cached pitch period for consecutive
-    /// PLC ticks, avoiding the 720-frame prefix scan and full 16..=600 search.
-    #[inline]
-    fn refine_pitch_period_local(&self, center_lag: usize) -> (usize, f32) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.has_avx512f {
-                // SAFETY: Fixed-size history [f32; 1440] and gated by AVX-512F detection.
-                return unsafe { refine_pitch_period_local_avx512(self.history_slice(), center_lag) };
-            }
-            if self.has_avx2_fma {
-                // SAFETY: Fixed-size history [f32; 1440] and gated by AVX2+FMA detection.
-                return unsafe { refine_pitch_period_local_avx2_fma(self.history_slice(), center_lag) };
-            }
-        }
-        self.refine_pitch_period_local_scalar(center_lag)
-    }
+
 
     #[inline]
+    #[cfg(test)]
     fn refine_pitch_period_local_scalar(&self, center_lag: usize) -> (usize, f32) {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history_slice()
@@ -4493,262 +6684,220 @@ impl ZeroJitterSequencer {
             self.append_to_history(out);
             return STATUS_EMPTY;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.has_avx512f {
-                const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
-                let [last_l, last_r] = self.last_played;
-                if self.hist_head < MAX_HEAD {
-                    let split = self.hist_head + HISTORY_STEREO_SAMPLES;
-                    let (head_slice, tail_slice) = self.history_buf.split_at_mut(split);
-                    let hist: &[f32; HISTORY_STEREO_SAMPLES] =
-                        (&head_slice[self.hist_head..]).try_into().unwrap();
-                    let raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES] =
-                        (&mut tail_slice[..SUBFRAME_STEREO_SAMPLES]).try_into().unwrap();
-                    if let Some((pitch_lag, pitch_frac)) = unsafe {
-                        plc_step_avx512(
-                            hist,
-                            self.hist_head,
-                            &mut self.coarse_cache,
-                            raw_dst,
-                            out,
-                            &mut self.plc_recovery_tail,
-                            self.consecutive_plc_count,
-                            self.last_pitch_lag,
-                            self.last_pitch_frac,
-                            last_l,
-                            last_r,
-                            self.xfade_lut,
-                            self.xfade_stereo_lut,
-                        )
-                    } {
-                        self.last_pitch_lag = Some(pitch_lag);
-                        self.last_pitch_frac = pitch_frac;
-                        self.hist_head += SUBFRAME_STEREO_SAMPLES;
-                        self.coarse_cache.dirty_mid_mask = ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
-                        self.coarse_cache.dirty_side_mask = ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
-                        self.last_pop_was_fec = false;
-                        self.last_played = [
-                            out[SUBFRAME_STEREO_SAMPLES - 2],
-                            out[SUBFRAME_STEREO_SAMPLES - 1],
-                        ];
-                        return STATUS_EMPTY;
-                    }
-                } else {
-                    let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-                    let hist: &[f32; HISTORY_STEREO_SAMPLES] =
-                        (&self.history_buf[self.hist_head..self.hist_head + HISTORY_STEREO_SAMPLES])
-                            .try_into()
-                            .unwrap();
-                    if let Some((pitch_lag, pitch_frac)) = unsafe {
-                        plc_step_avx512(
-                            hist,
-                            self.hist_head,
-                            &mut self.coarse_cache,
-                            &mut raw_plc,
-                            out,
-                            &mut self.plc_recovery_tail,
-                            self.consecutive_plc_count,
-                            self.last_pitch_lag,
-                            self.last_pitch_frac,
-                            last_l,
-                            last_r,
-                            self.xfade_lut,
-                            self.xfade_stereo_lut,
-                        )
-                    } {
-                        self.last_pitch_lag = Some(pitch_lag);
-                        self.last_pitch_frac = pitch_frac;
-                        const KEEP: usize = HISTORY_STEREO_SAMPLES - SUBFRAME_STEREO_SAMPLES;
-                        const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
-                        const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
-                        let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
-                        let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
-                        let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
-                        self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                        self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                        self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
-                        self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
-                        unsafe {
-                            compact_history_1200_avx512(
-                                self.history_buf.as_ptr().add(src_off),
-                                self.history_buf.as_mut_ptr(),
-                            );
-                            fast_copy_240_avx512(raw_plc.as_ptr(), self.history_buf.as_mut_ptr().add(KEEP));
-                        }
-                        self.coarse_cache.dirty_mid_mask = ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
-                        self.coarse_cache.dirty_side_mask = ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
-                        self.hist_head = 0;
-                        self.last_pop_was_fec = false;
-                        self.last_played = [
-                            out[SUBFRAME_STEREO_SAMPLES - 2],
-                            out[SUBFRAME_STEREO_SAMPLES - 1],
-                        ];
-                        return STATUS_EMPTY;
-                    }
-                }
-            }
-        }
-        // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
-        let recent_peak = max_abs_f32(&self.history_slice()[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2..]);
-        if recent_peak < 0.0015 {
-            let [last_l, last_r] = self.last_played;
-            for i in 0..SUBFRAME_FRAMES {
-                let w = if i < CROSSFADE_FRAMES {
-                    let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                    0.5 * (1.0 + (alpha * std::f32::consts::PI).cos())
-                } else {
-                    0.0
-                };
-                out[i * 2] = last_l * w;
-                out[i * 2 + 1] = last_r * w;
-            }
-            self.plc_recovery_tail.fill(0.0);
-            self.last_pitch_lag = None;
-            self.last_pop_was_fec = false;
-            self.last_played = [
-                out[SUBFRAME_STEREO_SAMPLES - 2],
-                out[SUBFRAME_STEREO_SAMPLES - 1],
-            ];
-            self.append_to_history(out);
-            return STATUS_EMPTY;
-        }
-
-        let (start_attenuation, target_attenuation) = if self.consecutive_plc_count == 1 {
-            (1.0f32, 0.90f32)
-        } else if self.consecutive_plc_count <= 16 {
-            (0.85f32, 0.85f32)
-        } else if self.consecutive_plc_count <= 24 {
-            // Fade smoothly to digital silence between 40 ms and 60 ms so long
-            // stock-OS Wi-Fi scan freezes never loop as metallic buzz.
-            let prev_frac = ((self.consecutive_plc_count - 17) as f32) / 8.0;
-            let next_frac = ((self.consecutive_plc_count - 16) as f32) / 8.0;
-            ((1.0 - prev_frac) * 0.85, (1.0 - next_frac) * 0.85)
-        } else {
-            (0.0f32, 0.0f32)
-        };
-        let (pitch_lag, pitch_frac) = if self.consecutive_plc_count > 1 {
-            if let Some(prev_lag) = self.last_pitch_lag {
-                self.refine_pitch_period_local(prev_lag)
-            } else {
-                self.find_best_pitch_period()
-            }
-        } else {
-            self.find_best_pitch_period()
-        };
-        self.last_pitch_lag = Some(pitch_lag);
-
+        const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
         let [last_l, last_r] = self.last_played;
-        let prev_l = self.history_slice()[(HISTORY_FRAMES - 2) * 2];
-        let prev_r = self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1];
-        let slope_l = last_l - prev_l;
-        let slope_r = last_r - prev_r;
-
-        // Precompute constant integer offset & fractional linear interpolation
-        // weights once outside the 152-frame synthesis loop (eliminating 152+
-        // float clamp/floor/cast ops and per-sample OnceLock lookups).
-        let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
-            (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
-        } else {
-            (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
-        };
-        let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
-        let xfade = if use_xfade {
-            (pitch_lag / 3).clamp(4, 16)
-        } else {
-            0
-        };
-        let xfade_start = pitch_lag - xfade;
-        let xfade_row = if use_xfade {
-            &plc_xfade_cos_lut()[xfade]
-        } else {
-            &[0.0f32; 16]
-        };
-        let (next_start, a2) = if use_xfade {
-            if pitch_frac > 0.0 {
-                (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
-            } else {
-                (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
-            }
-        } else {
-            (0usize, 0.0f32)
-        };
-        let is_tick1 = self.consecutive_plc_count == 1;
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f") {
-                const MAX_HEAD: usize = HIST_SLACK_SLOTS * SUBFRAME_STEREO_SAMPLES;
-                let xfade_stereo_row = if use_xfade {
-                    &plc_xfade_cos_lut_stereo()[xfade]
-                } else {
-                    &[0.0f32; 32]
-                };
-                if self.hist_head < MAX_HEAD {
-                    // Zero-copy direct-to-history synthesis (15/16 of subframes!):
-                    // `hist` (`[hist_head..hist_head+1440]`) and `dst` (`[hist_head+1440..hist_head+1680]`)
-                    // are strictly disjoint slices of `self.history_buf`.
-                    let split = self.hist_head + HISTORY_STEREO_SAMPLES;
-                    let (head_slice, tail_slice) = self.history_buf.split_at_mut(split);
-                    let hist = &head_slice[self.hist_head..];
-                    let raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES] =
-                        (&mut tail_slice[..SUBFRAME_STEREO_SAMPLES]).try_into().unwrap();
-                    unsafe {
-                        synthesize_wsola_avx512(
+        if self.hist_head < MAX_HEAD {
+            let split = self.hist_head + HISTORY_STEREO_SAMPLES;
+            let (head_slice, tail_slice) = self.history_buf.split_at_mut(split);
+            let hist: &[f32; HISTORY_STEREO_SAMPLES] =
+                (&head_slice[self.hist_head..]).try_into().unwrap();
+            let raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES] =
+                (&mut tail_slice[..SUBFRAME_STEREO_SAMPLES]).try_into().unwrap();
+            let res = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if self.has_avx512f {
+                        unsafe {
+                            plc_step_avx512(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                raw_dst,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else if self.has_avx2_fma {
+                        unsafe {
+                            plc_step_avx2_fma(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                raw_dst,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else {
+                        plc_step_scalar(
                             hist,
+                            self.hist_head,
+                            &mut self.coarse_cache,
                             raw_dst,
                             out,
                             &mut self.plc_recovery_tail,
-                            pitch_lag,
-                            base_start,
-                            a1,
-                            clamp_last,
-                            use_xfade,
-                            xfade_start,
-                            xfade_row,
-                            xfade_stereo_row,
-                            next_start,
-                            a2,
-                            start_attenuation,
-                            target_attenuation,
-                            is_tick1,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            self.last_pitch_frac,
                             last_l,
                             last_r,
-                            slope_l,
-                            slope_r,
-                        );
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
                     }
-                    self.hist_head += SUBFRAME_STEREO_SAMPLES;
-                } else {
-                    let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-                    let hist = &self.history_buf[self.hist_head..self.hist_head + HISTORY_STEREO_SAMPLES];
-                    unsafe {
-                        synthesize_wsola_avx512(
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    plc_step_scalar(
+                        hist,
+                        self.hist_head,
+                        &mut self.coarse_cache,
+                        raw_dst,
+                        out,
+                        &mut self.plc_recovery_tail,
+                        self.consecutive_plc_count,
+                        self.last_pitch_lag,
+                        self.last_pitch_frac,
+                        last_l,
+                        last_r,
+                        self.xfade_lut,
+                        self.xfade_stereo_lut,
+                    )
+                }
+            };
+            if let Some((pitch_lag, pitch_frac)) = res {
+                self.last_pitch_lag = Some(pitch_lag);
+                self.last_pitch_frac = pitch_frac;
+                self.hist_head += SUBFRAME_STEREO_SAMPLES;
+                self.coarse_cache.dirty_mid_mask = ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
+                self.coarse_cache.dirty_side_mask = ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
+                self.last_pop_was_fec = false;
+                self.last_played = [
+                    out[SUBFRAME_STEREO_SAMPLES - 2],
+                    out[SUBFRAME_STEREO_SAMPLES - 1],
+                ];
+                return STATUS_EMPTY;
+            }
+        } else {
+            let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let hist: &[f32; HISTORY_STEREO_SAMPLES] =
+                (&self.history_buf[self.hist_head..self.hist_head + HISTORY_STEREO_SAMPLES])
+                    .try_into()
+                    .unwrap();
+            let res = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if self.has_avx512f {
+                        unsafe {
+                            plc_step_avx512(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                &mut raw_plc,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else if self.has_avx2_fma {
+                        unsafe {
+                            plc_step_avx2_fma(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                &mut raw_plc,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else {
+                        plc_step_scalar(
                             hist,
+                            self.hist_head,
+                            &mut self.coarse_cache,
                             &mut raw_plc,
                             out,
                             &mut self.plc_recovery_tail,
-                            pitch_lag,
-                            base_start,
-                            a1,
-                            clamp_last,
-                            use_xfade,
-                            xfade_start,
-                            xfade_row,
-                            xfade_stereo_row,
-                            next_start,
-                            a2,
-                            start_attenuation,
-                            target_attenuation,
-                            is_tick1,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            self.last_pitch_frac,
                             last_l,
                             last_r,
-                            slope_l,
-                            slope_r,
-                        );
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
                     }
-                    self.append_to_history(&raw_plc);
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    plc_step_scalar(
+                        hist,
+                        self.hist_head,
+                        &mut self.coarse_cache,
+                        &mut raw_plc,
+                        out,
+                        &mut self.plc_recovery_tail,
+                        self.consecutive_plc_count,
+                        self.last_pitch_lag,
+                        self.last_pitch_frac,
+                        last_l,
+                        last_r,
+                        self.xfade_lut,
+                        self.xfade_stereo_lut,
+                    )
+                }
+            };
+            if let Some((pitch_lag, pitch_frac)) = res {
+                self.last_pitch_lag = Some(pitch_lag);
+                self.last_pitch_frac = pitch_frac;
+                const KEEP: usize = HISTORY_STEREO_SAMPLES - SUBFRAME_STEREO_SAMPLES;
+                const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
+                const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
+                let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
+                let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
+                let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
+                self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
+                self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
+                self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
+                self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
+                #[cfg(target_arch = "x86_64")]
+                if self.has_avx512f {
+                    unsafe {
+                        compact_history_1200_avx512(
+                            self.history_buf.as_ptr().add(src_off),
+                            self.history_buf.as_mut_ptr(),
+                        );
+                        fast_copy_240_avx512(raw_plc.as_ptr(), self.history_buf.as_mut_ptr().add(KEEP));
+                    }
+                } else {
+                    self.history_buf.copy_within(src_off..src_off + KEEP, 0);
+                    self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(&raw_plc);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    self.history_buf.copy_within(src_off..src_off + KEEP, 0);
+                    self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(&raw_plc);
+                }
+                self.coarse_cache.dirty_mid_mask = ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
+                self.coarse_cache.dirty_side_mask = ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
+                self.hist_head = 0;
                 self.last_pop_was_fec = false;
                 self.last_played = [
                     out[SUBFRAME_STEREO_SAMPLES - 2],
@@ -4758,91 +6907,25 @@ impl ZeroJitterSequencer {
             }
         }
 
-        let hist = &self.history_buf[self.hist_head..self.hist_head + HISTORY_FRAMES * 2];
-        let sample_cycle_fast = |off: usize| -> (f32, f32) {
-            let idx = base_start + off;
-            let (l0, r0) = if clamp_last && idx >= HISTORY_FRAMES - 1 {
-                (hist[(HISTORY_FRAMES - 1) * 2], hist[(HISTORY_FRAMES - 1) * 2 + 1])
-            } else {
-                let p = idx * 2;
-                let hl0 = hist[p];
-                let hr0 = hist[p + 1];
-                (hl0 + (hist[p + 2] - hl0) * a1, hr0 + (hist[p + 3] - hr0) * a1)
-            };
-            if use_xfade && off >= xfade_start {
-                let k = off - xfade_start;
-                let w_in = xfade_row[k];
-                let p2 = (next_start + off) * 2;
-                let n_l0 = hist[p2];
-                let n_r0 = hist[p2 + 1];
-                let l1 = n_l0 + (hist[p2 + 2] - n_l0) * a2;
-                let r1 = n_r0 + (hist[p2 + 3] - n_r0) * a2;
-                (l0 + (l1 - l0) * w_in, r0 + (r1 - r0) * w_in)
-            } else {
-                (l0, r0)
-            }
-        };
-
-        let mut raw_plc_uninit = std::mem::MaybeUninit::<[f32; SUBFRAME_STEREO_SAMPLES]>::uninit();
-        let mut cycle_off = 0usize;
-        let raw_ptr = raw_plc_uninit.as_mut_ptr() as *mut f32;
-        let atten_step =
-            (target_attenuation - start_attenuation) / ((SUBFRAME_FRAMES - 1) as f32);
-        let mut attenuation = start_attenuation;
+        // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
         for i in 0..SUBFRAME_FRAMES {
-            let (mut raw_l, mut raw_r) = sample_cycle_fast(cycle_off);
-            cycle_off += 1;
-            if cycle_off == pitch_lag {
-                cycle_off = 0;
-            }
-
-            let mut l = raw_l * attenuation;
-            let mut r = raw_r * attenuation;
-            attenuation += atten_step;
-
-            if is_tick1 {
-                if i < PLC_ONSET_SPLICE_FRAMES {
-                    let w_in = PLC_ONSET_COS_LUT[i];
-                    let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
-                    let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
-                    raw_l = pred_l * (1.0 - w_in) + raw_l * w_in;
-                    raw_r = pred_r * (1.0 - w_in) + raw_r * w_in;
-                    l = pred_l * (1.0 - w_in) + l * w_in;
-                    r = pred_r * (1.0 - w_in) + r * w_in;
-                }
-            } else if i < CROSSFADE_FRAMES {
-                let w_in = PLC_CONSEC_COS_LUT[i];
-                l = self.plc_recovery_tail[i * 2] * (1.0 - w_in) + l * w_in;
-                r = self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in) + r * w_in;
-            }
-
-            unsafe {
-                *raw_ptr.add(i * 2) = raw_l;
-                *raw_ptr.add(i * 2 + 1) = raw_r;
-            }
-            out[i * 2] = l;
-            out[i * 2 + 1] = r;
+            let w = if i < CROSSFADE_FRAMES {
+                let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
+                0.5 * (1.0 + (alpha * std::f32::consts::PI).cos())
+            } else {
+                0.0
+            };
+            out[i * 2] = last_l * w;
+            out[i * 2 + 1] = last_r * w;
         }
-
-        // Prepare continuation tail at the current output attenuation for the next
-        // PLC frame or real packet recovery.
-        for i in 0..CROSSFADE_FRAMES {
-            let (rl, rr) = sample_cycle_fast(cycle_off);
-            cycle_off += 1;
-            if cycle_off == pitch_lag {
-                cycle_off = 0;
-            }
-            self.plc_recovery_tail[i * 2] = rl * target_attenuation;
-            self.plc_recovery_tail[i * 2 + 1] = rr * target_attenuation;
-        }
-
+        self.plc_recovery_tail.fill(0.0);
+        self.last_pitch_lag = None;
         self.last_pop_was_fec = false;
         self.last_played = [
             out[SUBFRAME_STEREO_SAMPLES - 2],
             out[SUBFRAME_STEREO_SAMPLES - 1],
         ];
-        // SAFETY: All 240 elements of `raw_plc_uninit` were written above.
-        self.append_to_history(unsafe { raw_plc_uninit.assume_init_ref() });
+        self.append_to_history(out);
         STATUS_EMPTY
     }
 
@@ -6337,4 +8420,273 @@ mod tests {
         );
     }
 
+
+    #[test]
+    #[ignore]
+    fn bench_wsola_plc_backends() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn prime_seq(freq: f32, avx512: bool, avx2: bool) -> ZeroJitterSequencer {
+            let mut seq = ZeroJitterSequencer::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                seq.has_avx512f = avx512 && std::arch::is_x86_feature_detected!("avx512f");
+                seq.has_avx2_fma = avx2
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma");
+            }
+            let _ = (avx512, avx2);
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for s in 0u16..8 {
+                for i in 0..SUBFRAME_FRAMES {
+                    let n = (s as usize) * SUBFRAME_FRAMES + i;
+                    let t = (n as f32) / 48_000.0;
+                    buf[i * 2] = 0.45 * (std::f32::consts::TAU * freq * t).sin()
+                        + 0.12 * (std::f32::consts::TAU * freq * 2.0 * t).cos();
+                    buf[i * 2 + 1] = 0.42 * (std::f32::consts::TAU * freq * t + 0.25).sin()
+                        + 0.10 * (std::f32::consts::TAU * freq * 2.0 * t).sin();
+                }
+                seq.push_primary(s, &buf);
+                seq.pop_next(s, &mut out);
+            }
+            seq
+        }
+
+        fn measure_backend(name: &str, avx512: bool, avx2: bool) {
+            let freqs = [1500.0f32, 440.0, 300.0, 100.0];
+            let iters_t1 = 4000usize;
+            let iters_burst = 2000usize;
+            let mut t1_runs = [0.0f64; 3];
+            let mut burst_runs = [0.0f64; 3];
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+            for run in 0..3 {
+                let mut seqs: Vec<ZeroJitterSequencer> =
+                    freqs.iter().map(|&f| prime_seq(f, avx512, avx2)).collect();
+                let saved_heads: Vec<usize> = seqs.iter().map(|s| s.hist_head).collect();
+                let saved_last: Vec<[f32; 2]> = seqs.iter().map(|s| s.last_played).collect();
+
+                // Tick-1 benchmark (clean cache after real packets)
+                let t0 = Instant::now();
+                let mut acc = 0.0f32;
+                for it in 0..iters_t1 {
+                    let idx = it & 3;
+                    let s = &mut seqs[idx];
+                    s.hist_head = saved_heads[idx];
+                    s.last_played = saved_last[idx];
+                    s.consecutive_plc_count = 0;
+                    s.last_pitch_lag = None;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        s.coarse_cache.dirty_mid_mask = 0;
+                        s.coarse_cache.dirty_side_mask = 0;
+                    }
+                    s.pop_next(1000u16.wrapping_add(it as u16), black_box(&mut out));
+                    acc += out[0];
+                }
+                let dt_t1 = t0.elapsed().as_nanos() as f64 / (iters_t1 as f64);
+                black_box(acc);
+                t1_runs[run] = dt_t1;
+
+                // 4-tick burst benchmark (1 tick-1 + 3 consecutive PLC ticks, averaged per tick)
+                let t1 = Instant::now();
+                let mut acc_b = 0.0f32;
+                for it in 0..iters_burst {
+                    let idx = it & 3;
+                    let s = &mut seqs[idx];
+                    s.hist_head = saved_heads[idx];
+                    s.last_played = saved_last[idx];
+                    s.consecutive_plc_count = 0;
+                    s.last_pitch_lag = None;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        s.coarse_cache.dirty_mid_mask = 0;
+                        s.coarse_cache.dirty_side_mask = 0;
+                    }
+                    for k in 0..4u16 {
+                        s.pop_next(2000u16.wrapping_add((it * 4) as u16 + k), black_box(&mut out));
+                        acc_b += out[0];
+                    }
+                }
+                let dt_b = t1.elapsed().as_nanos() as f64 / ((iters_burst * 4) as f64);
+                black_box(acc_b);
+                burst_runs[run] = dt_b;
+            }
+            t1_runs.sort_by(|a, b| a.total_cmp(b));
+            burst_runs.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "BENCH_WSOLA backend={name:<8} tick1_med={:.1}ns (runs={:.1},{:.1},{:.1}) burst4_per_tick_med={:.1}ns (runs={:.1},{:.1},{:.1})",
+                t1_runs[1], t1_runs[0], t1_runs[1], t1_runs[2],
+                burst_runs[1], burst_runs[0], burst_runs[1], burst_runs[2]
+            );
+        }
+
+        measure_backend("scalar", false, false);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            measure_backend("avx2_fma", false, true);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            measure_backend("avx512f", true, true);
+        }
+    }
+
+    #[test]
+    fn test_c9_wsola_plc_backend_parity_and_onset_splice() {
+        let regimes: &[(f32, f32)] = &[
+            (1500.0, 1.0), // Zone 0 (lag ~32)
+            (440.0, 1.0),  // Zone 1 (lag ~109)
+            (300.0, 1.0),  // Zone 2 (lag ~160)
+            (100.0, 1.0),  // Zone 4 (lag ~480)
+            (440.0, -1.0), // Anti-phase stereo (Side channel)
+        ];
+
+        for &(freq, r_sign) in regimes {
+            let make_seq = |use_512: bool, use_avx2: bool| {
+                let mut seq = ZeroJitterSequencer::new();
+                #[cfg(target_arch = "x86_64")]
+                {
+                    seq.has_avx512f = use_512;
+                    seq.has_avx2_fma = use_avx2;
+                }
+                let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for s in 0..8u16 {
+                    let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    for i in 0..SUBFRAME_FRAMES {
+                        let t = (s as usize * SUBFRAME_FRAMES + i) as f32 / 48_000.0;
+                        let v = 0.5 * (2.0 * std::f32::consts::PI * freq * t).sin();
+                        frame[i * 2] = v;
+                        frame[i * 2 + 1] = v * r_sign;
+                    }
+                    seq.push_primary(s, &frame);
+                    seq.pop_next(s, &mut out);
+                }
+                seq
+            };
+
+            let mut s_scalar = make_seq(false, false);
+            let mut out_s = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+            for (tick, slot) in out_s.iter_mut().enumerate() {
+                s_scalar.pop_next(8 + tick as u16, slot);
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                let mut s_avx2 = make_seq(false, true);
+                let mut out_a = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+                for (tick, slot) in out_a.iter_mut().enumerate() {
+                    s_avx2.pop_next(8 + tick as u16, slot);
+                }
+                assert_eq!(s_avx2.last_pitch_lag, s_scalar.last_pitch_lag, "AVX2 vs scalar lag mismatch at {freq}Hz");
+                for tick in 0..4usize {
+                    let max_diff = out_a[tick]
+                        .iter()
+                        .zip(out_s[tick].iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(max_diff < 1e-3, "AVX2 vs scalar diff {max_diff} at {freq}Hz tick {}", tick + 1);
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut s_512 = make_seq(true, true);
+                let mut out_5 = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+                for (tick, slot) in out_5.iter_mut().enumerate() {
+                    s_512.pop_next(8 + tick as u16, slot);
+                }
+                assert_eq!(s_512.last_pitch_lag, s_scalar.last_pitch_lag, "AVX512 vs scalar lag mismatch at {freq}Hz");
+                for tick in 0..4usize {
+                    let max_diff = out_5[tick]
+                        .iter()
+                        .zip(out_s[tick].iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(max_diff < 1e-3, "AVX512 vs scalar diff {max_diff} at {freq}Hz tick {}", tick + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_c9_wsola_cached_nan_safe_and_tick1_history_splice_all_backends() {
+        // 1. NaN safety in cached coarse scans (scalar + AVX2+FMA)
+        let m2_nan = [f32::NAN; M2_HISTORY_LEN];
+        let m4_nan = [f32::NAN; M4_HISTORY_LEN];
+        let (z0, z1) = wsola_coarse_scan_short_cached_scalar(&m2_nan);
+        assert!((16..=600).contains(&z0.lag) && (16..=600).contains(&z1.lag));
+        let longs = wsola_coarse_scan_long_cached_scalar(&m4_nan);
+        for c in longs {
+            assert!((16..=600).contains(&c.lag));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            let (az0, az1) = unsafe { wsola_coarse_scan_short_cached_avx2_fma(m2_nan.as_ptr()) };
+            assert!((16..=600).contains(&az0.lag) && (16..=600).contains(&az1.lag));
+            let alongs = unsafe { wsola_coarse_scan_long_cached_avx2_fma(m4_nan.as_ptr()) };
+            for c in alongs {
+                assert!((16..=600).contains(&c.lag));
+            }
+        }
+
+        // 2. Tick-1 onset slope AND tick-1 history onset splice (no tick-3 discontinuity) across all backends
+        #[allow(unused_mut)]
+        let mut backends: Vec<(&str, bool, bool)> = vec![("scalar", false, false)];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            backends.push(("avx2_fma", false, true));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            backends.push(("avx512f", true, true));
+        }
+
+        for (name, use_512, use_avx2) in backends {
+            let mut seq = ZeroJitterSequencer::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                seq.has_avx512f = use_512;
+                seq.has_avx2_fma = use_avx2;
+            }
+            let _ = (use_512, use_avx2);
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for s in 0..8u16 {
+                let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    let g = s as usize * SUBFRAME_FRAMES + i;
+                    // Phase-shifted 440Hz + transient ramp at boundary to exercise tick-1 onset splice.
+                    let t = g as f32 / 48_000.0;
+                    let v = 0.6 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                    frame[i * 2] = v;
+                    frame[i * 2 + 1] = v;
+                }
+                seq.push_primary(s, &frame);
+                seq.pop_next(s, &mut out);
+            }
+            let prev_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+            let last_l = out[SUBFRAME_STEREO_SAMPLES - 2];
+            let expected_pred = (last_l + (last_l - prev_l)).clamp(-1.0, 1.0);
+
+            // Tick 1 PLC: sample 0 must equal slope-predicted sample (w_in = 0.0) in BOTH out and history!
+            seq.pop_next(8, &mut out);
+            assert!(
+                (out[0] - expected_pred).abs() < 1e-5,
+                "{name}: tick-1 out[0] {} != expected slope pred {}",
+                out[0],
+                expected_pred
+            );
+            let hist_tick1_s0 = seq.history_slice()[(HISTORY_FRAMES - SUBFRAME_FRAMES) * 2];
+            assert!(
+                (hist_tick1_s0 - expected_pred).abs() < 1e-5,
+                "{name}: tick-1 history onset splice missing ({} != {})",
+                hist_tick1_s0,
+                expected_pred
+            );
+        }
+    }
 }
