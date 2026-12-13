@@ -81,7 +81,7 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 ### Tuning Tips for Cleaner Wi-Fi Playback
 
 - **Switch your phone to 5 GHz Wi-Fi:** Bluetooth A2DP shares the 2.4 GHz ISM band with 2.4 GHz Wi-Fi, causing periodic 100–250 ms packet clumps. Moving to a 5 GHz SSID eliminates radio contention immediately.
-- **Use `Max Stability (2.4 GHz)` when stuck on 2.4 GHz:** Switches to 10 ms constrained VBR Opus RLD (`>= 96 kbps`) with `(1, 3)` / `(1, 4)` adaptive RED interleaving, healing up to 4 consecutive dropped packets before PLC engages.
+- **Use `Max Stability (2.4 GHz)` when stuck on 2.4 GHz:** Switches to 10 ms constrained VBR Opus RLD (`>= 96 kbps`) with `(1, 2)` / `(1, 3)` / `(1, 4)` / `(2, 6)` adaptive RED interleaving, healing up to 5–6 packet bursts under extreme loss (`> 25%`) before PLC engages.
 - **Check Linux Wi-Fi power saving:** Some Linux Wi-Fi drivers sleep between AP beacons, batching UDP packets into 100–150 ms clumps. Check with:
   ```bash
   iw dev <your-wifi-iface> get power_save

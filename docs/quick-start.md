@@ -64,7 +64,7 @@ Need manual control beyond the three presets? Select a specific `QualityProfile`
 | **Studio Lossless (16-bit)** | Clean 5 GHz Wi-Fi / USB | Zero-lookahead bit-perfect 48 kHz / 16-bit LPC |
 | **Studio Master (24-bit)** | Wired USB / clean LAN | True 24-bit lossless PCM/LPC (automatically blocked on lossy Wi-Fi MTU edges) |
 | **Low-Latency Opus** | Congested Wi-Fi / Gaming | Opus RLD 2.5 ms / 5.0 ms frames (`96–510 kbps` selectable) |
-| **Max Stability (2.4 GHz)** | 2.4 GHz Wi-Fi + Bluetooth | 10 ms constrained VBR Opus RLD (`>= 96 kbps`) + `(1, 3)` / `(1, 4)` adaptive RED interleaving |
+| **Max Stability (2.4 GHz)** | 2.4 GHz Wi-Fi + Bluetooth | 10 ms constrained VBR Opus RLD (`>= 96 kbps`) + `(1, 2)` / `(1, 3)` / `(1, 4)` / `(2, 6)` adaptive RED interleaving |
 
 ---
 

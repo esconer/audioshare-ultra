@@ -24,7 +24,7 @@ flowchart LR
 | `crates/android-jni` | JNI entry points, AAudio output lifecycle, L/R VU & `protocol_mismatch` telemetry slots, `nativeTriggerPingChime`, `nativeExportSnapshotWav`, hardware mic & Party Mode (`AudioPlaybackCapture`) transmitter |
 | `crates/desktop-gui` | Native `egui` Studio Console v4 desktop interface (Windows & Linux) with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, live PPM meters, machined faders, Speaker Ping, and 30s WAV replay |
 | `crates/cli` | `as-ultra` headless host, client, `--preset` control, `benchmark [--opus]`, and `soak` CLI |
-| `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam), `ci_quality_gate` (**22 gates**), `v1_1_wire_v3_sims`, `v1_1_edge_case_sims`, and `sim_probe` across **649 workspace tests** (647 default + 2 `#[ignore]`) |
+| `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam, 30% bursty loss), `ci_quality_gate` (**23 gates**), `extreme_loss_tests`, `property_engine_invariants`, and `sim_probe` across **709 workspace tests** |
 | `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0-dev`, `versionCode 25`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
 
 ## `wire v3` Transport & Control Protocol
@@ -61,7 +61,7 @@ flowchart LR
 
 ### 2. Loss-Adaptive Opus RED & WSOLA/CELT PLC
 
-- **Loss-Adaptive Opus RED (`TAG_OPUS_RED = 0xF1`, `MAX_OPUS_RED_BYTES = 660`):** `OpusRedHistory` maintains `RED_HISTORY_SLOTS = 5` encoded packets packed into `WireHeader::fec_n1_len` and `fec_n2_len`. With `wire v3` `u16` lengths, RED accommodates full multi-subframe Opus blobs up to `660` bytes using loss-adaptive strides `(1, 3)` / `(1, 4)` and BT-coexistence `(N-1, N-3)` burst-spread recovery to heal consecutive dropped Wi-Fi packets before PLC engages.
+- **Loss-Adaptive Opus RED (`TAG_OPUS_RED = 0xF1`, `MAX_OPUS_RED_BYTES = 660`):** `OpusRedHistory` maintains `RED_HISTORY_SLOTS = 6` encoded packets (`[P-1]..[P-6]`, 60 ms span at 10 ms framing) packed into `WireHeader::fec_n1_len` and `fec_n2_len`. Low-latency `2.5 / 5.0 ms` (`sf < 4`) Opus links stay at `(1, 2)`. Once `10 ms` (`sf >= 4`) framing is active, `opus_red_strides_for_link_with_bt()` adapts across 4 tiers: `(1, 2)` at `<= 12%` clean loss, `(1, 3)` at `> 12%..=20%` loss (or proactively at `<= 12%` when BT is active, `jitter_p95 >= 25 ms`, or `owd_gradient >= +10 ms`), `(1, 4)` at `> 20%..=25%` loss, and `(2, 6)` above `25%` sustained loss to decorrelate both RED copies across 5–6 packet bursts before PLC engages.
 - **Sub-Sample Pitch-Interpolated WSOLA PLC & CELT PLC:** When primary and RED/FEC slots are all missing on lossless/VBR paths, `ZeroJitterSequencer` estimates fundamental pitch using cached coarse-to-fine search (`f64` energy prefix sums + parabolic sub-sample refinement), crossfading recovery boundaries with raised-cosine windows and ramping cleanly to silence past 40 ms. On Opus paths, libopus-parity CELT PLC conceals gaps natively.
 
 ## Host & Client Resilience Engines
@@ -101,7 +101,7 @@ Crystal oscillators on PCs and phones typically drift by ±20 to ±200 ppm. Audi
 
 ### Verification & CI Quality Gates
 
-The workspace enforces deterministic audio and transport regression testing via **649 workspace tests** (647 default + 2 `#[ignore]` long stress suites) and **22 CI quality gates** in `crates/sim-tests/tests/ci_quality_gate.rs` covering wire v3, Wi-Fi loss/clumps, BT 2.4 GHz coexistence, mesh AP roaming, clock drift, and click/SNR ceilings.
+The workspace enforces deterministic audio and transport regression testing via **709 workspace tests** (including property-based regression/invariant suites and 30% bursty-loss guards) and **23 CI quality gates** in `crates/sim-tests/tests/ci_quality_gate.rs` covering wire v3, Wi-Fi loss/clumps, BT 2.4 GHz coexistence, mesh AP roaming, clock drift, and click/SNR ceilings.
 
 ## Security Model
 
