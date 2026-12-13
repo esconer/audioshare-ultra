@@ -28,6 +28,73 @@ AudioShare Ultra (`v1.1-dev`) is a real-time wireless and wired audio bridge wri
 
 Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB / Tethering**, or **Per-App Audio Isolation**? Read the [Quick Start Guide](docs/quick-start.md) or browse the [Documentation Hub](docs/README.md).
 
+## Screenshots
+
+### Desktop (`Studio Console v4` — Windows & Linux)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/pc-1.webp" alt="Desktop Broadcast TX Workspace" width="440" /><br />
+      <sub><b>Broadcast (TX)</b> — 1-click presets, Smart Auto & live PPM/VU</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/pc-2.webp" alt="Desktop Listen RX and Studio DSP Workspace" width="440" /><br />
+      <sub><b>Listen &amp; Studio DSP (RX)</b> — 3-band EQ, 2D role &amp; ASRC drift scope</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/pc-3.webp" alt="Desktop Phone Mic and Acoustic Sonar Workspace" width="440" /><br />
+      <sub><b>Phone Mic (Mic)</b> — Phone-to-PC mic routing &amp; 1 kHz acoustic sonar</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/pc-4.webp" alt="Desktop Network and ChaCha20-Poly1305 Encryption Workspace" width="440" /><br />
+      <sub><b>Network &amp; Security (Net)</b> — ChaCha20-Poly1305 PIN, hotspot &amp; firewall</sub>
+    </td>
+  </tr>
+</table>
+
+### Android (`v1.1` Jetpack Compose UI)
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="assets/screenshots/phone-1.webp" alt="Android Studio Radar Discovery" width="205" /><br />
+      <sub><b>Studio Radar</b> — Auto-discovery, WoL, USB Direct &amp; QR</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/screenshots/phone-2.webp" alt="Android Live Stage Listen Mode" width="205" /><br />
+      <sub><b>Live Stage</b> — Hero Halo VU, latency &amp; Stream Feel</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/screenshots/phone-3.webp" alt="Android Wireless PC Mic and Party Mode" width="205" /><br />
+      <sub><b>Broadcast</b> — Wireless PC Mic &amp; Party Mode</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="assets/screenshots/phone-7.webp" alt="Android 2D Spatial Room Stage" width="205" /><br />
+      <sub><b>2D Room Stage</b> — Speaker role &amp; 1 kHz ping chime</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/phone-5.webp" alt="Android Direct-Drag 3-Band EQ" width="205" /><br />
+      <sub><b>Direct-Drag EQ</b> — 3-band parametric curve &amp; presets</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/phone-6.webp" alt="Android Telemetry and BT Lip-Sync" width="205" /><br />
+      <sub><b>Telemetry &amp; Lip-Sync</b> — OWD jitter graph &amp; CSV trace</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/phone-4.webp" alt="Android Pro Engine and Safeguards" width="205" /><br />
+      <sub><b>Pro Engine</b> — Codec, bitrate, audio focus &amp; Wire v3</sub>
+    </td>
+  </tr>
+</table>
+
 ## Key Features (`v1.1-dev`)
 
 - **1-Click `StreamPreset` Modes** — Unified **Balanced** (adaptive Wi-Fi / Smart Auto), **Gaming** (ultra-low latency with 5 ms lock and USB low-latency pacing), and **Audiophile** (bit-exact 16/24-bit Studio Lossless) presets shared across Host, Client, Android JNI, Desktop GUI, and CLI (`--preset`).
