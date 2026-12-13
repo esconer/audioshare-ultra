@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening, planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 (`baba2fa`), planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -13,7 +13,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
 
-**Branch:** `v1.1-dev` (audited through `612f819` + `v1.1.1` hardening from `2d9db85`; **23/23 release CI quality gates** in `ci_quality_gate.rs`, **6/6** edge-case sims, **7/7** `wire v3` sims, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
+**Branch:** `v1.1-dev` (audited through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 at `baba2fa`; **23/23 release CI quality gates** in `ci_quality_gate.rs`, **12/12** release `audioshare-sim-tests` including 30% extreme-loss guards, **259/259** `audioshare-protocol`, **159/159** `audioshare-host-engine`, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
@@ -76,6 +76,11 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
   - Mesh/BSSID Wi-Fi roam detection via `ConnectivityManager.NetworkCallback.onLinkPropertiesChanged` tracking non-loopback `LinkAddress` changes for `<50 ms` socket rebind.
   - Scoped 16 Hz Compose telemetry collection to tiny leaf composables in `WirelessMicCard` and `PartyBroadcastCard` (`LiveStageScreen.kt`), keeping card chrome, buttons, and toggles outside the 16 Hz recomposition scope.
 
+### `v1.1-exp` Optimization & Verification Wave — Merged into `v1.1-dev` (Cycles 1–12, `9d9bf48` → `baba2fa`)
+- **[Done — Pulled Forward from `v1.2`] `x86_64` AVX-512 / AVX2+FMA/BMI2 & Portable ARM64 DSP Acceleration:** Strict 1-to-1 feature-gated SIMD kernels plus zero-`unsafe` portable scalar fast paths across `ClockDriftResampler` (`2.00×` portable sinc, `2.16×` AVX2 drift, `4.77×` unity), WSOLA PLC (`19.57×` AVX-512, `4.86×–7.14×` AVX2, `1.82×` portable scalar), VBR/Lossless/FEC (`1.69×–6.64×` x86_64, `1.27×–3.96×` ARM64 GPR), `soft_limit_post_resample` (`12.8×` quiet / `3.8×` hot), `vu_peak_lr_packed`, `downmix_to_stereo` 5.1/7.1, `TruePeakLimiter`, `AudioSnapshotRing`, `PingChimeGenerator`, `crc16`, and scalar EQ/limiter/NSQ ILP.
+- **[Done] Zero-Click PLC/FEC Splices & Extreme-Loss Burst-Adaptive Opus RED:** Armed boundary ramps on PLC paths, C1 cubic-Hermite smoothing on short CELT PLC and ADPCM FEC splices, raised-cosine CELT PLC fade-out, permanent 30% Wi-Fi bursty-loss resilience guard (`extreme_loss_tests`), and wire-compatible 6-slot `(2, 6)` Opus RED strides above 25% loss (`wifi_loss_30pct` `TrackedSNR 9.05 → 9.75 dB`, `gap_plc −24.4%`, `dropouts −30.1%`, `silence_gaps −32%`, `0/0` clicks).
+- **[Done] Post-Storm Latency Recovery & Engine/JNI Polish:** Non-BT `scan_shield` decoupling + 6-window clean disarm, 12-window `sf=4 → sf=2` release, Gaming USB `10.0 ms` floor (`4.0 sf`), 32× batched `PacketTraceBatch` (`400 Hz → 12.5 Hz` mutex RMWs), zero-copy `android-jni` FEC history, AAudio I16 hoisted converters, and full `engine_sim.rs` parity + property-based invariant test suites. Full audit trail in [v1.1-exp Experiments Log](v1.1-exp-experiments.md).
+
 ### Remaining to Cut `v1.1.0` Release
 - Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.
 
@@ -95,7 +100,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - **Party Mode 2.0:**
   - Per-peer gain & `±50 ms` delay trim (`PartyPeerState`), and **QR-to-Browser** zero-install WebAudio listener fallback *(Hold-to-talk DJ Ducking `-12 dB` already shipped in `v1.1`)*.
 - **Core Engine, Protocol & Platform Architecture Hardening:**
-  - **Explicit SIMD DSP Kernels (`aarch64` NEON & `x86_64` AVX2):** Hand-tuned SIMD kernels for `ClockDriftResampler` (20-tap sinc) and WSOLA autocorrelation.
+  - **Explicit `aarch64` NEON SIMD Kernels:** Hand-tuned ARM64 NEON kernels for `ClockDriftResampler` (20-tap sinc), WSOLA autocorrelation, and `soft_limit_post_resample` benchmarked on real ARM64 hardware *(x86_64 AVX-512/AVX2 kernels and 1.8×–3.96× portable ARM64 scalar fast paths already shipped in `v1.1`)*.
   - **Dual-Tier Per-Transport TX Fanout:** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so slow wireless peers never downgrade wired or 5 GHz peers.
   - **Unified `RxCore` + Group Sync Sim + Real-Device Trace Corpus:** Share a single-source-of-truth `RxCore` state machine across `client-engine` and `sim-tests`, add a Multi-Client Group Sync simulator, and build a real-device `PacketTraceRing` CSV regression corpus.
   - **Protocol Security & FEC Extensions:** Per-session handshake salt / SPAKE2 PAKE, `WireHeader.flags` bit 7 (`0x80`) capability negotiation (closing `BUG-PROTO-02`), MTU-budget-aware `OpusRedHistory`, and optional Golomb-Rice LPC mode.
@@ -133,4 +138,5 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
+- **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.
 - **[Documentation Index](README.md)** — Full documentation directory.
