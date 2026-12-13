@@ -2143,7 +2143,7 @@ unsafe fn vu_peak_lr_avx512(samples: &[f32]) -> (f32, f32) {
             a1 = _mm512_max_ps(v13, a1);
             a2 = _mm512_max_ps(v14, a2);
             let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
-            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
+            let m8 = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m16), 1)));
             let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
             let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
             return (_mm_cvtss_f32(m2), _mm_cvtss_f32(_mm_shuffle_ps(m2, m2, 1)));
@@ -2186,7 +2186,7 @@ unsafe fn vu_peak_lr_avx512(samples: &[f32]) -> (f32, f32) {
 
         let m16 = _mm512_max_ps(_mm512_max_ps(a0, a1), _mm512_max_ps(a2, a3));
         let lo8 = _mm512_castps512_ps256(m16);
-        let hi8 = _mm512_extractf32x8_ps(m16, 1);
+        let hi8 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(m16), 1));
         let m8 = _mm256_max_ps(lo8, hi8);
         let lo4 = _mm256_castps256_ps128(m8);
         let hi4 = _mm256_extractf128_ps(m8, 1);

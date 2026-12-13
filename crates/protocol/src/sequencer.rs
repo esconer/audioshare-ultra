@@ -1525,7 +1525,7 @@ unsafe fn eval_8_consec_lags_full_avx512(
         let sub_v = _mm512_loadu_ps(p0.add(48));
         let diff_sq = _mm512_fmsub_ps(add_v, add_v, _mm512_mul_ps(sub_v, sub_v));
         let lo_h = _mm512_castps512_ps256(diff_sq);
-        let hi_h = _mm512_extractf32x8_ps(diff_sq, 1);
+        let hi_h = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(diff_sq), 1));
         let pair = _mm256_hadd_ps(lo_h, hi_h);
         let d_ord = _mm256_permutevar8x32_ps(pair, _mm256_setr_epi32(0, 7, 6, 3, 2, 5, 4, 1));
         let z256 = _mm256_setzero_ps();
