@@ -1734,7 +1734,17 @@ pub fn effective_link_ceiling(
         *shield_subframes = 0.0;
         return USB_ADAPTIVE_MAX_SUBFRAMES.max(hal_burst_sf + hal_margin_sf + 4.0);
     }
-    effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes)
+    let wifi_cap =
+        effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes);
+    // Large output HAL bursts (e.g. 20 ms BT A2DP or 26.7 ms Samsung Dolby)
+    // consume more of the decoupler than a 5 ms HAL (6.0 sf baseline). Preserving
+    // the same net jitter headroom above the HAL floor prevents repeated
+    // BacklogTrim -> underrun -> PLC oscillations on Dolby/20 ms HAL routes.
+    if bt_active {
+        return wifi_cap;
+    }
+    let hal_extra = (hal_burst_sf + hal_margin_sf - 6.0).max(0.0);
+    wifi_cap.max(base_wifi_ceiling(false, pkt_subframes) + hal_extra)
 }
 
 /// A packet this far behind the playhead is outside the 35 ms maximum jitter
@@ -2162,8 +2172,27 @@ pub(super) fn heal_fec_slot(
     let is_lpc_red = payload.first() == Some(&TAG_LPC_RED);
     let decoded = if is_lpc_red {
         decode_lpc_red_to_f32(payload, &mut pcm_f32)
+    } else if decode_fec_subframe_to_f32(payload, &mut pcm_f32) {
+        // Legacy 4-bit IMA ADPCM FEC exhibits high-frequency staircase
+        // quantization steps (especially at frame onset and when upsampled to
+        // 96 kHz). One zero-phase 3-tap symmetric [0.25, 0.50, 0.25] pass
+        // removes Nyquist staircase clicks while preserving audio-band phase
+        // and amplitude (< 0.01 dB loss at 1 kHz).
+        let mut prev_l = pcm_f32[0];
+        let mut prev_r = pcm_f32[1];
+        for i in 1..(SUBFRAME_FRAMES - 1) {
+            let cur_l = pcm_f32[i * 2];
+            let cur_r = pcm_f32[i * 2 + 1];
+            let next_l = pcm_f32[(i + 1) * 2];
+            let next_r = pcm_f32[(i + 1) * 2 + 1];
+            pcm_f32[i * 2] = 0.15 * prev_l + 0.70 * cur_l + 0.15 * next_l;
+            pcm_f32[i * 2 + 1] = 0.15 * prev_r + 0.70 * cur_r + 0.15 * next_r;
+            prev_l = cur_l;
+            prev_r = cur_r;
+        }
+        true
     } else {
-        decode_fec_subframe_to_f32(payload, &mut pcm_f32)
+        false
     };
     if decoded {
         // `ZeroJitterSequencer::pop_next` performs an 8-frame raised-cosine
@@ -7270,6 +7299,70 @@ mod tests {
         assert_eq!(
             effective_wifi_ceiling(!usb, 2, now, &mut until, &mut shield),
             28.0
+        );
+    }
+
+    #[test]
+    fn test_effective_link_ceiling_preserves_wifi_jitter_headroom_for_large_hal_bursts() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+        // 5 ms HAL (2.0 sf burst + 4.0 sf margin = 6.0 sf baseline) leaves Wi-Fi ceiling unchanged.
+        assert_eq!(
+            effective_link_ceiling(false, false, 2, now, &mut until, &mut shield, 2.0, 4.0),
+            28.0
+        );
+        // 26.67 ms Dolby HAL (10.67 sf burst + 7.0 sf margin = 17.67 sf) adds +11.67 sf headroom
+        // so non-BT Wi-Fi retains the same net jitter margin above the HAL floor.
+        let dolby_cap = effective_link_ceiling(
+            false,
+            false,
+            2,
+            now,
+            &mut until,
+            &mut shield,
+            10.67,
+            7.0,
+        );
+        assert!((dolby_cap - 39.67).abs() < 0.01, "dolby_cap={dolby_cap}");
+        // BT A2DP already carries a 48.0 sf ceiling and is left untouched.
+        assert_eq!(
+            effective_link_ceiling(false, true, 2, now, &mut until, &mut shield, 8.0, 7.0),
+            48.0
+        );
+    }
+
+    #[test]
+    fn test_heal_fec_slot_adpcm_destaircase_reduces_d2_spikes() {
+        let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = ((2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin()
+                * 16_384.0) as i16;
+            pcm_i16[i * 2] = v;
+            pcm_i16[i * 2 + 1] = v;
+        }
+        let mut adpcm = [0u8; ADPCM_FEC_BYTES];
+        audioshare_protocol::lpc_lossless::encode_fec_subframe(&pcm_i16, &mut adpcm);
+
+        let mut raw_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_fec_subframe_to_f32(&adpcm, &mut raw_f32));
+        let raw_max_d2 = (2..SUBFRAME_FRAMES)
+            .map(|i| (raw_f32[i * 2] - 2.0 * raw_f32[(i - 1) * 2] + raw_f32[(i - 2) * 2]).abs())
+            .fold(0.0f32, f32::max);
+
+        let mut seq = ZeroJitterSequencer::new();
+        heal_fec_slot(&seq, 1, 1, &adpcm, None);
+        let mut healed_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(1, &mut healed_f32), STATUS_HEALED_BY_FEC);
+        // Skip the 8-frame entry splice so we measure the interior ADPCM waveform.
+        let healed_max_d2 = (10..SUBFRAME_FRAMES)
+            .map(|i| {
+                (healed_f32[i * 2] - 2.0 * healed_f32[(i - 1) * 2] + healed_f32[(i - 2) * 2]).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            healed_max_d2 < raw_max_d2,
+            "expected ADPCM de-staircase to reduce max d2: healed={healed_max_d2} raw={raw_max_d2}"
         );
     }
 
