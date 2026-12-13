@@ -687,6 +687,147 @@ impl AaBiquadStage {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+unsafe fn sanitize_deinterleave_stereo_avx512(
+    in_stereo: &[f32],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let frames = (in_stereo.len() / 2).min(dst_l.len()).min(dst_r.len());
+        let s_ptr = in_stereo.as_ptr();
+        let l_ptr = dst_l.as_mut_ptr();
+        let r_ptr = dst_r.as_mut_ptr();
+        let neg_lim = _mm512_set1_ps(-1.0e6);
+        let pos_lim = _mm512_set1_ps(1.0e6);
+        let deint_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+
+        let mut k = 0usize;
+        while k + 8 <= frames {
+            let v = _mm512_loadu_ps(s_ptr.add(k * 2));
+            let nf = _mm512_fpclass_ps_mask(v, 0x99);
+            let c = _mm512_maskz_min_ps(!nf, _mm512_max_ps(v, neg_lim), pos_lim);
+            let deint = _mm512_permutexvar_ps(deint_idx, c);
+            _mm256_storeu_ps(l_ptr.add(k), _mm512_castps512_ps256(deint));
+            _mm256_storeu_ps(r_ptr.add(k), _mm512_extractf32x8_ps(deint, 1));
+            k += 8;
+        }
+        while k < frames {
+            *l_ptr.add(k) = sanitize_f32_scalar(*s_ptr.add(k * 2));
+            *r_ptr.add(k) = sanitize_f32_scalar(*s_ptr.add(k * 2 + 1));
+            k += 1;
+        }
+    }
+}
+
+/// 1-sample pipelined 4-wide SSE+FMA 4th-order Butterworth stereo anti-aliasing
+/// filter (`[stage1_L, stage1_R, stage2_L, stage2_R]` in one XMM register).
+/// Input `san_stereo` must already be sanitized to finite `[-1e6, 1e6]` with
+/// `ANTI_DENORMAL` added.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn aa_biquad_cascaded_pipelined_fma(
+    s1: &mut AaBiquadStage,
+    s2: &mut AaBiquadStage,
+    san_stereo: &[f32],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+    frames: usize,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        if frames == 0 {
+            return;
+        }
+        let in_ptr = san_stereo.as_ptr();
+        let l_ptr = dst_l.as_mut_ptr();
+        let r_ptr = dst_r.as_mut_ptr();
+
+        let (y1_0_l, y1_0_r) = s1.process_pair(*in_ptr, *in_ptr.add(1));
+        if frames == 1 {
+            let (y2_l, y2_r) = s2.process_pair(y1_0_l, y1_0_r);
+            *l_ptr = y2_l;
+            *r_ptr = y2_r;
+            return;
+        }
+
+        let b0 = _mm_setr_ps(s1.b0, s1.b0, s2.b0, s2.b0);
+        let b1 = _mm_setr_ps(s1.b1, s1.b1, s2.b1, s2.b1);
+        let b2 = _mm_setr_ps(s1.b2, s1.b2, s2.b2, s2.b2);
+        let a1 = _mm_setr_ps(s1.a1, s1.a1, s2.a1, s2.a1);
+        let a2 = _mm_setr_ps(s1.a2, s1.a2, s2.a2, s2.a2);
+        let mut z1 = _mm_setr_ps(s1.z1_l, s1.z1_r, s2.z1_l, s2.z1_r);
+        let mut z2 = _mm_setr_ps(s1.z2_l, s1.z2_r, s2.z2_l, s2.z2_r);
+        let mut y1_prev = _mm_setr_ps(y1_0_l, y1_0_r, 0.0, 0.0);
+
+        for k in 1..frames {
+            let in_k = _mm_castpd_ps(_mm_load_sd(in_ptr.add(k * 2) as *const f64));
+            let x = _mm_movelh_ps(in_k, y1_prev);
+            let y = _mm_fmadd_ps(b0, x, z1);
+            z1 = _mm_fnmadd_ps(a1, y, _mm_fmadd_ps(b1, x, z2));
+            z2 = _mm_fnmadd_ps(a2, y, _mm_mul_ps(b2, x));
+
+            let hi = _mm_movehl_ps(y, y);
+            _mm_store_ss(l_ptr.add(k - 1), hi);
+            _mm_store_ss(r_ptr.add(k - 1), _mm_shuffle_ps::<0x55>(hi, hi));
+            y1_prev = y;
+        }
+
+        let mut z1_arr = [0.0f32; 4];
+        let mut z2_arr = [0.0f32; 4];
+        _mm_storeu_ps(z1_arr.as_mut_ptr(), z1);
+        _mm_storeu_ps(z2_arr.as_mut_ptr(), z2);
+        s1.z1_l = z1_arr[0];
+        s1.z1_r = z1_arr[1];
+        s2.z1_l = z1_arr[2];
+        s2.z1_r = z1_arr[3];
+        s1.z2_l = z2_arr[0];
+        s1.z2_r = z2_arr[1];
+        s2.z2_l = z2_arr[2];
+        s2.z2_r = z2_arr[3];
+
+        let y1_last_l = _mm_cvtss_f32(y1_prev);
+        let y1_last_r = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(y1_prev, y1_prev));
+        let (y2_l, y2_r) = s2.process_pair(y1_last_l, y1_last_r);
+        *l_ptr.add(frames - 1) = y2_l;
+        *r_ptr.add(frames - 1) = y2_r;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [f32]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const ANTI_DENORMAL: f32 = 1.0e-25;
+        let len = src.len().min(dst.len());
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+        let neg_lim = _mm512_set1_ps(-1.0e6);
+        let pos_lim = _mm512_set1_ps(1.0e6);
+        let ad = _mm512_set1_ps(ANTI_DENORMAL);
+
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = _mm512_loadu_ps(s_ptr.add(i));
+            let nf = _mm512_fpclass_ps_mask(v, 0x99);
+            let c = _mm512_maskz_min_ps(!nf, _mm512_max_ps(v, neg_lim), pos_lim);
+            _mm512_storeu_ps(d_ptr.add(i), _mm512_add_ps(c, ad));
+            i += 16;
+        }
+        let rem = len - i;
+        if rem > 0 {
+            let mask = ((1u32 << rem) - 1) as __mmask16;
+            let v = _mm512_maskz_loadu_ps(mask, s_ptr.add(i));
+            let nf = _mm512_fpclass_ps_mask(v, 0x99);
+            let c = _mm512_maskz_min_ps(!nf, _mm512_max_ps(v, neg_lim), pos_lim);
+            _mm512_mask_storeu_ps(d_ptr.add(i), mask, _mm512_add_ps(c, ad));
+        }
+    }
+}
+
 /// 1. Jitter-Immune Windowed-Min DLL + 20-Tap Kaiser Windowed-Sinc Polyphase Resampler
 pub struct ClockDriftResampler {
     phase: f64,
@@ -725,6 +866,8 @@ pub struct ClockDriftResampler {
     has_avx512f_dq: bool,
     #[cfg(target_arch = "x86_64")]
     has_avx512f_fma: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_fma: bool,
 }
 
 impl ClockDriftResampler {
@@ -753,6 +896,8 @@ impl ClockDriftResampler {
             #[cfg(target_arch = "x86_64")]
             has_avx512f_fma: std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("fma"),
+            #[cfg(target_arch = "x86_64")]
+            has_fma: std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -811,6 +956,76 @@ impl ClockDriftResampler {
         const ANTI_DENORMAL: f32 = 1.0e-25;
         let (l1, r1) = self.aa_stage1.process_pair(safe_l + ANTI_DENORMAL, safe_r + ANTI_DENORMAL);
         self.aa_stage2.process_pair(l1, r1)
+    }
+
+    /// Batch sanitize + optional 4th-order Butterworth AA filter + deinterleave
+    /// into planar `dst_l`/`dst_r` slices.
+    #[inline]
+    fn filter_input_chunk_planar(&mut self, in_stereo: &[f32], dst_l: &mut [f32], dst_r: &mut [f32]) {
+        let frames = (in_stereo.len() / 2).min(dst_l.len()).min(dst_r.len());
+        if frames == 0 {
+            return;
+        }
+        if !self.aa_active {
+            #[cfg(target_arch = "x86_64")]
+            if self.has_avx512f_dq {
+                // SAFETY: Bounds clamped to `frames`, gated 1-to-1 by AVX-512F+DQ.
+                unsafe {
+                    sanitize_deinterleave_stereo_avx512(
+                        &in_stereo[..frames * 2],
+                        &mut dst_l[..frames],
+                        &mut dst_r[..frames],
+                    );
+                }
+                return;
+            }
+            for k in 0..frames {
+                dst_l[k] = sanitize_f32_scalar(in_stereo[k * 2]);
+                dst_r[k] = sanitize_f32_scalar(in_stereo[k * 2 + 1]);
+            }
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if self.has_fma {
+            const MAX_BATCH: usize = 256;
+            let mut offset = 0usize;
+            let mut san = [0.0f32; MAX_BATCH * 2];
+            while offset < frames {
+                let n = (frames - offset).min(MAX_BATCH);
+                let src_slice = &in_stereo[offset * 2..(offset + n) * 2];
+                if self.has_avx512f_dq {
+                    // SAFETY: `san[..n*2]` matches `src_slice`, gated 1-to-1 by AVX-512F+DQ.
+                    unsafe {
+                        sanitize_add_antidenormal_avx512(src_slice, &mut san[..n * 2]);
+                    }
+                } else {
+                    const ANTI_DENORMAL: f32 = 1.0e-25;
+                    for i in 0..n * 2 {
+                        san[i] = sanitize_f32_scalar(src_slice[i]) + ANTI_DENORMAL;
+                    }
+                }
+                // SAFETY: `san`, `dst_l`, `dst_r` all cover `n` frames; gated 1-to-1 by FMA.
+                unsafe {
+                    aa_biquad_cascaded_pipelined_fma(
+                        &mut self.aa_stage1,
+                        &mut self.aa_stage2,
+                        &san[..n * 2],
+                        &mut dst_l[offset..offset + n],
+                        &mut dst_r[offset..offset + n],
+                        n,
+                    );
+                }
+                offset += n;
+            }
+            return;
+        }
+
+        for k in 0..frames {
+            let (fl, fr) = self.filter_input_pair(in_stereo[k * 2], in_stereo[k * 2 + 1]);
+            dst_l[k] = fl;
+            dst_r[k] = fr;
+        }
     }
 
     /// Point the resampler at the sample rate AAudio actually opened.
@@ -1099,14 +1314,11 @@ impl ClockDriftResampler {
                 let chunk = rem_in.min(max_shifts).min(CHUNK);
                 buf_l[..SINC_TAPS].copy_from_slice(&self.hist_l);
                 buf_r[..SINC_TAPS].copy_from_slice(&self.hist_r);
-                for k in 0..chunk {
-                    let (fl, fr) = self.filter_input_pair(
-                        in_stereo[(in_idx + k) * 2],
-                        in_stereo[(in_idx + k) * 2 + 1],
-                    );
-                    buf_l[SINC_TAPS + k] = fl;
-                    buf_r[SINC_TAPS + k] = fr;
-                }
+                self.filter_input_chunk_planar(
+                    &in_stereo[in_idx * 2..(in_idx + chunk) * 2],
+                    &mut buf_l[SINC_TAPS..SINC_TAPS + chunk],
+                    &mut buf_r[SINC_TAPS..SINC_TAPS + chunk],
+                );
                 let table = self.custom_sinc.as_deref().unwrap_or(default_table);
                 // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + chunk` valid floats,
                 // `out_stereo[out_idx*2..]` has `rem_out * 2` floats, and gated 1-to-1 by AVX-512F+FMA.
@@ -1267,11 +1479,11 @@ impl ClockDriftResampler {
                 if pull_frames > 0 {
                     ring.pop_exact_or_dither(&mut scratch[..pull_frames * 2], dither_rng);
                     to_pop -= pull_frames;
-                    for k in 0..pull_frames {
-                        let (fl, fr) = self.filter_input_pair(scratch[k * 2], scratch[k * 2 + 1]);
-                        buf_l[SINC_TAPS + k] = fl;
-                        buf_r[SINC_TAPS + k] = fr;
-                    }
+                    self.filter_input_chunk_planar(
+                        &scratch[..pull_frames * 2],
+                        &mut buf_l[SINC_TAPS..SINC_TAPS + pull_frames],
+                        &mut buf_r[SINC_TAPS..SINC_TAPS + pull_frames],
+                    );
                 }
                 let rem_out = out_frames - out_idx;
                 let table = self.custom_sinc.as_deref().unwrap_or(default_table);
@@ -1852,6 +2064,197 @@ pub struct TruePeakLimiter {
     current_gain_linear: f32,
     target_gain_linear: f32,
     envelope: f32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx512f_dq_fma: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+unsafe fn limiter_steady_chunk_avx512_fma(
+    frames_buf: &mut [f32],
+    n_frames: usize,
+    gain: f32,
+    knee_start: f32,
+    ceiling: f32,
+    headroom: f32,
+    envelope: &mut f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const ATTACK: f32 = 0.25;
+        const ONE_MINUS_ATTACK: f32 = 1.0 - ATTACK;
+        const RELEASE: f32 = 0.0005;
+        const ONE_MINUS_RELEASE: f32 = 1.0 - RELEASE;
+        debug_assert!(n_frames <= 128 && frames_buf.len() >= n_frames * 2);
+
+        let ptr = frames_buf.as_mut_ptr();
+        let neg_lim = _mm512_set1_ps(-1.0e6);
+        let pos_lim = _mm512_set1_ps(1.0e6);
+        let sign_bit = _mm512_set1_ps(-0.0);
+        let v_gain = _mm512_set1_ps(gain);
+        let v_knee = _mm512_set1_ps(knee_start);
+        let v_att = _mm256_set1_ps(ATTACK);
+        let v_rel = _mm256_set1_ps(RELEASE);
+        let even_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+        let is_unity = gain == 1.0;
+
+        let mut peaks = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+        let mut att_p = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+        let mut rel_p = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+        let peaks_ptr = peaks.as_mut_ptr() as *mut f32;
+        let att_ptr = att_p.as_mut_ptr() as *mut f32;
+        let rel_ptr = rel_p.as_mut_ptr() as *mut f32;
+
+        let mut v_max_abs = _mm512_setzero_ps();
+        let mut f = 0usize;
+        while f + 8 <= n_frames {
+            let i = f * 2;
+            let v = _mm512_loadu_ps(ptr.add(i));
+            let nf = _mm512_fpclass_ps_mask(v, 0x99);
+            let san = _mm512_maskz_min_ps(!nf, _mm512_max_ps(v, neg_lim), pos_lim);
+            let scaled = if is_unity { san } else { _mm512_mul_ps(san, v_gain) };
+            let abs_s = _mm512_andnot_ps(sign_bit, scaled);
+            v_max_abs = _mm512_max_ps(v_max_abs, abs_s);
+
+            if !is_unity || nf != 0 || _mm512_cmp_ps_mask(abs_s, v_knee, _CMP_GT_OQ) != 0 {
+                _mm512_storeu_ps(ptr.add(i), scaled);
+            }
+
+            let swapped = _mm512_permute_ps::<0xB1>(abs_s);
+            let pair_max = _mm512_max_ps(abs_s, swapped);
+            let p8 = _mm512_castps512_ps256(_mm512_permutexvar_ps(even_idx, pair_max));
+            _mm256_storeu_ps(peaks_ptr.add(f), p8);
+            _mm256_storeu_ps(att_ptr.add(f), _mm256_mul_ps(p8, v_att));
+            _mm256_storeu_ps(rel_ptr.add(f), _mm256_mul_ps(p8, v_rel));
+            f += 8;
+        }
+
+        let m8 = _mm256_max_ps(_mm512_castps512_ps256(v_max_abs), _mm512_extractf32x8_ps(v_max_abs, 1));
+        let m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+        let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        let mut max_peak = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps::<0x55>(m2, m2)));
+
+        while f < n_frames {
+            let i = f * 2;
+            let l = sanitize_f32_scalar(*ptr.add(i)) * gain;
+            let r = sanitize_f32_scalar(*ptr.add(i + 1)) * gain;
+            *ptr.add(i) = l;
+            *ptr.add(i + 1) = r;
+            let p = l.abs().max(r.abs());
+            *peaks_ptr.add(f) = p;
+            *att_ptr.add(f) = p * ATTACK;
+            *rel_ptr.add(f) = p * RELEASE;
+            if p > max_peak {
+                max_peak = p;
+            }
+            f += 1;
+        }
+
+        let env = *envelope;
+
+        // Unity / below-knee fast exit: no frame can exceed knee_start or ceiling.
+        // Because `env` can decay by at most (1 - 0.0005)^128 = 0.938 per chunk,
+        // if `env >= 1.1e-15` it can never cross the 1e-15 denormal floor inside the loop.
+        if max_peak <= knee_start && env <= knee_start {
+            let mut v_env = _mm_set_ss(env);
+            let v_oma = _mm_set_ss(ONE_MINUS_ATTACK);
+            let v_omr = _mm_set_ss(ONE_MINUS_RELEASE);
+            if env >= 1.1e-15 {
+                for k in 0..n_frames {
+                    let e_att = _mm_fmadd_ss(v_oma, v_env, _mm_load_ss(att_ptr.add(k)));
+                    let e_rel = _mm_fmadd_ss(v_omr, v_env, _mm_load_ss(rel_ptr.add(k)));
+                    v_env = _mm_max_ss(e_att, e_rel);
+                }
+                *envelope = _mm_cvtss_f32(v_env);
+            } else {
+                for k in 0..n_frames {
+                    let e_att = _mm_fmadd_ss(v_oma, v_env, _mm_load_ss(att_ptr.add(k)));
+                    let e_rel = _mm_fmadd_ss(v_omr, v_env, _mm_load_ss(rel_ptr.add(k)));
+                    let mut e = _mm_cvtss_f32(_mm_max_ss(e_att, e_rel));
+                    if e < 1.0e-15 {
+                        e = 0.0;
+                    }
+                    v_env = _mm_set_ss(e);
+                }
+                *envelope = _mm_cvtss_f32(v_env);
+            }
+            return;
+        }
+
+        // Active limiting path: branchless FMA+vmaxss envelope recurrence.
+        let mut dets = [core::mem::MaybeUninit::<f32>::uninit(); 128];
+        let dets_ptr = dets.as_mut_ptr() as *mut f32;
+        let mut v_env = _mm_set_ss(env);
+        let v_oma = _mm_set_ss(ONE_MINUS_ATTACK);
+        let v_omr = _mm_set_ss(ONE_MINUS_RELEASE);
+        if env >= 1.1e-15 {
+            for k in 0..n_frames {
+                let vp = _mm_load_ss(peaks_ptr.add(k));
+                let e_att = _mm_fmadd_ss(v_oma, v_env, _mm_load_ss(att_ptr.add(k)));
+                let e_rel = _mm_fmadd_ss(v_omr, v_env, _mm_load_ss(rel_ptr.add(k)));
+                v_env = _mm_max_ss(e_att, e_rel);
+                _mm_store_ss(dets_ptr.add(k), _mm_max_ss(v_env, vp));
+            }
+        } else {
+            for k in 0..n_frames {
+                let vp = _mm_load_ss(peaks_ptr.add(k));
+                let e_att = _mm_fmadd_ss(v_oma, v_env, _mm_load_ss(att_ptr.add(k)));
+                let e_rel = _mm_fmadd_ss(v_omr, v_env, _mm_load_ss(rel_ptr.add(k)));
+                let mut e = _mm_cvtss_f32(_mm_max_ss(e_att, e_rel));
+                if e < 1.0e-15 {
+                    e = 0.0;
+                }
+                v_env = _mm_set_ss(e);
+                _mm_store_ss(dets_ptr.add(k), _mm_max_ss(v_env, vp));
+            }
+        }
+        *envelope = _mm_cvtss_f32(v_env);
+
+        // Pass 3: 16-frame-wide AVX-512 soft-knee scale + clamp.
+        let v_headroom = _mm512_set1_ps(headroom);
+        let v_one = _mm512_set1_ps(1.0);
+        let v_neg_ceil = _mm512_set1_ps(-ceiling);
+        let v_pos_ceil = _mm512_set1_ps(ceiling);
+        let dup_lo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+        let dup_hi = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
+
+        let mut k = 0usize;
+        while k + 16 <= n_frames {
+            let d = _mm512_loadu_ps(dets_ptr.add(k));
+            let gt = _mm512_cmp_ps_mask(d, v_knee, _CMP_GT_OQ);
+            if gt != 0 {
+                let over = _mm512_sub_ps(d, v_knee);
+                let frac = _mm512_div_ps(over, _mm512_add_ps(over, v_headroom));
+                let compressed = _mm512_fmadd_ps(v_headroom, frac, v_knee);
+                let scale = _mm512_mask_div_ps(v_one, gt, compressed, d);
+
+                let s_lo = _mm512_permutexvar_ps(dup_lo, scale);
+                let s_hi = _mm512_permutexvar_ps(dup_hi, scale);
+                let x0 = _mm512_loadu_ps(ptr.add(k * 2));
+                let x1 = _mm512_loadu_ps(ptr.add(k * 2 + 16));
+                let y0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(x0, s_lo), v_neg_ceil), v_pos_ceil);
+                let y1 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(x1, s_hi), v_neg_ceil), v_pos_ceil);
+                _mm512_storeu_ps(ptr.add(k * 2), y0);
+                _mm512_storeu_ps(ptr.add(k * 2 + 16), y1);
+            }
+            k += 16;
+        }
+        while k < n_frames {
+            let det = *dets_ptr.add(k);
+            let mut l = *ptr.add(k * 2);
+            let mut r = *ptr.add(k * 2 + 1);
+            if det > knee_start {
+                let over = det - knee_start;
+                let compressed = knee_start + headroom * (over / (over + headroom));
+                let scale = compressed / det;
+                l *= scale;
+                r *= scale;
+            }
+            *ptr.add(k * 2) = l.clamp(-ceiling, ceiling);
+            *ptr.add(k * 2 + 1) = r.clamp(-ceiling, ceiling);
+            k += 1;
+        }
+    }
 }
 
 impl TruePeakLimiter {
@@ -1870,6 +2273,10 @@ impl TruePeakLimiter {
             current_gain_linear: g,
             target_gain_linear: g,
             envelope: 0.0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx512f_dq_fma: std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -1900,6 +2307,51 @@ impl TruePeakLimiter {
             let ceiling = UNITY_CEILING - (UNITY_CEILING - BOOST_CEILING) * boost_blend;
             let headroom = ceiling - knee_start;
             let mut env = self.envelope;
+
+            #[cfg(target_arch = "x86_64")]
+            if self.has_avx512f_dq_fma && stereo_samples.len() >= 16 {
+                let total_frames = stereo_samples.len() / 2;
+                let mut offset = 0usize;
+                while offset < total_frames {
+                    let n = (total_frames - offset).min(128);
+                    // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated 1-to-1 by AVX-512F+DQ+FMA.
+                    unsafe {
+                        limiter_steady_chunk_avx512_fma(
+                            &mut stereo_samples[offset * 2..(offset + n) * 2],
+                            n,
+                            gain,
+                            knee_start,
+                            ceiling,
+                            headroom,
+                            &mut env,
+                        );
+                    }
+                    offset += n;
+                }
+                if stereo_samples.len() % 2 == 1 {
+                    let tail = &mut stereo_samples[total_frames * 2];
+                    let in_s = sanitize_f32_scalar(*tail);
+                    let mut s = in_s * gain;
+                    let peak = s.abs();
+                    if peak > env {
+                        env += ATTACK * (peak - env);
+                    } else {
+                        env += RELEASE * (peak - env);
+                        if env < 1.0e-15 {
+                            env = 0.0;
+                        }
+                    }
+                    let det = env.max(peak);
+                    if det > knee_start {
+                        let over = det - knee_start;
+                        let compressed = knee_start + headroom * (over / (over + headroom));
+                        s *= compressed / det;
+                    }
+                    *tail = s.clamp(-ceiling, ceiling);
+                }
+                self.envelope = env;
+                return;
+            }
 
             let (frames, rem) = stereo_samples.as_chunks_mut::<2>();
             for frame in frames {
@@ -2108,6 +2560,192 @@ pub fn inject_bluetooth_keepalive_dither(out: &mut [f32], rng_state: &mut u32) {
 /// 5. ITU-R BS.775 Multi-Channel Surround Downmixer (7.1 / 5.1 / Quad / Mono -> 2.0 Stereo)
 ///
 /// Handles 5.1/7.1 headsets, planar Linux audio and mono sources.
+#[cfg(target_arch = "x86_64")]
+static DOWNMIX_AVX512_FMA_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn downmix_avx512_fma_init() -> u8 {
+    let flag = if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        1
+    } else {
+        2
+    };
+    DOWNMIX_AVX512_FMA_CACHE.store(flag, Ordering::Relaxed);
+    flag
+}
+
+#[inline(always)]
+fn downmix_soft_limit_scalar(v: f32) -> f32 {
+    const KNEE: f32 = 0.92;
+    const OVER_HEADROOM: f32 = 0.075; // asymptotic ceiling = 0.995
+    let out = if v.is_finite() { v } else { 0.0 };
+    let a = out.abs();
+    if a > KNEE {
+        let over = a - KNEE;
+        (KNEE + OVER_HEADROOM * (over / (over + OVER_HEADROOM))).copysign(out)
+    } else {
+        out
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+unsafe fn downmix_51_avx512_fma(in_interleaved: &[f32], out_stereo: &mut [f32], frames: usize) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const CENTER_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SURROUND_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const HEADROOM: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const KNEE: f32 = 0.92;
+        const OVER_HEADROOM: f32 = 0.075;
+
+        let s_ptr = in_interleaved.as_ptr();
+        let d_ptr = out_stereo.as_mut_ptr();
+        let v_center = _mm512_set1_ps(CENTER_MIX);
+        let v_surr = _mm512_set1_ps(SURROUND_MIX);
+        let v_headroom = _mm512_set1_ps(HEADROOM);
+        let v_sign = _mm512_set1_ps(-0.0);
+        let v_knee = _mm512_set1_ps(KNEE);
+        let v_over_hr = _mm512_set1_ps(OVER_HEADROOM);
+
+        let idx_f01 = _mm512_setr_epi32(0, 1, 6, 7, 12, 13, 18, 19, 24, 25, 30, 31, 0, 0, 0, 0);
+        let idx_f2 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 26, 27);
+        let idx_c01 = _mm512_setr_epi32(2, 2, 8, 8, 14, 14, 20, 20, 26, 26, 0, 0, 0, 0, 0, 0);
+        let idx_c2 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 16, 22, 22, 28, 28);
+        let idx_b01 = _mm512_setr_epi32(4, 5, 10, 11, 16, 17, 22, 23, 28, 29, 0, 0, 0, 0, 0, 0);
+        let idx_b2 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 18, 19, 24, 25, 30, 31);
+
+        let mut i = 0usize;
+        while i + 8 <= frames {
+            let sp = s_ptr.add(i * 6);
+            let z0 = _mm512_loadu_ps(sp);
+            let z1 = _mm512_loadu_ps(sp.add(16));
+            let z2 = _mm512_loadu_ps(sp.add(32));
+
+            let front = _mm512_permutex2var_ps(_mm512_permutex2var_ps(z0, idx_f01, z1), idx_f2, z2);
+            let center = _mm512_permutex2var_ps(_mm512_permutex2var_ps(z0, idx_c01, z1), idx_c2, z2);
+            let back = _mm512_permutex2var_ps(_mm512_permutex2var_ps(z0, idx_b01, z1), idx_b2, z2);
+
+            let sum = _mm512_fmadd_ps(back, v_surr, _mm512_fmadd_ps(center, v_center, front));
+            let mut out = _mm512_mul_ps(sum, v_headroom);
+            let nf = _mm512_fpclass_ps_mask(out, 0x99);
+            out = _mm512_maskz_mov_ps(!nf, out);
+
+            let abs_o = _mm512_andnot_ps(v_sign, out);
+            let gt = _mm512_cmp_ps_mask(abs_o, v_knee, _CMP_GT_OQ);
+            if gt != 0 {
+                let over = _mm512_sub_ps(abs_o, v_knee);
+                let shaped = _mm512_fmadd_ps(
+                    v_over_hr,
+                    _mm512_div_ps(over, _mm512_add_ps(over, v_over_hr)),
+                    v_knee,
+                );
+                let signed_shaped = _mm512_or_ps(shaped, _mm512_and_ps(out, v_sign));
+                out = _mm512_mask_mov_ps(out, gt, signed_shaped);
+            }
+            _mm512_storeu_ps(d_ptr.add(i * 2), out);
+            i += 8;
+        }
+        while i < frames {
+            let sp = s_ptr.add(i * 6);
+            let c = *sp.add(2) * CENTER_MIX;
+            let l = (*sp + c + SURROUND_MIX * *sp.add(4)) * HEADROOM;
+            let r = (*sp.add(1) + c + SURROUND_MIX * *sp.add(5)) * HEADROOM;
+            *d_ptr.add(i * 2) = downmix_soft_limit_scalar(l);
+            *d_ptr.add(i * 2 + 1) = downmix_soft_limit_scalar(r);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+unsafe fn downmix_71_avx512_fma(in_interleaved: &[f32], out_stereo: &mut [f32], frames: usize) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const CENTER_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SURROUND_71_MIX: f32 = 0.5;
+        const HEADROOM: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const KNEE: f32 = 0.92;
+        const OVER_HEADROOM: f32 = 0.075;
+
+        let s_ptr = in_interleaved.as_ptr();
+        let d_ptr = out_stereo.as_mut_ptr();
+        let v_center = _mm512_set1_ps(CENTER_MIX);
+        let v_surr71 = _mm512_set1_ps(SURROUND_71_MIX);
+        let v_headroom = _mm512_set1_ps(HEADROOM);
+        let v_sign = _mm512_set1_ps(-0.0);
+        let v_knee = _mm512_set1_ps(KNEE);
+        let v_over_hr = _mm512_set1_ps(OVER_HEADROOM);
+
+        let idx_f = _mm512_setr_epi32(0, 1, 8, 9, 16, 17, 24, 25, 0, 0, 0, 0, 0, 0, 0, 0);
+        let idx_c = _mm512_setr_epi32(2, 2, 10, 10, 18, 18, 26, 26, 0, 0, 0, 0, 0, 0, 0, 0);
+        let idx_b = _mm512_setr_epi32(4, 5, 12, 13, 20, 21, 28, 29, 0, 0, 0, 0, 0, 0, 0, 0);
+        let idx_s = _mm512_setr_epi32(6, 7, 14, 15, 22, 23, 30, 31, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        let mut i = 0usize;
+        while i + 8 <= frames {
+            let sp = s_ptr.add(i * 8);
+            let z0 = _mm512_loadu_ps(sp);
+            let z1 = _mm512_loadu_ps(sp.add(16));
+            let z2 = _mm512_loadu_ps(sp.add(32));
+            let z3 = _mm512_loadu_ps(sp.add(48));
+
+            let front = _mm512_shuffle_f32x4::<0x44>(
+                _mm512_permutex2var_ps(z0, idx_f, z1),
+                _mm512_permutex2var_ps(z2, idx_f, z3),
+            );
+            let center = _mm512_shuffle_f32x4::<0x44>(
+                _mm512_permutex2var_ps(z0, idx_c, z1),
+                _mm512_permutex2var_ps(z2, idx_c, z3),
+            );
+            let back = _mm512_shuffle_f32x4::<0x44>(
+                _mm512_permutex2var_ps(z0, idx_b, z1),
+                _mm512_permutex2var_ps(z2, idx_b, z3),
+            );
+            let side = _mm512_shuffle_f32x4::<0x44>(
+                _mm512_permutex2var_ps(z0, idx_s, z1),
+                _mm512_permutex2var_ps(z2, idx_s, z3),
+            );
+
+            let surr = _mm512_add_ps(back, side);
+            let sum = _mm512_fmadd_ps(surr, v_surr71, _mm512_fmadd_ps(center, v_center, front));
+            let mut out = _mm512_mul_ps(sum, v_headroom);
+            let nf = _mm512_fpclass_ps_mask(out, 0x99);
+            out = _mm512_maskz_mov_ps(!nf, out);
+
+            let abs_o = _mm512_andnot_ps(v_sign, out);
+            let gt = _mm512_cmp_ps_mask(abs_o, v_knee, _CMP_GT_OQ);
+            if gt != 0 {
+                let over = _mm512_sub_ps(abs_o, v_knee);
+                let shaped = _mm512_fmadd_ps(
+                    v_over_hr,
+                    _mm512_div_ps(over, _mm512_add_ps(over, v_over_hr)),
+                    v_knee,
+                );
+                let signed_shaped = _mm512_or_ps(shaped, _mm512_and_ps(out, v_sign));
+                out = _mm512_mask_mov_ps(out, gt, signed_shaped);
+            }
+            _mm512_storeu_ps(d_ptr.add(i * 2), out);
+            i += 8;
+        }
+        while i < frames {
+            let sp = s_ptr.add(i * 8);
+            let c = *sp.add(2) * CENTER_MIX;
+            let l = (*sp + c + SURROUND_71_MIX * (*sp.add(4) + *sp.add(6))) * HEADROOM;
+            let r = (*sp.add(1) + c + SURROUND_71_MIX * (*sp.add(5) + *sp.add(7))) * HEADROOM;
+            *d_ptr.add(i * 2) = downmix_soft_limit_scalar(l);
+            *d_ptr.add(i * 2 + 1) = downmix_soft_limit_scalar(r);
+            i += 1;
+        }
+    }
+}
+
 #[inline]
 pub fn downmix_to_stereo(in_interleaved: &[f32], channels: usize, out_stereo: &mut [f32]) {
     const CENTER_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2; // -3.0 dB (0.7071)
@@ -2121,83 +2759,93 @@ pub fn downmix_to_stereo(in_interleaved: &[f32], channels: usize, out_stereo: &m
         return;
     }
     let frames = (in_interleaved.len() / channels).min(out_stereo.len() / 2);
-    for i in 0..frames {
-        let src = &in_interleaved[i * channels..(i + 1) * channels];
-        let (l, r) = match channels {
-            0 => (0.0, 0.0),
-            1 => (src[0], src[0]),
-            2 => (src[0], src[1]),
-            3 => {
-                // 3.0 / 2.1: FL(0), FR(1), FC/LFE(2)
-                let c = src[2] * CENTER_MIX;
-                ((src[0] + c) * HEADROOM, (src[1] + c) * HEADROOM)
-            }
-            4 => {
-                // Quad: FL, FR, BL, BR
-                (
-                    (src[0] + SURROUND_MIX * src[2]) * HEADROOM,
-                    (src[1] + SURROUND_MIX * src[3]) * HEADROOM,
-                )
-            }
-            5 => {
-                // 5.0: FL(0), FR(1), FC(2), BL(3), BR(4)
-                let c = src[2] * CENTER_MIX;
-                (
-                    (src[0] + c + SURROUND_MIX * src[3]) * HEADROOM,
-                    (src[1] + c + SURROUND_MIX * src[4]) * HEADROOM,
-                )
-            }
-            6 => {
-                // 5.1: FL, FR, FC, LFE, BL, BR
-                let c = src[2] * CENTER_MIX;
-                (
-                    (src[0] + c + SURROUND_MIX * src[4]) * HEADROOM,
-                    (src[1] + c + SURROUND_MIX * src[5]) * HEADROOM,
-                )
-            }
-            7 => {
-                // 6.1 / 7.0: preserve Center dialogue (src[2]), Back Center (src[4]), and side/surround pair
-                let c = src[2] * CENTER_MIX;
-                let bc = src[4] * BACK_CENTER_MIX;
-                (
-                    (src[0] + c + bc + SURROUND_71_MIX * src[5]) * HEADROOM,
-                    (src[1] + c + bc + SURROUND_71_MIX * src[6]) * HEADROOM,
-                )
-            }
-            8.. => {
-                // 7.1+ (7.1, Windows Spatial 7.1.2/7.1.4, 16-ch virtual cables):
-                // FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
-                let c = src[2] * CENTER_MIX;
-                (
-                    (src[0] + c + SURROUND_71_MIX * (src[4] + src[6])) * HEADROOM,
-                    (src[1] + c + SURROUND_71_MIX * (src[5] + src[7])) * HEADROOM,
-                )
-            }
-        };
-        // Keep non-finite capture samples out of the resampler history and the
-        // downstream limiter; one NaN would otherwise survive every later
-        // interpolation stage.
-        let mut out_l = if l.is_finite() { l } else { 0.0 };
-        let mut out_r = if r.is_finite() { r } else { 0.0 };
-        if channels >= 3 {
-            // Transparent multi-channel soft-limiter prevents 5.1/7.1 downmix
-            // peaks from hard-clipping in 16/24-bit host quantizers while
-            // staying bit-exact <= 0.92 and untouched for mono/stereo.
-            const KNEE: f32 = 0.92;
-            const OVER_HEADROOM: f32 = 0.075; // asymptotic ceiling = 0.995
-            let al = out_l.abs();
-            if al > KNEE {
-                let over = al - KNEE;
-                out_l = (KNEE + OVER_HEADROOM * (over / (over + OVER_HEADROOM))).copysign(out_l);
-            }
-            let ar = out_r.abs();
-            if ar > KNEE {
-                let over = ar - KNEE;
-                out_r = (KNEE + OVER_HEADROOM * (over / (over + OVER_HEADROOM))).copysign(out_r);
+    if frames == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if (channels == 6 || channels == 8) && frames >= 8 {
+        let mut feat = DOWNMIX_AVX512_FMA_CACHE.load(Ordering::Relaxed);
+        if feat == 0 {
+            feat = downmix_avx512_fma_init();
+        }
+        if feat == 1 {
+            if channels == 6 {
+                // SAFETY: `frames <= in_interleaved.len()/6` and `out_stereo.len()/2`, gated 1-to-1 by AVX-512F+DQ+FMA.
+                unsafe { downmix_51_avx512_fma(in_interleaved, out_stereo, frames) };
+                return;
+            } else {
+                // SAFETY: `frames <= in_interleaved.len()/8` and `out_stereo.len()/2`, gated 1-to-1 by AVX-512F+DQ+FMA.
+                unsafe { downmix_71_avx512_fma(in_interleaved, out_stereo, frames) };
+                return;
             }
         }
-        out_stereo[i * 2] = out_l;
-        out_stereo[i * 2 + 1] = out_r;
+    }
+
+    match channels {
+        1 => {
+            for i in 0..frames {
+                let s = if in_interleaved[i].is_finite() { in_interleaved[i] } else { 0.0 };
+                out_stereo[i * 2] = s;
+                out_stereo[i * 2 + 1] = s;
+            }
+        }
+        2 => {
+            for i in 0..frames {
+                let l = in_interleaved[i * 2];
+                let r = in_interleaved[i * 2 + 1];
+                out_stereo[i * 2] = if l.is_finite() { l } else { 0.0 };
+                out_stereo[i * 2 + 1] = if r.is_finite() { r } else { 0.0 };
+            }
+        }
+        3 => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * 3..(i + 1) * 3];
+                let c = src[2] * CENTER_MIX;
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + c) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + c) * HEADROOM);
+            }
+        }
+        4 => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * 4..(i + 1) * 4];
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + SURROUND_MIX * src[2]) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + SURROUND_MIX * src[3]) * HEADROOM);
+            }
+        }
+        5 => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * 5..(i + 1) * 5];
+                let c = src[2] * CENTER_MIX;
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + c + SURROUND_MIX * src[3]) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + c + SURROUND_MIX * src[4]) * HEADROOM);
+            }
+        }
+        6 => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * 6..(i + 1) * 6];
+                let c = src[2] * CENTER_MIX;
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + c + SURROUND_MIX * src[4]) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + c + SURROUND_MIX * src[5]) * HEADROOM);
+            }
+        }
+        7 => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * 7..(i + 1) * 7];
+                let c = src[2] * CENTER_MIX;
+                let bc = src[4] * BACK_CENTER_MIX;
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + c + bc + SURROUND_71_MIX * src[5]) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + c + bc + SURROUND_71_MIX * src[6]) * HEADROOM);
+            }
+        }
+        _ => {
+            for i in 0..frames {
+                let src = &in_interleaved[i * channels..(i + 1) * channels];
+                let c = src[2] * CENTER_MIX;
+                out_stereo[i * 2] = downmix_soft_limit_scalar((src[0] + c + SURROUND_71_MIX * (src[4] + src[6])) * HEADROOM);
+                out_stereo[i * 2 + 1] = downmix_soft_limit_scalar((src[1] + c + SURROUND_71_MIX * (src[5] + src[7])) * HEADROOM);
+            }
+        }
     }
 }
 
@@ -4709,4 +5357,336 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore]
+    fn bench_c8_limiter_downmix_aa_ns_per_subframe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+
+        let mut sf_unity = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        let mut sf_hot = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for i in 0..crate::SUBFRAME_FRAMES {
+            let t = i as f32 * std::f32::consts::TAU * 1_000.0 / 48_000.0;
+            sf_unity[i * 2] = t.sin() * 0.5;
+            sf_unity[i * 2 + 1] = (t * 0.5).cos() * 0.4;
+            sf_hot[i * 2] = t.sin() * 0.7;
+            sf_hot[i * 2 + 1] = (t * 0.7).cos() * 0.65;
+        }
+
+        let median_of = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let mut lim_u = TruePeakLimiter::new(0.0);
+        let mut work = sf_unity;
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                work.copy_from_slice(&sf_unity);
+                black_box(&mut lim_u).process_in_place(black_box(&mut work));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(work[0]);
+        }
+        let lim_unity_ns = median_of(s);
+
+        let mut lim_b = TruePeakLimiter::new(12.0);
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                work.copy_from_slice(&sf_hot);
+                black_box(&mut lim_b).process_in_place(black_box(&mut work));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(work[0]);
+        }
+        let lim_boost_ns = median_of(s);
+
+        let mut in_51 = [0.0f32; crate::SUBFRAME_FRAMES * 6];
+        for i in 0..crate::SUBFRAME_FRAMES {
+            let t = i as f32 * 0.09;
+            in_51[i * 6] = t.sin() * 0.5;
+            in_51[i * 6 + 1] = t.cos() * 0.5;
+            in_51[i * 6 + 2] = (t * 0.5).sin() * 0.4;
+            in_51[i * 6 + 3] = 0.1;
+            in_51[i * 6 + 4] = (t * 0.3).sin() * 0.35;
+            in_51[i * 6 + 5] = (t * 0.3).cos() * 0.35;
+        }
+        let mut out_st = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                downmix_to_stereo(black_box(&in_51), 6, black_box(&mut out_st));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(out_st[0]);
+        }
+        let downmix_51_ns = median_of(s);
+
+        let mut in_71 = [0.0f32; crate::SUBFRAME_FRAMES * 8];
+        for i in 0..crate::SUBFRAME_FRAMES {
+            let t = i as f32 * 0.09;
+            in_71[i * 8] = t.sin() * 0.5;
+            in_71[i * 8 + 1] = t.cos() * 0.5;
+            in_71[i * 8 + 2] = (t * 0.5).sin() * 0.4;
+            in_71[i * 8 + 3] = 0.1;
+            in_71[i * 8 + 4] = (t * 0.3).sin() * 0.35;
+            in_71[i * 8 + 5] = (t * 0.3).cos() * 0.35;
+            in_71[i * 8 + 6] = (t * 0.2).sin() * 0.3;
+            in_71[i * 8 + 7] = (t * 0.2).cos() * 0.3;
+        }
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                downmix_to_stereo(black_box(&in_71), 8, black_box(&mut out_st));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(out_st[0]);
+        }
+        let downmix_71_ns = median_of(s);
+
+        let mut resamp_aa = ClockDriftResampler::new();
+        resamp_aa.set_sample_rates(48_000, 44_100);
+        let mut aa_out = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let n = black_box(&mut resamp_aa).process(black_box(&sf_unity), black_box(&mut aa_out));
+                black_box(n);
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(aa_out[0]);
+        }
+        let resamp_aa_ns = median_of(s);
+
+        let mut aa_only = ClockDriftResampler::new();
+        aa_only.set_sample_rates(48_000, 44_100);
+        let mut aa_l = [0.0f32; crate::SUBFRAME_FRAMES];
+        let mut aa_r = [0.0f32; crate::SUBFRAME_FRAMES];
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                black_box(&mut aa_only).filter_input_chunk_planar(
+                    black_box(&sf_unity),
+                    black_box(&mut aa_l),
+                    black_box(&mut aa_r),
+                );
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box((aa_l[0], aa_r[0]));
+        }
+        let aa_biquad_ns = median_of(s);
+
+        // Same-host scalar baselines for limiter & AA filter
+        let mut lim_u_sc = TruePeakLimiter::new(0.0);
+        #[cfg(target_arch = "x86_64")]
+        { lim_u_sc.has_avx512f_dq_fma = false; }
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                work.copy_from_slice(&sf_unity);
+                black_box(&mut lim_u_sc).process_in_place(black_box(&mut work));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(work[0]);
+        }
+        let lim_unity_sc_ns = median_of(s);
+
+        let mut lim_b_sc = TruePeakLimiter::new(12.0);
+        #[cfg(target_arch = "x86_64")]
+        { lim_b_sc.has_avx512f_dq_fma = false; }
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                work.copy_from_slice(&sf_hot);
+                black_box(&mut lim_b_sc).process_in_place(black_box(&mut work));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(work[0]);
+        }
+        let lim_boost_sc_ns = median_of(s);
+
+        println!(
+            "[BENCH C8-DSP] lim_unity={lim_unity_ns:.1} ns (scalar={lim_unity_sc_ns:.1}) | lim_boost={lim_boost_ns:.1} ns (scalar={lim_boost_sc_ns:.1}) | downmix_51={downmix_51_ns:.1} ns | downmix_71={downmix_71_ns:.1} ns | resamp_48_44k1={resamp_aa_ns:.1} ns | aa_biquad_120f={aa_biquad_ns:.1} ns"
+        );
+    }
+
+    #[test]
+    fn test_c8_simd_true_peak_limiter_matches_scalar_parity() {
+        for &gain_db in &[0.0f32, 6.0, 12.0, 20.0] {
+            for &len in &[1usize, 3, 15, 16, 17, 31, 32, 33, 239, 240, 241, 300] {
+                let mut input = vec![0.0f32; len];
+                for (i, slot) in input.iter_mut().enumerate() {
+                    let t = i as f32 * 0.17;
+                    *slot = match i % 29 {
+                        7 => f32::NAN,
+                        13 => f32::INFINITY,
+                        19 => f32::NEG_INFINITY,
+                        23 => 10.0,
+                        27 => -10.0,
+                        _ => t.sin() * 0.65,
+                    };
+                }
+                let mut simd_buf = input.clone();
+                let mut scalar_buf = input;
+
+                let mut lim_simd = TruePeakLimiter::new(gain_db);
+                let mut lim_scalar = TruePeakLimiter::new(gain_db);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    lim_scalar.has_avx512f_dq_fma = false;
+                }
+
+                lim_simd.process_in_place(&mut simd_buf);
+                lim_scalar.process_in_place(&mut scalar_buf);
+
+                for i in 0..len {
+                    assert!(
+                        simd_buf[i].is_finite() && simd_buf[i].abs() <= 1.0,
+                        "limiter non-finite or clipped at i={i}, len={len}, gain={gain_db}: {}",
+                        simd_buf[i]
+                    );
+                    assert!(
+                        (simd_buf[i] - scalar_buf[i]).abs() < 1e-5,
+                        "limiter SIMD/scalar mismatch at i={i}, len={len}, gain={gain_db}: simd={} scalar={}",
+                        simd_buf[i],
+                        scalar_buf[i]
+                    );
+                }
+                assert!(
+                    (lim_simd.envelope - lim_scalar.envelope).abs() <= 1e-5 * lim_scalar.envelope.abs().max(1.0),
+                    "limiter envelope mismatch (len={len}, gain={gain_db}): simd={} scalar={}",
+                    lim_simd.envelope,
+                    lim_scalar.envelope
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_c8_simd_downmix_51_71_matches_scalar_parity() {
+        const CENTER_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SURROUND_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SURROUND_71_MIX: f32 = 0.5;
+        const HEADROOM: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+        for &ch in &[6usize, 8] {
+            for &frames in &[1usize, 7, 8, 9, 15, 16, 17, 119, 120, 121] {
+                let mut input = vec![0.0f32; frames * ch];
+                for (i, slot) in input.iter_mut().enumerate() {
+                    let t = i as f32 * 0.13;
+                    *slot = match i % 37 {
+                        5 => f32::NAN,
+                        11 => f32::INFINITY,
+                        17 => f32::NEG_INFINITY,
+                        23 => 10.0,
+                        29 => -10.0,
+                        _ => t.sin() * 0.7,
+                    };
+                }
+
+                let mut out_simd = vec![0.0f32; frames * 2];
+                downmix_to_stereo(&input, ch, &mut out_simd);
+
+                let mut out_scalar = vec![0.0f32; frames * 2];
+                for f in 0..frames {
+                    let src = &input[f * ch..(f + 1) * ch];
+                    let c = src[2] * CENTER_MIX;
+                    let (l, r) = if ch == 6 {
+                        (
+                            (src[0] + c + SURROUND_MIX * src[4]) * HEADROOM,
+                            (src[1] + c + SURROUND_MIX * src[5]) * HEADROOM,
+                        )
+                    } else {
+                        (
+                            (src[0] + c + SURROUND_71_MIX * (src[4] + src[6])) * HEADROOM,
+                            (src[1] + c + SURROUND_71_MIX * (src[5] + src[7])) * HEADROOM,
+                        )
+                    };
+                    out_scalar[f * 2] = downmix_soft_limit_scalar(l);
+                    out_scalar[f * 2 + 1] = downmix_soft_limit_scalar(r);
+                }
+
+                for i in 0..frames * 2 {
+                    assert!(
+                        out_simd[i].is_finite() && out_simd[i].abs() <= 1.0,
+                        "downmix ch={ch} frames={frames} non-finite/clipped at {i}: {}",
+                        out_simd[i]
+                    );
+                    assert!(
+                        (out_simd[i] - out_scalar[i]).abs() < 1e-5,
+                        "downmix ch={ch} frames={frames} mismatch at {i}: simd={} scalar={}",
+                        out_simd[i],
+                        out_scalar[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_c8_simd_aa_biquad_filter_matches_scalar_parity() {
+        for &(in_hz, out_hz) in &[(48_000u32, 44_100u32), (96_000, 48_000), (48_000, 48_000)] {
+            for &frames in &[1usize, 2, 7, 8, 9, 15, 16, 120, 257] {
+                let mut input = vec![0.0f32; frames * 2];
+                for (i, slot) in input.iter_mut().enumerate() {
+                    let t = i as f32 * 0.11;
+                    *slot = match i % 41 {
+                        3 => f32::NAN,
+                        9 => f32::INFINITY,
+                        15 => f32::NEG_INFINITY,
+                        21 => 10.0,
+                        27 => -10.0,
+                        _ => t.sin() * 0.6,
+                    };
+                }
+
+                let mut fast = ClockDriftResampler::new();
+                fast.set_sample_rates(in_hz, out_hz);
+                let mut scalar = ClockDriftResampler::new();
+                scalar.set_sample_rates(in_hz, out_hz);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    scalar.has_avx512f_dq = false;
+                    scalar.has_fma = false;
+                }
+
+                let mut fl = vec![0.0f32; frames];
+                let mut fr = vec![0.0f32; frames];
+                let mut sl = vec![0.0f32; frames];
+                let mut sr = vec![0.0f32; frames];
+
+                fast.filter_input_chunk_planar(&input, &mut fl, &mut fr);
+                scalar.filter_input_chunk_planar(&input, &mut sl, &mut sr);
+
+                for k in 0..frames {
+                    assert!(
+                        fl[k].is_finite() && fr[k].is_finite(),
+                        "AA filter non-finite at k={k} ({in_hz}->{out_hz}, frames={frames})"
+                    );
+                    assert!(
+                        (fl[k] - sl[k]).abs() < 1e-4 && (fr[k] - sr[k]).abs() < 1e-4,
+                        "AA filter mismatch at k={k} ({in_hz}->{out_hz}, frames={frames}): fast=({},{}) scalar=({},{})",
+                        fl[k],
+                        fr[k],
+                        sl[k],
+                        sr[k]
+                    );
+                }
+            }
+        }
+    }
 }

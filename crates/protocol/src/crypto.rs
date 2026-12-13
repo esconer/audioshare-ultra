@@ -91,7 +91,8 @@ impl SessionKey {
             session_salt = Self::fallback_session_salt();
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-        let feedback_mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("32-byte key");
+        let mut feedback_mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("32-byte key");
+        feedback_mac.update(FEEDBACK_MAC_DOMAIN);
         Self {
             key,
             session_salt,
@@ -146,8 +147,10 @@ impl SessionKey {
         // Overwrite cached key schedules with an all-zero key so no live key
         // material remains in the pre-keyed cipher or HMAC state.
         self.cipher = ChaCha20Poly1305::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
-        self.feedback_mac =
+        let mut zero_mac =
             <Hmac<Sha256> as Mac>::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
+        zero_mac.update(FEEDBACK_MAC_DOMAIN);
+        self.feedback_mac = zero_mac;
         compiler_fence(Ordering::SeqCst);
     }
 
@@ -213,17 +216,15 @@ impl SessionKey {
         header: &WireHeader,
         payload: &mut [u8],
     ) -> ([u8; NONCE_SALT_LEN], [u8; AEAD_TAG_LEN]) {
-        let nonce_bytes = Self::audio_nonce(&self.session_salt, header);
+        let nonce = Nonce::from(Self::audio_nonce(&self.session_salt, header));
         let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
         aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
         aad[HEADER_AAD_LEN..].copy_from_slice(&self.session_salt);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, payload)
+            .encrypt_in_place_detached(&nonce, &aad, payload)
             .expect("AEAD encrypt in place");
-        let mut tag_out = [0u8; AEAD_TAG_LEN];
-        tag_out.copy_from_slice(tag.as_slice());
-        (self.session_salt, tag_out)
+        (self.session_salt, tag.into())
     }
 
     /// Constant-time verify + decrypt. Returns `false` on any tag mismatch
@@ -237,17 +238,13 @@ impl SessionKey {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let nonce_bytes = Self::audio_nonce(salt, header);
+        let nonce = Nonce::from(Self::audio_nonce(salt, header));
         let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
         aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
         aad[HEADER_AAD_LEN..].copy_from_slice(salt);
+        let tag_arr = Tag::from(*tag);
         self.cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&nonce_bytes),
-                &aad,
-                payload,
-                Tag::from_slice(tag),
-            )
+            .decrypt_in_place_detached(&nonce, &aad, payload, &tag_arr)
             .is_ok()
     }
 
@@ -261,10 +258,12 @@ impl SessionKey {
         body_32: &[u8; CONTROL_FEEDBACK_BODY_LEN],
         feedback_seq: u32,
     ) -> [u8; AEAD_TAG_LEN] {
+        let mut msg = [0u8; 4 + CONTROL_FEEDBACK_BODY_LEN];
+        msg[..4].copy_from_slice(&feedback_seq.to_be_bytes());
+        msg[4..].copy_from_slice(body_32);
+        // `self.feedback_mac` is pre-updated with `FEEDBACK_MAC_DOMAIN`.
         let mut mac = self.feedback_mac.clone();
-        mac.update(FEEDBACK_MAC_DOMAIN);
-        mac.update(&feedback_seq.to_be_bytes());
-        mac.update(body_32);
+        mac.update(&msg);
         let digest = mac.finalize().into_bytes();
         let mut out = [0u8; AEAD_TAG_LEN];
         out.copy_from_slice(&digest[..AEAD_TAG_LEN]);
@@ -638,5 +637,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_c8_crypto_hotpaths_ns_per_pkt() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 2_000;
+
+        let median_of = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let key = SessionKey::from_pin("4829");
+        let hdr = header();
+        let hdr_bytes = header_16(&hdr);
+        let plaintext = [0x5Au8; 240];
+        let mut payload = plaintext;
+
+        let mut s = Vec::with_capacity(TRIALS);
+        let mut last_salt = [0u8; NONCE_SALT_LEN];
+        let mut last_tag = [0u8; AEAD_TAG_LEN];
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                payload.copy_from_slice(&plaintext);
+                let (salt, tag) = black_box(&key).encrypt_audio_in_place(
+                    black_box(&hdr_bytes),
+                    black_box(&hdr),
+                    black_box(&mut payload),
+                );
+                last_salt = salt;
+                last_tag = tag;
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box((last_salt, last_tag));
+        }
+        let enc_ns = median_of(s);
+
+        let mut ct = plaintext;
+        let (salt, tag) = key.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut ct);
+
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            let mut ok_cnt = 0u32;
+            for _ in 0..ITERS {
+                payload.copy_from_slice(&ct);
+                if black_box(&key).decrypt_audio_in_place(
+                    black_box(&hdr_bytes),
+                    black_box(&hdr),
+                    black_box(&salt),
+                    black_box(&mut payload),
+                    black_box(&tag),
+                ) {
+                    ok_cnt += 1;
+                }
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(ok_cnt);
+        }
+        let dec_ns = median_of(s);
+
+        let body = [0x3Cu8; CONTROL_FEEDBACK_BODY_LEN];
+        let mut s = Vec::with_capacity(TRIALS);
+        let mut fb_tag = [0u8; AEAD_TAG_LEN];
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for seq in 0..ITERS as u32 {
+                fb_tag = black_box(&key).sign_feedback(black_box(&body), black_box(seq));
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(fb_tag);
+        }
+        let fb_sign_ns = median_of(s);
+
+        let valid_tag = key.sign_feedback(&body, 42);
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            let mut ok_cnt = 0u32;
+            for _ in 0..ITERS {
+                if black_box(&key).verify_feedback(
+                    black_box(&body),
+                    black_box(42),
+                    black_box(&valid_tag),
+                ) {
+                    ok_cnt += 1;
+                }
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(ok_cnt);
+        }
+        let fb_verify_ns = median_of(s);
+
+        println!(
+            "[BENCH C8-CRYPTO] aead_enc_240b={enc_ns:.1} ns | aead_dec_240b={dec_ns:.1} ns | fb_sign={fb_sign_ns:.1} ns | fb_verify={fb_verify_ns:.1} ns"
+        );
     }
 }
