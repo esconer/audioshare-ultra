@@ -2595,8 +2595,8 @@ unsafe fn apply_plc_atten_and_xfade_avx512(
 
         if is_tick1 {
             for (i, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
-                let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
-                let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
+                let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
                 let l = *op.add(i * 2);
                 let r = *op.add(i * 2 + 1);
                 *op.add(i * 2) = pred_l * (1.0 - w_in) + l * w_in;
@@ -3059,8 +3059,8 @@ unsafe fn synthesize_wsola_avx512(
             _mm512_storeu_ps(out_ptr.add(i), _mm512_mul_ps(raw_last, v_att));
 
             for (k, &w_in) in PLC_ONSET_COS_LUT.iter().enumerate().take(PLC_ONSET_SPLICE_FRAMES) {
-                let pred_l = (last_l + slope_l * (k as f32)).clamp(-1.0, 1.0);
-                let pred_r = (last_r + slope_r * (k as f32)).clamp(-1.0, 1.0);
+                let pred_l = (last_l + slope_l * ((k + 1) as f32)).clamp(-1.0, 1.0);
+                let pred_r = (last_r + slope_r * ((k + 1) as f32)).clamp(-1.0, 1.0);
                 let l = *out_ptr.add(k * 2);
                 let r = *out_ptr.add(k * 2 + 1);
                 *out_ptr.add(k * 2) = pred_l * (1.0 - w_in) + l * w_in;
@@ -4799,8 +4799,8 @@ impl ZeroJitterSequencer {
             if is_tick1 {
                 if i < PLC_ONSET_SPLICE_FRAMES {
                     let w_in = PLC_ONSET_COS_LUT[i];
-                    let pred_l = (last_l + slope_l * (i as f32)).clamp(-1.0, 1.0);
-                    let pred_r = (last_r + slope_r * (i as f32)).clamp(-1.0, 1.0);
+                    let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                    let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
                     l = pred_l * (1.0 - w_in) + l * w_in;
                     r = pred_r * (1.0 - w_in) + r * w_in;
                 }
@@ -4937,6 +4937,7 @@ mod tests {
     #[test]
     fn test_plc_onset_continues_from_last_sample() {
         let mut seq = ZeroJitterSequencer::new();
+        let mut prev_sample = 0.0f32;
         let mut last_sample = 0.0f32;
 
         // Use a continuous 300Hz sine across subframes so the pitch period
@@ -4949,6 +4950,7 @@ mod tests {
                 let v = ((n as f32) * 2.0 * std::f32::consts::PI * 300.0 / 48_000.0).sin() * 0.5;
                 frame[i * 2] = v;
                 frame[i * 2 + 1] = v;
+                prev_sample = last_sample;
                 last_sample = v;
             }
             assert!(seq.push_primary(s, &frame));
@@ -4960,11 +4962,14 @@ mod tests {
         assert_eq!(seq.pop_next(3, &mut plc_out), STATUS_EMPTY);
 
         // The old code multiplied the first extrapolated sample by 0.90,
-        // producing a -1 dB step from the last real sample.
+        // producing a -1 dB step from the last real sample. With C1 onset
+        // slope extrapolation, frame 0 advances by one sample slope from last_sample.
+        let expected0 = (last_sample + (last_sample - prev_sample)).clamp(-1.0, 1.0);
         assert!(
-            (plc_out[0] - last_sample).abs() < 1e-4,
-            "PLC onset stepped from {} to {}",
+            (plc_out[0] - expected0).abs() < 1e-4,
+            "PLC onset stepped from {} (expected {}) to {}",
             last_sample,
+            expected0,
             plc_out[0]
         );
 
@@ -6085,5 +6090,154 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn test_wsola_tick1_onset_slope_advances_from_last_played() {
+        // Steep 1 kHz sine crossing zero at the subframe boundary (48 samples/period,
+        // 120 samples/subframe = 2.5 periods -> ends right near zero-crossing with high slope).
+        let mut seq = ZeroJitterSequencer::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let freq = 1000.0f32;
+        for s in 0..8u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let n = (s as usize) * SUBFRAME_FRAMES + i;
+                let t = (n as f32) / 48_000.0;
+                // L: sine with large slope at boundary; R: negative cosine/sine shifted
+                frame[i * 2] = 0.5 * (std::f32::consts::TAU * freq * t).sin();
+                frame[i * 2 + 1] = -0.4 * (std::f32::consts::TAU * freq * t + 0.3).sin();
+            }
+            assert!(seq.push_primary(s, &frame));
+            assert_eq!(seq.pop_next(s, &mut out), STATUS_PRIMARY_LOSSLESS);
+        }
+
+        let prev_l = out[SUBFRAME_STEREO_SAMPLES - 4];
+        let prev_r = out[SUBFRAME_STEREO_SAMPLES - 3];
+        let last_l = out[SUBFRAME_STEREO_SAMPLES - 2];
+        let last_r = out[SUBFRAME_STEREO_SAMPLES - 1];
+        let slope_l = last_l - prev_l;
+        let slope_r = last_r - prev_r;
+        assert!(slope_l.abs() > 0.04, "test requires steep L slope, got {slope_l}");
+        assert!(slope_r.abs() > 0.03, "test requires steep R slope, got {slope_r}");
+
+        // Trigger tick-1 WSOLA PLC onset by popping a missing sequence number.
+        let mut plc_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(8, &mut plc_out), STATUS_EMPTY);
+
+        let expected0_l = (last_l + slope_l).clamp(-1.0, 1.0);
+        let expected0_r = (last_r + slope_r).clamp(-1.0, 1.0);
+        assert!(
+            (plc_out[0] - expected0_l).abs() < 1e-6 && (plc_out[1] - expected0_r).abs() < 1e-6,
+            "tick-1 PLC onset repeated last_played instead of advancing by slope: expected ({expected0_l}, {expected0_r}), got ({}, {}) [last=({last_l}, {last_r}), slope=({slope_l}, {slope_r})]",
+            plc_out[0],
+            plc_out[1]
+        );
+        // Second derivative across the boundary must be ~0 (no 1-sample flat-spot click).
+        let d2_l = (plc_out[0] - last_l) - (last_l - prev_l);
+        let d2_r = (plc_out[1] - last_r) - (last_r - prev_r);
+        assert!(
+            d2_l.abs() < 1e-5 && d2_r.abs() < 1e-5,
+            "boundary second derivative too large: d2_l={d2_l}, d2_r={d2_r}"
+        );
+
+        // Also directly verify AVX-512 fused and non-fused tick-1 onset helpers match scalar.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512f") {
+            let mut raw_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                raw_plc[i * 2] = 0.25 * ((i as f32) * 0.05).cos();
+                raw_plc[i * 2 + 1] = -0.20 * ((i as f32) * 0.05).sin();
+            }
+            let tail = [0.0f32; CROSSFADE_FRAMES * 2];
+            let mut avx_atten_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            unsafe {
+                apply_plc_atten_and_xfade_avx512(
+                    &raw_plc,
+                    &mut avx_atten_out,
+                    &tail,
+                    1.0,
+                    0.95,
+                    true,
+                    last_l,
+                    last_r,
+                    slope_l,
+                    slope_r,
+                );
+            }
+            let atten_step = (0.95f32 - 1.0f32) / ((SUBFRAME_FRAMES - 1) as f32);
+            for i in 0..PLC_ONSET_SPLICE_FRAMES {
+                let att = 1.0 + atten_step * (i as f32);
+                let w_in = PLC_ONSET_COS_LUT[i];
+                let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let ref_l = pred_l * (1.0 - w_in) + (raw_plc[i * 2] * att) * w_in;
+                let ref_r = pred_r * (1.0 - w_in) + (raw_plc[i * 2 + 1] * att) * w_in;
+                assert!(
+                    (avx_atten_out[i * 2] - ref_l).abs() < 1e-6
+                        && (avx_atten_out[i * 2 + 1] - ref_r).abs() < 1e-6,
+                    "apply_plc_atten_and_xfade_avx512 mismatch at frame {i}: got ({}, {}), expected ({ref_l}, {ref_r})",
+                    avx_atten_out[i * 2],
+                    avx_atten_out[i * 2 + 1]
+                );
+            }
+
+            // Exercise synthesize_wsola_avx512 fused tick-1 path (pitch_lag >= SUBFRAME_FRAMES, safe_limit >= SUBFRAME_FRAMES).
+            let mut hist = [0.0f32; HISTORY_STEREO_SAMPLES];
+            for i in 0..HISTORY_FRAMES {
+                let t = (i as f32) / 48_000.0;
+                hist[i * 2] = 0.4 * (std::f32::consts::TAU * 300.0 * t).sin();
+                hist[i * 2 + 1] = -0.3 * (std::f32::consts::TAU * 300.0 * t).cos();
+            }
+            let pitch_lag = 160usize;
+            let base_start = HISTORY_FRAMES - pitch_lag - 1;
+            let a1 = 0.25f32;
+            let mut fused_raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut fused_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut fused_tail = [0.0f32; CROSSFADE_FRAMES * 2];
+            let zero_row = [0.0f32; 16];
+            let zero_stereo_row = [0.0f32; 32];
+            unsafe {
+                synthesize_wsola_avx512(
+                    &hist,
+                    &mut fused_raw,
+                    &mut fused_out,
+                    &mut fused_tail,
+                    pitch_lag,
+                    base_start,
+                    a1,
+                    false,
+                    false,
+                    pitch_lag,
+                    &zero_row,
+                    &zero_stereo_row,
+                    base_start,
+                    0.0,
+                    1.0,
+                    0.95,
+                    true,
+                    last_l,
+                    last_r,
+                    slope_l,
+                    slope_r,
+                );
+            }
+            for i in 0..PLC_ONSET_SPLICE_FRAMES {
+                let att = 1.0 + atten_step * (i as f32);
+                let w_in = PLC_ONSET_COS_LUT[i];
+                let pred_l = (last_l + slope_l * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let pred_r = (last_r + slope_r * ((i + 1) as f32)).clamp(-1.0, 1.0);
+                let ref_l = pred_l * (1.0 - w_in) + (fused_raw[i * 2] * att) * w_in;
+                let ref_r = pred_r * (1.0 - w_in) + (fused_raw[i * 2 + 1] * att) * w_in;
+                assert!(
+                    (fused_out[i * 2] - ref_l).abs() < 1e-6
+                        && (fused_out[i * 2 + 1] - ref_r).abs() < 1e-6,
+                    "synthesize_wsola_avx512 fused mismatch at frame {i}: got ({}, {}), expected ({ref_l}, {ref_r})",
+                    fused_out[i * 2],
+                    fused_out[i * 2 + 1]
+                );
+            }
+        }
+    }
 
 }
