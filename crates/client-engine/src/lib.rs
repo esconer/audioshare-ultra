@@ -162,7 +162,8 @@ pub fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f3
 /// 8-10.7 sf per callback, so `+7.0 sf` (`17.5 ms`) keeps the ring safely
 /// above the `5.0 ms` PLC watermark across Linux `8-12 ms` PipeWire quanta
 /// plus USB scheduling jitter. Smaller wired USB bursts keep `+3.0 sf`
-/// (`7.5 ms`) and smaller Wi-Fi bursts keep `+5.0 sf`.
+/// (`7.5 ms`) and smaller Wi-Fi bursts keep `+4.0 sf` (`10.0 ms`, aligning a
+/// `5.0 ms` HAL burst cleanly with the `6.0 sf` / `15.0 ms` Wi-Fi floor).
 #[inline]
 pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
     if hal_burst_sf >= 6.0 {
@@ -170,7 +171,7 @@ pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
     } else if usb_link {
         3.0
     } else {
-        5.0
+        4.0
     }
 }
 
@@ -545,9 +546,10 @@ pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
 }
 
 /// Computes the cushion hold duration for a `>= 18 ms` arrival spike.
-/// Isolated spikes keep a 3 s Wi-Fi hold for fast clean recovery; repeat
-/// `>= 18 ms` spikes within 10 s extend the hold to 6 s so periodic Wi-Fi/BT
-/// stalls do not let the cushion collapse between stalls.
+/// Isolated spikes keep a 3 s Wi-Fi (1.5 s USB) hold for fast clean recovery;
+/// repeat `>= 18 ms` spikes within 10 s extend the hold to 6 s on Wi-Fi (3 s
+/// on USB) so periodic Wi-Fi/BT or USB scheduler stalls do not let the cushion
+/// collapse between stalls.
 #[inline]
 pub fn spike_hold_duration(
     usb_link: bool,
@@ -557,8 +559,11 @@ pub fn spike_hold_duration(
     let is_repeat = last_spike_instant
         .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(10));
     *last_spike_instant = Some(now);
+    if usb_link {
+        return Duration::from_millis(if is_repeat { 3_000 } else { 1_500 });
+    }
     let wifi_ms = if is_repeat { 6_000 } else { 3_000 };
-    adaptive_hold_duration(usb_link, wifi_ms)
+    adaptive_hold_duration(false, wifi_ms)
 }
 
 /// Returns `true` when the clock-drift controller should pause and reset its
@@ -9878,7 +9883,7 @@ mod tests {
     #[test]
     fn test_usb_margins_ceiling_decay_and_bt_trim_guard() {
         assert_eq!(hal_burst_margin_for_link(2.0, true), 3.0);
-        assert_eq!(hal_burst_margin_for_link(2.0, false), 5.0);
+        assert_eq!(hal_burst_margin_for_link(2.0, false), 4.0);
         assert_eq!(hal_burst_margin_for_link(8.0, true), 7.0);
 
         let now = Instant::now();
@@ -10803,6 +10808,11 @@ mod tests {
         );
         assert_eq!(
             spike_hold_duration(true, t2 + Duration::from_secs(1), &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        let t3 = t2 + Duration::from_secs(12);
+        assert_eq!(
+            spike_hold_duration(true, t3, &mut last_spike),
             Duration::from_millis(1_500)
         );
     }
