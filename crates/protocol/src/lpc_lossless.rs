@@ -3413,8 +3413,541 @@ fn decode_adpcm_sample(
     *pred as i16
 }
 
+/// Precomputed 1-step next ADPCM step index `[idx][nib & 7]` (712 bytes, L1-resident).
+const IMA_NEXT_IDX_1: [[u8; 8]; 89] = {
+    let mut table = [[0u8; 8]; 89];
+    let mut idx = 0usize;
+    while idx < 89 {
+        let mut nib = 0usize;
+        while nib < 8 {
+            let next = idx as i32 + IMA_INDEX_TABLE[nib] as i32;
+            table[idx][nib] = if next < 0 {
+                0
+            } else if next > 88 {
+                88
+            } else {
+                next as u8
+            };
+            nib += 1;
+        }
+        idx += 1;
+    }
+    table
+};
+
+/// Precomputed 2-step next ADPCM step index scaled by 64 (row stride of `IMA_NEXT_IDX_2_SCALED`
+/// in `u16` elements), eliminating `shl` from the critical path.
+/// Layout: `IMA_NEXT_IDX_2_SCALED[idx * 64 + ((n0 & 7) << 3) + (n1 & 7)] = next_idx * 64`.
+const IMA_NEXT_IDX_2_SCALED: [u16; 89 * 64] = {
+    let mut table = [0u16; 89 * 64];
+    let mut idx = 0usize;
+    while idx < 89 {
+        let mut n0 = 0usize;
+        while n0 < 8 {
+            let mid = IMA_NEXT_IDX_1[idx][n0] as usize;
+            let mut n1 = 0usize;
+            while n1 < 8 {
+                table[idx * 64 + ((n0 << 3) | n1)] = (IMA_NEXT_IDX_1[mid][n1] as u16) << 6;
+                n1 += 1;
+            }
+            n0 += 1;
+        }
+        idx += 1;
+    }
+    table
+};
+
+/// Precomputed bit-exact signed IMA-ADPCM step deltas as `i16` for `idx <= 81`
+/// (where `|delta| <= 31533 <= i16::MAX`), enabling single-cycle `vpaddsw` saturating
+/// addition in the FEC decoder hot loop.
+const IMA_SIGNED_VPDIFF_I16_TABLE: [[i16; 16]; 82] = {
+    let mut table = [[0i16; 16]; 82];
+    let mut idx = 0usize;
+    while idx < 82 {
+        let mut nib = 0usize;
+        while nib < 16 {
+            table[idx][nib] = IMA_SIGNED_VPDIFF_TABLE[idx][nib] as i16;
+            nib += 1;
+        }
+        idx += 1;
+    }
+    table
+};
+
+/// Precomputed packed 1-step next ADPCM state: `(next_idx as u32) | ((next_step as u32) << 16)`.
+/// Eliminates the back-to-back `IMA_NEXT_IDX_1 -> IMA_STEP_TABLE` L1 pointer chase when `diff >= step`.
+const IMA_NEXT_STATE: [[u32; 8]; 89] = {
+    let mut table = [[0u32; 8]; 89];
+    let mut idx = 0usize;
+    while idx < 89 {
+        let mut nib = 0usize;
+        while nib < 8 {
+            let next = IMA_NEXT_IDX_1[idx][nib] as usize;
+            let step = IMA_STEP_TABLE[next] as u32;
+            table[idx][nib] = (next as u32) | (step << 16);
+            nib += 1;
+        }
+        idx += 1;
+    }
+    table
+};
+
+/// Fast bit-exact single-channel IMA-ADPCM encode step (`deadzone == false`, `min_idx == 0`).
+/// Splits on `diff < step` (`mag < 4`, the common steady-state case):
+/// - When `diff < step`, `next_idx = idx.saturating_sub(1)` is independent of `b1`/`b0`,
+///   allowing the out-of-order CPU to fetch `IMA_STEP_TABLE[next_idx]` in parallel with
+///   quantizing `b1`/`b0` and updating `pred`.
+/// - When `diff >= step`, `IMA_NEXT_STATE[idx][mag]` fetches `(next_idx, next_step)` in 1 load.
+#[inline(always)]
+fn encode_adpcm_step_fast(sample: i16, pred: &mut i32, idx: &mut usize, step: &mut i32) -> u8 {
+    let st = *step;
+    let s = sample as i32;
+    let raw = s - *pred;
+    let s2 = st >> 1;
+    let s4 = st >> 2;
+    let s8 = st >> 3;
+
+    let mut next_pred: i32;
+    let nib: u8;
+    if raw >= 0 {
+        let mut d = raw;
+        let mag: usize;
+        if d < st {
+            let next_idx = (*idx).saturating_sub(1);
+            *idx = next_idx;
+            // SAFETY: `next_idx <= *idx <= 88`.
+            *step = unsafe { *IMA_STEP_TABLE.get_unchecked(next_idx) };
+            let mut m = 0usize;
+            if d >= s2 {
+                m = 2;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+        } else {
+            d -= st;
+            let mut m = 4usize;
+            if d >= s2 {
+                m = 6;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+            // SAFETY: `*idx <= 88` and `mag <= 7`.
+            let st_next = unsafe { *IMA_NEXT_STATE.get_unchecked(*idx).get_unchecked(mag) };
+            *idx = (st_next & 0xFFFF) as usize;
+            *step = (st_next >> 16) as i32;
+        }
+        next_pred = (s + s8) - d;
+        nib = mag as u8;
+    } else {
+        let mut d = -raw;
+        let mag: usize;
+        if d < st {
+            let next_idx = (*idx).saturating_sub(1);
+            *idx = next_idx;
+            // SAFETY: `next_idx <= *idx <= 88`.
+            *step = unsafe { *IMA_STEP_TABLE.get_unchecked(next_idx) };
+            let mut m = 0usize;
+            if d >= s2 {
+                m = 2;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+        } else {
+            d -= st;
+            let mut m = 4usize;
+            if d >= s2 {
+                m = 6;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+            // SAFETY: `*idx <= 88` and `mag <= 7`.
+            let st_next = unsafe { *IMA_NEXT_STATE.get_unchecked(*idx).get_unchecked(mag) };
+            *idx = (st_next & 0xFFFF) as usize;
+            *step = (st_next >> 16) as i32;
+        }
+        next_pred = (s - s8) + d;
+        nib = 8 | (mag as u8);
+    }
+    if ((next_pred + 32768) as u32) > 65535 {
+        next_pred = next_pred.clamp(-32768, 32767);
+    }
+    *pred = next_pred;
+    nib
+}
+
+/// Scalar GPR loop for the 119 stereo ADPCM frames (`deadzone_until == 0`).
+/// Kept outside AVX-512 `#[target_feature]` so LLVM does not SLP-vectorize L+R into slow k-mask chains.
+#[inline(never)]
+fn encode_fec_adpcm_loop_gpr(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; ADPCM_FEC_BYTES],
+    mut pred_l: i32,
+    mut pred_r: i32,
+    mut idx_l: usize,
+    mut idx_r: usize,
+) {
+    let p = pcm_stereo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    // SAFETY: `idx_l` and `idx_r` are clamped to `0..=88`.
+    let mut step_l = unsafe { *IMA_STEP_TABLE.get_unchecked(idx_l) };
+    let mut step_r = unsafe { *IMA_STEP_TABLE.get_unchecked(idx_r) };
+    for i in 1..SUBFRAME_FRAMES {
+        // SAFETY: `i` is in `1..120`, `pcm_stereo` has 240 elements, `out` has 124 bytes.
+        unsafe {
+            let sl = *p.add(i * 2);
+            let sr = *p.add(i * 2 + 1);
+            let nib_l = encode_adpcm_step_fast(sl, &mut pred_l, &mut idx_l, &mut step_l);
+            let nib_r = encode_adpcm_step_fast(sr, &mut pred_r, &mut idx_r, &mut step_r);
+            *out_ptr.add(4 + i) = nib_l | (nib_r << 4);
+        }
+    }
+}
+
 /// Self-contained 124-byte FEC encoder for a 2.5ms stereo subframe
 pub fn encode_fec_subframe(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; ADPCM_FEC_BYTES],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = cpu_feat_flags();
+        if (f & CPU_FEAT_AVX512_F_BW_VL) != 0 {
+            // SAFETY: Fixed-size arrays and gated by 1-to-1 AVX-512F+BW+VL detection.
+            unsafe {
+                encode_fec_subframe_avx512(pcm_stereo, out);
+            }
+            return;
+        }
+        if (f & CPU_FEAT_AVX2) != 0 {
+            // SAFETY: Fixed-size arrays and gated by 1-to-1 AVX2 detection.
+            unsafe {
+                encode_fec_subframe_avx2(pcm_stereo, out);
+            }
+            return;
+        }
+    }
+    encode_fec_subframe_scalar(pcm_stereo, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+unsafe fn encode_fec_subframe_avx512(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; ADPCM_FEC_BYTES],
+) {
+    use std::arch::x86_64::*;
+
+    let (early_slope_l, early_slope_r) = unsafe {
+        let p = pcm_stereo.as_ptr();
+        let prev0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.cast()));
+        let curr0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(2).cast()));
+        let diff0 = _mm512_abs_epi32(_mm512_sub_epi32(curr0, prev0));
+
+        let prev1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(14).cast()));
+        let curr1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(16).cast()));
+        let diff1 = _mm512_abs_epi32(_mm512_sub_epi32(curr1, prev1));
+
+        let quiet_mask = _mm256_cmpgt_epi32_mask(
+            _mm256_abs_epi32(_mm512_castsi512_si256(prev0)),
+            _mm256_set1_epi32(SILENT_LEAD_IN_PEAK_LSB),
+        );
+        let early_quiet_4 = quiet_mask == 0;
+
+        if early_quiet_4 {
+            let v_thresh = _mm512_set1_epi32(ONSET_SLOPE_THRESHOLD);
+            let m0 = _mm512_cmpgt_epi32_mask(diff0, v_thresh);
+            if (m0 & 0x3F) == 0 {
+                encode_fec_subframe_scalar(pcm_stereo, out);
+                return;
+            }
+        }
+
+        let dmax = _mm512_max_epi32(diff0, diff1);
+        let v256 = _mm256_max_epi32(
+            _mm512_castsi512_si256(dmax),
+            _mm512_extracti64x4_epi64(dmax, 1),
+        );
+        let v128 = _mm_max_epi32(
+            _mm256_castsi256_si128(v256),
+            _mm256_extracti128_si256(v256, 1),
+        );
+        let v64 = _mm_max_epi32(v128, _mm_srli_si128(v128, 8));
+        (_mm_cvtsi128_si32(v64), _mm_extract_epi32(v64, 1))
+    };
+
+    let init_l = IMA_STEP_TABLE
+        .partition_point(|&s| s < early_slope_l)
+        .min(IMA_STEP_TABLE.len() - 1);
+    let init_r = IMA_STEP_TABLE
+        .partition_point(|&s| s < early_slope_r)
+        .min(IMA_STEP_TABLE.len() - 1);
+
+    let l_tagged = (pcm_stereo[0] & !0x007F) | ((init_l as i16) & 0x007F);
+    out[0..2].copy_from_slice(&l_tagged.to_le_bytes());
+    out[2..4].copy_from_slice(&pcm_stereo[1].to_le_bytes());
+    out[4] = 0x80 | (init_r as u8 & 0x7F);
+
+    encode_fec_adpcm_loop_gpr(
+        pcm_stereo,
+        out,
+        l_tagged as i32,
+        pcm_stereo[1] as i32,
+        init_l,
+        init_r,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_fec_subframe_avx2(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; ADPCM_FEC_BYTES],
+) {
+    use std::arch::x86_64::*;
+
+    let (early_slope_l, early_slope_r) = unsafe {
+        let p = pcm_stereo.as_ptr();
+        let prev0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()));
+        let curr0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(2).cast()));
+        let diff0 = _mm256_abs_epi32(_mm256_sub_epi32(curr0, prev0));
+
+        let quiet_cmp = _mm256_cmpgt_epi32(
+            _mm256_abs_epi32(prev0),
+            _mm256_set1_epi32(SILENT_LEAD_IN_PEAK_LSB),
+        );
+        let early_quiet_4 = _mm256_movemask_ps(_mm256_castsi256_ps(quiet_cmp)) == 0;
+
+        if early_quiet_4 {
+            let v_thresh = _mm256_set1_epi32(ONSET_SLOPE_THRESHOLD);
+            let m0 =
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(diff0, v_thresh))) as u32;
+            if (m0 & 0x3F) == 0 {
+                encode_fec_subframe_scalar(pcm_stereo, out);
+                return;
+            }
+        }
+
+        let prev1 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(8).cast()));
+        let curr1 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(10).cast()));
+        let diff1 = _mm256_abs_epi32(_mm256_sub_epi32(curr1, prev1));
+
+        let prev2 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(16).cast()));
+        let curr2 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(18).cast()));
+        let diff2 = _mm256_abs_epi32(_mm256_sub_epi32(curr2, prev2));
+
+        let prev3 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(22).cast()));
+        let curr3 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(24).cast()));
+        let diff3 = _mm256_abs_epi32(_mm256_sub_epi32(curr3, prev3));
+
+        let dmax = _mm256_max_epi32(
+            _mm256_max_epi32(diff0, diff1),
+            _mm256_max_epi32(diff2, diff3),
+        );
+        let v128 = _mm_max_epi32(
+            _mm256_castsi256_si128(dmax),
+            _mm256_extracti128_si256(dmax, 1),
+        );
+        let v64 = _mm_max_epi32(v128, _mm_srli_si128(v128, 8));
+        (_mm_cvtsi128_si32(v64), _mm_extract_epi32(v64, 1))
+    };
+
+    let init_l = IMA_STEP_TABLE
+        .partition_point(|&s| s < early_slope_l)
+        .min(IMA_STEP_TABLE.len() - 1);
+    let init_r = IMA_STEP_TABLE
+        .partition_point(|&s| s < early_slope_r)
+        .min(IMA_STEP_TABLE.len() - 1);
+
+    let l_tagged = (pcm_stereo[0] & !0x007F) | ((init_l as i16) & 0x007F);
+    out[0..2].copy_from_slice(&l_tagged.to_le_bytes());
+    out[2..4].copy_from_slice(&pcm_stereo[1].to_le_bytes());
+    out[4] = 0x80 | (init_r as u8 & 0x7F);
+
+    encode_fec_adpcm_loop_gpr(
+        pcm_stereo,
+        out,
+        l_tagged as i32,
+        pcm_stereo[1] as i32,
+        init_l,
+        init_r,
+    );
+}
+
+/// Decode a 124-byte FEC backup frame into normalized f32 stereo samples
+pub fn decode_fec_subframe_to_f32(
+    fec_bytes: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if (cpu_feat_flags() & CPU_FEAT_AVX2) != 0 {
+            // SAFETY: Validated length inside callee; gated by 1-to-1 AVX2 detection.
+            return unsafe { decode_fec_subframe_to_f32_avx2(fec_bytes, out_f32) };
+        }
+    }
+    decode_fec_subframe_to_f32_scalar(fec_bytes, out_f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_fec_subframe_to_f32_avx2(
+    fec_bytes: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    use std::arch::x86_64::*;
+
+    if fec_bytes.len() < ADPCM_FEC_BYTES {
+        return false;
+    }
+    let marker = fec_bytes[4];
+    if (FEC_TRANSIENT_MARKER_BASE..=FEC_TRANSIENT_MARKER_MAX).contains(&marker) {
+        return decode_fec_subframe_to_f32_scalar(fec_bytes, out_f32);
+    }
+
+    let l_tagged = i16::from_le_bytes([fec_bytes[0], fec_bytes[1]]);
+    let header_idx_l = ((l_tagged & 0x007F) as i8).clamp(0, 88);
+    let init_idx_r = if marker > FEC_RIGHT_INDEX_MARKER_MAX || (marker & 0x80) == 0 {
+        header_idx_l
+    } else {
+        ((marker & 0x7F) as i8).clamp(0, 88)
+    };
+
+    let pred_l0 = l_tagged;
+    let pred_r0 = i16::from_le_bytes([fec_bytes[2], fec_bytes[3]]);
+
+    unsafe {
+        let vinv = _mm_set1_ps(1.0f32 / 32768.0);
+        let fec_ptr = fec_bytes.as_ptr();
+        let out_ptr = out_f32.as_mut_ptr();
+        let idx2_ptr = IMA_NEXT_IDX_2_SCALED.as_ptr();
+
+        let mut il = header_idx_l as usize;
+        let mut ir = init_idx_r as usize;
+
+        // Fast path: while both step indices stay <= 81, |delta| <= 31533 fits in i16,
+        // so single-cycle `vpaddsw` (_mm_adds_epi16) is 100% bit-exact with i32 clamp(-32768, 32767).
+        // Checking `il_s >= (74 << 6) || ir_s >= (74 << 6)` at the start of each 2-frame pair
+        // guarantees both `il_cur <= 73` and `il_mid <= 73 + 8 = 81 < 82`.
+        let mut pred_l = pred_l0 as i32;
+        let mut pred_r = pred_r0 as i32;
+        let mut resume_i = SUBFRAME_FRAMES;
+
+        if il < 82 && ir < 82 {
+            // Frame 0 + Frame 1
+            let p0_i16 = _mm_cvtsi32_si128(
+                (pred_l0 as u16 as u32 | ((pred_r0 as u16 as u32) << 16)) as i32,
+            );
+            let packed1 = *fec_ptr.add(5);
+            let nl1 = (packed1 & 0x0F) as usize;
+            let nr1 = (packed1 >> 4) as usize;
+            let dl1 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(il).get_unchecked(nl1);
+            let dr1 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(ir).get_unchecked(nr1);
+            il = *IMA_NEXT_IDX_1.get_unchecked(il).get_unchecked(nl1 & 7) as usize;
+            ir = *IMA_NEXT_IDX_1.get_unchecked(ir).get_unchecked(nr1 & 7) as usize;
+            let vd1 = _mm_cvtsi32_si128((dl1 as u16 as u32 | ((dr1 as u16 as u32) << 16)) as i32);
+            let mut vpred16 = _mm_adds_epi16(p0_i16, vd1);
+            let pair01 = _mm_unpacklo_epi32(p0_i16, vpred16);
+            _mm_storeu_ps(
+                out_ptr,
+                _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(pair01)), vinv),
+            );
+
+            // Scaled indices (`idx << 6`) eliminate shift from the 2-step LUT critical path.
+            let mut il_s = il << 6;
+            let mut ir_s = ir << 6;
+
+            let mut i = 2usize;
+            while i < SUBFRAME_FRAMES {
+                if il_s >= (74 << 6) || ir_s >= (74 << 6) {
+                    il = il_s >> 6;
+                    ir = ir_s >> 6;
+                    let packed_pred = _mm_cvtsi128_si32(vpred16) as u32;
+                    pred_l = (packed_pred as i16) as i32;
+                    pred_r = ((packed_pred >> 16) as i16) as i32;
+                    resume_i = i;
+                    break;
+                }
+                let b0 = *fec_ptr.add(4 + i);
+                let b1 = *fec_ptr.add(5 + i);
+                let nl0 = (b0 & 0x0F) as usize;
+                let nr0 = (b0 >> 4) as usize;
+                let nl1 = (b1 & 0x0F) as usize;
+                let nr1 = (b1 >> 4) as usize;
+
+                let il_cur = il_s >> 6;
+                let ir_cur = ir_s >> 6;
+                let il_mid = *IMA_NEXT_IDX_1.get_unchecked(il_cur).get_unchecked(nl0 & 7) as usize;
+                let ir_mid = *IMA_NEXT_IDX_1.get_unchecked(ir_cur).get_unchecked(nr0 & 7) as usize;
+
+                // Single-instruction critical-path advance by 2 frames!
+                let off_l = ((nl0 & 7) << 3) | (nl1 & 7);
+                let off_r = ((nr0 & 7) << 3) | (nr1 & 7);
+                il_s = *idx2_ptr.add(off_l).add(il_s) as usize;
+                ir_s = *idx2_ptr.add(off_r).add(ir_s) as usize;
+
+                let dl0 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(il_cur).get_unchecked(nl0);
+                let dr0 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(ir_cur).get_unchecked(nr0);
+                let dl1 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(il_mid).get_unchecked(nl1);
+                let dr1 = *IMA_SIGNED_VPDIFF_I16_TABLE.get_unchecked(ir_mid).get_unchecked(nr1);
+
+                let vd0 =
+                    _mm_cvtsi32_si128((dl0 as u16 as u32 | ((dr0 as u16 as u32) << 16)) as i32);
+                let vp0 = _mm_adds_epi16(vpred16, vd0);
+                let vd1 =
+                    _mm_cvtsi32_si128((dl1 as u16 as u32 | ((dr1 as u16 as u32) << 16)) as i32);
+                vpred16 = _mm_adds_epi16(vp0, vd1);
+
+                let pair = _mm_unpacklo_epi32(vp0, vpred16);
+                _mm_storeu_ps(
+                    out_ptr.add(i * 2),
+                    _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(pair)), vinv),
+                );
+                i += 2;
+            }
+        } else {
+            out_f32[0] = (pred_l as f32) * (1.0 / 32768.0);
+            out_f32[1] = (pred_r as f32) * (1.0 / 32768.0);
+            resume_i = 1;
+        }
+
+        // Exact i32 fallback tail if any step index reaches >= 74 (rare full-scale rails).
+        if resume_i < SUBFRAME_FRAMES {
+            let inv = 1.0f32 / 32768.0;
+            for i in resume_i..SUBFRAME_FRAMES {
+                let packed = *fec_ptr.add(4 + i);
+                let nl = (packed & 0x0F) as usize;
+                let nr = (packed >> 4) as usize;
+                pred_l = (pred_l + *IMA_SIGNED_VPDIFF_TABLE.get_unchecked(il).get_unchecked(nl))
+                    .clamp(-32768, 32767);
+                il = *IMA_NEXT_IDX_1.get_unchecked(il).get_unchecked(nl & 7) as usize;
+                pred_r = (pred_r + *IMA_SIGNED_VPDIFF_TABLE.get_unchecked(ir).get_unchecked(nr))
+                    .clamp(-32768, 32767);
+                ir = *IMA_NEXT_IDX_1.get_unchecked(ir).get_unchecked(nr & 7) as usize;
+                *out_ptr.add(i * 2) = (pred_l as f32) * inv;
+                *out_ptr.add(i * 2 + 1) = (pred_r as f32) * inv;
+            }
+        }
+    }
+    true
+}
+
+fn encode_fec_subframe_scalar(
     pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
     out: &mut [u8; ADPCM_FEC_BYTES],
 ) {
@@ -3566,8 +4099,7 @@ pub fn encode_fec_subframe(
     }
 }
 
-/// Decode a 124-byte FEC backup frame into normalized f32 stereo samples
-pub fn decode_fec_subframe_to_f32(
+fn decode_fec_subframe_to_f32_scalar(
     fec_bytes: &[u8],
     out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
 ) -> bool {
@@ -4882,6 +5414,151 @@ mod tests {
                     assert_eq!(
                         dec_bmi2, pcm,
                         "AVX-512+BMI2 decode mismatch on trial {trial}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fec_simd_vs_scalar_bit_exact_parity() {
+        let check_encode_and_decode = |label: &str, pcm: &[i16; SUBFRAME_STEREO_SAMPLES]| {
+            let mut enc_scalar = [0u8; ADPCM_FEC_BYTES];
+            let mut enc_dispatch = [0u8; ADPCM_FEC_BYTES];
+            encode_fec_subframe_scalar(pcm, &mut enc_scalar);
+            encode_fec_subframe(pcm, &mut enc_dispatch);
+            assert_eq!(enc_dispatch, enc_scalar, "FEC encode dispatch mismatch: {label}");
+
+            let mut dec_scalar = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut dec_dispatch = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let ok_s = decode_fec_subframe_to_f32_scalar(&enc_scalar, &mut dec_scalar);
+            let ok_d = decode_fec_subframe_to_f32(&enc_scalar, &mut dec_dispatch);
+            assert_eq!(ok_d, ok_s, "FEC decode ok mismatch: {label}");
+            for i in 0..SUBFRAME_STEREO_SAMPLES {
+                assert_eq!(
+                    dec_dispatch[i].to_bits(),
+                    dec_scalar[i].to_bits(),
+                    "FEC decode dispatch bit mismatch at sample {i}: {label}"
+                );
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                {
+                    let mut enc_512 = [0u8; ADPCM_FEC_BYTES];
+                    unsafe {
+                        encode_fec_subframe_avx512(pcm, &mut enc_512);
+                    }
+                    assert_eq!(enc_512, enc_scalar, "FEC encode AVX-512 mismatch: {label}");
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut enc_avx2 = [0u8; ADPCM_FEC_BYTES];
+                    unsafe {
+                        encode_fec_subframe_avx2(pcm, &mut enc_avx2);
+                    }
+                    assert_eq!(enc_avx2, enc_scalar, "FEC encode AVX2 mismatch: {label}");
+
+                    let mut dec_avx2 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let ok_a = unsafe { decode_fec_subframe_to_f32_avx2(&enc_scalar, &mut dec_avx2) };
+                    assert_eq!(ok_a, ok_s, "FEC decode AVX2 ok mismatch: {label}");
+                    for i in 0..SUBFRAME_STEREO_SAMPLES {
+                        assert_eq!(
+                            dec_avx2[i].to_bits(),
+                            dec_scalar[i].to_bits(),
+                            "FEC decode AVX2 bit mismatch at sample {i}: {label}"
+                        );
+                    }
+                }
+            }
+        };
+
+        // 1. Silence and near-silence edge cases
+        check_encode_and_decode("all_zero", &[0i16; SUBFRAME_STEREO_SAMPLES]);
+        check_encode_and_decode("all_pos1", &[1i16; SUBFRAME_STEREO_SAMPLES]);
+        check_encode_and_decode("all_neg1", &[-1i16; SUBFRAME_STEREO_SAMPLES]);
+        check_encode_and_decode("all_min", &[i16::MIN; SUBFRAME_STEREO_SAMPLES]);
+        check_encode_and_decode("all_max", &[i16::MAX; SUBFRAME_STEREO_SAMPLES]);
+
+        // 2. Full-scale alternating rails (drives step index to 88 -> exercises i32 tail fallback)
+        let mut rails = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            rails[i * 2] = if i % 2 == 0 { i16::MAX } else { i16::MIN };
+            rails[i * 2 + 1] = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+        }
+        check_encode_and_decode("full_scale_rails", &rails);
+
+        // 3. Harmonic stereo (matches bench_lpc_lossless_encode_decode)
+        let mut harmonic = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = (i as f32) / 48_000.0;
+            harmonic[i * 2] = ((t * 440.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16;
+            harmonic[i * 2 + 1] = ((t * 880.0 * std::f32::consts::TAU).cos() * 24_000.0) as i16;
+        }
+        check_encode_and_decode("harmonic_24k", &harmonic);
+
+        // 4. Late transients (L-only, R-only, L+R) at various onset frames
+        for &onset in &[4usize, 8, 16, 40, 80, 115] {
+            for mode in 0..3 {
+                let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+                for i in onset..SUBFRAME_FRAMES {
+                    let v = if (i - onset) % 2 == 0 { 22_000 } else { -22_000 };
+                    if mode == 0 || mode == 2 {
+                        pcm[i * 2] = v;
+                    }
+                    if mode == 1 || mode == 2 {
+                        pcm[i * 2 + 1] = -v;
+                    }
+                }
+                check_encode_and_decode(&format!("late_transient_k{onset}_m{mode}"), &pcm);
+            }
+        }
+
+        // 5. 256 pseudo-random waveforms across varying amplitudes (including rails)
+        let mut seed = 0xC7FE_C51Du32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for trial in 0..256u32 {
+            let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+            let shift = trial % 16;
+            for s in &mut pcm {
+                *s = ((next_u32() as i32) >> (16 + shift)) as i16;
+            }
+            check_encode_and_decode(&format!("rand_trial_{trial}"), &pcm);
+        }
+
+        // 6. Direct decode parity across all marker bytes, boundary step indices, and short buffers
+        let mut short_out_s = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut short_out_d = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(!decode_fec_subframe_to_f32_scalar(&[0u8; ADPCM_FEC_BYTES - 1], &mut short_out_s));
+        assert!(!decode_fec_subframe_to_f32(&[0u8; ADPCM_FEC_BYTES - 1], &mut short_out_d));
+
+        let markers: [u8; 10] = [0x00, 0x7F, 0x80, 0xB0, 0xC9, 0xD2, 0xD8, 0xD9, 0xFC, 0xFF];
+        let boundary_indices: [i16; 8] = [0, 32, 73, 74, 80, 81, 82, 88];
+        for &marker in &markers {
+            for &idx_l in &boundary_indices {
+                let mut fec = [0u8; ADPCM_FEC_BYTES];
+                let l_hdr = (0x5500u16 as i16 & !0x007F) | (idx_l & 0x007F);
+                fec[0..2].copy_from_slice(&l_hdr.to_le_bytes());
+                fec[2..4].copy_from_slice(&(-12345i16).to_le_bytes());
+                fec[4] = marker;
+                for b in &mut fec[5..] {
+                    *b = (next_u32() >> 24) as u8;
+                }
+                let mut dec_s = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_d = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let ok_s = decode_fec_subframe_to_f32_scalar(&fec, &mut dec_s);
+                let ok_d = decode_fec_subframe_to_f32(&fec, &mut dec_d);
+                assert_eq!(ok_d, ok_s);
+                for i in 0..SUBFRAME_STEREO_SAMPLES {
+                    assert_eq!(
+                        dec_d[i].to_bits(),
+                        dec_s[i].to_bits(),
+                        "direct decode mismatch marker={marker:#x} idx_l={idx_l} sample={i}"
                     );
                 }
             }
