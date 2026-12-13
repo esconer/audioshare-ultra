@@ -947,6 +947,44 @@ unsafe fn vbr_prescan_early_slopes_avx2(
     }
 }
 
+/// Zero-unsafe portable early-slope prescan matching `vbr_prescan_early_slopes_avx2`/`avx512`.
+/// Returns `None` if either channel has a silent 4-sample lead-in with no early onset
+/// (so the caller falls back to the full late-transient onset encoder), otherwise
+/// returns `Some((early_slope_l, early_slope_r))` over the first 32 frames.
+#[inline]
+fn vbr_prescan_early_slopes_scalar(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+) -> Option<(i32, i32)> {
+    let mut l_quiet = true;
+    let mut r_quiet = true;
+    for k in 0..4 {
+        l_quiet &= pcm_stereo[k * 2].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16;
+        r_quiet &= pcm_stereo[k * 2 + 1].unsigned_abs() <= SILENT_LEAD_IN_PEAK_LSB as u16;
+    }
+    let mut early_slope_l = 0i32;
+    let mut early_slope_r = 0i32;
+    let mut l_early_active = false;
+    let mut r_early_active = false;
+    for k in 1..4 {
+        let dl = (pcm_stereo[k * 2] as i32 - pcm_stereo[(k - 1) * 2] as i32).abs();
+        let dr = (pcm_stereo[k * 2 + 1] as i32 - pcm_stereo[(k - 1) * 2 + 1] as i32).abs();
+        early_slope_l = early_slope_l.max(dl);
+        early_slope_r = early_slope_r.max(dr);
+        l_early_active |= dl > ONSET_SLOPE_THRESHOLD;
+        r_early_active |= dr > ONSET_SLOPE_THRESHOLD;
+    }
+    if (l_quiet && !l_early_active) || (r_quiet && !r_early_active) {
+        return None;
+    }
+    for k in 4..SUBFRAME_FRAMES.min(32) {
+        let dl = (pcm_stereo[k * 2] as i32 - pcm_stereo[(k - 1) * 2] as i32).abs();
+        let dr = (pcm_stereo[k * 2 + 1] as i32 - pcm_stereo[(k - 1) * 2 + 1] as i32).abs();
+        early_slope_l = early_slope_l.max(dl);
+        early_slope_r = early_slope_r.max(dr);
+    }
+    Some((early_slope_l, early_slope_r))
+}
+
 /// Fast path for `encode_vbr_subframe_layout(..., block_layout == true)`.
 fn encode_vbr_subframe_fast(
     pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
@@ -969,12 +1007,12 @@ fn encode_vbr_subframe_fast(
                 // SAFETY: Fixed-size array; gated by 1-to-1 AVX2 detection.
                 unsafe { vbr_prescan_early_slopes_avx2(pcm_stereo) }
             } else {
-                None
+                vbr_prescan_early_slopes_scalar(pcm_stereo)
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            None
+            vbr_prescan_early_slopes_scalar(pcm_stereo)
         }
     };
 
@@ -1804,6 +1842,230 @@ unsafe fn decode_vbr_subframe_to_f32_avx2(
     true
 }
 
+/// Zero-unsafe portable dual-channel GPR VBR decoder using 60-bit word unpacking
+/// and `vbr_dec_dq_w1/w2/w3` with `i16::saturating_add` (100% bit-exact with scalar & AVX2).
+fn decode_vbr_subframe_to_f32_gpr(
+    encoded: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    const INV_SCALE: f32 = 1.0 / 32_768.0;
+    if encoded.len() < 2 || encoded[0] != TAG_VBR_BFP {
+        return false;
+    }
+    let raw_profile = encoded[1];
+    let block_layout = raw_profile & 0x80 != 0;
+    let idx = (raw_profile & 0x7F) as usize;
+    if idx >= VBR_LADDER.len() {
+        return false;
+    }
+    let spec = VBR_LADDER[idx];
+    if block_layout && spec.block_len == 0 {
+        return false;
+    }
+    if encoded.len() != vbr_encoded_len_for_profile(idx) {
+        return false;
+    }
+
+    if spec.block_len == 0 {
+        // 1-bit CVSD dual-channel interleaved decode
+        let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]) as i32;
+        let seed_r = i16::from_le_bytes([encoded[4], encoded[5]]) as i32;
+        let words = vbr_read_60bit_pairs::<2>(&encoded[6..36]);
+        let mut wl = words[0];
+        let mut wr = words[2];
+
+        let mut prev1_l = seed_l;
+        let mut prev2_l = seed_l;
+        let mut prev1_r = seed_r;
+        let mut prev2_r = seed_r;
+        let mut cvsd_l = CvsdState::new();
+        let mut cvsd_r = CvsdState::new();
+
+        let _ = cvsd_l.update_and_get_step((wl & 1) as u8);
+        let _ = cvsd_r.update_and_get_step((wr & 1) as u8);
+        wl >>= 1;
+        wr >>= 1;
+        out_f32[0] = (seed_l as f32) * INV_SCALE;
+        out_f32[1] = (seed_r as f32) * INV_SCALE;
+
+        for i in 1..SUBFRAME_FRAMES {
+            if i == 60 {
+                wl = words[1];
+                wr = words[3];
+            }
+            let bl = (wl & 1) as u8;
+            let br = (wr & 1) as u8;
+            wl >>= 1;
+            wr >>= 1;
+
+            let stl = cvsd_l.update_and_get_step(bl);
+            let dl = prev1_l - prev2_l;
+            let rl = clamp_i16_fast(prev1_l + dl - (dl / 64) + if bl != 0 { stl } else { -stl });
+            prev2_l = prev1_l;
+            prev1_l = rl;
+
+            let str_ = cvsd_r.update_and_get_step(br);
+            let dr = prev1_r - prev2_r;
+            let rr = clamp_i16_fast(prev1_r + dr - (dr / 64) + if br != 0 { str_ } else { -str_ });
+            prev2_r = prev1_r;
+            prev1_r = rr;
+
+            out_f32[i * 2] = (rl as f32) * INV_SCALE;
+            out_f32[i * 2 + 1] = (rr as f32) * INV_SCALE;
+        }
+        return true;
+    }
+
+    if spec.widths.len() > 1 && !block_layout {
+        return decode_vbr_subframe_to_f32_scalar(encoded, out_f32);
+    }
+
+    let hdr_l = encoded[4];
+    let hdr_r = encoded[7];
+    if (hdr_l >> 3) != 0 || (hdr_r >> 3) != 0 {
+        return decode_vbr_subframe_to_f32_scalar(encoded, out_f32);
+    }
+
+    let mut pred_l = i16::from_le_bytes([encoded[2], encoded[3]]);
+    let mut pred_r = i16::from_le_bytes([encoded[5], encoded[6]]);
+    let mut step_l = VBR_INIT_STEPS[(hdr_l & 0x07) as usize];
+    let mut step_r = VBR_INIT_STEPS[(hdr_r & 0x07) as usize];
+
+    out_f32[0] = (pred_l as f32) * INV_SCALE;
+    out_f32[1] = (pred_r as f32) * INV_SCALE;
+
+    match idx {
+        1 => {
+            let words = vbr_read_60bit_pairs::<3>(&encoded[8..53]);
+            let mut wl = words[0];
+            let mut wr = words[3];
+            let mut prev_bit_l = 1u8;
+            let mut prev_bit_r = 1u8;
+            let _ = vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l);
+            let _ = vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r);
+            wl >>= 1;
+            wr >>= 1;
+            for frame in 1..60 {
+                let dl = vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l);
+                let dr = vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r);
+                wl >>= 1;
+                wr >>= 1;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+            wl = words[1];
+            wr = words[4];
+            for frame in 60..90 {
+                let dl = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+                let dr = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+                wl >>= 2;
+                wr >>= 2;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+            wl = words[2];
+            wr = words[5];
+            for frame in 90..SUBFRAME_FRAMES {
+                let dl = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+                let dr = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+                wl >>= 2;
+                wr >>= 2;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+        }
+        2 => {
+            let words = vbr_read_60bit_pairs::<5>(&encoded[8..83]);
+            let mut wl = words[0];
+            let mut wr = words[5];
+            let _ = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+            let _ = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+            wl >>= 2;
+            wr >>= 2;
+            for frame in 1..30 {
+                let dl = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+                let dr = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+                wl >>= 2;
+                wr >>= 2;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+            wl = words[1];
+            wr = words[6];
+            for frame in 30..60 {
+                let dl = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+                let dr = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+                wl >>= 2;
+                wr >>= 2;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+            for w_idx in 0..3 {
+                wl = words[2 + w_idx];
+                wr = words[7 + w_idx];
+                let base = 60 + w_idx * 20;
+                for j in 0..20 {
+                    let dl = vbr_dec_dq_w3((wl & 7) as u32, &mut step_l);
+                    let dr = vbr_dec_dq_w3((wr & 7) as u32, &mut step_r);
+                    wl >>= 3;
+                    wr >>= 3;
+                    pred_l = pred_l.saturating_add(dl);
+                    pred_r = pred_r.saturating_add(dr);
+                    let frame = base + j;
+                    out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                    out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+                }
+            }
+        }
+        _ => {
+            let words = vbr_read_60bit_pairs::<6>(&encoded[8..98]);
+            let mut wl = words[0];
+            let mut wr = words[6];
+            let _ = vbr_dec_dq_w3((wl & 7) as u32, &mut step_l);
+            let _ = vbr_dec_dq_w3((wr & 7) as u32, &mut step_r);
+            wl >>= 3;
+            wr >>= 3;
+            for frame in 1..20 {
+                let dl = vbr_dec_dq_w3((wl & 7) as u32, &mut step_l);
+                let dr = vbr_dec_dq_w3((wr & 7) as u32, &mut step_r);
+                wl >>= 3;
+                wr >>= 3;
+                pred_l = pred_l.saturating_add(dl);
+                pred_r = pred_r.saturating_add(dr);
+                out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+            }
+            for w_idx in 1..6 {
+                wl = words[w_idx];
+                wr = words[6 + w_idx];
+                let base = w_idx * 20;
+                for j in 0..20 {
+                    let dl = vbr_dec_dq_w3((wl & 7) as u32, &mut step_l);
+                    let dr = vbr_dec_dq_w3((wr & 7) as u32, &mut step_r);
+                    wl >>= 3;
+                    wr >>= 3;
+                    pred_l = pred_l.saturating_add(dl);
+                    pred_r = pred_r.saturating_add(dr);
+                    let frame = base + j;
+                    out_f32[frame * 2] = (pred_l as f32) * INV_SCALE;
+                    out_f32[frame * 2 + 1] = (pred_r as f32) * INV_SCALE;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn decode_vbr_subframe_to_f32(
     encoded: &[u8],
     out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
@@ -1815,7 +2077,7 @@ pub fn decode_vbr_subframe_to_f32(
             return unsafe { decode_vbr_subframe_to_f32_avx2(encoded, out_f32) };
         }
     }
-    decode_vbr_subframe_to_f32_scalar(encoded, out_f32)
+    decode_vbr_subframe_to_f32_gpr(encoded, out_f32)
 }
 
 fn decode_vbr_subframe_to_f32_scalar(
@@ -5527,12 +5789,14 @@ fn encode_fec_subframe_scalar(
     // and use its byte for the channel/mode marker.
     out[4] = marker;
     if deadzone_until == 0 {
-        for i in 1..SUBFRAME_FRAMES {
-            let nib_l = encode_adpcm_sample(pcm_stereo[i * 2], &mut pred_l, &mut idx_l, 0, false);
-            let nib_r =
-                encode_adpcm_sample(pcm_stereo[i * 2 + 1], &mut pred_r, &mut idx_r, 0, false);
-            out[4 + i] = (nib_l & 0x0F) | ((nib_r & 0x0F) << 4);
-        }
+        encode_fec_adpcm_loop_gpr(
+            pcm_stereo,
+            out,
+            pred_l,
+            pred_r,
+            idx_l as usize,
+            idx_r as usize,
+        );
     } else {
         for i in 1..SUBFRAME_FRAMES {
             let zero_deadzone = i < deadzone_until;
@@ -5603,16 +5867,38 @@ fn decode_fec_subframe_to_f32_scalar(
         let inv = 1.0f32 / 32768.0;
         let mut il = idx_l as usize;
         let mut ir = idx_r as usize;
-        for i in 1..SUBFRAME_FRAMES {
+        let mut pl16 = pred_l as i16;
+        let mut pr16 = pred_r as i16;
+        let mut i = 1usize;
+        // Fast zero-unsafe path: while both step indices stay < 82, |delta| <= 31533 fits in i16
+        // so `i16::saturating_add` is 100% bit-exact with `i32::clamp(-32768, 32767)`.
+        while i < SUBFRAME_FRAMES && il < 82 && ir < 82 {
             let packed = fec_bytes[4 + i];
             let nl = (packed & 0x0F) as usize;
             let nr = (packed >> 4) as usize;
-            pred_l = (pred_l + IMA_SIGNED_VPDIFF_TABLE[il][nl]).clamp(-32768, 32767);
-            il = (il as i32 + IMA_INDEX_TABLE[nl] as i32).clamp(0, 88) as usize;
-            pred_r = (pred_r + IMA_SIGNED_VPDIFF_TABLE[ir][nr]).clamp(-32768, 32767);
-            ir = (ir as i32 + IMA_INDEX_TABLE[nr] as i32).clamp(0, 88) as usize;
-            out_f32[i * 2] = (pred_l as f32) * inv;
-            out_f32[i * 2 + 1] = (pred_r as f32) * inv;
+            pl16 = pl16.saturating_add(IMA_SIGNED_VPDIFF_I16_TABLE[il][nl]);
+            il = IMA_NEXT_IDX_1[il][nl & 7] as usize;
+            pr16 = pr16.saturating_add(IMA_SIGNED_VPDIFF_I16_TABLE[ir][nr]);
+            ir = IMA_NEXT_IDX_1[ir][nr & 7] as usize;
+            out_f32[i * 2] = (pl16 as f32) * inv;
+            out_f32[i * 2 + 1] = (pr16 as f32) * inv;
+            i += 1;
+        }
+        if i < SUBFRAME_FRAMES {
+            pred_l = pl16 as i32;
+            pred_r = pr16 as i32;
+            while i < SUBFRAME_FRAMES {
+                let packed = fec_bytes[4 + i];
+                let nl = (packed & 0x0F) as usize;
+                let nr = (packed >> 4) as usize;
+                pred_l = (pred_l + IMA_SIGNED_VPDIFF_TABLE[il][nl]).clamp(-32768, 32767);
+                il = IMA_NEXT_IDX_1[il][nl & 7] as usize;
+                pred_r = (pred_r + IMA_SIGNED_VPDIFF_TABLE[ir][nr]).clamp(-32768, 32767);
+                ir = IMA_NEXT_IDX_1[ir][nr & 7] as usize;
+                out_f32[i * 2] = (pred_l as f32) * inv;
+                out_f32[i * 2 + 1] = (pred_r as f32) * inv;
+                i += 1;
+            }
         }
     } else {
         for i in 1..SUBFRAME_FRAMES {
@@ -7507,4 +7793,185 @@ mod tests {
             scalar_ns / avx2_ns
         );
     }
+
+    #[test]
+    #[ignore]
+    fn bench_c10_speed_lpc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+
+        let mut pcm = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = i as f32 * 0.09;
+            pcm[i * 2] = ((t.sin() * 14_000.0) + ((t * 2.7).cos() * 4_000.0)) as i16;
+            pcm[i * 2 + 1] = ((t.cos() * 14_000.0) - ((t * 1.9).sin() * 4_000.0)) as i16;
+        }
+
+        fn bench(iters: u32, mut f: impl FnMut()) -> f64 {
+            let mut runs = [0.0f64; 3];
+            for r in &mut runs {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                *r = t0.elapsed().as_nanos() as f64 / iters as f64;
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            runs[1]
+        }
+
+        let mut enc_vbr = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let vbr_len = encode_vbr_subframe_layout_scalar(&pcm, 320, &mut enc_vbr, true);
+        let mut dec_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        let vbr_enc_s = bench(50_000, || {
+            let n = encode_vbr_subframe_layout_scalar(black_box(&pcm), 320, black_box(&mut enc_vbr), true);
+            black_box(n);
+        });
+        let vbr_enc_d = bench(50_000, || {
+            let n = encode_vbr_subframe_fast(black_box(&pcm), 320, black_box(&mut enc_vbr));
+            black_box(n);
+        });
+        let vbr_dec_s = bench(50_000, || {
+            let ok = decode_vbr_subframe_to_f32_scalar(black_box(&enc_vbr[..vbr_len]), black_box(&mut dec_f32));
+            black_box(ok);
+        });
+        let vbr_dec_d = bench(50_000, || {
+            let ok = decode_vbr_subframe_to_f32(black_box(&enc_vbr[..vbr_len]), black_box(&mut dec_f32));
+            black_box(ok);
+        });
+
+        let mut fec = [0u8; ADPCM_FEC_BYTES];
+        encode_fec_subframe_scalar(&pcm, &mut fec);
+        let fec_enc_s = bench(50_000, || {
+            encode_fec_subframe_scalar(black_box(&pcm), black_box(&mut fec));
+        });
+        let fec_enc_d = bench(50_000, || {
+            encode_fec_subframe(black_box(&pcm), black_box(&mut fec));
+        });
+        let fec_dec_s = bench(50_000, || {
+            let ok = decode_fec_subframe_to_f32_scalar(black_box(&fec), black_box(&mut dec_f32));
+            black_box(ok);
+        });
+        let fec_dec_d = bench(50_000, || {
+            let ok = decode_fec_subframe_to_f32(black_box(&fec), black_box(&mut dec_f32));
+            black_box(ok);
+        });
+
+        let vbr_enc_gpr = bench(50_000, || {
+            let (sl, sr) = vbr_prescan_early_slopes_scalar(black_box(&pcm)).unwrap();
+            let sil = vbr_initial_step_index(sl) & 0x07;
+            let sir = vbr_initial_step_index(sr) & 0x07;
+            enc_vbr[0] = TAG_VBR_BFP;
+            enc_vbr[1] = 3;
+            enc_vbr[2..4].copy_from_slice(&pcm[0].to_le_bytes());
+            enc_vbr[4] = sil;
+            enc_vbr[5..7].copy_from_slice(&pcm[1].to_le_bytes());
+            enc_vbr[7] = sir;
+            encode_vbr_bfp_loop_gpr(
+                black_box(&pcm),
+                3,
+                VBR_INIT_STEPS[sil as usize],
+                VBR_INIT_STEPS[sir as usize],
+                black_box(&mut enc_vbr[8..98]),
+            );
+            black_box(98usize);
+        });
+        let vbr_dec_gpr = bench(50_000, || {
+            let ok = decode_vbr_subframe_to_f32_gpr(black_box(&enc_vbr[..vbr_len]), black_box(&mut dec_f32));
+            black_box(ok);
+        });
+        eprintln!("C10_BENCH vbr_enc_320_scalar    : {vbr_enc_s:8.1} ns");
+        eprintln!("C10_BENCH vbr_enc_320_gpr_port  : {vbr_enc_gpr:8.1} ns");
+        eprintln!("C10_BENCH vbr_enc_320_fast      : {vbr_enc_d:8.1} ns");
+        eprintln!("C10_BENCH vbr_dec_320_scalar    : {vbr_dec_s:8.1} ns");
+        eprintln!("C10_BENCH vbr_dec_320_gpr_port  : {vbr_dec_gpr:8.1} ns");
+        eprintln!("C10_BENCH vbr_dec_320_fast      : {vbr_dec_d:8.1} ns");
+        eprintln!("C10_BENCH fec_enc_scalar        : {fec_enc_s:8.1} ns");
+        eprintln!("C10_BENCH fec_enc_fast          : {fec_enc_d:8.1} ns");
+        eprintln!("C10_BENCH fec_dec_scalar        : {fec_dec_s:8.1} ns");
+        eprintln!("C10_BENCH fec_dec_fast          : {fec_dec_d:8.1} ns");
+    }
+
+
+    #[test]
+    fn c10_s2_vbr_and_fec_portable_gpr_bit_exact() {
+        // Test active stereo, full-scale rails, and silent lead-in late-transient
+        let mut active = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let mut rails = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let mut transient = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = i as f32 * 0.09;
+            active[i * 2] = ((t.sin() * 14_000.0) + ((t * 2.7).cos() * 4_000.0)) as i16;
+            active[i * 2 + 1] = ((t.cos() * 14_000.0) - ((t * 1.9).sin() * 4_000.0)) as i16;
+            rails[i * 2] = if i % 2 == 0 { i16::MAX } else { i16::MIN };
+            rails[i * 2 + 1] = if i % 3 == 0 { i16::MIN } else { i16::MAX };
+            if i >= 40 {
+                transient[i * 2] = (t.sin() * 20_000.0) as i16;
+                transient[i * 2 + 1] = (t.cos() * 20_000.0) as i16;
+            }
+        }
+
+        for pcm in [&active, &rails, &transient] {
+            // 1. VBR prescan scalar vs GPR encode vs reference scalar across all 4 profiles
+            for &kbps in &[96u16, 160, 256, 320] {
+                let mut enc_ref = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let len_ref = encode_vbr_subframe_layout_scalar(pcm, kbps, &mut enc_ref, true);
+
+                let mut enc_fast = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let len_fast = encode_vbr_subframe_fast(pcm, kbps, &mut enc_fast);
+                assert_eq!(len_fast, len_ref);
+                assert_eq!(&enc_fast[..len_fast], &enc_ref[..len_ref], "VBR fast encode mismatch kbps={kbps}");
+
+                // Directly test portable prescan + GPR encoder path (ARM64 path)
+                let idx = vbr_profile_index(kbps);
+                if idx > 0 {
+                    if let Some((sl, sr)) = vbr_prescan_early_slopes_scalar(pcm) {
+                        let mut enc_gpr = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                        let elen = VBR_ENCODED_LENS[idx];
+                        let spec = VBR_LADDER[idx];
+                        enc_gpr[0] = TAG_VBR_BFP;
+                        enc_gpr[1] = if spec.widths.len() > 1 { idx as u8 | 0x80 } else { idx as u8 };
+                        let sil = vbr_initial_step_index(sl) & 0x07;
+                        let sir = vbr_initial_step_index(sr) & 0x07;
+                        enc_gpr[2..4].copy_from_slice(&pcm[0].to_le_bytes());
+                        enc_gpr[4] = sil;
+                        enc_gpr[5..7].copy_from_slice(&pcm[1].to_le_bytes());
+                        enc_gpr[7] = sir;
+                        encode_vbr_bfp_loop_gpr(pcm, idx, VBR_INIT_STEPS[sil as usize], VBR_INIT_STEPS[sir as usize], &mut enc_gpr[8..elen]);
+                        assert_eq!(&enc_gpr[..elen], &enc_ref[..len_ref], "VBR portable GPR encode mismatch kbps={kbps}");
+                    }
+                }
+
+                // 2. VBR portable GPR decode vs reference scalar decode (100% bit-exact)
+                let mut dec_ref = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_gpr = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_disp = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                assert!(decode_vbr_subframe_to_f32_scalar(&enc_ref[..len_ref], &mut dec_ref));
+                assert!(decode_vbr_subframe_to_f32_gpr(&enc_ref[..len_ref], &mut dec_gpr));
+                assert!(decode_vbr_subframe_to_f32(&enc_ref[..len_ref], &mut dec_disp));
+                for i in 0..SUBFRAME_STEREO_SAMPLES {
+                    assert_eq!(dec_gpr[i].to_bits(), dec_ref[i].to_bits(), "VBR GPR decode mismatch kbps={kbps} i={i}");
+                    assert_eq!(dec_disp[i].to_bits(), dec_ref[i].to_bits(), "VBR disp decode mismatch kbps={kbps} i={i}");
+                }
+            }
+
+            // 3. FEC ADPCM scalar (with GPR loop) vs dispatched SIMD (100% bit-exact)
+            let mut fec_s = [0u8; ADPCM_FEC_BYTES];
+            let mut fec_d = [0u8; ADPCM_FEC_BYTES];
+            encode_fec_subframe_scalar(pcm, &mut fec_s);
+            encode_fec_subframe(pcm, &mut fec_d);
+            assert_eq!(fec_s, fec_d, "FEC encode scalar vs dispatched mismatch");
+
+            let mut fdec_s = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut fdec_d = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(decode_fec_subframe_to_f32_scalar(&fec_s, &mut fdec_s));
+            assert!(decode_fec_subframe_to_f32(&fec_s, &mut fdec_d));
+            for i in 0..SUBFRAME_STEREO_SAMPLES {
+                assert_eq!(fdec_s[i].to_bits(), fdec_d[i].to_bits(), "FEC decode mismatch i={i}");
+            }
+        }
+    }
+
 }

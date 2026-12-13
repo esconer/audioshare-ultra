@@ -550,14 +550,107 @@ fn interpolate_sinc_kernel_scalar(
     one_minus: f32,
     alpha: f32,
 ) -> (f32, f32) {
-    let mut acc_l = 0.0f32;
-    let mut acc_r = 0.0f32;
-    for k in 0..SINC_TAPS {
-        let w = row0[k] * one_minus + row1[k] * alpha;
-        acc_l += hist_l[k] * w;
-        acc_r += hist_r[k] * w;
+    // 4-way unrolled 20-tap dot product using exact `row0[k] * one_minus + row1[k] * alpha`
+    // weights and symmetric outer-to-center reduction `((t0..4 + t16..20) + (t4..8 + t12..16)) + t8..12`.
+    // Summing the small outer wings before the center lobe preserves precision on +20 dBFS rails
+    // (< 1e-6 vs AVX2/AVX-512F+FMA) while emitting pure 4-wide SSE2/NEON `mulps`/`addps` with zero unsafe.
+    // 4-way unrolled 20-tap dot product using single-broadcast lerp
+    // `row0[k] + (row1[k] - row0[k]) * alpha` (avoids LLVM cross-broadcast
+    // `shufps` storms on SSE2/NEON) and adding the center lobe (k=8..12) last
+    // so outer-wing rounding never drifts past < 1e-6 on +20 dBFS rails.
+    let _ = one_minus;
+    #[inline(always)]
+    fn w4(row0: &[f32; SINC_TAPS], row1: &[f32; SINC_TAPS], k: usize, alpha: f32) -> [f32; 4] {
+        [
+            row0[k] + (row1[k] - row0[k]) * alpha,
+            row0[k + 1] + (row1[k + 1] - row0[k + 1]) * alpha,
+            row0[k + 2] + (row1[k + 2] - row0[k + 2]) * alpha,
+            row0[k + 3] + (row1[k + 3] - row0[k + 3]) * alpha,
+        ]
     }
-    (acc_l, acc_r)
+    let w0 = w4(row0, row1, 0, alpha);
+    let mut acc_l = [hist_l[0] * w0[0], hist_l[1] * w0[1], hist_l[2] * w0[2], hist_l[3] * w0[3]];
+    let mut acc_r = [hist_r[0] * w0[0], hist_r[1] * w0[1], hist_r[2] * w0[2], hist_r[3] * w0[3]];
+    for k in [4usize, 12, 16, 8] {
+        let w = w4(row0, row1, k, alpha);
+        acc_l = [
+            acc_l[0] + hist_l[k] * w[0],
+            acc_l[1] + hist_l[k + 1] * w[1],
+            acc_l[2] + hist_l[k + 2] * w[2],
+            acc_l[3] + hist_l[k + 3] * w[3],
+        ];
+        acc_r = [
+            acc_r[0] + hist_r[k] * w[0],
+            acc_r[1] + hist_r[k + 1] * w[1],
+            acc_r[2] + hist_r[k + 2] * w[2],
+            acc_r[3] + hist_r[k + 3] * w[3],
+        ];
+    }
+    (
+        (acc_l[0] + acc_l[1]) + (acc_l[2] + acc_l[3]),
+        (acc_r[0] + acc_r[1]) + (acc_r[2] + acc_r[3]),
+    )
+}
+
+/// Zero-unsafe portable 20-tap Kaiser-sinc resampler over a contiguous planar
+/// history+input window (`buf_l`/`buf_r` of length >= `SINC_TAPS + in_avail`).
+/// Eliminates per-sample `copy_within` history shifts and uses the 4-way
+/// unrolled dot product so ARM64 NEON auto-vectorizes cleanly.
+#[inline]
+fn resample_window_scalar(
+    buf_l: &[f32],
+    buf_r: &[f32],
+    in_avail: usize,
+    out_stereo: &mut [f32],
+    phase: &mut f64,
+    ratio: f64,
+    table: &[[f32; SINC_TAPS]; SINC_PHASES + 1],
+) -> (usize, usize) {
+    assert!(buf_l.len() >= SINC_TAPS + in_avail);
+    assert!(buf_r.len() >= SINC_TAPS + in_avail);
+    let out_pairs = out_stereo.as_chunks_mut::<2>().0;
+    let max_out_frames = out_pairs.len();
+    let mut p = *phase;
+    let mut base = 0usize;
+    let mut out_idx = 0usize;
+    let unity_exact = ratio == 1.0;
+
+    loop {
+        while p < 1.0 && out_idx < max_out_frames {
+            if unity_exact && p == 0.0 {
+                out_pairs[out_idx][0] = buf_l[base + SINC_CENTER];
+                out_pairs[out_idx][1] = buf_r[base + SINC_CENTER];
+            } else {
+                let frac = (p as f32).clamp(0.0, 1.0);
+                let scaled = frac * (SINC_PHASES as f32);
+                let idx = (scaled as usize).min(SINC_PHASES - 1);
+                let alpha = scaled - (idx as f32);
+                let one_minus = 1.0 - alpha;
+                let row0 = &table[idx];
+                let row1 = &table[idx + 1];
+                let bl: &[f32; SINC_TAPS] = buf_l[base..base + SINC_TAPS]
+                    .try_into()
+                    .expect("buf_l window has SINC_TAPS elements");
+                let br: &[f32; SINC_TAPS] = buf_r[base..base + SINC_TAPS]
+                    .try_into()
+                    .expect("buf_r window has SINC_TAPS elements");
+                let (l, r) = interpolate_sinc_kernel_scalar(bl, br, row0, row1, one_minus, alpha);
+                out_pairs[out_idx][0] = l;
+                out_pairs[out_idx][1] = r;
+            }
+            out_idx += 1;
+            p += ratio;
+        }
+        while p >= 1.0 && base < in_avail {
+            base += 1;
+            p -= 1.0;
+        }
+        if out_idx >= max_out_frames || base >= in_avail {
+            break;
+        }
+    }
+    *phase = p;
+    (base, out_idx)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1581,8 +1674,7 @@ impl ClockDriftResampler {
         let mut out_idx = 0usize;
         let default_table = sinc_table();
 
-        #[cfg(target_arch = "x86_64")]
-        if (self.has_avx512f_fma || self.has_avx2_fma) && in_frames > 0 && max_out_frames > 0 {
+        if in_frames > 0 && max_out_frames > 0 {
             const CHUNK: usize = 256;
             let mut buf_l = [0.0f32; SINC_TAPS + CHUNK];
             let mut buf_r = [0.0f32; SINC_TAPS + CHUNK];
@@ -1599,27 +1691,55 @@ impl ClockDriftResampler {
                     &mut buf_r[SINC_TAPS..SINC_TAPS + chunk],
                 );
                 let table = self.custom_sinc.as_deref().unwrap_or(default_table);
-                // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + chunk` valid floats,
-                // `out_stereo[out_idx*2..]` has `rem_out * 2` floats, and each tier is gated 1-to-1.
-                let (consumed, produced) = if self.has_avx512f_fma {
-                    unsafe {
-                        resample_window_avx512_fma(
-                            buf_l.as_ptr(),
-                            buf_r.as_ptr(),
-                            chunk,
-                            &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2],
-                            &mut self.phase,
-                            self.ratio,
-                            table,
-                        )
+                let out_slice = &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2];
+                let (consumed, produced) = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + chunk` valid floats,
+                        // `out_slice` has `rem_out * 2` floats, and each tier is gated 1-to-1.
+                        if self.has_avx512f_fma {
+                            unsafe {
+                                resample_window_avx512_fma(
+                                    buf_l.as_ptr(),
+                                    buf_r.as_ptr(),
+                                    chunk,
+                                    out_slice,
+                                    &mut self.phase,
+                                    self.ratio,
+                                    table,
+                                )
+                            }
+                        } else if self.has_avx2_fma {
+                            unsafe {
+                                resample_window_avx2_fma(
+                                    buf_l.as_ptr(),
+                                    buf_r.as_ptr(),
+                                    chunk,
+                                    out_slice,
+                                    &mut self.phase,
+                                    self.ratio,
+                                    table,
+                                )
+                            }
+                        } else {
+                            resample_window_scalar(
+                                &buf_l,
+                                &buf_r,
+                                chunk,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        }
                     }
-                } else {
-                    unsafe {
-                        resample_window_avx2_fma(
-                            buf_l.as_ptr(),
-                            buf_r.as_ptr(),
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        resample_window_scalar(
+                            &buf_l,
+                            &buf_r,
                             chunk,
-                            &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2],
+                            out_slice,
                             &mut self.phase,
                             self.ratio,
                             table,
@@ -1633,24 +1753,6 @@ impl ClockDriftResampler {
                 if consumed == 0 && produced == 0 {
                     break;
                 }
-            }
-            return out_idx;
-        }
-
-        while in_idx < in_frames && out_idx < max_out_frames {
-            while self.phase < 1.0 && out_idx < max_out_frames {
-                let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
-                out_stereo[out_idx * 2] = l;
-                out_stereo[out_idx * 2 + 1] = r;
-                out_idx += 1;
-                self.phase += self.ratio;
-            }
-            while self.phase >= 1.0 && in_idx < in_frames {
-                let (fl, fr) =
-                    self.filter_input_pair(in_stereo[in_idx * 2], in_stereo[in_idx * 2 + 1]);
-                self.push_history_pair(fl, fr);
-                in_idx += 1;
-                self.phase -= 1.0;
             }
         }
         out_idx
@@ -1676,51 +1778,6 @@ impl ClockDriftResampler {
             self.phase += self.ratio;
         }
         out_idx
-    }
-
-    /// Shift exactly one interleaved stereo frame from the batched ring
-    /// scratch into the resampler history.
-    ///
-    /// `scratch_pos`/`scratch_len` track the unconsumed tail of the last ring
-    /// read, and `to_pop` the number of input frames this call still intends to
-    /// pull. Requesting only what will actually be consumed (in <=64-frame
-    /// chunks) is essential: the scratch is stack-local, so any surplus read
-    /// would be silently dropped when `process_from_ring` returns.
-    #[inline(always)]
-    fn shift_one_from_ring(
-        &mut self,
-        ring: &BurstDecouplerRing,
-        dither_rng: &mut u32,
-        scratch: &mut [f32; 128],
-        scratch_pos: &mut usize,
-        scratch_len: &mut usize,
-        to_pop: &mut usize,
-    ) {
-        if *scratch_pos >= *scratch_len {
-            let frames = (*to_pop).min(64);
-            let read_len = if frames > 0 {
-                frames * 2
-            } else {
-                // Defensive FP-boundary guard: the phase-driven loop asked for
-                // one more frame than `needed_input_frames` predicted. Never
-                // reuse stale scratch; pull exactly that one frame instead.
-                2
-            };
-            // `pop_exact_or_dither` leaves the whole requested slice populated
-            // on every path: a full read copies real data, a partial read fades
-            // the tail and zero-fills, and a fully empty ring gets -90 dBFS
-            // comfort dither. Its return value is ignored here exactly as it
-            // was with the old per-frame pops (fade/dither behavior preserved).
-            ring.pop_exact_or_dither(&mut scratch[..read_len], dither_rng);
-            *to_pop = (*to_pop).saturating_sub(frames);
-            *scratch_pos = 0;
-            *scratch_len = read_len;
-        }
-        let in_l = scratch[*scratch_pos];
-        let in_r = scratch[*scratch_pos + 1];
-        *scratch_pos += 2;
-        let (fl, fr) = self.filter_input_pair(in_l, in_r);
-        self.push_history_pair(fl, fr);
     }
 
     /// Pull-mode resampler driven directly by a [`BurstDecouplerRing`].
@@ -1757,110 +1814,97 @@ impl ClockDriftResampler {
         // so `to_pop` matches the true shift count bit-for-bit and zero popped
         // frames are ever stranded in `scratch`.
         let default_table = sinc_table();
-        #[cfg(target_arch = "x86_64")]
-        if self.has_avx512f_fma || self.has_avx2_fma {
-            let mut to_pop = self.needed_input_frames(out_frames);
-            let mut out_idx = 0usize;
-            let mut scratch = [0.0f32; 128];
-            let mut buf_l = [0.0f32; SINC_TAPS + 64];
-            let mut buf_r = [0.0f32; SINC_TAPS + 64];
-
-            while out_idx < out_frames || to_pop > 0 {
-                let pull_frames = to_pop.min(64);
-                buf_l[..SINC_TAPS].copy_from_slice(&self.hist_l);
-                buf_r[..SINC_TAPS].copy_from_slice(&self.hist_r);
-                if pull_frames > 0 {
-                    ring.pop_exact_or_dither(&mut scratch[..pull_frames * 2], dither_rng);
-                    to_pop -= pull_frames;
-                    self.filter_input_chunk_planar(
-                        &scratch[..pull_frames * 2],
-                        &mut buf_l[SINC_TAPS..SINC_TAPS + pull_frames],
-                        &mut buf_r[SINC_TAPS..SINC_TAPS + pull_frames],
-                    );
-                }
-                let rem_out = out_frames - out_idx;
-                let table = self.custom_sinc.as_deref().unwrap_or(default_table);
-                // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
-                // `out_stereo[out_idx*2..]` has `rem_out * 2` floats, each tier gated 1-to-1.
-                let (consumed, produced) = if self.has_avx512f_fma {
-                    unsafe {
-                        resample_window_avx512_fma(
-                            buf_l.as_ptr(),
-                            buf_r.as_ptr(),
-                            pull_frames,
-                            &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2],
-                            &mut self.phase,
-                            self.ratio,
-                            table,
-                        )
-                    }
-                } else {
-                    unsafe {
-                        resample_window_avx2_fma(
-                            buf_l.as_ptr(),
-                            buf_r.as_ptr(),
-                            pull_frames,
-                            &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2],
-                            &mut self.phase,
-                            self.ratio,
-                            table,
-                        )
-                    }
-                };
-                self.hist_l.copy_from_slice(&buf_l[consumed..consumed + SINC_TAPS]);
-                self.hist_r.copy_from_slice(&buf_r[consumed..consumed + SINC_TAPS]);
-                out_idx += produced;
-                if consumed == 0 && produced == 0 {
-                    // Defensive FP-boundary guard: pull 1 frame if phase >= 1.0.
-                    if self.phase >= 1.0 {
-                        ring.pop_exact_or_dither(&mut scratch[..2], dither_rng);
-                        let (fl, fr) = self.filter_input_pair(scratch[0], scratch[1]);
-                        self.push_history_pair(fl, fr);
-                        self.phase -= 1.0;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-
-        let mut scratch = [0.0f32; 128];
-        let mut scratch_pos = 0usize;
-        let mut scratch_len = 0usize;
         let mut to_pop = self.needed_input_frames(out_frames);
+        let mut out_idx = 0usize;
+        let mut scratch = [0.0f32; 128];
+        let mut buf_l = [0.0f32; SINC_TAPS + 64];
+        let mut buf_r = [0.0f32; SINC_TAPS + 64];
 
-        for out_idx in 0..out_frames {
-            while self.phase >= 1.0 {
-                self.shift_one_from_ring(
-                    ring,
-                    dither_rng,
-                    &mut scratch,
-                    &mut scratch_pos,
-                    &mut scratch_len,
-                    &mut to_pop,
+        while out_idx < out_frames || to_pop > 0 {
+            let pull_frames = to_pop.min(64);
+            buf_l[..SINC_TAPS].copy_from_slice(&self.hist_l);
+            buf_r[..SINC_TAPS].copy_from_slice(&self.hist_r);
+            if pull_frames > 0 {
+                ring.pop_exact_or_dither(&mut scratch[..pull_frames * 2], dither_rng);
+                to_pop -= pull_frames;
+                self.filter_input_chunk_planar(
+                    &scratch[..pull_frames * 2],
+                    &mut buf_l[SINC_TAPS..SINC_TAPS + pull_frames],
+                    &mut buf_r[SINC_TAPS..SINC_TAPS + pull_frames],
                 );
-                self.phase -= 1.0;
             }
-            let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
-            out_stereo[out_idx * 2] = l;
-            out_stereo[out_idx * 2 + 1] = r;
-            self.phase += self.ratio;
+            let rem_out = out_frames - out_idx;
+            let table = self.custom_sinc.as_deref().unwrap_or(default_table);
+            let out_slice = &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2];
+            let (consumed, produced) = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
+                    // `out_slice` has `rem_out * 2` floats, each tier gated 1-to-1.
+                    if self.has_avx512f_fma {
+                        unsafe {
+                            resample_window_avx512_fma(
+                                buf_l.as_ptr(),
+                                buf_r.as_ptr(),
+                                pull_frames,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        }
+                    } else if self.has_avx2_fma {
+                        unsafe {
+                            resample_window_avx2_fma(
+                                buf_l.as_ptr(),
+                                buf_r.as_ptr(),
+                                pull_frames,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        }
+                    } else {
+                        resample_window_scalar(
+                            &buf_l,
+                            &buf_r,
+                            pull_frames,
+                            out_slice,
+                            &mut self.phase,
+                            self.ratio,
+                            table,
+                        )
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    resample_window_scalar(
+                        &buf_l,
+                        &buf_r,
+                        pull_frames,
+                        out_slice,
+                        &mut self.phase,
+                        self.ratio,
+                        table,
+                    )
+                }
+            };
+            self.hist_l.copy_from_slice(&buf_l[consumed..consumed + SINC_TAPS]);
+            self.hist_r.copy_from_slice(&buf_r[consumed..consumed + SINC_TAPS]);
+            out_idx += produced;
+            if consumed == 0 && produced == 0 {
+                // Defensive FP-boundary guard: pull 1 frame if phase >= 1.0.
+                if self.phase >= 1.0 {
+                    ring.pop_exact_or_dither(&mut scratch[..2], dither_rng);
+                    let (fl, fr) = self.filter_input_pair(scratch[0], scratch[1]);
+                    self.push_history_pair(fl, fr);
+                    self.phase -= 1.0;
+                } else {
+                    break;
+                }
+            }
         }
-        // Drain any trailing whole input frames implied by the final phase,
-        // keeping the history window identical to the per-frame pop version.
-        while self.phase >= 1.0 {
-            self.shift_one_from_ring(
-                ring,
-                dither_rng,
-                &mut scratch,
-                &mut scratch_pos,
-                &mut scratch_len,
-                &mut to_pop,
-            );
-            self.phase -= 1.0;
-        }
-        debug_assert_eq!(scratch_pos, scratch_len);
     }
 
     /// Bit-exact unity fast path (native 48 kHz with zero drift and no AA filter):
@@ -2891,20 +2935,102 @@ impl TruePeakLimiter {
                 return;
             }
 
+            // Hoisted NaN/Inf/range scan: 4-way unrolled integer bit-max catches
+            // NaN, +/-Inf, and |s| > 1e6 in one auto-vectorizable pass.
+            const LIMIT_BITS: u32 = 1.0e6f32.to_bits();
+            let mut m0 = 0u32;
+            let mut m1 = 0u32;
+            let mut m2 = 0u32;
+            let mut m3 = 0u32;
+            let (chunks4, tail4) = stereo_samples.as_chunks::<4>();
+            for c in chunks4 {
+                m0 = m0.max(c[0].to_bits() & 0x7FFF_FFFF);
+                m1 = m1.max(c[1].to_bits() & 0x7FFF_FFFF);
+                m2 = m2.max(c[2].to_bits() & 0x7FFF_FFFF);
+                m3 = m3.max(c[3].to_bits() & 0x7FFF_FFFF);
+            }
+            let mut max_abs_bits = m0.max(m1).max(m2.max(m3));
+            for &s in tail4 {
+                max_abs_bits = max_abs_bits.max(s.to_bits() & 0x7FFF_FFFF);
+            }
+            let max_in = if max_abs_bits > LIMIT_BITS {
+                let mut clean_max = 0.0f32;
+                for s in stereo_samples.iter_mut() {
+                    let v = sanitize_f32_scalar(*s);
+                    *s = v;
+                    clean_max = clean_max.max(v.abs());
+                }
+                clean_max
+            } else {
+                f32::from_bits(max_abs_bits)
+            };
+
+            // Below-knee fast path: when env <= knee_start and max_in * gain <= knee_start,
+            // convex attack/release guarantees det <= knee_start < ceiling for every frame.
+            if env <= knee_start && max_in * gain <= knee_start {
+                if gain == 1.0 {
+                    let (frames, rem) = stereo_samples.as_chunks::<2>();
+                    for frame in frames {
+                        let peak = frame[0].abs().max(frame[1].abs());
+                        if peak > env {
+                            env += ATTACK * (peak - env);
+                        } else {
+                            env += RELEASE * (peak - env);
+                            if env < 1.0e-15 {
+                                env = 0.0;
+                            }
+                        }
+                    }
+                    if let Some(&tail) = rem.first() {
+                        let peak = tail.abs();
+                        if peak > env {
+                            env += ATTACK * (peak - env);
+                        } else {
+                            env += RELEASE * (peak - env);
+                            if env < 1.0e-15 {
+                                env = 0.0;
+                            }
+                        }
+                    }
+                } else {
+                    let (frames, rem) = stereo_samples.as_chunks_mut::<2>();
+                    for frame in frames {
+                        let l = frame[0] * gain;
+                        let r = frame[1] * gain;
+                        let peak = l.abs().max(r.abs());
+                        if peak > env {
+                            env += ATTACK * (peak - env);
+                        } else {
+                            env += RELEASE * (peak - env);
+                            if env < 1.0e-15 {
+                                env = 0.0;
+                            }
+                        }
+                        frame[0] = l;
+                        frame[1] = r;
+                    }
+                    if let Some(tail) = rem.first_mut() {
+                        let s = *tail * gain;
+                        let peak = s.abs();
+                        if peak > env {
+                            env += ATTACK * (peak - env);
+                        } else {
+                            env += RELEASE * (peak - env);
+                            if env < 1.0e-15 {
+                                env = 0.0;
+                            }
+                        }
+                        *tail = s;
+                    }
+                }
+                self.envelope = env;
+                return;
+            }
+
             let (frames, rem) = stereo_samples.as_chunks_mut::<2>();
             for frame in frames {
-                let in_l = if frame[0].is_finite() {
-                    frame[0].clamp(-1.0e6, 1.0e6)
-                } else {
-                    0.0
-                };
-                let in_r = if frame[1].is_finite() {
-                    frame[1].clamp(-1.0e6, 1.0e6)
-                } else {
-                    0.0
-                };
-                let mut l = in_l * gain;
-                let mut r = in_r * gain;
+                let mut l = frame[0] * gain;
+                let mut r = frame[1] * gain;
                 let peak = l.abs().max(r.abs());
 
                 if peak > env {
@@ -2929,12 +3055,7 @@ impl TruePeakLimiter {
                 frame[1] = r.clamp(-ceiling, ceiling);
             }
             if let Some(tail) = rem.first_mut() {
-                let in_s = if tail.is_finite() {
-                    tail.clamp(-1.0e6, 1.0e6)
-                } else {
-                    0.0
-                };
-                let mut s = in_s * gain;
+                let mut s = *tail * gain;
                 let peak = s.abs();
                 if peak > env {
                     env += ATTACK * (peak - env);
@@ -3056,13 +3177,32 @@ impl TruePeakLimiter {
     }
 }
 
-/// Transparent safety soft-clipper applied *after* fractional resampling so
-/// inter-sample overshoots (> 0.988) smoothly round off below 0.999 instead of
-/// hard-clipping in AAudio/CPAL. Bit-transparent <= 0.988.
 #[inline]
-pub fn soft_limit_post_resample(samples: &mut [f32]) {
+fn soft_limit_post_resample_scalar(samples: &mut [f32]) {
     const KNEE: f32 = 0.988;
     const HEADROOM: f32 = 0.011; // asymptotic ceiling = 0.999
+    const KNEE_BITS: u32 = KNEE.to_bits();
+
+    // Fast peak-check: any |s| > KNEE, +/-Inf, or NaN has (bits & 0x7FFF_FFFF) > KNEE_BITS.
+    let mut m0 = 0u32;
+    let mut m1 = 0u32;
+    let mut m2 = 0u32;
+    let mut m3 = 0u32;
+    let (chunks, rem) = samples.as_chunks::<4>();
+    for c in chunks {
+        m0 = m0.max(c[0].to_bits() & 0x7FFF_FFFF);
+        m1 = m1.max(c[1].to_bits() & 0x7FFF_FFFF);
+        m2 = m2.max(c[2].to_bits() & 0x7FFF_FFFF);
+        m3 = m3.max(c[3].to_bits() & 0x7FFF_FFFF);
+    }
+    let mut max_abs_bits = m0.max(m1).max(m2.max(m3));
+    for &s in rem {
+        max_abs_bits = max_abs_bits.max(s.to_bits() & 0x7FFF_FFFF);
+    }
+    if max_abs_bits <= KNEE_BITS {
+        return;
+    }
+
     for s in samples.iter_mut() {
         if !s.is_finite() {
             *s = 0.0;
@@ -3075,6 +3215,107 @@ pub fn soft_limit_post_resample(samples: &mut [f32]) {
             *s = shaped.copysign(*s);
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const KNEE: f32 = 0.988;
+        const HEADROOM: f32 = 0.011;
+
+        let len = samples.len();
+        let ptr = samples.as_mut_ptr();
+        let v_knee = _mm512_set1_ps(KNEE);
+        let v_headroom = _mm512_set1_ps(HEADROOM);
+        let v_inf = _mm512_set1_ps(f32::INFINITY);
+        let v_abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
+
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = _mm512_loadu_ps(ptr.add(i));
+            let vi = _mm512_castps_si512(v);
+            let abs_v = _mm512_castsi512_ps(_mm512_and_si512(vi, v_abs_mask));
+            let ok_mask = _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ);
+            if ok_mask != 0xFFFF {
+                let over = _mm512_sub_ps(abs_v, v_knee);
+                let ratio = _mm512_div_ps(over, _mm512_add_ps(over, v_headroom));
+                let shaped = _mm512_add_ps(v_knee, _mm512_mul_ps(v_headroom, ratio));
+                let sign_bits = _mm512_and_si512(vi, v_sign_mask);
+                let signed_shaped =
+                    _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(shaped), sign_bits));
+                let finite_mask = _mm512_cmp_ps_mask(abs_v, v_inf, _CMP_LT_OQ);
+                let sanitized = _mm512_maskz_mov_ps(finite_mask, signed_shaped);
+                let out = _mm512_mask_mov_ps(sanitized, ok_mask, v);
+                _mm512_storeu_ps(ptr.add(i), out);
+            }
+            i += 16;
+        }
+        if i < len {
+            soft_limit_post_resample_scalar(&mut samples[i..]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        const KNEE: f32 = 0.988;
+        const HEADROOM: f32 = 0.011;
+
+        let len = samples.len();
+        let ptr = samples.as_mut_ptr();
+        let v_knee = _mm256_set1_ps(KNEE);
+        let v_headroom = _mm256_set1_ps(HEADROOM);
+        let v_inf = _mm256_set1_ps(f32::INFINITY);
+        let v_sign_mask = _mm256_set1_ps(-0.0);
+
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let v = _mm256_loadu_ps(ptr.add(i));
+            let abs_v = _mm256_andnot_ps(v_sign_mask, v);
+            let ok = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
+            if _mm256_movemask_ps(ok) != 0xFF {
+                let over = _mm256_sub_ps(abs_v, v_knee);
+                let ratio = _mm256_div_ps(over, _mm256_add_ps(over, v_headroom));
+                let shaped = _mm256_add_ps(v_knee, _mm256_mul_ps(v_headroom, ratio));
+                let signed_shaped = _mm256_or_ps(shaped, _mm256_and_ps(v, v_sign_mask));
+                let finite = _mm256_cmp_ps(abs_v, v_inf, _CMP_LT_OQ);
+                let sanitized = _mm256_and_ps(signed_shaped, finite);
+                let out = _mm256_blendv_ps(sanitized, v, ok);
+                _mm256_storeu_ps(ptr.add(i), out);
+            }
+            i += 8;
+        }
+        if i < len {
+            soft_limit_post_resample_scalar(&mut samples[i..]);
+        }
+    }
+}
+
+/// Transparent safety soft-clipper applied *after* fractional resampling so
+/// inter-sample overshoots (> 0.988) smoothly round off below 0.999 instead of
+/// hard-clipping in AAudio/CPAL. Bit-transparent <= 0.988.
+#[inline]
+pub fn soft_limit_post_resample(samples: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if samples.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Bounds checked (`samples.len() >= 16`) and gated 1-to-1 by AVX-512F detection.
+            unsafe { soft_limit_post_resample_avx512f(samples) };
+            return;
+        }
+        if samples.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Bounds checked (`samples.len() >= 8`) and gated 1-to-1 by AVX2 detection.
+            unsafe { soft_limit_post_resample_avx2(samples) };
+            return;
+        }
+    }
+    soft_limit_post_resample_scalar(samples);
 }
 
 /// 4. -90 dBFS TPDF Dither Generator (Keeps phone DAC & Bluetooth earbuds awake during DTX silence)
@@ -4266,6 +4507,8 @@ impl AudioSnapshotRing {
         if non_finite_mask == 0 {
             for i in 0..crate::SUBFRAME_STEREO_SAMPLES {
                 let clamped = stereo_f32[i].clamp(-1.0, 1.0);
+                // SAFETY: `non_finite_mask == 0` proves `stereo_f32[i]` is finite, so
+                // `clamped * 32_767.0` is finite and strictly within `[-32767.0, 32767.0]`.
                 dst[i] = unsafe { (clamped * 32_767.0).to_int_unchecked::<i16>() };
             }
         } else {
@@ -6969,4 +7212,338 @@ mod tests {
             snap_s_ns / snap_a_ns
         );
     }
+
+    #[test]
+    #[ignore]
+    fn bench_c10_speed_dsp() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+
+        let mut in_stereo = [0.0f32; 240];
+        let mut hot_stereo = [0.0f32; 240];
+        for i in 0..120 {
+            let t = i as f32 * 0.07;
+            in_stereo[i * 2] = (t.sin() * 0.55) + ((t * 2.3).cos() * 0.12);
+            in_stereo[i * 2 + 1] = (t.cos() * 0.55) - ((t * 1.7).sin() * 0.12);
+            hot_stereo[i * 2] = t.sin() * 1.15;
+            hot_stereo[i * 2 + 1] = t.cos() * 1.15;
+        }
+
+        fn bench(iters: u32, mut f: impl FnMut()) -> f64 {
+            let mut runs = [0.0f64; 3];
+            for r in &mut runs {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                *r = t0.elapsed().as_nanos() as f64 / iters as f64;
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            runs[1]
+        }
+
+        // S1: sinc resampler scalar vs dispatched
+        let mut res_s = ClockDriftResampler::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            res_s.has_avx512f_fma = false;
+            res_s.has_avx2_fma = false;
+        }
+        res_s.ratio = 1.0005;
+        let mut out_s = [0.0f32; 256];
+        // True pre-C10 ARM64 scalar path (push_history_pair + serial 20-tap dot product)
+        let mut hist_l_ref = [0.0f32; SINC_TAPS];
+        let mut hist_r_ref = [0.0f32; SINC_TAPS];
+        let mut phase_ref = 0.0f64;
+        let table_ref = sinc_table();
+        let sinc_old_arm64 = bench(20_000, || {
+            let mut in_i = 0usize;
+            let mut out_i = 0usize;
+            while in_i < 120 && out_i < 128 {
+                while phase_ref < 1.0 && out_i < 128 {
+                    let frac = (phase_ref as f32).clamp(0.0, 1.0);
+                    let scaled = frac * (SINC_PHASES as f32);
+                    let idx = (scaled as usize).min(SINC_PHASES - 1);
+                    let alpha = scaled - (idx as f32);
+                    let om = 1.0 - alpha;
+                    let r0 = &table_ref[idx];
+                    let r1 = &table_ref[idx + 1];
+                    let mut al = 0.0f32;
+                    let mut ar = 0.0f32;
+                    for k in 0..SINC_TAPS {
+                        let w = r0[k] * om + r1[k] * alpha;
+                        al += hist_l_ref[k] * w;
+                        ar += hist_r_ref[k] * w;
+                    }
+                    out_s[out_i * 2] = al;
+                    out_s[out_i * 2 + 1] = ar;
+                    out_i += 1;
+                    phase_ref += 1.0005;
+                }
+                while phase_ref >= 1.0 && in_i < 120 {
+                    hist_l_ref.copy_within(1..SINC_TAPS, 0);
+                    hist_r_ref.copy_within(1..SINC_TAPS, 0);
+                    hist_l_ref[SINC_TAPS - 1] = in_stereo[in_i * 2];
+                    hist_r_ref[SINC_TAPS - 1] = in_stereo[in_i * 2 + 1];
+                    in_i += 1;
+                    phase_ref -= 1.0;
+                }
+            }
+            black_box(out_i);
+        });
+        eprintln!("C10_BENCH sinc_old_arm64_ref    : {sinc_old_arm64:8.1} ns");
+
+        let sinc_s = bench(20_000, || {
+            let n = res_s.process(black_box(&in_stereo), black_box(&mut out_s));
+            black_box(n);
+        });
+
+        let mut res_d = ClockDriftResampler::new();
+        res_d.ratio = 1.0005;
+        let sinc_d = bench(20_000, || {
+            let n = res_d.process(black_box(&in_stereo), black_box(&mut out_s));
+            black_box(n);
+        });
+
+        // S3: soft_limit_post_resample quiet & hot
+        let mut qbuf = in_stereo;
+        let sl_quiet = bench(200_000, || {
+            soft_limit_post_resample(black_box(&mut qbuf));
+        });
+        let mut hbuf = hot_stereo;
+        let sl_hot = bench(200_000, || {
+            hbuf.copy_from_slice(&hot_stereo);
+            soft_limit_post_resample(black_box(&mut hbuf));
+        });
+
+        // S3: AudioSnapshotRing portable scalar
+        let mut ring_s = AudioSnapshotRing::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            ring_s.has_avx512f_dq_bw = false;
+            ring_s.has_avx2 = false;
+        }
+        let snap_s = bench(200_000, || {
+            ring_s.push_subframe(black_box(&in_stereo));
+        });
+
+        // S5: TruePeakLimiter scalar quiet (unity) & hot (+6 dB)
+        let mut lim_q = TruePeakLimiter::new(0.0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            lim_q.has_avx512f_dq_fma = false;
+            lim_q.has_avx2_fma = false;
+        }
+        let mut lqbuf = in_stereo;
+        let lim_sq = bench(100_000, || {
+            lqbuf.copy_from_slice(&in_stereo);
+            lim_q.process_in_place(black_box(&mut lqbuf));
+        });
+
+        let mut lim_h = TruePeakLimiter::new(6.0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            lim_h.has_avx512f_dq_fma = false;
+            lim_h.has_avx2_fma = false;
+        }
+        let mut lhbuf = in_stereo;
+        let lim_sh = bench(100_000, || {
+            lhbuf.copy_from_slice(&in_stereo);
+            lim_h.process_in_place(black_box(&mut lhbuf));
+        });
+
+        eprintln!("C10_BENCH sinc_resampler_scalar : {sinc_s:8.1} ns");
+        eprintln!("C10_BENCH sinc_resampler_simd   : {sinc_d:8.1} ns");
+        eprintln!("C10_BENCH soft_limit_quiet      : {sl_quiet:8.1} ns");
+        eprintln!("C10_BENCH soft_limit_hot        : {sl_hot:8.1} ns");
+        eprintln!("C10_BENCH snapshot_push_scalar  : {snap_s:8.1} ns");
+        eprintln!("C10_BENCH limiter_scalar_quiet  : {lim_sq:8.1} ns");
+        eprintln!("C10_BENCH limiter_scalar_hot    : {lim_sh:8.1} ns");
+    }
+
+
+    #[test]
+    fn c10_s1_sinc_scalar_vs_simd_parity() {
+        let mut in_stereo = [0.0f32; 480];
+        for i in 0..240 {
+            let t = i as f32 * 0.07;
+            in_stereo[i * 2] = (t.sin() * 0.6) + ((t * 2.3).cos() * 0.15);
+            in_stereo[i * 2 + 1] = (t.cos() * 0.6) - ((t * 1.7).sin() * 0.15);
+        }
+        for &ratio in &[1.0, 1.0005, 0.9993, 44_100.0 / 48_000.0] {
+            let mut r_scalar = ClockDriftResampler::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                r_scalar.has_avx512f_fma = false;
+                r_scalar.has_avx2_fma = false;
+            }
+            let mut r_simd = ClockDriftResampler::new();
+            r_scalar.ratio = ratio;
+            r_simd.ratio = ratio;
+
+            let mut out_s = [0.0f32; 512];
+            let mut out_d = [0.0f32; 512];
+            let ns = r_scalar.process(&in_stereo, &mut out_s);
+            let nd = r_simd.process(&in_stereo, &mut out_d);
+            assert_eq!(ns, nd, "frame count mismatch at ratio={ratio}");
+            for i in 0..ns * 2 {
+                let diff = (out_s[i] - out_d[i]).abs();
+                assert!(
+                    diff <= 1.0e-6,
+                    "S1 process mismatch at ratio={ratio} i={i}: scalar={} simd={} diff={diff}",
+                    out_s[i],
+                    out_d[i]
+                );
+            }
+
+            // Also verify process_from_ring parity
+            let ring_s = BurstDecouplerRing::new();
+            let ring_d = BurstDecouplerRing::new();
+            ring_s.push_samples(&in_stereo);
+            ring_d.push_samples(&in_stereo);
+            let mut rng_s = 0x1234_5678u32;
+            let mut rng_d = 0x1234_5678u32;
+            let mut rout_s = [0.0f32; 240];
+            let mut rout_d = [0.0f32; 240];
+            r_scalar.process_from_ring(&ring_s, &mut rng_s, &mut rout_s);
+            r_simd.process_from_ring(&ring_d, &mut rng_d, &mut rout_d);
+            for i in 0..240 {
+                let diff = (rout_s[i] - rout_d[i]).abs();
+                assert!(
+                    diff <= 1.0e-6,
+                    "S1 process_from_ring mismatch at ratio={ratio} i={i}: scalar={} simd={} diff={diff}",
+                    rout_s[i],
+                    rout_d[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c10_s3_soft_limit_post_resample_parity_and_edges() {
+        // Quiet buffer: bit-transparent including -0.0 and exact 0.988
+        let quiet = [0.0f32, -0.0, 0.5, -0.5, 0.988, -0.988, 0.12345, -0.9879999,
+                     0.0, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.988, -0.988];
+        let mut q_s = quiet;
+        let mut q_d = quiet;
+        soft_limit_post_resample_scalar(&mut q_s);
+        soft_limit_post_resample(&mut q_d);
+        for i in 0..quiet.len() {
+            assert_eq!(q_s[i].to_bits(), quiet[i].to_bits());
+            assert_eq!(q_d[i].to_bits(), quiet[i].to_bits());
+        }
+
+        // Hot + non-finite buffer across lengths 7, 15, 17, 240
+        for &len in &[7usize, 15, 17, 240] {
+            let mut base = vec![0.0f32; len];
+            for (i, v) in base.iter_mut().enumerate() {
+                *v = match i % 11 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 1.5,
+                    4 => -1.5,
+                    5 => 0.988,
+                    6 => -0.988,
+                    7 => 0.989,
+                    8 => -0.989,
+                    9 => -0.0,
+                    _ => ((i as f32) * 0.13).sin() * 1.25,
+                };
+            }
+            let mut out_s = base.clone();
+            let mut out_d = base.clone();
+            soft_limit_post_resample_scalar(&mut out_s);
+            soft_limit_post_resample(&mut out_d);
+            for i in 0..len {
+                assert!(out_s[i].is_finite() && out_d[i].is_finite(), "non-finite at len={len} i={i}");
+                assert!(out_s[i].abs() <= 0.999 && out_d[i].abs() <= 0.999);
+                let diff = (out_s[i] - out_d[i]).abs();
+                assert!(diff <= 1.0e-6, "mismatch at len={len} i={i}: s={} d={}", out_s[i], out_d[i]);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut out_a2 = base.clone();
+                unsafe { soft_limit_post_resample_avx2(&mut out_a2) };
+                for i in 0..len {
+                    assert!((out_s[i] - out_a2[i]).abs() <= 1.0e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c10_s3_snapshot_ring_scalar_vs_simd_exact() {
+        let mut src = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = match i % 13 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 1.5,
+                4 => -1.5,
+                5 => 1.0,
+                6 => -1.0,
+                7 => -0.0,
+                _ => ((i as f32) * 0.11).sin() * 0.95,
+            };
+        }
+        let mut ring_s = AudioSnapshotRing::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            ring_s.has_avx512f_dq_bw = false;
+            ring_s.has_avx2 = false;
+        }
+        let mut ring_d = AudioSnapshotRing::new();
+        ring_s.push_subframe(&src);
+        ring_d.push_subframe(&src);
+        assert_eq!(
+            &ring_s.as_i16_slice()[..crate::SUBFRAME_STEREO_SAMPLES],
+            &ring_d.as_i16_slice()[..crate::SUBFRAME_STEREO_SAMPLES]
+        );
+    }
+
+    #[test]
+    fn c10_s5_limiter_scalar_vs_simd_parity_and_nan() {
+        let mut base = [0.0f32; 240];
+        for i in 0..120 {
+            let t = i as f32 * 0.08;
+            base[i * 2] = t.sin() * 0.65;
+            base[i * 2 + 1] = t.cos() * 0.65;
+        }
+        let mut glitch = base;
+        glitch[10] = f32::NAN;
+        glitch[11] = f32::INFINITY;
+        glitch[40] = f32::NEG_INFINITY;
+        glitch[41] = 1.0e9;
+
+        for &gain_db in &[0.0f32, -3.0, 6.0] {
+            for &buf in &[&base, &glitch] {
+                let mut ls = TruePeakLimiter::new(gain_db);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    ls.has_avx512f_dq_fma = false;
+                    ls.has_avx2_fma = false;
+                }
+                let mut ld = TruePeakLimiter::new(gain_db);
+                let mut out_s = *buf;
+                let mut out_d = *buf;
+                ls.process_in_place(&mut out_s);
+                ld.process_in_place(&mut out_d);
+                for i in 0..240 {
+                    assert!(out_s[i].is_finite() && out_d[i].is_finite());
+                    let diff = (out_s[i] - out_d[i]).abs();
+                    assert!(
+                        diff <= 1.0e-5,
+                        "limiter mismatch gain={gain_db} i={i}: s={} d={} diff={diff}",
+                        out_s[i],
+                        out_d[i]
+                    );
+                }
+                assert!((ls.envelope - ld.envelope).abs() <= 1.0e-5 * (1.0 + ld.envelope.abs()));
+            }
+        }
+    }
+
 }

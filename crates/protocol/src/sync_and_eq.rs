@@ -746,8 +746,34 @@ impl StereoBiquad {
         }
     }
     #[inline]
+    fn sanitize_slice_hoisted_scalar(stereo: &mut [f32]) {
+        const LIMIT_BITS: u32 = 1.0e6f32.to_bits();
+        let mut m0 = 0u32;
+        let mut m1 = 0u32;
+        let mut m2 = 0u32;
+        let mut m3 = 0u32;
+        let (chunks, rem) = stereo.as_chunks::<4>();
+        for c in chunks {
+            m0 = m0.max(c[0].to_bits() & 0x7FFF_FFFF);
+            m1 = m1.max(c[1].to_bits() & 0x7FFF_FFFF);
+            m2 = m2.max(c[2].to_bits() & 0x7FFF_FFFF);
+            m3 = m3.max(c[3].to_bits() & 0x7FFF_FFFF);
+        }
+        let mut max_abs_bits = m0.max(m1).max(m2.max(m3));
+        for &s in rem {
+            max_abs_bits = max_abs_bits.max(s.to_bits() & 0x7FFF_FFFF);
+        }
+        if max_abs_bits > LIMIT_BITS {
+            for s in stereo.iter_mut() {
+                *s = sanitize_audio_sample(*s);
+            }
+        }
+    }
+
+    #[inline]
     fn process_steady_scalar(&mut self, stereo: &mut [f32]) {
         const ANTI_DENORMAL: f32 = 1.0e-25;
+        Self::sanitize_slice_hoisted_scalar(stereo);
         let b0 = self.b0;
         let b1 = self.b1;
         let b2 = self.b2;
@@ -758,16 +784,15 @@ impl StereoBiquad {
         let mut z1_r = self.z1_r;
         let mut z2_r = self.z2_r;
         for frame in stereo.as_chunks_mut::<2>().0 {
-            let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
+            let in_l = frame[0] + ANTI_DENORMAL;
+            let in_r = frame[1] + ANTI_DENORMAL;
             let out_l = b0 * in_l + z1_l;
-            z1_l = b1 * in_l - a1 * out_l + z2_l;
-            z2_l = b2 * in_l - a2 * out_l;
-            frame[0] = out_l;
-
-            let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
             let out_r = b0 * in_r + z1_r;
+            z1_l = b1 * in_l - a1 * out_l + z2_l;
             z1_r = b1 * in_r - a1 * out_r + z2_r;
+            z2_l = b2 * in_l - a2 * out_l;
             z2_r = b2 * in_r - a2 * out_r;
+            frame[0] = out_l;
             frame[1] = out_r;
         }
         self.z1_l = z1_l;
@@ -904,6 +929,7 @@ impl StudioEqualizer {
     #[inline]
     fn process_3band_scalar(&mut self, stereo: &mut [f32]) {
         const ANTI_DENORMAL: f32 = 1.0e-25;
+        StereoBiquad::sanitize_slice_hoisted_scalar(stereo);
         let (bb0, bb1, bb2, ba1, ba2) = (
             self.bass.b0,
             self.bass.b1,
@@ -944,28 +970,31 @@ impl StudioEqualizer {
             self.treble.z2_r,
         );
         for frame in stereo.as_chunks_mut::<2>().0 {
-            let in_l = sanitize_audio_sample(frame[0]) + ANTI_DENORMAL;
-            let b_l = bb0 * in_l + bz1_l;
-            bz1_l = bb1 * in_l - ba1 * b_l + bz2_l;
-            bz2_l = bb2 * in_l - ba2 * b_l;
-            let p_l = pb0 * b_l + pz1_l;
-            pz1_l = pb1 * b_l - pa1 * p_l + pz2_l;
-            pz2_l = pb2 * b_l - pa2 * p_l;
-            let t_l = tb0 * p_l + tz1_l;
-            tz1_l = tb1 * p_l - ta1 * t_l + tz2_l;
-            tz2_l = tb2 * p_l - ta2 * t_l;
-            frame[0] = t_l;
+            let in_l = frame[0] + ANTI_DENORMAL;
+            let in_r = frame[1] + ANTI_DENORMAL;
 
-            let in_r = sanitize_audio_sample(frame[1]) + ANTI_DENORMAL;
+            let b_l = bb0 * in_l + bz1_l;
             let b_r = bb0 * in_r + bz1_r;
+            bz1_l = bb1 * in_l - ba1 * b_l + bz2_l;
             bz1_r = bb1 * in_r - ba1 * b_r + bz2_r;
+            bz2_l = bb2 * in_l - ba2 * b_l;
             bz2_r = bb2 * in_r - ba2 * b_r;
+
+            let p_l = pb0 * b_l + pz1_l;
             let p_r = pb0 * b_r + pz1_r;
+            pz1_l = pb1 * b_l - pa1 * p_l + pz2_l;
             pz1_r = pb1 * b_r - pa1 * p_r + pz2_r;
+            pz2_l = pb2 * b_l - pa2 * p_l;
             pz2_r = pb2 * b_r - pa2 * p_r;
+
+            let t_l = tb0 * p_l + tz1_l;
             let t_r = tb0 * p_r + tz1_r;
+            tz1_l = tb1 * p_l - ta1 * t_l + tz2_l;
             tz1_r = tb1 * p_r - ta1 * t_r + tz2_r;
+            tz2_l = tb2 * p_l - ta2 * t_l;
             tz2_r = tb2 * p_r - ta2 * t_r;
+
+            frame[0] = t_l;
             frame[1] = t_r;
         }
         self.bass.z1_l = bz1_l;
@@ -1539,18 +1568,41 @@ impl NoiseShapedQuantizer {
         src_f32: &[f32; 240],
         dst_i16: &mut [i16; 240],
     ) -> i16 {
+        const INV_65535: f32 = 1.0 / 65535.0;
+        const ONE_BITS: u32 = 1.0f32.to_bits();
+
+        // Hoisted NaN/Inf/clamp scan: 4-way unrolled integer bit-max catches
+        // NaN, +/-Inf, and |s| > 1.0 in one auto-vectorizable pass.
+        let mut m0 = 0u32;
+        let mut m1 = 0u32;
+        let mut m2 = 0u32;
+        let mut m3 = 0u32;
+        for c in src_f32.as_chunks::<4>().0 {
+            m0 = m0.max(c[0].to_bits() & 0x7FFF_FFFF);
+            m1 = m1.max(c[1].to_bits() & 0x7FFF_FFFF);
+            m2 = m2.max(c[2].to_bits() & 0x7FFF_FFFF);
+            m3 = m3.max(c[3].to_bits() & 0x7FFF_FFFF);
+        }
+        let max_abs_bits = m0.max(m1).max(m2.max(m3));
+        let mut clean_buf = [0.0f32; 240];
+        let clean: &[f32; 240] = if max_abs_bits <= ONE_BITS {
+            src_f32
+        } else {
+            for (d, &s) in clean_buf.iter_mut().zip(src_f32.iter()) {
+                *d = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            }
+            &clean_buf
+        };
+
         let mut err_l = self.err_l;
         let mut err_r = self.err_r;
         let mut prev_diff_abs = self.prev_diff_abs;
         let mut rng = self.rng;
         let mut max_abs: i16 = 0;
-        const INV_65535: f32 = 1.0 / 65535.0;
 
         for i in 0..120 {
-            let s0 = src_f32[i * 2];
-            let s1 = src_f32[i * 2 + 1];
-            let in_l = if s0.is_finite() { s0.clamp(-1.0, 1.0) } else { 0.0 };
-            let in_r = if s1.is_finite() { s1.clamp(-1.0, 1.0) } else { 0.0 };
+            let in_l = clean[i * 2];
+            let in_r = clean[i * 2 + 1];
 
             if in_l.abs() < 1.0e-7 && in_r.abs() < 1.0e-7 {
                 err_l = 0.0;
@@ -1577,16 +1629,19 @@ impl NoiseShapedQuantizer {
                 r1 - r2
             };
 
-            let shaped_l = in_l * 32766.0 - 0.85 * err_l;
-            let q_l = (shaped_l + dither_l).round().clamp(-32767.0, 32767.0);
-            err_l = q_l - shaped_l;
+            // Dual-channel L+R ILP + shortened error recurrence matching AVX2 path:
+            // `base` is independent of `err`, and `round_ties_even` lowers to single-cycle hardware rounding.
+            let base_l = in_l * 32766.0 + dither_l;
+            let base_r = in_r * 32766.0 + dither_r;
+            let sum_l = base_l - 0.85 * err_l;
+            let sum_r = base_r - 0.85 * err_r;
+            let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
+            let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
+            err_l = (q_l - sum_l) + dither_l;
+            err_r = (q_r - sum_r) + dither_r;
+
             let out_l = q_l as i16;
-
-            let shaped_r = in_r * 32766.0 - 0.85 * err_r;
-            let q_r = (shaped_r + dither_r).round().clamp(-32767.0, 32767.0);
-            err_r = q_r - shaped_r;
             let out_r = q_r as i16;
-
             dst_i16[i * 2] = out_l;
             dst_i16[i * 2 + 1] = out_r;
             max_abs = max_abs
@@ -4057,4 +4112,122 @@ mod tests {
         }
         assert!((peak_simd as i32 - peak_scalar as i32).abs() <= 1);
     }
+
+    #[test]
+    #[ignore]
+    fn bench_c10_speed_eq() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+
+        let mut src = [0.0f32; 240];
+        for i in 0..120 {
+            let t = i as f32 * 0.08;
+            src[i * 2] = (t.sin() * 0.5) + ((t * 2.1).cos() * 0.1);
+            src[i * 2 + 1] = (t.cos() * 0.5) - ((t * 1.5).sin() * 0.1);
+        }
+
+        fn bench(iters: u32, mut f: impl FnMut()) -> f64 {
+            let mut runs = [0.0f64; 3];
+            for r in &mut runs {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                *r = t0.elapsed().as_nanos() as f64 / iters as f64;
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            runs[1]
+        }
+
+        let mut eq = StudioEqualizer::new();
+        eq.update_if_changed(35, -20, 40);
+        let mut warmup = src;
+        for _ in 0..50 {
+            eq.process(&mut warmup);
+        }
+
+        let mut buf = src;
+        let eq_s = bench(100_000, || {
+            buf.copy_from_slice(&src);
+            eq.process_3band_scalar(black_box(&mut buf));
+        });
+        let eq_d = bench(100_000, || {
+            buf.copy_from_slice(&src);
+            eq.process(black_box(&mut buf));
+        });
+
+        let mut q = NoiseShapedQuantizer::new();
+        let mut dst = [0i16; 240];
+        let nsq_s = bench(100_000, || {
+            let p = q.quantize_stereo_subframe_scalar(black_box(&src), black_box(&mut dst));
+            black_box(p);
+        });
+        let nsq_d = bench(100_000, || {
+            let p = q.quantize_stereo_subframe(black_box(&src), black_box(&mut dst));
+            black_box(p);
+        });
+
+        eprintln!("C10_BENCH eq_3band_scalar       : {eq_s:8.1} ns");
+        eprintln!("C10_BENCH eq_3band_simd         : {eq_d:8.1} ns");
+        eprintln!("C10_BENCH nsq_scalar            : {nsq_s:8.1} ns");
+        eprintln!("C10_BENCH nsq_simd              : {nsq_d:8.1} ns");
+    }
+
+
+    #[test]
+    fn c10_s5_eq_and_nsq_scalar_vs_simd_parity_and_nan() {
+        let mut base = [0.0f32; 240];
+        for i in 0..120 {
+            let t = i as f32 * 0.08;
+            base[i * 2] = (t.sin() * 0.5) + ((t * 2.1).cos() * 0.1);
+            base[i * 2 + 1] = (t.cos() * 0.5) - ((t * 1.5).sin() * 0.1);
+        }
+        let mut glitch = base;
+        glitch[6] = f32::NAN;
+        glitch[7] = f32::INFINITY;
+        glitch[20] = f32::NEG_INFINITY;
+        glitch[21] = 1.0e9;
+
+        // 3-band EQ parity on normal + NaN/Inf glitch
+        for (is_glitch, buf) in [(false, &base), (true, &glitch)] {
+            let mut eq_s = StudioEqualizer::new();
+            let mut eq_d = StudioEqualizer::new();
+            eq_s.update_if_changed(35, -20, 40);
+            eq_d.update_if_changed(35, -20, 40);
+            for _ in 0..40 {
+                let mut warm_s = base;
+                let mut warm_d = base;
+                eq_s.process(&mut warm_s);
+                eq_d.process(&mut warm_d);
+            }
+            let mut out_s = *buf;
+            let mut out_d = *buf;
+            eq_s.process_3band_scalar(&mut out_s);
+            eq_d.process(&mut out_d);
+            let tol = if is_glitch { 5.0 } else { 2.0e-5 };
+            for i in 0..240 {
+                assert!(out_s[i].is_finite() && out_d[i].is_finite());
+                assert!((out_s[i] - out_d[i]).abs() <= tol, "EQ mismatch (glitch={is_glitch}) at i={i}: s={} d={}", out_s[i], out_d[i]);
+            }
+        }
+
+        // NoiseShapedQuantizer parity on normal + NaN/Inf/clamp glitch + silence
+        let mut nsq_in = glitch;
+        for i in 40..50 {
+            nsq_in[i * 2] = 0.0;
+            nsq_in[i * 2 + 1] = 0.0;
+        }
+        nsq_in[100] = 1.5;
+        nsq_in[101] = -1.5;
+        let mut q_s = NoiseShapedQuantizer::new();
+        let mut q_d = NoiseShapedQuantizer::new();
+        let mut dst_s = [0i16; 240];
+        let mut dst_d = [0i16; 240];
+        let ps = q_s.quantize_stereo_subframe_scalar(&nsq_in, &mut dst_s);
+        let pd = q_d.quantize_stereo_subframe(&nsq_in, &mut dst_d);
+        assert_eq!(ps, pd, "NSQ peak mismatch");
+        assert_eq!(dst_s, dst_d, "NSQ scalar vs SIMD should be bit-exact with round_ties_even");
+    }
+
 }
