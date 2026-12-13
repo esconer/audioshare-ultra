@@ -3811,20 +3811,23 @@ unsafe fn vu_peak_lr_packed_avx2(samples: &[f32]) -> u16 {
         let mut a2 = _mm256_setzero_ps();
         let mut a3 = _mm256_setzero_ps();
         let mut i = 0usize;
+        // Keep the running accumulator as `src2` of x86 `VMAXPS`: on NaN inputs,
+        // `VMAXPS(src1, src2)` returns `src2`, so `a0..a3` (initialized to 0.0)
+        // can never become NaN and finite peaks are never clobbered.
         while i + 32 <= len {
-            a0 = _mm256_max_ps(a0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))));
-            a1 = _mm256_max_ps(a1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 8))));
-            a2 = _mm256_max_ps(a2, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 16))));
-            a3 = _mm256_max_ps(a3, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 24))));
+            a0 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))), a0);
+            a1 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 8))), a1);
+            a2 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 16))), a2);
+            a3 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 24))), a3);
             i += 32;
         }
         if i + 16 <= len {
-            a0 = _mm256_max_ps(a0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))));
-            a1 = _mm256_max_ps(a1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 8))));
+            a0 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))), a0);
+            a1 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i + 8))), a1);
             i += 16;
         }
         if i + 8 <= len {
-            a0 = _mm256_max_ps(a0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))));
+            a0 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, _mm256_loadu_ps(ptr.add(i))), a0);
             i += 8;
         }
         let m8 = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
@@ -6717,6 +6720,31 @@ mod tests {
                     "vu_peak_lr_packed_avx2 mismatch len={len} mode={mode}"
                 );
             }
+        }
+
+        // 1b. NaN-only (no ±Inf) peak-preservation regression:
+        // x86 VMAXPS returns src2 on NaN; accumulator must be src2 so `0.90 -> NaN -> 0.20`
+        // on the same lane preserves 90% instead of silently clobbering to 20%.
+        {
+            let mut buf = vec![0.0f32; 96];
+            buf[0] = 0.90;
+            buf[32] = f32::NAN;
+            buf[64] = 0.20;
+            buf[1] = 0.80;
+            buf[33] = f32::NAN;
+            buf[65] = 0.15;
+            let got = unsafe { vu_peak_lr_packed_avx2(&buf) };
+            assert_eq!(unpack_vu_lr(got), (90, 80), "NaN-only sequence clobbered peak in 32-wide loop");
+
+            // Also cover the +16 and +8 remainder branches with NaN after a peak.
+            let mut buf_rem = vec![0.0f32; 56]; // 32 + 16 + 8
+            buf_rem[0] = 0.85;
+            buf_rem[32] = f32::NAN; // +16 branch
+            buf_rem[48] = 0.10;     // +8 branch
+            buf_rem[1] = 0.75;
+            buf_rem[49] = f32::NAN; // +8 branch
+            let got_rem = unsafe { vu_peak_lr_packed_avx2(&buf_rem) };
+            assert_eq!(unpack_vu_lr(got_rem), (85, 75), "NaN-only sequence clobbered peak in +16/+8 tail");
         }
 
         // 2. AudioSnapshotRing::push_subframe AVX2 vs scalar with NaN, ±Inf, +20 dBFS rails
