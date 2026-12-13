@@ -458,7 +458,564 @@ pub fn encode_vbr_subframe(
 /// `block_layout == false` emits the legacy per-sample alternation without the
 /// `0x80` flag.  Only tests use that path today; it exists to prove old
 /// payloads still decode unchanged through the public decoder.
+/// Write `2 * PAIRS` 60-bit words (`words[i] < (1 << 60)`) packed LSB-first into `dst` (`15 * PAIRS` bytes).
+#[inline(always)]
+fn vbr_write_60bit_pairs<const PAIRS: usize>(dst: &mut [u8], words: &[u64]) {
+    for p in 0..PAIRS {
+        let a = words[p * 2];
+        let b = words[p * 2 + 1];
+        let lo = a | (b << 60);
+        let hi = b >> 4;
+        let base = p * 15;
+        dst[base..base + 8].copy_from_slice(&lo.to_le_bytes());
+        let hi_bytes = hi.to_le_bytes();
+        dst[base + 8..base + 15].copy_from_slice(&hi_bytes[..7]);
+    }
+}
+
+/// Read `2 * PAIRS` 60-bit words packed LSB-first from `src` (`src.len() >= 15 * PAIRS`).
+#[inline(always)]
+fn vbr_read_60bit_pairs<const PAIRS: usize>(src: &[u8]) -> [u64; 12] {
+    let mut words = [0u64; 12];
+    const MASK60: u64 = (1u64 << 60) - 1;
+    for p in 0..PAIRS {
+        let base = p * 15;
+        let lo = u64::from_le_bytes([
+            src[base],
+            src[base + 1],
+            src[base + 2],
+            src[base + 3],
+            src[base + 4],
+            src[base + 5],
+            src[base + 6],
+            src[base + 7],
+        ]);
+        let hi = u64::from_le_bytes([
+            src[base + 7],
+            src[base + 8],
+            src[base + 9],
+            src[base + 10],
+            src[base + 11],
+            src[base + 12],
+            src[base + 13],
+            src[base + 14],
+        ]);
+        words[p * 2] = lo & MASK60;
+        words[p * 2 + 1] = hi >> 4;
+    }
+    words
+}
+
+/// Fast rail-guarded `i16` clamp (predicted not-taken on non-clipping audio).
+#[inline(always)]
+fn clamp_i16_fast(v: i32) -> i32 {
+    if ((v + 32_768) as u32) <= 65_535 {
+        v
+    } else {
+        v.clamp(-32_768, 32_767)
+    }
+}
+
+/// Fast bit-exact 1-bit BFP VBR encode step (`min_step == VBR_MIN_STEP`).
+#[inline(always)]
+fn vbr_enc_step_w1(s: i32, prev1: &mut i32, step: &mut i32, prev_bit: &mut u8) -> u64 {
+    let st = *step;
+    let residual = s - *prev1;
+    let pos = residual >= 0;
+    let b = u8::from(pos);
+    let dequant = if pos { st >> 1 } else { (-st) >> 1 };
+    *prev1 = clamp_i16_fast(*prev1 + dequant);
+    let next_step = if b == *prev_bit {
+        ((st * 5) >> 2).min(8192)
+    } else {
+        ((st * 3) >> 2).max(VBR_MIN_STEP)
+    };
+    *prev_bit = b;
+    *step = next_step;
+    b as u64
+}
+
+/// Fast bit-exact 2-bit BFP VBR encode step (`min_step == VBR_MIN_STEP`, `prev_bit` not needed after W=2).
+#[inline(always)]
+fn vbr_enc_step_w2(s: i32, prev1: &mut i32, step: &mut i32) -> u64 {
+    let st = *step;
+    let residual = s - *prev1;
+    let pos = residual >= 0;
+    let big = ((residual + st) as u32) >= ((st << 1) as u32);
+    let code = (u64::from(pos) << 1) | u64::from(pos == big);
+    let dq_mag = if big { st * 3 } else { st };
+    let dequant = if pos { dq_mag >> 1 } else { (-dq_mag) >> 1 };
+    *prev1 = clamp_i16_fast(*prev1 + dequant);
+    *step = if big {
+        ((st * 5) >> 2).min(8192)
+    } else {
+        ((st * 13) >> 4).max(VBR_MIN_STEP)
+    };
+    code
+}
+
+/// Fast bit-exact 3-bit BFP VBR encode step (`min_step == VBR_MIN_STEP`).
+/// Multiply-free dequant: `((2*mag + 1) * st) >> 1 == (st >> 1) + mag * st` (and `((-st) >> 1) - mag * st` for negative).
+#[inline(always)]
+fn vbr_enc_step_w3(s: i32, prev1: &mut i32, step: &mut i32) -> u64 {
+    let st = *step;
+    let s2 = st << 1;
+    let s3 = s2 + st;
+    let p1 = *prev1;
+    let residual = s - p1;
+    let pos = residual >= 0;
+    let r_adj = if pos { residual } else { !residual };
+    let g1 = r_adj >= st;
+    let g2 = r_adj >= s2;
+    let g3 = r_adj >= s3;
+    let mag = u32::from(g1) + u32::from(g2) + u32::from(g3);
+    let code = if pos { 4 + mag } else { 3 - mag } as u64;
+    let step_add = if g2 {
+        if g3 { s3 } else { s2 }
+    } else if g1 {
+        st
+    } else {
+        0
+    };
+    let base = if pos { p1 + (st >> 1) } else { p1 + ((-st) >> 1) };
+    *prev1 = clamp_i16_fast(if pos { base + step_add } else { base - step_add });
+    *step = if g2 {
+        ((st * 5) >> 2).min(8192)
+    } else if !g1 {
+        ((st * 13) >> 4).max(VBR_MIN_STEP)
+    } else {
+        st
+    };
+    code
+}
+
+/// Dual-channel interleaved 96 kbps 1-bit CVSD encoder (2x ILP, direct 60-bit word packing).
+#[inline(never)]
+fn encode_vbr_cvsd_fast(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    out[0] = TAG_VBR_BFP;
+    out[1] = 0;
+    let seed_l = pcm_stereo[0];
+    let seed_r = pcm_stereo[1];
+    out[2..4].copy_from_slice(&seed_l.to_le_bytes());
+    out[4..6].copy_from_slice(&seed_r.to_le_bytes());
+
+    let mut prev1_l = seed_l as i32;
+    let mut prev2_l = prev1_l;
+    let mut prev1_r = seed_r as i32;
+    let mut prev2_r = prev1_r;
+
+    // Sample 0: bit0 = u8::from(seed >= prev1) = 1.
+    // CvsdState::new() starts at step=64, history=0b101 -> after bit0=1: history=0b011, step=56.
+    let mut step_l = 56i32;
+    let mut hist_l = 0b011u8;
+    let mut step_r = 56i32;
+    let mut hist_r = 0b011u8;
+
+    let mut acc_l0 = 1u64 << 63;
+    let mut acc_r0 = 1u64 << 63;
+
+    let p = pcm_stereo.as_ptr();
+    for i in 1..60 {
+        // SAFETY: `i < 60`, `pcm_stereo` has 240 elements.
+        let (sl, sr) = unsafe { (*p.add(i * 2) as i32, *p.add(i * 2 + 1) as i32) };
+
+        let dl = prev1_l - prev2_l;
+        let pred_l = prev1_l + dl - (dl / 64);
+        let bl = u8::from(sl >= pred_l);
+        hist_l = ((hist_l << 1) | bl) & 0x07;
+        step_l = if (hist_l.wrapping_add(1) & 6) == 0 {
+            (step_l + (step_l >> 2) + 1).min(16_384)
+        } else {
+            (step_l - (step_l >> 3).max(1)).max(2)
+        };
+        let recon_l = clamp_i16_fast(pred_l + if bl != 0 { step_l } else { -step_l });
+        prev2_l = prev1_l;
+        prev1_l = recon_l;
+        acc_l0 = (acc_l0 >> 1) | ((bl as u64) << 63);
+
+        let dr = prev1_r - prev2_r;
+        let pred_r = prev1_r + dr - (dr / 64);
+        let br = u8::from(sr >= pred_r);
+        hist_r = ((hist_r << 1) | br) & 0x07;
+        step_r = if (hist_r.wrapping_add(1) & 6) == 0 {
+            (step_r + (step_r >> 2) + 1).min(16_384)
+        } else {
+            (step_r - (step_r >> 3).max(1)).max(2)
+        };
+        let recon_r = clamp_i16_fast(pred_r + if br != 0 { step_r } else { -step_r });
+        prev2_r = prev1_r;
+        prev1_r = recon_r;
+        acc_r0 = (acc_r0 >> 1) | ((br as u64) << 63);
+    }
+
+    let mut acc_l1 = 0u64;
+    let mut acc_r1 = 0u64;
+    for i in 60..SUBFRAME_FRAMES {
+        // SAFETY: `i < 120`, `pcm_stereo` has 240 elements.
+        let (sl, sr) = unsafe { (*p.add(i * 2) as i32, *p.add(i * 2 + 1) as i32) };
+
+        let dl = prev1_l - prev2_l;
+        let pred_l = prev1_l + dl - (dl / 64);
+        let bl = u8::from(sl >= pred_l);
+        hist_l = ((hist_l << 1) | bl) & 0x07;
+        step_l = if (hist_l.wrapping_add(1) & 6) == 0 {
+            (step_l + (step_l >> 2) + 1).min(16_384)
+        } else {
+            (step_l - (step_l >> 3).max(1)).max(2)
+        };
+        let recon_l = clamp_i16_fast(pred_l + if bl != 0 { step_l } else { -step_l });
+        prev2_l = prev1_l;
+        prev1_l = recon_l;
+        acc_l1 = (acc_l1 >> 1) | ((bl as u64) << 63);
+
+        let dr = prev1_r - prev2_r;
+        let pred_r = prev1_r + dr - (dr / 64);
+        let br = u8::from(sr >= pred_r);
+        hist_r = ((hist_r << 1) | br) & 0x07;
+        step_r = if (hist_r.wrapping_add(1) & 6) == 0 {
+            (step_r + (step_r >> 2) + 1).min(16_384)
+        } else {
+            (step_r - (step_r >> 3).max(1)).max(2)
+        };
+        let recon_r = clamp_i16_fast(pred_r + if br != 0 { step_r } else { -step_r });
+        prev2_r = prev1_r;
+        prev1_r = recon_r;
+        acc_r1 = (acc_r1 >> 1) | ((br as u64) << 63);
+    }
+
+    let words = [acc_l0 >> 4, acc_l1 >> 4, acc_r0 >> 4, acc_r1 >> 4];
+    vbr_write_60bit_pairs::<2>(&mut out[6..36], &words);
+    36
+}
+
+/// Dual-channel interleaved GPR BFP encoder for `onset_k_l == 0 && onset_k_r == 0`
+/// and `block_layout == true` (`idx` in `1..=3`).
+/// Kept outside AVX-512 `#[target_feature]` so LLVM emits clean scalar GPR code with 2x ILP.
+#[inline(never)]
+fn encode_vbr_bfp_loop_gpr(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    idx: usize,
+    init_step_l: i32,
+    init_step_r: i32,
+    payload: &mut [u8],
+) {
+    let p = pcm_stereo.as_ptr();
+    let mut prev_l = pcm_stereo[0] as i32;
+    let mut prev_r = pcm_stereo[1] as i32;
+    let mut step_l = init_step_l;
+    let mut step_r = init_step_r;
+
+    match idx {
+        1 => {
+            // 160 kbps: 60 x 1-bit + 60 x 2-bit -> 3 words L + 3 words R = 6 words (45 bytes)
+            let mut prev_bit_l = 1u8;
+            let mut prev_bit_r = 1u8;
+            let mut acc_l0 = 1u64 << 63;
+            let mut acc_r0 = 1u64 << 63;
+            step_l = ((step_l * 5) >> 2).min(8192);
+            step_r = ((step_r * 5) >> 2).min(8192);
+            for k in 1..60 {
+                // SAFETY: `k < 60`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w1(sl, &mut prev_l, &mut step_l, &mut prev_bit_l);
+                let cr = vbr_enc_step_w1(sr, &mut prev_r, &mut step_r, &mut prev_bit_r);
+                acc_l0 = (acc_l0 >> 1) | (cl << 63);
+                acc_r0 = (acc_r0 >> 1) | (cr << 63);
+            }
+            let mut acc_l1 = 0u64;
+            let mut acc_r1 = 0u64;
+            for k in 60..90 {
+                // SAFETY: `k < 90`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w2(sl, &mut prev_l, &mut step_l);
+                let cr = vbr_enc_step_w2(sr, &mut prev_r, &mut step_r);
+                acc_l1 = (acc_l1 >> 2) | (cl << 62);
+                acc_r1 = (acc_r1 >> 2) | (cr << 62);
+            }
+            let mut acc_l2 = 0u64;
+            let mut acc_r2 = 0u64;
+            for k in 90..SUBFRAME_FRAMES {
+                // SAFETY: `k < 120`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w2(sl, &mut prev_l, &mut step_l);
+                let cr = vbr_enc_step_w2(sr, &mut prev_r, &mut step_r);
+                acc_l2 = (acc_l2 >> 2) | (cl << 62);
+                acc_r2 = (acc_r2 >> 2) | (cr << 62);
+            }
+            let words = [
+                acc_l0 >> 4,
+                acc_l1 >> 4,
+                acc_l2 >> 4,
+                acc_r0 >> 4,
+                acc_r1 >> 4,
+                acc_r2 >> 4,
+            ];
+            vbr_write_60bit_pairs::<3>(payload, &words);
+        }
+        2 => {
+            // 256 kbps: 60 x 2-bit + 60 x 3-bit -> 5 words L + 5 words R = 10 words (75 bytes)
+            let mut l_words = [0u64; 5];
+            let mut r_words = [0u64; 5];
+            let mut acc_l0 = 2u64 << 62;
+            let mut acc_r0 = 2u64 << 62;
+            step_l = ((step_l * 13) >> 4).max(VBR_MIN_STEP);
+            step_r = ((step_r * 13) >> 4).max(VBR_MIN_STEP);
+            for k in 1..30 {
+                // SAFETY: `k < 30`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w2(sl, &mut prev_l, &mut step_l);
+                let cr = vbr_enc_step_w2(sr, &mut prev_r, &mut step_r);
+                acc_l0 = (acc_l0 >> 2) | (cl << 62);
+                acc_r0 = (acc_r0 >> 2) | (cr << 62);
+            }
+            l_words[0] = acc_l0 >> 4;
+            r_words[0] = acc_r0 >> 4;
+
+            let mut acc_l1 = 0u64;
+            let mut acc_r1 = 0u64;
+            for k in 30..60 {
+                // SAFETY: `k < 60`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w2(sl, &mut prev_l, &mut step_l);
+                let cr = vbr_enc_step_w2(sr, &mut prev_r, &mut step_r);
+                acc_l1 = (acc_l1 >> 2) | (cl << 62);
+                acc_r1 = (acc_r1 >> 2) | (cr << 62);
+            }
+            l_words[1] = acc_l1 >> 4;
+            r_words[1] = acc_r1 >> 4;
+
+            for w_idx in 0..3 {
+                let start = 60 + w_idx * 20;
+                let mut acc_l = 0u64;
+                let mut acc_r = 0u64;
+                for k in start..start + 20 {
+                    // SAFETY: `k < 120`, `pcm_stereo` has 240 elements.
+                    let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                    let cl = vbr_enc_step_w3(sl, &mut prev_l, &mut step_l);
+                    let cr = vbr_enc_step_w3(sr, &mut prev_r, &mut step_r);
+                    acc_l = (acc_l >> 3) | (cl << 61);
+                    acc_r = (acc_r >> 3) | (cr << 61);
+                }
+                l_words[2 + w_idx] = acc_l >> 4;
+                r_words[2 + w_idx] = acc_r >> 4;
+            }
+            let words = [
+                l_words[0], l_words[1], l_words[2], l_words[3], l_words[4], r_words[0],
+                r_words[1], r_words[2], r_words[3], r_words[4],
+            ];
+            vbr_write_60bit_pairs::<5>(payload, &words);
+        }
+        _ => {
+            // 320 kbps: 120 x 3-bit -> 6 words L + 6 words R = 12 words (90 bytes)
+            let mut words = [0u64; 12];
+            let mut acc_l0 = 4u64 << 61;
+            let mut acc_r0 = 4u64 << 61;
+            step_l = ((step_l * 13) >> 4).max(VBR_MIN_STEP);
+            step_r = ((step_r * 13) >> 4).max(VBR_MIN_STEP);
+            for k in 1..20 {
+                // SAFETY: `k < 20`, `pcm_stereo` has 240 elements.
+                let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                let cl = vbr_enc_step_w3(sl, &mut prev_l, &mut step_l);
+                let cr = vbr_enc_step_w3(sr, &mut prev_r, &mut step_r);
+                acc_l0 = (acc_l0 >> 3) | (cl << 61);
+                acc_r0 = (acc_r0 >> 3) | (cr << 61);
+            }
+            words[0] = acc_l0 >> 4;
+            words[6] = acc_r0 >> 4;
+
+            for w_idx in 1..6 {
+                let start = w_idx * 20;
+                let mut acc_l = 0u64;
+                let mut acc_r = 0u64;
+                for k in start..start + 20 {
+                    // SAFETY: `k < 120`, `pcm_stereo` has 240 elements.
+                    let (sl, sr) = unsafe { (*p.add(k * 2) as i32, *p.add(k * 2 + 1) as i32) };
+                    let cl = vbr_enc_step_w3(sl, &mut prev_l, &mut step_l);
+                    let cr = vbr_enc_step_w3(sr, &mut prev_r, &mut step_r);
+                    acc_l = (acc_l >> 3) | (cl << 61);
+                    acc_r = (acc_r >> 3) | (cr << 61);
+                }
+                words[w_idx] = acc_l >> 4;
+                words[6 + w_idx] = acc_r >> 4;
+            }
+            vbr_write_60bit_pairs::<6>(payload, &words);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
+unsafe fn vbr_prescan_early_slopes_avx512(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+) -> Option<(i32, i32)> {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let p = pcm_stereo.as_ptr();
+        let prev0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.cast()));
+        let curr0 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(2).cast()));
+        let diff0 = _mm512_abs_epi32(_mm512_sub_epi32(curr0, prev0));
+
+        let quiet_mask = _mm256_cmpgt_epi32_mask(
+            _mm256_abs_epi32(_mm512_castsi512_si256(prev0)),
+            _mm256_set1_epi32(SILENT_LEAD_IN_PEAK_LSB),
+        );
+        let active_mask = _mm512_cmpgt_epi32_mask(diff0, _mm512_set1_epi32(ONSET_SLOPE_THRESHOLD));
+        let l_can_transient = (quiet_mask & 0x55) == 0 && (active_mask & 0x15) == 0;
+        let r_can_transient = (quiet_mask & 0xAA) == 0 && (active_mask & 0x2A) == 0;
+        if l_can_transient || r_can_transient {
+            return None;
+        }
+
+        let prev1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(16).cast()));
+        let curr1 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(18).cast()));
+        let diff1 = _mm512_abs_epi32(_mm512_sub_epi32(curr1, prev1));
+
+        let prev2 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(32).cast()));
+        let curr2 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(34).cast()));
+        let diff2 = _mm512_abs_epi32(_mm512_sub_epi32(curr2, prev2));
+
+        let prev3 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(46).cast()));
+        let curr3 = _mm512_cvtepi16_epi32(_mm256_loadu_si256(p.add(48).cast()));
+        let diff3 = _mm512_abs_epi32(_mm512_sub_epi32(curr3, prev3));
+
+        let dmax = _mm512_max_epi32(
+            _mm512_max_epi32(diff0, diff1),
+            _mm512_max_epi32(diff2, diff3),
+        );
+        let v256 = _mm256_max_epi32(
+            _mm512_castsi512_si256(dmax),
+            _mm512_extracti64x4_epi64(dmax, 1),
+        );
+        let v128 = _mm_max_epi32(
+            _mm256_castsi256_si128(v256),
+            _mm256_extracti128_si256(v256, 1),
+        );
+        let v64 = _mm_max_epi32(v128, _mm_srli_si128(v128, 8));
+        Some((_mm_cvtsi128_si32(v64), _mm_extract_epi32(v64, 1)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vbr_prescan_early_slopes_avx2(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+) -> Option<(i32, i32)> {
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let p = pcm_stereo.as_ptr();
+        let prev0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()));
+        let curr0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(2).cast()));
+        let diff0 = _mm256_abs_epi32(_mm256_sub_epi32(curr0, prev0));
+
+        let quiet_mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+            _mm256_abs_epi32(prev0),
+            _mm256_set1_epi32(SILENT_LEAD_IN_PEAK_LSB),
+        ))) as u32;
+        let active_mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+            diff0,
+            _mm256_set1_epi32(ONSET_SLOPE_THRESHOLD),
+        ))) as u32;
+        let l_can_transient = (quiet_mask & 0x55) == 0 && (active_mask & 0x15) == 0;
+        let r_can_transient = (quiet_mask & 0xAA) == 0 && (active_mask & 0x2A) == 0;
+        if l_can_transient || r_can_transient {
+            return None;
+        }
+
+        let mut dmax = diff0;
+        for &off in &[8usize, 16, 24, 32, 40, 48, 54] {
+            let prev = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(off).cast()));
+            let curr = _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(off + 2).cast()));
+            let diff = _mm256_abs_epi32(_mm256_sub_epi32(curr, prev));
+            dmax = _mm256_max_epi32(dmax, diff);
+        }
+        let v128 = _mm_max_epi32(
+            _mm256_castsi256_si128(dmax),
+            _mm256_extracti128_si256(dmax, 1),
+        );
+        let v64 = _mm_max_epi32(v128, _mm_srli_si128(v128, 8));
+        Some((_mm_cvtsi128_si32(v64), _mm_extract_epi32(v64, 1)))
+    }
+}
+
+/// Fast path for `encode_vbr_subframe_layout(..., block_layout == true)`.
+fn encode_vbr_subframe_fast(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    bitrate_kbps: u16,
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    let idx = vbr_profile_index(bitrate_kbps);
+    if idx == 0 {
+        return encode_vbr_cvsd_fast(pcm_stereo, out);
+    }
+
+    let early_slopes: Option<(i32, i32)> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let f = cpu_feat_flags();
+            if (f & CPU_FEAT_AVX512_F_BW_VL) != 0 {
+                // SAFETY: Fixed-size array; gated by 1-to-1 AVX-512F+BW+VL detection.
+                unsafe { vbr_prescan_early_slopes_avx512(pcm_stereo) }
+            } else if (f & CPU_FEAT_AVX2) != 0 {
+                // SAFETY: Fixed-size array; gated by 1-to-1 AVX2 detection.
+                unsafe { vbr_prescan_early_slopes_avx2(pcm_stereo) }
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
+        }
+    };
+
+    let Some((early_slope_l, early_slope_r)) = early_slopes else {
+        return encode_vbr_subframe_layout_scalar(pcm_stereo, bitrate_kbps, out, true);
+    };
+
+    let encoded_len = VBR_ENCODED_LENS[idx];
+    let spec = VBR_LADDER[idx];
+    out[0] = TAG_VBR_BFP;
+    out[1] = if spec.widths.len() > 1 {
+        idx as u8 | 0x80
+    } else {
+        idx as u8
+    };
+
+    let step_idx_l = vbr_initial_step_index(early_slope_l) & 0x07;
+    let step_idx_r = vbr_initial_step_index(early_slope_r) & 0x07;
+    out[2..4].copy_from_slice(&pcm_stereo[0].to_le_bytes());
+    out[4] = step_idx_l;
+    out[5..7].copy_from_slice(&pcm_stereo[1].to_le_bytes());
+    out[7] = step_idx_r;
+
+    encode_vbr_bfp_loop_gpr(
+        pcm_stereo,
+        idx,
+        VBR_INIT_STEPS[step_idx_l as usize],
+        VBR_INIT_STEPS[step_idx_r as usize],
+        &mut out[8..encoded_len],
+    );
+    encoded_len
+}
+
 fn encode_vbr_subframe_layout(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    bitrate_kbps: u16,
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+    block_layout: bool,
+) -> usize {
+    if block_layout {
+        return encode_vbr_subframe_fast(pcm_stereo, bitrate_kbps, out);
+    }
+    encode_vbr_subframe_layout_scalar(pcm_stereo, bitrate_kbps, out, false)
+}
+
+fn encode_vbr_subframe_layout_scalar(
     pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
     bitrate_kbps: u16,
     out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
@@ -676,7 +1233,587 @@ fn encode_vbr_subframe_layout(
 /// impossible for the profile, or a payload whose length does not exactly
 /// match the profile (which also prevents a legacy ADPCM FEC frame from being
 /// mistaken for a VBR frame).
+/// Fast bit-exact 1-bit BFP VBR decode delta + step update (`min_step == VBR_MIN_STEP`).
+#[inline(always)]
+fn vbr_dec_dq_w1(code: u32, step: &mut i32, prev_bit: &mut u8) -> i16 {
+    let st = *step;
+    let b = code as u8;
+    let dq = if code != 0 { st >> 1 } else { (-st) >> 1 };
+    *step = if b == *prev_bit {
+        ((st * 5) >> 2).min(8192)
+    } else {
+        ((st * 3) >> 2).max(VBR_MIN_STEP)
+    };
+    *prev_bit = b;
+    dq as i16
+}
+
+/// Fast bit-exact 2-bit BFP VBR decode delta + step update (`min_step == VBR_MIN_STEP`).
+#[inline(always)]
+fn vbr_dec_dq_w2(code: u32, step: &mut i32) -> i16 {
+    let st = *step;
+    let dq = (((code as i32) * 2 - 3) * st) >> 1;
+    *step = if code == 0 || code == 3 {
+        ((st * 5) >> 2).min(8192)
+    } else {
+        ((st * 13) >> 4).max(VBR_MIN_STEP)
+    };
+    dq as i16
+}
+
+/// Fast bit-exact 3-bit BFP VBR decode delta + step update (`min_step == VBR_MIN_STEP`).
+#[inline(always)]
+fn vbr_dec_dq_w3(code: u32, step: &mut i32) -> i16 {
+    let st = *step;
+    let dq = (((code as i32) * 2 - 7) * st) >> 1;
+    *step = if code <= 1 || code >= 6 {
+        ((st * 5) >> 2).min(8192)
+    } else if code == 2 || code == 5 {
+        st
+    } else {
+        ((st * 13) >> 4).max(VBR_MIN_STEP)
+    };
+    dq as i16
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_vbr_subframe_to_f32_avx2(
+    encoded: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    use std::arch::x86_64::*;
+
+    if encoded.len() < 2 || encoded[0] != TAG_VBR_BFP {
+        return false;
+    }
+    let raw_profile = encoded[1];
+    let block_layout = raw_profile & 0x80 != 0;
+    let idx = (raw_profile & 0x7F) as usize;
+    if idx >= VBR_LADDER.len() {
+        return false;
+    }
+    let spec = VBR_LADDER[idx];
+    if block_layout && spec.block_len == 0 {
+        return false;
+    }
+    if encoded.len() != vbr_encoded_len_for_profile(idx) {
+        return false;
+    }
+
+    if spec.block_len == 0 {
+        // ---- 1-bit CVSD dual-channel interleaved decode with AVX2 i32->f32 ----
+        let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]) as i32;
+        let seed_r = i16::from_le_bytes([encoded[4], encoded[5]]) as i32;
+        let words = vbr_read_60bit_pairs::<2>(&encoded[6..36]);
+        let mut wl = words[0];
+        let mut wr = words[2];
+
+        let mut prev1_l = seed_l;
+        let mut prev2_l = seed_l;
+        let mut prev1_r = seed_r;
+        let mut prev2_r = seed_r;
+        let mut cvsd_l = CvsdState::new();
+        let mut cvsd_r = CvsdState::new();
+
+        let _ = cvsd_l.update_and_get_step((wl & 1) as u8);
+        let _ = cvsd_r.update_and_get_step((wr & 1) as u8);
+        wl >>= 1;
+        wr >>= 1;
+
+        unsafe {
+            let vinv = _mm_set1_ps(1.0f32 / 32_768.0);
+            let out_ptr = out_f32.as_mut_ptr();
+
+            let b1_l = (wl & 1) as u8;
+            let b1_r = (wr & 1) as u8;
+            wl >>= 1;
+            wr >>= 1;
+            let st1_l = cvsd_l.update_and_get_step(b1_l);
+            let dl1 = prev1_l - prev2_l;
+            let r1_l = clamp_i16_fast(
+                prev1_l + dl1 - (dl1 / 64) + if b1_l != 0 { st1_l } else { -st1_l },
+            );
+            prev2_l = prev1_l;
+            prev1_l = r1_l;
+
+            let st1_r = cvsd_r.update_and_get_step(b1_r);
+            let dr1 = prev1_r - prev2_r;
+            let r1_r = clamp_i16_fast(
+                prev1_r + dr1 - (dr1 / 64) + if b1_r != 0 { st1_r } else { -st1_r },
+            );
+            prev2_r = prev1_r;
+            prev1_r = r1_r;
+
+            let v01 = _mm_setr_epi32(seed_l, seed_r, r1_l, r1_r);
+            _mm_storeu_ps(out_ptr, _mm_mul_ps(_mm_cvtepi32_ps(v01), vinv));
+
+            for half in 0..2 {
+                let (start_i, end_i) = if half == 0 {
+                    (2usize, 60usize)
+                } else {
+                    wl = words[1];
+                    wr = words[3];
+                    (60usize, SUBFRAME_FRAMES)
+                };
+                let mut i = start_i;
+                while i < end_i {
+                    let b0_l = (wl & 1) as u8;
+                    let b0_r = (wr & 1) as u8;
+                    wl >>= 1;
+                    wr >>= 1;
+                    let st0_l = cvsd_l.update_and_get_step(b0_l);
+                    let dl0 = prev1_l - prev2_l;
+                    let r0_l = clamp_i16_fast(
+                        prev1_l + dl0 - (dl0 / 64) + if b0_l != 0 { st0_l } else { -st0_l },
+                    );
+                    prev2_l = prev1_l;
+                    prev1_l = r0_l;
+
+                    let st0_r = cvsd_r.update_and_get_step(b0_r);
+                    let dr0 = prev1_r - prev2_r;
+                    let r0_r = clamp_i16_fast(
+                        prev1_r + dr0 - (dr0 / 64) + if b0_r != 0 { st0_r } else { -st0_r },
+                    );
+                    prev2_r = prev1_r;
+                    prev1_r = r0_r;
+
+                    let b1_l = (wl & 1) as u8;
+                    let b1_r = (wr & 1) as u8;
+                    wl >>= 1;
+                    wr >>= 1;
+                    let st1_l = cvsd_l.update_and_get_step(b1_l);
+                    let dl1 = prev1_l - prev2_l;
+                    let r1_l = clamp_i16_fast(
+                        prev1_l + dl1 - (dl1 / 64) + if b1_l != 0 { st1_l } else { -st1_l },
+                    );
+                    prev2_l = prev1_l;
+                    prev1_l = r1_l;
+
+                    let st1_r = cvsd_r.update_and_get_step(b1_r);
+                    let dr1 = prev1_r - prev2_r;
+                    let r1_r = clamp_i16_fast(
+                        prev1_r + dr1 - (dr1 / 64) + if b1_r != 0 { st1_r } else { -st1_r },
+                    );
+                    prev2_r = prev1_r;
+                    prev1_r = r1_r;
+
+                    let vp = _mm_setr_epi32(r0_l, r0_r, r1_l, r1_r);
+                    _mm_storeu_ps(out_ptr.add(i * 2), _mm_mul_ps(_mm_cvtepi32_ps(vp), vinv));
+                    i += 2;
+                }
+            }
+        }
+        return true;
+    }
+
+    if spec.widths.len() > 1 && !block_layout {
+        return decode_vbr_subframe_to_f32_scalar(encoded, out_f32);
+    }
+
+    let hdr_l = encoded[4];
+    let hdr_r = encoded[7];
+    if (hdr_l >> 3) != 0 || (hdr_r >> 3) != 0 {
+        return decode_vbr_subframe_to_f32_scalar(encoded, out_f32);
+    }
+
+    let seed_l = i16::from_le_bytes([encoded[2], encoded[3]]);
+    let seed_r = i16::from_le_bytes([encoded[5], encoded[6]]);
+    let mut step_l = VBR_INIT_STEPS[(hdr_l & 0x07) as usize];
+    let mut step_r = VBR_INIT_STEPS[(hdr_r & 0x07) as usize];
+
+    // SAFETY: In all BFP profiles `step <= 8192`, so `|dequant| <= (7 * 8192) >> 1 = 28672 <= i16::MAX`.
+    // Therefore `_mm_adds_epi16` (`vpaddsw`) is unconditionally 100% bit-exact with `i32::clamp(-32768, 32767)`.
+    unsafe {
+        let vinv256 = _mm256_set1_ps(1.0f32 / 32_768.0);
+        let out_ptr = out_f32.as_mut_ptr();
+        let mut vpred16 = _mm_cvtsi32_si128(
+            (seed_l as u16 as u32 | ((seed_r as u16 as u32) << 16)) as i32,
+        );
+
+        macro_rules! step_pair_16 {
+            ($dl:expr, $dr:expr) => {{
+                let vd = _mm_cvtsi32_si128(
+                    (($dl as u16 as u32) | (($dr as u16 as u32) << 16)) as i32,
+                );
+                vpred16 = _mm_adds_epi16(vpred16, vd);
+                vpred16
+            }};
+        }
+
+        macro_rules! store_quad_f32 {
+            ($frame:expr, $p0:expr, $p1:expr, $p2:expr, $p3:expr) => {{
+                let p01 = _mm_unpacklo_epi32($p0, $p1);
+                let p23 = _mm_unpacklo_epi32($p2, $p3);
+                let quad = _mm_unpacklo_epi64(p01, p23);
+                let vf = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(quad)),
+                    vinv256,
+                );
+                _mm256_storeu_ps(out_ptr.add(($frame) * 2), vf);
+            }};
+        }
+
+        match idx {
+            1 => {
+                let words = vbr_read_60bit_pairs::<3>(&encoded[8..53]);
+                let mut wl = words[0];
+                let mut wr = words[3];
+                let mut prev_bit_l = 1u8;
+                let mut prev_bit_r = 1u8;
+
+                let vp0 = vpred16;
+                let _ = vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l);
+                let _ = vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r);
+                wl >>= 1;
+                wr >>= 1;
+                let vp1 = step_pair_16!(
+                    vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                    vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                );
+                wl >>= 1;
+                wr >>= 1;
+                let vp2 = step_pair_16!(
+                    vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                    vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                );
+                wl >>= 1;
+                wr >>= 1;
+                let vp3 = step_pair_16!(
+                    vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                    vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                );
+                wl >>= 1;
+                wr >>= 1;
+                store_quad_f32!(0, vp0, vp1, vp2, vp3);
+
+                let mut frame = 4usize;
+                while frame < 60 {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                        vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                    );
+                    wl >>= 1;
+                    wr >>= 1;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                        vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                    );
+                    wl >>= 1;
+                    wr >>= 1;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                        vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                    );
+                    wl >>= 1;
+                    wr >>= 1;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w1((wl & 1) as u32, &mut step_l, &mut prev_bit_l),
+                        vbr_dec_dq_w1((wr & 1) as u32, &mut step_r, &mut prev_bit_r)
+                    );
+                    wl >>= 1;
+                    wr >>= 1;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+
+                wl = words[1];
+                wr = words[4];
+                while frame < 88 {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+                wl |= words[2] << 4;
+                wr |= words[5] << 4;
+                while frame < SUBFRAME_FRAMES {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+            }
+            2 => {
+                let words = vbr_read_60bit_pairs::<5>(&encoded[8..83]);
+                let mut wl = words[0];
+                let mut wr = words[5];
+
+                let vp0 = vpred16;
+                let _ = vbr_dec_dq_w2((wl & 3) as u32, &mut step_l);
+                let _ = vbr_dec_dq_w2((wr & 3) as u32, &mut step_r);
+                wl >>= 2;
+                wr >>= 2;
+                let vp1 = step_pair_16!(
+                    vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                    vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                );
+                wl >>= 2;
+                wr >>= 2;
+                let vp2 = step_pair_16!(
+                    vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                    vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                );
+                wl >>= 2;
+                wr >>= 2;
+                let vp3 = step_pair_16!(
+                    vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                    vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                );
+                wl >>= 2;
+                wr >>= 2;
+                store_quad_f32!(0, vp0, vp1, vp2, vp3);
+
+                let mut frame = 4usize;
+                while frame < 28 {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+                wl |= words[1] << 4;
+                wr |= words[6] << 4;
+                while frame < 60 {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w2((wl & 3) as u32, &mut step_l),
+                        vbr_dec_dq_w2((wr & 3) as u32, &mut step_r)
+                    );
+                    wl >>= 2;
+                    wr >>= 2;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+
+                for w_idx in 0..3 {
+                    wl = words[2 + w_idx];
+                    wr = words[7 + w_idx];
+                    for _ in 0..5 {
+                        let vp0 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp1 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp2 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp3 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                        frame += 4;
+                    }
+                }
+            }
+            _ => {
+                let words = vbr_read_60bit_pairs::<6>(&encoded[8..98]);
+                let mut wl = words[0];
+                let mut wr = words[6];
+
+                let vp0 = vpred16;
+                let _ = vbr_dec_dq_w3((wl & 7) as u32, &mut step_l);
+                let _ = vbr_dec_dq_w3((wr & 7) as u32, &mut step_r);
+                wl >>= 3;
+                wr >>= 3;
+                let vp1 = step_pair_16!(
+                    vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                    vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                );
+                wl >>= 3;
+                wr >>= 3;
+                let vp2 = step_pair_16!(
+                    vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                    vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                );
+                wl >>= 3;
+                wr >>= 3;
+                let vp3 = step_pair_16!(
+                    vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                    vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                );
+                wl >>= 3;
+                wr >>= 3;
+                store_quad_f32!(0, vp0, vp1, vp2, vp3);
+
+                let mut frame = 4usize;
+                for _ in 0..4 {
+                    let vp0 = step_pair_16!(
+                        vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                        vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                    );
+                    wl >>= 3;
+                    wr >>= 3;
+                    let vp1 = step_pair_16!(
+                        vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                        vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                    );
+                    wl >>= 3;
+                    wr >>= 3;
+                    let vp2 = step_pair_16!(
+                        vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                        vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                    );
+                    wl >>= 3;
+                    wr >>= 3;
+                    let vp3 = step_pair_16!(
+                        vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                        vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                    );
+                    wl >>= 3;
+                    wr >>= 3;
+                    store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                    frame += 4;
+                }
+
+                for w_idx in 1..6 {
+                    wl = words[w_idx];
+                    wr = words[6 + w_idx];
+                    for _ in 0..5 {
+                        let vp0 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp1 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp2 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        let vp3 = step_pair_16!(
+                            vbr_dec_dq_w3((wl & 7) as u32, &mut step_l),
+                            vbr_dec_dq_w3((wr & 7) as u32, &mut step_r)
+                        );
+                        wl >>= 3;
+                        wr >>= 3;
+                        store_quad_f32!(frame, vp0, vp1, vp2, vp3);
+                        frame += 4;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn decode_vbr_subframe_to_f32(
+    encoded: &[u8],
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if (cpu_feat_flags() & CPU_FEAT_AVX2) != 0 {
+            // SAFETY: Validated length and profile inside callee; gated by 1-to-1 AVX2 detection.
+            return unsafe { decode_vbr_subframe_to_f32_avx2(encoded, out_f32) };
+        }
+    }
+    decode_vbr_subframe_to_f32_scalar(encoded, out_f32)
+}
+
+fn decode_vbr_subframe_to_f32_scalar(
     encoded: &[u8],
     out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
 ) -> bool {
@@ -5662,5 +6799,197 @@ mod tests {
         }
         let fd_ns = t_fd.elapsed().as_nanos() as f64 / iters as f64;
         eprintln!("bench fec_bench : encode_fec={fe_ns:5.1} ns | decode_fec={fd_ns:5.1} ns");
+    }
+
+    #[test]
+    fn test_vbr_simd_vs_scalar_bit_exact_parity() {
+        let mut cases: Vec<(&str, [i16; SUBFRAME_STEREO_SAMPLES])> = Vec::new();
+
+        cases.push(("silence", [0i16; SUBFRAME_STEREO_SAMPLES]));
+
+        let mut rails = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            rails[i * 2] = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+            rails[i * 2 + 1] = if i % 3 == 0 { i16::MAX } else { i16::MIN };
+        }
+        cases.push(("rails_alt", rails));
+        cases.push(("rails_min", [i16::MIN; SUBFRAME_STEREO_SAMPLES]));
+        cases.push(("rails_max", [i16::MAX; SUBFRAME_STEREO_SAMPLES]));
+
+        let mut sine = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = (i as f32) / 48_000.0;
+            sine[i * 2] = ((t * 440.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16;
+            sine[i * 2 + 1] = ((t * 880.0 * std::f32::consts::TAU).cos() * 24_000.0) as i16;
+        }
+        cases.push(("sine_active", sine));
+
+        for &onset in &[4usize, 15, 60, 119] {
+            let mut tr_both = [0i16; SUBFRAME_STEREO_SAMPLES];
+            let mut tr_l = [0i16; SUBFRAME_STEREO_SAMPLES];
+            let mut tr_r = [0i16; SUBFRAME_STEREO_SAMPLES];
+            for i in onset..SUBFRAME_FRAMES {
+                let v = if (i - onset) % 2 == 0 { 28_000 } else { -28_000 };
+                tr_both[i * 2] = v;
+                tr_both[i * 2 + 1] = -v;
+                tr_l[i * 2] = v;
+                tr_r[i * 2 + 1] = v;
+            }
+            cases.push(("late_transient_both", tr_both));
+            cases.push(("late_transient_l", tr_l));
+            cases.push(("late_transient_r", tr_r));
+        }
+
+        let mut panned = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            panned[i * 2] = ((i as f32 * 0.25).sin() * 20_000.0) as i16;
+            panned[i * 2 + 1] = if i >= 40 { 12_000 } else { 0 };
+        }
+        cases.push(("hard_panned_late_r", panned));
+
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        for shift in [0u32, 2, 5, 9, 13] {
+            for _ in 0..8 {
+                let mut fuzz = [0i16; SUBFRAME_STEREO_SAMPLES];
+                for s in &mut fuzz {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    *s = ((rng >> 48) as i16) >> shift;
+                }
+                cases.push(("fuzz", fuzz));
+            }
+        }
+
+        for (name, pcm) in &cases {
+            for kbps in [96u16, 160, 256, 320] {
+                let mut enc_fast = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let mut enc_scalar = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let len_fast = encode_vbr_subframe(pcm, kbps, &mut enc_fast);
+                let len_scalar = encode_vbr_subframe_layout_scalar(pcm, kbps, &mut enc_scalar, true);
+                assert_eq!(len_fast, len_scalar, "len mismatch case={name} kbps={kbps}");
+                assert_eq!(
+                    &enc_fast[..len_fast],
+                    &enc_scalar[..len_scalar],
+                    "encode bytes mismatch case={name} kbps={kbps}"
+                );
+
+                let mut dec_fast = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_scalar = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                assert!(decode_vbr_subframe_to_f32(&enc_fast[..len_fast], &mut dec_fast));
+                assert!(decode_vbr_subframe_to_f32_scalar(&enc_fast[..len_fast], &mut dec_scalar));
+                for i in 0..SUBFRAME_STEREO_SAMPLES {
+                    assert_eq!(
+                        dec_fast[i].to_bits(),
+                        dec_scalar[i].to_bits(),
+                        "decode mismatch case={name} kbps={kbps} sample={i}"
+                    );
+                }
+
+                let mut enc_leg = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let len_leg = encode_vbr_subframe_layout_scalar(pcm, kbps, &mut enc_leg, false);
+                let mut dec_leg_fast = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_leg_scalar = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                assert!(decode_vbr_subframe_to_f32(&enc_leg[..len_leg], &mut dec_leg_fast));
+                assert!(decode_vbr_subframe_to_f32_scalar(&enc_leg[..len_leg], &mut dec_leg_scalar));
+                for i in 0..SUBFRAME_STEREO_SAMPLES {
+                    assert_eq!(
+                        dec_leg_fast[i].to_bits(),
+                        dec_leg_scalar[i].to_bits(),
+                        "legacy decode mismatch case={name} kbps={kbps} sample={i}"
+                    );
+                }
+            }
+        }
+
+        let mut rng2 = 0x1234_5678_9ABC_DEF0u64;
+        for (idx, &len) in VBR_ENCODED_LENS.iter().enumerate() {
+            for &flag in &[0x00u8, 0x80u8] {
+                let mut raw = vec![0u8; len];
+                for b in &mut raw {
+                    rng2 = rng2.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    *b = (rng2 >> 56) as u8;
+                }
+                raw[0] = TAG_VBR_BFP;
+                raw[1] = (idx as u8) | flag;
+                if idx > 0 {
+                    raw[4] &= 0x07;
+                    raw[7] &= 0x07;
+                }
+                let mut dec_fast = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut dec_scalar = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let ok_fast = decode_vbr_subframe_to_f32(&raw, &mut dec_fast);
+                let ok_scalar = decode_vbr_subframe_to_f32_scalar(&raw, &mut dec_scalar);
+                assert_eq!(ok_fast, ok_scalar, "arbitrary ok mismatch idx={idx} flag={flag:#x}");
+                if ok_fast {
+                    for i in 0..SUBFRAME_STEREO_SAMPLES {
+                        assert_eq!(
+                            dec_fast[i].to_bits(),
+                            dec_scalar[i].to_bits(),
+                            "arbitrary decode mismatch idx={idx} flag={flag:#x} sample={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut dec_f = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut dec_s = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for bad in [&[][..], &[TAG_VBR_BFP][..], &[TAG_VBR_BFP, 0x80][..], &[TAG_VBR_BFP, 9][..], &[0x00; 36][..]] {
+            assert_eq!(
+                decode_vbr_subframe_to_f32(bad, &mut dec_f),
+                decode_vbr_subframe_to_f32_scalar(bad, &mut dec_s),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_vbr_encode_decode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut pcm_bench = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = (i as f32) / 48_000.0;
+            pcm_bench[i * 2] = ((t * 440.0 * std::f32::consts::TAU).sin() * 24_000.0) as i16;
+            pcm_bench[i * 2 + 1] = ((t * 880.0 * std::f32::consts::TAU).cos() * 24_000.0) as i16;
+        }
+
+        {
+            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let mut dec = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for _ in 0..20_000 {
+                let n = encode_vbr_subframe(black_box(&pcm_bench), 256, black_box(&mut enc));
+                let _ = decode_vbr_subframe_to_f32(black_box(&enc[..n]), black_box(&mut dec));
+            }
+        }
+
+        let iters = 200_000u32;
+        for kbps in [96u16, 160, 256, 320] {
+            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let mut dec = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let enc_len = encode_vbr_subframe(&pcm_bench, kbps, &mut enc);
+            assert!(decode_vbr_subframe_to_f32(&enc[..enc_len], &mut dec));
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let n = encode_vbr_subframe(black_box(&pcm_bench), kbps, black_box(&mut enc));
+                black_box(n);
+            }
+            let enc_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+            let slice = &enc[..enc_len];
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let ok = decode_vbr_subframe_to_f32(black_box(slice), black_box(&mut dec));
+                black_box(ok);
+            }
+            let dec_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+            eprintln!(
+                "bench vbr_{kbps:3}k : len={enc_len:2}B | encode_vbr={enc_ns:6.1} ns | decode_vbr={dec_ns:6.1} ns"
+            );
+        }
     }
 }
