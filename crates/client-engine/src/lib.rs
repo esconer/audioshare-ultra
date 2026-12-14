@@ -4904,11 +4904,15 @@ impl ClientEngine {
         // Cache the AEAD key outside the loop. `key_version` is the only
         // hot-path read; the mutex is touched solely when a key actually
         // changed (PIN/QR swap), which keeps the per-packet path lock-free.
+        // Load `key_version` BEFORE locking `session_key` (writer updates the
+        // mutex first and bumps `key_version` second), so a concurrent
+        // `set_session_key` during thread startup cannot wedge `active_key`
+        // on a stale key with the new version.
+        let mut cached_key_version = key_version.load(Ordering::Acquire);
         let mut active_key = session_key
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut cached_key_version = key_version.load(Ordering::Acquire);
         let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {

@@ -4237,6 +4237,12 @@ impl HostEngine {
         // the new encoder's 2.5 ms lookahead instead of emitting a silence hole.
         let mut prev_f32_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut has_prev_subframe = false;
+        // Load version/generation counters BEFORE locking `clients` so a
+        // concurrent `set_client_muted`/`kick_client`/`set_session_key` or USB
+        // subnet cache refresh during TX thread startup cannot be masked by
+        // reading the new counter after cloning the stale map.
+        let mut clients_version_seen = clients_version.load(Ordering::Acquire);
+        let mut usb_cache_generation = UsbSubnetCache::global().generation();
         let mut cached_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
         if let Ok(map) = clients.lock() {
@@ -4251,8 +4257,6 @@ impl HostEngine {
         // `set_session_key`/`set_encryption_pin`, which bump `key_version`; the
         // loop only re-locks the key mutex when the version actually changes.
         let mut key_version_seen = key_version.load(Ordering::Acquire);
-        let mut clients_version_seen = clients_version.load(Ordering::Acquire);
-        let mut usb_cache_generation = UsbSubnetCache::global().generation();
         let mut active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut last_salt_rotation = Instant::now();
         const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
