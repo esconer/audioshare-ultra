@@ -4,7 +4,7 @@ Deterministic closed-loop audio, network, wire v3 protocol, Smart Auto, and pack
 
 ## Running the Test Suites
 
-Run all fast default integration suites (71 default tests across 11 suites; `<15s` typical in release mode, while debug-mode Opus runs slower than lossless paths):
+Run all fast default suites (93 default tests across 12 integration suites + 12 crate-level lib/extreme-loss tests; `<15s` typical in release mode, while debug-mode Opus runs slower than lossless paths):
 
 ```bash
 cargo test --release -p audioshare-sim-tests
@@ -22,11 +22,11 @@ Check lint cleanliness:
 cargo clippy -p audioshare-sim-tests --all-targets -- -D warnings
 ```
 
-### All 11 Integration Test Suites
+### All 12 Integration Test Suites
 
 | Suite | Tests | What It Verifies | Exact Invocation |
 | --- | --- | --- | --- |
-| `ci_quality_gate` | 22 | Automated CI regression gates for SNR, THD+N, clicks, PLC, resyncs, BT coex, mesh roaming, Gaming vs. Balanced preset, packet-trace CSV roundtrip, and hot-path CPU budgets | `cargo test --release -p audioshare-sim-tests --test ci_quality_gate -- --nocapture` |
+| `ci_quality_gate` | 23 | Automated CI regression gates for SNR, THD+N, clicks, PLC, resyncs, BT coex, mesh roaming, Gaming vs. Balanced preset, packet-trace CSV roundtrip, and hot-path CPU budgets | `cargo test --release -p audioshare-sim-tests --test ci_quality_gate -- --nocapture` |
 | `v1_1_wire_v3_sims` | 7 | Wire v3 (`0xA5`) / `ASULCTR3` HMAC-SHA256 & mismatch detection, 1380 B MTU & `u16` `TAG_OPUS_RED`, native 5 ms / 10 ms Opus CELT RED vs. PLC, adaptive LPC + hybrid LPC-RED, Studio DSP (`vu_peak_lr_packed`, `AudioSnapshotRing`, `PingChimeGenerator`), and delayed uplink feedback | `cargo test --release -p audioshare-sim-tests --test v1_1_wire_v3_sims` |
 | `v1_1_edge_case_sims` | 6 | Real-world v1.1 edge cases: 2.4 GHz BT A2DP coex torture, 420 ms mesh AP roaming blackout, asymmetric uplink congestion, ±150 ppm drift + `u32` timestamp wrap, percussive rapid mode switching, and 15–25% Gilbert-Elliott bursty Wi-Fi loss | `cargo test --release -p audioshare-sim-tests --test v1_1_edge_case_sims` |
 | `protocol_security` | 9 | Multi-client PIN isolation, feedback HMAC binding, forged/wrong-PIN rejection, replay guard, malformed-packet fuzz safety, `u16` sequence wrap, AEAD AAD/salt tamper rejection, salt rotation, and key zeroization | `cargo test --release -p audioshare-sim-tests --test protocol_security` |
@@ -34,9 +34,12 @@ cargo clippy -p audioshare-sim-tests --all-targets -- -D warnings
 | `smart_auto_and_clumps` | 5 (1 `#[ignore]`) | Smart Auto host-restart resync, heavy 60 ms live-edge clump handling, severe-loss escalation + DTX recovery, 2-collapse probe-gate lockout, and long marginal ping-pong stress (`-- --ignored`) | `cargo test --release -p audioshare-sim-tests --test smart_auto_and_clumps` |
 | `network_sim` | 5 | End-to-end deterministic network SLAs for bursty loss, jitter/reordering, mid-stream drift sign flips, varying HAL burst sizes, and sample-rate mismatch | `cargo test --release -p audioshare-sim-tests --test network_sim` |
 | `dsp_robustness` | 4 | NaN input poisoning resilience across Studio DSP, true-peak limiter continuity across preamp sweeps, decoupler underrun keepalive dither, and QR URI escaping / IPv6 formatting | `cargo test --release -p audioshare-sim-tests --test dsp_robustness` |
-| `trace_replay_tests` | 4 | Synthetic Samsung RC3 clump trace roundtrip, FEC healing on custom loss/clump traces, DTX heartbeat + wake replay, and WAV dump header validation | `cargo test --release -p audioshare-sim-tests --test trace_replay_tests` |
+| `property_engine_invariants` | 8 | Property-based invariants for OWD tracking, WSOLA, clock drift loop, LossGovernor, and wire v3 codecs | `cargo test --release -p audioshare-sim-tests --test property_engine_invariants` |
+| `trace_replay_tests` | 5 | Synthetic Samsung RC3 clump trace roundtrip, clumpy-AP clock-anchor anti-windup, FEC healing on custom loss/clump traces, DTX heartbeat + wake replay, and WAV dump header validation | `cargo test --release -p audioshare-sim-tests --test trace_replay_tests` |
 | `host_lifecycle` | 3 | Repeated `HostEngine` start/stop port hygiene, kicked-peer reconnection at `feedback_seq=1`, and stale rejection-counter reset on PIN change | `cargo test --release -p audioshare-sim-tests --test host_lifecycle` |
 | `platform_glue` | 2 | Windows PowerShell UAC `-EncodedCommand` quoting for spaced/Unicode paths plus compile-time source guard on `discovery_and_os.rs` | `cargo test --release -p audioshare-sim-tests --test platform_glue` |
+
+Plus **12** crate-level library tests (`cargo test --release -p audioshare-sim-tests --lib`, including `extreme_loss_tests` 30% bursty-loss guards), totaling **95** `audioshare-sim-tests` tests (**93** default + **2** `#[ignore]`).
 
 ## Using `sim_probe` for Debugging and Regressions
 

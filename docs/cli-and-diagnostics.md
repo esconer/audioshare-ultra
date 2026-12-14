@@ -116,10 +116,10 @@ Host: profile=SmartAuto codec=Opus RLD opus=true bitrate=256kbps pkt_interval=5.
 AudioShare Ultra includes a deterministic simulation harness in [`crates/sim-tests`](../crates/sim-tests/README.md):
 
 ```bash
-# Full release workspace test suite (649 workspace tests: 647 default + 2 #[ignore], including 22 CI quality gates)
+# Full release workspace test suite (815 workspace tests: 795 default + 20 #[ignore], including 23 CI quality gates)
 cargo test --release --workspace
 
-# Run the 22-test CI quality gate with hot-path CPU timings
+# Run the 23-test CI quality gate with hot-path CPU timings
 cargo test --release -p audioshare-sim-tests --test ci_quality_gate -- --nocapture
 
 # Run long-duration Smart Auto & bimodal latency stress tests (2 #[ignore] tests)

@@ -15,12 +15,12 @@ Looking for downloads, feature comparisons, or the quick overview? Return to the
 | **[Known Issues & Deferrals](issue-tracker.md)** | Checking verified platform caveats or intentional `v1.1` deferrals | Documented issues with root causes, workarounds, and trade-offs (e.g., Windows OS volume sync vs. WASAPI loopback double-attenuation) |
 | **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** | Tracking shipped features, upcoming milestones, and architectural trade-offs | Shipped `v1.0.x` baseline, `v1.1-dev` milestones (`wire v3`, Studio DSP, SmartAuto Mesh Roam & BT Coex, Studio Console v4 & Android Compose UI), planned `v1.2` and `v2.0` (`ASULVID1`) work, and rejected designs |
 | **[`v1.1-exp` Experiments & Trade-Offs](v1.1-exp-experiments.md)** | Reviewing `v1.1-exp` optimization cycles, benchmarks, and simulation results | Cycle-by-cycle AVX-512/PCLMULQDQ hot-path benchmarks, `sim_probe` & `wifi_harsh` results, formal invariant fixes, reverted dead ends, and latency/quality trade-offs |
-| **[Network Simulation & CI Gate Suite](../crates/sim-tests/README.md)** | Running deterministic packet-loss/jitter tests or validating audio engine changes | Deterministic network emulator, the **22-test CI quality gate**, `v1.1` `wire v3` simulation suites, and the `sim_probe` harness |
+| **[Network Simulation & CI Gate Suite](../crates/sim-tests/README.md)** | Running deterministic packet-loss/jitter tests or validating audio engine changes | Deterministic network emulator, the **23-test CI quality gate**, `v1.1` `wire v3` simulation suites, and the `sim_probe` harness |
 
 ## `v1.1-dev` Highlights
 
 - **`wire v3` Protocol (`0xA5` / `ASULCTR3`):** Expanded authenticated header and feedback frames with automatic `wire v2` (`0xA4` / `ASULCTR2`) mismatch detection.
-- **Unified `StreamPreset`:** 1-click **Balanced**, **Gaming**, and **Audiophile** modes synchronized across Desktop GUI, Android, and CLI (`--preset`).
+- **Unified `StreamPreset` & `ASULHST3` Sync:** 1-click **Balanced**, **Gaming**, and **Audiophile** modes synchronized host-to-client via **`ASULHST3`** across Desktop GUI, Android, and CLI (`--preset`).
 - **Upgraded Lossless & Compressed Codecs:** Native **`2.5 / 5.0 / 10.0 ms`** Opus RLD framing (retaining 2.5 ms CELT lookahead) plus stateless **LPC-RED** for lossless packet recovery.
 - **Studio DSP & Studio Console v4:** Real-time **EQ, Compressor, Limiter, and Spatial** DSP, Carbon-Obsidian Dark & Braun Light desktop themes, double-click / double-tap slider reset, 1 kHz speaker ping, and 30s WAV snapshot export.
 - **Android 17 (`targetSdk = 37`) Ready:** Built-in `ACCESS_LOCAL_NETWORK` permission flow, Material You dynamic themes, 52-bar Hero Halo VU ring, MediaStore WAV export, and Wake-on-LAN (WoL).

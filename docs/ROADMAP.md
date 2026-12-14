@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 (`baba2fa`), planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 (`baba2fa`) + Pre-Merge Stabilization Rounds 1–3 (`93cce9a`), planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -13,7 +13,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
 
-**Branch:** `v1.1-dev` (audited through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 at `baba2fa`; **23/23 release CI quality gates** in `ci_quality_gate.rs`, **12/12** release `audioshare-sim-tests` including 30% extreme-loss guards, **259/259** `audioshare-protocol`, **159/159** `audioshare-host-engine`, **0** clippy warnings under `-D warnings`; Android Gradle APK build pending CI).
+**Branch:** `v1.1-dev` (audited through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
@@ -80,6 +80,11 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - **[Done — Pulled Forward from `v1.2`] `x86_64` AVX-512 / AVX2+FMA/BMI2 & Portable ARM64 DSP Acceleration:** Strict 1-to-1 feature-gated SIMD kernels plus zero-`unsafe` portable scalar fast paths across `ClockDriftResampler` (`2.00×` portable sinc, `2.16×` AVX2 drift, `4.77×` unity), WSOLA PLC (`19.57×` AVX-512, `4.86×–7.14×` AVX2, `1.82×` portable scalar), VBR/Lossless/FEC (`1.69×–6.64×` x86_64, `1.27×–3.96×` ARM64 GPR), `soft_limit_post_resample` (`12.8×` quiet / `3.8×` hot), `vu_peak_lr_packed`, `downmix_to_stereo` 5.1/7.1, `TruePeakLimiter`, `AudioSnapshotRing`, `PingChimeGenerator`, `crc16`, and scalar EQ/limiter/NSQ ILP.
 - **[Done] Zero-Click PLC/FEC Splices & Extreme-Loss Burst-Adaptive Opus RED:** Armed boundary ramps on PLC paths, C1 cubic-Hermite smoothing on short CELT PLC and ADPCM FEC splices, raised-cosine CELT PLC fade-out, permanent 30% Wi-Fi bursty-loss resilience guard (`extreme_loss_tests`), and wire-compatible 6-slot `(2, 6)` Opus RED strides above 25% loss (`wifi_loss_30pct` `TrackedSNR 9.05 → 9.75 dB`, `gap_plc −24.4%`, `dropouts −30.1%`, `silence_gaps −32%`, `0/0` clicks).
 - **[Done] Post-Storm Latency Recovery & Engine/JNI Polish:** Non-BT `scan_shield` decoupling + 6-window clean disarm, 12-window `sf=4 → sf=2` release, Gaming USB `10.0 ms` floor (`4.0 sf`), 32× batched `PacketTraceBatch` (`400 Hz → 12.5 Hz` mutex RMWs), zero-copy `android-jni` FEC history, AAudio I16 hoisted converters, and full `engine_sim.rs` parity + property-based invariant test suites. Full audit trail in [v1.1-exp Experiments Log](v1.1-exp-experiments.md).
+
+### Pre-Merge Stabilization, `ASULHST3` Sync & Optimization Wave (`c737bd5` → `93cce9a`)
+- **[Done] `ASULHST3` Host-to-Client Stream Feel Sync & Group Sync Defaults (`c737bd5`, `5db2df1`, `ff8425a`):** Added host-authoritative `ASULHST3` Stream Feel sync (stopping 2 s periodic `40`/`41` heartbeat overwrites), defaulted Group Sync off until 2+ receivers connect (with enable banner), and unified Studio Bridge branding.
+- **[Done] Clumpy-AP Clock & Stability Hardening (`4b4f4f9`):** Fixed clumpy-AP `ClockSetpointAnchor` dead-zone windup, `wifi_jitter_p95_floor` snap-down, stale `scan_shield` sync, and `low_jitter_fast_acq` p95 gating.
+- **[Done] Rounds 1–3 Bug-Hunt & Zero-Regression Perf Pass (`325b454` → `93cce9a`):** Resolved 22 confirmed bugs across all 7 crates and Android (including multi-subframe Opus late-drop accounting, RT startup version/generation counter ordering, AVX-512 NaN VU lane safety, Listen pill sync, and zero-lost-wakeup `CaptureWakeup`) alongside SIMD `NightModeCompressor`/`NoiseShapedQuantizer`, below-knee `TruePeakLimiter`, lazy WSOLA history, zero-alloc JNI telemetry, Compose state slicing, zero-copy USB bridge fast path, and desktop idle repaint.
 
 ### Remaining to Cut `v1.1.0` Release
 - Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.

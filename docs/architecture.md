@@ -24,8 +24,8 @@ flowchart LR
 | `crates/android-jni` | JNI entry points, AAudio output lifecycle, L/R VU & `protocol_mismatch` telemetry slots, `nativeTriggerPingChime`, `nativeExportSnapshotWav`, hardware mic & Party Mode (`AudioPlaybackCapture`) transmitter |
 | `crates/desktop-gui` | Native `egui` Studio Console v4 desktop interface (Windows & Linux) with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, live PPM meters, machined faders, Speaker Ping, and 30s WAV replay |
 | `crates/cli` | `as-ultra` headless host, client, `--preset` control, `benchmark [--opus]`, and `soak` CLI |
-| `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam, 30% bursty loss), `ci_quality_gate` (**23 gates**), `extreme_loss_tests`, `property_engine_invariants`, and `sim_probe` across **709 workspace tests** |
-| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0-dev`, `versionCode 25`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
+| `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam, 30% bursty loss), `ci_quality_gate` (**23 gates**), `extreme_loss_tests`, `property_engine_invariants`, and `sim_probe` across **815 workspace tests** (795 default + 20 `#[ignore]`) |
+| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0-dev`, `versionCode 26`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
 
 ## `wire v3` Transport & Control Protocol
 
@@ -50,6 +50,7 @@ flowchart LR
   - `42` (`REQUESTED_MODE_PRESET_BALANCED`): `StreamPreset::Balanced` (`QualityProfile::SmartAuto`).
   - `43` (`REQUESTED_MODE_PRESET_GAMING`): `StreamPreset::Gaming` (`QualityProfile::LowLatencyCompressed` + 5 ms gaming lock).
   - `44` (`REQUESTED_MODE_PRESET_AUDIOPHILE`): `StreamPreset::Audiophile` (`QualityProfile::StudioLossless`).
+- **Host-to-Client Stream Feel Sync (`ASULHST3`):** The host broadcasts authoritative `StreamPreset`, `QualityProfile`, and `gaming_lock` state with a monotonic sequence number so Desktop Listen and Android receivers stay in sync across host-side toggles and reconnects, with a `2500 ms` suppression window (`LEGACY_GAMING_LOCK_SUPPRESS_WINDOW`) preventing stale 2 s periodic `40`/`41` heartbeats from overwriting active presets.
 
 ## Codec Pipeline & Adaptive Recovery
 
@@ -101,7 +102,7 @@ Crystal oscillators on PCs and phones typically drift by ±20 to ±200 ppm. Audi
 
 ### Verification & CI Quality Gates
 
-The workspace enforces deterministic audio and transport regression testing via **709 workspace tests** (including property-based regression/invariant suites and 30% bursty-loss guards) and **23 CI quality gates** in `crates/sim-tests/tests/ci_quality_gate.rs` covering wire v3, Wi-Fi loss/clumps, BT 2.4 GHz coexistence, mesh AP roaming, clock drift, and click/SNR ceilings.
+The workspace enforces deterministic audio and transport regression testing via **815 workspace tests** (795 default + 20 `#[ignore]`, including property-based regression/invariant suites and 30% bursty-loss guards) and **23 CI quality gates** in `crates/sim-tests/tests/ci_quality_gate.rs` covering wire v3, Wi-Fi loss/clumps, BT 2.4 GHz coexistence, mesh AP roaming, clock drift, and click/SNR ceilings.
 
 ## Security Model
 
@@ -122,4 +123,4 @@ The workspace enforces deterministic audio and transport regression testing via 
 - **[Documentation Index](README.md)** — Full guide directory and `wire v2` / `wire v3` compatibility notes.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, live telemetry fields, and `sim_probe` / CI gate commands.
 - **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** — Shipped `v1.0.x` baseline, completed `v1.1-dev` waves, and planned `v1.2` / `v2.0` milestones.
-- **[Simulation & Quality Gate Suite](../crates/sim-tests/README.md)** — Deterministic network emulator, 11 integration suites, and trace replay workflow.
+- **[Simulation & Quality Gate Suite](../crates/sim-tests/README.md)** — Deterministic network emulator, 12 integration suites, and trace replay workflow.

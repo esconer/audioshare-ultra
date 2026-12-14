@@ -12,7 +12,7 @@
 [![Wire Protocol](https://img.shields.io/badge/Protocol-Wire%20v3%20(0xA5)-6f42c1)](docs/architecture.md)
 [![Android](https://img.shields.io/badge/Android-8.0%E2%80%9317%20(API%2026%E2%80%9337)-3ddc84)](docs/quick-start.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-2ea44f)](docs/quick-start.md)
-[![Tests](https://img.shields.io/badge/Tests-649%20Passing%20%7C%2022%20CI%20Gates-brightgreen)](crates/sim-tests/README.md)
+[![Tests](https://img.shields.io/badge/Tests-795%20Passing%20%7C%2023%20CI%20Gates-brightgreen)](crates/sim-tests/README.md)
 
 AudioShare Ultra (`v1.1-dev`) is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone (or secondary PC) into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
 
@@ -97,14 +97,14 @@ Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB 
 
 ## Key Features (`v1.1-dev`)
 
-- **1-Click `StreamPreset` Modes** — Unified **Balanced** (adaptive Wi-Fi / Smart Auto), **Gaming** (ultra-low latency with 5 ms lock and USB low-latency pacing), and **Audiophile** (bit-exact 16/24-bit Studio Lossless) presets shared across Host, Client, Android JNI, Desktop GUI, and CLI (`--preset`).
+- **1-Click `StreamPreset` Modes & `ASULHST3` Sync** — Unified **Balanced** (adaptive Wi-Fi / Smart Auto), **Gaming** (ultra-low latency with 5 ms lock and USB low-latency pacing), and **Audiophile** (bit-exact 16/24-bit Studio Lossless) presets synchronized host-to-client via **`ASULHST3`** across Host, Client, Android JNI, Desktop GUI, and CLI (`--preset`).
 - **Bit-Perfect Lossless + Native 2.5 / 5.0 / 10.0 ms Opus RLD** — Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16-bit and true 24-bit studio master) with stateless **LPC-RED** lossless packet recovery, plus bundled pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 ms`, `5.0 ms`, and `10.0 ms` stereo frames preserving 2.5 ms CELT lookahead, up to **510 kbps**, with wire v3 RED payload support above the legacy 255 B cap) and automatic zero-lookahead VBR fallback.
 - **SmartAuto Coexistence for 2.4 GHz Wi-Fi, Mesh Roaming & Bluetooth** — Loss-adaptive `(1, 2)` / `(1, 3)` / `(1, 4)` / `(2, 6)` Opus RED interleaving, sub-sample pitch-interpolated WSOLA/CELT PLC with raised-cosine crossfades, `LossGovernor` + `HighLossWindowGate` + `SmartAutoProbeGate` + `CleanLinkPromoter`, Wi-Fi scan ping-pong damping, glitch-free `scan_shield` decay, BT 10 ms hysteresis gate, Windows 60-second background Wi-Fi scan suppression (`WlanOpenHandle`), and automatic socket rebind on mesh AP roaming.
 - **Studio Clock-Drift Immunity** — Error-relative PI clock controller and a **20-tap Kaiser-windowed sinc fractional resampler** (`44.1 / 48 / 96 kHz`) built for multi-hour sessions without pitch drift or audio XRuns.
 - **Bidirectional Phone-to-PC Microphone (`Phone -> PC` / `Phone -> Spk`)** — Use your Android phone as a low-latency PC microphone for Discord, Zoom, OBS, or Teams over Wi-Fi UDP or USB ADB (`port 65532`), with split Desktop routing controls, automatic Windows 11 **VB-Cable** detection, 4 KiB low-latency Linux PipeWire/PulseAudio pipe streaming, and automatic sink recovery.
 - **Studio DSP Suite** — Real-time **EQ**, **Compressor**, **Limiter**, and **Spatial / Room 2D** processing built into the Rust audio engine and accessible from Desktop and Android.
 - **Per-App Audio Isolation** — Stream a single game, browser, or media player instead of full system audio using Windows CoreAudio Process Loopback or Linux PipeWire/PulseAudio sink-input routing.
-- **Multi-Device Sync & Party Mode** — Stream from one PC to multiple phones simultaneously, or broadcast internal Android audio directly from one phone to nearby phones with user-locked codecs.
+- **Multi-Device Sync & Party Mode** — Stream from one PC to multiple phones simultaneously (with Group Sync defaulting off until 2+ receivers connect), or broadcast internal Android audio directly from one phone to nearby phones with user-locked codecs.
 - **Dual Wired USB Low-Latency Paths** — Zero-touch **USB ADB** (`TCP_NODELAY` tunnel with auto-reconnect) and zero-ADB **USB Tethering** (RNDIS/NCM) delivering `< 17 ms` lossless streaming alongside Wi-Fi.
 - **Studio Console v4 Desktop UI & Android 17 Flagship Compose UI** — Desktop `egui` interface featuring **Carbon-Obsidian Dark** and **Braun Warm Aluminum Light** themes, live PPM/VU meters, **double-click slider reset**, separated bottom-left rail **Quit** power button with confirmation modal, **1 kHz speaker ping** chime, and **30s WAV snapshot export**. Android (`minSdk = 26`, `targetSdk = 37`, Android 8.0–17) features Material You dynamic color + 4 M3 seeds, 52-bar Hero Halo VU ring, **double-tap `StudioSlider` reset**, **Android 17 Local Network Permission (`ACCESS_LOCAL_NETWORK`)**, AAudio Exclusive MMAP, MediaStore 30s WAV export, and subnet Wake-on-LAN (WoL).
 - **Authenticated Encryption & Per-Host PINs** — Optional PIN/QR pairing with RFC 8439 **ChaCha20-Poly1305** AEAD (`wire v3` 16-byte AAD header + 65,536-round PBKDF2-SHA256, 30-minute session salt rotation, monotonic anti-replay `ASULCTR3` feedback with `ASULCTR3-MAC` HMAC-SHA256, and automatic session-key zeroization) plus per-host PIN memory on Android.
@@ -142,7 +142,7 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 | [CLI & Diagnostics Reference](docs/cli-and-diagnostics.md) | `as-ultra` commands (`--preset`, `benchmark --opus`, `soak`), telemetry counters, and `sim_probe` |
 | [Troubleshooting & Tuning](docs/troubleshooting.md) | `wire v2`/`v3` mismatch, 2.4 GHz + Bluetooth coexistence, Windows Firewall block-rule purge, VB-Cable, PipeWire, and Android 17 permissions |
 | [Roadmap (`v1.0.0` → `v2.0`)](docs/ROADMAP.md) | Shipped `v1.0.x` baseline, `v1.1-dev` milestones, planned `v1.2` and `v2.0` features, and design decisions |
-| [Network Simulation Suite](crates/sim-tests/README.md) | Deterministic network emulator, 22-test CI quality gate, and `sim_probe` diagnostic harness |
+| [Network Simulation Suite](crates/sim-tests/README.md) | Deterministic network emulator, 23-test CI quality gate, and `sim_probe` diagnostic harness |
 
 ## Network Ports & Protocols
 
@@ -162,7 +162,7 @@ crates/
   desktop-gui/    Studio Console v4 native egui app (Obsidian Dark & Braun Light, DSP, 1 kHz ping, 30s WAV export)
   cli/            `as-ultra` command-line host, client, `--preset`, `benchmark --opus`, and soak runner
   android-jni/    Android JNI bridge, AAudio Exclusive MMAP output, hardware mic & Party Mode transmitter
-  sim-tests/      Deterministic network emulator, 22-test CI quality gate, v1.1 wire v3 sims, and `sim_probe`
+  sim-tests/      Deterministic network emulator, 23-test CI quality gate, v1.1 wire v3 sims, and `sim_probe`
 android/          Self-contained Gradle project (Kotlin + Jetpack Compose, minSdk 26 / targetSdk 37)
 docs/             Documentation hub, quick start, architecture, CLI reference, troubleshooting, and roadmap
 .github/          Multi-platform CI and release workflow (Linux, Windows, Android)
@@ -184,7 +184,7 @@ cargo build --release -p audioshare-desktop-gui
 # CLI (`as-ultra`)
 cargo build --release -p audioshare-cli
 
-# Full test suite (649 workspace tests including 22 CI quality gates)
+# Full test suite (795 default workspace tests + 20 #[ignore] benchmarks/stress tests, including 23 CI quality gates)
 cargo test --release --workspace
 ```
 
