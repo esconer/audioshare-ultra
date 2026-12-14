@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -27,6 +28,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,8 +121,14 @@ fun AppAudioSourcePickerDialog(
     val context = LocalContext.current
     var apps by remember { mutableStateOf<List<LaunchableAppItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    var searchQuery by remember { mutableStateOf("") }
-    var draftSelection by remember(selectedPackages) { mutableStateOf(selectedPackages) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var draftSelection by rememberSaveable(
+        selectedPackages,
+        stateSaver = listSaver<Set<String>, String>(
+            save = { it.toList() },
+            restore = { it.toSet() }
+        )
+    ) { mutableStateOf(selectedPackages) }
 
     LaunchedEffect(context) {
         loading = true
@@ -139,8 +148,13 @@ fun AppAudioSourcePickerDialog(
         }
     }
 
+    val tokens = LocalStudioTokens.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = tokens.surface1,
+        titleContentColor = tokens.textPrimary,
+        textContentColor = tokens.textSecondary,
+        shape = RoundedCornerShape(24.dp),
         title = {
             Text(
                 text = "Select Apps to Capture",
@@ -163,6 +177,8 @@ fun AppAudioSourcePickerDialog(
                     onValueChange = { searchQuery = it },
                     label = { Text("Filter apps") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = flagshipTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
@@ -185,7 +201,7 @@ fun AppAudioSourcePickerDialog(
                         }
                     }
                 }
-                HorizontalDivider(color = Color(0xFF243047))
+                HorizontalDivider(color = tokens.borderHair)
                 if (loading) {
                     Text(
                         text = "Loading installed apps...",

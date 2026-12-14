@@ -1,20 +1,47 @@
 use crate::crypto::{SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
+use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
 
-/// Protocol v2 magic. Bumped from 0xA3 so legacy 0.2.1 clients fail cleanly.
-pub const WIRE_MAGIC: u8 = 0xA4;
-pub const HEADER_LEN: usize = 16;
+/// Protocol v3 magic. Bumped from 0xA4 (v2) so legacy peers fail cleanly and
+/// can be identified via [`is_legacy_v2_packet`].
+pub const WIRE_MAGIC: u8 = 0xA5;
+/// Legacy protocol v2 magic retained strictly for version-mismatch detection.
+pub const WIRE_MAGIC_V2: u8 = 0xA4;
+/// Wire v3 header length: 16-byte AAD-protected body + 2-byte CRC-16-CCITT.
+pub const HEADER_LEN: usize = 18;
+/// Length of the AAD-protected prefix of [`WireHeader`] (bytes `0..16`).
+pub const HEADER_AAD_LEN: usize = 16;
 /// Encrypted trailer: 4-byte per-session salt + 16-byte Poly1305 tag.
 pub const MAC_TAG_LEN: usize = NONCE_SALT_LEN + AEAD_TAG_LEN;
+/// Maximum net encrypted payload budget (`primary + fec_n1 + fec_n2`) inside
+/// [`MAX_SAFE_UDP_PAYLOAD`] (1380 - 18 - 20 = 1342 bytes).
+pub const MAX_ENCRYPTED_PAYLOAD_LEN: usize = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - MAC_TAG_LEN;
 
-/// Protocol v2 feedback magic (legacy "ASULCTRL" is rejected).
-pub const CONTROL_FEEDBACK_MAGIC: &[u8; 8] = b"ASULCTR2";
-pub const CONTROL_FEEDBACK_LEN: usize = 36;
+/// Protocol v3 feedback magic (`ASULCTR3`).
+pub const CONTROL_FEEDBACK_MAGIC: &[u8; 8] = b"ASULCTR3";
+/// Legacy protocol v2 feedback magic retained strictly for version-mismatch detection.
+pub const CONTROL_FEEDBACK_MAGIC_V2: &[u8; 8] = b"ASULCTR2";
+/// Length of the authenticated feedback body before the 16-byte HMAC-SHA256 tag.
+pub const CONTROL_FEEDBACK_BODY_LEN: usize = 32;
+/// Total length of a wire v3 [`ClientFeedbackPacket`] (32 B body + 16 B HMAC-SHA256).
+pub const CONTROL_FEEDBACK_LEN: usize = CONTROL_FEEDBACK_BODY_LEN + AEAD_TAG_LEN;
+/// Protocol v3 Host -> Client state sync magic (`ASULHST3`).
+pub const HOST_STATE_MAGIC: &[u8; 8] = b"ASULHST3";
+/// Length of the authenticated Host -> Client state body before the 16-byte HMAC-SHA256 tag.
+pub const HOST_STATE_BODY_LEN: usize = 16;
+/// Total length of a wire v3 [`HostStatePacket`] (16 B body + 16 B HMAC-SHA256).
+pub const HOST_STATE_LEN: usize = HOST_STATE_BODY_LEN + AEAD_TAG_LEN;
+/// `HostStatePacket` flags bit 0: 5 ms gaming hard-lock active.
+pub const HOST_STATE_FLAG_GAMING_LOCK: u8 = 0x01;
+/// Legacy protocol v2 feedback length (20 B body + 16 B HMAC-SHA256).
+const CONTROL_FEEDBACK_V2_LEN: usize = 36;
+/// Legacy protocol v2 wire header length (14 B body + 2 B CRC-16).
+const HEADER_V2_LEN: usize = 16;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecMode {
-    /// 0.0ms Lookahead Reversible Mid-Side + 2nd-Order LPC Lossless
+    /// 0.0ms Lookahead Reversible Mid-Side + Adaptive 0/1/2-Order LPC Lossless
     StudioLosslessLpc = 0,
     /// Uncompressed Raw 16-bit PCM
     RawPcm16 = 1,
@@ -46,8 +73,88 @@ impl CodecMode {
     }
 }
 
-/// 36-Byte Client -> Host Authenticated & Replay-Protected Feedback Packet
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+/// Legacy `ClientFeedbackPacket::requested_mode` value disabling the 5 ms gaming hard-lock.
+pub const REQUESTED_MODE_GAMING_LOCK_OFF: u8 = 40;
+/// Legacy `ClientFeedbackPacket::requested_mode` value enabling the 5 ms gaming hard-lock.
+pub const REQUESTED_MODE_GAMING_LOCK_ON: u8 = 41;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Balanced`].
+pub const REQUESTED_MODE_PRESET_BALANCED: u8 = 42;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Gaming`].
+pub const REQUESTED_MODE_PRESET_GAMING: u8 = 43;
+/// `ClientFeedbackPacket::requested_mode` value selecting [`StreamPreset::Audiophile`].
+pub const REQUESTED_MODE_PRESET_AUDIOPHILE: u8 = 44;
+
+/// High-level streaming preset shared across host, client, JNI, CLI, and UIs.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamPreset {
+    #[default]
+    Balanced = 0,
+    Gaming = 1,
+    Audiophile = 2,
+}
+
+impl StreamPreset {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Gaming,
+            2 => Self::Audiophile,
+            _ => Self::Balanced,
+        }
+    }
+
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Gaming => "Gaming",
+            Self::Audiophile => "Audiophile",
+        }
+    }
+
+    #[inline]
+    pub fn to_requested_mode(self) -> u8 {
+        match self {
+            Self::Balanced => REQUESTED_MODE_PRESET_BALANCED,
+            Self::Gaming => REQUESTED_MODE_PRESET_GAMING,
+            Self::Audiophile => REQUESTED_MODE_PRESET_AUDIOPHILE,
+        }
+    }
+
+    #[inline]
+    pub fn from_requested_mode(mode: u8) -> Option<Self> {
+        match mode {
+            REQUESTED_MODE_PRESET_BALANCED => Some(Self::Balanced),
+            REQUESTED_MODE_PRESET_GAMING => Some(Self::Gaming),
+            REQUESTED_MODE_PRESET_AUDIOPHILE => Some(Self::Audiophile),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn default_quality_profile(self) -> QualityProfile {
+        match self {
+            Self::Balanced => QualityProfile::SmartAuto,
+            Self::Gaming => QualityProfile::LowLatencyCompressed,
+            Self::Audiophile => QualityProfile::StudioLossless,
+        }
+    }
+
+    #[inline]
+    pub fn enables_gaming_lock(self) -> bool {
+        matches!(self, Self::Gaming)
+    }
+}
+
+/// 48-Byte Client -> Host Authenticated & Replay-Protected Feedback Packet (v3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientFeedbackPacket {
     /// Rolling FEC recovery rate in permille (0..=1000, where 50 = 5.0% packet loss)
     pub fec_rate_permille: u16,
@@ -62,7 +169,8 @@ pub struct ClientFeedbackPacket {
     /// 11 = next, 12 = previous), a compressed-codec backend selection
     /// (20 = pure-Rust VBR, 21 = bundled Opus RLD), a compressed bitrate target
     /// (30 = 96, 31 = 160, 32 = 256, 33 = 320, 34 = 510 kbps), or the 5 ms
-    /// competitive gaming hard-lock (40 = off, 41 = on).
+    /// competitive gaming hard-lock (40 = off, 41 = on), or a high-level
+    /// [`StreamPreset`] (42 = Balanced, 43 = Gaming, 44 = Audiophile).
     pub requested_mode: u8,
     /// Measured downstream hardware/DAC presentation latency in milliseconds.
     /// This is intentionally separate from `bluetooth_delay_ms`: the host uses
@@ -71,6 +179,16 @@ pub struct ClientFeedbackPacket {
     pub hardware_delay_ms: u16,
     /// Strictly monotonic per-client sequence number preventing command replay.
     pub feedback_seq: u32,
+    /// True unrecovered packet loss rate in permille (0..=1000).
+    pub true_loss_permille: u16,
+    /// Late-arrival drop rate in permille (0..=1000).
+    pub late_drop_permille: u16,
+    /// 95th-percentile inter-arrival jitter in microseconds (0..=65535 us).
+    pub jitter_p95_us: u16,
+    /// Signed one-way delay gradient in tenths of a millisecond (ms * 10).
+    pub owd_gradient_ms_x10: i16,
+    /// Echoed host `WireHeader::tx_timestamp_us` for RTT estimation.
+    pub echo_tx_timestamp_us: u32,
     /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
     pub auth_tag: [u8; AEAD_TAG_LEN],
 }
@@ -84,28 +202,35 @@ impl ClientFeedbackPacket {
         out[13] = self.requested_mode;
         out[14..16].copy_from_slice(&self.hardware_delay_ms.to_be_bytes());
         out[16..20].copy_from_slice(&self.feedback_seq.to_be_bytes());
-        out[20..36].copy_from_slice(&self.auth_tag);
+        out[20..22].copy_from_slice(&self.true_loss_permille.to_be_bytes());
+        out[22..24].copy_from_slice(&self.late_drop_permille.to_be_bytes());
+        out[24..26].copy_from_slice(&self.jitter_p95_us.to_be_bytes());
+        out[26..28].copy_from_slice(&self.owd_gradient_ms_x10.to_be_bytes());
+        out[28..32].copy_from_slice(&self.echo_tx_timestamp_us.to_be_bytes());
+        out[32..48].copy_from_slice(&self.auth_tag);
     }
 
-    /// Encode, signing the 20-byte body when a session key is active. Without
+    /// Encode, signing the 32-byte body when a session key is active. Without
     /// a key the tag is explicitly zeroed (legacy unencrypted LAN/party mode).
     pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; CONTROL_FEEDBACK_LEN]) {
         self.encode(out);
         let tag = key
             .map(|k| {
-                let body: &[u8; 20] = out[..20].try_into().expect("20-byte feedback body");
+                let body: &[u8; CONTROL_FEEDBACK_BODY_LEN] = out[..CONTROL_FEEDBACK_BODY_LEN]
+                    .try_into()
+                    .expect("32-byte feedback body");
                 k.sign_feedback(body, self.feedback_seq)
             })
             .unwrap_or([0u8; AEAD_TAG_LEN]);
-        out[20..36].copy_from_slice(&tag);
+        out[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN].copy_from_slice(&tag);
     }
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < CONTROL_FEEDBACK_LEN || &buf[0..8] != CONTROL_FEEDBACK_MAGIC {
+        if buf.len() != CONTROL_FEEDBACK_LEN || &buf[0..8] != CONTROL_FEEDBACK_MAGIC {
             return None;
         }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];
-        auth_tag.copy_from_slice(&buf[20..36]);
+        auth_tag.copy_from_slice(&buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN]);
         Some(Self {
             fec_rate_permille: u16::from_be_bytes([buf[8], buf[9]]),
             bluetooth_delay_ms: u16::from_be_bytes([buf[10], buf[11]]),
@@ -113,6 +238,11 @@ impl ClientFeedbackPacket {
             requested_mode: buf[13],
             hardware_delay_ms: u16::from_be_bytes([buf[14], buf[15]]),
             feedback_seq: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            true_loss_permille: u16::from_be_bytes([buf[20], buf[21]]),
+            late_drop_permille: u16::from_be_bytes([buf[22], buf[23]]),
+            jitter_p95_us: u16::from_be_bytes([buf[24], buf[25]]),
+            owd_gradient_ms_x10: i16::from_be_bytes([buf[26], buf[27]]),
+            echo_tx_timestamp_us: u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]),
             auth_tag,
         })
     }
@@ -122,7 +252,8 @@ impl ClientFeedbackPacket {
     pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
         let packet = Self::decode(buf)?;
         if let Some(key) = key {
-            let body: &[u8; 20] = buf[..20].try_into().ok()?;
+            let body: &[u8; CONTROL_FEEDBACK_BODY_LEN] =
+                buf[..CONTROL_FEEDBACK_BODY_LEN].try_into().ok()?;
             if !key.verify_feedback(body, packet.feedback_seq, &packet.auth_tag) {
                 return None;
             }
@@ -134,12 +265,124 @@ impl ClientFeedbackPacket {
     }
 }
 
+/// 32-Byte Host -> Client Authenticated State Sync Packet (`ASULHST3`).
+///
+/// Sent on client join and whenever the host changes its [`StreamPreset`] or
+/// [`QualityProfile`], keeping Android / remote client UIs synchronized with
+/// the PC host without adding any per-audio-packet wire overhead. Older v3
+/// clients that do not recognize `ASULHST3` ignore it cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostStatePacket {
+    /// Active [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile).
+    pub stream_preset: u8,
+    /// Active [`QualityProfile`] (`0`..=`4`).
+    pub quality_profile: u8,
+    /// Whether the 5 ms gaming hard-lock is active for this stream state.
+    pub gaming_lock: bool,
+    /// Strictly monotonic per-host state revision (starts at `1`).
+    pub state_seq: u32,
+    /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl HostStatePacket {
+    pub fn encode(&self, out: &mut [u8; HOST_STATE_LEN]) {
+        out[0..8].copy_from_slice(HOST_STATE_MAGIC);
+        out[8] = self.stream_preset;
+        out[9] = self.quality_profile;
+        out[10] = if self.gaming_lock {
+            HOST_STATE_FLAG_GAMING_LOCK
+        } else {
+            0
+        };
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.state_seq.to_be_bytes());
+        out[16..32].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Encode and sign with domain-separated HMAC-SHA256 when a session key is active.
+    pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; HOST_STATE_LEN]) {
+        self.encode(out);
+        let tag = key
+            .map(|k| {
+                let body: &[u8; HOST_STATE_BODY_LEN] = out[..HOST_STATE_BODY_LEN]
+                    .try_into()
+                    .expect("16-byte host state body");
+                k.sign_host_state(body, self.state_seq)
+            })
+            .unwrap_or([0u8; AEAD_TAG_LEN]);
+        out[HOST_STATE_BODY_LEN..HOST_STATE_LEN].copy_from_slice(&tag);
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != HOST_STATE_LEN || &buf[0..8] != HOST_STATE_MAGIC {
+            return None;
+        }
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[HOST_STATE_BODY_LEN..HOST_STATE_LEN]);
+        Some(Self {
+            stream_preset: buf[8],
+            quality_profile: buf[9],
+            gaming_lock: (buf[10] & HOST_STATE_FLAG_GAMING_LOCK) != 0,
+            state_seq: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify the 128-bit HMAC-SHA256 tag (or require a zero tag
+    /// when unencrypted).
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        let packet = Self::decode(buf)?;
+        if let Some(key) = key {
+            let body: &[u8; HOST_STATE_BODY_LEN] =
+                buf[..HOST_STATE_BODY_LEN].try_into().ok()?;
+            if !key.verify_host_state(body, packet.state_seq, &packet.auth_tag) {
+                return None;
+            }
+        } else if packet.auth_tag != [0u8; AEAD_TAG_LEN] {
+            return None;
+        }
+        Some(packet)
+    }
+}
+
+/// Detect a legacy protocol v2 (`ASULCTR2`, >= 36 B) feedback packet so hosts
+/// can surface an "Update app to v1.1" version-mismatch banner instead of
+/// silently dropping control traffic.
+#[inline]
+pub fn is_legacy_v2_feedback(buf: &[u8]) -> bool {
+    buf.len() >= CONTROL_FEEDBACK_V2_LEN && &buf[0..8] == CONTROL_FEEDBACK_MAGIC_V2
+}
+
+/// Detect a legacy protocol v2 (`0xA4`) audio packet with a valid v2 CRC-16
+/// over bytes `0..14` so peers can surface an "Update app to v1.1" banner.
+#[inline]
+pub fn is_legacy_v2_packet(buf: &[u8]) -> bool {
+    if buf.len() < HEADER_V2_LEN || buf[0] != WIRE_MAGIC_V2 {
+        return false;
+    }
+    let expected = WireHeader::compute_crc16_slice(&buf[..14]);
+    let actual = u16::from_be_bytes([buf[14], buf[15]]);
+    expected == actual
+}
+
 /// Replay gate for authenticated feedback. Unencrypted LAN/party feedback has
 /// no sequence guarantee, so the check applies only when a session key is
-/// active. Used by both HostEngine and PhoneMicTransmitter.
+/// active.
+///
+/// Uses signed modular `u32` wraparound arithmetic matching
+/// [`FeedbackReplayWindow`] and rejects reserved sequence `0` when
+/// authenticated. Prefer [`FeedbackReplayWindow`] for production receivers
+/// that need out-of-order tolerance.
 #[inline]
 pub fn feedback_is_replay(authenticated: bool, seq: u32, last_seq: u32) -> bool {
-    authenticated && seq <= last_seq
+    if !authenticated {
+        return false;
+    }
+    if seq == 0 {
+        return true;
+    }
+    last_seq != 0 && (seq.wrapping_sub(last_seq) as i32) <= 0
 }
 
 /// Sliding replay window for authenticated feedback sequence numbers.
@@ -168,8 +411,14 @@ impl FeedbackReplayWindow {
         if seq == 0 {
             return false;
         }
-        if seq > self.max_seq {
-            let delta = seq - self.max_seq;
+        if self.bitmap == 0 {
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let diff = seq.wrapping_sub(self.max_seq) as i32;
+        if diff > 0 {
+            let delta = diff as u32;
             // Shift the window forward by the jump. A delta of 64 or more
             // subsumes the entire bitmap, so start from a clean one.
             if delta >= 64 {
@@ -181,9 +430,9 @@ impl FeedbackReplayWindow {
             self.max_seq = seq;
             return true;
         }
-        // seq <= max_seq: accept only if it is within the last 63 numbers and
-        // has not already been seen.
-        let delta = self.max_seq - seq;
+        // seq <= max_seq (modular): accept only if it is within the last 63
+        // numbers and has not already been seen.
+        let delta = self.max_seq.wrapping_sub(seq);
         if delta < 64 {
             let bit = 1u64 << delta;
             if self.bitmap & bit != 0 {
@@ -197,7 +446,7 @@ impl FeedbackReplayWindow {
     }
 }
 
-/// 16-Byte Wire Header (64-bit aligned, big-endian network serialization)
+/// 18-Byte Wire Header v3 (big-endian network serialization, 16 B AAD + 2 B CRC-16)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireHeader {
     pub mode: CodecMode,
@@ -206,8 +455,8 @@ pub struct WireHeader {
     pub sequence: u16,
     pub tx_timestamp_us: u32,
     pub primary_len: u16,
-    pub fec_n1_len: u8,
-    pub fec_n2_len: u8,
+    pub fec_n1_len: u16,
+    pub fec_n2_len: u16,
     pub host_volume: u8,
     pub stream_id: u8,
     pub header_crc16: u16,
@@ -226,10 +475,11 @@ pub enum WireError {
 }
 
 impl WireHeader {
-    /// Branchless L1-cache 256-entry byte lookup table for CRC-16-CCITT (poly 0x1021).
-    /// Halves the dependent lookup chain from 28 nibble steps to 14 byte steps per header.
-    const CRC16_BYTE_LUT: [u16; 256] = {
-        let mut table = [0u16; 256];
+    /// L1-cache Slice-by-16 lookup tables (8 KB) for CRC-16-CCITT (poly 0x1021).
+    /// `table[0]` is the standard 1-byte LUT; `table[k]` folds one additional zero
+    /// byte per level so 8-byte slices and 16-byte wire headers execute with full ILP.
+    const CRC16_SLICE_LUT: [[u16; 256]; 16] = {
+        let mut tables = [[0u16; 256]; 16];
         let mut i = 0usize;
         while i < 256 {
             let mut crc = (i as u16) << 8;
@@ -242,53 +492,154 @@ impl WireHeader {
                 }
                 bit += 1;
             }
-            table[i] = crc;
+            tables[0][i] = crc;
             i += 1;
         }
-        table
+        let mut t = 1usize;
+        while t < 16 {
+            let mut j = 0usize;
+            while j < 256 {
+                let prev = tables[t - 1][j];
+                tables[t][j] = (prev << 8) ^ tables[0][(prev >> 8) as usize];
+                j += 1;
+            }
+            t += 1;
+        }
+        tables
     };
 
     #[inline]
-    pub fn compute_crc16(bytes_14: &[u8; 14]) -> u16 {
+    pub(crate) fn compute_crc16_slice(bytes: &[u8]) -> u16 {
+        if let Ok(arr) = <&[u8; HEADER_AAD_LEN]>::try_from(bytes) {
+            return Self::compute_crc16(arr);
+        }
+        let t = &Self::CRC16_SLICE_LUT;
         let mut crc: u16 = 0xFFFF;
-        for &b in bytes_14 {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            crc = t[7][(((crc >> 8) as u8) ^ c[0]) as usize]
+                ^ t[6][((crc as u8) ^ c[1]) as usize]
+                ^ t[5][c[2] as usize]
+                ^ t[4][c[3] as usize]
+                ^ t[3][c[4] as usize]
+                ^ t[2][c[5] as usize]
+                ^ t[1][c[6] as usize]
+                ^ t[0][c[7] as usize];
+        }
+        for &b in rem {
             let idx = ((crc >> 8) as u8) ^ b;
-            crc = (crc << 8) ^ Self::CRC16_BYTE_LUT[idx as usize];
+            crc = (crc << 8) ^ t[0][idx as usize];
         }
         crc
+    }
+
+    #[inline]
+    fn compute_crc16_lut(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        let t = &Self::CRC16_SLICE_LUT;
+        // All 16 table lookups are data-independent (init CRC = 0xFFFF XORs into
+        // bytes 0 and 1), eliminating serial dependency across the 16-byte header.
+        let a = t[15][(bytes_16[0] ^ 0xFF) as usize]
+            ^ t[14][(bytes_16[1] ^ 0xFF) as usize]
+            ^ t[13][bytes_16[2] as usize]
+            ^ t[12][bytes_16[3] as usize];
+        let b = t[11][bytes_16[4] as usize]
+            ^ t[10][bytes_16[5] as usize]
+            ^ t[9][bytes_16[6] as usize]
+            ^ t[8][bytes_16[7] as usize];
+        let c = t[7][bytes_16[8] as usize]
+            ^ t[6][bytes_16[9] as usize]
+            ^ t[5][bytes_16[10] as usize]
+            ^ t[4][bytes_16[11] as usize];
+        let d = t[3][bytes_16[12] as usize]
+            ^ t[2][bytes_16[13] as usize]
+            ^ t[1][bytes_16[14] as usize]
+            ^ t[0][bytes_16[15] as usize];
+        (a ^ b) ^ (c ^ d)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "pclmulqdq", enable = "ssse3")]
+    unsafe fn compute_crc16_pclmulqdq(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        unsafe {
+            use core::arch::x86_64::*;
+            // GF(2)[x] Barrett reduction mod P(x) = x^16 + x^12 + x^5 + 1 (0x11021):
+            //   K80  = x^80 mod P = 0xEB23
+            //   K48  = x^48 mod P = 0xAA51
+            //   MU48 = floor(x^48 / P) = 0x1_1130_3471
+            let v_raw = _mm_loadu_si128(bytes_16.as_ptr() as *const __m128i);
+            let bswap = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+            let init = _mm_set_epi64x(0xFFFF_0000_0000_0000u64 as i64, 0);
+            let v = _mm_xor_si128(_mm_shuffle_epi8(v_raw, bswap), init);
+
+            let k80_k48 = _mm_set_epi64x(0xAA51, 0xEB23);
+            // 128 -> 80 bits: clmul(hi64, K80) ^ (lo64 << 16)
+            let p1 = _mm_clmulepi64_si128(v, k80_k48, 0x01);
+            let lo_sh = _mm_slli_si128(_mm_move_epi64(v), 2);
+            let s = _mm_xor_si128(p1, lo_sh);
+
+            // 80 -> 48 bits: clmul(s >> 48, K48) ^ (s & 0xFFFF_FFFF_FFFF)
+            let s_hi32 = _mm_srli_si128(s, 6);
+            let p2 = _mm_clmulepi64_si128(s_hi32, k80_k48, 0x10);
+            let mask48 = _mm_set_epi64x(0, 0x0000_FFFF_FFFF_FFFF);
+            let r48 = _mm_xor_si128(p2, _mm_and_si128(s, mask48));
+
+            // 48 -> 16 bits via Barrett reduction: q = (a32 * MU48) >> 32, crc = (q * P ^ r48) & 0xFFFF
+            let mu_p = _mm_set_epi64x(0x1_1021, 0x1_1130_3471);
+            let a32 = _mm_srli_epi64(r48, 16);
+            let q = _mm_srli_epi64(_mm_clmulepi64_si128(a32, mu_p, 0x00), 32);
+            let qp = _mm_clmulepi64_si128(q, mu_p, 0x10);
+            _mm_cvtsi128_si32(_mm_xor_si128(qp, r48)) as u16
+        }
+    }
+
+    #[inline]
+    pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::sync::atomic::{AtomicU8, Ordering};
+            static CRC_FEAT_CACHE: AtomicU8 = AtomicU8::new(0);
+            let mut f = CRC_FEAT_CACHE.load(Ordering::Relaxed);
+            if f == 0 {
+                f = if std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                {
+                    2
+                } else {
+                    1
+                };
+                CRC_FEAT_CACHE.store(f, Ordering::Relaxed);
+            }
+            if f == 2 {
+                // SAFETY: Fixed 16-byte array and gated 1-to-1 by PCLMULQDQ+SSSE3 runtime detection.
+                return unsafe { Self::compute_crc16_pclmulqdq(bytes_16) };
+            }
+        }
+        Self::compute_crc16_lut(bytes_16)
     }
 
     #[inline]
     pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
         let flags = ((self.mode as u8) & 0x07)
             | ((self.subframe_count & 0x07) << 3)
-            | (if self.encrypted { 0x40 } else { 0 });
+            | ((self.encrypted as u8) << 6);
 
-        let seq_be = self.sequence.to_be_bytes();
-        let ts_be = self.tx_timestamp_us.to_be_bytes();
-        let prim_be = self.primary_len.to_be_bytes();
+        // Build the 16-byte AAD header as a single u128 so CRC-16's 16-byte SIMD load
+        // avoids a store-to-load forwarding stall from split 8-byte stores.
+        let w0: u64 = ((WIRE_MAGIC as u64) << 56)
+            | ((flags as u64) << 48)
+            | ((self.sequence as u64) << 32)
+            | (self.tx_timestamp_us as u64);
+        let w1: u64 = ((self.primary_len as u64) << 48)
+            | ((self.fec_n1_len as u64) << 32)
+            | ((self.fec_n2_len as u64) << 16)
+            | ((self.host_volume as u64) << 8)
+            | (self.stream_id as u64);
+        let first_16: [u8; HEADER_AAD_LEN] = (((w0 as u128) << 64) | (w1 as u128)).to_be_bytes();
 
-        let first_14: [u8; 14] = [
-            WIRE_MAGIC,
-            flags,
-            seq_be[0],
-            seq_be[1],
-            ts_be[0],
-            ts_be[1],
-            ts_be[2],
-            ts_be[3],
-            prim_be[0],
-            prim_be[1],
-            self.fec_n1_len,
-            self.fec_n2_len,
-            self.host_volume,
-            self.stream_id,
-        ];
-
-        let crc = Self::compute_crc16(&first_14).to_be_bytes();
-        out[..14].copy_from_slice(&first_14);
-        out[14] = crc[0];
-        out[15] = crc[1];
+        let crc = Self::compute_crc16(&first_16).to_be_bytes();
+        out[..HEADER_AAD_LEN].copy_from_slice(&first_16);
+        out[16] = crc[0];
+        out[17] = crc[1];
     }
 
     #[inline]
@@ -296,18 +647,22 @@ impl WireHeader {
         if buf.len() < HEADER_LEN {
             return Err(WireError::PacketTooShort);
         }
-        if buf[0] != WIRE_MAGIC {
+        if buf.len() > MAX_SAFE_UDP_PAYLOAD {
+            return Err(WireError::PacketExceedsMtu);
+        }
+        let hdr: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
+        if hdr[0] != WIRE_MAGIC {
             return Err(WireError::InvalidMagic);
         }
 
-        let first_14: &[u8; 14] = buf[..14].try_into().unwrap();
-        let expected_crc = Self::compute_crc16(first_14);
-        let actual_crc = u16::from_be_bytes([buf[14], buf[15]]);
+        let first_16: &[u8; HEADER_AAD_LEN] = hdr[..HEADER_AAD_LEN].try_into().unwrap();
+        let expected_crc = Self::compute_crc16(first_16);
+        let actual_crc = u16::from_be_bytes([hdr[16], hdr[17]]);
         if expected_crc != actual_crc {
             return Err(WireError::HeaderCrcMismatch);
         }
 
-        let flags = buf[1];
+        let flags = hdr[1];
         let mode = CodecMode::from_u8(flags & 0x07).ok_or(WireError::InvalidCodecMode)?;
         let subframe_count = (flags >> 3) & 0x07;
         // The host bundles at most four 2.5ms subframes per datagram, and a
@@ -318,13 +673,19 @@ impl WireHeader {
         }
         let encrypted = (flags & 0x40) != 0;
 
-        let sequence = u16::from_be_bytes([buf[2], buf[3]]);
-        let tx_timestamp_us = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let primary_len = u16::from_be_bytes([buf[8], buf[9]]);
-        let fec_n1_len = buf[10];
-        let fec_n2_len = buf[11];
-        let host_volume = buf[12];
-        let stream_id = buf[13];
+        let w0 = u64::from_be_bytes([
+            hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+        ]);
+        let w1 = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        let sequence = (w0 >> 32) as u16;
+        let tx_timestamp_us = w0 as u32;
+        let primary_len = (w1 >> 48) as u16;
+        let fec_n1_len = (w1 >> 32) as u16;
+        let fec_n2_len = (w1 >> 16) as u16;
+        let host_volume = (w1 >> 8) as u8;
+        let stream_id = w1 as u8;
 
         let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
         let total_expected = HEADER_LEN
@@ -333,7 +694,10 @@ impl WireHeader {
             + (fec_n2_len as usize)
             + mac_extra;
 
-        if buf.len() < total_expected {
+        if total_expected > MAX_SAFE_UDP_PAYLOAD {
+            return Err(WireError::PacketExceedsMtu);
+        }
+        if buf.len() != total_expected {
             return Err(WireError::PayloadLengthMismatch);
         }
 
@@ -380,7 +744,7 @@ impl<'a> ParsedPacket<'a> {
         })
     }
 
-    /// Parse and verify/decrypt in-place with ChaCha20-Poly1305 AEAD (v2).
+    /// Parse and verify/decrypt in-place with ChaCha20-Poly1305 AEAD (v3).
     #[inline]
     pub fn parse_and_decrypt(
         datagram: &'a mut [u8],
@@ -394,7 +758,7 @@ impl<'a> ParsedPacket<'a> {
 
         if header.encrypted {
             let key = session_key.ok_or(WireError::AuthenticationFailed)?;
-            let header_14: [u8; 14] = datagram[..14]
+            let header_16: [u8; HEADER_AAD_LEN] = datagram[..HEADER_AAD_LEN]
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
             let salt: [u8; NONCE_SALT_LEN] = datagram[payload_end..payload_end + NONCE_SALT_LEN]
@@ -405,7 +769,7 @@ impl<'a> ParsedPacket<'a> {
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
             if !key.decrypt_audio_in_place(
-                &header_14,
+                &header_16,
                 &header,
                 &salt,
                 &mut datagram[HEADER_LEN..payload_end],
@@ -458,37 +822,39 @@ pub fn pack_datagram_with_key(
     let mac_extra = if header.encrypted { MAC_TAG_LEN } else { 0 };
     let total_len = HEADER_LEN + primary.len() + fec_n1.len() + fec_n2.len() + mac_extra;
 
-    if total_len > MAX_SAFE_UDP_PAYLOAD
-        || fec_n1.len() > u8::MAX as usize
-        || fec_n2.len() > u8::MAX as usize
-    {
+    if total_len > MAX_SAFE_UDP_PAYLOAD {
         return Err(WireError::PacketExceedsMtu);
     }
 
     header.primary_len = primary.len() as u16;
-    header.fec_n1_len = fec_n1.len() as u8;
-    header.fec_n2_len = fec_n2.len() as u8;
+    header.fec_n1_len = fec_n1.len() as u16;
+    header.fec_n2_len = fec_n2.len() as u16;
 
-    let mut hdr_bytes = [0u8; HEADER_LEN];
-    header.encode(&mut hdr_bytes);
-    out_buf[..HEADER_LEN].copy_from_slice(&hdr_bytes);
+    {
+        let hdr_slot: &mut [u8; HEADER_LEN] = (&mut out_buf[..HEADER_LEN]).try_into().unwrap();
+        header.encode(hdr_slot);
+    }
 
     let mut cursor = HEADER_LEN;
-    out_buf[cursor..cursor + primary.len()].copy_from_slice(primary);
-    cursor += primary.len();
-
-    out_buf[cursor..cursor + fec_n1.len()].copy_from_slice(fec_n1);
-    cursor += fec_n1.len();
-
-    out_buf[cursor..cursor + fec_n2.len()].copy_from_slice(fec_n2);
-    cursor += fec_n2.len();
+    if !primary.is_empty() {
+        out_buf[cursor..cursor + primary.len()].copy_from_slice(primary);
+        cursor += primary.len();
+    }
+    if !fec_n1.is_empty() {
+        out_buf[cursor..cursor + fec_n1.len()].copy_from_slice(fec_n1);
+        cursor += fec_n1.len();
+    }
+    if !fec_n2.is_empty() {
+        out_buf[cursor..cursor + fec_n2.len()].copy_from_slice(fec_n2);
+        cursor += fec_n2.len();
+    }
 
     if let Some(key) = session_key {
-        let header_14: [u8; 14] = hdr_bytes[..14]
+        let header_16: [u8; HEADER_AAD_LEN] = out_buf[..HEADER_AAD_LEN]
             .try_into()
-            .expect("14-byte wire header prefix");
+            .expect("16-byte wire header prefix");
         let (salt, tag) =
-            key.encrypt_audio_in_place(&header_14, &header, &mut out_buf[HEADER_LEN..cursor]);
+            key.encrypt_audio_in_place(&header_16, &header, &mut out_buf[HEADER_LEN..cursor]);
         out_buf[cursor..cursor + NONCE_SALT_LEN].copy_from_slice(&salt);
         out_buf[cursor + NONCE_SALT_LEN..cursor + MAC_TAG_LEN].copy_from_slice(&tag);
         cursor += MAC_TAG_LEN;
@@ -522,8 +888,10 @@ mod tests {
         };
 
         let primary = [0xAAu8; 100];
-        let fec1 = [0xBBu8; 124];
-        let len = pack_datagram_with_key(hdr, &primary, &fec1, &[], Some(&key), &mut buf).unwrap();
+        let fec1 = [0xBBu8; 320]; // > 255 B proves u16 FEC length works
+        let fec2 = [0xCCu8; 280];
+        let len =
+            pack_datagram_with_key(hdr, &primary, &fec1, &fec2, Some(&key), &mut buf).unwrap();
 
         // Wrong key must fail authentication
         let mut copy_wrong = buf;
@@ -536,6 +904,58 @@ mod tests {
         let parsed = ParsedPacket::parse_and_decrypt(&mut buf[..len], Some(&key)).unwrap();
         assert_eq!(parsed.primary_payload, &primary);
         assert_eq!(parsed.fec_n1_payload, &fec1);
+        assert_eq!(parsed.fec_n2_payload, &fec2);
+        assert_eq!(parsed.header.fec_n1_len, 320);
+        assert_eq!(parsed.header.fec_n2_len, 280);
+    }
+
+    #[test]
+    fn test_mtu_boundary_1380_pass_and_1381_reject() {
+        let key = SessionKey::from_pin("4829");
+        let hdr = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 2,
+            encrypted: true,
+            sequence: 10,
+            tx_timestamp_us: 5000,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        assert_eq!(HEADER_LEN, 18);
+        assert_eq!(MAX_ENCRYPTED_PAYLOAD_LEN, 1342);
+
+        // Exact 1380 B encrypted datagram (18 + 642 + 350 + 350 + 20 = 1380) must pass.
+        let primary = vec![0x11u8; 642];
+        let fec1 = vec![0x22u8; 350];
+        let fec2 = vec![0x33u8; 350];
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let len =
+            pack_datagram_with_key(hdr, &primary, &fec1, &fec2, Some(&key), &mut buf).unwrap();
+        assert_eq!(len, MAX_SAFE_UDP_PAYLOAD);
+        let mut rx = buf;
+        let parsed = ParsedPacket::parse_and_decrypt(&mut rx[..len], Some(&key)).unwrap();
+        assert_eq!(parsed.primary_payload.len(), 642);
+        assert_eq!(parsed.fec_n1_payload.len(), 350);
+        assert_eq!(parsed.fec_n2_payload.len(), 350);
+
+        // 1381 B encrypted datagram must be rejected on pack.
+        let primary_over = vec![0x11u8; 643];
+        assert_eq!(
+            pack_datagram_with_key(hdr, &primary_over, &fec1, &fec2, Some(&key), &mut buf).err(),
+            Some(WireError::PacketExceedsMtu)
+        );
+
+        // 1381 B slice must be rejected on decode.
+        let mut over_buf = vec![0u8; MAX_SAFE_UDP_PAYLOAD + 1];
+        over_buf[..MAX_SAFE_UDP_PAYLOAD].copy_from_slice(&buf);
+        assert_eq!(
+            WireHeader::decode(&over_buf).err(),
+            Some(WireError::PacketExceedsMtu)
+        );
     }
 
     #[test]
@@ -556,25 +976,18 @@ mod tests {
         };
         let primary = [0x5Au8; 64];
         let mut packed = [0u8; MAX_SAFE_UDP_PAYLOAD];
-        let len = pack_datagram_with_key(
-            hdr,
-            &primary,
-            &[],
-            &[],
-            Some(&key),
-            &mut packed,
-        )
-        .unwrap();
+        let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut packed).unwrap();
 
         // The CRC is deliberately unkeyed, so an attacker can rewrite any
-        // header byte and repair bytes 14..16. Fields that influence playback
+        // header byte and repair bytes 16..18. Fields that influence playback
         // must still be covered by the keyed MAC.
-        for (offset, tampered) in [(12usize, 5u8), (13, 9)] {
+        for (offset, tampered) in [(14usize, 5u8), (15, 9)] {
             let mut copy = packed;
             copy[offset] = tampered;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
 
             assert_eq!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).err(),
@@ -651,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn test_feedback_authentication_rejects_forgery_and_tampering() {
+    fn test_feedback_v3_roundtrip_and_hmac_tamper_rejection() {
         let key = SessionKey::from_pin("4829");
         let wrong_key = SessionKey::from_pin("0000");
         let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
@@ -662,18 +1075,29 @@ mod tests {
             client_volume: 76,
             requested_mode: 20,
             feedback_seq: 1,
+            true_loss_permille: 12,
+            late_drop_permille: 5,
+            jitter_p95_us: 4_850,
+            owd_gradient_ms_x10: -35,
+            echo_tx_timestamp_us: 0xDEAD_BEEF,
             auth_tag: [0u8; AEAD_TAG_LEN],
         };
 
+        assert_eq!(CONTROL_FEEDBACK_LEN, 48);
         packet.encode_signed(Some(&key), &mut buf);
         let decoded =
             ClientFeedbackPacket::decode_verified(&buf, Some(&key)).expect("signed feedback");
         assert_eq!(decoded.fec_rate_permille, 37);
         assert_eq!(decoded.requested_mode, 20);
         assert_eq!(decoded.bluetooth_delay_ms, 142);
+        assert_eq!(decoded.hardware_delay_ms, 21);
+        assert_eq!(decoded.true_loss_permille, 12);
+        assert_eq!(decoded.late_drop_permille, 5);
+        assert_eq!(decoded.jitter_p95_us, 4_850);
+        assert_eq!(decoded.owd_gradient_ms_x10, -35);
+        assert_eq!(decoded.echo_tx_timestamp_us, 0xDEAD_BEEF);
 
-        // Wrong key, unsigned legacy packet, and a tampered command must all
-        // be rejected while a key is configured.
+        // Wrong key and unsigned packets must be rejected while a key is configured.
         assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&wrong_key)).is_none());
         let unsigned = ClientFeedbackPacket {
             auth_tag: [0u8; AEAD_TAG_LEN],
@@ -682,13 +1106,23 @@ mod tests {
         unsigned.encode(&mut buf);
         assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&key)).is_none());
 
+        // Flipping ANY single byte in the 48-byte signed feedback packet must fail verification.
         packet.encode_signed(Some(&key), &mut buf);
-        buf[13] = 21; // swap the codec backend command after signing
-        assert!(ClientFeedbackPacket::decode_verified(&buf, Some(&key)).is_none());
+        for offset in 0..CONTROL_FEEDBACK_LEN {
+            let mut tampered = buf;
+            tampered[offset] ^= 0x01;
+            assert!(
+                ClientFeedbackPacket::decode_verified(&tampered, Some(&key)).is_none(),
+                "tampered feedback byte {offset} must fail HMAC-SHA256 verification"
+            );
+        }
 
         // Without a key the control plane remains backward compatible.
         packet.encode_signed(None, &mut buf);
-        assert_eq!(&buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_eq!(
+            &buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(ClientFeedbackPacket::decode_verified(&buf, None).is_some());
     }
 
@@ -702,11 +1136,14 @@ mod tests {
             client_volume: 76,
             requested_mode: 20,
             feedback_seq: 1,
-            auth_tag: [0u8; AEAD_TAG_LEN],
+            ..Default::default()
         };
         let mut signed_buf = [0u8; CONTROL_FEEDBACK_LEN];
         packet.encode_signed(Some(&key), &mut signed_buf);
-        assert_ne!(&signed_buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_ne!(
+            &signed_buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(
             ClientFeedbackPacket::decode_verified(&signed_buf, None).is_none(),
             "unencrypted host must reject PIN-encrypted feedback"
@@ -715,7 +1152,10 @@ mod tests {
         // A genuinely unencrypted client (zeroed tag) must still be admitted.
         let mut unsigned_buf = [0u8; CONTROL_FEEDBACK_LEN];
         packet.encode_signed(None, &mut unsigned_buf);
-        assert_eq!(&unsigned_buf[20..36], &[0u8; AEAD_TAG_LEN]);
+        assert_eq!(
+            &unsigned_buf[CONTROL_FEEDBACK_BODY_LEN..CONTROL_FEEDBACK_LEN],
+            &[0u8; AEAD_TAG_LEN]
+        );
         assert!(ClientFeedbackPacket::decode_verified(&unsigned_buf, None).is_some());
     }
 
@@ -739,28 +1179,30 @@ mod tests {
         let mut packed = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut packed).unwrap();
 
-        // Header AAD bytes 0..14: repair the unkeyed CRC so decode succeeds,
+        // Header AAD bytes 0..16: repair the unkeyed CRC so decode succeeds,
         // proving the AEAD tag (not the CRC) binds those fields.
-        // 8..12 are the length fields: changing them alters framing and is
+        // 8..14 are the length fields: changing them alters framing and is
         // rejected structurally before the AEAD step (still a hard failure).
-        for offset in [1usize, 2, 3, 4, 5, 6, 7, 12, 13] {
+        for offset in [1usize, 2, 3, 4, 5, 6, 7, 14, 15] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
             assert_eq!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).err(),
                 Some(WireError::AuthenticationFailed),
                 "header byte {offset} must be AEAD-authenticated"
             );
         }
-        for offset in [8usize, 9, 10, 11] {
+        for offset in [8usize, 9, 10, 11, 12, 13] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
-            let crc = WireHeader::compute_crc16(copy[..14].try_into().unwrap()).to_be_bytes();
-            copy[14] = crc[0];
-            copy[15] = crc[1];
+            let crc = WireHeader::compute_crc16(copy[..HEADER_AAD_LEN].try_into().unwrap())
+                .to_be_bytes();
+            copy[16] = crc[0];
+            copy[17] = crc[1];
             assert!(
                 ParsedPacket::parse_and_decrypt(&mut copy[..len], Some(&key)).is_err(),
                 "tampered length byte {offset} must be rejected"
@@ -768,7 +1210,12 @@ mod tests {
         }
         // Salt, ciphertext and tag bits.
         let payload_start = HEADER_LEN + primary.len();
-        for offset in [payload_start, payload_start + NONCE_SALT_LEN, payload_start + MAC_TAG_LEN - 1, HEADER_LEN] {
+        for offset in [
+            payload_start,
+            payload_start + NONCE_SALT_LEN,
+            payload_start + MAC_TAG_LEN - 1,
+            HEADER_LEN,
+        ] {
             let mut copy = packed;
             copy[offset] ^= 0x01;
             assert_eq!(
@@ -781,12 +1228,9 @@ mod tests {
 
     #[test]
     fn test_authenticated_feedback_replay_is_rejected() {
-        // Acceptance: replaying a captured authenticated packet with
-        // feedback_seq <= last_feedback_seq is rejected; a fresh seq passes.
         assert!(feedback_is_replay(true, 5, 5));
         assert!(feedback_is_replay(true, 4, 5));
         assert!(!feedback_is_replay(true, 6, 5));
-        // Unencrypted LAN/party feedback is intentionally not replay-checked.
         assert!(!feedback_is_replay(false, 1, 5));
     }
 
@@ -799,9 +1243,11 @@ mod tests {
             assert!(w.check_and_accept(true, seq), "fresh seq {seq} must pass");
         }
         assert_eq!(w.max_seq, 4);
-        // Replays of any already-seen sequence are rejected, including the max.
         for seq in [4, 3, 2, 1] {
-            assert!(!w.check_and_accept(true, seq), "duplicate seq {seq} must fail");
+            assert!(
+                !w.check_and_accept(true, seq),
+                "duplicate seq {seq} must fail"
+            );
         }
         assert_eq!(w.max_seq, 4, "rejects must not move the window");
     }
@@ -810,16 +1256,13 @@ mod tests {
     fn test_feedback_replay_window_reorder_within_63() {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 100));
-        // 100 - 37 == 63: the oldest sequence still inside the window.
         assert!(w.check_and_accept(true, 37));
-        // Everything between is out of order but still fresh.
         for seq in (38..100).rev() {
             assert!(
                 w.check_and_accept(true, seq),
                 "reordered in-window seq {seq} must pass"
             );
         }
-        // Once seen, each is a duplicate.
         for seq in [50, 37, 100] {
             assert!(!w.check_and_accept(true, seq), "seen seq {seq} must fail");
         }
@@ -830,9 +1273,7 @@ mod tests {
     fn test_feedback_replay_window_rejects_older_than_63() {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 100));
-        // 100 - 36 == 64: outside the 63-slot history.
         assert!(!w.check_and_accept(true, 36));
-        // Rejecting a too-old packet must not disturb state.
         assert!(w.check_and_accept(true, 101));
         assert!(!w.check_and_accept(true, 100), "101's predecessor was seen");
     }
@@ -842,7 +1283,6 @@ mod tests {
         let mut w = FeedbackReplayWindow::default();
         assert!(w.check_and_accept(true, 10));
         assert!(w.check_and_accept(true, 20));
-        // A jump >= 64 zeroes the bitmap, so old sequences are fully forgotten.
         assert!(w.check_and_accept(true, 200));
         assert_eq!(w.max_seq, 200);
         assert_eq!(w.bitmap, 1);
@@ -853,12 +1293,10 @@ mod tests {
     #[test]
     fn test_feedback_replay_window_unauthenticated_bypasses_and_zero_rejected() {
         let mut w = FeedbackReplayWindow::default();
-        // Unauthenticated feedback is never checked: even seq 0 and repeats.
         for seq in [0, 42, 42, 7] {
             assert!(w.check_and_accept(false, seq), "unauth seq {seq} must pass");
         }
         assert_eq!(w.max_seq, 0, "unauthenticated packets must not move state");
-        // Authenticated seq 0 is always rejected and does not advance state.
         assert!(!w.check_and_accept(true, 0));
         assert_eq!(w.max_seq, 0);
         assert!(w.check_and_accept(true, 1));
@@ -867,10 +1305,34 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_magic_rejects_legacy_peers() {
-        assert_eq!(WIRE_MAGIC, 0xA4);
-        assert_eq!(CONTROL_FEEDBACK_MAGIC, b"ASULCTR2");
-        let mut buf = [0u8; HEADER_LEN];
+    fn test_v3_magic_rejects_and_detects_legacy_v2_peers() {
+        assert_eq!(WIRE_MAGIC, 0xA5);
+        assert_eq!(WIRE_MAGIC_V2, 0xA4);
+        assert_eq!(CONTROL_FEEDBACK_MAGIC, b"ASULCTR3");
+        assert_eq!(CONTROL_FEEDBACK_MAGIC_V2, b"ASULCTR2");
+
+        // Construct a genuine legacy v2 header (16 B: 0xA4 + 13 B + 2 B CRC-16).
+        let mut v2_pkt = [0u8; 32];
+        v2_pkt[0] = WIRE_MAGIC_V2;
+        v2_pkt[1] = 0x08; // mode=0, subframe_count=1
+        let v2_crc = WireHeader::compute_crc16_slice(&v2_pkt[..14]).to_be_bytes();
+        v2_pkt[14] = v2_crc[0];
+        v2_pkt[15] = v2_crc[1];
+
+        assert_eq!(
+            WireHeader::decode(&v2_pkt).err(),
+            Some(WireError::InvalidMagic)
+        );
+        assert!(is_legacy_v2_packet(&v2_pkt));
+
+        // Corrupt v2 CRC must not trigger false-positive v2 banner.
+        let mut bad_v2 = v2_pkt;
+        bad_v2[15] ^= 0xFF;
+        assert!(!is_legacy_v2_packet(&bad_v2));
+        assert!(!is_legacy_v2_packet(&v2_pkt[..15]));
+
+        // Genuine v3 packet is not legacy v2.
+        let mut v3_hdr = [0u8; HEADER_LEN];
         let hdr = WireHeader {
             mode: CodecMode::StudioLosslessLpc,
             subframe_count: 1,
@@ -884,18 +1346,26 @@ mod tests {
             stream_id: 0,
             header_crc16: 0,
         };
-        hdr.encode(&mut buf);
-        buf[0] = 0xA3; // legacy v1 magic
-        let crc = WireHeader::compute_crc16(buf[..14].try_into().unwrap()).to_be_bytes();
-        buf[14] = crc[0];
-        buf[15] = crc[1];
-        assert_eq!(WireHeader::decode(&buf).err(), Some(WireError::InvalidMagic));
+        hdr.encode(&mut v3_hdr);
+        assert!(!is_legacy_v2_packet(&v3_hdr));
+
+        // Legacy v2 feedback detection (`ASULCTR2`, 36 B).
+        let mut v2_fb = [0u8; 36];
+        v2_fb[0..8].copy_from_slice(CONTROL_FEEDBACK_MAGIC_V2);
+        assert!(is_legacy_v2_feedback(&v2_fb));
+        assert!(ClientFeedbackPacket::decode(&v2_fb).is_none());
+        assert!(!is_legacy_v2_feedback(&v2_fb[..35]));
+
+        let mut v3_fb = [0u8; CONTROL_FEEDBACK_LEN];
+        ClientFeedbackPacket::default().encode(&mut v3_fb);
+        assert!(!is_legacy_v2_feedback(&v3_fb));
     }
 
     #[test]
     fn test_crc16_lut_equivalence() {
-        let bytes: [u8; 14] = [
-            0x41, 0x53, 0x01, 0x00, 0x2A, 0x00, 0x01, 0xE2, 0x40, 0x00, 0x78, 0x00, 0x64, 0x01,
+        let bytes: [u8; HEADER_AAD_LEN] = [
+            0xA5, 0x53, 0x01, 0x00, 0x2A, 0x00, 0x01, 0xE2, 0x40, 0x00, 0x78, 0x01, 0x00, 0x90,
+            0x64, 0x01,
         ];
         // Bit-by-bit reference calculation
         let mut ref_crc: u16 = 0xFFFF;
@@ -912,7 +1382,442 @@ mod tests {
         let lut_crc = WireHeader::compute_crc16(&bytes);
         assert_eq!(
             lut_crc, ref_crc,
-            "Nibble LUT CRC must match bitwise CRC-16-CCITT exactly"
+            "Byte LUT CRC must match bitwise CRC-16-CCITT exactly"
         );
+
+        // Verify Slice-by-8 and Slice-by-16 match bit-by-bit reference across
+        // all lengths 0..=64 and deterministic pseudo-random payloads.
+        let ref_slice = |data: &[u8]| -> u16 {
+            let mut r: u16 = 0xFFFF;
+            for &b in data {
+                r ^= (b as u16) << 8;
+                for _ in 0..8 {
+                    if (r & 0x8000) != 0 {
+                        r = (r << 1) ^ 0x1021;
+                    } else {
+                        r <<= 1;
+                    }
+                }
+            }
+            r
+        };
+        let mut state = 0x1234_5678u32;
+        let mut buf = [0u8; 64];
+        for len in 0..=64usize {
+            for b in &mut buf[..len] {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (state >> 24) as u8;
+            }
+            let expected = ref_slice(&buf[..len]);
+            assert_eq!(
+                WireHeader::compute_crc16_slice(&buf[..len]),
+                expected,
+                "compute_crc16_slice mismatch at len={len}"
+            );
+            if len == HEADER_AAD_LEN {
+                let arr: &[u8; HEADER_AAD_LEN] = buf[..HEADER_AAD_LEN].try_into().unwrap();
+                assert_eq!(WireHeader::compute_crc16(arr), expected);
+            }
+        }
+    }
+
+
+    #[test]
+    fn bh_w3_bug2_reject_trailing_unauthenticated_bytes() {
+        let key = SessionKey::from_pin("4829");
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: 7,
+            tx_timestamp_us: 12_345,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let primary = [0x42u8; 64];
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let len = pack_datagram_with_key(hdr, &primary, &[], &[], Some(&key), &mut buf)
+            .expect("pack encrypted");
+        let mut with_trailer = vec![0u8; len + 10];
+        with_trailer[..len].copy_from_slice(&buf[..len]);
+        with_trailer[len..].fill(0xAA);
+
+        assert_eq!(
+            WireHeader::decode(&with_trailer).err(),
+            Some(WireError::PayloadLengthMismatch)
+        );
+        assert_eq!(
+            ParsedPacket::parse_and_decrypt(&mut with_trailer, Some(&key)).err(),
+            Some(WireError::PayloadLengthMismatch)
+        );
+        // Exact length still decrypts cleanly.
+        assert!(ParsedPacket::parse_and_decrypt(&mut buf[..len], Some(&key)).is_ok());
+
+        // Signed feedback packet with trailing unauthenticated bytes must be rejected.
+        let fb = ClientFeedbackPacket {
+            feedback_seq: 9,
+            client_volume: 85,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut fb_exact = [0u8; CONTROL_FEEDBACK_LEN];
+        fb.encode_signed(Some(&key), &mut fb_exact);
+        let mut fb_oversized = [0xBBu8; CONTROL_FEEDBACK_LEN + 16];
+        fb_oversized[..CONTROL_FEEDBACK_LEN].copy_from_slice(&fb_exact);
+
+        assert!(ClientFeedbackPacket::decode(&fb_oversized).is_none());
+        assert!(ClientFeedbackPacket::decode_verified(&fb_oversized, Some(&key)).is_none());
+        assert!(ClientFeedbackPacket::decode_verified(&fb_exact, Some(&key)).is_some());
+    }
+
+    #[test]
+    fn bh_w3_bug7_feedback_replay_window_u32_wraparound() {
+        let mut rw = FeedbackReplayWindow::default();
+        assert!(rw.check_and_accept(true, u32::MAX - 1));
+        assert!(rw.check_and_accept(true, u32::MAX));
+        assert!(!rw.check_and_accept(true, 0), "seq 0 must remain rejected");
+        assert!(
+            rw.check_and_accept(true, 1),
+            "seq 1 must be accepted after u32::MAX wraparound"
+        );
+        assert!(rw.check_and_accept(true, 2));
+        // Already-seen packets across the wrap boundary must be rejected.
+        assert!(!rw.check_and_accept(true, u32::MAX));
+        assert!(!rw.check_and_accept(true, 1));
+        // Unseen out-of-order packet within window across wrap boundary is accepted once.
+        assert!(rw.check_and_accept(true, u32::MAX - 2));
+        assert!(!rw.check_and_accept(true, u32::MAX - 2));
+
+        // Fresh window initialized directly at u32::MAX also wraps cleanly.
+        let mut rw2 = FeedbackReplayWindow::default();
+        assert!(rw2.check_and_accept(true, u32::MAX));
+        assert!(rw2.check_and_accept(true, 1));
+        assert!(!rw2.check_and_accept(true, u32::MAX));
+    }
+
+
+    #[test]
+    fn test_stream_preset_contract_and_legacy_gaming_lock_compat() {
+        use crate::lpc_lossless::QualityProfile;
+
+        assert_eq!(REQUESTED_MODE_GAMING_LOCK_OFF, 40);
+        assert_eq!(REQUESTED_MODE_GAMING_LOCK_ON, 41);
+        assert_eq!(REQUESTED_MODE_PRESET_BALANCED, 42);
+        assert_eq!(REQUESTED_MODE_PRESET_GAMING, 43);
+        assert_eq!(REQUESTED_MODE_PRESET_AUDIOPHILE, 44);
+
+        // Default and crate-root re-export
+        assert_eq!(crate::StreamPreset::default(), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::Balanced.as_u8(), 0);
+        assert_eq!(StreamPreset::Gaming.as_u8(), 1);
+        assert_eq!(StreamPreset::Audiophile.as_u8(), 2);
+
+        // from_u8 round-trip + fallback
+        assert_eq!(StreamPreset::from_u8(0), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::from_u8(1), StreamPreset::Gaming);
+        assert_eq!(StreamPreset::from_u8(2), StreamPreset::Audiophile);
+        assert_eq!(StreamPreset::from_u8(3), StreamPreset::Balanced);
+        assert_eq!(StreamPreset::from_u8(255), StreamPreset::Balanced);
+
+        // Labels
+        assert_eq!(StreamPreset::Balanced.label(), "Balanced");
+        assert_eq!(StreamPreset::Gaming.label(), "Gaming");
+        assert_eq!(StreamPreset::Audiophile.label(), "Audiophile");
+
+        // Wire requested_mode round-trip
+        for (preset, expected_mode, expected_qp, expected_lock) in [
+            (
+                StreamPreset::Balanced,
+                REQUESTED_MODE_PRESET_BALANCED,
+                QualityProfile::SmartAuto,
+                false,
+            ),
+            (
+                StreamPreset::Gaming,
+                REQUESTED_MODE_PRESET_GAMING,
+                QualityProfile::LowLatencyCompressed,
+                true,
+            ),
+            (
+                StreamPreset::Audiophile,
+                REQUESTED_MODE_PRESET_AUDIOPHILE,
+                QualityProfile::StudioLossless,
+                false,
+            ),
+        ] {
+            assert_eq!(preset.to_requested_mode(), expected_mode);
+            assert_eq!(StreamPreset::from_requested_mode(expected_mode), Some(preset));
+            assert_eq!(preset.default_quality_profile(), expected_qp);
+            assert_eq!(preset.enables_gaming_lock(), expected_lock);
+        }
+
+        // Legacy 40/41 gaming lock and other requested_mode codes must not be misread as presets
+        for non_preset in [
+            0u8,
+            1,
+            2,
+            3,
+            4,
+            5,
+            10,
+            20,
+            30,
+            REQUESTED_MODE_GAMING_LOCK_OFF,
+            REQUESTED_MODE_GAMING_LOCK_ON,
+            45,
+            255,
+        ] {
+            assert_eq!(
+                StreamPreset::from_requested_mode(non_preset),
+                None,
+                "mode {non_preset} must not map to StreamPreset"
+            );
+        }
+    }
+
+    #[test]
+    fn bug_proto_03_feedback_is_replay_handles_u32_wraparound_and_zero() {
+        // Reserved seq 0 must always be treated as replay when authenticated.
+        assert!(feedback_is_replay(true, 0, 0));
+        assert!(feedback_is_replay(true, 0, 1));
+        assert!(!feedback_is_replay(false, 0, 0));
+
+        // First authenticated packet (last_seq == 0) accepts any non-zero seq,
+        // including high values near u32::MAX.
+        assert!(!feedback_is_replay(true, 1, 0));
+        assert!(!feedback_is_replay(true, u32::MAX, 0));
+
+        // Wraparound from u32::MAX -> 1 must be accepted as fresh, not locked out.
+        assert!(!feedback_is_replay(true, 1, u32::MAX));
+        assert!(!feedback_is_replay(true, 5, u32::MAX - 2));
+
+        // Pre-wrap values after wrapping to 1 must be rejected as replays.
+        assert!(feedback_is_replay(true, u32::MAX, 1));
+        assert!(feedback_is_replay(true, u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wire_header_encode_decode_ns() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 1234,
+            tx_timestamp_us: 987_654_321,
+            primary_len: 320,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 7,
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN + 320];
+        let mut hdr_buf = [0u8; HEADER_LEN];
+        hdr.encode(&mut hdr_buf);
+        raw[..HEADER_LEN].copy_from_slice(&hdr_buf);
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 50_000;
+
+        let mut enc_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for i in 0..ITERS {
+                let mut h = hdr;
+                h.sequence = i as u16;
+                h.encode(black_box(&mut hdr_buf));
+                black_box(&hdr_buf);
+            }
+            enc_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        enc_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let mut dec_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let d = WireHeader::decode(black_box(&raw)).unwrap();
+                black_box(d);
+            }
+            dec_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        dec_samples.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[BENCH C7] WireHeader::encode median = {:.2} ns/pkt | WireHeader::decode median = {:.2} ns/pkt",
+            enc_samples[TRIALS / 2],
+            dec_samples[TRIALS / 2],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wire_pack_parse_ns() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 42,
+            tx_timestamp_us: 123_456,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let primary = [0xABu8; 320];
+        let mut out = [0u8; MAX_SAFE_UDP_PAYLOAD];
+
+        const TRIALS: usize = 21;
+        const ITERS: usize = 25_000;
+
+        let mut pack_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for i in 0..ITERS {
+                let mut h = hdr;
+                h.sequence = i as u16;
+                let n = pack_datagram(h, black_box(&primary), &[], &[], black_box(&mut out)).unwrap();
+                black_box(n);
+            }
+            pack_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        pack_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let n = pack_datagram(hdr, &primary, &[], &[], &mut out).unwrap();
+        let pkt = &out[..n];
+        let mut parse_samples = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let p = ParsedPacket::parse(black_box(pkt)).unwrap();
+                black_box(p.primary_payload.len());
+            }
+            parse_samples.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        parse_samples.sort_by(|a, b| a.total_cmp(b));
+
+        println!(
+            "[BENCH C7] pack_datagram median = {:.2} ns/pkt | ParsedPacket::parse median = {:.2} ns/pkt",
+            pack_samples[TRIALS / 2],
+            parse_samples[TRIALS / 2],
+        );
+    }
+
+    #[test]
+    fn test_wire_header_encode_decode_bit_exact_vectors() {
+        let modes = [
+            (CodecMode::StudioLosslessLpc, 1u8),
+            (CodecMode::RawPcm16, 2u8),
+            (CodecMode::CompressedLowDelay, 3u8),
+            (CodecMode::SilenceHeartbeat, 0u8),
+            (CodecMode::OpusRld, 4u8),
+        ];
+        for (idx, &(mode, sf_cnt)) in modes.iter().enumerate() {
+            for &encrypted in &[false, true] {
+                let hdr = WireHeader {
+                    mode,
+                    subframe_count: sf_cnt,
+                    encrypted,
+                    sequence: 0x1234u16.wrapping_add(idx as u16 * 0x1111),
+                    tx_timestamp_us: 0xDEAD_BEEFu32.wrapping_add(idx as u32),
+                    primary_len: if mode == CodecMode::SilenceHeartbeat { 0 } else { 128 + idx as u16 },
+                    fec_n1_len: if idx % 2 == 0 { 0 } else { 32 },
+                    fec_n2_len: if idx % 3 == 0 { 0 } else { 16 },
+                    host_volume: (idx as u8 * 25).min(100),
+                    stream_id: 0xA0 + idx as u8,
+                    header_crc16: 0,
+                };
+                let mut encoded = [0u8; HEADER_LEN];
+                hdr.encode(&mut encoded);
+
+                // Bit-exact byte-by-byte verification of big-endian wire v3 layout
+                let expected_flags = ((mode as u8) & 0x07)
+                    | ((sf_cnt & 0x07) << 3)
+                    | (if encrypted { 0x40 } else { 0 });
+                assert_eq!(encoded[0], WIRE_MAGIC);
+                assert_eq!(encoded[1], expected_flags);
+                assert_eq!(&encoded[2..4], &hdr.sequence.to_be_bytes());
+                assert_eq!(&encoded[4..8], &hdr.tx_timestamp_us.to_be_bytes());
+                assert_eq!(&encoded[8..10], &hdr.primary_len.to_be_bytes());
+                assert_eq!(&encoded[10..12], &hdr.fec_n1_len.to_be_bytes());
+                assert_eq!(&encoded[12..14], &hdr.fec_n2_len.to_be_bytes());
+                assert_eq!(encoded[14], hdr.host_volume);
+                assert_eq!(encoded[15], hdr.stream_id);
+                let lut_crc = WireHeader::compute_crc16_lut(encoded[..16].try_into().unwrap());
+                assert_eq!(&encoded[16..18], &lut_crc.to_be_bytes());
+
+                // Full datagram decode round-trip
+                let total = HEADER_LEN
+                    + hdr.primary_len as usize
+                    + hdr.fec_n1_len as usize
+                    + hdr.fec_n2_len as usize
+                    + if encrypted { MAC_TAG_LEN } else { 0 };
+                let mut pkt = vec![0x5Au8; total];
+                pkt[..HEADER_LEN].copy_from_slice(&encoded);
+                let decoded = WireHeader::decode(&pkt).expect("valid wire v3 packet");
+                assert_eq!(decoded.mode, hdr.mode);
+                assert_eq!(decoded.subframe_count, hdr.subframe_count);
+                assert_eq!(decoded.encrypted, hdr.encrypted);
+                assert_eq!(decoded.sequence, hdr.sequence);
+                assert_eq!(decoded.tx_timestamp_us, hdr.tx_timestamp_us);
+                assert_eq!(decoded.primary_len, hdr.primary_len);
+                assert_eq!(decoded.fec_n1_len, hdr.fec_n1_len);
+                assert_eq!(decoded.fec_n2_len, hdr.fec_n2_len);
+                assert_eq!(decoded.host_volume, hdr.host_volume);
+                assert_eq!(decoded.stream_id, hdr.stream_id);
+                assert_eq!(decoded.header_crc16, lut_crc);
+            }
+        }
+    }
+
+    #[test]
+    fn test_host_state_packet_roundtrip_and_hmac_verification() {
+        let pkt = HostStatePacket {
+            stream_preset: StreamPreset::Gaming.as_u8(),
+            quality_profile: QualityProfile::LowLatencyCompressed as u8,
+            gaming_lock: true,
+            state_seq: 7,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+
+        // Unencrypted round-trip
+        let mut raw = [0u8; HOST_STATE_LEN];
+        pkt.encode_signed(None, &mut raw);
+        let decoded = HostStatePacket::decode_verified(&raw, None).expect("unencrypted decode");
+        assert_eq!(decoded.stream_preset, StreamPreset::Gaming.as_u8());
+        assert_eq!(decoded.quality_profile, QualityProfile::LowLatencyCompressed as u8);
+        assert!(decoded.gaming_lock);
+        assert_eq!(decoded.state_seq, 7);
+
+        // Authenticated round-trip
+        let key = SessionKey::from_pin("8492");
+        let wrong_key = SessionKey::from_pin("1111");
+        let mut signed = [0u8; HOST_STATE_LEN];
+        pkt.encode_signed(Some(&key), &mut signed);
+        let verified = HostStatePacket::decode_verified(&signed, Some(&key)).expect("verified");
+        assert_eq!(verified.stream_preset, pkt.stream_preset);
+        assert_eq!(verified.quality_profile, pkt.quality_profile);
+        assert_eq!(verified.gaming_lock, pkt.gaming_lock);
+        assert_eq!(verified.state_seq, pkt.state_seq);
+
+        // Wrong key, missing key, or tampered payload must fail verification
+        assert!(HostStatePacket::decode_verified(&signed, Some(&wrong_key)).is_none());
+        assert!(HostStatePacket::decode_verified(&signed, None).is_none());
+        let mut tampered = signed;
+        tampered[8] = StreamPreset::Audiophile.as_u8();
+        assert!(HostStatePacket::decode_verified(&tampered, Some(&key)).is_none());
+        assert!(HostStatePacket::decode_verified(&signed[..HOST_STATE_LEN - 1], Some(&key)).is_none());
     }
 }

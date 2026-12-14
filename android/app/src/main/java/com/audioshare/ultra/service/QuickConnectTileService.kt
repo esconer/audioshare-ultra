@@ -13,7 +13,7 @@ class QuickConnectTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        syncTileState(AudioEngineService.isStreaming)
+        syncTileState(AudioEngineService.isStreaming || AudioEngineService.isClientConnecting)
     }
 
     override fun onClick() {
@@ -22,29 +22,18 @@ class QuickConnectTileService : TileService() {
         val lastHost = prefs.getString("last_host_addr", "")?.trim().orEmpty()
 
         val intent = Intent(this, AudioEngineService::class.java)
-        if (AudioEngineService.isStreaming) {
+        if (AudioEngineService.isStreaming || AudioEngineService.isClientConnecting) {
             intent.action = AudioEngineService.ACTION_STOP_CLIENT_ONLY
             runCatching { startService(intent) }
             syncTileState(false)
         } else {
-            if (lastHost.isBlank()) {
-                val launchIntent = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                }
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        val pendingIntent = PendingIntent.getActivity(
-                            this,
-                            0,
-                            launchIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                        )
-                        startActivityAndCollapse(pendingIntent)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        startActivityAndCollapse(launchIntent)
-                    }
-                }
+            val isLoopback = MainActivity.isLoopbackAddress(lastHost) ||
+                AudioEngineService.isLoopbackHost(lastHost)
+            val missingLocalNetworkPerm = !isLoopback &&
+                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                !MainActivity.hasLocalNetworkPermission(this)
+            if (lastHost.isBlank() || missingLocalNetworkPerm) {
+                launchMainActivityAndCollapse()
                 syncTileState(false)
                 return
             }
@@ -58,6 +47,26 @@ class QuickConnectTileService : TileService() {
                 }
             }.isSuccess
             syncTileState(launched)
+        }
+    }
+
+    private fun launchMainActivityAndCollapse() {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    0,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launchIntent)
+            }
         }
     }
 

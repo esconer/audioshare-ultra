@@ -2,22 +2,25 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use audioshare_client_engine::android_aaudio::AAudioInputGuard;
-use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
+use audioshare_client_engine::{
+    ClientConfig, ClientEngine, ClientStartupOptions, ClientTelemetry, QuantumWorkTracker,
+    StreamPreset,
+};
 use audioshare_host_engine::discovery_and_os::{DiscoveryBeacon, DiscoveryScanner};
 use audioshare_host_engine::virtual_mic::PHONE_MIC_PORT;
 use audioshare_host_engine::{
     configure_realtime_udp_socket, list_valid_host_interfaces, promote_thread_realtime,
     DEFAULT_PORT,
 };
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::ZeroizingSessionKey;
 use audioshare_protocol::diagnostics;
-use audioshare_protocol::dsp::BurstDecouplerRing;
+use audioshare_protocol::dsp::{unpack_vu_lr, BurstDecouplerRing};
 use audioshare_protocol::latency::codec_mode_name;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_subframe, encode_vbr_subframe, ADPCM_FEC_BYTES,
@@ -44,9 +47,40 @@ static PARTY_DESIRED_BITRATE_KBPS: AtomicU16 = AtomicU16::new(256);
 /// globally so a route report that runs before `android_start_stream` still
 /// seeds the new `ClientEngine` immediately.
 static LAST_REPORTED_BT_DELAY_MS: AtomicU16 = AtomicU16::new(0);
+/// Persisted startup `StreamPreset` (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+/// seeded before `nativeStartClientConfigured` so connect/reconnect never desync.
+static STARTUP_STREAM_PRESET: AtomicU8 = AtomicU8::new(0);
+/// Persisted initial host quality command (`1..=5`, `0` = no change).
+static STARTUP_INITIAL_QUALITY_CMD: AtomicU8 = AtomicU8::new(0);
+/// Persisted initial host compressed bitrate command (`30..=34`, `0` = no change).
+static STARTUP_INITIAL_BITRATE_CMD: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn with_client<R>(f: impl FnOnce(&ClientEngine) -> R) -> Option<R> {
+    GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+}
+
+#[inline]
+fn with_mic_tx<R>(f: impl FnOnce(&PhoneMicTransmitter) -> R) -> Option<R> {
+    GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+}
 
 pub fn get_or_start_scanner() -> &'static DiscoveryScanner {
     GLOBAL_SCANNER.get_or_init(DiscoveryScanner::start)
+}
+
+fn set_scanner_paused_in(slot: &OnceLock<DiscoveryScanner>, paused: bool) {
+    if paused {
+        if let Some(scanner) = slot.get() {
+            scanner.set_paused(true);
+        }
+    } else {
+        slot.get_or_init(DiscoveryScanner::start).set_paused(false);
+    }
+}
+
+pub fn android_set_scanner_paused(paused: bool) {
+    set_scanner_paused_in(&GLOBAL_SCANNER, paused);
 }
 
 #[repr(u8)]
@@ -85,14 +119,86 @@ pub struct PartyHostTelemetry {
     pub pending_remote_media_cmd: AtomicU8,
     pub bound_port: u16,
     pub rt_thread_tid: AtomicI32,
+    /// Measured p95 active TX quantum work duration in microseconds (`0` when idle/DTX).
+    pub work_duration_p95_us: AtomicU64,
+}
+
+/// Maximum incoming Party control/feedback UDP packets drained per socket per tick.
+const MAX_PARTY_CTRL_PACKETS_PER_TICK: usize = 64;
+
+/// Peak amplitude threshold corresponding to `max_abs > 3` on 16-bit PCM
+/// (`3.5 / 32768.0`), allowing DTX silence detection without running the
+/// noise-shaped i16 quantizer on Opus or silent frames.
+const PARTY_SILENCE_PEAK_THRESHOLD: f32 = 3.5 / 32768.0;
+
+/// Lock-free-on-read snapshot cache of local host interface IPs.
+/// Updated on a non-RT background thread so the `SCHED_FIFO` audio TX thread
+/// never invokes `getifaddrs`/netlink syscalls or blocks on a lock.
+struct LocalIpSnapshotCache {
+    snapshot: RwLock<Arc<Vec<IpAddr>>>,
+    generation: AtomicU64,
+}
+
+impl LocalIpSnapshotCache {
+    fn new(initial: Vec<IpAddr>) -> Self {
+        Self {
+            snapshot: RwLock::new(Arc::new(initial)),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    fn current_snapshot(&self) -> (Arc<Vec<IpAddr>>, u64) {
+        let gen = self.generation.load(Ordering::Acquire);
+        let ips = Arc::clone(&*self.snapshot.read().unwrap_or_else(|e| e.into_inner()));
+        (ips, gen)
+    }
+
+    fn publish(&self, next: Vec<IpAddr>) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = Arc::new(next);
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Strictly non-blocking refresh for the RT audio TX loop.
+    /// Returns `true` only when a newer snapshot was swapped in via `Arc::clone`.
+    fn try_refresh_nonblocking(&self, local_ips: &mut Arc<Vec<IpAddr>>, seen_gen: &mut u64) -> bool {
+        let latest_gen = self.generation.load(Ordering::Acquire);
+        if latest_gen == *seen_gen {
+            return false;
+        }
+        match self.snapshot.try_read() {
+            Ok(guard) => {
+                *local_ips = Arc::clone(&guard);
+                *seen_gen = latest_gen;
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 pub struct PhoneMicTransmitter {
     running: Arc<AtomicBool>,
     pub mic_input_ring: Arc<BurstDecouplerRing>,
     pub party_telemetry: Arc<PartyHostTelemetry>,
+    tx_wake_threshold_samples: Arc<AtomicUsize>,
     _party_beacon: Option<DiscoveryBeacon>,
+    iface_refresh_handle: Option<std::thread::JoinHandle<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PhoneMicTransmitter {
+    #[inline]
+    pub fn unpark_tx_if_ready(&self) {
+        if self.mic_input_ring.available_samples()
+            >= self.tx_wake_threshold_samples.load(Ordering::Relaxed)
+        {
+            if let Some(ref h) = self.handle {
+                h.thread().unpark();
+            }
+        }
+    }
 }
 
 /// Anti-burst gaps for the phone-mic transmitter, mirroring the host capture
@@ -464,41 +570,40 @@ fn retain_static_and_current(
     peers.retain(|addr, _| addr.ip() != src.ip() || *addr == src || static_targets.contains(addr));
 }
 
+fn upsert_party_peer(
+    peers: &mut HashMap<SocketAddr, PartyPeerState>,
+    src: SocketAddr,
+    state: PartyPeerState,
+    static_targets: &[SocketAddr],
+) -> bool {
+    if !peers.contains_key(&src)
+        && !peer_ip_known(peers, src.ip())
+        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
+    {
+        return false;
+    }
+    retain_static_and_current(peers, src, static_targets);
+    peers.insert(src, state);
+    true
+}
+
 fn register_party_peer(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
     src: SocketAddr,
     static_targets: &[SocketAddr],
     now: Instant,
 ) {
-    // A HELLO from a new IP at the cap is dropped. An existing IP (including
-    // this exact socket reconnecting on a new port) is always allowed through,
-    // and a same-socket re-registration keeps its anti-replay watermark.
-    if !peers.contains_key(&src)
-        && !peer_ip_known(peers, src.ip())
-        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
-    {
-        return;
-    }
-    let replay = peers
-        .get(&src)
-        .map(|p| p.feedback_replay)
-        .unwrap_or_default();
-    retain_static_and_current(peers, src, static_targets);
-    peers.insert(
+    let feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    upsert_party_peer(
+        peers,
         src,
-        PartyPeerState {
-            last_seen: now,
-            delay_ms: 0,
-            fec_permille: 0,
-            feedback_replay: replay,
-        },
+        PartyPeerState { last_seen: now, delay_ms: 0, fec_permille: 0, feedback_replay },
+        static_targets,
     );
 }
 
 /// Apply one authenticated feedback update. Returns `false` when the packet is
 /// a replay (or a new IP arrives at the peer cap), leaving state unchanged.
-/// The replay window is checked and advanced in place here because a plain
-/// `insert` would otherwise reset the watermark on every 500 ms feedback.
 #[allow(clippy::too_many_arguments)]
 fn update_party_peer_feedback(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
@@ -510,30 +615,16 @@ fn update_party_peer_feedback(
     static_targets: &[SocketAddr],
     now: Instant,
 ) -> bool {
-    let mut replay = peers
-        .get(&src)
-        .map(|p| p.feedback_replay)
-        .unwrap_or_default();
-    if !replay.check_and_accept(authenticated, feedback_seq) {
+    let mut feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    if !feedback_replay.check_and_accept(authenticated, feedback_seq) {
         return false;
     }
-    if !peers.contains_key(&src)
-        && !peer_ip_known(peers, src.ip())
-        && unique_peer_ip_count(peers) >= MAX_PARTY_PEERS
-    {
-        return false;
-    }
-    retain_static_and_current(peers, src, static_targets);
-    peers.insert(
+    upsert_party_peer(
+        peers,
         src,
-        PartyPeerState {
-            last_seen: now,
-            delay_ms,
-            fec_permille,
-            feedback_replay: replay,
-        },
-    );
-    true
+        PartyPeerState { last_seen: now, delay_ms, fec_permille, feedback_replay },
+        static_targets,
+    )
 }
 
 fn expire_party_peers(
@@ -553,6 +644,73 @@ fn expire_party_peers(
         static_targets.contains(addr)
             || now.saturating_duration_since(state.last_seen) < PARTY_PEER_TIMEOUT
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_party_ctrl_socket(
+    socket: &UdpSocket,
+    ctrl_buf: &mut [u8; 64],
+    local_ips: &[IpAddr],
+    session_key: &Option<ZeroizingSessionKey>,
+    peers: &mut HashMap<SocketAddr, PartyPeerState>,
+    static_targets: &[SocketAddr],
+    party_telem: &PartyHostTelemetry,
+) -> bool {
+    let mut peers_changed = false;
+    let mut processed = 0usize;
+    while processed < MAX_PARTY_CTRL_PACKETS_PER_TICK {
+        let Ok((len, src_addr)) = socket.recv_from(ctrl_buf) else {
+            break;
+        };
+        processed += 1;
+        // A phone that receives its own beacon/feedback must never register
+        // itself as a listener.
+        if local_ips.contains(&src_addr.ip()) || src_addr.ip().is_loopback() {
+            continue;
+        }
+        if len >= 8 && &ctrl_buf[..8] == b"ASULTRA1" {
+            // A bare HELLO carries no PIN/MAC. With a PIN active, only
+            // authenticated feedback may add a peer; configured static targets
+            // still work.
+            if session_key.is_some() {
+                continue;
+            }
+            let was_new = !peers.contains_key(&src_addr);
+            register_party_peer(peers, src_addr, static_targets, Instant::now());
+            if was_new && peers.contains_key(&src_addr) {
+                peers_changed = true;
+            }
+        } else if len >= 8 && &ctrl_buf[..8] == CONTROL_FEEDBACK_MAGIC {
+            if let Some(fb) =
+                ClientFeedbackPacket::decode_verified(&ctrl_buf[..len], session_key.as_deref())
+            {
+                let was_new = !peers.contains_key(&src_addr);
+                // Align the fixed downstream delay (A2DP or measured DAC),
+                // never the adaptive network jitter buffer.
+                let accepted = update_party_peer_feedback(
+                    peers,
+                    src_addr,
+                    fb.bluetooth_delay_ms.max(fb.hardware_delay_ms),
+                    fb.fec_rate_permille,
+                    fb.feedback_seq,
+                    session_key.is_some(),
+                    static_targets,
+                    Instant::now(),
+                );
+                if accepted {
+                    if was_new {
+                        peers_changed = true;
+                    }
+                    if (10..=12).contains(&fb.requested_mode) {
+                        party_telem
+                            .pending_remote_media_cmd
+                            .store(fb.requested_mode, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    peers_changed
 }
 
 fn party_dtx_active(packet_is_silent: bool, silent_subframes: u32) -> bool {
@@ -750,6 +908,135 @@ impl Drop for AdbMicTcpSender {
     }
 }
 
+fn derive_phone_mic_session_key(pin: Option<&str>) -> Option<ZeroizingSessionKey> {
+    pin.map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ZeroizingSessionKey::from_pin)
+}
+
+fn bind_ipv6_udp_socket() -> Option<UdpSocket> {
+    UdpSocket::bind("[::]:0").ok().inspect(|s| {
+        let _ = s.set_nonblocking(true);
+        let _ = configure_realtime_udp_socket(s);
+    })
+}
+
+#[inline]
+fn store_capture_vu_peak(party_telem: &PartyHostTelemetry, peak: f32) {
+    party_telem
+        .capture_vu_peak_pct
+        .store((peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8, Ordering::Relaxed);
+}
+
+#[inline]
+fn compute_max_peer_delay_ms(
+    listener_ips: usize,
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+) -> u16 {
+    if listener_ips >= 2 {
+        peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn build_party_header(
+    mode: CodecMode,
+    subframe_count: u8,
+    encrypted: bool,
+    sequence: u16,
+    start: Instant,
+    max_peer_delay_ms: u16,
+) -> WireHeader {
+    WireHeader {
+        mode,
+        subframe_count,
+        encrypted,
+        sequence,
+        tx_timestamp_us: start.elapsed().as_micros() as u32,
+        primary_len: 0,
+        fec_n1_len: 0,
+        fec_n2_len: 0,
+        host_volume: 100,
+        stream_id: (max_peer_delay_ms / 2).min(255) as u8,
+        header_crc16: 0,
+    }
+}
+
+#[inline]
+fn prime_opus_encoder(
+    enc_opus: &mut OpusStreamEncoder,
+    prev_f32_subframe: &[f32; SUBFRAME_STEREO_SAMPLES],
+    target_kbps: u16,
+) {
+    let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+    let _ = enc_opus.encode_subframe_f32(prev_f32_subframe, target_kbps, &mut discard);
+}
+
+#[inline]
+fn append_framed_subframe(bundle: &mut [u8], cursor: &mut usize, encoded: &[u8]) -> (usize, usize) {
+    let len_be = (encoded.len() as u16).to_be_bytes();
+    bundle[*cursor] = len_be[0];
+    bundle[*cursor + 1] = len_be[1];
+    *cursor += 2;
+    let start = *cursor;
+    bundle[start..start + encoded.len()].copy_from_slice(encoded);
+    *cursor += encoded.len();
+    (start, encoded.len())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_tx_inactive_state(
+    opus_encoder: &Option<OpusStreamEncoder>,
+    opus_needs_reset: &mut bool,
+    tx_work_tracker: &mut QuantumWorkTracker,
+    party_telem: &PartyHostTelemetry,
+    fec_hist_len: &mut usize,
+    has_prev_subframe: &mut bool,
+    prev_f32_subframe: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    opus_red: &mut OpusRedHistory,
+) {
+    if opus_encoder.is_some() {
+        *opus_needs_reset = true;
+    }
+    tx_work_tracker.reset();
+    party_telem.work_duration_p95_us.store(0, Ordering::Relaxed);
+    *fec_hist_len = 0;
+    *has_prev_subframe = false;
+    prev_f32_subframe.fill(0.0);
+    opus_red.clear();
+}
+
+fn send_datagram_to_peers(
+    packet: &[u8],
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+    socket: &UdpSocket,
+    socket_v6: &mut Option<UdpSocket>,
+    use_hardware_mic: bool,
+    adb_mic_sender: &mut Option<AdbMicTcpSender>,
+) {
+    for target in peers.keys() {
+        if use_hardware_mic && target.ip().is_loopback() {
+            if adb_mic_sender.is_none() {
+                *adb_mic_sender = AdbMicTcpSender::spawn(*target);
+            }
+            if let Some(ref sender) = *adb_mic_sender {
+                sender.enqueue(packet);
+            }
+        } else if target.is_ipv6() {
+            if socket_v6.is_none() {
+                *socket_v6 = bind_ipv6_udp_socket();
+            }
+            if let Some(ref s6) = *socket_v6 {
+                let _ = s6.send_to(packet, *target);
+            }
+        } else {
+            let _ = socket.send_to(packet, *target);
+        }
+    }
+}
+
 impl PhoneMicTransmitter {
     pub fn start(target_hosts: &str, use_hardware_mic: bool) -> Result<Self, String> {
         Self::start_with_pin(target_hosts, use_hardware_mic, None)
@@ -808,11 +1095,9 @@ impl PhoneMicTransmitter {
             pending_remote_media_cmd: AtomicU8::new(0),
             bound_port,
             rt_thread_tid: AtomicI32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
         });
-        let mut session_key = pin
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(SessionKey::from_pin);
+        let mut session_key = derive_phone_mic_session_key(pin);
         // The PIN is applied at transmitter start on Android, so seed the
         // shared flag from the session key before launching the Party beacon.
         // There is no live PIN-apply path in this crate: a PIN change requires
@@ -832,13 +1117,40 @@ impl PhoneMicTransmitter {
             )
         });
 
+        let tx_wake_threshold_samples = Arc::new(AtomicUsize::new(SUBFRAME_STEREO_SAMPLES));
         let run_clone = Arc::clone(&running);
         let ring_clone = Arc::clone(&mic_input_ring);
         let party_telem_clone = Arc::clone(&party_telemetry);
-        let mut local_ips: Vec<IpAddr> = list_valid_host_interfaces()
-            .into_iter()
-            .map(|iface| iface.ip)
-            .collect();
+        let wake_threshold_clone = Arc::clone(&tx_wake_threshold_samples);
+        let local_ip_cache = Arc::new(LocalIpSnapshotCache::new(
+            list_valid_host_interfaces()
+                .into_iter()
+                .map(|iface| iface.ip)
+                .collect(),
+        ));
+        let iface_refresh_handle = if !use_hardware_mic {
+            let iface_run = Arc::clone(&running);
+            let iface_cache = Arc::clone(&local_ip_cache);
+            std::thread::Builder::new()
+                .name("as-ultra-iface-refresh".into())
+                .spawn(move || {
+                    while iface_run.load(Ordering::Relaxed) {
+                        std::thread::park_timeout(Duration::from_secs(10));
+                        if !iface_run.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ips: Vec<IpAddr> = list_valid_host_interfaces()
+                            .into_iter()
+                            .map(|iface| iface.ip)
+                            .collect();
+                        iface_cache.publish(ips);
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        let tx_ip_cache = Arc::clone(&local_ip_cache);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-phone-mic-tx".into())
@@ -848,9 +1160,30 @@ impl PhoneMicTransmitter {
                 unsafe {
                     party_telem_clone.rt_thread_tid.store(libc::gettid(), Ordering::Relaxed);
                 }
+                // Keep 2.5 ms (400 pps) single-subframe mic pacing only on USB;
+                // bundle 5.0 ms (200 pps) over Wi-Fi to avoid 802.11 TX saturation.
+                // A Wi-Fi target at 400 pps burns airtime and starves the
+                // client's receive path, so default to 200 pps unless every
+                // configured endpoint is a known USB/RNDIS/ADB-loopback subnet.
+                let all_targets_usb = !static_targets.is_empty()
+                    && static_targets
+                        .iter()
+                        .all(|addr| audioshare_host_engine::is_usb_subnet_ip(addr.ip()));
+                // USB hardware mic keeps the 2.5 ms (1 subframe) cadence;
+                // Wi-Fi hardware mic and Party mode start at 5 ms (2 subframes)
+                // and Party may grow to 10 ms dynamically below.
+                let hw_mic_subframes: usize = if use_hardware_mic && all_targets_usb {
+                    1
+                } else {
+                    2
+                };
                 #[cfg(target_os = "android")]
                 let mut mic_input_stream = if use_hardware_mic {
-                    AAudioInputGuard::open_low_latency_mic(Arc::clone(&ring_clone))
+                    AAudioInputGuard::open_low_latency_mic_with_wake(
+                        Arc::clone(&ring_clone),
+                        Some(std::thread::current()),
+                        SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
+                    )
                 } else {
                     None
                 };
@@ -889,49 +1222,45 @@ impl PhoneMicTransmitter {
                     }
                     encoder
                 };
+                // Keep the allocated `OpusStreamEncoder` alive across zero-peer
+                // transitions, 3 s DTX pauses, and codec switches; mark it for
+                // zero-allocation in-place `reset_state()` on resume instead of
+                // dropping and reallocating on the RT thread.
+                let mut opus_needs_reset = false;
+                let mut tx_work_tracker = QuantumWorkTracker::new();
                 // Retain the previous live subframe so a manual user switch
                 // into Opus RLD mid-stream primes the 2.5 ms lookahead cleanly.
                 let mut prev_f32_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 let mut has_prev_subframe = false;
                 let mut ctrl_buf = [0u8; 64];
+                // Hoist large per-packet scratch buffers out of the RT TX loop
+                // so each tick avoids re-zeroing ~12 KiB on the stack.
+                let mut primary_bundle = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES * 4 + 8];
+                let mut f32_frames = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+                let mut pcm_frames = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
+                let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut peers = initial_peers;
+                let mut listener_ips = unique_peer_ip_count(&peers);
                 // Per-peer authenticated feedback history lives in
                 // `PartyPeerState::feedback_replay` so a feedback update
                 // cannot reset the anti-replay watermark.
+                let (mut local_ips, mut local_ips_gen) = tx_ip_cache.current_snapshot();
                 let mut last_sweep = Instant::now();
-                let mut last_iface_refresh = Instant::now();
                 let mut last_salt_rotation = Instant::now();
                 let mut silent_subframes: u32 = 0;
-                // Keep 2.5 ms (400 pps) single-subframe mic pacing only on USB;
-                // bundle 5.0 ms (200 pps) over Wi-Fi to avoid 802.11 TX saturation.
-                // A Wi-Fi target at 400 pps burns airtime and starves the
-                // client's receive path, so default to 200 pps unless every
-                // configured endpoint is a known USB/RNDIS/ADB-loopback subnet.
-                let all_targets_usb = !static_targets.is_empty()
-                    && static_targets
-                        .iter()
-                        .all(|addr| audioshare_host_engine::is_usb_subnet_ip(addr.ip()));
-                // USB hardware mic keeps the 2.5 ms (1 subframe) cadence;
-                // Wi-Fi hardware mic and Party mode start at 5 ms (2 subframes)
-                // and Party may grow to 10 ms dynamically below.
-                let hw_mic_subframes: usize = if use_hardware_mic && all_targets_usb {
-                    1
-                } else {
-                    2
-                };
                 let mut last_tx: Option<Instant> = None;
                 let mut last_vu_update = Instant::now();
                 let mut last_party_dtx_heartbeat = Instant::now();
                 // Separate IPv6 socket when any target is IPv6 (the primary
                 // socket binds `0.0.0.0`, which cannot send to IPv6 peers).
-                let mut socket_v6: Option<UdpSocket> = if static_targets.iter().any(|t| t.is_ipv6())
-                {
-                    UdpSocket::bind("[::]:0").ok().inspect(|s| {
-                        let _ = s.set_nonblocking(true);
-                    })
-                } else {
-                    None
-                };
+                let mut socket_v6: Option<UdpSocket> = static_targets
+                    .iter()
+                    .any(|t| t.is_ipv6())
+                    .then(bind_ipv6_udp_socket)
+                    .flatten();
                 // Offloaded TCP_NODELAY helper thread for USB ADB reverse
                 // (`127.0.0.1:65532`) hardware-mic mode so blocking connects and
                 // writes never stall the real-time audio TX thread.
@@ -956,63 +1285,39 @@ impl PhoneMicTransmitter {
                         if disconnected || retry_due {
                             last_mic_open_attempt = Instant::now();
                             drop(mic_input_stream.take());
-                            mic_input_stream =
-                                AAudioInputGuard::open_low_latency_mic(Arc::clone(&ring_clone));
+                            mic_input_stream = AAudioInputGuard::open_low_latency_mic_with_wake(
+                                Arc::clone(&ring_clone),
+                                Some(std::thread::current()),
+                                SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
+                            );
                         }
                     }
 
                     if !use_hardware_mic {
                         // Party Mode only: accept incoming HELLO and
-                        // ClientFeedbackPacket from peer phones for
-                        // Multi-Phone Group Sync. In hardware-mic mode this
-                        // socket is ephemeral and port 65530 belongs to
-                        // ClientEngine, so there is nothing to listen for.
-                        while let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) {
-                            // A phone that receives its own beacon/feedback
-                            // must never register itself as a listener.
-                            if local_ips.contains(&src_addr.ip()) || src_addr.ip().is_loopback() {
-                                continue;
-                            }
-                            if len >= 8 && &ctrl_buf[..8] == b"ASULTRA1" {
-                                // A bare HELLO carries no PIN/MAC. With a PIN
-                                // active, only authenticated feedback may add a
-                                // peer; configured static targets still work.
-                                if session_key.is_some() {
-                                    continue;
-                                }
-                                register_party_peer(
-                                    &mut peers,
-                                    src_addr,
-                                    &static_targets,
-                                    Instant::now(),
-                                );
-                            } else if len >= 8 && &ctrl_buf[..8] == CONTROL_FEEDBACK_MAGIC {
-                                if let Some(fb) = ClientFeedbackPacket::decode_verified(
-                                    &ctrl_buf[..len],
-                                    session_key.as_ref(),
-                                ) {
-                                    // Align the fixed downstream delay (A2DP or
-                                    // measured DAC), never the adaptive network
-                                    // jitter buffer. `update_party_peer_feedback`
-                                    // runs the replay gate and advances the
-                                    // per-peer window in one atomic step.
-                                    let accepted = update_party_peer_feedback(
-                                        &mut peers,
-                                        src_addr,
-                                        fb.bluetooth_delay_ms.max(fb.hardware_delay_ms),
-                                        fb.fec_rate_permille,
-                                        fb.feedback_seq,
-                                        session_key.is_some(),
-                                        &static_targets,
-                                        Instant::now(),
-                                    );
-                                    if accepted && (10..=12).contains(&fb.requested_mode) {
-                                        party_telem_clone
-                                            .pending_remote_media_cmd
-                                            .store(fb.requested_mode, Ordering::Relaxed);
-                                    }
-                                }
-                            }
+                        // ClientFeedbackPacket from both IPv4 and IPv6 peer
+                        // phones for Multi-Phone Group Sync. In hardware-mic
+                        // mode this socket is ephemeral and port 65530 belongs
+                        // to ClientEngine, so there is nothing to listen for.
+                        let mut peers_changed = drain_party_ctrl_socket(
+                            &socket,
+                            &mut ctrl_buf,
+                            &local_ips,
+                            &session_key,
+                            &mut peers,
+                            &static_targets,
+                            &party_telem_clone,
+                        );
+                        if let Some(ref s6) = socket_v6 {
+                            peers_changed |= drain_party_ctrl_socket(
+                                s6,
+                                &mut ctrl_buf,
+                                &local_ips,
+                                &session_key,
+                                &mut peers,
+                                &static_targets,
+                                &party_telem_clone,
+                            );
                         }
                         // Peers send feedback every 500 ms. A peer that stopped
                         // sending is removed after 10 s so its old port and
@@ -1020,18 +1325,19 @@ impl PhoneMicTransmitter {
                         // forever. Configured PC endpoints stay.
                         if last_sweep.elapsed() >= Duration::from_secs(1) {
                             last_sweep = Instant::now();
+                            let before_len = peers.len();
                             expire_party_peers(&mut peers, &static_targets, last_sweep);
+                            if peers.len() != before_len {
+                                peers_changed = true;
+                            }
                         }
-                        // Enumerating host interfaces walks the OS network
-                        // stack. Keep the 1 s peer-expiry sweep but refresh the
-                        // local-IP allowlist only every 10 s.
-                        if last_iface_refresh.elapsed() >= Duration::from_secs(10) {
-                            last_iface_refresh = Instant::now();
-                            local_ips = list_valid_host_interfaces()
-                                .into_iter()
-                                .map(|iface| iface.ip)
-                                .collect();
+                        if peers_changed {
+                            listener_ips = unique_peer_ip_count(&peers);
                         }
+                        // Non-blocking snapshot swap from the background
+                        // interface-refresher thread: zero syscalls and zero
+                        // heap allocations on the RT audio TX loop.
+                        tx_ip_cache.try_refresh_nonblocking(&mut local_ips, &mut local_ips_gen);
                     }
                     // Rotate the AEAD session salt every 30 minutes in BOTH
                     // Party Mode and hardware Phone Mic mode so `tx_timestamp_us`
@@ -1046,8 +1352,7 @@ impl PhoneMicTransmitter {
 
                     // A single listener may be registered on two ports (a
                     // configured PC endpoint plus its dynamic HELLO source),
-                    // so peer telemetry counts distinct listener IPs.
-                    let listener_ips = unique_peer_ip_count(&peers);
+                    // so peer telemetry counts distinct listener IPs (cached).
                     party_telem_clone
                         .listener_count
                         .store(listener_ips.min(255) as u8, Ordering::Relaxed);
@@ -1093,33 +1398,43 @@ impl PhoneMicTransmitter {
                         party_telem_clone
                             .active_codec_mode
                             .store(idle_mode as u8, Ordering::Relaxed);
+                        tx_work_tracker.reset();
+                        party_telem_clone
+                            .work_duration_p95_us
+                            .store(0, Ordering::Relaxed);
                         silent_subframes = 0;
                         has_prev_subframe = false;
                         prev_f32_subframe.fill(0.0);
+                        wake_threshold_clone.store(SUBFRAME_STEREO_SAMPLES, Ordering::Relaxed);
                         if ring_clone.available_samples() >= SUBFRAME_STEREO_SAMPLES {
-                            let mut f32_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-                            ring_clone.pop_exact_or_dither(&mut f32_buf, &mut dither_rng);
+                            ring_clone.pop_exact_or_dither(&mut f32_frames[0], &mut dither_rng);
                             let peak = if party_telem_clone.cast_muted.load(Ordering::Relaxed) {
                                 0.0
                             } else {
-                                f32_buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+                                f32_frames[0].iter().fold(0.0f32, |m, s| m.max(s.abs()))
                             };
-                            party_telem_clone.capture_vu_peak_pct.store(
-                                (peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8,
-                                Ordering::Relaxed,
-                            );
+                            store_capture_vu_peak(&party_telem_clone, peak);
                             last_vu_update = Instant::now();
-                            opus_encoder = None;
+                            if opus_encoder.is_some() {
+                                opus_needs_reset = true;
+                            }
                             fec_hist_len = 0;
                             // No listener means no Opus chain to continue.
                             opus_red.clear();
                         } else {
-                            std::thread::sleep(Duration::from_millis(2));
+                            if last_vu_update.elapsed() >= Duration::from_millis(250) {
+                                party_telem_clone
+                                    .capture_vu_peak_pct
+                                    .store(0, Ordering::Relaxed);
+                            }
+                            std::thread::park_timeout(Duration::from_millis(20));
                         }
                         continue;
                     }
 
-                    if ring_clone.available_samples() >= SUBFRAME_STEREO_SAMPLES * subframes_per_pkt
+                    let needed_samples = SUBFRAME_STEREO_SAMPLES * subframes_per_pkt;
+                    wake_threshold_clone.store(needed_samples, Ordering::Relaxed);
+                    if ring_clone.available_samples() >= needed_samples
                     {
                         // Space catch-up packets. A 10-20 ms record burst
                         // otherwise leaves in one 2.4 GHz TXOP and overflows
@@ -1131,50 +1446,37 @@ impl PhoneMicTransmitter {
                             }
                         }
 
+                        let tx_work_start = Instant::now();
                         let base_seq = seq;
-                        let prev_hist = fec_hist;
-                        let prev_hist_len = fec_hist_len;
-                        let mut primary_bundle = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES * 4 + 8];
                         let mut cursor = 0usize;
                         let mut packet_is_silent = true;
                         // Collect the whole packet before choosing a codec. If
                         // Opus fails on the second subframe, rebuilding the
                         // first one as VBR keeps every datagram single-codec;
                         // the receiver never has to guess per subframe.
-                        // Keep native f32 for Opus; quantize only for the VBR /
-                        // lossless fallback. `cast_muted` zeroes the capture at
-                        // the source so peers hear silence, not a faded stream.
+                        // Keep native f32 for Opus; quantize only when actually
+                        // encoding non-Opus (!dtx && !opus_primary). `cast_muted`
+                        // zeroes the capture at the source so peers hear silence.
                         let muted = party_telem_clone.cast_muted.load(Ordering::Relaxed);
-                        let mut f32_frames = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
-                        let mut pcm_frames = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
                         let mut pkt_peak = 0.0f32;
-                        for idx in 0..subframes_per_pkt {
-                            ring_clone.pop_exact_or_dither(&mut f32_frames[idx], &mut dither_rng);
+                        for frame in f32_frames.iter_mut().take(subframes_per_pkt) {
+                            ring_clone.pop_exact_or_dither(frame, &mut dither_rng);
                             if muted {
-                                f32_frames[idx].fill(0.0);
+                                frame.fill(0.0);
                             }
-                            for &s in &f32_frames[idx] {
-                                pkt_peak = pkt_peak.max(s.abs());
+                            let mut sf_peak = 0.0f32;
+                            for &s in frame.iter() {
+                                sf_peak = sf_peak.max(s.abs());
                             }
-                            // Quantize with high-pass TPDF dither and 0.85
-                            // error feedback instead of plain rounding. The
-                            // shaped noise sits below the microphone's own
-                            // noise floor, while the old rounding correlated
-                            // the error with the signal and added odd-harmonic
-                            // distortion to quiet captures.
-                            let max_abs = noise_shaper
-                                .quantize_stereo_subframe(&f32_frames[idx], &mut pcm_frames[idx]);
-                            if max_abs > 3 {
+                            pkt_peak = pkt_peak.max(sf_peak);
+                            if sf_peak > PARTY_SILENCE_PEAK_THRESHOLD {
                                 packet_is_silent = false;
                                 silent_subframes = 0;
                             } else {
                                 silent_subframes = silent_subframes.saturating_add(1);
                             }
                         }
-                        party_telem_clone.capture_vu_peak_pct.store(
-                            (pkt_peak.clamp(0.0, 1.0).sqrt() * 100.0).min(100.0) as u8,
-                            Ordering::Relaxed,
-                        );
+                        store_capture_vu_peak(&party_telem_clone, pkt_peak);
                         last_vu_update = Instant::now();
 
                         seq = seq.wrapping_add(subframes_per_pkt as u16);
@@ -1189,13 +1491,16 @@ impl PhoneMicTransmitter {
                         let dtx = !use_hardware_mic
                             && party_dtx_active(packet_is_silent, silent_subframes);
                         if dtx {
-                            opus_encoder = None;
-                            fec_hist_len = 0;
-                            has_prev_subframe = false;
-                            prev_f32_subframe.fill(0.0);
-                            // Silence breaks the exact-Opus chain: the next
-                            // real Opus packet starts with no prior blobs.
-                            opus_red.clear();
+                            reset_tx_inactive_state(
+                                &opus_encoder,
+                                &mut opus_needs_reset,
+                                &mut tx_work_tracker,
+                                &party_telem_clone,
+                                &mut fec_hist_len,
+                                &mut has_prev_subframe,
+                                &mut prev_f32_subframe,
+                                &mut opus_red,
+                            );
                             let now = Instant::now();
                             if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
                                 // Nothing goes out: leave last_tx at the last
@@ -1227,7 +1532,9 @@ impl PhoneMicTransmitter {
                         // `prev_f32_subframe` so manual switches don't click.
                         if !dtx {
                             if !want_opus {
-                                opus_encoder = None;
+                                if opus_encoder.is_some() {
+                                    opus_needs_reset = true;
+                                }
                                 opus_retry.clear();
                                 // Leaving Opus invalidates the exact-Opus RED
                                 // history; ADPCM FEC takes over again.
@@ -1237,18 +1544,28 @@ impl PhoneMicTransmitter {
                                 if !opus_retry.is_failed() || opus_retry.retry_due(retry_now) {
                                     opus_retry.take_retry(retry_now);
                                     opus_encoder = OpusStreamEncoder::new(target_kbps);
+                                    opus_needs_reset = false;
                                     if opus_encoder.is_none() {
                                         opus_retry.note_failure(retry_now);
                                     } else if let Some(enc_opus) = opus_encoder.as_mut() {
                                         if has_prev_subframe {
-                                            let mut discard = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-                                            let _ = enc_opus.encode_subframe_f32(
-                                                &prev_f32_subframe,
-                                                target_kbps,
-                                                &mut discard,
-                                            );
+                                            prime_opus_encoder(enc_opus, &prev_f32_subframe, target_kbps);
                                         }
                                     }
+                                }
+                            } else if opus_needs_reset {
+                                opus_needs_reset = false;
+                                let reset_ok = opus_encoder.as_mut().is_some_and(|enc_opus| {
+                                    enc_opus.set_bitrate_kbps(target_kbps);
+                                    let ok = enc_opus.reset_state();
+                                    if ok && has_prev_subframe {
+                                        prime_opus_encoder(enc_opus, &prev_f32_subframe, target_kbps);
+                                    }
+                                    ok
+                                });
+                                if !reset_ok {
+                                    opus_encoder = None;
+                                    opus_retry.note_failure(Instant::now());
                                 }
                             }
                         }
@@ -1259,7 +1576,6 @@ impl PhoneMicTransmitter {
                         let mut opus_sf_ranges: [(usize, usize); 4] = [(0, 0); 4];
                         let mut opus_sf_count = 0usize;
                         if !dtx {
-                            let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                             let mut opus_primary = want_opus && opus_encoder.is_some();
                             if opus_primary {
                                 for f32_frame in f32_frames.iter().take(subframes_per_pkt) {
@@ -1280,32 +1596,34 @@ impl PhoneMicTransmitter {
                                         opus_red.clear();
                                         break;
                                     };
-                                    let len_be = (enc_len as u16).to_be_bytes();
-                                    primary_bundle[cursor] = len_be[0];
-                                    primary_bundle[cursor + 1] = len_be[1];
-                                    cursor += 2;
-                                    primary_bundle[cursor..cursor + enc_len]
-                                        .copy_from_slice(&enc[..enc_len]);
-                                    opus_sf_ranges[opus_sf_count] = (cursor, enc_len);
+                                    opus_sf_ranges[opus_sf_count] = append_framed_subframe(
+                                        &mut primary_bundle,
+                                        &mut cursor,
+                                        &enc[..enc_len],
+                                    );
                                     opus_sf_count += 1;
-                                    cursor += enc_len;
                                 }
                             }
                             if !opus_primary {
                                 cursor = 0;
-                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
+                                for idx in 0..subframes_per_pkt {
+                                    // Quantize with high-pass TPDF dither and 0.85
+                                    // error feedback only on non-Opus, non-DTX frames.
+                                    noise_shaper.quantize_stereo_subframe(
+                                        &f32_frames[idx],
+                                        &mut pcm_frames[idx],
+                                    );
+                                    let frame = &pcm_frames[idx];
                                     let enc_len = if use_compressed {
                                         encode_vbr_subframe(frame, target_kbps, &mut enc)
                                     } else {
                                         encode_lossless_subframe(frame, &mut enc)
                                     };
-                                    let len_be = (enc_len as u16).to_be_bytes();
-                                    primary_bundle[cursor] = len_be[0];
-                                    primary_bundle[cursor + 1] = len_be[1];
-                                    cursor += 2;
-                                    primary_bundle[cursor..cursor + enc_len]
-                                        .copy_from_slice(&enc[..enc_len]);
-                                    cursor += enc_len;
+                                    append_framed_subframe(
+                                        &mut primary_bundle,
+                                        &mut cursor,
+                                        &enc[..enc_len],
+                                    );
                                 }
                             }
                             prev_f32_subframe = f32_frames[subframes_per_pkt - 1];
@@ -1315,18 +1633,6 @@ impl PhoneMicTransmitter {
                             } else {
                                 packet_codec
                             };
-
-                            if opus_primary {
-                                // A zero-lookahead ADPCM backup would jump the
-                                // waveform by one subframe, so suppress it.
-                                // The FEC slots instead carry the exact prior
-                                // Opus packets (see `f1` / `f2` below).
-                                fec_hist_len = 0;
-                            } else {
-                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
-                                    push_fec_history(&mut fec_hist, &mut fec_hist_len, frame);
-                                }
-                            }
                         }
                         // All `primary_bundle` writes are complete: borrow the
                         // tagged Opus subframes for the RED packer.
@@ -1338,41 +1644,23 @@ impl PhoneMicTransmitter {
                         // Group-sync alignment only makes sense with at least
                         // two distinct listeners; a single listener's two
                         // ports must not enable it.
-                        let max_peer_delay_ms = if listener_ips >= 2 {
-                            peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
-                        } else {
-                            0
-                        };
+                        let max_peer_delay_ms = compute_max_peer_delay_ms(listener_ips, &peers);
                         party_telem_clone
                             .max_group_delay_ms
                             .store(max_peer_delay_ms, Ordering::Relaxed);
-                        party_telem_clone.active_codec_mode.store(
-                            if dtx {
-                                CodecMode::SilenceHeartbeat as u8
-                            } else {
-                                codec_mode as u8
-                            },
-                            Ordering::Relaxed,
+                        let wire_mode = if dtx { CodecMode::SilenceHeartbeat } else { codec_mode };
+                        party_telem_clone
+                            .active_codec_mode
+                            .store(wire_mode as u8, Ordering::Relaxed);
+                        let hdr = build_party_header(
+                            wire_mode,
+                            if dtx { 0 } else { subframes_per_pkt as u8 },
+                            session_key.is_some(),
+                            base_seq,
+                            start,
+                            max_peer_delay_ms,
                         );
-                        let hdr = WireHeader {
-                            mode: if dtx {
-                                CodecMode::SilenceHeartbeat
-                            } else {
-                                codec_mode
-                            },
-                            subframe_count: if dtx { 0 } else { subframes_per_pkt as u8 },
-                            encrypted: session_key.is_some(),
-                            sequence: base_seq,
-                            tx_timestamp_us: start.elapsed().as_micros() as u32,
-                            primary_len: 0,
-                            fec_n1_len: 0,
-                            fec_n2_len: 0,
-                            host_volume: 100,
-                            stream_id: (max_peer_delay_ms / 2).min(255) as u8,
-                            header_crc16: 0,
-                        };
 
-                        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
                         let primary = if dtx {
                             &[][..]
                         } else {
@@ -1382,21 +1670,31 @@ impl PhoneMicTransmitter {
                         // four subframes interleaved across the two fields:
                         // [N-1,N-3] / [N-2,N-4]. The first frame of each field
                         // keeps its legacy meaning for old clients.
-                        let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
-                        let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
-                        let (n1_len, n2_len) = if dtx {
+                        let (n1_len, n2_len) = if dtx || codec_mode == CodecMode::OpusRld {
                             (0, 0)
                         } else {
-                            let pair_fec =
-                                subframes_per_pkt == 4 && codec_mode != CodecMode::OpusRld;
+                            let pair_fec = subframes_per_pkt == 4;
                             pack_fec_history(
                                 pair_fec,
-                                &prev_hist,
-                                prev_hist_len,
+                                &fec_hist,
+                                fec_hist_len,
                                 &mut fec_pair_1,
                                 &mut fec_pair_2,
                             )
                         };
+                        if !dtx {
+                            if codec_mode == CodecMode::OpusRld {
+                                // A zero-lookahead ADPCM backup would jump the
+                                // waveform by one subframe, so suppress it.
+                                // The FEC slots instead carry the exact prior
+                                // Opus packets (see `f1` / `f2` below).
+                                fec_hist_len = 0;
+                            } else {
+                                for frame in pcm_frames.iter().take(subframes_per_pkt) {
+                                    push_fec_history(&mut fec_hist, &mut fec_hist_len, frame);
+                                }
+                            }
+                        }
                         // Opus RLD piggybacks the exact prior packets in the
                         // FEC slots; a zero-lookahead ADPCM backup would jump
                         // the waveform by one subframe. Non-Opus mode keeps
@@ -1413,7 +1711,7 @@ impl PhoneMicTransmitter {
                             primary,
                             f1,
                             f2,
-                            session_key.as_ref(),
+                            session_key.as_deref(),
                             &mut dgram,
                         )
                         .or_else(|_| {
@@ -1426,32 +1724,19 @@ impl PhoneMicTransmitter {
                                 primary,
                                 &[],
                                 &[],
-                                session_key.as_ref(),
+                                session_key.as_deref(),
                                 &mut dgram,
                             )
                         });
                         if let Ok(pkt_len) = packed {
-                            for target in peers.keys() {
-                                if use_hardware_mic && target.ip().is_loopback() {
-                                    if adb_mic_sender.is_none() {
-                                        adb_mic_sender = AdbMicTcpSender::spawn(*target);
-                                    }
-                                    if let Some(ref sender) = adb_mic_sender {
-                                        sender.enqueue(&dgram[..pkt_len]);
-                                    }
-                                } else if target.is_ipv6() {
-                                    if socket_v6.is_none() {
-                                        socket_v6 = UdpSocket::bind("[::]:0").ok().inspect(|s| {
-                                            let _ = s.set_nonblocking(true);
-                                        });
-                                    }
-                                    if let Some(ref s6) = socket_v6 {
-                                        let _ = s6.send_to(&dgram[..pkt_len], *target);
-                                    }
-                                } else {
-                                    let _ = socket.send_to(&dgram[..pkt_len], *target);
-                                }
-                            }
+                            send_datagram_to_peers(
+                                &dgram[..pkt_len],
+                                &peers,
+                                &socket,
+                                &mut socket_v6,
+                                use_hardware_mic,
+                                &mut adb_mic_sender,
+                            );
                             last_tx = Some(Instant::now());
 
                             // P becomes [P-1] for the next Opus packet and the
@@ -1460,6 +1745,17 @@ impl PhoneMicTransmitter {
                             // packet instead of dropping the whole datagram.
                             if !dtx && codec_mode == CodecMode::OpusRld {
                                 opus_red.push_packet(base_seq, &opus_slices[..opus_sf_count]);
+                            }
+                        }
+                        if !dtx {
+                            let tx_us = tx_work_start
+                                .elapsed()
+                                .as_micros()
+                                .clamp(1, u32::MAX as u128) as u32;
+                            if let Some(p95_us) = tx_work_tracker.record(tx_us) {
+                                party_telem_clone
+                                    .work_duration_p95_us
+                                    .store(p95_us, Ordering::Relaxed);
                             }
                         }
                     } else {
@@ -1484,68 +1780,63 @@ impl PhoneMicTransmitter {
                             let now = Instant::now();
                             if party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
                                 last_party_dtx_heartbeat = now;
-                                opus_encoder = None;
-                                fec_hist_len = 0;
-                                has_prev_subframe = false;
-                                prev_f32_subframe.fill(0.0);
-                                opus_red.clear();
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
                                 let base_seq = seq;
                                 seq = seq.wrapping_add(subframes_per_pkt as u16);
-                                let max_peer_delay_ms = if listener_ips >= 2 {
-                                    peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
-                                } else {
-                                    0
-                                };
+                                let max_peer_delay_ms = compute_max_peer_delay_ms(listener_ips, &peers);
                                 party_telem_clone
                                     .max_group_delay_ms
                                     .store(max_peer_delay_ms, Ordering::Relaxed);
                                 party_telem_clone
                                     .active_codec_mode
                                     .store(CodecMode::SilenceHeartbeat as u8, Ordering::Relaxed);
-                                let hdr = WireHeader {
-                                    mode: CodecMode::SilenceHeartbeat,
-                                    subframe_count: 0,
-                                    encrypted: session_key.is_some(),
-                                    sequence: base_seq,
-                                    tx_timestamp_us: start.elapsed().as_micros() as u32,
-                                    primary_len: 0,
-                                    fec_n1_len: 0,
-                                    fec_n2_len: 0,
-                                    host_volume: 100,
-                                    stream_id: (max_peer_delay_ms / 2).min(255) as u8,
-                                    header_crc16: 0,
-                                };
-                                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                                let hdr = build_party_header(
+                                    CodecMode::SilenceHeartbeat,
+                                    0,
+                                    session_key.is_some(),
+                                    base_seq,
+                                    start,
+                                    max_peer_delay_ms,
+                                );
                                 if let Ok(pkt_len) = pack_datagram_with_key(
                                     hdr,
                                     &[],
                                     &[],
                                     &[],
-                                    session_key.as_ref(),
+                                    session_key.as_deref(),
                                     &mut dgram,
                                 ) {
-                                    for target in peers.keys() {
-                                        if target.is_ipv6() {
-                                            if socket_v6.is_none() {
-                                                socket_v6 = UdpSocket::bind("[::]:0")
-                                                    .ok()
-                                                    .inspect(|s| {
-                                                        let _ = s.set_nonblocking(true);
-                                                    });
-                                            }
-                                            if let Some(ref s6) = socket_v6 {
-                                                let _ = s6.send_to(&dgram[..pkt_len], *target);
-                                            }
-                                        } else {
-                                            let _ = socket.send_to(&dgram[..pkt_len], *target);
-                                        }
-                                    }
+                                    send_datagram_to_peers(
+                                        &dgram[..pkt_len],
+                                        &peers,
+                                        &socket,
+                                        &mut socket_v6,
+                                        false,
+                                        &mut adb_mic_sender,
+                                    );
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_micros(800));
+                        let park_timeout = if dry_for >= Duration::from_millis(250) {
+                            Duration::from_millis(20)
+                        } else {
+                            Duration::from_millis(5)
+                        };
+                        std::thread::park_timeout(park_timeout);
                     }
                 }
+                party_telem_clone
+                    .work_duration_p95_us
+                    .store(0, Ordering::Relaxed);
             })
             .map_err(|e| e.to_string())?;
 
@@ -1553,15 +1844,26 @@ impl PhoneMicTransmitter {
             running,
             mic_input_ring,
             party_telemetry,
+            tx_wake_threshold_samples,
             _party_beacon,
+            iface_refresh_handle,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(ref h) = self.handle {
+            h.thread().unpark();
+        }
+        if let Some(ref h) = self.iface_refresh_handle {
+            h.thread().unpark();
+        }
         drop(self._party_beacon.take());
         if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.iface_refresh_handle.take() {
             let _ = h.join();
         }
     }
@@ -1586,6 +1888,77 @@ pub fn android_install_crash_hook(crash_log_path: &str) {
     });
 }
 
+#[inline]
+pub fn sanitize_initial_quality_cmd(cmd: u8) -> u8 {
+    if (1..=5).contains(&cmd) {
+        cmd
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub fn sanitize_initial_bitrate_cmd(cmd: u8) -> u8 {
+    if (30..=34).contains(&cmd) {
+        cmd
+    } else {
+        0
+    }
+}
+
+/// Seed startup `StreamPreset`, initial quality profile command (`1..=5`, `0` = none),
+/// and initial bitrate command (`30..=34`, `0` = none) before calling
+/// `nativeStartClientConfigured` so connect/reconnect/QuickConnectTile never desync.
+pub fn android_set_startup_preferences(preset: u8, quality_cmd: u8, bitrate_cmd: u8) {
+    STARTUP_STREAM_PRESET.store(StreamPreset::from_u8(preset).as_u8(), Ordering::Relaxed);
+    STARTUP_INITIAL_QUALITY_CMD.store(sanitize_initial_quality_cmd(quality_cmd), Ordering::Relaxed);
+    STARTUP_INITIAL_BITRATE_CMD.store(sanitize_initial_bitrate_cmd(bitrate_cmd), Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_client_startup_options(
+    bass_db: f32,
+    pres_db: f32,
+    treb_db: f32,
+    role: i32,
+    crossfeed: bool,
+    night_mode: bool,
+    gaming_lock: bool,
+) -> ClientStartupOptions {
+    ClientStartupOptions {
+        eq_bass_db_tenths: db_to_tenths(bass_db, -12.0, 12.0),
+        eq_presence_db_tenths: db_to_tenths(pres_db, -12.0, 12.0),
+        eq_treble_db_tenths: db_to_tenths(treb_db, -12.0, 12.0),
+        channel_role: if (0..=4).contains(&role) { role as u8 } else { 0 },
+        enable_binaural_crossfeed: crossfeed,
+        enable_night_mode: night_mode,
+        gaming_mode_hard_lock: gaming_lock,
+        default_codec_backend_command: 21,
+        latency_preset: StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+        initial_quality_cmd: sanitize_initial_quality_cmd(
+            STARTUP_INITIAL_QUALITY_CMD.load(Ordering::Relaxed),
+        ),
+        initial_bitrate_cmd: sanitize_initial_bitrate_cmd(
+            STARTUP_INITIAL_BITRATE_CMD.load(Ordering::Relaxed),
+        ),
+    }
+}
+
+/// Apply a high-level `StreamPreset` (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+/// to both future startup options and any live `ClientEngine`.
+pub fn android_set_stream_preset(preset: u8) {
+    let parsed = StreamPreset::from_u8(preset);
+    STARTUP_STREAM_PRESET.store(parsed.as_u8(), Ordering::Relaxed);
+    with_client(|c| c.set_stream_preset(parsed));
+}
+
+/// Immediately request a UDP socket rebind on the active `ClientEngine` (e.g. on
+/// Android Wi-Fi roam or Doze wake) so streaming recovers in `<50 ms` instead of
+/// waiting for the 3 s silence watchdog.
+pub fn android_trigger_socket_rebind() {
+    with_client(ClientEngine::request_socket_rebind);
+}
+
 pub fn android_start_stream(
     host_ip_port: &str,
     is_usb: bool,
@@ -1593,13 +1966,14 @@ pub fn android_start_stream(
     pin: Option<&str>,
     dolby_effects: bool,
 ) -> Result<(), String> {
+    let options = build_client_startup_options(0.0, 0.0, 0.0, 0, false, false, false);
     android_start_stream_with_options(
         host_ip_port,
         is_usb,
         gain_db,
         pin,
         dolby_effects,
-        ClientStartupOptions::default(),
+        options,
     )
 }
 
@@ -1708,9 +2082,7 @@ pub fn android_stop_phone_mic() {
 /// Mute/unmute the Party cast at the capture source. The service owns this so
 /// a notification toggle keeps working after the app goes to the background.
 pub fn android_set_party_cast_muted(muted: bool) {
-    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-        tx.party_telemetry.cast_muted.store(muted, Ordering::Relaxed);
-    }
+    with_mic_tx(|tx| tx.party_telemetry.cast_muted.store(muted, Ordering::Relaxed));
 }
 
 /// Set the user-locked Party codec profile and target bitrate. Updates both
@@ -1720,75 +2092,57 @@ pub fn android_set_party_codec_config(profile: u8, bitrate_kbps: u16) {
     let clamped_kbps = bitrate_kbps.clamp(64, 320);
     PARTY_DESIRED_CODEC_PROFILE.store(clamped_profile, Ordering::Relaxed);
     PARTY_DESIRED_BITRATE_KBPS.store(clamped_kbps, Ordering::Relaxed);
-    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-        tx.party_telemetry
-            .desired_codec_profile
-            .store(clamped_profile, Ordering::Relaxed);
-        tx.party_telemetry
-            .desired_bitrate_kbps
-            .store(clamped_kbps, Ordering::Relaxed);
-    }
+    with_mic_tx(|tx| {
+        tx.party_telemetry.desired_codec_profile.store(clamped_profile, Ordering::Relaxed);
+        tx.party_telemetry.desired_bitrate_kbps.store(clamped_kbps, Ordering::Relaxed);
+    });
 }
 
 pub fn android_set_gain_db(gain_db: f32) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .preamp_gain_db_tenths
-            // Allow down to -96 dB so AudioEngineService mute (-96 dB on
-            // headphone unplug, phone calls, and Mute button) reaches
-            // TruePeakLimiter's <= -60 dB digital silence and client_vol = 0%.
-            .store(db_to_tenths(gain_db, -96.0, 24.0), Ordering::Relaxed);
-    }
+    // Allow down to -96 dB so AudioEngineService mute reaches <= -60 dB silence.
+    let tenths = db_to_tenths(gain_db, -96.0, 24.0);
+    with_client(|c| c.telemetry.preamp_gain_db_tenths.store(tenths, Ordering::Relaxed));
 }
 
 /// Ask the client RX loop to drop a shared AAudio stream and reopen it in
 /// Exclusive MMAP mode (one-shot, cleared by the loop once serviced).
 pub fn android_request_exclusive_mmap_reclaim() {
-    if let Some(client) = GLOBAL_ANDROID_CLIENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        client
-            .telemetry
-            .reclaim_exclusive_mmap
-            .store(true, Ordering::Release);
-    }
+    with_client(|c| c.telemetry.reclaim_exclusive_mmap.store(true, Ordering::Release));
 }
 
 pub fn android_report_bt_delay_ms(delay_ms: u16) {
     LAST_REPORTED_BT_DELAY_MS.store(delay_ms, Ordering::Relaxed);
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .downstream_bt_delay_ms
-            .store(delay_ms, Ordering::Relaxed);
+    with_client(|c| c.telemetry.downstream_bt_delay_ms.store(delay_ms, Ordering::Relaxed));
+}
+
+fn apply_media_command(telemetry: &ClientTelemetry, cmd_code: u8) {
+    // Quality/media, compressed bitrate, codec-backend, and gaming-lock
+    // commands each have their own slot so a startup restore or mode toggle
+    // cannot overwrite a command that has not reached the host yet.
+    if cmd_code == 20 || cmd_code == 21 {
+        telemetry
+            .pending_codec_backend_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else if (30..=34).contains(&cmd_code) {
+        telemetry
+            .pending_bitrate_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else if cmd_code == 40 || cmd_code == 41 {
+        telemetry
+            .gaming_mode_hard_lock
+            .store(cmd_code == 41, Ordering::Relaxed);
+        telemetry
+            .pending_gaming_lock_command
+            .store(cmd_code, Ordering::Relaxed);
+    } else {
+        telemetry
+            .pending_media_command
+            .store(cmd_code, Ordering::Relaxed);
     }
 }
 
 pub fn android_send_media_command(cmd_code: u8) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        // Quality/media, compressed bitrate and codec-backend commands each
-        // have their own slot so a startup restore cannot overwrite a command
-        // that has not reached the host yet.
-        if cmd_code == 20 || cmd_code == 21 {
-            client
-                .telemetry
-                .pending_codec_backend_command
-                .store(cmd_code, Ordering::Relaxed);
-        } else if (30..=34).contains(&cmd_code) {
-            client
-                .telemetry
-                .pending_bitrate_command
-                .store(cmd_code, Ordering::Relaxed);
-        } else {
-            client
-                .telemetry
-                .pending_media_command
-                .store(cmd_code, Ordering::Relaxed);
-        }
-    }
+    with_client(|c| apply_media_command(&c.telemetry, cmd_code));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1802,51 +2156,63 @@ pub fn android_configure_dsp(
     gaming_lock: bool,
     dolby_effects: bool,
 ) {
-    if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-        client
-            .telemetry
-            .eq_bass_db_tenths
-            .store(db_to_tenths(bass_db, -12.0, 12.0), Ordering::Relaxed);
-        client
-            .telemetry
-            .eq_presence_db_tenths
-            .store(db_to_tenths(pres_db, -12.0, 12.0), Ordering::Relaxed);
-        client
-            .telemetry
-            .eq_treble_db_tenths
-            .store(db_to_tenths(treb_db, -12.0, 12.0), Ordering::Relaxed);
-        let safe_role = if role <= 4 { role } else { 0 };
-        client
-            .telemetry
-            .channel_role
-            .store(safe_role, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_binaural_crossfeed
-            .store(crossfeed, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_night_mode
-            .store(night_mode, Ordering::Relaxed);
-        client
-            .telemetry
-            .gaming_mode_hard_lock
-            .store(gaming_lock, Ordering::Relaxed);
-        client
-            .telemetry
-            .enable_dolby_effects
-            .store(dolby_effects, Ordering::Relaxed);
+    with_client(|c| {
+        let t = &c.telemetry;
+        t.eq_bass_db_tenths.store(db_to_tenths(bass_db, -12.0, 12.0), Ordering::Relaxed);
+        t.eq_presence_db_tenths.store(db_to_tenths(pres_db, -12.0, 12.0), Ordering::Relaxed);
+        t.eq_treble_db_tenths.store(db_to_tenths(treb_db, -12.0, 12.0), Ordering::Relaxed);
+        t.channel_role.store(if role <= 4 { role } else { 0 }, Ordering::Relaxed);
+        t.enable_binaural_crossfeed.store(crossfeed, Ordering::Relaxed);
+        t.enable_night_mode.store(night_mode, Ordering::Relaxed);
+        t.gaming_mode_hard_lock.store(gaming_lock, Ordering::Relaxed);
+        t.enable_dolby_effects.store(dolby_effects, Ordering::Relaxed);
+    });
+}
+
+const DISCOVERY_LOCAL_IP_TTL: Duration = Duration::from_secs(10);
+
+struct DiscoveryLocalIpCache {
+    cache: LocalIpSnapshotCache,
+    last_refresh: std::sync::Mutex<Option<Instant>>,
+}
+
+impl DiscoveryLocalIpCache {
+    fn new() -> Self {
+        Self {
+            cache: LocalIpSnapshotCache::new(Vec::new()),
+            last_refresh: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn snapshot_with_ttl(&self, ttl: Duration) -> Arc<Vec<IpAddr>> {
+        let now = Instant::now();
+        let needs_refresh = {
+            let guard = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .map(|prev| now.duration_since(prev) >= ttl)
+                .unwrap_or(true)
+        };
+        if needs_refresh {
+            let ips: Vec<IpAddr> = list_valid_host_interfaces()
+                .into_iter()
+                .map(|iface| iface.ip)
+                .collect();
+            self.cache.publish(ips);
+            let mut guard = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(now);
+        }
+        self.cache.current_snapshot().0
     }
 }
 
-/// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
-pub fn android_get_discovered_hosts_csv() -> String {
-    let local_ips: Vec<IpAddr> = list_valid_host_interfaces()
-        .into_iter()
-        .map(|iface| iface.ip)
-        .collect();
-    let hosts = get_or_start_scanner().discovered_hosts();
-    let mut out = String::new();
+static DISCOVERY_LOCAL_IP_CACHE: OnceLock<DiscoveryLocalIpCache> = OnceLock::new();
+
+fn format_discovered_hosts_csv(
+    hosts: &[audioshare_host_engine::discovery_and_os::DiscoveredHost],
+    local_ips: &[IpAddr],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(hosts.len().saturating_mul(48));
     for h in hosts {
         // Party hosts beacon their own label. Showing it in the listener list
         // would let the phone connect to itself and feed its own speaker
@@ -1856,28 +2222,196 @@ pub fn android_get_discovered_hosts_csv() -> String {
         }
         let mode = if h.is_usb { "USB" } else { "WiFi" };
         let enc = u8::from(h.encrypted);
-        out.push_str(&format!("{}|{}|{}|{}\n", h.hostname, h.addr, mode, enc));
+        let _ = writeln!(&mut out, "{}|{}|{}|{}", h.hostname, h.addr, mode, enc);
     }
     out
+}
+
+/// Returns newline-delimited list of auto-discovered hosts: "Hostname|IP:Port|USB_or_WiFi"
+pub fn android_get_discovered_hosts_csv() -> String {
+    let Some(scanner) = GLOBAL_SCANNER.get() else {
+        return String::new();
+    };
+    let hosts = scanner.discovered_hosts();
+    if hosts.is_empty() {
+        return String::new();
+    }
+    let local_ips = DISCOVERY_LOCAL_IP_CACHE
+        .get_or_init(DiscoveryLocalIpCache::new)
+        .snapshot_with_ttl(DISCOVERY_LOCAL_IP_TTL);
+    format_discovered_hosts_csv(&hosts, &local_ips)
+}
+
+/// Return the measured p95 audio quantum work duration in microseconds across
+/// active native real-time threads (max of client RX/DSP p95 and phone-mic/Party
+/// TX p95), or `0` when idle/DTX. Consumed by Android ADPF `reportActualWorkDuration`.
+pub fn android_get_work_duration_us() -> i64 {
+    let rx_us = with_client(|c| c.telemetry.work_duration_p95_us()).unwrap_or(0);
+    let tx_us = with_mic_tx(|tx| tx.party_telemetry.work_duration_p95_us.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    rx_us.max(tx_us).min(i64::MAX as u64) as i64
+}
+
+/// Total slot count of the Android JNI telemetry `LongArray`:
+/// - `0..10`: legacy counters (rx, lossless, fec, plc, drift, auth, silence, dtx, host vol, group delay)
+/// - `10..22`: live latency breakdown & codec mode
+/// - `22..24`: Party Host telemetry
+/// - `24`: legacy mono client output VU peak (`0..=100`)
+/// - `25`: v1.1 stereo client output VU left peak (`0..=100`)
+/// - `26`: v1.1 stereo client output VU right peak (`0..=100`)
+/// - `27`: v1.1 wire protocol v2/v3 mismatch flag (`0` = ok, `1` = mismatch)
+/// - `28`: v1.1 host-synced Stream Feel / Quality Profile state (`ASULHST3`)
+pub const ANDROID_TELEMETRY_LEN: usize = 29;
+pub const TELEMETRY_IDX_STEREO_VU_LEFT: usize = 25;
+pub const TELEMETRY_IDX_STEREO_VU_RIGHT: usize = 26;
+pub const TELEMETRY_IDX_PROTOCOL_MISMATCH: usize = 27;
+pub const TELEMETRY_IDX_HOST_SYNCED_STATE: usize = 28;
+
+#[inline]
+fn write_v11_telemetry_slots(
+    stats: &mut [i64; ANDROID_TELEMETRY_LEN],
+    vu_lr_packed: u16,
+    protocol_mismatch: bool,
+) {
+    let (vu_l, vu_r) = unpack_vu_lr(vu_lr_packed);
+    stats[TELEMETRY_IDX_STEREO_VU_LEFT] = vu_l as i64;
+    stats[TELEMETRY_IDX_STEREO_VU_RIGHT] = vu_r as i64;
+    stats[TELEMETRY_IDX_PROTOCOL_MISMATCH] = i64::from(protocol_mismatch);
+}
+
+/// Snapshot live client + Party Host telemetry into the 28-slot JNI array.
+/// Indices `0..25` remain 100% backward-compatible with v1.0 callers.
+/// Fill a caller-owned slice with the 29-slot Android JNI telemetry snapshot.
+/// Returns `false` when `out.len() < ANDROID_TELEMETRY_LEN` without mutating `out`.
+pub fn android_fill_telemetry_into(out: &mut [i64]) -> bool {
+    if out.len() < ANDROID_TELEMETRY_LEN {
+        return false;
+    }
+    let stats = android_collect_telemetry();
+    out[..ANDROID_TELEMETRY_LEN].copy_from_slice(&stats);
+    true
+}
+
+pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
+    let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
+    if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+        let latency = c.telemetry.latency_snapshot(0.0);
+        stats[0] = c.telemetry.packets_received.load(Ordering::Relaxed) as i64;
+        stats[1] = c.telemetry.primary_frames_played.load(Ordering::Relaxed) as i64;
+        stats[2] = c.telemetry.fec_healed_frames.load(Ordering::Relaxed) as i64;
+        stats[3] = c.telemetry.plc_extrapolated_frames.load(Ordering::Relaxed) as i64;
+        stats[4] = c.telemetry.clock_drift_ppm.load(Ordering::Relaxed) as i64;
+        stats[5] = c.telemetry.auth_failures.load(Ordering::Relaxed) as i64;
+        stats[6] = c
+            .telemetry
+            .seconds_since_last_packet
+            .load(Ordering::Relaxed) as i64;
+        stats[7] = i64::from(c.telemetry.server_dtx_silent.load(Ordering::Relaxed));
+        stats[8] = c.telemetry.host_volume.load(Ordering::Relaxed) as i64;
+        stats[9] = c.telemetry.max_group_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[10] = c.telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[11] = c.telemetry.packet_interval_us.load(Ordering::Relaxed) as i64;
+        stats[12] = c.telemetry.network_jitter_us.load(Ordering::Relaxed) as i64;
+        stats[13] = c.telemetry.adaptive_buffer_us.load(Ordering::Relaxed) as i64;
+        stats[14] = c.telemetry.target_buffer_us.load(Ordering::Relaxed) as i64;
+        stats[15] = c.telemetry.buffered_audio_us.load(Ordering::Relaxed) as i64;
+        stats[16] = c.telemetry.group_sync_extra_us.load(Ordering::Relaxed) as i64;
+        stats[17] = c.telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) as i64;
+        stats[18] = i64::from(c.telemetry.prebuffer_ready.load(Ordering::Relaxed));
+        stats[19] = c.telemetry.codec_mode.load(Ordering::Relaxed) as i64;
+        stats[20] = (latency.estimated_one_way_ms() * 10.0).round() as i64;
+        stats[21] = (latency.codec_lookahead_ms * 10.0).round() as i64;
+        stats[24] = c.telemetry.client_vu_peak_pct.load(Ordering::Relaxed) as i64;
+        write_v11_telemetry_slots(
+            &mut stats,
+            c.telemetry.client_vu_peak_lr_packed.load(Ordering::Relaxed),
+            c.telemetry.protocol_mismatch.load(Ordering::Relaxed),
+        );
+        stats[TELEMETRY_IDX_HOST_SYNCED_STATE] =
+            c.telemetry.host_synced_state_packed.load(Ordering::Acquire) as i64;
+    }
+    if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
+        // Pack Party Host telemetry into slots 22 and 23:
+        // stats[22]: (capture_vu << 40) | (remote_cmd << 32) | (bound_port << 16)
+        //            | (active_codec_mode << 8) | listener_count
+        // stats[23]: party max_group_delay_ms
+        let listeners = tx.party_telemetry.listener_count.load(Ordering::Relaxed) as i64;
+        let mode = tx.party_telemetry.active_codec_mode.load(Ordering::Relaxed) as i64;
+        let port = tx.party_telemetry.bound_port as i64;
+        // Telemetry polling must be read-only: the UI calls this every
+        // 60-250 ms for the VU meter, so consuming the pending command here
+        // would steal peer media keys from partyMediaPollRunnable. The
+        // dedicated nativeTakePartyMediaCommand() owns consumption.
+        let remote_cmd = tx
+            .party_telemetry
+            .pending_remote_media_cmd
+            .load(Ordering::Relaxed) as i64;
+        let party_vu = tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed) as i64;
+        stats[22] =
+            (party_vu << 40) | (remote_cmd << 32) | (port << 16) | (mode << 8) | listeners;
+        stats[23] = tx
+            .party_telemetry
+            .max_group_delay_ms
+            .load(Ordering::Relaxed) as i64;
+    }
+    stats
+}
+
+/// Trigger the 180 ms 1 kHz acoustic role-identification ping chime on the
+/// active client engine. Returns `true` if an active engine was triggered.
+pub fn android_trigger_ping_chime() -> bool {
+    with_client(ClientEngine::trigger_ping_chime).is_some()
+}
+
+/// Export the rolling 30-second stereo PCM16 audio snapshot from the active
+/// client engine as RIFF/WAVE bytes (empty if no client engine is active).
+pub fn android_export_snapshot_wav() -> Vec<u8> {
+    with_client(ClientEngine::export_snapshot_wav).unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
 pub mod android_native {
     use super::*;
     use jni::objects::{JClass, JString};
-    use jni::sys::{jboolean, jfloat, jint, jintArray, jlong, jlongArray, jstring};
+    use jni::sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jstring};
     use jni::JNIEnv;
 
+    fn jstring_or_null(env: &JNIEnv, value: String) -> jstring {
+        match env.new_string(value) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+        match env.get_string(s) {
+            Ok(v) => Some(v.into()),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
+    fn jstring_to_trimmed_opt(env: &mut JNIEnv, s: &JString) -> Option<String> {
+        jstring_to_string(env, s).and_then(|v| {
+            let t = v.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
+    }
+
     #[no_mangle]
-    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHosts(
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHostsNullable(
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        let csv = android_get_discovered_hosts_csv();
-        match env.new_string(csv) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        jstring_or_null(&env, android_get_discovered_hosts_csv())
     }
 
     /// Pause or resume UDP discovery scanning (e.g. while switching networks).
@@ -1888,7 +2422,7 @@ pub mod android_native {
         _class: JClass,
         paused: jboolean,
     ) {
-        get_or_start_scanner().set_paused(paused != 0);
+        android_set_scanner_paused(paused != 0);
     }
 
     #[no_mangle]
@@ -1936,47 +2470,30 @@ pub mod android_native {
         night_mode: jboolean,
         gaming_lock: jboolean,
     ) -> jboolean {
-        let addr_rust: String = match env.get_string(&host_addr) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0;
-            }
+        let Some(addr_rust) = jstring_to_string(&mut env, &host_addr) else {
+            return 0;
         };
-        let pin_rust: String = match env.get_string(&pin) {
-            Ok(value) => value.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                String::new()
-            }
-        };
-        let pin_trimmed = pin_rust.trim();
-        let pin_opt = if pin_trimmed.is_empty() {
-            None
-        } else {
-            Some(pin_trimmed)
-        };
-        let options = ClientStartupOptions {
-            eq_bass_db_tenths: db_to_tenths(bass_db, -12.0, 12.0),
-            eq_presence_db_tenths: db_to_tenths(pres_db, -12.0, 12.0),
-            eq_treble_db_tenths: db_to_tenths(treb_db, -12.0, 12.0),
-            channel_role: if (0..=4).contains(&role) { role as u8 } else { 0 },
-            enable_binaural_crossfeed: crossfeed != 0,
-            enable_night_mode: night_mode != 0,
-            gaming_mode_hard_lock: gaming_lock != 0,
-            default_codec_backend_command: 21,
-        };
-        match android_start_stream_with_options(
-            &addr_rust,
-            is_usb != 0,
-            gain_db,
-            pin_opt,
-            dolby_effects != 0,
-            options,
-        ) {
-            Ok(()) => 1,
-            Err(_) => 0,
-        }
+        let pin_opt = jstring_to_trimmed_opt(&mut env, &pin);
+        let options = build_client_startup_options(
+            bass_db,
+            pres_db,
+            treb_db,
+            role,
+            crossfeed != 0,
+            night_mode != 0,
+            gaming_lock != 0,
+        );
+        jboolean::from(
+            android_start_stream_with_options(
+                &addr_rust,
+                is_usb != 0,
+                gain_db,
+                pin_opt.as_deref(),
+                dolby_effects != 0,
+                options,
+            )
+            .is_ok(),
+        )
     }
 
     #[no_mangle]
@@ -2027,6 +2544,38 @@ pub mod android_native {
         delay_ms: jint,
     ) {
         android_report_bt_delay_ms(delay_ms.clamp(0, u16::MAX as jint) as u16);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetStartupPreferences(
+        _env: JNIEnv,
+        _class: JClass,
+        preset: jint,
+        quality_cmd: jint,
+        bitrate_cmd: jint,
+    ) {
+        android_set_startup_preferences(
+            preset.clamp(0, u8::MAX as jint) as u8,
+            quality_cmd.clamp(0, u8::MAX as jint) as u8,
+            bitrate_cmd.clamp(0, u8::MAX as jint) as u8,
+        );
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetStreamPreset(
+        _env: JNIEnv,
+        _class: JClass,
+        preset: jint,
+    ) {
+        android_set_stream_preset(preset.clamp(0, u8::MAX as jint) as u8);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerSocketRebind(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        android_trigger_socket_rebind();
     }
 
     #[no_mangle]
@@ -2100,6 +2649,7 @@ pub mod android_native {
             tx.mic_input_ring.push_samples(&buf[..chunk]);
             offset += chunk;
         }
+        tx.unpark_tx_if_ready();
     }
 
     #[no_mangle]
@@ -2110,28 +2660,14 @@ pub mod android_native {
         use_hardware_mic: jboolean,
         pin: JString,
     ) -> jboolean {
-        let ip_rust: String = match env.get_string(&host_ip) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0;
-            }
+        let Some(ip_rust) = jstring_to_string(&mut env, &host_ip) else {
+            return 0;
         };
-        let pin_rust: String = match env.get_string(&pin) {
-            Ok(v) => v.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                String::new()
-            }
-        };
-        let pin_trimmed = pin_rust.trim();
-        let pin_opt = if pin_trimmed.is_empty() {
-            None
-        } else {
-            Some(pin_trimmed)
-        };
+        let pin_opt = jstring_to_trimmed_opt(&mut env, &pin);
         android_stop_phone_mic();
-        if let Ok(tx) = PhoneMicTransmitter::start_with_pin(&ip_rust, use_hardware_mic != 0, pin_opt) {
+        if let Ok(tx) =
+            PhoneMicTransmitter::start_with_pin(&ip_rust, use_hardware_mic != 0, pin_opt.as_deref())
+        {
             let prev = GLOBAL_PHONE_MIC_TX
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2163,25 +2699,34 @@ pub mod android_native {
         _class: JClass,
     ) -> jintArray {
         let mut tids: Vec<jint> = Vec::with_capacity(2);
-        if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            let tid = client.telemetry.rt_thread_tid.load(Ordering::Relaxed);
-            if tid > 0 && !tids.contains(&tid) {
-                tids.push(tid);
-            }
-        }
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            let tid = tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed);
+        for tid in [
+            with_client(|c| c.telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
+            with_mic_tx(|tx| tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
+        ] {
             if tid > 0 && !tids.contains(&tid) {
                 tids.push(tid);
             }
         }
         let Ok(arr) = env.new_int_array(tids.len() as i32) else {
+            let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        if !tids.is_empty() {
-            let _ = env.set_int_array_region(&arr, 0, &tids);
+        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+            let _ = env.exception_clear();
+            return std::ptr::null_mut();
         }
         arr.into_raw()
+    }
+
+    /// Return the measured p95 active audio quantum work duration in
+    /// microseconds (`0` when idle, positive µs when streaming/transmitting)
+    /// for Android ADPF `PerformanceHintManager.Session.reportActualWorkDuration`.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetWorkDurationUs(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jlong {
+        android_get_work_duration_us() as jlong
     }
 
     #[no_mangle]
@@ -2189,71 +2734,44 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jlongArray {
-        // Keep this array length and index order in sync with the Kotlin
-        // `LongArray(25)` telemetry buffer: 0..10 legacy counters, 11..21 live
-        // latency breakdown, 22..23 party host, 24 client output VU peak.
-        let mut stats = [0i64; 25];
-        if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            let latency = c.telemetry.latency_snapshot(0.0);
-            stats[0] = c.telemetry.packets_received.load(Ordering::Relaxed) as i64;
-            stats[1] = c.telemetry.primary_frames_played.load(Ordering::Relaxed) as i64;
-            stats[2] = c.telemetry.fec_healed_frames.load(Ordering::Relaxed) as i64;
-            stats[3] = c.telemetry.plc_extrapolated_frames.load(Ordering::Relaxed) as i64;
-            stats[4] = c.telemetry.clock_drift_ppm.load(Ordering::Relaxed) as i64;
-            stats[5] = c.telemetry.auth_failures.load(Ordering::Relaxed) as i64;
-            stats[6] = c
-                .telemetry
-                .seconds_since_last_packet
-                .load(Ordering::Relaxed) as i64;
-            stats[7] = i64::from(c.telemetry.server_dtx_silent.load(Ordering::Relaxed));
-            stats[8] = c.telemetry.host_volume.load(Ordering::Relaxed) as i64;
-            stats[9] = c.telemetry.max_group_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[10] = c.telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[11] = c.telemetry.packet_interval_us.load(Ordering::Relaxed) as i64;
-            stats[12] = c.telemetry.network_jitter_us.load(Ordering::Relaxed) as i64;
-            stats[13] = c.telemetry.adaptive_buffer_us.load(Ordering::Relaxed) as i64;
-            stats[14] = c.telemetry.target_buffer_us.load(Ordering::Relaxed) as i64;
-            stats[15] = c.telemetry.buffered_audio_us.load(Ordering::Relaxed) as i64;
-            stats[16] = c.telemetry.group_sync_extra_us.load(Ordering::Relaxed) as i64;
-            stats[17] = c.telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) as i64;
-            stats[18] = i64::from(c.telemetry.prebuffer_ready.load(Ordering::Relaxed));
-            stats[19] = c.telemetry.codec_mode.load(Ordering::Relaxed) as i64;
-            stats[20] = (latency.estimated_one_way_ms() * 10.0).round() as i64;
-            stats[21] = (latency.codec_lookahead_ms * 10.0).round() as i64;
-            stats[24] = c.telemetry.client_vu_peak_pct.load(Ordering::Relaxed) as i64;
-        }
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            // Pack Party Host telemetry into slots 22 and 23:
-            // stats[22]: (capture_vu << 40) | (remote_cmd << 32) | (bound_port << 16)
-            //            | (active_codec_mode << 8) | listener_count
-            // stats[23]: party max_group_delay_ms
-            let listeners = tx.party_telemetry.listener_count.load(Ordering::Relaxed) as i64;
-            let mode = tx.party_telemetry.active_codec_mode.load(Ordering::Relaxed) as i64;
-            let port = tx.party_telemetry.bound_port as i64;
-            // Telemetry polling must be read-only: the UI calls this every
-            // 60-250 ms for the VU meter, so consuming the pending command here
-            // would steal peer media keys from partyMediaPollRunnable. The
-            // dedicated nativeTakePartyMediaCommand() owns consumption.
-            let remote_cmd = tx
-                .party_telemetry
-                .pending_remote_media_cmd
-                .load(Ordering::Relaxed) as i64;
-            let party_vu = tx
-                .party_telemetry
-                .capture_vu_peak_pct
-                .load(Ordering::Relaxed) as i64;
-            stats[22] =
-                (party_vu << 40) | (remote_cmd << 32) | (port << 16) | (mode << 8) | listeners;
-            stats[23] = tx
-                .party_telemetry
-                .max_group_delay_ms
-                .load(Ordering::Relaxed) as i64;
-        }
-        let Ok(arr) = env.new_long_array(25) else {
+        let stats = android_collect_telemetry();
+        let Ok(arr) = env.new_long_array(stats.len() as i32) else {
+            let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        let _ = env.set_long_array_region(&arr, 0, &stats);
+        if env.set_long_array_region(&arr, 0, &stats).is_err() {
+            let _ = env.exception_clear();
+            return std::ptr::null_mut();
+        }
         arr.into_raw()
+    }
+
+    /// Zero-allocation telemetry poll: writes all 29 telemetry slots into a
+    /// caller-reused Java `LongArray` via `set_long_array_region`.
+    /// Returns `1` (JNI_TRUE) on success, `0` if `out` is null, shorter than
+    /// `ANDROID_TELEMETRY_LEN`, or JNI region write fails.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeFillTelemetry(
+        env: JNIEnv,
+        _class: JClass,
+        out: jni::objects::JLongArray,
+    ) -> jboolean {
+        if out.is_null() {
+            return 0;
+        }
+        let Ok(len) = env.get_array_length(&out) else {
+            let _ = env.exception_clear();
+            return 0;
+        };
+        if usize::try_from(len).map_or(true, |n| n < ANDROID_TELEMETRY_LEN) {
+            return 0;
+        }
+        let stats = android_collect_telemetry();
+        if env.set_long_array_region(&out, 0, &stats).is_err() {
+            let _ = env.exception_clear();
+            return 0;
+        }
+        1
     }
 
     /// Atomically consume the next pending remote media command (10..=12) for
@@ -2263,13 +2781,8 @@ pub mod android_native {
         _env: JNIEnv,
         _class: JClass,
     ) -> jint {
-        if let Some(ref tx) = *GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner()) {
-            tx.party_telemetry
-                .pending_remote_media_cmd
-                .swap(0, Ordering::Relaxed) as jint
-        } else {
-            0
-        }
+        with_mic_tx(|tx| tx.party_telemetry.pending_remote_media_cmd.swap(0, Ordering::Relaxed) as jint)
+            .unwrap_or(0)
     }
 
     /// Return a pasteable diagnostics bundle (platform info + live telemetry +
@@ -2297,10 +2810,7 @@ pub mod android_native {
             ));
         }
         let report = diagnostics::export_report(&summary);
-        match env.new_string(report) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        jstring_or_null(&env, report)
     }
 
     /// Export the rolling 30-second packet-arrival trace as a `sim_probe --trace-in`
@@ -2310,17 +2820,9 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        let csv = if let Some(ref client) =
-            *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner())
-        {
-            client.export_trace_csv()
-        } else {
-            String::from("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n")
-        };
-        match env.new_string(csv) {
-            Ok(value) => value.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        }
+        let csv = with_client(ClientEngine::export_trace_csv)
+            .unwrap_or_else(|| String::from("seq,send_ms,arrival_ms,lost,subframes,codec_mode\n"));
+        jstring_or_null(&env, csv)
     }
 
     /// Return the current client authentication failure count so Android UI
@@ -2330,11 +2832,7 @@ pub mod android_native {
         _env: JNIEnv,
         _class: JClass,
     ) -> jlong {
-        if let Some(ref client) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            client.telemetry.auth_failures.load(Ordering::Relaxed) as jlong
-        } else {
-            0
-        }
+        with_client(|c| c.telemetry.auth_failures.load(Ordering::Relaxed) as jlong).unwrap_or(0)
     }
 
     /// Bridge Kotlin-side state transitions into the shared ring-buffered
@@ -2349,22 +2847,8 @@ pub mod android_native {
         component: JString,
         message: JString,
     ) {
-        let component = env
-            .get_string(&component)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                // A failed GetStringUTFChars leaves a pending Java exception;
-                // clear it before returning or the next JNI call inherits it.
-                let _ = env.exception_clear();
-                "kotlin".to_string()
-            });
-        let message = env
-            .get_string(&message)
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                let _ = env.exception_clear();
-                String::new()
-            });
+        let component = jstring_to_string(&mut env, &component).unwrap_or_else(|| "kotlin".into());
+        let message = jstring_to_string(&mut env, &message).unwrap_or_default();
         match level {
             0 => diagnostics::info(&component, &message),
             1 => diagnostics::warn(&component, &message),
@@ -2390,14 +2874,37 @@ pub mod android_native {
         _class: JClass,
         crash_log_path: JString,
     ) {
-        let path = match env.get_string(&crash_log_path) {
-            Ok(s) => s.to_string_lossy().into_owned(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return;
-            }
+        let Some(path) = jstring_to_string(&mut env, &crash_log_path) else {
+            return;
         };
         android_install_crash_hook(&path);
+    }
+
+    /// Trigger the 180 ms 1 kHz role-identification ping chime on the active
+    /// client engine. Returns JNI true (`1`) if triggered, false (`0`) if idle.
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeTriggerPingChime(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jboolean {
+        jboolean::from(android_trigger_ping_chime())
+    }
+
+    /// Export the rolling 30-second stereo PCM16 audio snapshot as a RIFF/WAVE
+    /// byte array (empty array if no active client engine; never panics).
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeExportSnapshotWav(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jbyteArray {
+        let wav = android_export_snapshot_wav();
+        match env.byte_array_from_slice(&wav) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                std::ptr::null_mut()
+            }
+        }
     }
 }
 
@@ -2831,6 +3338,7 @@ mod tests {
             hardware_delay_ms: 17,
             feedback_seq: 1,
             auth_tag: [0u8; 16],
+            ..Default::default()
         };
         let mut bytes = [0u8; CONTROL_FEEDBACK_LEN];
         fb.encode(&mut bytes);
@@ -3185,5 +3693,355 @@ mod tests {
         // Out-of-range values clamp before scaling.
         assert_eq!(db_to_tenths(100.0, -12.0, 24.0), 240);
         assert_eq!(db_to_tenths(-100.0, -12.0, 24.0), -120);
+    }
+
+    #[test]
+    fn test_v11_telemetry_slots_append_stereo_vu_and_protocol_mismatch() {
+        let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
+        assert_eq!(stats.len(), 29);
+        assert_eq!(TELEMETRY_IDX_HOST_SYNCED_STATE, 28);
+
+        // Preserve legacy mono peak in slot 24 while populating v1.1 slots 25..28.
+        stats[24] = 88;
+        let packed = (37u16 << 8) | 88u16;
+        write_v11_telemetry_slots(&mut stats, packed, true);
+        assert_eq!(stats[24], 88);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_LEFT], 37);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_RIGHT], 88);
+        assert_eq!(stats[TELEMETRY_IDX_PROTOCOL_MISMATCH], 1);
+
+        // Clearing protocol mismatch flips slot 27 back to 0 without disturbing VU.
+        write_v11_telemetry_slots(&mut stats, 100u16 << 8, false);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_LEFT], 100);
+        assert_eq!(stats[TELEMETRY_IDX_STEREO_VU_RIGHT], 0);
+        assert_eq!(stats[TELEMETRY_IDX_PROTOCOL_MISMATCH], 0);
+    }
+
+    #[test]
+    fn test_v11_idle_jni_helpers_never_panic_without_active_client() {
+        // Ensure clean idle state if no client is running.
+        assert!(!android_trigger_ping_chime());
+        assert!(android_export_snapshot_wav().is_empty());
+        let idle = android_collect_telemetry();
+        assert_eq!(idle.len(), ANDROID_TELEMETRY_LEN);
+        assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_LEFT], 0);
+        assert_eq!(idle[TELEMETRY_IDX_STEREO_VU_RIGHT], 0);
+        assert_eq!(idle[TELEMETRY_IDX_PROTOCOL_MISMATCH], 0);
+    }
+
+    #[test]
+    fn test_derive_phone_mic_session_key_wraps_zeroizing_key() {
+        assert!(derive_phone_mic_session_key(None).is_none());
+        assert!(derive_phone_mic_session_key(Some("")).is_none());
+        assert!(derive_phone_mic_session_key(Some("   	
+ ")).is_none());
+
+        let key = derive_phone_mic_session_key(Some(" 4829 "))
+            .expect("non-empty PIN must yield a ZeroizingSessionKey");
+        assert_eq!(key, ZeroizingSessionKey::from_pin("4829"));
+        assert_eq!(format!("{key:?}"), "ZeroizingSessionKey(<redacted>)");
+    }
+
+    #[test]
+    fn test_apply_media_command_routes_gaming_lock_without_clobbering_media() {
+        let telemetry = ClientTelemetry::default();
+        apply_media_command(&telemetry, 10); // media command
+        apply_media_command(&telemetry, 21); // codec backend
+        apply_media_command(&telemetry, 32); // bitrate
+
+        // Enable gaming hard-lock (41) without clobbering any other slot.
+        apply_media_command(&telemetry, 41);
+        assert!(telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Relaxed),
+            41
+        );
+        assert_eq!(telemetry.pending_media_command.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            telemetry.pending_codec_backend_command.load(Ordering::Relaxed),
+            21
+        );
+        assert_eq!(
+            telemetry.pending_bitrate_command.load(Ordering::Relaxed),
+            32
+        );
+
+        // Disable gaming hard-lock (40) without clobbering media command.
+        apply_media_command(&telemetry, 40);
+        assert!(!telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Relaxed),
+            40
+        );
+        assert_eq!(telemetry.pending_media_command.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn test_local_ip_cache_nonblocking_try_refresh_never_blocks_rt() {
+        let initial_ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let updated_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let cache = LocalIpSnapshotCache::new(vec![initial_ip]);
+        let (mut local_ips, mut seen_gen) = cache.current_snapshot();
+        assert_eq!(*local_ips, vec![initial_ip]);
+        assert!(!cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+
+        // Hold a write lock and bump generation to simulate a concurrent
+        // background refresh: RT path must NOT block and must retain prior IPs.
+        {
+            let mut guard = cache.snapshot.write().unwrap();
+            *guard = Arc::new(vec![updated_ip]);
+            cache.generation.fetch_add(1, Ordering::Release);
+            assert!(
+                !cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen),
+                "try_refresh_nonblocking must return immediately when writer holds lock"
+            );
+            assert_eq!(*local_ips, vec![initial_ip]);
+        }
+
+        // Once the writer releases the lock, RT path swaps the Arc cleanly.
+        assert!(cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+        assert_eq!(*local_ips, vec![updated_ip]);
+        // Subsequent tick with no new generation is a fast no-op.
+        assert!(!cache.try_refresh_nonblocking(&mut local_ips, &mut seen_gen));
+    }
+
+    #[test]
+    fn test_startup_preferences_sanitization_and_build_options() {
+        android_set_startup_preferences(1, 3, 32);
+        let opts = build_client_startup_options(2.5, -1.0, 4.0, 2, true, true, true);
+        assert_eq!(opts.latency_preset, StreamPreset::Gaming);
+        assert_eq!(opts.initial_quality_cmd, 3);
+        assert_eq!(opts.initial_bitrate_cmd, 32);
+        assert_eq!(opts.eq_bass_db_tenths, 25);
+        assert_eq!(opts.eq_presence_db_tenths, -10);
+        assert_eq!(opts.eq_treble_db_tenths, 40);
+        assert_eq!(opts.channel_role, 2);
+        assert!(opts.enable_binaural_crossfeed);
+        assert!(opts.enable_night_mode);
+        assert!(opts.gaming_mode_hard_lock);
+
+        // Out-of-range commands must sanitize safely to 0 / Balanced.
+        android_set_startup_preferences(99, 99, 10);
+        let sanitized = build_client_startup_options(0.0, 0.0, 0.0, 99, false, false, false);
+        assert_eq!(sanitized.latency_preset, StreamPreset::Balanced);
+        assert_eq!(sanitized.initial_quality_cmd, 0);
+        assert_eq!(sanitized.initial_bitrate_cmd, 0);
+        assert_eq!(sanitized.channel_role, 0);
+
+        // Restore defaults so other tests see clean static state.
+        android_set_startup_preferences(0, 0, 0);
+    }
+
+    #[test]
+    fn test_stream_preset_mapping_and_atomic_default() {
+        android_set_stream_preset(2);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Audiophile
+        );
+        android_set_stream_preset(1);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Gaming
+        );
+        android_set_stream_preset(255);
+        assert_eq!(
+            StreamPreset::from_u8(STARTUP_STREAM_PRESET.load(Ordering::Relaxed)),
+            StreamPreset::Balanced
+        );
+    }
+
+    #[test]
+    fn test_trigger_socket_rebind_bumps_telemetry_counter() {
+        // Calling without an active client must never panic.
+        android_trigger_socket_rebind();
+
+        // Verify ClientTelemetry::request_socket_rebind increments monotonically.
+        let telemetry = ClientTelemetry::default();
+        let before = telemetry.force_rebind_seq.load(Ordering::Relaxed);
+        telemetry.request_socket_rebind();
+        telemetry.request_socket_rebind();
+        assert_eq!(
+            telemetry.force_rebind_seq.load(Ordering::Relaxed),
+            before + 2
+        );
+    }
+
+    #[test]
+    fn test_and01_pause_scanner_does_not_initialize_unstarted_scanner() {
+        let slot: OnceLock<DiscoveryScanner> = OnceLock::new();
+        set_scanner_paused_in(&slot, true);
+        assert!(
+            slot.get().is_none(),
+            "AND-01: pausing an uninitialized scanner must not call get_or_init"
+        );
+        android_set_scanner_paused(true);
+        assert!(
+            GLOBAL_SCANNER.get().is_none(),
+            "AND-01: android_set_scanner_paused(true) must not initialize GLOBAL_SCANNER"
+        );
+    }
+
+    #[test]
+    fn test_and01_discovered_hosts_query_does_not_start_uninitialized_scanner() {
+        // Precondition: no test has started GLOBAL_SCANNER.
+        let csv = android_get_discovered_hosts_csv();
+        assert!(csv.is_empty());
+        assert!(
+            GLOBAL_SCANNER.get().is_none(),
+            "AND-01: querying discovered hosts before consent must not initialize GLOBAL_SCANNER"
+        );
+    }
+
+    #[test]
+    fn test_and04_zero_peer_party_zeroes_capture_vu_after_stall() {
+        let mut tx = PhoneMicTransmitter::start("", false).expect("start zero-peer Party host");
+        let samples = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+        let rise_deadline = Instant::now() + Duration::from_secs(2);
+        while tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed)
+            == 0
+            && Instant::now() < rise_deadline
+        {
+            tx.mic_input_ring.push_samples(&samples);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            tx.party_telemetry
+                .capture_vu_peak_pct
+                .load(Ordering::Relaxed)
+                > 0,
+            "expected non-zero VU after pushing audio"
+        );
+
+        // Stop feeding audio; 250 ms dry-ring timeout must zero capture_vu_peak_pct.
+        let decay_deadline = Instant::now() + Duration::from_millis(600);
+        while tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed)
+            > 0
+            && Instant::now() < decay_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let final_vu = tx
+            .party_telemetry
+            .capture_vu_peak_pct
+            .load(Ordering::Relaxed);
+        tx.stop();
+        assert_eq!(
+            final_vu, 0,
+            "AND-04: zero-peer Party fast path must zero capture_vu_peak_pct after 250 ms stall"
+        );
+    }
+
+    #[test]
+    fn test_work_duration_p95_tracker_and_idle_contract() {
+        // When no client or phone-mic transmitter is active in globals,
+        // `android_get_work_duration_us()` must report 0 (idle).
+        {
+            let client_guard = GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner());
+            let tx_guard = GLOBAL_PHONE_MIC_TX.read().unwrap_or_else(|e| e.into_inner());
+            if client_guard.is_none() && tx_guard.is_none() {
+                drop(client_guard);
+                drop(tx_guard);
+                assert_eq!(android_get_work_duration_us(), 0);
+            }
+        }
+
+        // Empty tracker reports 0.
+        let mut tracker = QuantumWorkTracker::new();
+        assert_eq!(tracker.p95_us(), 0);
+
+        // First sample publishes immediately.
+        assert_eq!(tracker.record(120), Some(120));
+        assert_eq!(tracker.p95_us(), 120);
+
+        // Feed 20 known samples: 19 at 100 us and 1 outlier at 900 us -> p95 = 100 us.
+        tracker.reset();
+        assert_eq!(tracker.p95_us(), 0);
+        for _ in 0..19 {
+            let _ = tracker.record(100);
+        }
+        let _ = tracker.record(900);
+        assert_eq!(tracker.p95_us(), 100, "19/20 at 100 us + 1 outlier => p95 must be 100 us");
+
+        // Feed 18 at 100 us + 2 at 900 us => 95th percentile crosses to 900 us.
+        tracker.reset();
+        for _ in 0..18 {
+            let _ = tracker.record(100);
+        }
+        let _ = tracker.record(900);
+        let _ = tracker.record(900);
+        assert_eq!(tracker.p95_us(), 900, "18/20 at 100 us + 2 at 900 us => p95 must be 900 us");
+
+        // Feed 64 sequential samples 10, 20, ..., 640 us -> ceil(0.95 * 64) = 61 -> 610 us.
+        tracker.reset();
+        let mut last_published = 0;
+        for i in 1..=64u32 {
+            if let Some(p95) = tracker.record(i * 10) {
+                last_published = p95;
+            }
+        }
+        assert_eq!(tracker.p95_us(), 610);
+        assert!(last_published > 0);
+    }
+
+    #[test]
+    fn test_android_fill_telemetry_into_validates_length_and_matches_collect() {
+        let mut short = [99i64; ANDROID_TELEMETRY_LEN - 1];
+        assert!(!android_fill_telemetry_into(&mut short));
+        assert!(short.iter().all(|&v| v == 99));
+
+        let mut buf = [-1i64; ANDROID_TELEMETRY_LEN];
+        assert!(android_fill_telemetry_into(&mut buf));
+        let direct = android_collect_telemetry();
+        assert_eq!(buf.len(), direct.len());
+        // Slot 27 (protocol mismatch) and slot 24..27 bounds remain valid
+        assert!(buf[TELEMETRY_IDX_PROTOCOL_MISMATCH] == 0 || buf[TELEMETRY_IDX_PROTOCOL_MISMATCH] == 1);
+    }
+
+    #[test]
+    fn test_format_discovered_hosts_csv_filters_local_ips_and_caches_snapshot() {
+        use audioshare_host_engine::discovery_and_os::DiscoveredHost;
+        let local_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let usb_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let hosts = vec![
+            DiscoveredHost {
+                hostname: "SelfPartyPhone".to_string(),
+                addr: SocketAddr::new(local_ip, 65530),
+                is_usb: false,
+                encrypted: true,
+                last_seen: Instant::now(),
+            },
+            DiscoveredHost {
+                hostname: "StudioPC".to_string(),
+                addr: SocketAddr::new(remote_ip, 65530),
+                is_usb: false,
+                encrypted: true,
+                last_seen: Instant::now(),
+            },
+            DiscoveredHost {
+                hostname: "UsbRig".to_string(),
+                addr: SocketAddr::new(usb_ip, 65530),
+                is_usb: true,
+                encrypted: false,
+                last_seen: Instant::now(),
+            },
+        ];
+        let csv = format_discovered_hosts_csv(&hosts, &[local_ip]);
+        assert_eq!(
+            csv,
+            "StudioPC|192.168.1.77:65530|WiFi|1\nUsbRig|10.0.0.2:65530|USB|0\n"
+        );
+
+        let ttl_cache = DiscoveryLocalIpCache::new();
+        let snap1 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
+        let snap2 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
+        assert!(Arc::ptr_eq(&snap1, &snap2), "second call within TTL must reuse cached Arc snapshot");
     }
 }

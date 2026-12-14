@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use audioshare_protocol::crypto::{SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
@@ -15,15 +15,17 @@ use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::dsp::ClockDriftResampler;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
-    encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES,
-    MAX_LOSSLESS_SUBFRAME_BYTES,
+    encode_lpc_red_subframe, encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES,
+    MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{
-    OpusRedHistory, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES,
+    OpusFrameSize, OpusRedHistory, OpusStreamEncoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+    MAX_OPUS_SUBFRAME_BYTES, OPUS_FRAME_10MS_STEREO_SAMPLES,
 };
 use audioshare_protocol::wire::{
-    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, WireHeader,
-    CONTROL_FEEDBACK_MAGIC, HEADER_LEN, MAC_TAG_LEN,
+    is_legacy_v2_feedback, is_legacy_v2_packet, pack_datagram_with_key, ClientFeedbackPacket,
+    CodecMode, FeedbackReplayWindow, HostStatePacket, StreamPreset, WireHeader,
+    CONTROL_FEEDBACK_MAGIC, HEADER_LEN, HOST_STATE_LEN, MAC_TAG_LEN,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -40,10 +42,14 @@ use discovery_and_os::HostVolumeMonitor;
 
 pub const DEFAULT_PORT: u16 = 65530;
 const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
-/// Loopback-only goodbye datagram emitted by `AdbUsbWatcher` when an ADB TCP
-/// bridge session closes so `HostEngine` evicts the closed `127.0.0.1` port
-/// immediately instead of waiting for the 10 s idle sweep.
+/// Goodbye datagram emitted by a registered client or `AdbUsbWatcher` when
+/// disconnecting or switching transports (Wi-Fi <-> USB) so `HostEngine`
+/// evicts that exact known `src_addr` immediately instead of stalling for 10 s.
 pub(crate) const CONTROL_MAGIC_BYE: &[u8; 8] = b"ASULBYE1";
+/// Minimum manual video lip-sync trim offset in milliseconds.
+pub const MANUAL_LIPSYNC_TRIM_MIN_MS: i16 = -200;
+/// Maximum manual video lip-sync trim offset in milliseconds.
+pub const MANUAL_LIPSYNC_TRIM_MAX_MS: i16 = 400;
 /// Drop an idle warm Tier-0 Opus encoder after 15 s of spotless lossless audio.
 const OPUS_WARM_IDLE_COOLDOWN: Duration = Duration::from_secs(15);
 /// Hard cap on tracked clients. `active_clients_count` is a `u8`, so an
@@ -62,6 +68,10 @@ const SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE: u16 = 120;
 /// Above this loss even the 2.4 GHz stability framing steps down to the
 /// 96 kbps rung. 200 permille = 20% packet loss.
 const CRITICAL_LOSS_THRESHOLD_PERMILLE: u16 = 200;
+/// Above this sustained loss (25%), 10 ms Opus RED widens strides from `(1, 4)`
+/// to `(2, 6)` to decorrelate both redundancy copies across 5-6 packet bursts
+/// without regressing low-latency 5 ms links.
+const EXTREME_LOSS_STRIDE_THRESHOLD_PERMILLE: u16 = 250;
 /// Severe/slow networks (above 28% loss) no longer drop to a 64 kbps survival
 /// rung. Exact [P-1]/[P-2] Opus RED still fits at the floors below, so the
 /// stability ladder keeps audio continuous without the audible 64 kbps floor.
@@ -80,9 +90,12 @@ const MAX_STABILITY_OPUS_FLOOR_KBPS: u16 = 96;
 /// [`SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE`] required before Smart Auto may
 /// escalate from 5 ms (2 sf) to 10 ms (4 sf) framing.
 const SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS: u8 = 2;
-/// Single-window severe FEC threshold (25%) that bypasses the 2-window scan
-/// delay and arms 10 ms (4 sf) stability framing on the very first report.
-const SMART_AUTO_SEVERE_ESCALATION_PERMILLE: u16 = 250;
+/// Single-window severe FEC threshold (45%, ~225 ms lost inside a 500 ms
+/// feedback window) that bypasses the 2-window scan delay and arms 10 ms (4 sf)
+/// stability framing on the very first report. Keeping this above ~105-200 ms
+/// Android Wi-Fi background scan stalls (~210-400‰) stops single isolated OS
+/// scans from jumping straight to 10 ms framing after the scan already cleared.
+const SMART_AUTO_SEVERE_ESCALATION_PERMILLE: u16 = 450;
 /// Minimum spacing between distinct ~500 ms feedback observations. 350 ms
 /// collapses multi-client bursts inside one window without dropping a single
 /// client's 500 ms heartbeat that arrives a few ms early due to Wi-Fi jitter.
@@ -94,6 +107,10 @@ const OPUS_ENCODER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Grace window during which a newcomer joining an already-active multi-peer
 /// session cannot override the host's quality profile or target bitrate.
 const JOIN_PROFILE_OVERRIDE_GRACE: Duration = Duration::from_secs(2);
+/// Grace window after a host-side or peer-initiated `ASULHST3` state change
+/// during which stale in-flight 2 s periodic `40`/`41` heartbeats cannot
+/// mutate `host_gaming_lock` or `stream_preset`.
+const LEGACY_GAMING_LOCK_SUPPRESS_WINDOW: Duration = Duration::from_millis(2500);
 /// Any loss above 0.5% immediately steps back from 24-bit Master to 16-bit
 /// Lossless (zero-click, identical CodecMode::StudioLosslessLpc & 0 ms lookahead).
 const SMART_AUTO_MASTER_DEMOTE_LOSS_PERMILLE: u16 = 5;
@@ -127,9 +144,10 @@ const SMART_AUTO_LOSS_HOLD: Duration = Duration::from_secs(12);
 const SMART_AUTO_RELEASE_STEP_PERMILLE: u16 = 25;
 const SMART_AUTO_RELEASE_INTERVAL: Duration = Duration::from_millis(500);
 /// A loss report within this window of a release below threshold is the
-/// fast-flapping pattern seen on fluctuating Wi-Fi links; it escalates the
-/// hold window instead of re-using the base 12 s every time.
-const SMART_AUTO_RELEASE_REARM_WINDOW: Duration = Duration::from_secs(20);
+/// periodic-flapping pattern seen on fluctuating Wi-Fi links and periodic
+/// ~25-70 s Android Wi-Fi background scans; it escalates the hold window
+/// (12 -> 36 -> 90 s) instead of re-using the base 12 s every time.
+const SMART_AUTO_RELEASE_REARM_WINDOW: Duration = Duration::from_secs(75);
 /// Continuous sub-threshold operation this long clears an escalated hold.
 const SMART_AUTO_HOLD_RESET_AFTER: Duration = Duration::from_secs(90);
 /// Ceiling for the escalated hold window (12 -> 36 -> 90 s).
@@ -436,9 +454,18 @@ fn update_smart_auto_governor(
 /// reports high loss (its 12-90 s hold), so framing does not flap back to 5 ms
 /// during the hold. It disarms only after the estimate falls below the
 /// high-loss tier.
+/// Clean feedback threshold (`<= 15‰`) and consecutive window count (`12` = 6.0 s)
+/// to step Smart Auto framing back from `Opus sf=4` to `Opus sf=2` after a roam
+/// or storm recovery without waiting for `LossGovernor`'s 12 s hold + crawl,
+/// while staying armed across multi-spike inter-spike gaps (e.g. 4 s).
+const SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE: u16 = 15;
+const SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS: u8 = 12;
+const SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US: u16 = 8_000;
+
 #[derive(Debug)]
 struct HighLossWindowGate {
     consecutive_windows: u8,
+    consecutive_clean_windows: u8,
     armed: bool,
     last_observed_at: Option<Instant>,
 }
@@ -447,14 +474,34 @@ impl HighLossWindowGate {
     fn new() -> Self {
         Self {
             consecutive_windows: 0,
+            consecutive_clean_windows: 0,
             armed: false,
             last_observed_at: None,
         }
     }
 
     /// Feed one window's worst *raw* client report plus the governor's paced
-    /// estimate. Returns whether 4-subframe framing is permitted.
+    /// estimate (assuming low jitter). Returns whether 4-subframe framing is permitted.
+    #[cfg(any(test, feature = "sim-internals"))]
     fn observe(&mut self, raw_loss_permille: u16, governed_loss_permille: u16, now: Instant) -> bool {
+        self.observe_with_jitter(raw_loss_permille, governed_loss_permille, 0, now)
+    }
+
+    /// Feed one window's worst *raw* client report, the governor's paced
+    /// estimate, and the worst active client's 95th-percentile jitter in
+    /// microseconds. Returns whether 4-subframe framing is permitted.
+    ///
+    /// The 6 s fast clean release (`sf=4 -> sf=2` while the governor is still
+    /// holding high loss) requires both `raw_loss_permille <= 15‰` and
+    /// `jitter_p95_us < 8_000` (8 ms) so clumpy Wi-Fi APs do not flap
+    /// `sf=4 <-> sf=2` every 6 s.
+    fn observe_with_jitter(
+        &mut self,
+        raw_loss_permille: u16,
+        governed_loss_permille: u16,
+        jitter_p95_us: u16,
+        now: Instant,
+    ) -> bool {
         if self
             .last_observed_at
             .map(|t| now.saturating_duration_since(t) < SMART_AUTO_FEEDBACK_WINDOW)
@@ -474,13 +521,25 @@ impl HighLossWindowGate {
                 .consecutive_windows
                 .saturating_add(step)
                 .min(SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS);
+            self.consecutive_clean_windows = 0;
         } else {
             self.consecutive_windows = 0;
+            if raw_loss_permille <= SMART_AUTO_4SF_CLEAN_RELEASE_PERMILLE
+                && jitter_p95_us < SMART_AUTO_4SF_CLEAN_RELEASE_MAX_JITTER_US
+            {
+                self.consecutive_clean_windows = self.consecutive_clean_windows.saturating_add(1);
+            } else {
+                self.consecutive_clean_windows = 0;
+            }
         }
         if self.consecutive_windows >= SMART_AUTO_HIGH_LOSS_ESCALATION_WINDOWS {
             self.armed = true;
+            self.consecutive_clean_windows = 0;
         }
-        if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
+        if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE
+            || (self.armed
+                && self.consecutive_clean_windows >= SMART_AUTO_4SF_CLEAN_RELEASE_WINDOWS)
+        {
             self.armed = false;
         }
         self.armed
@@ -492,12 +551,82 @@ impl HighLossWindowGate {
         if governed_loss_permille <= SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
             self.armed = false;
             self.consecutive_windows = 0;
+            self.consecutive_clean_windows = 0;
         }
     }
 
     #[inline]
     fn allows_four_subframes(&self) -> bool {
         self.armed
+    }
+}
+
+/// Schmitt-trigger release threshold (1.0%) for BT 2.4 GHz coex 10 ms framing.
+/// Once armed at >= 2.0% loss, 10 ms (`sf=4`) framing is held for at least
+/// [`BT_COEX_10MS_MIN_HOLD`] and only disarms once loss drops strictly below
+/// this threshold (or BT disconnects), preventing rapid `2 sf <-> 4 sf` ping-pong.
+const BT_COEX_10MS_RELEASE_THRESHOLD_PERMILLE: u16 = 10;
+const BT_COEX_10MS_MIN_HOLD: Duration = Duration::from_secs(15);
+
+/// Hysteresis + minimum-hold gate for Smart Auto's BT 2.4 GHz 10 ms (`sf=4`)
+/// framing escalation.
+#[derive(Debug, Default)]
+struct BtCoex10msGate {
+    armed: bool,
+    hold_until: Option<Instant>,
+}
+
+impl BtCoex10msGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.armed = false;
+        self.hold_until = None;
+    }
+
+    /// Update the gate for the current tick and return whether BT coex 10 ms
+    /// (`sf=4`) framing is currently held active.
+    fn update(&mut self, bt_active: bool, worst_loss_permille: u16, now: Instant) -> bool {
+        if !bt_active {
+            self.reset();
+            return false;
+        }
+        if worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE {
+            self.armed = true;
+            self.hold_until = Some(now + BT_COEX_10MS_MIN_HOLD);
+            return true;
+        }
+        if self.armed {
+            let hold_expired = self.hold_until.is_none_or(|until| now >= until);
+            if hold_expired && worst_loss_permille < BT_COEX_10MS_RELEASE_THRESHOLD_PERMILLE {
+                self.reset();
+            }
+        }
+        self.armed
+    }
+
+    /// Update the gate while respecting DTX silence: when `dtx_active` is true
+    /// the loss governor is frozen, so `hold_until` must stay frozen instead of
+    /// being continuously extended by a stale pre-DTX loss value (and silence
+    /// frames must not spuriously disarm an active hold). Disconnecting BT
+    /// (`!bt_active`) still resets immediately.
+    fn update_with_dtx(
+        &mut self,
+        bt_active: bool,
+        worst_loss_permille: u16,
+        dtx_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !bt_active {
+            self.reset();
+            return false;
+        }
+        if dtx_active {
+            return self.armed;
+        }
+        self.update(bt_active, worst_loss_permille, now)
     }
 }
 
@@ -560,6 +689,56 @@ impl OpusEncoderRetry {
 #[inline]
 fn should_apply_remote_profile_cmd(grace_until: Option<Instant>, now: Instant) -> bool {
     grace_until.map(|until| now >= until).unwrap_or(true)
+}
+
+/// True when a legacy `40`/`41` gaming-lock heartbeat is permitted to mutate
+/// session-wide `host_gaming_lock` / `stream_preset`.
+///
+/// Requires both:
+/// - `now` is outside any recent `ASULHST3` state-change suppression window, and
+/// - the heartbeat represents an actual per-peer `gaming_lock` transition
+///   (not a repeated steady-state 2 s heartbeat).
+#[inline]
+fn should_apply_legacy_gaming_lock_to_host_state(
+    suppress_until: Option<Instant>,
+    now: Instant,
+    prev_peer_gaming_lock: bool,
+    requested_gaming_lock: bool,
+) -> bool {
+    let outside_suppress = suppress_until.map(|until| now >= until).unwrap_or(true);
+    outside_suppress && prev_peer_gaming_lock != requested_gaming_lock
+}
+
+/// Combine per-client and host-side gaming lock flags for TX pacing and profile selection.
+#[inline]
+fn effective_raw_gaming_lock(client_gaming_lock: bool, host_gaming_lock: bool) -> bool {
+    client_gaming_lock || host_gaming_lock
+}
+
+/// Advance `(host_state_seq, last_broadcast_host_state)` when the host's
+/// authoritative `(stream_preset, quality_profile, host_gaming_lock)` changes.
+/// Returns `true` when an `ASULHST3` broadcast should be sent to active targets.
+///
+/// When `has_targets` is `false` (e.g. startup preset restoration before any
+/// client connects), `last_broadcast_host_state` tracks the new state without
+/// incrementing `host_state_seq` so the first broadcast keeps `state_seq == 1`.
+#[inline]
+fn advance_host_state_broadcast(
+    current_host_state: (u8, u8, bool),
+    last_broadcast_host_state: &mut (u8, u8, bool),
+    host_state_seq: &mut u32,
+    has_targets: bool,
+) -> bool {
+    if current_host_state == *last_broadcast_host_state {
+        return false;
+    }
+    *last_broadcast_host_state = current_host_state;
+    if has_targets {
+        *host_state_seq = host_state_seq.wrapping_add(1).max(1);
+        true
+    } else {
+        false
+    }
 }
 
 /// Advance a warm Opus encoder with one live subframe while Smart Auto is in
@@ -647,40 +826,59 @@ fn stability_bitrate_kbps(selected_kbps: u16, worst_loss_permille: u16) -> u16 {
 }
 
 /// Wait-free producer wakeup from OS audio capture callbacks to `realtime_tx_loop`.
-/// Never blocks the RT capture callback; falls back to a bounded timeout on rare
-/// lock contention so lost wakeups are impossible.
+/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with an
+/// atomic sequence counter and `RwLock<Option<Thread>>` consumer registration:
+/// `notify()` never blocks the RT capture callback and cannot lose a wakeup.
 pub(crate) struct CaptureWakeup {
     seq: AtomicU64,
-    mu: Mutex<()>,
-    cv: Condvar,
+    waiter: RwLock<Option<std::thread::Thread>>,
 }
 
 impl CaptureWakeup {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            mu: Mutex::new(()),
-            cv: Condvar::new(),
+            waiter: RwLock::new(None),
         }
     }
 
     #[inline]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn notify(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        if let Ok(_g) = self.mu.try_lock() {
-            self.cv.notify_one();
-        } else {
-            // Consumer is inside the ~50 ns check window; wake anyway.
-            self.cv.notify_one();
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(guard) = self.waiter.try_read() {
+            if let Some(ref waiter) = *guard {
+                waiter.unpark();
+            }
         }
     }
 
     #[inline]
     pub fn wait_bounded(&self, seen_seq: u64, max_wait: Duration) {
-        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) == seen_seq {
-            let _ = self.cv.wait_timeout(guard, max_wait);
+        if self.seq.load(Ordering::Acquire) != seen_seq {
+            return;
+        }
+        let current_id = std::thread::current().id();
+        let needs_register = {
+            let guard = self.waiter.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|t| t.id()) != Some(current_id)
+        };
+        if needs_register {
+            let mut guard = self.waiter.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(std::thread::current());
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.seq.load(Ordering::SeqCst) != seen_seq {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::park_timeout(remaining);
         }
     }
 
@@ -690,15 +888,94 @@ impl CaptureWakeup {
     }
 }
 
-/// Pure profile/framing/bitrate selector shared by `realtime_tx_loop` and unit tests.
+/// Per-slot byte budget for stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC
+/// on lossless streams. Fits 100% bit-exact (`shift=0`) copies for typical music
+/// and speech, falls back to stateless 9-bit (`shift=7`, ~54 dB SNR) on complex
+/// passages, and leaves room for two FEC slots alongside 2-subframe primary
+/// payloads inside `MAX_SAFE_UDP_PAYLOAD` (1380 B).
+const LPC_RED_SLOT_BUDGET_BYTES: usize = 340;
+/// High p95 jitter (25 ms) or steep positive OWD gradient (+10 ms) threshold
+/// for widening Opus RED stride inside already-active 10 ms (`sf=4`) framing
+/// without triggering codec or framing switches.
+const HIGH_JITTER_STRIDE_THRESHOLD_US: u16 = 25_000;
+const HIGH_OWD_GRADIENT_STRIDE_THRESHOLD_X10: i16 = 100;
+
+/// Map the packet subframe count (`1`, `2`, `4`) to the corresponding native
+/// Opus CELT frame duration (`2.5 ms`, `5.0 ms`, `10.0 ms`).
+#[inline]
+const fn opus_frame_size_for_subframes(subframes_per_pkt: usize) -> Option<OpusFrameSize> {
+    match subframes_per_pkt {
+        1 => Some(OpusFrameSize::Ms2_5),
+        2 => Some(OpusFrameSize::Ms5),
+        4 => Some(OpusFrameSize::Ms10),
+        _ => None,
+    }
+}
+
+/// Combine `ASULCTR3` loss counters without adding mid-ramp `delay_pressure`
+/// from jitter/OWD gradient (which would cause audible codec switch clicks).
+#[inline]
+pub(crate) fn effective_client_loss_permille(
+    fec_rate_permille: u16,
+    true_loss_permille: u16,
+    late_drop_permille: u16,
+) -> u16 {
+    fec_rate_permille
+        .max(true_loss_permille.saturating_add(late_drop_permille))
+        .min(1000)
+}
+
+/// Worst effective loss across unmuted peers with fresh feedback (< 3 s),
+/// preventing a crashed/disconnecting peer from poisoning `LossGovernor`
+/// while awaiting the 10 s client expiry sweep.
+pub(crate) fn worst_active_client_loss_permille<'a>(
+    clients: impl IntoIterator<Item = &'a ConnectedClient>,
+    now: Instant,
+) -> u16 {
+    clients
+        .into_iter()
+        .filter(|c| !c.muted && now.saturating_duration_since(c.last_seen) < Duration::from_secs(3))
+        .map(|c| {
+            effective_client_loss_permille(
+                c.fec_rate_permille,
+                c.true_loss_permille,
+                c.late_drop_permille,
+            )
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Encode one stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC subframe for
+/// lossless mode, falling back to 124 B ADPCM only if even 9-bit LPC exceeds
+/// `budget` so a lossless side-FEC slot is never left blank.
+#[inline]
+fn encode_lossless_side_fec(
+    pcm_i16: &[i16; SUBFRAME_STEREO_SAMPLES],
+    exact_encoded: Option<&[u8]>,
+    budget: usize,
+    out: &mut [u8; MAX_LPC_RED_BYTES],
+) -> usize {
+    if let Some(len) = encode_lpc_red_subframe(pcm_i16, exact_encoded, budget, out) {
+        len
+    } else {
+        let mut adpcm = [0u8; ADPCM_FEC_BYTES];
+        encode_fec_subframe(pcm_i16, &mut adpcm);
+        out[..ADPCM_FEC_BYTES].copy_from_slice(&adpcm);
+        ADPCM_FEC_BYTES
+    }
+}
+
 /// Select loss-adaptive 1-based `(fec_n1, fec_n2)` packet strides for Opus RED.
 ///
 /// Only widens beyond `(1, 2)` when 10 ms (`subframes_per_pkt >= 4`) framing is
 /// active so low-latency 2.5/5 ms links remain untouched:
 /// - `<= 12%` loss: `(1, 2)` -> heals 1-2 consecutive drops in 10-20 ms.
 /// - `12%..=20%` loss: `(1, 3)` -> heals single drops in 10 ms and 3-packet (30 ms) bursts.
-/// - `> 20%` loss: `(1, 4)` -> heals single drops in 10 ms and 4-packet (40 ms) bursts
+/// - `20%..=25%` loss: `(1, 4)` -> heals single drops in 10 ms and 4-packet (40 ms) bursts
 ///   while staying inside typical 45-60 ms BT/Wi-Fi cushions.
+/// - `> 25%` loss: `(2, 6)` -> decorrelates both RED copies across 5-6 packet (50-60 ms)
+///   Gilbert-Elliott bursts while keeping the first copy within 20 ms.
 #[inline]
 pub(crate) fn opus_red_strides_for_loss(
     worst_loss_permille: u16,
@@ -707,12 +984,60 @@ pub(crate) fn opus_red_strides_for_loss(
     if subframes_per_pkt < 4 {
         return (1, 2);
     }
-    if worst_loss_permille > CRITICAL_LOSS_THRESHOLD_PERMILLE {
+    if worst_loss_permille > EXTREME_LOSS_STRIDE_THRESHOLD_PERMILLE {
+        (2, 6)
+    } else if worst_loss_permille > CRITICAL_LOSS_THRESHOLD_PERMILLE {
         (1, 4)
     } else if worst_loss_permille > SMART_AUTO_HIGH_LOSS_THRESHOLD_PERMILLE {
         (1, 3)
     } else {
         (1, 2)
+    }
+}
+
+/// Rich-feedback variant of [`opus_red_strides_for_loss`] that uses `ASULCTR3`
+/// `jitter_p95_us` and `owd_gradient_ms_x10` to widen RED burst protection from
+/// `(1, 2)` to `(1, 3)` when 10 ms (`sf=4`) framing is already active, without
+/// introducing mid-ramp codec or framing switches.
+/// Loss threshold (2.0%) above which BT 2.4 GHz SmartAuto switches to native
+/// 10 ms Opus (`sf=4`) + `(N-1, N-3)` burst-spread RED to reduce radio contention.
+const BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE: u16 = 20;
+
+#[cfg(test)]
+#[inline]
+fn opus_red_strides_for_link(
+    worst_loss_permille: u16,
+    subframes_per_pkt: usize,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+) -> (usize, usize) {
+    opus_red_strides_for_link_with_bt(
+        worst_loss_permille,
+        subframes_per_pkt,
+        jitter_p95_us,
+        owd_gradient_ms_x10,
+        false,
+    )
+}
+
+#[inline]
+fn opus_red_strides_for_link_with_bt(
+    worst_loss_permille: u16,
+    subframes_per_pkt: usize,
+    jitter_p95_us: u16,
+    owd_gradient_ms_x10: i16,
+    bt_active: bool,
+) -> (usize, usize) {
+    let (d1, d2) = opus_red_strides_for_loss(worst_loss_permille, subframes_per_pkt);
+    if subframes_per_pkt >= 4
+        && (d1, d2) == (1, 2)
+        && (bt_active
+            || jitter_p95_us >= HIGH_JITTER_STRIDE_THRESHOLD_US
+            || owd_gradient_ms_x10 >= HIGH_OWD_GRADIENT_STRIDE_THRESHOLD_X10)
+    {
+        (1, 3)
+    } else {
+        (d1, d2)
     }
 }
 
@@ -770,14 +1095,24 @@ fn select_tx_profile(
                         .max(SMART_AUTO_OPUS_FLOOR_KBPS),
                 )
             } else if bt_active && any_wifi_client {
-                // Single-antenna Wi-Fi + A2DP link: stay on transparent Opus
+                // Single-antenna 2.4 GHz Wi-Fi + A2DP link: stay on transparent Opus
                 // instead of probing 1+ Mbps lossless that A2DP re-encodes anyway.
-                // 256 kbps (2-sf RED ~168 B <= 255 B) prevents Opus->A2DP cascading grit.
-                (
-                    CodecMode::CompressedLowDelay,
-                    2,
-                    selected_kbps.clamp(160, 256),
-                )
+                // When contention loss is elevated (>= 2.0%), switch to native 10 ms
+                // Opus (sf=4) to halve Wi-Fi packet rate (4x vs 1-sf) and pair with
+                // (N-1, N-3) burst-spread RED.
+                if worst_loss_permille >= BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE {
+                    (
+                        CodecMode::CompressedLowDelay,
+                        4,
+                        selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224),
+                    )
+                } else {
+                    (
+                        CodecMode::CompressedLowDelay,
+                        2,
+                        selected_kbps.clamp(160, 256),
+                    )
+                }
             } else if worst_loss_permille > SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE {
                 // Smooth intra-Opus bitrate scaling (zero codec switch, zero
                 // framing jump): keep 320k cap on 2-sf Wi-Fi so exact [P-1]/[P-2]
@@ -1220,57 +1555,24 @@ impl ClientPreviewSink {
             let on_err = move |_err| {
                 err_flag.store(true, Ordering::Release);
             };
+            macro_rules! build_out {
+                ($ty:ty, $method:ident) => {{
+                    let mut pull = make_pull();
+                    dev.build_output_stream(
+                        cfg,
+                        move |out: &mut [$ty], _: &cpal::OutputCallbackInfo| pull.$method(out),
+                        on_err,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+                }};
+            }
             match sample_format {
-                cpal::SampleFormat::I16 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [i16], _: &cpal::OutputCallbackInfo| pull.fill_i16(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::U16 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [u16], _: &cpal::OutputCallbackInfo| pull.fill_u16(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::I32 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [i32], _: &cpal::OutputCallbackInfo| pull.fill_i32(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::F64 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [f64], _: &cpal::OutputCallbackInfo| pull.fill_f64(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
-                cpal::SampleFormat::F32 => {
-                    let mut pull = make_pull();
-                    dev.build_output_stream(
-                        cfg,
-                        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| pull.fill_f32(out),
-                        on_err,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())
-                }
+                cpal::SampleFormat::I16 => build_out!(i16, fill_i16),
+                cpal::SampleFormat::U16 => build_out!(u16, fill_u16),
+                cpal::SampleFormat::I32 => build_out!(i32, fill_i32),
+                cpal::SampleFormat::F64 => build_out!(f64, fill_f64),
+                cpal::SampleFormat::F32 => build_out!(f32, fill_f32),
                 other => Err(format!(
                     "Unsupported output sample format {other:?}; \
                      supported formats are I16, U16, I32, F32 and F64"
@@ -1506,6 +1808,10 @@ pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> 
     let sock_ref = socket2::SockRef::from(socket);
     // DSCP CS5 (0xA0) -> 802.11e WMM AC_VI (High-Priority Media Queue with full 802.11n/ax MCS & Block-ACK on 2.4GHz!)
     let _ = sock_ref.set_tos(0xA0);
+    #[cfg(not(target_os = "windows"))]
+    if socket.local_addr().is_ok_and(|a| a.is_ipv6()) {
+        let _ = sock_ref.set_tclass_v6(0xA0);
+    }
     // 1 MB send & receive buffers absorb 5+ Mbps 24-bit Master bursts and
     // 250-350 ms Wi-Fi driver TXOP/A-MPDU aggregation stalls without silent
     // non-blocking `send_to` drops or kernel RX queue overflows.
@@ -1668,6 +1974,7 @@ const CAPTURE_SMOOTH_GAP_PER_SUBFRAME_US: u64 = 2_125;
 /// permanent latency without dumping the whole burst in under 2 ms.
 const CAPTURE_CATCHUP_GAP_PER_SUBFRAME_US: u64 = 1_100;
 const CAPTURE_CATCHUP_BACKLOG_SUBFRAMES: usize = 8;
+const CAPTURE_CATCHUP_BACKLOG_GAMING_SUBFRAMES: usize = 4;
 
 /// DTX heartbeat cadence. The heartbeat keeps the receiver's NAT mapping and
 /// clock alive while the host is silent; it must not depend on the sequence
@@ -1680,13 +1987,28 @@ fn dtx_heartbeat_due(last: Instant, now: Instant) -> bool {
 }
 
 #[inline]
-fn capture_min_gap_us(subframes_per_pkt: usize, remaining_subframes: usize) -> u64 {
+fn capture_min_gap_us_for_mode(
+    subframes_per_pkt: usize,
+    remaining_subframes: usize,
+    gaming_lock: bool,
+) -> u64 {
     let count = subframes_per_pkt.max(1) as u64;
-    if remaining_subframes > CAPTURE_CATCHUP_BACKLOG_SUBFRAMES {
+    let threshold = if gaming_lock {
+        CAPTURE_CATCHUP_BACKLOG_GAMING_SUBFRAMES
+    } else {
+        CAPTURE_CATCHUP_BACKLOG_SUBFRAMES
+    };
+    if remaining_subframes > threshold {
         count * CAPTURE_CATCHUP_GAP_PER_SUBFRAME_US
     } else {
         count * CAPTURE_SMOOTH_GAP_PER_SUBFRAME_US
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn capture_min_gap_us(subframes_per_pkt: usize, remaining_subframes: usize) -> u64 {
+    capture_min_gap_us_for_mode(subframes_per_pkt, remaining_subframes, false)
 }
 
 /// Datagram layout decision for one encoded packet.
@@ -1755,6 +2077,7 @@ fn plan_datagram_with_fec(
 }
 
 /// Boolean convenience wrapper for callers that only track FEC presence.
+#[cfg(any(test, feature = "sim-internals"))]
 #[inline]
 fn plan_datagram(
     primary_len: usize,
@@ -1781,6 +2104,56 @@ fn plan_datagram(
 /// layout would make an old client heal slot N-2 with N-3's audio.
 ///
 /// Returns `(n1_len, n2_len)` into `pair_1`/`pair_2`.
+/// Maximum incoming control/feedback UDP packets drained per RT TX tick so a
+/// malformed or spoofed flood can never starve `HostEngine::realtime_tx_loop`.
+const MAX_CTRL_PACKETS_PER_TICK: usize = 64;
+
+/// `StudioLosslessLpc` side-FEC (`TAG_LPC_RED`) is only needed when at least
+/// one unmuted client is on Wi-Fi; wired USB has no 802.11 loss to heal.
+#[inline]
+fn should_use_lpc_red_fec(mode: CodecMode, all_usb: bool) -> bool {
+    mode == CodecMode::StudioLosslessLpc && !all_usb
+}
+
+/// Zero-copy circular-ring variant of `pack_fec_history` where `head` points
+/// to `N-1`, `(head + 1) & 3` to `N-2`, `(head + 2) & 3` to `N-3`, and
+/// `(head + 3) & 3` to `N-4`.
+fn pack_fec_history_ring(
+    pair_fec: bool,
+    hist: &[[u8; ADPCM_FEC_BYTES]; 4],
+    head: usize,
+    hist_len: usize,
+    pair_1: &mut [u8; ADPCM_FEC_BYTES * 2],
+    pair_2: &mut [u8; ADPCM_FEC_BYTES * 2],
+) -> (usize, usize) {
+    let i0 = head & 3;
+    let i1 = (head + 1) & 3;
+    let i2 = (head + 2) & 3;
+    let i3 = (head + 3) & 3;
+    if pair_fec && hist_len >= 3 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        pair_1[ADPCM_FEC_BYTES..].copy_from_slice(&hist[i2]);
+        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i1]);
+        if hist_len >= 4 {
+            pair_2[ADPCM_FEC_BYTES..].copy_from_slice(&hist[i3]);
+            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES * 2)
+        } else {
+            // Ramp-up: N-2 alone is still the legacy field for one packet.
+            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES)
+        }
+    } else if hist_len >= 2 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i1]);
+        (ADPCM_FEC_BYTES, ADPCM_FEC_BYTES)
+    } else if hist_len == 1 {
+        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[i0]);
+        (ADPCM_FEC_BYTES, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(any(test, feature = "sim-internals"))]
 fn pack_fec_history(
     pair_fec: bool,
     hist: &[[u8; ADPCM_FEC_BYTES]; 4],
@@ -1788,27 +2161,7 @@ fn pack_fec_history(
     pair_1: &mut [u8; ADPCM_FEC_BYTES * 2],
     pair_2: &mut [u8; ADPCM_FEC_BYTES * 2],
 ) -> (usize, usize) {
-    if pair_fec && hist_len >= 3 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        pair_1[ADPCM_FEC_BYTES..].copy_from_slice(&hist[2]);
-        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[1]);
-        if hist_len >= 4 {
-            pair_2[ADPCM_FEC_BYTES..].copy_from_slice(&hist[3]);
-            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES * 2)
-        } else {
-            // Ramp-up: N-2 alone is still the legacy field for one packet.
-            (ADPCM_FEC_BYTES * 2, ADPCM_FEC_BYTES)
-        }
-    } else if hist_len >= 2 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        pair_2[..ADPCM_FEC_BYTES].copy_from_slice(&hist[1]);
-        (ADPCM_FEC_BYTES, ADPCM_FEC_BYTES)
-    } else if hist_len == 1 {
-        pair_1[..ADPCM_FEC_BYTES].copy_from_slice(&hist[0]);
-        (ADPCM_FEC_BYTES, 0)
-    } else {
-        (0, 0)
-    }
+    pack_fec_history_ring(pair_fec, hist, 0, hist_len, pair_1, pair_2)
 }
 
 /// FEC candidates for one datagram of a split primary bundle.
@@ -2030,6 +2383,14 @@ pub struct ConnectedClient {
     pub is_usb: bool,
     pub muted: bool,
     pub fec_rate_permille: u16,
+    /// True unrecovered packet loss rate in permille (`ASULCTR3`).
+    pub true_loss_permille: u16,
+    /// Late-arrival drop rate in permille (`ASULCTR3`).
+    pub late_drop_permille: u16,
+    /// 95th-percentile inter-arrival jitter in microseconds (`ASULCTR3`).
+    pub jitter_p95_us: u16,
+    /// Signed one-way delay gradient in tenths of a millisecond (`ASULCTR3`).
+    pub owd_gradient_ms_x10: i16,
     /// Genuine Bluetooth A2DP delay reported by the client (0 when not on BT).
     pub bluetooth_delay_ms: u16,
     /// Measured DAC/hardware presentation delay reported by the client.
@@ -2067,6 +2428,63 @@ impl Default for HostConfig {
     }
 }
 
+/// Returns `true` only when Multi-Room Group Sync is enabled **and** at least
+/// two receivers are actively streaming. A single connected receiver never pays
+/// group-sync alignment or manual trim latency.
+#[inline]
+pub fn should_broadcast_group_sync(enable_group_sync: bool, active_targets: usize) -> bool {
+    enable_group_sync && active_targets >= 2
+}
+
+/// Derive the matching [`StreamPreset`] when a remote client sends a direct
+/// [`QualityProfile`] command (`1..=5`).
+#[inline]
+pub fn stream_preset_for_quality_profile(
+    profile: QualityProfile,
+    gaming_lock: bool,
+) -> StreamPreset {
+    match profile {
+        QualityProfile::SmartAuto | QualityProfile::MaxStability24Ghz => StreamPreset::Balanced,
+        QualityProfile::StudioLossless | QualityProfile::StudioLossless24Bit => {
+            StreamPreset::Audiophile
+        }
+        QualityProfile::LowLatencyCompressed => {
+            if gaming_lock {
+                StreamPreset::Gaming
+            } else {
+                StreamPreset::Balanced
+            }
+        }
+    }
+}
+
+#[inline]
+fn send_host_state_packet(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    active_key: Option<&SessionKey>,
+    stream_preset: u8,
+    quality_profile: u8,
+    gaming_lock: bool,
+    state_seq: u32,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let pkt = HostStatePacket {
+        stream_preset,
+        quality_profile,
+        gaming_lock,
+        state_seq,
+        auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
+    };
+    let mut raw = [0u8; HOST_STATE_LEN];
+    pkt.encode_signed(active_key, &mut raw);
+    for &addr in targets {
+        let _ = socket.send_to(&raw, addr);
+    }
+}
+
 pub struct HostTelemetry {
     pub packets_sent: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -2076,6 +2494,11 @@ pub struct HostTelemetry {
     pub configured_subframes_per_packet: AtomicU8,
     pub active_codec_mode: AtomicU8,
     pub quality_profile: AtomicU8,
+    /// Active high-level [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile)
+    /// synchronized bidirectionally between host UI and connected receivers via `ASULHST3`.
+    pub stream_preset: AtomicU8,
+    /// Host-side 5 ms gaming hard-lock state paired with `stream_preset` for `ASULHST3` sync.
+    pub host_gaming_lock: AtomicBool,
     /// Opt-in compressed-codec backend switch. `false` (default) keeps the
     /// pure-Rust VBR codec; `true` routes compressed profiles through the
     /// bundled pure-Rust Opus encoder. Lossless profiles ignore this flag.
@@ -2092,6 +2515,9 @@ pub struct HostTelemetry {
     pub all_clients_usb: AtomicBool,
     pub enable_group_sync: AtomicBool,
     pub manual_group_sync_trim_ms: AtomicU16,
+    /// User-configurable manual video lip-sync trim in milliseconds, clamped to
+    /// `-200..=400` ms and folded into [`Self::video_lipsync_offset_ms`].
+    pub manual_lipsync_trim_ms: AtomicI16,
     /// Raw user/UI bitrate selection. Diagnostics reports the effective rate
     /// below instead, since profile/loss decisions can clamp or floor it.
     pub target_bitrate_kbps: AtomicU16,
@@ -2129,6 +2555,19 @@ pub struct HostTelemetry {
     /// Failed `send_to` calls on the real-time TX socket. The socket is
     /// non-blocking, so without this counter a saturated link drops silently.
     pub tx_send_errors: AtomicU64,
+    /// Worst active client `true_loss_permille` from `ASULCTR3` feedback.
+    pub max_client_true_loss_permille: AtomicU16,
+    /// Worst active client `late_drop_permille` from `ASULCTR3` feedback.
+    pub max_client_late_drop_permille: AtomicU16,
+    /// Worst active client `jitter_p95_us` from `ASULCTR3` feedback.
+    pub max_client_jitter_p95_us: AtomicU16,
+    /// Highest active client `owd_gradient_ms_x10` from `ASULCTR3` feedback.
+    pub max_client_owd_gradient_ms_x10: AtomicI16,
+    /// Count of rejected legacy protocol v2 (`0xA4` / `ASULCTR2`) packets so
+    /// Desktop GUI can render a v2/v3 version-mismatch banner.
+    pub legacy_v2_mismatch_packets: AtomicU64,
+    /// Whether the Bluetooth 2.4 GHz coex 10 ms (`sf=4`) hysteresis gate is active.
+    pub bt_10ms_gate_active: AtomicBool,
     /// Test-only instrumentation: Opus encoders created by this host's TX loop.
     /// Used by the zero-client idle-allocation regression test.
     #[cfg(test)]
@@ -2146,12 +2585,15 @@ impl Default for HostTelemetry {
             configured_subframes_per_packet: AtomicU8::new(1),
             active_codec_mode: AtomicU8::new(0),
             quality_profile: AtomicU8::new(QualityProfile::SmartAuto as u8),
+            stream_preset: AtomicU8::new(StreamPreset::Balanced.as_u8()),
+            host_gaming_lock: AtomicBool::new(false),
             prefer_opus: AtomicBool::new(true),
             client_gaming_lock: AtomicBool::new(false),
             any_wifi_client: AtomicBool::new(false),
             all_clients_usb: AtomicBool::new(false),
             enable_group_sync: AtomicBool::new(false),
             manual_group_sync_trim_ms: AtomicU16::new(0),
+            manual_lipsync_trim_ms: AtomicI16::new(0),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(100),
@@ -2170,6 +2612,12 @@ impl Default for HostTelemetry {
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
             capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
+            max_client_true_loss_permille: AtomicU16::new(0),
+            max_client_late_drop_permille: AtomicU16::new(0),
+            max_client_jitter_p95_us: AtomicU16::new(0),
+            max_client_owd_gradient_ms_x10: AtomicI16::new(0),
+            legacy_v2_mismatch_packets: AtomicU64::new(0),
+            bt_10ms_gate_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         }
@@ -2195,7 +2643,7 @@ impl HostTelemetry {
             "Host: profile={:?} codec={} opus={} bitrate={}kbps \
              pkt_interval={:.2}ms subframes={} dtx={} smart_dtx={} \
              packets_sent={} bytes_sent={} send_err={} \
-             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={}",
+             cap_buf={:.2}ms cap_max_gap={}ms cap_gaps_gt20ms={} cap_overflows={} rebinds={} rej_hs={} true_loss={}pm late_drop={}pm jitter_p95={}us owd_grad={} v2_mismatch={} bt_10ms_gate={}",
             profile,
             codec,
             self.prefer_opus.load(Ordering::Relaxed),
@@ -2215,7 +2663,22 @@ impl HostTelemetry {
             self.capture_ring_overflows.load(Ordering::Relaxed),
             self.hotplug_rebinds.load(Ordering::Relaxed),
             self.rejected_handshakes.load(Ordering::Relaxed),
+            self.max_client_true_loss_permille.load(Ordering::Relaxed),
+            self.max_client_late_drop_permille.load(Ordering::Relaxed),
+            self.max_client_jitter_p95_us.load(Ordering::Relaxed),
+            self.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+            self.legacy_v2_mismatch_packets.load(Ordering::Relaxed),
+            self.bt_10ms_gate_active.load(Ordering::Relaxed),
         )
+    }
+
+    /// Store a manual video lip-sync trim offset, clamped to
+    /// [`MANUAL_LIPSYNC_TRIM_MIN_MS`]..=[`MANUAL_LIPSYNC_TRIM_MAX_MS`].
+    pub fn set_manual_lipsync_trim_ms(&self, trim_ms: i16) {
+        self.manual_lipsync_trim_ms.store(
+            trim_ms.clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS),
+            Ordering::Relaxed,
+        );
     }
 
     /// Total estimated one-way audio delay (ms) reported to Linux
@@ -2243,13 +2706,83 @@ impl HostTelemetry {
             0
         };
         // `downstream` already includes BT delay + excess FIFO above the 10 ms
-        // base floor. Add the base floor, framing, capture backlog, and codec lookahead.
-        downstream
+        // base floor. Add the base floor, framing, capture backlog, codec
+        // lookahead, and the clamped manual lip-sync trim (never negative).
+        let base_ms = downstream
             .saturating_add(10)
             .saturating_add(packet_ms)
             .saturating_add(cap_ms)
-            .saturating_add(codec_ms)
+            .saturating_add(codec_ms);
+        let trim_ms = self
+            .manual_lipsync_trim_ms
+            .load(Ordering::Relaxed)
+            .clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
+        (i32::from(base_ms) + i32::from(trim_ms)).clamp(0, i32::from(u16::MAX)) as u16
     }
+}
+
+/// Platform capture-idle threshold before synthesizing silence packets.
+/// Windows WASAPI callbacks jitter 10-22 ms and need 80 ms headroom; Linux
+/// PipeWire delivers 2.5-5 ms chunks so 40 ms avoids starving clients on pauses.
+#[inline]
+const fn default_capture_idle_ms(is_windows: bool) -> u64 {
+    if is_windows { 80 } else { 40 }
+}
+
+/// Decide whether the TX loop should encode 24-bit Master lossless frames.
+/// Explicit `StudioLossless24Bit` is always honored; `SmartAuto` promotion to
+/// 24-bit is strictly gated on `cached_all_usb` so a newly joined/unmuted Wi-Fi
+/// client can never receive 24-bit Master packets even before the next 1 s sweep.
+#[inline]
+const fn should_use_pcm24(
+    profile: QualityProfile,
+    dynamic_codec_mode: CodecMode,
+    cached_all_usb: bool,
+    promoter_is_master_24bit: bool,
+) -> bool {
+    matches!(profile, QualityProfile::StudioLossless24Bit)
+        || (matches!(profile, QualityProfile::SmartAuto)
+            && matches!(dynamic_codec_mode, CodecMode::StudioLosslessLpc)
+            && cached_all_usb
+            && promoter_is_master_24bit)
+}
+
+/// Reset all predictive/redundancy histories across a capture-ring overflow trim
+/// so no stale pre-gap ADPCM FEC, `TAG_LPC_RED`, Opus RED, or lookahead PCM
+/// state can leak across the dropped discontinuity.
+#[inline]
+fn reset_capture_overflow_history(
+    fec_hist_len: &mut usize,
+    lpc_red_hist_len: &mut usize,
+    opus_red: &mut OpusRedHistory,
+    has_prev_subframe: &mut bool,
+    prev_f32_subframe: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    *fec_hist_len = 0;
+    *lpc_red_hist_len = 0;
+    opus_red.clear();
+    *has_prev_subframe = false;
+    prev_f32_subframe.fill(0.0);
+}
+
+/// Bare (unauthenticated) `CONTROL_MAGIC_BYE` is allowed for loopback peers
+/// (local ADB TCP bridge) even when PIN encryption is active, and for any
+/// registered LAN/Wi-Fi peer when unencrypted. Non-loopback bare `BYE` is
+/// rejected under PIN encryption so a LAN attacker cannot spoof evictions.
+#[inline]
+fn bare_bye_allowed(src_addr: SocketAddr, encrypted: bool) -> bool {
+    !encrypted || src_addr.ip().is_loopback()
+}
+
+/// Evict `src_addr` on a `CONTROL_MAGIC_BYE` (`ASULBYE1`) datagram iff bare
+/// `BYE` is permitted for `(src_addr, encrypted)` and `src_addr` is a currently
+/// registered client in `clients`. Unregistered peers are a no-op.
+fn evict_registered_client_on_bye(
+    map: &mut HashMap<SocketAddr, ConnectedClient>,
+    src_addr: SocketAddr,
+    encrypted: bool,
+) -> bool {
+    bare_bye_allowed(src_addr, encrypted) && map.remove(&src_addr).is_some()
 }
 
 /// Drain a non-blocking PCM fd into `ring`.
@@ -2543,14 +3076,17 @@ impl HostEngine {
             configured_subframes_per_packet: AtomicU8::new(config.subframes_per_packet.clamp(1, 4)),
             active_codec_mode: AtomicU8::new(CodecMode::StudioLosslessLpc as u8),
             quality_profile: AtomicU8::new(QualityProfile::SmartAuto as u8),
+            stream_preset: AtomicU8::new(StreamPreset::Balanced.as_u8()),
+            host_gaming_lock: AtomicBool::new(false),
             prefer_opus: AtomicBool::new(true),
             client_gaming_lock: AtomicBool::new(false),
             any_wifi_client: AtomicBool::new(
                 initial_targets.iter().any(|a| !is_usb_subnet_ip(a.ip())),
             ),
             all_clients_usb: AtomicBool::new(false),
-            enable_group_sync: AtomicBool::new(true),
+            enable_group_sync: AtomicBool::new(false),
             manual_group_sync_trim_ms: AtomicU16::new(0),
+            manual_lipsync_trim_ms: AtomicI16::new(0),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(100),
@@ -2571,6 +3107,12 @@ impl HostEngine {
             capture_cb_gaps_over_20ms: AtomicU64::new(0),
             capture_ring_overflows: AtomicU64::new(0),
             tx_send_errors: AtomicU64::new(0),
+            max_client_true_loss_permille: AtomicU16::new(0),
+            max_client_late_drop_permille: AtomicU16::new(0),
+            max_client_jitter_p95_us: AtomicU16::new(0),
+            max_client_owd_gradient_ms_x10: AtomicI16::new(0),
+            legacy_v2_mismatch_packets: AtomicU64::new(0),
+            bt_10ms_gate_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         });
@@ -2589,6 +3131,10 @@ impl HostEngine {
                     is_usb,
                     muted: false,
                     fec_rate_permille: 0,
+                    true_loss_permille: 0,
+                    late_drop_permille: 0,
+                    jitter_p95_us: 0,
+                    owd_gradient_ms_x10: 0,
                     bluetooth_delay_ms: 0,
                     hardware_delay_ms: 0,
                     client_volume: 100,
@@ -2696,6 +3242,7 @@ impl HostEngine {
     /// cache instead of locking the key mutex on every packet.
     pub fn set_session_key(&self, key: Option<SessionKey>) {
         let mut guard = self.session_key.lock().unwrap_or_else(|e| e.into_inner());
+        let has_key = key.is_some();
         let changed = *guard != key;
         if changed {
             if let Some(ref mut old) = *guard {
@@ -2713,7 +3260,7 @@ impl HostEngine {
             // expiry; when enabling/changing encryption, also clear stale
             // previously-unauthenticated peers so they must re-authenticate.
             let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if key.is_some() {
+            if has_key {
                 map.clear();
                 self.telemetry
                     .active_clients_count
@@ -2788,6 +3335,28 @@ impl HostEngine {
         map.retain(|addr, _| addr.ip() != src_addr.ip() || addr.port() == src_addr.port());
     }
 
+    /// Count of legacy protocol v2 (`0xA4` / `ASULCTR2`) packets detected by
+    /// this host so Desktop GUI can render a v2/v3 version-mismatch banner.
+    pub fn legacy_v2_mismatch_count(&self) -> u64 {
+        self.telemetry
+            .legacy_v2_mismatch_packets
+            .load(Ordering::Relaxed)
+    }
+
+    /// True once at least one legacy protocol v2 (`0xA4` / `ASULCTR2`) peer
+    /// packet has been detected.
+    pub fn has_legacy_v2_mismatch(&self) -> bool {
+        self.legacy_v2_mismatch_count() > 0
+    }
+
+    /// Clear the legacy protocol v2 mismatch counter (e.g. after user dismisses
+    /// or updates the peer).
+    pub fn clear_legacy_v2_mismatch(&self) {
+        self.telemetry
+            .legacy_v2_mismatch_packets
+            .store(0, Ordering::Relaxed);
+    }
+
     fn refresh_client_delay_telemetry(
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
@@ -2799,6 +3368,31 @@ impl HostEngine {
         telemetry
             .max_client_downstream_delay_ms
             .store(max_downstream, Ordering::Relaxed);
+        let mut max_true_loss = 0u16;
+        let mut max_late_drop = 0u16;
+        let mut max_jitter_p95 = 0u16;
+        let mut max_owd_grad = i16::MIN;
+        let mut any_unmuted = false;
+        for c in map.values().filter(|c| !c.muted) {
+            any_unmuted = true;
+            max_true_loss = max_true_loss.max(c.true_loss_permille);
+            max_late_drop = max_late_drop.max(c.late_drop_permille);
+            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+        }
+        telemetry
+            .max_client_true_loss_permille
+            .store(max_true_loss, Ordering::Relaxed);
+        telemetry
+            .max_client_late_drop_permille
+            .store(max_late_drop, Ordering::Relaxed);
+        telemetry
+            .max_client_jitter_p95_us
+            .store(max_jitter_p95, Ordering::Relaxed);
+        telemetry.max_client_owd_gradient_ms_x10.store(
+            if any_unmuted { max_owd_grad } else { 0 },
+            Ordering::Relaxed,
+        );
     }
 
     /// Recompute the session-wide 5 ms hard-lock flag. At least one unmuted
@@ -2832,6 +3426,19 @@ impl HostEngine {
     /// True when every unmuted client is on a USB-tethered subnet. Wired USB
     /// links have ample headroom, so Smart Auto Tier 0 does not need to keep an
     /// Opus encoder warm for a possible loss spike on those sessions.
+    fn sync_targets_and_telemetry(
+        map: &HashMap<SocketAddr, ConnectedClient>,
+        telemetry: &HostTelemetry,
+        cached_targets: &mut Vec<SocketAddr>,
+        cached_all_usb: &mut bool,
+    ) {
+        Self::refresh_client_delay_telemetry(map, telemetry);
+        Self::refresh_gaming_lock_telemetry(map, telemetry);
+        cached_targets.clear();
+        cached_targets.extend(map.values().filter(|c| !c.muted).map(|c| c.addr));
+        *cached_all_usb = Self::all_active_targets_are_usb(map);
+    }
+
     fn all_active_targets_are_usb(map: &HashMap<SocketAddr, ConnectedClient>) -> bool {
         let mut any = false;
         for client in map.values() {
@@ -2910,9 +3517,12 @@ impl HostEngine {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.worker_handle.take() {
+        let had_worker = if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
-        }
+            true
+        } else {
+            false
+        };
         // Dropping the monitor stops and joins its polling thread.
         self.volume_monitor = None;
         // Clear any leftover per-app isolation PID so a fresh HostEngine
@@ -2920,10 +3530,14 @@ impl HostEngine {
         app_routing::clear_windows_target_capture_pid();
         // Final snapshot after the TX thread has stopped: useful when a
         // session ends unexpectedly and the report is pulled offline.
-        audioshare_protocol::diagnostics::info(
-            "host",
-            format!("stop: {}", self.telemetry.diagnostics_summary().replace('\n', " | ")),
-        );
+        // Guard behind `had_worker` so `Drop::drop` calling `stop()` after an
+        // explicit `stop()` never emits a duplicate `[host] stop:` entry.
+        if had_worker {
+            audioshare_protocol::diagnostics::info(
+                "host",
+                format!("stop: {}", self.telemetry.diagnostics_summary().replace('\n', " | ")),
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3352,260 +3966,76 @@ impl HostEngine {
 
             // One heap allocation per stream, moved into the callback closure: no
             // 32 KB of stack scratch is laid down on every audio callback.
+            macro_rules! build_cap {
+                ($ty:ty, |$s:ident| $conv:expr) => {
+                    build_cap!(@inner $ty, |src, tmp| {
+                        for (d, &$s) in tmp[..src.len()].iter_mut().zip(src) {
+                            *d = $conv;
+                        }
+                        &tmp[..src.len()]
+                    })
+                };
+                (@inner $ty:ty, |$src:ident, $tmp:ident| $prep:expr) => {{
+                    let heartbeat = Arc::clone(&heartbeat_ms);
+                    let ring_buf = Arc::clone(&ring);
+                    let err_flag = Arc::clone(&stream_error);
+                    let wakeup = Arc::clone(&wakeup);
+                    let mut scratch = LoopbackCaptureScratch::new();
+                    device.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[$ty], _: &cpal::InputCallbackInfo| {
+                            heartbeat.store(
+                                start_epoch.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            let ch = channels.max(1);
+                            let in_frames = data.len() / ch;
+                            let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
+                            let mut frame_offset = 0usize;
+                            while frame_offset < in_frames {
+                                let chunk_frames =
+                                    (in_frames - frame_offset).min(max_chunk_frames);
+                                let $src = &data
+                                    [frame_offset * ch..(frame_offset + chunk_frames) * ch];
+                                let $tmp = &mut scratch.f32_tmp[..];
+                                let f32_src: &[f32] = $prep;
+                                downmix_to_stereo(
+                                    f32_src,
+                                    ch,
+                                    &mut scratch.stereo_buf[..chunk_frames * 2],
+                                );
+                                if src_rate == SAMPLE_RATE {
+                                    ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
+                                } else {
+                                    let out_frames = host_resampler.process(
+                                        &scratch.stereo_buf[..chunk_frames * 2],
+                                        &mut scratch.resampled[..],
+                                    );
+                                    ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
+                                }
+                                frame_offset += chunk_frames;
+                            }
+                            if in_frames > 0 {
+                                wakeup.notify();
+                            }
+                        },
+                        move |_| {
+                            err_flag.store(true, Ordering::Release);
+                        },
+                        None,
+                    )
+                }};
+            }
             match sample_format {
-            cpal::SampleFormat::I16 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = (s as f32) * (1.0 / 32768.0);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = ((s as f32) - 32768.0) * (1.0 / 32768.0);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::I32 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = i32_capture_to_f32(s);
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::F64 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[f64], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            for (dst, &s) in scratch.f32_tmp[..src_slice.len()]
-                                .iter_mut()
-                                .zip(src_slice)
-                            {
-                                *dst = s as f32;
-                            }
-                            downmix_to_stereo(
-                                &scratch.f32_tmp[..chunk_frames * ch],
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            cpal::SampleFormat::F32 => {
-                let heartbeat = Arc::clone(&heartbeat_ms);
-                let ring_buf = Arc::clone(&ring);
-                let err_flag = Arc::clone(&stream_error);
-                let wakeup = Arc::clone(&wakeup);
-                let mut scratch = LoopbackCaptureScratch::new();
-                device.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        heartbeat
-                            .store(start_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        let ch = channels.max(1);
-                        let in_frames = data.len() / ch;
-                        let max_chunk_frames = (2048 / ch).min(1024).min(ratio_cap).max(1);
-                        let mut frame_offset = 0usize;
-                        while frame_offset < in_frames {
-                            let chunk_frames = (in_frames - frame_offset).min(max_chunk_frames);
-                            let src_slice =
-                                &data[frame_offset * ch..(frame_offset + chunk_frames) * ch];
-                            downmix_to_stereo(
-                                src_slice,
-                                ch,
-                                &mut scratch.stereo_buf[..chunk_frames * 2],
-                            );
-                            if src_rate == SAMPLE_RATE {
-                                ring_buf.push_samples(&scratch.stereo_buf[..chunk_frames * 2]);
-                            } else {
-                                let out_frames = host_resampler.process(
-                                    &scratch.stereo_buf[..chunk_frames * 2],
-                                    &mut scratch.resampled[..],
-                                );
-                                ring_buf.push_samples(&scratch.resampled[..out_frames * 2]);
-                            }
-                            frame_offset += chunk_frames;
-                        }
-                        if in_frames > 0 {
-                            wakeup.notify();
-                        }
-                    },
-                    move |_| {
-                        err_flag.store(true, Ordering::Release);
-                    },
-                    None,
-                )
-            }
-            _ => {
-                // Validated above; cpal's enum is non-exhaustive.
-                unreachable!("unsupported loopback capture sample format");
-            }
+                cpal::SampleFormat::I16 => build_cap!(i16, |s| (s as f32) * (1.0 / 32768.0)),
+                cpal::SampleFormat::U16 => build_cap!(u16, |s| ((s as f32) - 32768.0) * (1.0 / 32768.0)),
+                cpal::SampleFormat::I32 => build_cap!(i32, |s| i32_capture_to_f32(s)),
+                cpal::SampleFormat::F64 => build_cap!(f64, |s| s as f32),
+                cpal::SampleFormat::F32 => build_cap!(@inner f32, |src, _tmp| src),
+                _ => {
+                    // Validated above; cpal's enum is non-exhaustive.
+                    unreachable!("unsupported loopback capture sample format");
+                }
             }
         };
 
@@ -3697,6 +4127,18 @@ impl HostEngine {
                     }
                 });
         }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let spawn_loopback = || {
+            Self::spawn_loopback_capture(
+                Arc::clone(&ring),
+                Arc::clone(&capture_wakeup),
+                Arc::clone(&capture_heartbeat_ms),
+                Arc::clone(&capture_stream_error),
+                Arc::clone(&running),
+                start_instant,
+            )
+            .ok()
+        };
         #[cfg(target_os = "windows")]
         let mut bound_output_generation = output_generation.load(Ordering::Acquire);
         #[cfg(target_os = "windows")]
@@ -3725,27 +4167,11 @@ impl HostEngine {
                             "App isolation (PID {bound_target_pid}) failed: {err} — fell back to Full System Audio"
                         )));
                         bound_target_pid = 0;
-                        Self::spawn_loopback_capture(
-                            Arc::clone(&ring),
-                            Arc::clone(&capture_wakeup),
-                            Arc::clone(&capture_heartbeat_ms),
-                            Arc::clone(&capture_stream_error),
-                            Arc::clone(&running),
-                            start_instant,
-                        )
-                        .ok()
+                        spawn_loopback()
                     }
                 }
             } else {
-                Self::spawn_loopback_capture(
-                    Arc::clone(&ring),
-                    Arc::clone(&capture_wakeup),
-                    Arc::clone(&capture_heartbeat_ms),
-                    Arc::clone(&capture_stream_error),
-                    Arc::clone(&running),
-                    start_instant,
-                )
-                .ok()
+                spawn_loopback()
             }
         } else {
             None
@@ -3755,15 +4181,7 @@ impl HostEngine {
 
         #[cfg(target_os = "linux")]
         let mut active_stream = if !config.use_test_tone {
-            Self::spawn_loopback_capture(
-                Arc::clone(&ring),
-                Arc::clone(&capture_wakeup),
-                Arc::clone(&capture_heartbeat_ms),
-                Arc::clone(&capture_stream_error),
-                Arc::clone(&running),
-                start_instant,
-            )
-            .ok()
+            spawn_loopback()
         } else {
             None
         };
@@ -3779,7 +4197,14 @@ impl HostEngine {
         // [N-1, N-2] into the first FEC field and [N-3, N-4] into the second
         // so one lost 10 ms packet is fully healed by the next packet.
         let mut fec_hist = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut fec_head: usize = 0;
         let mut fec_hist_len: usize = 0;
+        // Stateless Hybrid Exact-LPC / 9-bit LPC-RED side-FEC history for
+        // lossless streams (`[N-1]` at `lpc_red_head`, `[N-2]` at `(lpc_red_head + 1) & 3`).
+        let mut lpc_red_hist = [[0u8; MAX_LPC_RED_BYTES]; 4];
+        let mut lpc_red_hist_lens = [0usize; 4];
+        let mut lpc_red_head: usize = 0;
+        let mut lpc_red_hist_len: usize = 0;
         // Opus RED [P-1]/[P-2]: exact previously-sent Opus packets piggybacked
         // in `fec_n1`/`fec_n2` while the wire mode is `OpusRld` on a Wi-Fi
         // stream. Reset on DTX silence, codec-mode switch and pure-USB sessions.
@@ -3795,6 +4220,7 @@ impl HostEngine {
         // Two consecutive high-loss windows gate Smart Auto's 2 sf -> 4 sf
         // escalation. Session-local (single TX thread), so no atomic needed.
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut opus_retry = OpusEncoderRetry::new(loop_started_at);
         let mut clean_link_promoter = CleanLinkPromoter::new();
@@ -3811,6 +4237,12 @@ impl HostEngine {
         // the new encoder's 2.5 ms lookahead instead of emitting a silence hole.
         let mut prev_f32_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut has_prev_subframe = false;
+        // Load version/generation counters BEFORE locking `clients` so a
+        // concurrent `set_client_muted`/`kick_client`/`set_session_key` or USB
+        // subnet cache refresh during TX thread startup cannot be masked by
+        // reading the new counter after cloning the stale map.
+        let mut clients_version_seen = clients_version.load(Ordering::Acquire);
+        let mut usb_cache_generation = UsbSubnetCache::global().generation();
         let mut cached_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
         if let Ok(map) = clients.lock() {
@@ -3825,9 +4257,7 @@ impl HostEngine {
         // `set_session_key`/`set_encryption_pin`, which bump `key_version`; the
         // loop only re-locks the key mutex when the version actually changes.
         let mut key_version_seen = key_version.load(Ordering::Acquire);
-        let mut clients_version_seen = clients_version.load(Ordering::Acquire);
-        let mut usb_cache_generation = UsbSubnetCache::global().generation();
-        let mut active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut last_salt_rotation = Instant::now();
         const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
         let mut last_client_sweep = Instant::now();
@@ -3837,7 +4267,7 @@ impl HostEngine {
         let mut any_peer_has_send_errors = false;
         let mut send_outcomes: Vec<(SocketAddr, PeerSendOutcome)> =
             Vec::with_capacity(MAX_CONNECTED_CLIENTS);
-        let capture_idle_ms: u64 = 40;
+        let capture_idle_ms: u64 = default_capture_idle_ms(cfg!(target_os = "windows"));
         // Suppresses connect-time quality/bitrate overrides from legacy APKs
         // joining a session that already has another active receiver.
         let mut join_override_grace: HashMap<IpAddr, Instant> = HashMap::new();
@@ -3853,14 +4283,26 @@ impl HostEngine {
         let mut last_logged_bitrate_kbps = telemetry.effective_bitrate_kbps.load(Ordering::Relaxed);
         let mut last_profile =
             QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
+        let mut host_state_seq: u32 = 1;
+        let mut last_broadcast_host_state = (
+            telemetry.stream_preset.load(Ordering::Relaxed),
+            telemetry.quality_profile.load(Ordering::Relaxed),
+            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+        );
+        let mut host_state_repeat_at: Option<Instant> = None;
+        let mut legacy_gaming_lock_suppress_until: Option<Instant> = None;
 
         // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
         // every tick avoids ~12 KB of stack zero-initialization.
         let mut primary_bundle = [0u8; MAX_LOSSLESS_PCM24_BYTES * 4 + 12];
         let mut packet_fec = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut packet_lpc_red = [[0u8; MAX_LPC_RED_BYTES]; 4];
+        let mut packet_lpc_red_lens = [0usize; 4];
         let mut f32_subframes = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+        let mut opus_frame_f32 = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
         let mut i16_subframes = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
         let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let mut enc_opus = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
         let mut enc_24 = [0u8; MAX_LOSSLESS_PCM24_BYTES];
         let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
@@ -3875,9 +4317,47 @@ impl HostEngine {
                 if let Some(ref mut old_key) = active_key_cache {
                     old_key.zeroize();
                 }
-                active_key_cache = *session_key.lock().unwrap_or_else(|e| e.into_inner());
+                active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
             }
+            let current_host_state = (
+                telemetry.stream_preset.load(Ordering::Relaxed),
+                telemetry.quality_profile.load(Ordering::Relaxed),
+                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            );
+            if advance_host_state_broadcast(
+                current_host_state,
+                &mut last_broadcast_host_state,
+                &mut host_state_seq,
+                !cached_targets.is_empty(),
+            ) {
+                send_host_state_packet(
+                    &socket,
+                    &cached_targets,
+                    active_key_cache.as_ref(),
+                    current_host_state.0,
+                    current_host_state.1,
+                    current_host_state.2,
+                    host_state_seq,
+                );
+                host_state_repeat_at = Some(tick_now + Duration::from_millis(120));
+                legacy_gaming_lock_suppress_until =
+                    Some(tick_now + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
+            } else if host_state_repeat_at.is_some_and(|at| tick_now >= at) {
+                host_state_repeat_at = None;
+                if !cached_targets.is_empty() {
+                    send_host_state_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        last_broadcast_host_state.0,
+                        last_broadcast_host_state.1,
+                        last_broadcast_host_state.2,
+                        host_state_seq,
+                    );
+                }
+            }
+
             let current_clients_version = clients_version.load(Ordering::Acquire);
             if current_clients_version != clients_version_seen {
                 if let Ok(map) = clients.lock() {
@@ -3891,9 +4371,21 @@ impl HostEngine {
                     if map.is_empty() {
                         loss_governor = LossGovernor::new(Instant::now());
                         high_loss_gate = HighLossWindowGate::new();
+                        bt_coex_10ms_gate.reset();
+                        telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                         reset_probe_gate(&mut probe_gate, "no_clients");
                     } else if cached_all_usb {
                         reset_probe_gate(&mut probe_gate, "all_usb");
+                    }
+                    if !cached_all_usb || cached_targets.is_empty() {
+                        clean_link_promoter.update(
+                            loss_governor.value,
+                            loss_governor.value,
+                            telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0,
+                            cached_all_usb,
+                            !cached_targets.is_empty(),
+                            tick_now,
+                        );
                     }
                 }
                 clients_version_seen = current_clients_version;
@@ -3908,7 +4400,7 @@ impl HostEngine {
                 let mut guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(key) = guard.as_mut() {
                     key.rotate_session_salt();
-                    active_key_cache = Some(*key);
+                    active_key_cache = Some(key.clone());
                 }
                 drop(guard);
                 // Leave `key_version_seen` at the pre-bump value so the next
@@ -3919,15 +4411,7 @@ impl HostEngine {
 
             #[cfg(target_os = "linux")]
             if !use_test_tone && active_stream.is_none() {
-                active_stream = Self::spawn_loopback_capture(
-                    Arc::clone(&ring),
-                    Arc::clone(&capture_wakeup),
-                    Arc::clone(&capture_heartbeat_ms),
-                    Arc::clone(&capture_stream_error),
-                    Arc::clone(&running),
-                    start_instant,
-                )
-                .ok();
+                active_stream = spawn_loopback();
             } else if use_test_tone {
                 // Keep the capture thread alive (avoiding dual-producer SPSC
                 // UB on toggle) and silently drain incoming samples.
@@ -3996,27 +4480,11 @@ impl HostEngine {
                                     "App isolation (PID {target_pid}) failed: {err} — fell back to Full System Audio"
                                 )));
                                 effective_pid = 0;
-                                Self::spawn_loopback_capture(
-                                    Arc::clone(&ring),
-                                    Arc::clone(&capture_wakeup),
-                                    Arc::clone(&capture_heartbeat_ms),
-                                    Arc::clone(&capture_stream_error),
-                                    Arc::clone(&running),
-                                    start_instant,
-                                )
-                                .ok()
+                                spawn_loopback()
                             }
                         }
                     } else {
-                        Self::spawn_loopback_capture(
-                            Arc::clone(&ring),
-                            Arc::clone(&capture_wakeup),
-                            Arc::clone(&capture_heartbeat_ms),
-                            Arc::clone(&capture_stream_error),
-                            Arc::clone(&running),
-                            start_instant,
-                        )
-                        .ok()
+                        spawn_loopback()
                     };
                     if active_stream.is_some() {
                         bound_output_name = latest_name;
@@ -4075,7 +4543,12 @@ impl HostEngine {
             }
 
             // 2. Process incoming Client HELLO or ClientFeedbackPacket (Dynamic Link Governor & BT Sync)
-            while let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) {
+            let mut ctrl_packets_processed = 0usize;
+            while ctrl_packets_processed < MAX_CTRL_PACKETS_PER_TICK {
+                let Ok((len, src_addr)) = socket.recv_from(&mut ctrl_buf) else {
+                    break;
+                };
+                ctrl_packets_processed += 1;
                 if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_HELLO {
                     // A bare HELLO carries no PIN/MAC. When the host has a
                     // session key, only authenticated feedback may register a
@@ -4126,6 +4599,10 @@ impl HostEngine {
                             is_usb,
                             muted: false,
                             fec_rate_permille: 0,
+                            true_loss_permille: 0,
+                            late_drop_permille: 0,
+                            jitter_p95_us: 0,
+                            owd_gradient_ms_x10: 0,
                             bluetooth_delay_ms: 0,
                             hardware_delay_ms: 0,
                             client_volume: 100,
@@ -4139,15 +4616,17 @@ impl HostEngine {
                     telemetry
                         .active_clients_count
                         .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                    Self::refresh_client_delay_telemetry(&map, &telemetry);
-                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                    cached_targets.clear();
-                    for c in map.values() {
-                        if !c.muted {
-                            cached_targets.push(c.addr);
-                        }
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
+                    if !cached_all_usb {
+                        clean_link_promoter.update(
+                            loss_governor.value,
+                            loss_governor.value,
+                            telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0,
+                            cached_all_usb,
+                            !cached_targets.is_empty(),
+                            tick_now,
+                        );
                     }
-                    cached_all_usb = Self::all_active_targets_are_usb(&map);
                     drop(map);
                     if newly_joined {
                         if had_other_active {
@@ -4156,6 +4635,15 @@ impl HostEngine {
                                 Instant::now() + JOIN_PROFILE_OVERRIDE_GRACE,
                             );
                         }
+                        send_host_state_packet(
+                            &socket,
+                            &[src_addr],
+                            active_key_cache.as_ref(),
+                            telemetry.stream_preset.load(Ordering::Relaxed),
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            host_state_seq,
+                        );
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
                             format!(
@@ -4172,10 +4660,10 @@ impl HostEngine {
                     // When a PIN is configured, require the keyed MAC over the
                     // complete body before acting on any of it. Unencrypted LAN
                     // and party mode have no key and stay backward compatible.
-                    let active_key = active_key_cache;
+                    let active_key = active_key_cache.as_ref();
                     let Some(fb) = ClientFeedbackPacket::decode_verified(
                         &ctrl_buf[..len],
-                        active_key.as_ref(),
+                        active_key,
                     ) else {
                         // A wrong PIN / forged AEAD tag must not register a
                         // client or issue any remote-control command.
@@ -4186,11 +4674,7 @@ impl HostEngine {
                     // insert/update the client under one lock so neither an
                     // unadmitted peer at MAX_CONNECTED_CLIENTS nor a kicked/muted
                     // peer can bypass replay tracking or issue global commands.
-                    let gaming_lock_update = match fb.requested_mode {
-                        40 => Some(false),
-                        41 => Some(true),
-                        _ => None,
-                    };
+                    let preset_update = StreamPreset::from_requested_mode(fb.requested_mode);
                     let usb_cache = UsbSubnetCache::global();
                     usb_cache.maybe_trigger_background_refresh();
                     let current_usb_gen = usb_cache.generation();
@@ -4198,6 +4682,9 @@ impl HostEngine {
                     let mut newly_joined = false;
                     let mut newly_joined_usb = false;
                     let allow_remote_commands: bool;
+                    let prev_entry_gaming_lock: bool;
+                    let cmd_now: Instant;
+                    let remote_profile_cmd_allowed: bool;
                     {
                         let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = map.get_mut(&src_addr) {
@@ -4210,12 +4697,14 @@ impl HostEngine {
                             entry.last_seen = Instant::now();
                             entry.consecutive_send_errors = 0;
                             entry.fec_rate_permille = fb.fec_rate_permille;
+                            entry.true_loss_permille = fb.true_loss_permille;
+                            entry.late_drop_permille = fb.late_drop_permille;
+                            entry.jitter_p95_us = fb.jitter_p95_us;
+                            entry.owd_gradient_ms_x10 = fb.owd_gradient_ms_x10;
                             entry.bluetooth_delay_ms = fb.bluetooth_delay_ms;
                             entry.hardware_delay_ms = fb.hardware_delay_ms;
                             entry.client_volume = fb.client_volume;
-                            if let Some(gaming_lock) = gaming_lock_update {
-                                entry.gaming_lock = gaming_lock;
-                            }
+                            prev_entry_gaming_lock = entry.gaming_lock;
                             allow_remote_commands = !entry.muted;
                         } else {
                             // Reject continuing heartbeats (`feedback_seq > 8`)
@@ -4262,6 +4751,7 @@ impl HostEngine {
                             newly_joined = true;
                             newly_joined_usb = is_usb;
                             allow_remote_commands = true;
+                            prev_entry_gaming_lock = false;
                             if had_other_active {
                                 join_override_grace.insert(
                                     src_addr.ip(),
@@ -4276,14 +4766,47 @@ impl HostEngine {
                                     is_usb,
                                     muted: false,
                                     fec_rate_permille: fb.fec_rate_permille,
+                                    true_loss_permille: fb.true_loss_permille,
+                                    late_drop_permille: fb.late_drop_permille,
+                                    jitter_p95_us: fb.jitter_p95_us,
+                                    owd_gradient_ms_x10: fb.owd_gradient_ms_x10,
                                     bluetooth_delay_ms: fb.bluetooth_delay_ms,
                                     hardware_delay_ms: fb.hardware_delay_ms,
                                     client_volume: fb.client_volume,
-                                    gaming_lock: gaming_lock_update.unwrap_or(false),
+                                    gaming_lock: false,
                                     feedback_window: accepted_window,
                                     consecutive_send_errors: 0,
                                 },
                             );
+                        }
+
+                        // Gate per-peer `gaming_lock` mutations on the same
+                        // muted / join_override_grace / `feedback_seq > 2` guards
+                        // as remote profile commands so muted peers, newcomers
+                        // under grace, and connect-time `40`/`41` packets never
+                        // flip session-wide `client_gaming_lock`.
+                        cmd_now = Instant::now();
+                        remote_profile_cmd_allowed = allow_remote_commands
+                            && should_apply_remote_profile_cmd(
+                                join_override_grace.get(&src_addr.ip()).copied(),
+                                cmd_now,
+                            );
+                        if remote_profile_cmd_allowed {
+                            let peer_gaming_lock_update = if let Some(preset) = preset_update {
+                                Some(preset.enables_gaming_lock())
+                            } else if (fb.requested_mode == 40 || fb.requested_mode == 41)
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                Some(fb.requested_mode == 41)
+                            } else {
+                                None
+                            };
+                            if let Some(gaming_lock) = peer_gaming_lock_update {
+                                if let Some(entry) = map.get_mut(&src_addr) {
+                                    entry.gaming_lock = gaming_lock;
+                                }
+                            }
                         }
 
                         if usb_gen_changed {
@@ -4302,23 +4825,9 @@ impl HostEngine {
                         // recreate the Opus encoder every 500 ms. Muted
                         // clients do not receive audio, so they cannot drive
                         // the governor.
-                        let raw_worst = map
-                            .values()
-                            .filter(|c| !c.muted)
-                            .map(|c| c.fec_rate_permille)
-                            .max()
-                            .unwrap_or(0);
-                        Self::refresh_client_delay_telemetry(&map, &telemetry);
-                        Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-
-                        cached_targets.clear();
-                        for c in map.values() {
-                            if !c.muted {
-                                cached_targets.push(c.addr);
-                            }
-                        }
-                        cached_all_usb = Self::all_active_targets_are_usb(&map);
                         let now_fb = Instant::now();
+                        let raw_worst = worst_active_client_loss_permille(map.values(), now_fb);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -4332,8 +4841,16 @@ impl HostEngine {
                                 now_fb,
                             );
                             // Raw report drives the consecutive-window counter;
-                            // the paced estimate keeps it armed through the hold.
-                            high_loss_gate.observe(raw_worst, loss_governor.value, now_fb);
+                            // the paced estimate keeps it armed through the hold,
+                            // and elevated p95 jitter blocks the 6 s fast release.
+                            let max_jitter_p95_us =
+                                telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed);
+                            high_loss_gate.observe_with_jitter(
+                                raw_worst,
+                                loss_governor.value,
+                                max_jitter_p95_us,
+                                now_fb,
+                            );
                         }
                         clean_link_promoter.update(
                             raw_worst,
@@ -4366,16 +4883,69 @@ impl HostEngine {
                             bt_optimization::execute_remote_media_command(cmd);
                         }
 
-                        // Remote quality-mode (1..=5) and bitrate (30..=34) selection.
-                        let cmd_now = Instant::now();
-                        if should_apply_remote_profile_cmd(
-                            join_override_grace.get(&src_addr.ip()).copied(),
-                            cmd_now,
-                        ) {
-                            if (1..=5).contains(&fb.requested_mode) {
+                        // Remote StreamPreset (42..=44), legacy quality-mode (1..=5),
+                        // and bitrate (30..=34) selection.
+                        if remote_profile_cmd_allowed {
+                            let host_state_before = (
+                                telemetry.stream_preset.load(Ordering::Relaxed),
+                                telemetry.quality_profile.load(Ordering::Relaxed),
+                                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            );
+                            if let Some(preset) = preset_update {
+                                telemetry
+                                    .stream_preset
+                                    .store(preset.as_u8(), Ordering::Relaxed);
+                                telemetry
+                                    .host_gaming_lock
+                                    .store(preset.enables_gaming_lock(), Ordering::Relaxed);
+                                telemetry.quality_profile.store(
+                                    preset.default_quality_profile() as u8,
+                                    Ordering::Relaxed,
+                                );
+                            } else if (1..=5).contains(&fb.requested_mode) {
+                                let qp = QualityProfile::from_u8(fb.requested_mode - 1);
                                 telemetry
                                     .quality_profile
-                                    .store(fb.requested_mode - 1, Ordering::Relaxed);
+                                    .store(qp as u8, Ordering::Relaxed);
+                                let derived_preset = stream_preset_for_quality_profile(
+                                    qp,
+                                    telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                                );
+                                telemetry
+                                    .stream_preset
+                                    .store(derived_preset.as_u8(), Ordering::Relaxed);
+                            } else if fb.requested_mode == 40
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                if should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    false,
+                                ) {
+                                    telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
+                                    if StreamPreset::from_u8(
+                                        telemetry.stream_preset.load(Ordering::Relaxed),
+                                    ) == StreamPreset::Gaming
+                                    {
+                                        telemetry
+                                            .stream_preset
+                                            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+                                    }
+                                }
+                            } else if fb.requested_mode == 41
+                                && !newly_joined
+                                && fb.feedback_seq > 2
+                            {
+                                if should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    true,
+                                ) {
+                                    telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+                                }
                             } else {
                                 let kbps = match fb.requested_mode {
                                     30 => Some(96u16),
@@ -4389,9 +4959,29 @@ impl HostEngine {
                                     telemetry.target_bitrate_kbps.store(kbps, Ordering::Relaxed);
                                 }
                             }
+                            let host_state_after = (
+                                telemetry.stream_preset.load(Ordering::Relaxed),
+                                telemetry.quality_profile.load(Ordering::Relaxed),
+                                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            );
+                            if host_state_after != host_state_before {
+                                legacy_gaming_lock_suppress_until =
+                                    Some(cmd_now + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
+                            }
                         }
                     }
 
+                    if newly_joined || fb.feedback_seq <= 2 {
+                        send_host_state_packet(
+                            &socket,
+                            &[src_addr],
+                            active_key_cache.as_ref(),
+                            telemetry.stream_preset.load(Ordering::Relaxed),
+                            telemetry.quality_profile.load(Ordering::Relaxed),
+                            telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                            host_state_seq,
+                        );
+                    }
                     if newly_joined {
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
@@ -4403,34 +4993,42 @@ impl HostEngine {
                             ),
                         );
                     }
-                } else if len >= 8
-                    && &ctrl_buf[..8] == CONTROL_MAGIC_BYE
-                    && src_addr.ip().is_loopback()
-                {
+                } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
+                    let encrypted = active_key_cache.is_some();
+                    if !bare_bye_allowed(src_addr, encrypted) {
+                        Self::note_rejected_handshake(
+                            &telemetry,
+                            "unauthenticated non-loopback BYE while PIN encryption active",
+                        );
+                        continue;
+                    }
                     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.remove(&src_addr).is_some() {
+                    if evict_registered_client_on_bye(&mut map, src_addr, encrypted) {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        Self::refresh_client_delay_telemetry(&map, &telemetry);
-                        Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                        cached_targets.clear();
-                        for c in map.values() {
-                            if !c.muted {
-                                cached_targets.push(c.addr);
-                            }
-                        }
-                        cached_all_usb = Self::all_active_targets_are_usb(&map);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
+                            bt_coex_10ms_gate.reset();
+                            telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                             reset_probe_gate(&mut probe_gate, "no_clients");
+                            clean_link_promoter.update(0, 0, false, false, false, tick_now);
                         } else if cached_all_usb {
                             reset_probe_gate(&mut probe_gate, "all_usb");
                         }
                     }
+                } else if is_legacy_v2_feedback(&ctrl_buf[..len])
+                    || is_legacy_v2_packet(&ctrl_buf[..len])
+                {
+                    // Legacy v2 (0xA4 / ASULCTR2) peer tried to talk to a wire v3 host.
+                    telemetry
+                        .legacy_v2_mismatch_packets
+                        .fetch_add(1, Ordering::Relaxed);
+                    Self::note_rejected_handshake(&telemetry, "legacy v2 protocol mismatch");
                 } else if len >= 8 && &ctrl_buf[..8] == b"ASULCTRL" {
-                    // Legacy v1 (0.2.x) client tried to join a v2 host. Count
+                    // Legacy v1 (0.2.x) client tried to join a v3 host. Count
                     // the rejection so operators can spot version mismatches.
                     Self::note_rejected_handshake(&telemetry, "legacy v1 handshake");
                 }
@@ -4457,35 +5055,22 @@ impl HostEngine {
                             ),
                         );
                     }
-                    Self::refresh_client_delay_telemetry(&map, &telemetry);
-                    Self::refresh_gaming_lock_telemetry(&map, &telemetry);
-                    cached_targets.clear();
-                    for c in map.values() {
-                        if !c.muted {
-                            cached_targets.push(c.addr);
-                        }
-                    }
-                    cached_all_usb = Self::all_active_targets_are_usb(&map);
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
                     let now_sweep = Instant::now();
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
                         loss_governor = LossGovernor::new(now_sweep);
                         high_loss_gate = HighLossWindowGate::new();
+                        bt_coex_10ms_gate.reset();
+                        telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                         reset_probe_gate(&mut probe_gate, "no_clients");
                         0
                     } else {
                         // Only include clients with fresh feedback (< 3 s) so a
                         // crashed/disconnecting lossy peer cannot re-arm a 90 s
                         // hold for 9 seconds while waiting for the 10 s expiry.
-                        let raw_worst = map
-                            .values()
-                            .filter(|c| {
-                                !c.muted && c.last_seen.elapsed() < Duration::from_secs(3)
-                            })
-                            .map(|c| c.fec_rate_permille)
-                            .max()
-                            .unwrap_or(0);
+                        let raw_worst = worst_active_client_loss_permille(map.values(), now_sweep);
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -4540,10 +5125,27 @@ impl HostEngine {
             // estimate, not the raw last report, so a post-hold release walks
             // through Tier 1 instead of jumping straight from Tier 2 back to
             // lossless.
-            let raw_gaming_lock = telemetry.client_gaming_lock.load(Ordering::Relaxed);
+            let raw_gaming_lock = effective_raw_gaming_lock(
+                telemetry.client_gaming_lock.load(Ordering::Relaxed),
+                telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            );
             let bt_active = telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) > 0;
             let any_wifi = telemetry.any_wifi_client.load(Ordering::Relaxed);
             let worst_loss_permille = loss_governor.value;
+            let bt_coex_10ms_active = if profile == QualityProfile::SmartAuto && any_wifi {
+                bt_coex_10ms_gate.update_with_dtx(
+                    bt_active,
+                    worst_loss_permille,
+                    was_dtx_active,
+                    tick_now,
+                )
+            } else {
+                bt_coex_10ms_gate.reset();
+                false
+            };
+            telemetry
+                .bt_10ms_gate_active
+                .store(bt_coex_10ms_active, Ordering::Relaxed);
             (dynamic_codec_mode, subframes_per_pkt, tx_bitrate_kbps) = select_tx_profile(
                 profile,
                 telemetry.configured_subframes_per_packet.load(Ordering::Relaxed),
@@ -4554,11 +5156,20 @@ impl HostEngine {
                 any_wifi,
                 cached_all_usb,
             );
+            // Hold BT 2.4 GHz coex 10 ms (`sf=4`) framing across the Schmitt-trigger
+            // deadband (`[10‰, 20‰)`) and 15 s minimum hold so loss oscillating
+            // around 20‰ never ping-pongs `2 sf <-> 4 sf`.
+            if bt_coex_10ms_active && subframes_per_pkt < 4 {
+                dynamic_codec_mode = CodecMode::CompressedLowDelay;
+                subframes_per_pkt = 4;
+                tx_bitrate_kbps = selected_kbps.clamp(SMART_AUTO_OPUS_FLOOR_KBPS, 224);
+            }
             // Hysteresis lives in session state, not in the pure 8-arg
             // `select_tx_profile` helper used by unit tests: a single lossy
             // feedback window must not jump Smart Auto from 5 ms to 10 ms.
             if profile == QualityProfile::SmartAuto
                 && subframes_per_pkt == 4
+                && !bt_coex_10ms_active
                 && !high_loss_gate.allows_four_subframes()
             {
                 subframes_per_pkt = 2;
@@ -4571,10 +5182,12 @@ impl HostEngine {
             telemetry
                 .effective_bitrate_kbps
                 .store(tx_bitrate_kbps, Ordering::Relaxed);
-            let use_pcm24 = profile == QualityProfile::StudioLossless24Bit
-                || (profile == QualityProfile::SmartAuto
-                    && dynamic_codec_mode == CodecMode::StudioLosslessLpc
-                    && clean_link_promoter.is_master_24bit());
+            let use_pcm24 = should_use_pcm24(
+                profile,
+                dynamic_codec_mode,
+                cached_all_usb,
+                clean_link_promoter.is_master_24bit(),
+            );
             // Compressed-codec backend selection. Opus is opt-in and only
             // replaces the payload of compressed profiles; lossless and
             // 24-bit modes are untouched. If encoder creation fails we stay
@@ -4665,14 +5278,17 @@ impl HostEngine {
                     while ring.available_samples() > needed_samples + SUBFRAME_STEREO_SAMPLES * 4 {
                         ring.pop_exact_or_dither(&mut discard, &mut dummy_rng);
                     }
-                    // Reset predictive FEC / Opus state across the dropped gap
+                    // Reset predictive FEC / LPC-RED / Opus state across the dropped gap
                     // and fade in the first kept subframe without advancing `seq`.
-                    fec_hist_len = 0;
-                    opus_red.clear();
+                    reset_capture_overflow_history(
+                        &mut fec_hist_len,
+                        &mut lpc_red_hist_len,
+                        &mut opus_red,
+                        &mut has_prev_subframe,
+                        &mut prev_f32_subframe,
+                    );
                     opus_encoder = None;
                     opus_last_active_at = None;
-                    has_prev_subframe = false;
-                    prev_f32_subframe.fill(0.0);
                     apply_overflow_fade_in = true;
                 } else if avail < needed_samples {
                     let now_ms = start_instant.elapsed().as_millis() as u64;
@@ -4697,9 +5313,10 @@ impl HostEngine {
                     // TX queue to overflow, so draining a callback burst at
                     // full speed only lowers latency.
                     let remaining_subframes = avail / SUBFRAME_STEREO_SAMPLES;
-                    let min_gap = Duration::from_micros(capture_min_gap_us(
+                    let min_gap = Duration::from_micros(capture_min_gap_us_for_mode(
                         subframes_per_pkt,
                         remaining_subframes,
+                        raw_gaming_lock && !bt_active,
                     ));
                     let since_tx = last_tx_instant.elapsed();
                     if since_tx < min_gap {
@@ -4829,6 +5446,7 @@ impl HostEngine {
                 opus_encoder = None;
                 opus_last_active_at = None;
                 fec_hist_len = 0;
+                lpc_red_hist_len = 0;
                 has_prev_subframe = false;
                 prev_f32_subframe.fill(0.0);
                 // DTX silence entry (and zero-client standby) invalidates the
@@ -4881,14 +5499,25 @@ impl HostEngine {
             // 0 ms ADPCM backup jumps phase against the 2.5 ms Opus lookahead;
             // Opus heals gaps with phase-aligned CELT PLC). Encoding and
             // sending it wasted 248 B/packet ~= 397 kbps at 200 pps.
-            let suppress_adpcm_fec = dynamic_codec_mode == CodecMode::OpusRld;
+            let suppress_adpcm_fec = dynamic_codec_mode != CodecMode::CompressedLowDelay;
+            let use_lpc_red_fec = should_use_lpc_red_fec(dynamic_codec_mode, cached_all_usb);
             if suppress_adpcm_fec {
                 fec_hist_len = 0;
             }
-            let prev_hist = fec_hist;
-            let prev_hist_len = if suppress_adpcm_fec { 0 } else { fec_hist_len };
+            if !use_lpc_red_fec {
+                lpc_red_hist_len = 0;
+            }
+            let prev_fec_head = fec_head;
+            let prev_hist_len = if suppress_adpcm_fec {
+                0
+            } else {
+                fec_hist_len
+            };
             let send_n1 = prev_hist_len >= 1;
             let send_n2 = prev_hist_len >= 2;
+            let prev_lpc_head = lpc_red_head;
+            let prev_lpc_len = if use_lpc_red_fec { lpc_red_hist_len } else { 0 };
+            let mut opus_entry_count = 0usize;
 
             // Encode only when at least one receiver is connected and the
             // packet is not being suppressed by Smart DTX. With zero targets
@@ -4899,14 +5528,19 @@ impl HostEngine {
             if has_targets && !is_dtx_active {
                 if dynamic_codec_mode == CodecMode::OpusRld {
                     let mut opus_ok = true;
-                    for sub_idx in 0..subframes_per_pkt {
-                        let entry_start = primary_cursor;
+                    if let Some(frame_size) = opus_frame_size_for_subframes(subframes_per_pkt) {
+                        for (sub_idx, sf) in f32_subframes.iter().enumerate().take(subframes_per_pkt)
+                        {
+                            let dst_start = sub_idx * SUBFRAME_STEREO_SAMPLES;
+                            opus_frame_f32[dst_start..dst_start + SUBFRAME_STEREO_SAMPLES]
+                                .copy_from_slice(sf);
+                        }
                         let opus_len = opus_encoder.as_mut().and_then(|encoder| {
-                            encoder.encode_subframe_f32_for_bundle(
-                                &f32_subframes[sub_idx],
+                            encoder.encode_frame_f32(
+                                &opus_frame_f32[..frame_size.stereo_samples()],
+                                frame_size,
                                 tx_bitrate_kbps,
-                                subframes_per_pkt as u8,
-                                &mut enc_primary,
+                                &mut enc_opus,
                             )
                         });
                         match opus_len {
@@ -4916,28 +5550,64 @@ impl HostEngine {
                                 primary_bundle[primary_cursor + 1] = len_be[1];
                                 primary_cursor += 2;
                                 primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc_primary[..len]);
+                                    .copy_from_slice(&enc_opus[..len]);
                                 primary_cursor += len;
-                                subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                subframe_ranges[0] = (0, primary_cursor);
+                                opus_entry_count = 1;
                             }
                             None => {
-                                // One failed subframe invalidates the whole
-                                // packet: earlier subframes are Opus-tagged.
-                                // Drop the encoder, rewind the cursor and let
-                                // the loop below rebuild EVERY subframe as VBR.
                                 opus_encoder = None;
-                                // One transient encode error no longer latches
-                                // Opus off forever; retry once per backoff.
                                 opus_retry.note_failure(tick_now);
                                 dynamic_codec_mode = CodecMode::CompressedLowDelay;
                                 primary_cursor = 0;
                                 opus_ok = false;
-                                break;
                             }
+                        }
+                    } else {
+                        for sub_idx in 0..subframes_per_pkt {
+                            let entry_start = primary_cursor;
+                            let opus_len = opus_encoder.as_mut().and_then(|encoder| {
+                                encoder.encode_subframe_f32_for_bundle(
+                                    &f32_subframes[sub_idx],
+                                    tx_bitrate_kbps,
+                                    subframes_per_pkt as u8,
+                                    &mut enc_primary,
+                                )
+                            });
+                            match opus_len {
+                                Some(len) => {
+                                    let len_be = (len as u16).to_be_bytes();
+                                    primary_bundle[primary_cursor] = len_be[0];
+                                    primary_bundle[primary_cursor + 1] = len_be[1];
+                                    primary_cursor += 2;
+                                    primary_bundle[primary_cursor..primary_cursor + len]
+                                        .copy_from_slice(&enc_primary[..len]);
+                                    primary_cursor += len;
+                                    subframe_ranges[sub_idx] = (entry_start, primary_cursor);
+                                }
+                                None => {
+                                    // One failed subframe invalidates the whole
+                                    // packet: earlier subframes are Opus-tagged.
+                                    // Drop the encoder, rewind the cursor and let
+                                    // the loop below rebuild EVERY subframe as VBR.
+                                    opus_encoder = None;
+                                    // One transient encode error no longer latches
+                                    // Opus off forever; retry once per backoff.
+                                    opus_retry.note_failure(tick_now);
+                                    dynamic_codec_mode = CodecMode::CompressedLowDelay;
+                                    primary_cursor = 0;
+                                    opus_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if opus_ok {
+                            opus_entry_count = subframes_per_pkt;
                         }
                     }
                     if opus_ok {
                         fec_hist_len = 0;
+                        lpc_red_hist_len = 0;
                         opus_last_active_at = Some(tick_now);
                     }
                 }
@@ -4949,13 +5619,15 @@ impl HostEngine {
                     for sub_idx in 0..subframes_per_pkt {
                         if use_pcm24 {
                             // 24-bit Master encodes from `f32_subframes`; fast-round
-                            // only for the optional ADPCM FEC backup without touching
-                            // `noise_shaper` state.
-                            for (dst, &s) in i16_subframes[sub_idx]
-                                .iter_mut()
-                                .zip(f32_subframes[sub_idx].iter())
-                            {
-                                *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            // only when Wi-Fi side-FEC backup is active (skipped on pure USB)
+                            // without touching `noise_shaper` state.
+                            if use_lpc_red_fec {
+                                for (dst, &s) in i16_subframes[sub_idx]
+                                    .iter_mut()
+                                    .zip(f32_subframes[sub_idx].iter())
+                                {
+                                    *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                }
                             }
                         } else {
                             noise_shaper.quantize_stereo_subframe(
@@ -4963,13 +5635,11 @@ impl HostEngine {
                                 &mut i16_subframes[sub_idx],
                             );
                         }
-                        fec_hist.copy_within(0..3, 1);
-                        encode_fec_subframe(&i16_subframes[sub_idx], &mut fec_hist[0]);
-                        fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
-                        packet_fec[sub_idx] = fec_hist[0];
 
                         let entry_start = primary_cursor;
                         if dynamic_codec_mode == CodecMode::CompressedLowDelay {
+                            encode_fec_subframe(&i16_subframes[sub_idx], &mut packet_fec[sub_idx]);
+
                             let enc_len = encode_vbr_subframe(
                                 &i16_subframes[sub_idx],
                                 tx_bitrate_kbps,
@@ -5010,6 +5680,16 @@ impl HostEngine {
                             primary_bundle[primary_cursor..primary_cursor + enc_len]
                                 .copy_from_slice(&enc_24[..enc_len]);
                             primary_cursor += enc_len;
+
+                            if use_lpc_red_fec {
+                                let red_len = encode_lossless_side_fec(
+                                    &i16_subframes[sub_idx],
+                                    None,
+                                    LPC_RED_SLOT_BUDGET_BYTES,
+                                    &mut packet_lpc_red[sub_idx],
+                                );
+                                packet_lpc_red_lens[sub_idx] = red_len;
+                            }
                         } else {
                             // Tier 0 of Smart Auto is lossless; keep Opus primed
                             // only during the 15 s cooldown after active Opus use.
@@ -5032,6 +5712,16 @@ impl HostEngine {
                             primary_bundle[primary_cursor..primary_cursor + enc_len]
                                 .copy_from_slice(&enc_primary[..enc_len]);
                             primary_cursor += enc_len;
+
+                            if use_lpc_red_fec {
+                                let red_len = encode_lossless_side_fec(
+                                    &i16_subframes[sub_idx],
+                                    Some(&enc_primary[..enc_len]),
+                                    LPC_RED_SLOT_BUDGET_BYTES,
+                                    &mut packet_lpc_red[sub_idx],
+                                );
+                                packet_lpc_red_lens[sub_idx] = red_len;
+                            }
                         }
                         subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                     }
@@ -5095,7 +5785,7 @@ impl HostEngine {
             }
 
             let tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
-            let active_key = active_key_cache;
+            let active_key = active_key_cache.as_ref();
 
             // `is_dtx_active` was evaluated right after subframe collection,
             // before any encoder allocation or encoding work.
@@ -5107,6 +5797,7 @@ impl HostEngine {
                 opus_encoder = None;
                 opus_last_active_at = None;
                 fec_hist_len = 0;
+                lpc_red_hist_len = 0;
                 let heartbeat_now = Instant::now();
                 // Force an immediate SilenceHeartbeat on DTX entry plus one
                 // confirmation heartbeat on the next tick so a single dropped
@@ -5131,9 +5822,10 @@ impl HostEngine {
                         host_volume: telemetry.host_volume.load(Ordering::Relaxed),
                         // Broadcast max group delay (in 2ms units) when Multi-Device Acoustic Sync is enabled,
                         // or 0 when Independent Lowest-Latency Mode is selected!
-                        stream_id: if telemetry.enable_group_sync.load(Ordering::Relaxed)
-                            && (cached_targets.len() >= 2
-                                || telemetry.manual_group_sync_trim_ms.load(Ordering::Relaxed) > 0)
+                        stream_id: if should_broadcast_group_sync(
+                            telemetry.enable_group_sync.load(Ordering::Relaxed),
+                            cached_targets.len(),
+                        )
                         {
                             let total_sync_ms = telemetry
                                 .max_client_downstream_delay_ms
@@ -5154,7 +5846,7 @@ impl HostEngine {
                         &[],
                         &[],
                         &[],
-                        active_key.as_ref(),
+                        active_key,
                         &cached_targets,
                         &telemetry,
                         any_peer_has_send_errors,
@@ -5192,9 +5884,10 @@ impl HostEngine {
                     host_volume: telemetry.host_volume.load(Ordering::Relaxed),
                     // Broadcast max group delay (in 2ms units) when Multi-Device Acoustic Sync is enabled,
                     // or 0 when Independent Lowest-Latency Mode is selected!
-                    stream_id: if telemetry.enable_group_sync.load(Ordering::Relaxed)
-                        && (cached_targets.len() >= 2
-                            || telemetry.manual_group_sync_trim_ms.load(Ordering::Relaxed) > 0)
+                    stream_id: if should_broadcast_group_sync(
+                        telemetry.enable_group_sync.load(Ordering::Relaxed),
+                        cached_targets.len(),
+                    )
                     {
                         let total_sync_ms = telemetry
                             .max_client_downstream_delay_ms
@@ -5215,7 +5908,7 @@ impl HostEngine {
                 // fast Lossless->Opus collapse suppressed opportunistic pair_fec.
                 // Disable 4-frame pair_fec for 24-bit PCM so bundles stay under
                 // 1380 B whenever possible.
-                let pair_fec = dynamic_codec_mode != CodecMode::OpusRld
+                let pair_fec = dynamic_codec_mode == CodecMode::CompressedLowDelay
                     && !use_pcm24
                     && !probe_gate.should_suppress_pair_fec()
                     && (subframes_per_pkt == 4
@@ -5225,32 +5918,67 @@ impl HostEngine {
                                 active_key.is_some(),
                                 ADPCM_FEC_BYTES * 4,
                             )));
-                // Non-Opus modes keep the existing ADPCM FEC packing exactly
-                // as before. OpusRld on Wi-Fi substitutes the exact prior Opus
-                // packets ([P-1] in fec_n1, [P-2] in fec_n2); OpusRld on a pure
-                // USB session leaves both slots empty.
+                // OpusRld on Wi-Fi attaches exact prior Opus packets (`TAG_OPUS_RED`
+                // with u16 lengths); StudioLosslessLpc attaches stateless Hybrid
+                // Exact-LPC / 9-bit LPC-RED (`TAG_LPC_RED`); VBR fallback retains
+                // ADPCM FEC; OpusRld on pure USB leaves both slots empty.
                 let (full_n1, full_n2): (&[u8], &[u8]) = if opus_red_active {
-                    let (red_d1, red_d2) =
-                        opus_red_strides_for_loss(loss_governor.value, subframes_per_pkt);
+                    let (red_d1, red_d2) = opus_red_strides_for_link_with_bt(
+                        loss_governor.value,
+                        subframes_per_pkt,
+                        telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed),
+                        telemetry
+                            .max_client_owd_gradient_ms_x10
+                            .load(Ordering::Relaxed),
+                        bt_active,
+                    );
                     opus_red.fec_slices_with_strides(red_d1, red_d2)
+                } else if use_lpc_red_fec {
+                    let lpc_i0 = prev_lpc_head & 3;
+                    let lpc_i1 = (prev_lpc_head + 1) & 3;
+                    let n1 = if prev_lpc_len >= 1 {
+                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
+                    } else {
+                        &[]
+                    };
+                    let n2 = if prev_lpc_len >= 2 {
+                        &lpc_red_hist[lpc_i1][..lpc_red_hist_lens[lpc_i1]]
+                    } else {
+                        &[]
+                    };
+                    (n1, n2)
                 } else if suppress_adpcm_fec {
                     (&[], &[])
                 } else {
-                    let (n1_len, n2_len) = pack_fec_history(
+                    let (n1_len, n2_len) = pack_fec_history_ring(
                         pair_fec,
-                        &prev_hist,
+                        &fec_hist,
+                        prev_fec_head,
                         prev_hist_len,
                         &mut fec_pair_1,
                         &mut fec_pair_2,
                     );
                     (&fec_pair_1[..n1_len], &fec_pair_2[..n2_len])
                 };
-                match plan_datagram_with_fec(
+                let mut plan = plan_datagram_with_fec(
                     primary_cursor,
                     active_key.is_some(),
                     full_n1.len(),
                     full_n2.len(),
-                ) {
+                );
+                // A single native 5 ms / 10 ms Opus frame cannot be split across
+                // subframes; if primary + RED ever exceeded MTU, drop RED while
+                // strictly enforcing `<= MAX_SAFE_UDP_PAYLOAD`.
+                if dynamic_codec_mode == CodecMode::OpusRld
+                    && opus_entry_count == 1
+                    && plan == DatagramPlan::SplitPerSubframe
+                {
+                    plan = DatagramPlan::Single {
+                        n1: false,
+                        n2: false,
+                    };
+                }
+                match plan {
                     DatagramPlan::Single { n1, n2 } => {
                         let f1_slice = if n1 { full_n1 } else { &[] };
                         let f2_slice = if n2 { full_n2 } else { &[] };
@@ -5261,7 +5989,7 @@ impl HostEngine {
                             &primary_bundle[..primary_cursor],
                             f1_slice,
                             f2_slice,
-                            active_key.as_ref(),
+                            active_key,
                             &cached_targets,
                             &telemetry,
                             any_peer_has_send_errors,
@@ -5280,10 +6008,10 @@ impl HostEngine {
                         );
                     }
                     DatagramPlan::SplitPerSubframe => {
-                        // Two incompressible 24-bit subframes can exceed the
-                        // MTU even with both FEC frames removed. Keep the
-                        // audio by sending one subframe per datagram, with the
-                        // FEC history re-based to each new packet sequence.
+                        // Two incompressible 24-bit or 16-bit subframes can exceed
+                        // the MTU with FEC attached. Keep the audio by sending one
+                        // subframe per datagram, with the FEC history re-based to
+                        // each new packet sequence and bounded to <= 1380 B.
                         for (split_idx, &(start, end)) in
                             subframe_ranges.iter().take(subframes_per_pkt).enumerate()
                         {
@@ -5295,30 +6023,65 @@ impl HostEngine {
                             // 3550 jitter; stamp the actual send wall clock.
                             split_hdr.tx_timestamp_us = start_instant.elapsed().as_micros() as u32;
 
-                            let fec = split_packet_fec(
-                                split_idx,
-                                send_n1,
-                                send_n2,
-                                &prev_hist[0],
-                                &prev_hist[1],
-                                &packet_fec,
-                            );
-                            let (n1, n2) = match plan_datagram(
+                            let (cand_n1, cand_n2): (&[u8], &[u8]) = if use_lpc_red_fec {
+                                let lpc_i0 = prev_lpc_head & 3;
+                                let lpc_i1 = (prev_lpc_head + 1) & 3;
+                                let n1 = if split_idx == 0 {
+                                    if prev_lpc_len >= 1 {
+                                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
+                                    } else {
+                                        &[]
+                                    }
+                                } else {
+                                    &packet_lpc_red[split_idx - 1]
+                                        [..packet_lpc_red_lens[split_idx - 1]]
+                                };
+                                let n2 = if split_idx == 0 {
+                                    if prev_lpc_len >= 2 {
+                                        &lpc_red_hist[lpc_i1][..lpc_red_hist_lens[lpc_i1]]
+                                    } else {
+                                        &[]
+                                    }
+                                } else if split_idx == 1 {
+                                    if prev_lpc_len >= 1 {
+                                        &lpc_red_hist[lpc_i0][..lpc_red_hist_lens[lpc_i0]]
+                                    } else {
+                                        &[]
+                                    }
+                                } else {
+                                    &packet_lpc_red[split_idx - 2]
+                                        [..packet_lpc_red_lens[split_idx - 2]]
+                                };
+                                (n1, n2)
+                            } else if suppress_adpcm_fec {
+                                (&[], &[])
+                            } else {
+                                let fec_i0 = prev_fec_head & 3;
+                                let fec_i1 = (prev_fec_head + 1) & 3;
+                                let fec = split_packet_fec(
+                                    split_idx,
+                                    send_n1,
+                                    send_n2,
+                                    &fec_hist[fec_i0],
+                                    &fec_hist[fec_i1],
+                                    &packet_fec,
+                                );
+                                (
+                                    if fec.want_n1 { fec.n1 } else { &[] },
+                                    if fec.want_n2 { fec.n2 } else { &[] },
+                                )
+                            };
+                            let (n1, n2) = match plan_datagram_with_fec(
                                 end - start,
                                 active_key.is_some(),
-                                fec.want_n1,
-                                fec.want_n2,
+                                cand_n1.len(),
+                                cand_n2.len(),
                             ) {
                                 DatagramPlan::Single { n1, n2 } => (n1, n2),
-                                DatagramPlan::SplitPerSubframe => {
-                                    // A single 24-bit subframe is at most
-                                    // 722 bytes and always fits.
-                                    debug_assert!(false, "single subframe exceeds safe MTU");
-                                    (false, false)
-                                }
+                                DatagramPlan::SplitPerSubframe => (false, false),
                             };
-                            let f1_slice = if n1 { fec.n1 } else { &[] };
-                            let f2_slice = if n2 { fec.n2 } else { &[] };
+                            let f1_slice = if n1 { cand_n1 } else { &[] };
+                            let f2_slice = if n2 { cand_n2 } else { &[] };
                             sent_any |= pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -5326,7 +6089,7 @@ impl HostEngine {
                                 &primary_bundle[start..end],
                                 f1_slice,
                                 f2_slice,
-                                active_key.as_ref(),
+                                active_key,
                                 &cached_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
@@ -5349,6 +6112,25 @@ impl HostEngine {
                         }
                     }
                 }
+                // Advance the 4-slot circular FEC rings after sending so all
+                // `prev_fec_head` / `prev_lpc_head` lookbacks (up to N-4) remain
+                // untouched during both `Single` and `SplitPerSubframe` packing.
+                if dynamic_codec_mode == CodecMode::CompressedLowDelay {
+                    for fec_frame in packet_fec.iter().take(subframes_per_pkt) {
+                        fec_head = fec_head.wrapping_sub(1) & 3;
+                        fec_hist[fec_head] = *fec_frame;
+                        fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
+                    }
+                } else if use_lpc_red_fec {
+                    for sub_idx in 0..subframes_per_pkt {
+                        lpc_red_head = lpc_red_head.wrapping_sub(1) & 3;
+                        let red_len = packet_lpc_red_lens[sub_idx];
+                        lpc_red_hist[lpc_red_head][..red_len]
+                            .copy_from_slice(&packet_lpc_red[sub_idx][..red_len]);
+                        lpc_red_hist_lens[lpc_red_head] = red_len;
+                        lpc_red_hist_len = (lpc_red_hist_len + 1).min(lpc_red_hist.len());
+                    }
+                }
             } else {
                 was_dtx_active = false;
                 dtx_entry_confirm_pending = false;
@@ -5363,9 +6145,9 @@ impl HostEngine {
                 // The Opus payloads live in `primary_bundle`, each preceded by
                 // a 2-byte big-endian length. Rebuild exact slices from the
                 // recorded ranges (no allocation on the RT TX path).
-                let n = subframes_per_pkt.min(4);
+                let n = opus_entry_count.min(4);
                 let mut cur_opus_slices: [&[u8]; 4] = [&[]; 4];
-                let mut ranges_ok = true;
+                let mut ranges_ok = n > 0;
                 for sub_idx in 0..n {
                     let (start, end) = subframe_ranges[sub_idx];
                     if start + 2 <= end && end <= primary_cursor {
@@ -5484,14 +6266,15 @@ pub mod sim_internals {
     use std::time::{Duration, Instant};
 
     pub use audioshare_protocol::lpc_lossless::{
-        encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
-        encode_vbr_subframe, QualityProfile, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES,
-        MAX_LOSSLESS_SUBFRAME_BYTES,
+        decode_lpc_red_to_f32, encode_fec_subframe, encode_lossless_pcm24_subframe,
+        encode_lossless_subframe, encode_lpc_red_subframe, encode_vbr_subframe, QualityProfile,
+        ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
+        TAG_LPC_RED,
     };
     pub use audioshare_protocol::opus_codec::{
-        pack_opus_red_blob, unpack_opus_red_blob, OpusRedHistory, OpusStreamEncoder,
-        OpusStreamEncoder as OpusRldEncoder, MAX_OPUS_PACKET_BYTES, MAX_OPUS_RED_BYTES,
-        MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
+        pack_opus_red_blob, unpack_opus_red_blob, OpusFrameSize, OpusRedHistory, OpusStreamEncoder,
+        OpusStreamEncoder as OpusRldEncoder, MAX_OPUS_NATIVE_FRAME_BYTES, MAX_OPUS_PACKET_BYTES,
+        MAX_OPUS_RED_BYTES, MAX_OPUS_SUBFRAME_BYTES, TAG_OPUS_RED, TAG_OPUS_RLD,
     };
     pub use audioshare_protocol::sync_and_eq::NoiseShapedQuantizer;
     pub use audioshare_protocol::wire::CodecMode;
@@ -5708,6 +6491,21 @@ pub mod sim_internals {
             self.0.observe(raw_loss_permille, governed_loss_permille, now)
         }
 
+        pub fn observe_with_jitter(
+            &mut self,
+            raw_loss_permille: u16,
+            governed_loss_permille: u16,
+            jitter_p95_us: u16,
+            now: Instant,
+        ) -> bool {
+            self.0.observe_with_jitter(
+                raw_loss_permille,
+                governed_loss_permille,
+                jitter_p95_us,
+                now,
+            )
+        }
+
         pub fn sync_governor(&mut self, governed_loss_permille: u16) {
             self.0.sync_governor(governed_loss_permille);
         }
@@ -5715,6 +6513,34 @@ pub mod sim_internals {
         #[inline]
         pub fn allows_four_subframes(&self) -> bool {
             self.0.allows_four_subframes()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct BtCoex10msGate(super::BtCoex10msGate);
+
+    impl BtCoex10msGate {
+        pub fn new() -> Self {
+            Self(super::BtCoex10msGate::new())
+        }
+
+        pub fn reset(&mut self) {
+            self.0.reset();
+        }
+
+        pub fn update(&mut self, bt_active: bool, worst_loss_permille: u16, now: Instant) -> bool {
+            self.0.update(bt_active, worst_loss_permille, now)
+        }
+
+        pub fn update_with_dtx(
+            &mut self,
+            bt_active: bool,
+            worst_loss_permille: u16,
+            dtx_active: bool,
+            now: Instant,
+        ) -> bool {
+            self.0
+                .update_with_dtx(bt_active, worst_loss_permille, dtx_active, now)
         }
     }
 
@@ -5768,6 +6594,25 @@ pub mod sim_internals {
         subframes_per_pkt: usize,
     ) -> (usize, usize) {
         super::opus_red_strides_for_loss(worst_loss_permille, subframes_per_pkt)
+    }
+
+    pub const BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE: u16 =
+        super::BT_COEX_10MS_LOSS_THRESHOLD_PERMILLE;
+
+    pub fn opus_red_strides_for_link_with_bt(
+        worst_loss_permille: u16,
+        subframes_per_pkt: usize,
+        jitter_p95_us: u16,
+        owd_gradient_ms_x10: i16,
+        bt_active: bool,
+    ) -> (usize, usize) {
+        super::opus_red_strides_for_link_with_bt(
+            worst_loss_permille,
+            subframes_per_pkt,
+            jitter_p95_us,
+            owd_gradient_ms_x10,
+            bt_active,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6000,6 +6845,17 @@ mod tests {
     }
 
     #[test]
+    fn test_host_diagnostics_summary_includes_bt_10ms_gate() {
+        let t = HostTelemetry::new();
+        let baseline = t.diagnostics_summary();
+        assert!(baseline.contains("bt_10ms_gate=false"), "{baseline}");
+
+        t.bt_10ms_gate_active.store(true, Ordering::Relaxed);
+        let active = t.diagnostics_summary();
+        assert!(active.contains("bt_10ms_gate=true"), "{active}");
+    }
+
+    #[test]
     fn test_i16_to_f32_conversion_and_downmix() {
         let raw_i16: [i16; 4] = [32767, -32768, 0, 16384];
         let mut f32_tmp = [0.0f32; 4];
@@ -6040,6 +6896,10 @@ mod tests {
                 is_usb: true,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 17,
                 client_volume: 100,
@@ -6056,6 +6916,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 145,
                 hardware_delay_ms: 30,
                 client_volume: 100,
@@ -6072,6 +6936,10 @@ mod tests {
                 is_usb: false,
                 muted: true,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 200,
                 hardware_delay_ms: 200,
                 client_volume: 100,
@@ -6283,12 +7151,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
             sock.send_to(&buf, dest).expect("send feedback");
@@ -6671,6 +7544,63 @@ mod tests {
     }
 
     #[test]
+    fn test_pack_fec_history_ring_matches_linear_shift_all_heads() {
+        let mut linear = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut linear_len = 0usize;
+        let mut ring = [[0u8; ADPCM_FEC_BYTES]; 4];
+        let mut ring_head = 0usize;
+        let mut ring_len = 0usize;
+
+        for step in 1u8..=12 {
+            let mut slot = [0u8; ADPCM_FEC_BYTES];
+            for (i, b) in slot.iter_mut().enumerate() {
+                *b = step.wrapping_mul(17).wrapping_add(i as u8);
+            }
+            linear.copy_within(0..3, 1);
+            linear[0] = slot;
+            linear_len = (linear_len + 1).min(4);
+
+            ring_head = ring_head.wrapping_sub(1) & 3;
+            ring[ring_head] = slot;
+            ring_len = (ring_len + 1).min(4);
+
+            assert_eq!(ring_len, linear_len);
+            assert_eq!(ring[ring_head], linear[0]);
+            if ring_len >= 2 {
+                assert_eq!(ring[(ring_head + 1) & 3], linear[1]);
+            }
+
+            for pair_fec in [false, true] {
+                let mut lp1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut lp2 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut rp1 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut rp2 = [0u8; ADPCM_FEC_BYTES * 2];
+                let l_lens = pack_fec_history(pair_fec, &linear, linear_len, &mut lp1, &mut lp2);
+                let r_lens = pack_fec_history_ring(
+                    pair_fec,
+                    &ring,
+                    ring_head,
+                    ring_len,
+                    &mut rp1,
+                    &mut rp2,
+                );
+                assert_eq!(r_lens, l_lens);
+                assert_eq!(&rp1[..r_lens.0], &lp1[..l_lens.0]);
+                assert_eq!(&rp2[..r_lens.1], &lp2[..l_lens.1]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lpc_red_fec_disabled_on_pure_usb() {
+        assert!(should_use_lpc_red_fec(CodecMode::StudioLosslessLpc, false));
+        assert!(!should_use_lpc_red_fec(CodecMode::StudioLosslessLpc, true));
+        assert!(!should_use_lpc_red_fec(CodecMode::CompressedLowDelay, false));
+        assert!(!should_use_lpc_red_fec(CodecMode::OpusRld, false));
+        assert_eq!(MAX_CTRL_PACKETS_PER_TICK, 64);
+    }
+
+    #[test]
     fn test_stability_bitrate_stepdown_at_critical_loss() {
         // The 2.4 GHz profile caps at 160 kbps without raising a user's
         // explicit 96 kbps choice.
@@ -6764,6 +7694,10 @@ mod tests {
                 is_usb: false,
                 muted,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -6976,6 +7910,54 @@ mod tests {
     }
 
     #[test]
+    fn test_capture_wakeup_zero_lost_wakeups_under_rapid_contention() {
+        use std::sync::Barrier;
+
+        let wakeup = Arc::new(CaptureWakeup::new());
+        let iters = 4000usize;
+        let max_wait = Duration::from_millis(25);
+        let stall_threshold = Duration::from_millis(18);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let prod_wakeup = Arc::clone(&wakeup);
+        let prod_barrier = Arc::clone(&barrier);
+        let producer = std::thread::spawn(move || {
+            for i in 0..iters {
+                prod_barrier.wait();
+                // Spin a tiny, varying number of iterations so notify() collides
+                // directly with wait_bounded()'s check-then-park window.
+                let spins = (i * 17) % 128;
+                for _ in 0..spins {
+                    std::hint::spin_loop();
+                }
+                prod_wakeup.notify();
+            }
+        });
+
+        let mut stalls = 0usize;
+        let mut worst = Duration::ZERO;
+        for _ in 0..iters {
+            let seen = wakeup.current_seq();
+            barrier.wait();
+            let t0 = Instant::now();
+            wakeup.wait_bounded(seen, max_wait);
+            let dt = t0.elapsed();
+            if dt > worst {
+                worst = dt;
+            }
+            if dt >= stall_threshold {
+                stalls += 1;
+            }
+        }
+
+        producer.join().expect("producer thread panicked");
+        assert_eq!(
+            stalls, 0,
+            "lost wakeup detected: {stalls}/{iters} cycles stalled >= {stall_threshold:?} (worst={worst:?})"
+        );
+    }
+
+    #[test]
     fn test_refresh_gaming_lock_telemetry_tracks_all_clients_usb() {
         fn client(addr: SocketAddr, is_usb: bool, muted: bool) -> ConnectedClient {
             ConnectedClient {
@@ -6984,6 +7966,10 @@ mod tests {
                 is_usb,
                 muted,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -7030,6 +8016,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -7078,9 +8068,9 @@ mod tests {
 
         // A high-loss burst re-arms the window and walks Tier 2 -> Tier 1 ->
         // Tier 0 in 500 ms steps instead of a single 3.9x bitrate jump. Start
-        // it past the 20 s flapping window (12 s + 20 s = 32 s) so this asserts
+        // it past the 75 s flapping window (12 s + 75 s = 87 s) so this asserts
         // paced release only (a quick re-exceedance would escalate the hold).
-        let t = base + Duration::from_secs(40);
+        let t = base + Duration::from_secs(90);
         assert_eq!(governor.update(130, t), 130);
         assert_eq!(governor.update(0, t + Duration::from_millis(11_900)), 130);
         assert_eq!(governor.update(0, t + Duration::from_millis(12_000)), 105);
@@ -7153,6 +8143,21 @@ mod tests {
         // A long, uninterrupted 90 s sub-threshold stretch clears the back-off.
         assert_eq!(governor.update(0, released_at + Duration::from_secs(90)), 0);
         assert_eq!(governor.hold_secs, 12);
+
+        // Periodic ~45-60 s Android Wi-Fi background scans (within 75 s of
+        // release) must still escalate hold_secs 12 -> 36 -> 90 s instead of
+        // ping-ponging Lossless <-> Opus at the base 12 s hold forever.
+        let p0 = released_at + Duration::from_secs(100);
+        assert_eq!(governor.update(180, p0), 180);
+        assert_eq!(governor.hold_secs, 12);
+        let p_rel = p0 + Duration::from_secs(16);
+        for step in 0..8 {
+            governor.update(0, p0 + Duration::from_secs(12) + Duration::from_millis(step * 500));
+        }
+        assert!(governor.value <= SMART_AUTO_COMPRESS_THRESHOLD_PERMILLE);
+        assert!(governor.last_release_at.is_some());
+        assert_eq!(governor.update(180, p_rel + Duration::from_secs(55)), 180);
+        assert_eq!(governor.hold_secs, 36);
     }
 
     #[test]
@@ -7714,12 +8719,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
             sock.send_to(&buf, dest).expect("send feedback");
@@ -8039,6 +9049,7 @@ mod tests {
             hardware_delay_ms: 0,
             feedback_seq: 1,
             auth_tag: [0u8; AEAD_TAG_LEN],
+            ..Default::default()
         }
         .encode_signed(None, &mut fb_buf);
 
@@ -8086,10 +9097,14 @@ mod tests {
         assert!(!gate.observe(0, 40, t + Duration::from_millis(1_500)));
         assert!(!gate.allows_four_subframes());
 
-        // Severe loss (>= 250‰) arms immediately on the first report without
-        // waiting for a second 500 ms window.
+        // A single 145 ms Android Wi-Fi scan stall (~290‰) must NOT bypass
+        // the 2-window gate; only catastrophic loss (>= 450‰) arms on window 1.
+        let mut single_scan = HighLossWindowGate::new();
+        assert!(!single_scan.observe(290, 290, t));
+        assert!(!single_scan.allows_four_subframes());
+
         let mut severe = HighLossWindowGate::new();
-        assert!(severe.observe(250, 250, t));
+        assert!(severe.observe(450, 450, t));
         assert!(severe.allows_four_subframes());
 
         // Two moderate high windows separated by a clean window never arm the gate.
@@ -8116,6 +9131,83 @@ mod tests {
         assert!(synced.allows_four_subframes());
         synced.sync_governor(40);
         assert!(!synced.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_high_loss_window_gate_fast_clean_release_after_dwell() {
+        let t = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Severe roam/storm (830‰) arms 4-sf immediately.
+        assert!(gate.observe(830, 830, t));
+        assert!(gate.allows_four_subframes());
+
+        // Oscillating loss (clean windows interrupted by 20‰) resets the dwell counter.
+        assert!(gate.observe(0, 830, t + Duration::from_millis(500)));
+        assert!(gate.observe(10, 830, t + Duration::from_millis(1_000)));
+        assert!(gate.observe(20, 830, t + Duration::from_millis(1_500)));
+        assert!(gate.allows_four_subframes());
+
+        // First 11 consecutive clean windows (<= 15‰, 5.5 s) still hold 4-sf.
+        for i in 1..=11u64 {
+            let raw = if i % 3 == 0 { 15 } else { 0 };
+            assert!(
+                gate.observe(raw, 830, t + Duration::from_millis(1_500 + i * 500)),
+                "must stay armed on clean window {i}"
+            );
+            assert!(gate.allows_four_subframes());
+        }
+
+        // 12th consecutive clean window (6.0 s) releases 4-sf -> 2-sf cleanly
+        // even while LossGovernor still holds governed_loss at 830‰.
+        assert!(!gate.observe(0, 830, t + Duration::from_millis(1_500 + 12 * 500)));
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_high_loss_window_gate_multi_spike_inter_gap_does_not_flap() {
+        let t = Instant::now();
+        let mut gate = HighLossWindowGate::new();
+
+        // Spike #1 arms 4-sf on the 2nd consecutive high-loss window.
+        assert!(!gate.observe(280, 280, t));
+        assert!(gate.observe(280, 280, t + Duration::from_millis(500)));
+        assert!(gate.allows_four_subframes());
+
+        // 4.0 s inter-spike clean gap (8 consecutive 0‰ windows) must NOT flap 4-sf -> 2-sf.
+        for i in 1..=8u64 {
+            assert!(
+                gate.observe(0, 280, t + Duration::from_millis(500 + i * 500)),
+                "must not flap during 4 s inter-spike gap (window {i})"
+            );
+            assert!(gate.allows_four_subframes());
+        }
+
+        // Spike #2 hits and resets the clean-release dwell counter.
+        let spike2_t = t + Duration::from_millis(5_000);
+        assert!(gate.observe(190, 280, spike2_t));
+        assert!(gate.allows_four_subframes());
+
+        // Post-Spike #2 sustained clean recovery (12 windows = 6.0 s) releases 4-sf -> 2-sf.
+        for i in 1..=11u64 {
+            assert!(gate.observe(0, 280, spike2_t + Duration::from_millis(i * 500)));
+        }
+        assert!(!gate.observe(0, 280, spike2_t + Duration::from_millis(12 * 500)));
+        assert!(!gate.allows_four_subframes());
+    }
+
+    #[test]
+    fn test_capture_min_gap_us_gaming_catches_up_above_4_subframes() {
+        // Non-Gaming keeps 8-subframe catchup threshold unchanged.
+        assert_eq!(capture_min_gap_us_for_mode(2, 4, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 5, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 8, false), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 9, false), 2_200);
+
+        // Gaming catches up once backlog exceeds 4 subframes (10 ms).
+        assert_eq!(capture_min_gap_us_for_mode(2, 4, true), 4_250);
+        assert_eq!(capture_min_gap_us_for_mode(2, 5, true), 2_200);
+        assert_eq!(capture_min_gap_us_for_mode(1, 5, true), 1_100);
     }
 
     #[test]
@@ -8186,12 +9278,17 @@ mod tests {
             let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
             ClientFeedbackPacket {
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 client_volume: 100,
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
                 auth_tag: [0u8; AEAD_TAG_LEN],
+                ..Default::default()
             }
             .encode_signed(None, &mut buf);
             sock.send_to(&buf, dest).unwrap();
@@ -8301,6 +9398,10 @@ mod tests {
                 is_usb,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -8736,6 +9837,10 @@ mod tests {
                 is_usb: false,
                 muted: false,
                 fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
                 bluetooth_delay_ms: 0,
                 hardware_delay_ms: 0,
                 client_volume: 100,
@@ -8792,4 +9897,1069 @@ mod tests {
             (CodecMode::StudioLosslessLpc, 2, 510)
         );
     }
+
+    #[test]
+    fn test_w1a_native_opus_5ms_10ms_and_u16_red_within_mtu() {
+        use audioshare_protocol::opus_codec::{
+            unpack_opus_red_blob, OpusStreamDecoder, OPUS_FRAME_10MS_STEREO_SAMPLES, TAG_OPUS_RED,
+        };
+        use audioshare_protocol::wire::ParsedPacket;
+
+        for (profile, expected_sf, expected_frames) in [
+            (QualityProfile::LowLatencyCompressed, 2u8, 240usize),
+            (QualityProfile::MaxStability24Ghz, 4u8, 480usize),
+        ] {
+            let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+            rx.set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("timeout");
+            let rx_addr = rx.local_addr().expect("rx addr");
+            let wifi_dummy = SocketAddr::from(([192, 0, 2, 1], 65530));
+            let config = HostConfig {
+                bind_port: 0,
+                use_test_tone: true,
+                subframes_per_packet: expected_sf,
+                enable_smart_dtx: false,
+            };
+            let mut engine =
+                HostEngine::start(config, vec![rx_addr, wifi_dummy]).expect("start host");
+            engine
+                .telemetry
+                .quality_profile
+                .store(profile as u8, Ordering::Relaxed);
+            engine.telemetry.prefer_opus.store(true, Ordering::Relaxed);
+
+            let mut decoder = OpusStreamDecoder::new().expect("decoder");
+            let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let mut pcm = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+            let mut saw_native = 0usize;
+            let mut saw_red = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(3);
+
+            while (saw_native < 4 || saw_red < 2) && Instant::now() < deadline {
+                let Ok(len) = rx.recv(&mut buf) else {
+                    continue;
+                };
+                assert!(len <= MAX_SAFE_UDP_PAYLOAD, "MTU exceeded: {len}");
+                let Ok(parsed) = ParsedPacket::parse_and_decrypt(&mut buf[..len], None) else {
+                    continue;
+                };
+                if parsed.header.mode != CodecMode::OpusRld
+                    || parsed.header.subframe_count != expected_sf
+                {
+                    continue;
+                }
+                let p = parsed.primary_payload;
+                assert!(p.len() >= 4, "primary too short");
+                let entry_len = u16::from_be_bytes([p[0], p[1]]) as usize;
+                assert_eq!(
+                    2 + entry_len,
+                    p.len(),
+                    "native {expected_sf}-sf Opus must emit 1 length-prefixed frame"
+                );
+                let decoded_frames = decoder
+                    .decode_frame(&p[2..2 + entry_len], &mut pcm)
+                    .expect("decode native Opus frame");
+                assert_eq!(decoded_frames, expected_frames);
+                saw_native += 1;
+
+                if !parsed.fec_n1_payload.is_empty() {
+                    assert_eq!(parsed.fec_n1_payload[0], TAG_OPUS_RED);
+                    let mut entries = 0usize;
+                    assert!(unpack_opus_red_blob(parsed.fec_n1_payload, |_, raw| {
+                        assert!(!raw.is_empty());
+                        entries += 1;
+                    }));
+                    assert_eq!(entries, 1);
+                    saw_red += 1;
+                }
+            }
+            engine.stop();
+            assert!(saw_native >= 4, "expected >=4 native sf={expected_sf} packets");
+            assert!(saw_red >= 2, "expected >=2 u16 RED blobs for sf={expected_sf}");
+        }
+    }
+
+    #[test]
+    fn test_w1a_lossless_side_fec_uses_stateless_lpc_red() {
+        use audioshare_protocol::lpc_lossless::{decode_lpc_red_to_f32, TAG_LPC_RED};
+        use audioshare_protocol::wire::ParsedPacket;
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let rx_addr = rx.local_addr().expect("rx addr");
+        // Include a non-USB Wi-Fi peer so LPC-RED side-FEC is enabled (pure USB disables it).
+        let wifi_dummy = SocketAddr::from(([192, 0, 2, 1], 65530));
+        let config = HostConfig {
+            bind_port: 0,
+            use_test_tone: true,
+            subframes_per_packet: 2,
+            enable_smart_dtx: false,
+        };
+        let mut engine =
+            HostEngine::start(config, vec![rx_addr, wifi_dummy]).expect("start host");
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut saw_lpc_red = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while saw_lpc_red < 3 && Instant::now() < deadline {
+            let Ok(len) = rx.recv(&mut buf) else {
+                continue;
+            };
+            assert!(len <= MAX_SAFE_UDP_PAYLOAD, "MTU exceeded: {len}");
+            let Ok(parsed) = ParsedPacket::parse_and_decrypt(&mut buf[..len], None) else {
+                continue;
+            };
+            if parsed.header.mode != CodecMode::StudioLosslessLpc {
+                continue;
+            }
+            if !parsed.fec_n1_payload.is_empty() {
+                assert_eq!(
+                    parsed.fec_n1_payload[0], TAG_LPC_RED,
+                    "lossless side-FEC must emit TAG_LPC_RED"
+                );
+                assert!(
+                    decode_lpc_red_to_f32(parsed.fec_n1_payload, &mut out_f32),
+                    "LPC-RED fec_n1 must decode cleanly"
+                );
+                saw_lpc_red += 1;
+            }
+        }
+        engine.stop();
+        assert!(saw_lpc_red >= 3, "expected >=3 lossless LPC-RED packets");
+    }
+
+    #[test]
+    fn test_w1a_asulctr3_rich_feedback_and_legacy_v2_mismatch_counter() {
+        use audioshare_protocol::wire::{
+            ClientFeedbackPacket, CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC_V2,
+            WIRE_MAGIC_V2,
+        };
+
+        // Pure helper checks: true_loss + late_drop drive effective loss without
+        // mid-ramp delay_pressure from jitter/OWD.
+        assert_eq!(effective_client_loss_permille(20, 0, 0), 20);
+        assert_eq!(effective_client_loss_permille(20, 40, 25), 65);
+        assert_eq!(opus_red_strides_for_link(10, 2, 40_000, 200), (1, 2));
+        assert_eq!(opus_red_strides_for_link(10, 4, 30_000, 0), (1, 3));
+        assert_eq!(opus_red_strides_for_link(10, 4, 0, 120), (1, 3));
+        // BT 2.4 GHz coex on 10 ms framing widens RED to (1, 3) even at low loss.
+        assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, true), (1, 3));
+        assert_eq!(opus_red_strides_for_link_with_bt(20, 4, 0, 0, false), (1, 2));
+        // Extreme bursty loss (>25%) widens 10 ms RED to (2, 6) while keeping 5 ms at (1, 2).
+        assert_eq!(opus_red_strides_for_loss(200, 4), (1, 3));
+        assert_eq!(opus_red_strides_for_loss(250, 4), (1, 4));
+        assert_eq!(opus_red_strides_for_loss(251, 4), (2, 6));
+        assert_eq!(opus_red_strides_for_loss(320, 2), (1, 2));
+        // SmartAuto on Wi-Fi + BT switches to 10 ms (sf=4) when loss >= 2.0%.
+        assert_eq!(
+            select_tx_profile(QualityProfile::SmartAuto, 2, 256, 20, false, true, true, false),
+            (CodecMode::CompressedLowDelay, 4, 224)
+        );
+
+        // Bind a free port for live HostEngine test.
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("probe");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let config = HostConfig {
+            bind_port: port,
+            use_test_tone: true,
+            subframes_per_packet: 2,
+            enable_smart_dtx: false,
+        };
+        let mut engine = HostEngine::start(config, vec![]).expect("start host");
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let client = UdpSocket::bind("127.0.0.1:0").expect("client");
+
+        // 1. Send legacy ASULCTR2 feedback (36 B) and legacy 0xA4 packet (16 B).
+        assert!(!engine.has_legacy_v2_mismatch());
+        let mut v2_fb = [0u8; 36];
+        v2_fb[0..8].copy_from_slice(CONTROL_FEEDBACK_MAGIC_V2);
+        client.send_to(&v2_fb, dest).expect("send v2 fb");
+
+        let mut v2_pkt = [0u8; 16];
+        v2_pkt[0] = WIRE_MAGIC_V2;
+        let crc = v2_pkt[..14].iter().fold(0xFFFFu16, |mut acc, &b| {
+            acc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                acc = if (acc & 0x8000) != 0 { (acc << 1) ^ 0x1021 } else { acc << 1 };
+            }
+            acc
+        });
+        v2_pkt[14..16].copy_from_slice(&crc.to_be_bytes());
+        client.send_to(&v2_pkt, dest).expect("send v2 pkt");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.legacy_v2_mismatch_count() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.has_legacy_v2_mismatch());
+        assert_eq!(engine.legacy_v2_mismatch_count(), 2);
+
+        // 2. Send ASULCTR3 rich feedback and verify telemetry gauges update.
+        let fb = ClientFeedbackPacket {
+            fec_rate_permille: 30,
+            true_loss_permille: 18,
+            late_drop_permille: 12,
+            jitter_p95_us: 14_500,
+            owd_gradient_ms_x10: 45,
+            feedback_seq: 1,
+            ..Default::default()
+        };
+        let mut fb_buf = [0u8; CONTROL_FEEDBACK_LEN];
+        fb.encode(&mut fb_buf);
+        client.send_to(&fb_buf, dest).expect("send v3 fb");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.telemetry.max_client_jitter_p95_us.load(Ordering::Relaxed) != 14_500
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_true_loss_permille
+                .load(Ordering::Relaxed),
+            18
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_late_drop_permille
+                .load(Ordering::Relaxed),
+            12
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_jitter_p95_us
+                .load(Ordering::Relaxed),
+            14_500
+        );
+        assert_eq!(
+            engine
+                .telemetry
+                .max_client_owd_gradient_ms_x10
+                .load(Ordering::Relaxed),
+            45
+        );
+
+        engine.clear_legacy_v2_mismatch();
+        assert!(!engine.has_legacy_v2_mismatch());
+        engine.stop();
+    }
+
+    #[test]
+    fn test_bt_coex_10ms_gate_hysteresis_prevents_flapping() {
+        let t0 = Instant::now();
+        let mut gate = BtCoex10msGate::new();
+
+        // Below 20 permille initially stays on 2 sf (5 ms).
+        assert!(!gate.update(true, 19, t0));
+
+        // Crossing >= 20 permille immediately arms 4 sf (10 ms).
+        assert!(gate.update(true, 21, t0 + Duration::from_millis(100)));
+
+        // Rapid 19 <-> 21 permille oscillation across 20 permille must NEVER flap back to 2 sf.
+        for i in 0..20u64 {
+            let t = t0 + Duration::from_millis(200 + i * 100);
+            let loss = if i % 2 == 0 { 19 } else { 21 };
+            assert!(
+                gate.update(true, loss, t),
+                "BT coex 10 ms gate flapped during 19<->21 permille bounce at step {i}"
+            );
+            let (_, mut sf, _) = select_tx_profile(
+                QualityProfile::SmartAuto,
+                2,
+                320,
+                loss,
+                false,
+                true,
+                true,
+                false,
+            );
+            if sf < 4 {
+                sf = 4;
+            }
+            assert_eq!(sf, 4);
+        }
+
+        // Last >= 20 permille hit was at i=19 -> t0 + 2100 ms; hold lasts 15 s until t0 + 17100 ms.
+        let last_hit = t0 + Duration::from_millis(2_100);
+        // Even if loss drops to 0 permille before the 15 s hold expires, gate stays armed.
+        assert!(gate.update(true, 0, last_hit + Duration::from_secs(14)));
+        // After hold expires, loss inside the [10, 20) Schmitt deadband still holds 4 sf.
+        assert!(gate.update(true, 10, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_millis(10)));
+        assert!(gate.update(true, 15, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_secs(1)));
+        // Once < 10 permille after hold expiry, gate releases cleanly back to 2 sf.
+        assert!(!gate.update(true, 9, last_hit + BT_COEX_10MS_MIN_HOLD + Duration::from_secs(2)));
+
+        // Re-arm and confirm BT disconnect disarms immediately without waiting for hold.
+        assert!(gate.update(true, 25, last_hit + Duration::from_secs(20)));
+        assert!(!gate.update(false, 25, last_hit + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn test_bug07_bt_coex_10ms_gate_freezes_hold_during_dtx_silence() {
+        let t0 = Instant::now();
+        let mut gate = BtCoex10msGate::new();
+
+        // Arm at t0 with a >=20‰ loss spike -> hold_until = t0 + 15s.
+        assert!(gate.update_with_dtx(true, 25, false, t0));
+        let original_hold = gate.hold_until;
+        assert!(original_hold.is_some());
+
+        // Enter DTX silence for 60 s while loss_governor stays frozen at 25‰.
+        // Gate must stay armed during DTX without extending hold_until.
+        for sec in 1..=60u64 {
+            let t = t0 + Duration::from_secs(sec);
+            assert!(gate.update_with_dtx(true, 25, true, t));
+            assert_eq!(
+                gate.hold_until, original_hold,
+                "DTX silence must freeze hold_until instead of extending it at t+{sec}s"
+            );
+        }
+
+        // Audio resumes at t0 + 61s on a clean link (0‰): original 15s hold
+        // already elapsed, so gate disarms immediately instead of staying
+        // pinned for another 15s.
+        assert!(!gate.update_with_dtx(true, 0, false, t0 + Duration::from_secs(61)));
+
+        // Short DTX (5s) must not spuriously expire an active 15s hold either.
+        let t1 = t0 + Duration::from_secs(70);
+        assert!(gate.update_with_dtx(true, 30, false, t1));
+        assert!(gate.update_with_dtx(true, 0, true, t1 + Duration::from_secs(5)));
+        assert!(gate.update_with_dtx(true, 0, false, t1 + Duration::from_secs(6)));
+
+        // Disconnecting BT during DTX still disarms immediately.
+        assert!(!gate.update_with_dtx(false, 30, true, t1 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn test_host_diagnostics_summary_has_single_space_before_true_loss() {
+        let t = HostTelemetry::new();
+        let summary = t.diagnostics_summary();
+        assert!(
+            summary.contains("rej_hs=0 true_loss=0pm"),
+            "expected single space before true_loss, got: {summary}"
+        );
+        assert!(
+            !summary.contains("  true_loss="),
+            "unexpected extra spaces before true_loss: {summary}"
+        );
+    }
+
+    #[test]
+    fn test_worst_active_client_loss_ignores_stale_crashed_peer() {
+        let now = Instant::now();
+        let make_client = |port: u16, age_secs: u64, loss_pm: u16, muted: bool| ConnectedClient {
+            addr: SocketAddr::from(([192, 168, 1, 10], port)),
+            last_seen: now.checked_sub(Duration::from_secs(age_secs)).unwrap(),
+            is_usb: false,
+            muted,
+            fec_rate_permille: loss_pm,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 0,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        };
+        let healthy = make_client(5001, 0, 0, false);
+        let stale_crashed = make_client(5002, 4, 250, false);
+        let muted_lossy = make_client(5003, 0, 180, true);
+        let clients = [healthy, stale_crashed, muted_lossy];
+        assert_eq!(
+            worst_active_client_loss_permille(clients.iter(), now),
+            0,
+            "stale (>=3s) or muted peer must not poison LossGovernor"
+        );
+        let fresh_lossy = make_client(5004, 2, 45, false);
+        let clients2 = [clients[0].clone(), clients[1].clone(), fresh_lossy];
+        assert_eq!(worst_active_client_loss_permille(clients2.iter(), now), 45);
+    }
+
+    #[test]
+    fn test_capture_overflow_clears_lpc_red_and_fec_histories() {
+        let mut fec_hist_len = 3usize;
+        let mut lpc_red_hist_len = 2usize;
+        let mut opus_red = OpusRedHistory::new();
+        let frame: &[u8] = &[0xAA, 0xBB, 0xCC];
+        opus_red.push_packet(1, &[frame]);
+        assert!(!opus_red.fec_slices().0.is_empty());
+        let mut has_prev_subframe = true;
+        let mut prev_f32_subframe = [0.5f32; SUBFRAME_STEREO_SAMPLES];
+
+        reset_capture_overflow_history(
+            &mut fec_hist_len,
+            &mut lpc_red_hist_len,
+            &mut opus_red,
+            &mut has_prev_subframe,
+            &mut prev_f32_subframe,
+        );
+
+        assert_eq!(fec_hist_len, 0);
+        assert_eq!(lpc_red_hist_len, 0);
+        assert!(opus_red.fec_slices().0.is_empty());
+        assert!(!has_prev_subframe);
+        assert!(prev_f32_subframe.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn test_should_use_pcm24_gates_smart_auto_on_cached_all_usb() {
+        // SmartAuto with promoter active: allowed only while all targets are USB.
+        assert!(should_use_pcm24(
+            QualityProfile::SmartAuto,
+            CodecMode::StudioLosslessLpc,
+            true,
+            true,
+        ));
+        // The instant a Wi-Fi client joins (cached_all_usb == false), SmartAuto
+        // must stop emitting 24-bit Master even if promoter has not ticked yet.
+        assert!(!should_use_pcm24(
+            QualityProfile::SmartAuto,
+            CodecMode::StudioLosslessLpc,
+            false,
+            true,
+        ));
+        // Explicit manual 24-bit Master remains allowed regardless of transport.
+        assert!(should_use_pcm24(
+            QualityProfile::StudioLossless24Bit,
+            CodecMode::StudioLosslessLpc,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_default_capture_idle_ms_windows_vs_non_windows() {
+        assert_eq!(default_capture_idle_ms(true), 80);
+        assert_eq!(default_capture_idle_ms(false), 40);
+    }
+
+    #[test]
+    fn test_manual_lipsync_trim_clamping_and_floor() {
+        let t = HostTelemetry::new();
+        // No BT client => always 0 even with positive manual trim.
+        t.set_manual_lipsync_trim_ms(120);
+        assert_eq!(t.video_lipsync_offset_ms(), 0);
+
+        t.max_client_bt_delay_ms.store(150, Ordering::Relaxed);
+        t.max_client_downstream_delay_ms.store(150, Ordering::Relaxed);
+        t.tx_packet_interval_us.store(5_000, Ordering::Relaxed);
+        // Base = 150 + 10 + 5 = 165 ms. +120 ms trim = 285 ms.
+        assert_eq!(t.video_lipsync_offset_ms(), 285);
+
+        // Above +400 clamps to +400 -> 165 + 400 = 565 ms.
+        t.manual_lipsync_trim_ms.store(999, Ordering::Relaxed);
+        assert_eq!(t.video_lipsync_offset_ms(), 565);
+        t.set_manual_lipsync_trim_ms(999);
+        assert_eq!(t.manual_lipsync_trim_ms.load(Ordering::Relaxed), 400);
+
+        // Negative trim below -200 clamps to -200, and total clamps to >= 0.
+        t.manual_lipsync_trim_ms.store(-500, Ordering::Relaxed);
+        assert_eq!(t.video_lipsync_offset_ms(), 0);
+        t.set_manual_lipsync_trim_ms(-500);
+        assert_eq!(t.manual_lipsync_trim_ms.load(Ordering::Relaxed), -200);
+
+        // Moderate negative trim subtracts cleanly.
+        t.set_manual_lipsync_trim_ms(-40);
+        assert_eq!(t.video_lipsync_offset_ms(), 125);
+    }
+
+    #[test]
+    fn test_stream_preset_feedback_updates_profile_and_gaming_lock() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut seq = 1u32;
+
+        let send_mode = |mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            peer.send_to(&pkt, dest).unwrap();
+        };
+
+        // Gaming preset (43) -> LowLatencyCompressed + gaming_lock = true.
+        send_mode(StreamPreset::Gaming.to_requested_mode(), &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (engine.telemetry.quality_profile.load(Ordering::Relaxed)
+                != QualityProfile::LowLatencyCompressed as u8
+                || !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.telemetry.quality_profile.load(Ordering::Relaxed),
+            QualityProfile::LowLatencyCompressed as u8
+        );
+        assert!(engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+
+        // Audiophile preset (44) -> StudioLossless + gaming_lock = false.
+        send_mode(StreamPreset::Audiophile.to_requested_mode(), &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (engine.telemetry.quality_profile.load(Ordering::Relaxed)
+                != QualityProfile::StudioLossless as u8
+                || engine.telemetry.client_gaming_lock.load(Ordering::Relaxed))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.telemetry.quality_profile.load(Ordering::Relaxed),
+            QualityProfile::StudioLossless as u8
+        );
+        assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+
+        // Balanced preset (42) -> SmartAuto + gaming_lock = false.
+        send_mode(StreamPreset::Balanced.to_requested_mode(), &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.quality_profile.load(Ordering::Relaxed)
+                != QualityProfile::SmartAuto as u8
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.telemetry.quality_profile.load(Ordering::Relaxed),
+            QualityProfile::SmartAuto as u8
+        );
+        assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+
+        // Legacy 41 / 40 gaming lock toggles remain backward compatible without changing profile.
+        send_mode(41, &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            engine.telemetry.quality_profile.load(Ordering::Relaxed),
+            QualityProfile::SmartAuto as u8
+        );
+
+        send_mode(40, &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.client_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+        engine.stop();
+    }
+
+    #[test]
+    fn test_control_magic_bye_evicts_registered_wifi_peer_and_ignores_unknown() {
+        let now = Instant::now();
+        let wifi_addr = SocketAddr::from(([192, 168, 1, 42], 51234));
+        let usb_addr = SocketAddr::from(([127, 0, 0, 1], 51235));
+        let unknown_addr = SocketAddr::from(([192, 168, 1, 99], 51234));
+
+        let make_client = |addr: SocketAddr, is_usb: bool| ConnectedClient {
+            addr,
+            last_seen: now,
+            is_usb,
+            muted: false,
+            fec_rate_permille: 0,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 0,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        };
+
+        let mut map = HashMap::new();
+        map.insert(wifi_addr, make_client(wifi_addr, false));
+        map.insert(usb_addr, make_client(usb_addr, true));
+
+        // When PIN encryption is active, bare non-loopback BYE must be rejected
+        // so a LAN attacker cannot spoof evictions, while loopback BYE still works.
+        assert!(!bare_bye_allowed(wifi_addr, true));
+        assert!(!evict_registered_client_on_bye(&mut map, wifi_addr, true));
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&wifi_addr));
+
+        assert!(bare_bye_allowed(usb_addr, true));
+        assert!(evict_registered_client_on_bye(&mut map, usb_addr, true));
+        assert_eq!(map.len(), 1);
+        assert!(!map.contains_key(&usb_addr));
+        assert!(map.contains_key(&wifi_addr));
+
+        // Re-insert USB peer for unencrypted Wi-Fi handoff test.
+        map.insert(usb_addr, make_client(usb_addr, true));
+
+        // Unknown non-loopback peer sending unencrypted BYE is a strict no-op.
+        assert!(!evict_registered_client_on_bye(&mut map, unknown_addr, false));
+        assert_eq!(map.len(), 2);
+
+        // Unencrypted registered Wi-Fi peer sending BYE is evicted immediately,
+        // leaving the USB peer intact.
+        assert!(bare_bye_allowed(wifi_addr, false));
+        assert!(evict_registered_client_on_bye(&mut map, wifi_addr, false));
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&usb_addr));
+        assert!(!map.contains_key(&wifi_addr));
+    }
+
+    #[test]
+    fn test_group_sync_requires_enabled_and_two_or_more_clients() {
+        assert!(!HostTelemetry::default().enable_group_sync.load(Ordering::Relaxed));
+        assert!(!should_broadcast_group_sync(false, 0));
+        assert!(!should_broadcast_group_sync(false, 1));
+        assert!(!should_broadcast_group_sync(false, 2));
+        assert!(!should_broadcast_group_sync(true, 0));
+        assert!(!should_broadcast_group_sync(true, 1));
+        assert!(should_broadcast_group_sync(true, 2));
+        assert!(should_broadcast_group_sync(true, 4));
+    }
+    #[test]
+    fn test_host01_stale_periodic_40_41_does_not_revert_asulhst3_state() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut seq = 1u32;
+
+        let send_mode = |mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            peer.send_to(&pkt, dest).unwrap();
+        };
+
+        let recv_host_state = |want_gaming: bool| -> Option<HostStatePacket> {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                    if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                        if st.gaming_lock == want_gaming {
+                            return Some(st);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Connect Peer A in Balanced and advance past seq <= 2.
+        send_mode(StreamPreset::Balanced.to_requested_mode(), &mut seq);
+        send_mode(0, &mut seq);
+        send_mode(40, &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 1
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 1);
+
+        // Host UI switches to Gaming -> ASULHST3 broadcast.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::LowLatencyCompressed as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+        assert!(
+            recv_host_state(true).is_some(),
+            "peer should receive ASULHST3 gaming_lock=true"
+        );
+
+        // Stale in-flight 2 s periodic `40` heartbeat arrives -> must NOT revert host state.
+        send_mode(40, &mut seq);
+        send_mode(40, &mut seq);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            "stale periodic 40 must not revert host_gaming_lock"
+        );
+        assert_eq!(
+            engine.telemetry.stream_preset.load(Ordering::Relaxed),
+            StreamPreset::Gaming.as_u8(),
+            "stale periodic 40 must not demote stream_preset"
+        );
+
+        // Reverse: Host UI switches back to Balanced; stale in-flight `41` must NOT re-enable gaming lock.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::SmartAuto as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(false, Ordering::Relaxed);
+        assert!(
+            recv_host_state(false).is_some(),
+            "peer should receive ASULHST3 gaming_lock=false"
+        );
+
+        send_mode(41, &mut seq);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            "stale in-flight 41 must not re-enable host_gaming_lock during suppression window"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host02_raw_gaming_lock_includes_host_and_gates_entry_gaming_lock() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let send_mode = |sock: &UdpSocket, mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            sock.send_to(&pkt, dest).unwrap();
+        };
+
+        // 1. Peer A joins in Balanced.
+        let mut seq_a = 1u32;
+        send_mode(&peer_a, StreamPreset::Balanced.to_requested_mode(), &mut seq_a);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 1
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 1);
+
+        // 2. Peer B joins active session under join_override_grace with Gaming (43) and legacy (41).
+        // Neither may flip client_gaming_lock or host_gaming_lock.
+        let mut seq_b = 1u32;
+        send_mode(&peer_b, StreamPreset::Gaming.to_requested_mode(), &mut seq_b);
+        send_mode(&peer_b, 41, &mut seq_b);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 2);
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "newcomer under join_override_grace must not flip client_gaming_lock"
+        );
+        assert!(!engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
+
+        // 3. Muted peer sending 43 must not mutate entry.gaming_lock / client_gaming_lock.
+        let peer_a_addr = peer_a.local_addr().unwrap();
+        engine.set_client_muted(peer_a_addr, true);
+        send_mode(&peer_a, StreamPreset::Gaming.to_requested_mode(), &mut seq_a);
+        std::thread::sleep(Duration::from_millis(80));
+        engine.set_client_muted(peer_a_addr, false);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "muted peer command must not latch entry.gaming_lock after unmute"
+        );
+
+        // 4. Host-side host_gaming_lock=true must immediately clamp SmartAuto high-loss
+        // 4-sf framing down to 2-sf even while client_gaming_lock == false.
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::SmartAuto as u8, Ordering::Relaxed);
+        engine.telemetry.use_test_tone.store(true, Ordering::Relaxed);
+        // Wait for DTX to clear and for a fresh SMART_AUTO_FEEDBACK_WINDOW (500 ms).
+        std::thread::sleep(Duration::from_millis(550));
+        let fb_loss = ClientFeedbackPacket {
+            feedback_seq: seq_a,
+            fec_rate_permille: 500,
+            true_loss_permille: 500,
+            requested_mode: 0,
+            client_volume: 100,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+        fb_loss.encode(&mut pkt);
+        peer_a.send_to(&pkt, dest).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed) != 4
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed),
+            4,
+            "severe loss in SmartAuto with gaming_lock=false should escalate to 4-sf"
+        );
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed) != 2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "client_gaming_lock remains false"
+        );
+        assert_eq!(
+            engine.telemetry.tx_subframes_per_packet.load(Ordering::Relaxed),
+            2,
+            "TX loop must honor telemetry.host_gaming_lock even when client_gaming_lock is false"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host04_startup_preset_without_targets_keeps_host_state_seq_one() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+
+        // Simulate desktop-gui applying saved non-default preset at startup before any client connects.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Audiophile.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // First client connects -> initial ASULHST3 must carry state_seq == 1.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let fb = ClientFeedbackPacket {
+            feedback_seq: 1,
+            requested_mode: 0,
+            client_volume: 100,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+        fb.encode(&mut pkt);
+        peer.send_to(&pkt, dest).unwrap();
+
+        let mut buf = [0u8; 2048];
+        let mut first_state = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                    first_state = Some(st);
+                    break;
+                }
+            }
+        }
+        let st1 = first_state.expect("should receive initial ASULHST3 on join");
+        assert_eq!(
+            st1.state_seq, 1,
+            "startup preset change with empty targets must not bump host_state_seq above 1"
+        );
+        assert_eq!(st1.stream_preset, StreamPreset::Audiophile.as_u8());
+
+        // Subsequent host change WITH an active target must bump state_seq to 2.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::LowLatencyCompressed as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+
+        let mut second_state = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                if let Some(st) = HostStatePacket::decode_verified(&buf[..n], None) {
+                    if st.stream_preset == StreamPreset::Gaming.as_u8() {
+                        second_state = Some(st);
+                        break;
+                    }
+                }
+            }
+        }
+        let st2 = second_state.expect("should receive updated ASULHST3");
+        assert_eq!(st2.state_seq, 2);
+        engine.stop();
+    }
+
+    #[test]
+    fn test_host01_legacy_gaming_lock_helper_enforces_suppress_window_and_transition() {
+        let t0 = Instant::now();
+        let suppress_until = Some(t0 + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
+
+        // Inside suppression window: even a real transition is blocked.
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_millis(500),
+            false,
+            true,
+        ));
+        // Outside suppression window, repeated steady-state heartbeat (false -> false or true -> true) is blocked.
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_secs(3),
+            false,
+            false,
+        ));
+        assert!(!should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + Duration::from_secs(3),
+            true,
+            true,
+        ));
+        // Outside suppression window with an actual transition -> allowed.
+        assert!(should_apply_legacy_gaming_lock_to_host_state(
+            suppress_until,
+            t0 + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW,
+            false,
+            true,
+        ));
+        assert!(should_apply_legacy_gaming_lock_to_host_state(
+            None,
+            t0,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_host02_effective_raw_gaming_lock_helper() {
+        assert!(!effective_raw_gaming_lock(false, false));
+        assert!(effective_raw_gaming_lock(true, false));
+        assert!(effective_raw_gaming_lock(false, true));
+        assert!(effective_raw_gaming_lock(true, true));
+    }
+
+    #[test]
+    fn test_host03_high_loss_window_gate_jitter_blocks_fast_clean_release() {
+        let mut gate = HighLossWindowGate::new();
+        let mut now = Instant::now();
+        let step = Duration::from_millis(500);
+
+        // Arm the gate with 2 consecutive high-loss windows.
+        assert!(!gate.observe_with_jitter(150, 150, 30_000, now));
+        now += step;
+        assert!(gate.observe_with_jitter(150, 150, 30_000, now));
+
+        // 15 clean-loss windows with clumpy jitter (25 ms and boundary 8 ms) must NOT release sf=4->2
+        // while LossGovernor is still holding > 120‰.
+        for i in 0..15 {
+            now += step;
+            let jitter_us = if i < 10 { 25_000 } else { 8_000 };
+            assert!(
+                gate.observe_with_jitter(0, 150, jitter_us, now),
+                "high jitter ({jitter_us} us) must block 6 s clean release at window {i}"
+            );
+        }
+
+        // Once jitter drops strictly below 8 ms (< 8_000 us), 11 clean windows hold and the 12th releases.
+        for i in 0..11 {
+            now += step;
+            assert!(
+                gate.observe_with_jitter(0, 150, 7_999, now),
+                "should remain armed before 12 consecutive low-jitter clean windows (window {i})"
+            );
+        }
+        now += step;
+        assert!(
+            !gate.observe_with_jitter(0, 150, 7_999, now),
+            "12th consecutive clean low-jitter window must release sf=4 -> sf=2"
+        );
+
+        // Backward-compatible `observe(...)` still works identically (assumes jitter=0).
+        let mut legacy_gate = HighLossWindowGate::new();
+        let mut t = Instant::now();
+        assert!(!legacy_gate.observe(150, 150, t));
+        t += step;
+        assert!(legacy_gate.observe(150, 150, t));
+        for _ in 0..11 {
+            t += step;
+            assert!(legacy_gate.observe(0, 150, t));
+        }
+        t += step;
+        assert!(!legacy_gate.observe(0, 150, t));
+    }
+
+    #[test]
+    fn test_host04_advance_host_state_broadcast_helper() {
+        let mut last = (0u8, 0u8, false);
+        let mut seq = 1u32;
+
+        // No targets: state updates without bumping seq.
+        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, false));
+        assert_eq!(last, (2, 2, false));
+        assert_eq!(seq, 1);
+
+        // Unchanged state with targets: no broadcast, no bump.
+        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, true));
+        assert_eq!(seq, 1);
+
+        // Changed state with active targets: broadcasts and bumps 1 -> 2.
+        assert!(advance_host_state_broadcast((1, 4, true), &mut last, &mut seq, true));
+        assert_eq!(last, (1, 4, true));
+        assert_eq!(seq, 2);
+    }
+
 }

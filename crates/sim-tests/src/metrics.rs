@@ -42,6 +42,9 @@ pub struct SimCounters {
     pub target_buf_max_ms: f64,
     pub post_hal_min_buf_ms: f64,
     pub post_hal_below_burst: u64,
+    pub red_healed_count: u64,
+    pub late_arrival_max_ms: f64,
+    pub cushion_headroom_min_ms: f64,
 }
 
 /// Summary percentiles for end-to-end audio frame latency (milliseconds).
@@ -91,6 +94,82 @@ pub struct QualityReport {
     pub clipped_samples: u64,
     pub switch_clicks: u32,
     pub stereo_crosstalk_db: f64,
+    pub lat_p95_ms: f64,
+    pub lat_p99_ms: f64,
+    pub lat_max_ms: f64,
+    pub red_healed_count: u64,
+    pub late_drop_count: u64,
+    pub late_arrival_max_ms: f64,
+    pub cushion_headroom_min_ms: f64,
+    pub worst_click_dbfs: f64,
+    pub stereo_imbalance_db: f64,
+}
+
+/// Alias for [`QualityReport`] exposing deep stream diagnostic telemetry.
+pub type SimReport = QualityReport;
+
+impl QualityReport {
+    /// Pinpoint the dominant quality/reliability bottleneck for a simulation run:
+    /// `partial_xruns`, `late_jitter`, `true_loss`, `plc_artifacts`, or `clean`.
+    pub fn bottleneck_summary(&self) -> String {
+        let tx = self.counters.packets_tx.max(1);
+        let loss_pct = (self.counters.packets_lost as f64) * 100.0 / (tx as f64);
+        if self.counters.xruns > 0 || self.counters.partial_xruns > 0 {
+            format!(
+                "partial_xruns (xruns={}, partial={}, headroom_min={:.1}ms, p99={:.1}ms)",
+                self.counters.xruns,
+                self.counters.partial_xruns,
+                self.cushion_headroom_min_ms,
+                self.lat_p99_ms,
+            )
+        } else if self.late_drop_count > 0
+            && (self.late_drop_count >= self.counters.packets_lost.max(1) / 2
+                || self.late_arrival_max_ms >= 15.0
+                || self.lat_jitter_span_ms >= 35.0)
+        {
+            format!(
+                "late_jitter (late_drops={}, late_max={:.1}ms, p95-p50={:.1}ms, p99={:.1}ms)",
+                self.late_drop_count,
+                self.late_arrival_max_ms,
+                self.lat_jitter_span_ms,
+                self.lat_p99_ms,
+            )
+        } else if self.counters.packets_lost > 0
+            && (loss_pct >= 2.0
+                || (self.counters.plc_frames > 0
+                    && self.counters.packets_lost >= self.counters.plc_frames / 2))
+        {
+            format!(
+                "true_loss (lost={}/{} [{:.1}%], red_healed={}, plc={}, snr={:.1}dB)",
+                self.counters.packets_lost,
+                self.counters.packets_tx,
+                loss_pct,
+                self.red_healed_count,
+                self.counters.plc_frames,
+                self.tracked_snr_db,
+            )
+        } else if self.counters.plc_frames > 0
+            || self.click_count_major > 0
+            || self.switch_clicks > 0
+        {
+            format!(
+                "plc_artifacts (plc={}, max_consec={}, clicks={}, sw_clicks={}, worst_click={:.1}dBFS)",
+                self.counters.plc_frames,
+                self.counters.max_consecutive_plc,
+                self.click_count_major,
+                self.switch_clicks,
+                self.worst_click_dbfs,
+            )
+        } else {
+            format!(
+                "clean (snr={:.1}dB, p95={:.1}ms, p99={:.1}ms, headroom_min={:.1}ms)",
+                self.tracked_snr_db,
+                self.lat_p95_ms,
+                self.lat_p99_ms,
+                self.cushion_headroom_min_ms,
+            )
+        }
+    }
 }
 
 /// Time-aligned interleaved stereo buffers (reference, output, and error diff).
@@ -285,13 +364,14 @@ fn detect_clicks_and_spikes(
     out_rate_hz: u32,
     active: &[(f32, f32, f64, Option<f64>)],
     codec_switch_times_ms: &[f64],
-) -> (f64, u64, u64, u64, u32) {
+) -> (f64, u64, u64, u64, u32, f64) {
     let d1_thresh = (signal.expected_max_d1(out_rate_hz) * 2.2 + 0.015).max(0.015);
     let expected_d2 = signal.expected_max_d2(out_rate_hz);
     let major_thresh = (expected_d2 * 2.5 + 0.015).max(0.015);
     let micro_thresh = (expected_d2 * 2.0 + 0.0025).max(0.0025);
     let debounce_frames = (out_rate_hz as usize / 1000).max(1);
     let mut max_d2_jump = 0.0f64;
+    let mut max_excess_d2 = 0.0f64;
     let mut click_count_major = 0u64;
     let mut click_count_micro = 0u64;
     let mut d1_spikes = 0u64;
@@ -312,6 +392,7 @@ fn detect_clicks_and_spikes(
                     .abs(),
             );
         max_d2_jump = max_d2_jump.max(d2);
+        max_excess_d2 = max_excess_d2.max((d2 - expected_d2).max(0.0));
         if !matches!(signal, SignalKind::Transient | SignalKind::Silence) {
             let mut any_glitch = false;
             if d1 > d1_thresh && (last_d1_idx == 0 || i - last_d1_idx >= debounce_frames) {
@@ -346,12 +427,18 @@ fn detect_clicks_and_spikes(
             }
         }
     }
+    let worst_click_dbfs = if max_excess_d2 > 1e-6 {
+        20.0 * max_excess_d2.log10()
+    } else {
+        -120.0
+    };
     (
         max_d2_jump,
         click_count_major,
         click_count_micro,
         d1_spikes,
         switch_clicks,
+        worst_click_dbfs,
     )
 }
 
@@ -778,8 +865,14 @@ pub fn analyze_output_with_events(
 
     let (dropout_samples, idle_noise_dbfs, idle_peak_dbfs) =
         compute_dropout_and_idle(signal, out_rate_hz, active);
-    let (max_d2_jump, click_count_major, click_count_micro, d1_spikes, switch_clicks) =
-        detect_clicks_and_spikes(signal, out_rate_hz, active, codec_switch_times_ms);
+    let (
+        max_d2_jump,
+        click_count_major,
+        click_count_micro,
+        d1_spikes,
+        switch_clicks,
+        worst_click_dbfs,
+    ) = detect_clicks_and_spikes(signal, out_rate_hz, active, codec_switch_times_ms);
 
     let mut peak_abs = 0.0f64;
     let mut clipped_samples = 0u64;
@@ -881,6 +974,10 @@ pub fn analyze_output_with_events(
     let mut xtalk_active_sq = 0.0f64;
     let mut xtalk_bleed_sq = 0.0f64;
     let mut xtalk_frames = 0u64;
+    let mut out_l_sq = 0.0f64;
+    let mut out_r_sq = 0.0f64;
+    let mut ref_l_sq = 0.0f64;
+    let mut ref_r_sq = 0.0f64;
 
     for (idx, &(l, r, t_out, t_src_opt)) in active.iter().enumerate() {
         let (slope, intercept) = win_fits[idx / win_frames];
@@ -899,6 +996,10 @@ pub fn analyze_output_with_events(
             wb.diff_stereo.push(l - rl);
             wb.diff_stereo.push(r - rr);
         }
+        out_l_sq += (l as f64) * (l as f64);
+        out_r_sq += (r as f64) * (r as f64);
+        ref_l_sq += (rl as f64) * (rl as f64);
+        ref_r_sq += (rr as f64) * (rr as f64);
         let s2 = (rl as f64) * (rl as f64) + (rr as f64) * (rr as f64);
         let e2 = dl * dl + dr * dr;
         sig_sq += s2;
@@ -1069,6 +1170,26 @@ pub fn analyze_output_with_events(
             &tracked_ref_l,
         );
 
+    let n_frames_f = active.len().max(1) as f64;
+    let out_rms_l = (out_l_sq / n_frames_f).sqrt();
+    let out_rms_r = (out_r_sq / n_frames_f).sqrt();
+    let ref_rms_l = (ref_l_sq / n_frames_f).sqrt();
+    let ref_rms_r = (ref_r_sq / n_frames_f).sqrt();
+    let stereo_imbalance_db = if !signal.is_silent_signal() && ref_rms_l > 1e-4 && ref_rms_r > 1e-4 {
+        let out_lr_db = 20.0 * ((out_rms_l + 1e-9) / (out_rms_r + 1e-9)).log10();
+        let ref_lr_db = 20.0 * ((ref_rms_l + 1e-9) / (ref_rms_r + 1e-9)).log10();
+        (out_lr_db - ref_lr_db).abs()
+    } else {
+        0.0
+    };
+    let lat_p95_ms = latency.p95_ms;
+    let lat_p99_ms = latency.p99_ms;
+    let lat_max_ms = latency.max_ms;
+    let red_healed_count = counters.red_healed_count;
+    let late_drop_count = counters.late_dropped_subframes;
+    let late_arrival_max_ms = counters.late_arrival_max_ms;
+    let cushion_headroom_min_ms = counters.cushion_headroom_min_ms;
+
     let report = QualityReport {
         snr_db,
         tracked_snr_db,
@@ -1107,6 +1228,15 @@ pub fn analyze_output_with_events(
         } else {
             -140.0
         },
+        lat_p95_ms,
+        lat_p99_ms,
+        lat_max_ms,
+        red_healed_count,
+        late_drop_count,
+        late_arrival_max_ms,
+        cushion_headroom_min_ms,
+        worst_click_dbfs,
+        stereo_imbalance_db,
     };
     (report, wav_bufs)
 }

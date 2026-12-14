@@ -1,62 +1,164 @@
 # Troubleshooting & Tuning
 
-## 1. Wi-Fi Packet Loss, Clumping, or Bluetooth Coexistence
+Diagnose and fix common Wi-Fi, USB, firewall, protocol, and audio routing issues in **AudioShare Ultra (`v1.1-dev`)**. For live telemetry commands (`--latency-debug`, benchmark mode, and counters), see [CLI & Diagnostics](cli-and-diagnostics.md).
 
-**Symptom:** Periodic bursts of packet loss (`plc_extrapolated_frames` rising) or `trims` ticking up every few seconds while using Bluetooth earbuds.
+---
 
-- **Switch your phone to 5 GHz Wi-Fi:** Bluetooth A2DP shares the 2.4 GHz ISM band with 2.4 GHz Wi-Fi, causing periodic radio contention and 100–250 ms packet clumps. Moving the phone to a 5 GHz SSID eliminates radio contention immediately.
-- **Use `Max Stability (2.4 GHz)` when stuck on 2.4 GHz:** Switches to 4-subframe (10 ms) constrained VBR Opus RLD with `(1, 3)` / `(1, 4)` adaptive RED interleaving, healing up to 4 consecutive dropped packets before PLC engages.
+## 1. Protocol Version Mismatch (`wire v2` vs `wire v3`)
+
+**Symptom:**
+- Desktop displays: **`Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5).`** and the `legacy_v2_mismatch_packets` (`v2_mismatch`) counter increments.
+- Android displays: **`Legacy Wire v2 Host Detected — Update PC app to v1.1 (Wire v3) for full compatibility.`**
+
+**Why it happens:** `v1.1` upgraded the wire format from **`wire v2`** (`0xA4` / `ASULCTR2`) to **`wire v3`** (`0xA5` / `ASULCTR3`) to support richer telemetry, `StreamPreset` signaling, and larger Opus RED frames. Legacy `v1.0.x` peers are detected and blocked cleanly rather than silently dropping audio.
+
+**Fix:**
+1. Upgrade **both** Desktop (`audioshare-gui` / `as-ultra`) and Android (`.apk`) to matching **`v1.1`** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
+2. Restart the host and reconnect—the mismatch banner clears automatically once `wire v3` (`0xA5`) packets are exchanged.
+
+---
+
+## 2. PC Not Discovered, Silent UDP Drops, or Connection Timeouts
+
+**Symptom:** Android does not list your PC automatically, connects with zero audio, or logs `EPERM` on LAN UDP sockets.
+
+### Android 17 (`targetSdk = 37`) Local Network Permission (`ACCESS_LOCAL_NETWORK` / `EPERM`)
+
+On Android 17+, denying the **Local Network** (`ACCESS_LOCAL_NETWORK`) runtime permission causes LAN discovery (`65531/UDP`) and LAN audio/mic UDP sends (`65530/UDP`, `65532/UDP`) to fail with `EPERM` (`Operation not permitted`).
+
+- Tap **Allow Local Network** on the in-app rationale card, or open **Android Settings → Apps → AudioShare Ultra → Permissions**, grant **Local Network**, and reconnect.
+- Alternatively, switch to wired **USB ADB** mode (`127.0.0.1`), which does not require Local Network access.
+
+### Windows Defender Firewall & Per-Executable Inbound `Block` Rules
+
+If you previously clicked **Cancel** on the first Windows Security firewall popup, Windows Defender automatically creates an inbound per-executable **`Block`** rule bound to `audioshare-gui.exe`. Because Windows Firewall evaluates explicit **`Block`** rules **before** **`Allow`** rules, UDP packets are silently dropped even if ports `65530–65532` appear allowed.
+
+- **Recommended fix:** Click **Open Firewall** in the Desktop GUI and accept the UAC prompt. AudioShare Ultra automatically **purges** any Windows auto-generated inbound `Block` rules for the current executable and installs the `AudioShare_Ultra_UDP` allow rule for UDP `65530–65532` across both Private and Public profiles.
+- **Manual check:** If UAC is unavailable, open **Windows Defender Firewall with Advanced Security → Inbound Rules**, delete any `Block` rules targeting `audioshare-gui.exe` or `as-ultra.exe`, and allow inbound UDP `65530–65532` (Private and Public).
+
+### Linux Firewall, Network Isolation & Manual Connect
+
+- **Linux firewall:** Allow UDP `65530–65532`:
+  - `ufw`: `sudo ufw allow 65530:65532/udp`
+  - `firewalld`: `sudo firewall-cmd --add-port=65530-65532/udp --permanent && sudo firewall-cmd --reload`
+- **AP / Client Isolation:** Guest Wi-Fi networks and some enterprise routers block direct phone-to-PC UDP traffic. Switch to a standard LAN SSID, a PC 5 GHz hotspot, or wired USB mode.
+- **Filtered Multicast Discovery:** If your router filters discovery beacons (`65531/UDP`), tap **Scan QR** on Android or enter `<pc-ip>:65530` manually.
+
+---
+
+## 3. Isolate Audio Routing, Clipping, or Dropouts (`Ping 1 kHz` & 30s WAV Export)
+
+When you hear silence, wrong-channel audio, crackles, or distortion, use the built-in `v1.1` diagnostic tools to pinpoint whether the issue is in **host capture**, the **network**, or **local playback**:
+
+### Step 1: Verify Local Output with the 1 kHz Speaker Ping
+
+- **Desktop (`RX` / Listen tab):** Click **`Ping 1 kHz`** to play an `180 ms` 1 kHz chime on the active speaker role (`Stereo`, `Left`, `Right`, `Center`, `Surround`).
+- **Android (`2D Spatial Room Stage`):** Tap **`Ping Speaker (1 kHz)`**.
+- **How to read the result:**
+  - **You hear the chime clearly:** The local audio output device, volume, and channel role are working. Check the host's capture source (**Per-App Isolation:** / system output), Pairing PIN, or Wi-Fi/USB link.
+  - **You hear silence:** The issue is local to the playback device (muted output, wrong Windows/Linux sink, or disconnected Bluetooth headphones).
+
+### Step 2: Capture a 30-Second WAV Audio Snapshot
+
+- **Desktop (`RX` / Listen tab):** Click **`Save 30s WAV`** right after hearing a glitch or clipping to write the last 30 seconds of decoded audio to `audioshare-snapshot-<unix_secs>.wav` (atomic write, never overwrites same-second exports).
+- **Android (Live Stage):** Tap the 30s WAV snapshot export action to save the last 30 seconds via Android MediaStore.
+- **How to read the result:**
+  - **Glitch or clipping appears in the WAV file:** The artifact occurred upstream (host capture, heavy Wi-Fi packet loss/PLC, or aggressive EQ/Pre-Amp). Check telemetry (`plc_extrapolated_frames`, `true_loss`) or toggle **DSP Bypass** to rule out EQ/Pre-Amp settings.
+  - **WAV file sounds completely clean:** The network stream and DSP are clean; the glitch happened at the local OS audio mixer, DAC, or Bluetooth A2DP link.
+
+---
+
+## 4. Wi-Fi Packet Loss, Bluetooth Coexistence & SmartAuto Stability (`scan_shield`, `bt_10ms_gate`)
+
+**Symptom:** Periodic bursts of packet loss (`plc_extrapolated_frames` rising), brief latency/buffer bumps, or temporary bitrate shifts while on Wi-Fi or using Bluetooth earbuds.
+
+### Understanding `scan_shield`, `bt_10ms_gate`, and SmartAuto Behavior
+
+- **`scan_shield` (`scan_shield_active=true`, `scan_shield_ms`):** Android periodically runs background Wi-Fi scans that stall packet delivery for ~100–250 ms. When a scan burst or stall hits, the client arms `scan_shield` to temporarily hold a higher jitter cushion and prevent repeated audio dropouts, then smoothly decays the cushion back down (`decay_expired_scan_shield`) without triggering audible hard-skip trims.
+- **`bt_10ms_gate` (`bt_10ms_gate=true`):** When Bluetooth A2DP coexistence contention is detected on the link, the host engages a 10 ms hysteresis gate to keep 10 ms framing steady instead of oscillating between frame sizes.
+- **SmartAuto (`Balanced` preset) Wi-Fi Scan Stability & Roam Rebind:** Brief transitions from 16-bit LPC to Opus RLD (with a 15 s dwell and Wi-Fi scan ping-pong damping) are intentional protection against background Wi-Fi scans—not a broken link. If your phone roams between mesh APs or changes subnets, AudioShare Ultra automatically rebinds sockets and re-locks the playhead.
+
+### Tuning Tips for Cleaner Wi-Fi Playback
+
+- **Switch your phone to 5 GHz Wi-Fi:** Bluetooth A2DP shares the 2.4 GHz ISM band with 2.4 GHz Wi-Fi, causing periodic 100–250 ms packet clumps. Moving to a 5 GHz SSID eliminates radio contention immediately.
+- **Use `Max Stability (2.4 GHz)` when stuck on 2.4 GHz:** Switches to 10 ms constrained VBR Opus RLD (`>= 96 kbps`) with `(1, 2)` / `(1, 3)` / `(1, 4)` / `(2, 6)` adaptive RED interleaving, healing up to 5–6 packet bursts under extreme loss (`> 25%`) before PLC engages.
 - **Check Linux Wi-Fi power saving:** Some Linux Wi-Fi drivers sleep between AP beacons, batching UDP packets into 100–150 ms clumps. Check with:
   ```bash
   iw dev <your-wifi-iface> get power_save
   ```
   If `on`, test disabling it temporarily (`sudo iw dev <your-wifi-iface> set power_save off`).
+- **Inspect live telemetry:** Run `as-ultra host --latency-debug` or `as-ultra client <ip> --latency-debug` (see [CLI & Diagnostics](cli-and-diagnostics.md)) to watch `scan_shield_active`, `bt_10ms_gate`, `true_loss`, and `jitter_p95` in real time.
 
-## 2. PC Not Discovered or Connection Times Out
+---
 
-**Symptom:** Android does not list your PC automatically, shows no audio after connecting, or logs `EPERM` on LAN UDP sockets.
+## 5. USB ADB Tunnel Fails to Connect
 
-- **Android 17+ (`targetSdk = 37`) `ACCESS_LOCAL_NETWORK` / `EPERM`:** On Android 17+, denying the **Local Network** (`ACCESS_LOCAL_NETWORK`) runtime permission causes LAN discovery (`65531/UDP`) and LAN audio/mic UDP sends (`65530/UDP`, `65532/UDP`) to fail with `EPERM` (`Operation not permitted`). Open **Android Settings → Apps → AudioShare Ultra → Permissions**, grant **Local Network** access, and reconnect—or switch to wired **USB ADB** mode (`127.0.0.1`), which does not require local network access.
-- **Check UDP Firewall Ports `65530–65532`:**
-  - **Windows:** Click the **Open Firewall** button in the desktop GUI (or allow inbound UDP `65530–65532` for Private and Public profiles in Windows Defender Firewall).
-  - **Linux:** Allow `65530:65532/udp` in `ufw` or `firewalld`.
-- **Check Network Isolation:** Guest Wi-Fi networks and some enterprise routers enable AP/Client Isolation, blocking direct phone-to-PC UDP traffic. Use a standard LAN SSID, a PC 5 GHz hotspot, or USB mode.
-- **Manual IP / QR Connect:** If multicast discovery (`65531/UDP`) is filtered by your router, scan the host QR code or enter `<pc-ip>:65530` directly.
+**Symptom:** **USB Mode** stays disconnected or Android cannot reach `127.0.0.1:65530`.
 
-## 3. PIN Mismatch / Authentication Failures
+- Confirm **USB Debugging** is enabled in Android Developer Options and you tapped **Allow** on the PC's RSA fingerprint prompt.
+- Verify the device is visible to ADB (`adb devices` should show `device`, not `unauthorized` or `offline`).
+- AudioShare Ultra automatically configures `adb reverse tcp:65530 tcp:65530` (PC-to-Phone) and `adb reverse tcp:65532 tcp:65532` (Phone-to-PC Mic). If a stale tunnel is stuck, clear it manually:
+  ```bash
+  adb reverse --remove-all
+  ```
+  (If you use manual `adb forward` for custom CLI setups, clear with `adb forward --remove-all`.)
+- Alternatively, switch to **USB Tethering** in Android Settings (zero ADB required).
 
-**Symptom:** `auth_failures` increments and no audio plays.
+---
 
-- Verify the PIN matches on both devices, or re-scan the host QR code (which updates Android's per-host `HostPinStore` automatically).
-- If you disabled PIN encryption on the host, re-scan the updated QR code or clear the saved PIN for that host on Android so the client stops sending signed packets to an open host.
+## 6. PIN Mismatch / Authentication Failures
 
-## 4. Windows Virtual Mic (VB-Cable) Not Detected
+**Symptom:** `auth_failures` increments, a **PIN mismatch** banner appears, and no audio plays.
 
-**Symptom:** `VirtualMicForCalls` reports that VB-Cable was not found.
+- Verify the **Pairing PIN** matches on both Desktop and Android, or re-scan the host QR code (which updates Android's per-host `HostPinStore` automatically).
+- If you turned **Require Pairing PIN** off on the host, re-scan the updated QR code or clear the saved PIN for that host on Android so the client stops sending signed packets to an open host.
+
+---
+
+## 7. Windows Virtual Mic (VB-Cable) Not Detected
+
+**Symptom:** **Phone Mic (Calls)** (`VirtualMicForCalls`) reports that VB-Cable was not found.
 
 - Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and reboot if Windows has not registered the endpoint yet.
-- Open Windows **Sound Settings** and ensure `CABLE Input` (playback) and `CABLE Output` (recording) are enabled. AudioShare Ultra automatically recognizes renamed Windows 11 endpoints (`Speakers (VB-Audio Virtual Cable)`, `CABLE In 16 Ch`) and automatically reopens the sink if temporarily disabled.
+- Open Windows **Sound Settings** and ensure `CABLE Input` (playback) and `CABLE Output` (recording) are enabled. AudioShare Ultra automatically recognizes renamed Windows 11 endpoints (`Speakers (VB-Audio Virtual Cable)`, `CABLE In 16 Ch`) and reopens the sink if temporarily disabled.
+- If you only want to hear phone audio on your PC speakers without installing VB-Cable, click **`Phone → Spk`** instead.
 
-## 5. Linux Virtual Speaker or Virtual Mic Left Behind After a Crash
+---
 
-**Symptom:** After a forced `kill -9`, `AudioShare_Phone_Microphone` or the virtual speaker sink remains in PipeWire/PulseAudio.
+## 8. Linux Virtual Speaker or Virtual Mic Left Behind After a Crash
 
-- Restarting and cleanly stopping AudioShare Ultra restores the previous default sink/source.
+**Symptom:** After a forced `kill -9`, `AudioShare_Phone_Microphone` or the virtual capture sink remains in PipeWire/PulseAudio.
+
+- Restarting and cleanly stopping AudioShare Ultra (using the sidebar **Quit AudioShare Ultra** button) restores your previous default sink/source automatically.
 - To clean up manually:
   ```bash
   pactl list short modules | grep AudioShare
   pactl unload-module <module-id>
   ```
 
-## 6. Android Screen-Off Dropouts or Higher Latency After Calls
+---
+
+## 9. Android Screen-Off Dropouts, Audio Focus & Exclusive MMAP vs. Dolby Atmos
 
 - **Disable Aggressive OEM Battery Optimization:** Set AudioShare Ultra to **Unrestricted** battery usage in Android App Info so OEM task killers do not throttle the foreground service during Doze.
-- **Exclusive MMAP vs. Dolby Atmos:** When **Dolby Atmos / System Effects** is OFF and no Bluetooth device is connected, AudioShare Ultra uses AAudio Exclusive MMAP (`~5 ms` hardware delay) and automatically reclaims it after phone calls or notification ducking. Enabling Dolby Atmos or connecting Bluetooth earbuds routes through Android's shared mixer by design (`~18–27 ms` + Bluetooth A2DP hardware delay).
+- **Exclusive MMAP vs. Dolby Atmos / Audio Focus:** When **Dolby / Shared** is OFF and no Bluetooth device is connected, AudioShare Ultra uses AAudio Exclusive MMAP (`~5 ms` hardware delay) and automatically reclaims it after phone calls or notification audio-focus ducking. Enabling **Dolby / Shared** or connecting Bluetooth earbuds routes through Android's shared mixer by design (`~18–27 ms` + Bluetooth A2DP hardware delay).
 
-## 7. Android Per-App Audio Capture Outputs Silence
+---
 
-**Symptom:** Party Mode / Phone Audio Cast streams silence for a selected app on Android 10+ (API 29+).
+## 10. Android Per-App Audio Capture Outputs Silence
+
+**Symptom:** **Phone Media & Party Mode** streams silence for a selected app on Android 10+ (API 29+).
 
 - **DRM & App Capture Opt-Out:** Android's `AudioPlaybackCapture` respects each app's `android:allowAudioPlaybackCapture="false"` manifest attribute and blocks DRM-protected playback streams (such as Widevine-protected video apps). Those apps output silence by Android OS policy and cannot be overridden.
 - **Check Multi-Select App Picker (`addMatchingUid`):** Confirm the playing app is selected in the multi-select launcher app picker, or clear all selections to capture all eligible system playback (AudioShare Ultra always excludes its own UID to prevent audio feedback).
 - **Re-Authorize After Projection Revocation:** On Android 14+, stopping the cast notification from the status bar revokes `MediaProjection` immediately; restart Party Mode / Cast to grant a fresh projection session.
+
+---
+
+## Related Documentation
+
+- [Quick Start Guide](quick-start.md)
+- [CLI Reference & Live Diagnostics](cli-and-diagnostics.md)
+- [System Architecture & Wire v3 Protocol](architecture.md)
+- [Documentation Hub](README.md)
+- [Project Overview](../README.md)

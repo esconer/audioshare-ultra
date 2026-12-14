@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::Mutex;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -108,8 +108,55 @@ fn resolve_linux_lipsync_targets() -> Vec<LinuxSinkInfo> {
     targets
 }
 
+/// Coalescing latest-wins lip-sync request slot. Storing the desired offset in
+/// an atomic slot with a separate `pending` flag ensures a full worker channel
+/// never drops the newest offset (such as a `0 ms` disconnect reset) and never
+/// cancels earlier queued work by clobbering the desired value to `u16::MAX`.
 #[cfg(target_os = "linux")]
-static LAST_LIPSYNC_REQUESTED: AtomicU16 = AtomicU16::new(u16::MAX);
+struct LipsyncCoalescer {
+    latest_requested: AtomicU16,
+    pending: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl LipsyncCoalescer {
+    const fn new() -> Self {
+        Self {
+            latest_requested: AtomicU16::new(u16::MAX),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn request(&self, bt_delay_ms: u16) -> bool {
+        if self.latest_requested.swap(bt_delay_ms, Ordering::AcqRel) == bt_delay_ms {
+            return false;
+        }
+        self.pending.store(true, Ordering::Release);
+        true
+    }
+
+    fn record_sync(&self, bt_delay_ms: u16) {
+        self.latest_requested.store(bt_delay_ms, Ordering::Release);
+        self.pending.store(false, Ordering::Release);
+    }
+
+    fn take_pending(&self) -> Option<u16> {
+        if self.pending.swap(false, Ordering::AcqRel) {
+            let val = self.latest_requested.load(Ordering::Acquire);
+            if val != u16::MAX {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn latest(&self) -> u16 {
+        self.latest_requested.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LIPSYNC_STATE: LipsyncCoalescer = LipsyncCoalescer::new();
 #[cfg(target_os = "linux")]
 static LIPSYNC_APPLY_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(target_os = "linux")]
@@ -133,7 +180,7 @@ fn media_command_due(last: Option<Instant>, now: Instant) -> bool {
 #[cfg(target_os = "linux")]
 fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     let _guard = LIPSYNC_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if LAST_LIPSYNC_REQUESTED.load(Ordering::Relaxed) != bt_delay_ms {
+    if LIPSYNC_STATE.latest() != bt_delay_ms {
         return;
     }
     let offset_us = (bt_delay_ms as u64) * 1_000;
@@ -186,7 +233,7 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
 enum BtWorkerJob {
     RemoteMedia(RemoteMediaCommand),
     #[cfg(target_os = "linux")]
-    VideoLipsyncOffset(u16),
+    VideoLipsyncPoll,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -202,7 +249,11 @@ fn bt_worker_tx() -> &'static std::sync::mpsc::SyncSender<BtWorkerJob> {
                     match job {
                         BtWorkerJob::RemoteMedia(cmd) => dispatch_remote_media_command_now(cmd),
                         #[cfg(target_os = "linux")]
-                        BtWorkerJob::VideoLipsyncOffset(ms) => apply_linux_lipsync_now(ms),
+                        BtWorkerJob::VideoLipsyncPoll => {}
+                    }
+                    #[cfg(target_os = "linux")]
+                    while let Some(ms) = LIPSYNC_STATE.take_pending() {
+                        apply_linux_lipsync_now(ms);
                     }
                 }
             });
@@ -215,21 +266,11 @@ fn bt_worker_tx() -> &'static std::sync::mpsc::SyncSender<BtWorkerJob> {
 pub fn apply_automatic_video_lipsync_offset_ms(bt_delay_ms: u16) {
     #[cfg(target_os = "linux")]
     {
-        // Coalesce repeated requests for the same delay.
-        if LAST_LIPSYNC_REQUESTED.swap(bt_delay_ms, Ordering::Relaxed) == bt_delay_ms {
-            return;
-        }
-        if bt_worker_tx()
-            .try_send(BtWorkerJob::VideoLipsyncOffset(bt_delay_ms))
-            .is_err()
-        {
-            // Queue is full; allow a subsequent call with the same delay to retry.
-            let _ = LAST_LIPSYNC_REQUESTED.compare_exchange(
-                bt_delay_ms,
-                u16::MAX,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        // Coalesce repeated requests for the same delay. If the bounded channel
+        // is already full, `LIPSYNC_STATE` retains the newest offset and
+        // `pending == true`, so the worker will drain it after its active job.
+        if LIPSYNC_STATE.request(bt_delay_ms) {
+            let _ = bt_worker_tx().try_send(BtWorkerJob::VideoLipsyncPoll);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -243,8 +284,50 @@ pub fn apply_automatic_video_lipsync_offset_ms(bt_delay_ms: u16) {
 pub fn reset_video_lipsync_offset_blocking() {
     #[cfg(target_os = "linux")]
     {
-        LAST_LIPSYNC_REQUESTED.store(0, Ordering::Relaxed);
+        LIPSYNC_STATE.record_sync(0);
         apply_linux_lipsync_now(0);
+    }
+}
+
+/// Tracks session lip-sync updates so host shutdown always runs a synchronous
+/// `0 ms` reset if any non-zero offset was ever applied during the session,
+/// even if an asynchronous `0 ms` reset was already dispatched and still in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LipsyncSessionTracker {
+    last_applied: u16,
+    ever_applied: bool,
+}
+
+impl LipsyncSessionTracker {
+    pub const fn new() -> Self {
+        Self {
+            last_applied: 0,
+            ever_applied: false,
+        }
+    }
+
+    pub fn should_apply(&mut self, lipsync_ms: u16) -> bool {
+        if lipsync_ms != self.last_applied
+            && (lipsync_ms == 0
+                || self.last_applied == 0
+                || lipsync_ms.abs_diff(self.last_applied) >= 10)
+        {
+            self.last_applied = lipsync_ms;
+            if lipsync_ms != 0 {
+                self.ever_applied = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn needs_shutdown_reset(&self) -> bool {
+        self.ever_applied
+    }
+
+    pub fn last_applied_ms(&self) -> u16 {
+        self.last_applied
     }
 }
 
@@ -334,112 +417,58 @@ fn select_best_mpris_player(candidates: &[MprisPlayerCandidate]) -> Option<&str>
 }
 
 #[cfg(target_os = "linux")]
-fn run_dbus_list_names(backend: DbusMprisBackend) -> Option<String> {
+fn run_dbus_call(
+    backend: DbusMprisBackend,
+    dest: &str,
+    path: &str,
+    method: &str,
+    gdbus_extra: &[&str],
+    dbus_send_extra: &[&str],
+) -> Option<String> {
     let out = match backend {
         DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.DBus",
-                "--object-path",
-                "/org/freedesktop/DBus",
-                "--method",
-                "org.freedesktop.DBus.ListNames",
-            ])
+            .args(["call", "--session", "--dest", dest, "--object-path", path, "--method", method])
+            .args(gdbus_extra)
             .output()
             .ok()?,
         DbusMprisBackend::DbusSend => Command::new("dbus-send")
-            .args([
-                "--session",
-                "--dest=org.freedesktop.DBus",
-                "--type=method_call",
-                "--print-reply",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.ListNames",
-            ])
+            .args(["--session", &format!("--dest={dest}"), "--type=method_call", "--print-reply", path, method])
+            .args(dbus_send_extra)
             .output()
             .ok()?,
     };
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn run_dbus_list_names(backend: DbusMprisBackend) -> Option<String> {
+    run_dbus_call(
+        backend,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.ListNames",
+        &[],
+        &[],
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn query_mpris_property(backend: DbusMprisBackend, bus_name: &str, property: &str) -> Option<String> {
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                bus_name,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.mpris.MediaPlayer2.Player",
-                property,
-            ])
-            .output()
-            .ok()?,
-        DbusMprisBackend::DbusSend => {
-            let dest_arg = format!("--dest={bus_name}");
-            let prop_arg = format!("string:{property}");
-            Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &dest_arg,
-                    "--type=method_call",
-                    "--print-reply",
-                    "/org/mpris/MediaPlayer2",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "string:org.mpris.MediaPlayer2.Player",
-                    &prop_arg,
-                ])
-                .output()
-                .ok()?
-        }
-    };
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let prop_arg = format!("string:{property}");
+    run_dbus_call(
+        backend,
+        bus_name,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties.Get",
+        &["org.mpris.MediaPlayer2.Player", property],
+        &["string:org.mpris.MediaPlayer2.Player", &prop_arg],
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn invoke_mpris_method(backend: DbusMprisBackend, bus_name: &str, method: &str) -> bool {
     let member = format!("org.mpris.MediaPlayer2.Player.{method}");
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                bus_name,
-                "--object-path",
-                "/org/mpris/MediaPlayer2",
-                "--method",
-                &member,
-            ])
-            .output(),
-        DbusMprisBackend::DbusSend => {
-            let dest_arg = format!("--dest={bus_name}");
-            Command::new("dbus-send")
-                .args([
-                    "--session",
-                    &dest_arg,
-                    "--type=method_call",
-                    "--print-reply",
-                    "/org/mpris/MediaPlayer2",
-                    &member,
-                ])
-                .output()
-        }
-    };
-    out.map(|o| o.status.success()).unwrap_or(false)
+    run_dbus_call(backend, bus_name, "/org/mpris/MediaPlayer2", &member, &[], &[]).is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -787,5 +816,75 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
             can_control: false,
         }];
         assert_eq!(select_best_mpris_player(&none_ctrl), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_lipsync_coalescer_preserves_latest_under_full_queue_without_cascading_cancel() {
+        let coalescer = LipsyncCoalescer::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BtWorkerJob>(4);
+
+        // Simulate 5 rapid updates (exceeding channel capacity 4), ending in a 0 ms disconnect reset.
+        let mut full_hits = 0usize;
+        for ms in [110u16, 130, 150, 170, 0] {
+            if coalescer.request(ms) && tx.try_send(BtWorkerJob::VideoLipsyncPoll).is_err() {
+                full_hits += 1;
+            }
+        }
+        assert_eq!(full_hits, 1, "5th update should observe a full 4-slot channel");
+        // Latest desired value must remain 0 (never reset to u16::MAX).
+        assert_eq!(coalescer.latest(), 0);
+
+        // Drain channel just like the worker loop: the latest 0 ms reset must be applied.
+        let mut applied = Vec::new();
+        while let Ok(_job) = rx.try_recv() {
+            while let Some(ms) = coalescer.take_pending() {
+                if coalescer.latest() == ms {
+                    applied.push(ms);
+                }
+            }
+        }
+        assert_eq!(applied, vec![0]);
+        assert_eq!(coalescer.take_pending(), None);
+
+        // Repeated identical requests coalesce to a no-op; a new non-zero value is delivered.
+        assert!(!coalescer.request(0));
+        assert!(coalescer.request(145));
+        assert_eq!(coalescer.take_pending(), Some(145));
+
+        // Synchronous reset clears pending state and records 0 ms as latest.
+        assert!(coalescer.request(180));
+        coalescer.record_sync(0);
+        assert_eq!(coalescer.latest(), 0);
+        assert_eq!(coalescer.take_pending(), None);
+    }
+
+    #[test]
+    fn test_lipsync_session_tracker_hysteresis_and_shutdown_reset() {
+        let mut tracker = LipsyncSessionTracker::new();
+        assert!(!tracker.needs_shutdown_reset());
+        assert_eq!(tracker.last_applied_ms(), 0);
+        assert!(!tracker.should_apply(0));
+
+        // First non-zero offset applies immediately and arms shutdown reset.
+        assert!(tracker.should_apply(185));
+        assert_eq!(tracker.last_applied_ms(), 185);
+        assert!(tracker.needs_shutdown_reset());
+
+        // Small jitter (< 10 ms) is suppressed.
+        assert!(!tracker.should_apply(190));
+        assert!(!tracker.should_apply(176));
+        assert_eq!(tracker.last_applied_ms(), 185);
+
+        // Delta >= 10 ms applies.
+        assert!(tracker.should_apply(195));
+        assert_eq!(tracker.last_applied_ms(), 195);
+
+        // Async 0 ms reset applies, yet shutdown reset stays armed because a
+        // non-zero offset was applied during the session.
+        assert!(tracker.should_apply(0));
+        assert_eq!(tracker.last_applied_ms(), 0);
+        assert!(tracker.needs_shutdown_reset());
+        assert!(!tracker.should_apply(0));
     }
 }

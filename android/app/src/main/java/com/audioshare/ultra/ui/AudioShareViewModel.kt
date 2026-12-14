@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.service.SnapshotExportResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,14 +19,35 @@ data class DiscoveredHostItem(
     val encrypted: Boolean
 )
 
+@Immutable
+data class RouteDspProfile(
+    val preampGainDb: Float,
+    val bassDb: Float,
+    val vocalDb: Float,
+    val trebleDb: Float
+)
+
+enum class ActiveSheet {
+    NONE, SPATIAL, EQ, TELEMETRY, PRO, MANUAL_PIN
+}
+
+@Immutable
+sealed interface PendingLocalNetworkAction {
+    @Immutable
+    data class Connect(val addr: String, val isUsb: Boolean?, val pin: String) : PendingLocalNetworkAction
+    @Immutable
+    data class WakeWol(val host: WolHostEntry) : PendingLocalNetworkAction
+    data object PhoneMic : PendingLocalNetworkAction
+    data object PartyCast : PendingLocalNetworkAction
+}
+
 /**
- * Immutable, Compose-friendly view of the 25-slot JNI telemetry array.
+ * Immutable, Compose-friendly view of the 25-slot JNI telemetry array plus
+ * v1.1 extended hooks (`stereoVuLeft`, `stereoVuRight`, `wireProtocolMismatch`).
  *
- * Every slot is a primitive `Long`, so [TelemetrySnapshot] is safe to pass into
+ * Every slot is a primitive, so [TelemetrySnapshot] is safe to pass into
  * leaf composables: a 16 Hz telemetry tick only re-executes the leaves that
- * actually read the snapshot, not the whole screen. The index-based accessors
- * mirror the native `stats[]` contract used by the JNI layer and keep the
- * existing UI formulas readable.
+ * actually read the snapshot, not the whole screen.
  */
 @Immutable
 data class TelemetrySnapshot(
@@ -53,7 +75,12 @@ data class TelemetrySnapshot(
     val codecLookaheadTenthsMs: Long = 0L,
     val partyPacked: Long = 0L,
     val partySyncMs: Long = 0L,
-    val vuPeak: Long = 0L
+    val vuPeak: Long = 0L,
+    // v1.1 hooks (gracefully default to vuPeak / false until Wave 1B extends the JNI array)
+    val stereoVuLeft: Long = vuPeak,
+    val stereoVuRight: Long = vuPeak,
+    val wireProtocolMismatch: Boolean = false,
+    val hostSyncedStatePacked: Long = 0L
 ) {
     operator fun get(index: Int): Long = when (index) {
         0 -> rxPackets
@@ -81,46 +108,62 @@ data class TelemetrySnapshot(
         22 -> partyPacked
         23 -> partySyncMs
         24 -> vuPeak
+        25 -> stereoVuLeft
+        26 -> stereoVuRight
+        27 -> if (wireProtocolMismatch) 1L else 0L
+        28 -> hostSyncedStatePacked
         else -> 0L
     }
 
     /** Drop-in replacement for the old `LongArray.getOrElse(i) { default }` reads. */
     fun getOrElse(index: Int, defaultValue: () -> Long): Long =
-        if (index in 0..24) get(index) else defaultValue()
+        if (index in 0..28) get(index) else defaultValue()
 
     companion object {
-        fun fromRaw(raw: LongArray): TelemetrySnapshot = TelemetrySnapshot(
-            rxPackets = raw.getOrElse(0) { 0L },
-            losslessFrames = raw.getOrElse(1) { 0L },
-            fecHealed = raw.getOrElse(2) { 0L },
-            wsolaPlc = raw.getOrElse(3) { 0L },
-            clockDriftPpm = raw.getOrElse(4) { 0L },
-            authErrors = raw.getOrElse(5) { 0L },
-            hostSilenceSec = raw.getOrElse(6) { 0L },
-            dtxSilent = raw.getOrElse(7) { 0L },
-            hostVolumePct = raw.getOrElse(8) { 0L },
-            groupDelayMs = raw.getOrElse(9) { 0L },
-            dacMs = raw.getOrElse(10) { 0L },
-            packetizationUs = raw.getOrElse(11) { 0L },
-            jitterUs = raw.getOrElse(12) { 0L },
-            adaptiveUs = raw.getOrElse(13) { 0L },
-            targetFifoUs = raw.getOrElse(14) { 0L },
-            bufferedUs = raw.getOrElse(15) { 0L },
-            groupSyncUs = raw.getOrElse(16) { 0L },
-            btMs = raw.getOrElse(17) { 0L },
-            prebufferReady = raw.getOrElse(18) { 0L },
-            codecMode = raw.getOrElse(19) { 0L },
-            estimatedLatencyTenthsMs = raw.getOrElse(20) { 0L },
-            codecLookaheadTenthsMs = raw.getOrElse(21) { 0L },
-            partyPacked = raw.getOrElse(22) { 0L },
-            partySyncMs = raw.getOrElse(23) { 0L },
-            vuPeak = raw.getOrElse(24) { 0L }
-        )
+        fun fromRaw(raw: LongArray): TelemetrySnapshot {
+            val peak = raw.getOrElse(24) { 0L }
+            val vuL = if (raw.size > 25) raw[25] else peak
+            val vuR = if (raw.size > 26) raw[26] else peak
+            val mismatch = if (raw.size > 27) raw[27] != 0L else false
+            val hostSynced = if (raw.size > 28) raw[28] else 0L
+            return TelemetrySnapshot(
+                rxPackets = raw.getOrElse(0) { 0L },
+                losslessFrames = raw.getOrElse(1) { 0L },
+                fecHealed = raw.getOrElse(2) { 0L },
+                wsolaPlc = raw.getOrElse(3) { 0L },
+                clockDriftPpm = raw.getOrElse(4) { 0L },
+                authErrors = raw.getOrElse(5) { 0L },
+                hostSilenceSec = raw.getOrElse(6) { 0L },
+                dtxSilent = raw.getOrElse(7) { 0L },
+                hostVolumePct = raw.getOrElse(8) { 0L },
+                groupDelayMs = raw.getOrElse(9) { 0L },
+                dacMs = raw.getOrElse(10) { 0L },
+                packetizationUs = raw.getOrElse(11) { 0L },
+                jitterUs = raw.getOrElse(12) { 0L },
+                adaptiveUs = raw.getOrElse(13) { 0L },
+                targetFifoUs = raw.getOrElse(14) { 0L },
+                bufferedUs = raw.getOrElse(15) { 0L },
+                groupSyncUs = raw.getOrElse(16) { 0L },
+                btMs = raw.getOrElse(17) { 0L },
+                prebufferReady = raw.getOrElse(18) { 0L },
+                codecMode = raw.getOrElse(19) { 0L },
+                estimatedLatencyTenthsMs = raw.getOrElse(20) { 0L },
+                codecLookaheadTenthsMs = raw.getOrElse(21) { 0L },
+                partyPacked = raw.getOrElse(22) { 0L },
+                partySyncMs = raw.getOrElse(23) { 0L },
+                vuPeak = peak,
+                stereoVuLeft = vuL,
+                stereoVuRight = vuR,
+                wireProtocolMismatch = mismatch,
+                hostSyncedStatePacked = hostSynced
+            )
+        }
     }
 }
 
+@Immutable
 data class AudioShareUiState(
-    val selectedTab: Int = 0,
+    val selectedTab: Int = 0, // 0 = Listen, 1 = Broadcast (in Live Stage)
     val hostAddress: String = "192.168.42.129:65530",
     val pinCode: String = "",
     val isConnected: Boolean = false,
@@ -137,6 +180,7 @@ data class AudioShareUiState(
     val dolbyEffects: Boolean = false,
     val latencyDebug: Boolean = false,
     val channelRole: Int = 0,
+    val streamPreset: Int = 0,
     val qualityMode: Int = 0,
     val compressedBitrateKbps: Int = 256,
     val btDelayOverrideMs: Int = 0,
@@ -145,20 +189,37 @@ data class AudioShareUiState(
     val partyCodecProfile: Int = 0,
     val partyBitrateKbps: Int = 256,
     val partyCapturePackages: Set<String> = emptySet(),
-    val showManualConnect: Boolean = false,
-    val showTelemetryDrawer: Boolean = false,
-    val showEqDrawer: Boolean = false,
-    val showCodecDrawer: Boolean = false,
+    val useMaterialYou: Boolean = false,
+    val m3ColorSeed: String = MaterialYouSeed.SAGE.key,
+    val exclusiveAudioFocus: Boolean = true,
+    val stopOnDisconnect: Boolean = true,
+    val mediaStyleNotification: Boolean = true,
+    val perRouteProfilesEnabled: Boolean = true,
+    val activeOutputRoute: String = "Speaker",
+    val showLiveStageOverride: Boolean = false,
+    val wireProtocolMismatch: Boolean = false,
+    val savedWolHosts: List<WolHostEntry> = emptyList(),
     val discoveredHosts: List<DiscoveredHostItem> = emptyList(),
     val btEarbudsDetected: Boolean = false,
-    // One-shot gesture guards that used to be Compose-local; keeping them in
-    // the ViewModel means a permission dialog surviving rotation no longer
-    // silently drops the pending action.
     val pendingInternalAudioCast: Boolean = false,
-    val partySilenceWarning: Boolean = false
+    val partySilenceWarning: Boolean = false,
+    // Hoisted rotation-safe UI workflow state (survives configuration changes)
+    val activeSheet: ActiveSheet = ActiveSheet.NONE,
+    val awaitingConnectResult: Boolean = false,
+    val connectAttemptId: Int = 0,
+    val lastHandledAuthFailures: Long = 0L,
+    val promptedSilentRejectAttempt: Int = -1,
+    val pendingAuthFailureAbort: Boolean = false,
+    val manualAuthError: String? = null,
+    val manualAuthInfo: String? = null,
+    val manualPinTargetOnly: Boolean = false,
+    val manualPinUserEdited: Boolean = false,
+    val protocolMismatchDismissed: Boolean = false,
+    val pendingLocalNetworkAction: PendingLocalNetworkAction? = null,
+    val lastObservedRoute: String? = null
 )
 
-/** Rotation-safe state holder for the Compose UI. */
+/** Rotation-safe state holder for the modular Compose UI. */
 class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
 
@@ -167,6 +228,10 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _telemetry = MutableStateFlow(TelemetrySnapshot())
     val telemetry: StateFlow<TelemetrySnapshot> = _telemetry.asStateFlow()
+
+    private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
+    val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
+    private var tickCounter = 0
 
     private fun loadInitial(): AudioShareUiState {
         val savedBitrate = prefs.getInt("target_bitrate_kbps", 256).let {
@@ -181,6 +246,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val hud = prefs.getBoolean("latency_debug", false)
         val savedHost =
             prefs.getString("last_host_addr", "192.168.42.129:65530") ?: "192.168.42.129:65530"
+        val savedSeed = prefs.getString("m3_color_seed", MaterialYouSeed.SAGE.key)
+            ?: MaterialYouSeed.SAGE.key
         return AudioShareUiState(
             hostAddress = savedHost,
             pinCode = HostPinStore.getPin(prefs, savedHost),
@@ -188,17 +255,17 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
             castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting,
             sleepRemainingMins = AudioEngineService.sleepRemainingMinutes,
-            preampGainDb = prefs.getFloat("gain_db", 0f),
-            bassDb = prefs.getFloat("bass_db", 0f),
-            vocalDb = prefs.getFloat("vocal_db", 0f),
-            trebleDb = prefs.getFloat("treble_db", 0f),
+            preampGainDb = prefs.getFloat("gain_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+            bassDb = prefs.getFloat("bass_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            vocalDb = prefs.getFloat("vocal_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            trebleDb = prefs.getFloat("treble_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
             nightMode = prefs.getBoolean("night_mode", false),
             crossfeed = prefs.getBoolean("crossfeed", false),
             gamingLock = prefs.getBoolean("gaming_lock", false),
             dolbyEffects = prefs.getBoolean("dolby_fx", false),
             latencyDebug = hud,
-            showTelemetryDrawer = hud,
             channelRole = prefs.getInt("channel_role", 0),
+            streamPreset = prefs.getInt("stream_preset", 0).coerceIn(0, 2),
             qualityMode = prefs.getInt("quality_mode", 0),
             compressedBitrateKbps = savedBitrate,
             btDelayOverrideMs = prefs.getInt("bt_delay_override_ms", 0),
@@ -206,12 +273,118 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             muteHostSpeakerInParty = prefs.getBoolean("party_mute_local", true),
             partyCodecProfile = savedPartyCodec,
             partyBitrateKbps = savedPartyBitrate,
-            partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet()
+            partyCapturePackages = prefs.getStringSet("party_capture_packages", emptySet())?.toSet() ?: emptySet(),
+            useMaterialYou = prefs.getBoolean("material_you_enabled", false),
+            m3ColorSeed = savedSeed,
+            exclusiveAudioFocus = prefs.getBoolean("exclusive_audio_focus", true),
+            stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true),
+            mediaStyleNotification = prefs.getBoolean("media_style_notification", true),
+            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", true),
+            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
         )
     }
 
     fun update(block: (AudioShareUiState) -> AudioShareUiState) {
         _uiState.update(block)
+    }
+
+    fun setMaterialYouEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("material_you_enabled", enabled).apply()
+        _uiState.update { it.copy(useMaterialYou = enabled) }
+    }
+
+    fun setM3ColorSeed(seed: String) {
+        prefs.edit().putString("m3_color_seed", seed).apply()
+        _uiState.update { it.copy(m3ColorSeed = seed) }
+    }
+
+    fun setExclusiveAudioFocus(enabled: Boolean) {
+        prefs.edit().putBoolean("exclusive_audio_focus", enabled).apply()
+        _uiState.update { it.copy(exclusiveAudioFocus = enabled) }
+    }
+
+    fun setStopOnDisconnect(enabled: Boolean) {
+        prefs.edit().putBoolean("stop_on_disconnect", enabled).apply()
+        _uiState.update { it.copy(stopOnDisconnect = enabled) }
+    }
+
+    fun setMediaStyleNotification(enabled: Boolean) {
+        prefs.edit().putBoolean("media_style_notification", enabled).apply()
+        _uiState.update { it.copy(mediaStyleNotification = enabled) }
+    }
+
+    fun setPerRouteProfilesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
+        _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
+    }
+
+    fun setActiveOutputRoute(route: String) {
+        if (_uiState.value.activeOutputRoute != route) {
+            _uiState.update { it.copy(activeOutputRoute = route) }
+        }
+    }
+
+    private fun routeKey(route: String): String = when (route) {
+        "Wired", "USB", "Bluetooth", "Speaker" -> route
+        else -> "Speaker"
+    }
+
+    fun loadRouteProfile(route: String): RouteDspProfile? {
+        val key = routeKey(route)
+        if (!prefs.getBoolean("route_prof_${key}_saved", false)) return null
+        return RouteDspProfile(
+            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f }
+        )
+    }
+
+    fun saveRouteProfile(route: String, preamp: Float, bass: Float, vocal: Float, treble: Float) {
+        val key = routeKey(route)
+        prefs.edit()
+            .putBoolean("route_prof_${key}_saved", true)
+            .putFloat("route_prof_${key}_preamp", preamp)
+            .putFloat("route_prof_${key}_bass", bass)
+            .putFloat("route_prof_${key}_vocal", vocal)
+            .putFloat("route_prof_${key}_treble", treble)
+            .apply()
+    }
+
+    fun resetRouteProfile(route: String) {
+        val key = routeKey(route)
+        prefs.edit()
+            .remove("route_prof_${key}_saved")
+            .remove("route_prof_${key}_preamp")
+            .remove("route_prof_${key}_bass")
+            .remove("route_prof_${key}_vocal")
+            .remove("route_prof_${key}_treble")
+            .apply()
+    }
+
+    fun saveWolHost(name: String, mac: String, lastIp: String = ""): Boolean {
+        if (WakeOnLanHelper.parseMacBytes(mac) == null) return false
+        val updated = WakeOnLanHelper.saveHost(prefs, name, mac, lastIp)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+        return true
+    }
+
+    fun removeWolHost(mac: String) {
+        val updated = WakeOnLanHelper.removeHost(prefs, mac)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+    }
+
+    /** v1.1 hook: plays a 1 kHz speaker identification chime. */
+    fun triggerPingChime(): Boolean = AudioEngineService.triggerPingChime()
+
+    /** Exports a 30s rolling audio snapshot WAV to Music/AudioShareUltra (MediaStore on Q+). */
+    fun exportSnapshotWav(context: Context): SnapshotExportResult =
+        AudioEngineService.exportSnapshotWav(context)
+
+    fun updateDiscoveredHosts(hosts: List<DiscoveredHostItem>) {
+        if (_uiState.value.discoveredHosts != hosts) {
+            _uiState.update { it.copy(discoveredHosts = hosts) }
+        }
     }
 
     /**
@@ -230,20 +403,82 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()
+        _latencyHistory.value = emptyList()
+        tickCounter = 0
+        if (_uiState.value.wireProtocolMismatch) {
+            _uiState.update { it.copy(wireProtocolMismatch = false) }
+        }
     }
 
     /**
      * Publishes a 16 Hz telemetry tick on [telemetry] without touching
-     * [uiState] unless [AudioShareUiState.btEarbudsDetected] actually changes,
-     * so leaf composables recompose independently of the full screen.
+     * [uiState] unless [AudioShareUiState.btEarbudsDetected] or
+     * [AudioShareUiState.wireProtocolMismatch] actually changes.
      */
+    private var lastAppliedHostStateRev: Long = 0L
+    private var wasConnectedForHostSync: Boolean = false
+
     fun updateTelemetry(raw: LongArray) {
         val snap = TelemetrySnapshot.fromRaw(raw)
         _telemetry.value = snap
+        tickCounter += 1
+        if (tickCounter % 4 == 0 && snap.estimatedLatencyTenthsMs > 0L) {
+            val ms = snap.estimatedLatencyTenthsMs / 10f
+            _latencyHistory.update { hist ->
+                val next = if (hist.size >= 48) hist.drop(hist.size - 47) + ms else hist + ms
+                next
+            }
+        }
         val btDetected = snap.btMs > 0L
-        if (_uiState.value.btEarbudsDetected != btDetected) {
+        val mismatch = snap.wireProtocolMismatch
+        val isConnectedNow = _uiState.value.isConnected
+        val justConnected = isConnectedNow && !wasConnectedForHostSync
+        wasConnectedForHostSync = isConnectedNow
+        val hostPacked = snap.hostSyncedStatePacked
+        if (!isConnectedNow || hostPacked == 0L) {
+            lastAppliedHostStateRev = 0L
+        }
+        val hostRev = (hostPacked ushr 16) and 0xFFFFL
+        val applyHostState = isConnectedNow &&
+            hostRev != 0L &&
+            hostRev != lastAppliedHostStateRev
+        if (applyHostState) {
+            lastAppliedHostStateRev = hostRev
+        }
+        // On a fresh connect before ASULHST3 arrives (or on legacy hosts that
+        // never send ASULHST3), align live session UI to the native engine's
+        // neutral startup state (Balanced, Auto, gamingLock=false) without
+        // modifying SharedPreferences.
+        val resetForFreshConnect = justConnected && !applyHostState
+        val hostPreset = (hostPacked and 0x0FL).toInt().coerceIn(0, 2)
+        val hostQuality = ((hostPacked ushr 4) and 0x0FL).toInt().coerceIn(0, 4)
+        val hostGamingLock = ((hostPacked ushr 12) and 0x1L) != 0L
+
+        if (applyHostState ||
+            resetForFreshConnect ||
+            _uiState.value.btEarbudsDetected != btDetected ||
+            _uiState.value.wireProtocolMismatch != mismatch
+        ) {
             _uiState.update { st ->
-                if (st.btEarbudsDetected == btDetected) st else st.copy(btEarbudsDetected = btDetected)
+                st.copy(
+                    btEarbudsDetected = btDetected,
+                    wireProtocolMismatch = mismatch,
+                    streamPreset = when {
+                        applyHostState -> hostPreset
+                        resetForFreshConnect -> 0
+                        else -> st.streamPreset
+                    },
+                    qualityMode = when {
+                        applyHostState -> hostQuality
+                        resetForFreshConnect -> 0
+                        else -> st.qualityMode
+                    },
+                    gamingLock = when {
+                        applyHostState -> hostGamingLock
+                        resetForFreshConnect -> false
+                        else -> st.gamingLock
+                    }
+                )
             }
         }
     }

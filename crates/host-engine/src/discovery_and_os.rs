@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::io::BufRead;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Child;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -124,6 +124,48 @@ pub(crate) fn pactl_command() -> Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_stdout(args: &[&str]) -> Option<String> {
+    let o = pactl_command().args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_stdout_trimmed(args: &[&str]) -> Option<String> {
+    let s = pactl_stdout(args)?;
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_run(args: &[&str]) -> bool {
+    pactl_command()
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn load_audioshare_null_sink_module() -> Option<String> {
+    pactl_stdout_trimmed(&[
+        "load-module",
+        "module-null-sink",
+        "sink_name=AudioShare_Ultra",
+        "sink_properties=device.description=AudioShare_Wireless_Speaker",
+    ])
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WindowsGuid {
+    pub(crate) data1: u32,
+    pub(crate) data2: u16,
+    pub(crate) data3: u16,
+    pub(crate) data4: [u8; 8],
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredHost {
     pub hostname: String,
@@ -167,12 +209,15 @@ impl DiscoveryBeacon {
                 // per-interface (local_ip, broadcast_addr) pairs and refresh only every 5 s.
                 let mut iface_targets: Vec<(Ipv4Addr, SocketAddr)> = Vec::new();
                 let mut last_iface_scan: Option<Instant> = None;
+                let mut last_encrypted: Option<bool> = None;
+                let mut cached_payload = String::new();
                 while run_clone.load(Ordering::Relaxed) {
-                    let payload = beacon_payload(
-                        &host_label,
-                        stream_port,
-                        encrypted.load(Ordering::Relaxed),
-                    );
+                    let enc = encrypted.load(Ordering::Relaxed);
+                    if last_encrypted != Some(enc) {
+                        cached_payload = beacon_payload(&host_label, stream_port, enc);
+                        last_encrypted = Some(enc);
+                    }
+                    let payload = cached_payload.as_str();
                     let _ = sock.send_to(
                         payload.as_bytes(),
                         SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)),
@@ -296,6 +341,7 @@ impl DiscoveryScanner {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
                 let mut buf = [0u8; 256];
                 let mut last_mcast_refresh = Instant::now();
+                let mut last_prune = Instant::now();
 
                 while run_clone.load(Ordering::Relaxed) {
                     // While paused (e.g. the app is in the background or a
@@ -333,6 +379,7 @@ impl DiscoveryScanner {
                             }
                         }
                     }
+                    let mut pruned_in_insert = false;
                     if let Ok((len, src)) = sock.recv_from(&mut buf) {
                         // The thread may have been blocked inside recv_from when
                         // a pause was requested, so re-check before processing.
@@ -371,14 +418,24 @@ impl DiscoveryScanner {
                                             last_seen: Instant::now(),
                                         },
                                     );
+                                    if last_prune.elapsed() >= Duration::from_secs(1) {
+                                        hosts.retain(|_, v| {
+                                            v.last_seen.elapsed() < Duration::from_secs(4)
+                                        });
+                                        last_prune = Instant::now();
+                                        pruned_in_insert = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    hosts_clone
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                    if !pruned_in_insert && last_prune.elapsed() >= Duration::from_secs(1) {
+                        hosts_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                        last_prune = Instant::now();
+                    }
                 }
             })
             .ok();
@@ -438,6 +495,32 @@ fn adb_reverse_targets<'a>(
         .filter(|serial| periodic || !armed.contains(serial.as_str()))
         .map(String::as_str)
         .collect()
+}
+
+/// Plan which attached ADB serials need `adb reverse` on this poll.
+///
+/// Unplugged serials are pruned from `armed` so re-plugging a second phone
+/// while another is actively streaming re-arms it immediately. Periodic
+/// re-arming is suppressed whenever `active_sessions > 0` so live USB/ADB
+/// audio tunnels are never disrupted, while newly attached serials are always
+/// returned for immediate arming.
+fn plan_adb_poll_targets<'a>(
+    serials: &'a [String],
+    armed: &mut HashSet<String>,
+    active_sessions: usize,
+    periodic_due: bool,
+) -> Vec<&'a str> {
+    armed.retain(|s| serials.iter().any(|cur| cur == s));
+    let periodic = active_sessions == 0 && periodic_due;
+    adb_reverse_targets(serials, armed, periodic)
+}
+
+/// Number of 50 ms sleep ticks between `adb devices` polls: 2 s when idle,
+/// stretched to 4 s while an ADB session is actively streaming to keep
+/// discovery gentle without starving newly plugged-in phones.
+#[inline]
+const fn adb_poll_interval_ticks(active_sessions: usize) -> usize {
+    if active_sessions > 0 { 80 } else { 40 }
 }
 
 /// Run an `adb` CLI command with periodic `running` checks so `Drop` can kill
@@ -509,82 +592,98 @@ impl AdbUsbWatcher {
                 // so a reattached device is armed immediately.
                 let mut armed_serials: HashSet<String> = HashSet::new();
                 while run_clone.load(Ordering::Relaxed) {
-                    // Pause `adb devices` / `adb reverse` polling while an ADB
-                    // audio session is active so discovery never contends with
-                    // the live USB/ADB audio tunnel.
-                    if watcher_sessions.load(Ordering::Acquire) == 0 {
-                        // Enumerate all attached ADB devices in the "device" state so
-                        // `adb reverse` still succeeds when multiple phones or an
-                        // emulator + phone are connected simultaneously (bare
-                        // `adb get-state` / `adb reverse` fails with "more than one
-                        // device/emulator").
-                        let serials: Vec<String> = run_adb_interruptible(
-                            &["devices"],
-                            &run_clone,
-                            Duration::from_secs(3),
-                            true,
-                        )
-                        .filter(|o| o.status.success())
-                        .map(|o| {
-                            String::from_utf8_lossy(&o.stdout)
-                                .lines()
-                                .skip(1)
-                                .filter_map(|line| {
-                                    let mut parts = line.split_whitespace();
-                                    let serial = parts.next()?;
-                                    let state = parts.next()?;
-                                    if state == "device" && !serial.is_empty() {
-                                        Some(serial.to_string())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                        let has_device = !serials.is_empty();
-
-                        usb_clone.store(has_device, Ordering::Relaxed);
-
-                        // `adb reverse` is not durable across a USB cable yank or
-                        // an ADB daemon restart: the tunnel silently disappears
-                        // while `adb devices` still reports a device. Re-arm on
-                        // initial attach, and periodically only while no session
-                        // is active so discovery never competes with a live
-                        // audio tunnel.
-                        if has_device {
-                            let periodic = watcher_sessions.load(Ordering::Acquire) == 0
-                                && last_reverse
-                                    .map(|t| t.elapsed() >= Duration::from_secs(10))
-                                    .unwrap_or(true);
-                            let targets = adb_reverse_targets(&serials, &armed_serials, periodic);
-                            if !targets.is_empty() {
-                                let port_spec = format!("tcp:{}", port);
-                                for serial in targets {
-                                    if watcher_sessions.load(Ordering::Acquire) > 0
-                                        || !run_clone.load(Ordering::Relaxed)
-                                    {
-                                        break;
-                                    }
-                                    let _ = run_adb_interruptible(
-                                        &["-s", serial, "reverse", &port_spec, &port_spec],
-                                        &run_clone,
-                                        Duration::from_secs(3),
-                                        false,
-                                    );
-                                    armed_serials.insert(serial.to_string());
+                    // Enumerate all attached ADB devices in the "device" state so
+                    // `adb reverse` still succeeds when multiple phones or an
+                    // emulator + phone are connected simultaneously (bare
+                    // `adb get-state` / `adb reverse` fails with "more than one
+                    // device/emulator"). Keep polling gently even while a session
+                    // is active so a 2nd newly plugged-in phone is still armed.
+                    let serials: Vec<String> = run_adb_interruptible(
+                        &["devices"],
+                        &run_clone,
+                        Duration::from_secs(3),
+                        true,
+                    )
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .skip(1)
+                            .filter_map(|line| {
+                                let mut parts = line.split_whitespace();
+                                let serial = parts.next()?;
+                                let state = parts.next()?;
+                                if state == "device" && !serial.is_empty() {
+                                    Some(serial.to_string())
+                                } else {
+                                    None
                                 }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    let has_device = !serials.is_empty();
+
+                    usb_clone.store(has_device, Ordering::Relaxed);
+
+                    // `adb reverse` is not durable across a USB cable yank or
+                    // an ADB daemon restart: the tunnel silently disappears
+                    // while `adb devices` still reports a device. Re-arm newly
+                    // attached serials immediately (even during active streaming)
+                    // and only run periodic re-arming when no session is active.
+                    if has_device {
+                        let active = watcher_sessions.load(Ordering::Acquire);
+                        let periodic_due = last_reverse
+                            .map(|t| t.elapsed() >= Duration::from_secs(10))
+                            .unwrap_or(true);
+                        let targets = plan_adb_poll_targets(
+                            &serials,
+                            &mut armed_serials,
+                            active,
+                            periodic_due,
+                        );
+                        if !targets.is_empty() {
+                            let port_spec = format!("tcp:{}", port);
+                            let mut any_armed = false;
+                            for serial in targets {
+                                if !run_clone.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                // If a session became active mid-loop, skip periodic
+                                // re-arms of already-armed serials, but still arm
+                                // newly attached un-armed serials.
+                                if watcher_sessions.load(Ordering::Acquire) > 0
+                                    && armed_serials.contains(serial)
+                                {
+                                    continue;
+                                }
+                                let armed_ok = run_adb_interruptible(
+                                    &["-s", serial, "reverse", &port_spec, &port_spec],
+                                    &run_clone,
+                                    Duration::from_secs(3),
+                                    false,
+                                )
+                                .map(|o| o.status.success())
+                                .unwrap_or(false);
+                                if armed_ok {
+                                    armed_serials.insert(serial.to_string());
+                                    any_armed = true;
+                                }
+                            }
+                            if any_armed {
                                 last_reverse = Some(Instant::now());
                             }
-                        } else {
-                            armed_serials.clear();
-                            last_reverse = None;
                         }
+                    } else {
+                        armed_serials.clear();
+                        last_reverse = None;
                     }
                     // Poll `run_clone` every 50 ms instead of blocking in an
-                    // uninterruptible 2 s sleep so `AdbUsbWatcher::drop()`
-                    // returns immediately without freezing the desktop GUI.
-                    for _ in 0..40 {
+                    // uninterruptible sleep so `AdbUsbWatcher::drop()` returns
+                    // immediately without freezing the desktop GUI.
+                    let sleep_ticks =
+                        adb_poll_interval_ticks(watcher_sessions.load(Ordering::Acquire));
+                    for _ in 0..sleep_ticks {
                         if !run_clone.load(Ordering::Relaxed) {
                             break;
                         }
@@ -822,37 +921,106 @@ fn udp_recv_nonblocking(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<u
     }
 }
 
+#[inline]
+fn adb_payload_subframes(payload: &[u8]) -> usize {
+    if payload.len() >= 2 && payload[0] == audioshare_protocol::wire::WIRE_MAGIC {
+        ((payload[1] >> 3) & 0x07).clamp(1, 4) as usize
+    } else {
+        1
+    }
+}
+
+/// Stamp the 2-byte big-endian length prefix in-place ahead of a UDP payload
+/// already received into `&mut direct_buf[2..2 + payload_len]`.
+/// Returns `Some((framed_len, subframes))`, or `None` if `payload_len` is out of range.
+#[inline]
+fn stamp_adb_frame_prefix(
+    direct_buf: &mut [u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD],
+    payload_len: usize,
+) -> Option<(usize, usize)> {
+    if payload_len == 0 || payload_len > crate::MAX_SAFE_UDP_PAYLOAD {
+        return None;
+    }
+    let subframes = adb_payload_subframes(&direct_buf[2..2 + payload_len]);
+    direct_buf[0..2].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    Some((2 + payload_len, subframes))
+}
+
 #[derive(Clone)]
 struct AdbQueuedFrame {
     subframes: usize,
-    framed_len: usize,
-    framed: [u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD],
+    write_offset: usize,
+    framed: Vec<u8>,
 }
 
 impl AdbQueuedFrame {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_udp_payload(payload: &[u8]) -> Option<Self> {
+        Self::from_udp_payload_reusing(payload, None)
+    }
+
+    fn from_udp_payload_reusing(payload: &[u8], reuse: Option<Vec<u8>>) -> Option<Self> {
         let len = payload.len();
         if len == 0 || len > crate::MAX_SAFE_UDP_PAYLOAD {
             return None;
         }
-        let subframes = if len >= 2 && payload[0] == audioshare_protocol::wire::WIRE_MAGIC {
-            ((payload[1] >> 3) & 0x07).clamp(1, 4) as usize
-        } else {
-            1
-        };
-        let mut framed = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
-        framed[0..2].copy_from_slice(&(len as u16).to_be_bytes());
-        framed[2..2 + len].copy_from_slice(payload);
+        let subframes = adb_payload_subframes(payload);
+        let mut framed = reuse.unwrap_or_else(|| Vec::with_capacity(2 + len));
+        framed.clear();
+        framed.extend_from_slice(&(len as u16).to_be_bytes());
+        framed.extend_from_slice(payload);
         Some(Self {
             subframes,
-            framed_len: 2 + len,
+            write_offset: 0,
             framed,
         })
+    }
+
+    fn from_framed_slice_reusing(
+        framed_slice: &[u8],
+        subframes: usize,
+        write_offset: usize,
+        reuse: Option<Vec<u8>>,
+    ) -> Self {
+        let mut framed = reuse.unwrap_or_else(|| Vec::with_capacity(framed_slice.len()));
+        framed.clear();
+        framed.extend_from_slice(framed_slice);
+        Self {
+            subframes,
+            write_offset,
+            framed,
+        }
+    }
+}
+
+#[inline]
+fn recycle_adb_buf(free_bufs: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if free_bufs.len() < ADB_OUT_QUEUE_CAP {
+        buf.clear();
+        free_bufs.push(buf);
+    }
+}
+
+/// Pop the oldest *unsent* frame (`write_offset == 0`) so a partially-written
+/// head frame already on the TCP wire is never dropped mid-frame.
+#[inline]
+fn pop_oldest_sheddable_adb_frame(
+    queue: &mut VecDeque<AdbQueuedFrame>,
+) -> Option<AdbQueuedFrame> {
+    if queue.front().is_some_and(|f| f.write_offset > 0) {
+        if queue.len() > 1 {
+            queue.remove(1)
+        } else {
+            None
+        }
+    } else {
+        queue.pop_front()
     }
 }
 
 /// Push one datagram into the bounded outbound ADB queue and shed the oldest
-/// whole datagrams whenever queued audio exceeds `max_subframes`.
+/// whole unsent datagrams whenever queued audio exceeds `max_subframes`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn push_and_shed_adb_frame(
     queue: &mut VecDeque<AdbQueuedFrame>,
     queued_subframes: &mut usize,
@@ -860,10 +1028,24 @@ fn push_and_shed_adb_frame(
     max_subframes: usize,
     max_cap: usize,
 ) -> usize {
+    push_and_shed_adb_frame_reusing(queue, queued_subframes, frame, max_subframes, max_cap, None)
+}
+
+fn push_and_shed_adb_frame_reusing(
+    queue: &mut VecDeque<AdbQueuedFrame>,
+    queued_subframes: &mut usize,
+    frame: AdbQueuedFrame,
+    max_subframes: usize,
+    max_cap: usize,
+    mut free_bufs: Option<&mut Vec<Vec<u8>>>,
+) -> usize {
     let mut dropped = 0usize;
     while queue.len() >= max_cap {
-        if let Some(old) = queue.pop_front() {
+        if let Some(old) = pop_oldest_sheddable_adb_frame(queue) {
             *queued_subframes = queued_subframes.saturating_sub(old.subframes);
+            if let Some(pool) = free_bufs.as_deref_mut() {
+                recycle_adb_buf(pool, old.framed);
+            }
             dropped += 1;
         } else {
             break;
@@ -871,15 +1053,93 @@ fn push_and_shed_adb_frame(
     }
     *queued_subframes += frame.subframes;
     queue.push_back(frame);
-    while *queued_subframes > max_subframes && queue.len() > 1 {
-        if let Some(old) = queue.pop_front() {
+    let min_keep = if queue.front().is_some_and(|f| f.write_offset > 0) {
+        2
+    } else {
+        1
+    };
+    while *queued_subframes > max_subframes && queue.len() > min_keep {
+        if let Some(old) = pop_oldest_sheddable_adb_frame(queue) {
             *queued_subframes = queued_subframes.saturating_sub(old.subframes);
+            if let Some(pool) = free_bufs.as_deref_mut() {
+                recycle_adb_buf(pool, old.framed);
+            }
             dropped += 1;
         } else {
             break;
         }
     }
     dropped
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectWriteOutcome {
+    Complete,
+    Queued,
+    Partial(usize),
+}
+
+/// Attempt a zero-copy direct write of an already-framed packet (`[u16_be len][payload]`)
+/// when the outbound queue is empty. Falls back to `queue` only on `WouldBlock` or
+/// a partial write (`0 < n < framed.len()`).
+#[allow(clippy::too_many_arguments)]
+fn try_write_adb_frame_direct<W: Write>(
+    writer: &mut W,
+    framed: &[u8],
+    subframes: usize,
+    queue: &mut VecDeque<AdbQueuedFrame>,
+    queued_subframes: &mut usize,
+    free_bufs: &mut Vec<Vec<u8>>,
+    alive: &AtomicBool,
+    running: &AtomicBool,
+) -> std::io::Result<DirectWriteOutcome> {
+    loop {
+        if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "ADB TCP session stopping",
+            ));
+        }
+        match writer.write(framed) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "ADB TCP write returned 0 bytes",
+                ));
+            }
+            Ok(n) if n >= framed.len() => return Ok(DirectWriteOutcome::Complete),
+            Ok(n) => {
+                let frame = AdbQueuedFrame::from_framed_slice_reusing(
+                    framed,
+                    subframes,
+                    n,
+                    free_bufs.pop(),
+                );
+                *queued_subframes += frame.subframes;
+                queue.push_back(frame);
+                return Ok(DirectWriteOutcome::Partial(n));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let frame = AdbQueuedFrame::from_framed_slice_reusing(
+                    framed,
+                    subframes,
+                    0,
+                    free_bufs.pop(),
+                );
+                push_and_shed_adb_frame_reusing(
+                    queue,
+                    queued_subframes,
+                    frame,
+                    ADB_OUT_MAX_QUEUED_SUBFRAMES,
+                    ADB_OUT_QUEUE_CAP,
+                    Some(free_bufs),
+                );
+                return Ok(DirectWriteOutcome::Queued);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Bridge one `adb reverse` TCP connection to the local UDP `HostEngine`
@@ -917,6 +1177,21 @@ fn spawn_host_adb_tcp_session(
     // backpressure (`WSAEWOULDBLOCK`). Explicitly restore blocking mode!
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let quickack: libc::c_int = 1;
+        // Eliminate 40 ms Linux delayed-ACK stalls on small `ASULCTR3` control packets.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                &quickack as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&quickack) as libc::socklen_t,
+            );
+        }
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     {
@@ -1003,24 +1278,15 @@ fn spawn_host_adb_tcp_session(
         .name("as-ultra-adb-out".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
-            let mut pkt_buf = [0u8; crate::MAX_SAFE_UDP_PAYLOAD];
+            let mut direct_buf = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
             let mut queue: VecDeque<AdbQueuedFrame> = VecDeque::with_capacity(ADB_OUT_QUEUE_CAP);
+            let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(ADB_OUT_QUEUE_CAP);
             let mut queued_subframes: usize = 0;
 
             while alive_out.load(Ordering::Relaxed) && run_out.load(Ordering::Relaxed) {
                 if queue.is_empty() {
-                    match udp_rx.recv(&mut pkt_buf) {
-                        Ok(len) => {
-                            if let Some(frame) = AdbQueuedFrame::from_udp_payload(&pkt_buf[..len]) {
-                                push_and_shed_adb_frame(
-                                    &mut queue,
-                                    &mut queued_subframes,
-                                    frame,
-                                    ADB_OUT_MAX_QUEUED_SUBFRAMES,
-                                    ADB_OUT_QUEUE_CAP,
-                                );
-                            }
-                        }
+                    let len = match udp_rx.recv(&mut direct_buf[2..]) {
+                        Ok(len) => len,
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::TimedOut
@@ -1030,21 +1296,44 @@ fn spawn_host_adb_tcp_session(
                             continue;
                         }
                         Err(_) => break,
+                    };
+                    let Some((framed_len, subframes)) =
+                        stamp_adb_frame_prefix(&mut direct_buf, len)
+                    else {
+                        continue;
+                    };
+                    match try_write_adb_frame_direct(
+                        &mut tcp_writer,
+                        &direct_buf[..framed_len],
+                        subframes,
+                        &mut queue,
+                        &mut queued_subframes,
+                        &mut free_bufs,
+                        &alive_out,
+                        &run_out,
+                    ) {
+                        Ok(DirectWriteOutcome::Complete) => continue,
+                        Ok(DirectWriteOutcome::Queued | DirectWriteOutcome::Partial(_)) => {}
+                        Err(_) => break,
                     }
                 }
 
                 // Drain any additional buffered UDP datagrams and shed oldest
-                // whole datagrams above ~35 ms before starting a TCP write.
+                // whole unsent datagrams above ~35 ms before flushing the queued head.
                 for _ in 0..64 {
-                    match udp_recv_nonblocking(&udp_rx, &mut pkt_buf) {
+                    match udp_recv_nonblocking(&udp_rx, &mut direct_buf[2..]) {
                         Ok(len) => {
-                            if let Some(frame) = AdbQueuedFrame::from_udp_payload(&pkt_buf[..len]) {
-                                push_and_shed_adb_frame(
+                            if let Some(frame) = AdbQueuedFrame::from_udp_payload_reusing(
+                                &direct_buf[2..2 + len],
+                                free_bufs.pop(),
+                            ) {
+                                push_and_shed_adb_frame_reusing(
                                     &mut queue,
                                     &mut queued_subframes,
                                     frame,
                                     ADB_OUT_MAX_QUEUED_SUBFRAMES,
                                     ADB_OUT_QUEUE_CAP,
+                                    Some(&mut free_bufs),
                                 );
                             }
                         }
@@ -1061,14 +1350,14 @@ fn spawn_host_adb_tcp_session(
 
                 if let Some(front) = queue.pop_front() {
                     queued_subframes = queued_subframes.saturating_sub(front.subframes);
-                    if write_all_interruptible(
+                    let res = write_all_interruptible(
                         &mut tcp_writer,
-                        &front.framed[..front.framed_len],
+                        &front.framed[front.write_offset..],
                         &alive_out,
                         &run_out,
-                    )
-                    .is_err()
-                    {
+                    );
+                    recycle_adb_buf(&mut free_bufs, front.framed);
+                    if res.is_err() {
                         break;
                     }
                 }
@@ -1094,6 +1383,31 @@ impl Drop for AdbUsbWatcher {
     }
 }
 
+/// Dedicated NetworkManager connection profile name used on Linux so
+/// `stop_direct_hotspot()` tears down our hotspot cleanly without touching
+/// unrelated system profiles.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINUX_HOTSPOT_CON_NAME: &str = "AudioShare-Ultra-Hotspot";
+
+/// Validate Linux `nmcli` hotspot credentials before invoking `nmcli`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_linux_hotspot_credentials(ssid: &str, password: &str) -> Result<(), String> {
+    let trimmed = ssid.trim();
+    if trimmed.is_empty() {
+        return Err("Hotspot SSID cannot be empty".into());
+    }
+    if ssid.starts_with('-') || trimmed.starts_with('-') {
+        return Err("Hotspot SSID cannot start with '-'".into());
+    }
+    if password.starts_with('-') {
+        return Err("Hotspot password cannot start with '-'".into());
+    }
+    if password.len() < 8 {
+        return Err("Hotspot password must be at least 8 characters".into());
+    }
+    Ok(())
+}
+
 /// Validate Windows Wi-Fi Direct SoftAP credentials before stopping any active
 /// hotspot or spawning PowerShell.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1105,6 +1419,19 @@ fn validate_windows_softap_credentials(ssid: &str, password: &str) -> Result<(),
         return Err("Wi-Fi Direct SoftAP password must be at least 8 characters".into());
     }
     Ok(())
+}
+
+/// Build the Windows WinRT Wi-Fi Direct SoftAP holder script with a parent-PID
+/// watchdog so the hidden PowerShell process exits automatically if the host
+/// process crashes or is killed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_softap_script(ssid: &str, password: &str, parent_pid: u32) -> String {
+    let safe_ssid = ssid.replace('\'', "''");
+    let safe_pass = password.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop';          $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new();          $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive;          $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true;          $legacy = $pub.Advertisement.LegacySettings;          $legacy.IsEnabled = $true;          $legacy.Ssid = '{}';          $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new();          $cred.Password = '{}';          $legacy.Passphrase = $cred;          $pub.Start();          for ($i = 0; $i -lt 40; $i++) {{              $st = $pub.Status.ToString();              if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }}              if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }}              Start-Sleep -Milliseconds 100          }};          if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }};          while (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 5 }}",
+        safe_ssid, safe_pass, parent_pid
+    )
 }
 
 /// 1-Hop Wi-Fi Direct / SoftAP Hotspot Controller (Bypasses congested or AP-isolated routers)
@@ -1120,9 +1447,20 @@ impl DirectHotspotController {
     pub fn start_direct_5ghz_hotspot(ssid: &str, password: &str) -> Result<String, String> {
         #[cfg(target_os = "linux")]
         {
+            validate_linux_hotspot_credentials(ssid, password)?;
             let output = Command::new("nmcli")
                 .args([
-                    "device", "wifi", "hotspot", "ssid", ssid, "password", password, "band", "a",
+                    "device",
+                    "wifi",
+                    "hotspot",
+                    "con-name",
+                    LINUX_HOTSPOT_CON_NAME,
+                    "ssid",
+                    ssid,
+                    "password",
+                    password,
+                    "band",
+                    "a",
                 ])
                 .output()
                 .map_err(|e| format!("Failed to invoke nmcli: {}", e))?;
@@ -1141,34 +1479,12 @@ impl DirectHotspotController {
         {
             validate_windows_softap_credentials(ssid, password)?;
             Self::stop_direct_hotspot();
-            let safe_ssid = ssid.replace('\'', "''");
-            let safe_pass = password.replace('\'', "''");
             // Modern Windows 10/11 Wi-Fi Direct Legacy SoftAP (works without
             // an internet connection and on WDI Wi-Fi 6/6E/7 drivers where
             // `netsh wlan start hostednetwork` was removed). The SoftAP stays
-            // active for the lifetime of this hidden holder process.
-            let script = format!(
-                "$ErrorActionPreference = 'Stop'; \
-                 $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new(); \
-                 $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive; \
-                 $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true; \
-                 $legacy = $pub.Advertisement.LegacySettings; \
-                 $legacy.IsEnabled = $true; \
-                 $legacy.Ssid = '{}'; \
-                 $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new(); \
-                 $cred.Password = '{}'; \
-                 $legacy.Passphrase = $cred; \
-                 $pub.Start(); \
-                 for ($i = 0; $i -lt 40; $i++) {{ \
-                     $st = $pub.Status.ToString(); \
-                     if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }} \
-                     if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }} \
-                     Start-Sleep -Milliseconds 100 \
-                 }}; \
-                 if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }}; \
-                 while ($true) {{ Start-Sleep -Seconds 3600 }}",
-                safe_ssid, safe_pass
-            );
+            // active for the lifetime of this hidden holder process (and exits
+            // within 5 s if our parent PID terminates unexpectedly).
+            let script = build_windows_softap_script(ssid, password, std::process::id());
             let encoded = encode_powershell_utf16le_base64(&script);
             let mut child = silent_command("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
@@ -1254,7 +1570,7 @@ impl DirectHotspotController {
         #[cfg(target_os = "linux")]
         {
             let _ = Command::new("nmcli")
-                .args(["connection", "down", "Hotspot"])
+                .args(["connection", "down", LINUX_HOTSPOT_CON_NAME])
                 .output();
         }
         #[cfg(target_os = "windows")]
@@ -1290,12 +1606,104 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-/// Returns `true` if Windows Defender Firewall already has the inbound
-/// `AudioShare_Ultra_UDP` allow rule (does not require Administrator rights).
+/// Normalize a Windows executable path for firewall rule matching by mapping
+/// verbatim UNC prefixes (`\\?\UNC\` / `\\?\unc\`) to `\\`, stripping any
+/// remaining `\\?\` prefix, normalizing `/` to `\`, and trimming whitespace.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_windows_exe_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', r"\");
+    if normalized
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &normalized[8..])
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+/// Escape a string for safe embedding inside a PowerShell single-quoted literal.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn escape_powershell_single_quoted(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Build the PowerShell probe script that verifies:
+/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled and covers
+///    `Any` or `Public` profiles (not `Private`-only), AND
+/// 2. No enabled inbound `Block` rule exists for the current executable
+///    (Windows Firewall always evaluates explicit per-executable Block rules
+///    before port Allow rules — e.g. when `audioshare-gui.exe` was dismissed
+///    in the Windows Security Alert while `as-ultra.exe` was allowed).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_probe_script(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "$udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
+         Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') } | \
+         Select-Object -First 1)\n\
+         $exeBlocked = $false\n",
+    );
+    if !norm.is_empty() {
+        let escaped = escape_powershell_single_quoted(&norm);
+        script.push_str(&format!(
+            "$exe = '{escaped}'\n\
+             $exeBlocked = [bool](Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
+             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Block' }} | \
+             Select-Object -First 1)\n"
+        ));
+    }
+    script.push_str("if ($udpOk -and -not $exeBlocked) { 'OK' }\n");
+    script
+}
+
+/// Build the elevated PowerShell script that:
+/// 1. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
+/// 2. Purges any Windows auto-generated inbound `Block` rules bound to the
+///    current executable (since Block overrides Allow in Windows Firewall), and
+/// 3. Adds inbound `Allow` rules for UDP 65530-65532 and `current_exe()` across
+///    `profile=any` (Private + Public/Hotspot + Domain).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_open_script(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
+         netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n",
+    );
+    if !norm.is_empty() {
+        let escaped = escape_powershell_single_quoted(&norm);
+        script.push_str(&format!(
+            "$exe = '{escaped}'\n\
+             Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
+             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block' }} | \
+             Remove-NetFirewallRule -ErrorAction SilentlyContinue\n\
+             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
+        ));
+    }
+    script.push_str(
+        "netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
+    );
+    script
+}
+
+/// Returns `true` if Windows Defender Firewall has the inbound
+/// `AudioShare_Ultra_UDP` allow rule AND no enabled inbound `Block` rule on
+/// the current executable (does not require Administrator rights).
 /// Always returns `true` on non-Windows platforms.
 pub fn is_windows_firewall_configured() -> bool {
     #[cfg(target_os = "windows")]
     {
+        let exe_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let probe_script = build_windows_firewall_probe_script(&exe_path);
+        let encoded = encode_powershell_utf16le_base64(&probe_script);
         // Prefer structured PowerShell NetSecurity properties (`Enabled == True`,
         // `Action == Allow`) because `netsh advfirewall` localizes field names
         // and values on non-English Windows installs.
@@ -1303,8 +1711,8 @@ pub fn is_windows_firewall_configured() -> bool {
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                "if (Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' } | Select-Object -First 1) { 'OK' }",
+                "-EncodedCommand",
+                &encoded,
             ])
             .output()
         {
@@ -1346,42 +1754,35 @@ pub fn is_windows_firewall_configured() -> bool {
     }
 }
 
-/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender Firewall
-pub fn open_os_firewall_ports() -> String {
+/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
+/// Firewall and returns `(status_message, firewall_configured)` so callers can
+/// reuse the post-UAC verification result without running PowerShell twice.
+pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
         let cmd = "ufw allow 65530:65532/udp || (firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent)";
         match Command::new("pkexec").args(["sh", "-c", cmd]).status() {
-            Ok(s) if s.success() => "Firewall ports 65530-65532/UDP opened successfully!".into(),
-            _ => "Firewall rule skipped or no active firewall detected.".into(),
+            Ok(s) if s.success() => (
+                "Firewall ports 65530-65532/UDP opened successfully!".into(),
+                true,
+            ),
+            _ => (
+                "Firewall rule skipped or no active firewall detected.".into(),
+                true,
+            ),
         }
     }
     #[cfg(target_os = "windows")]
     {
-        // PowerShell single-quoted strings only treat '' as an escaped quote;
-        // `$`, backticks and double quotes stay literal. Doubling `'` keeps a
-        // path with quotes from terminating the literal and expanding code.
         let exe_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         // Add BOTH a port rule AND a program allow rule across `profile=any`
         // (Public/Hotspot + Private + Domain), deleting any duplicate rules
+        // AND any Windows auto-generated inbound Block rules for `current_exe()`
         // first. Uses `Start-Process -Verb RunAs` to trigger a standard Windows
-        // UAC prompt instead of failing silently as a standard user. The inner
-        // script is passed as UTF-16LE Base64 via `-EncodedCommand`, so paths
-        // with spaces or Unicode need no nested-quote escaping.
-        let mut script = String::from(
-            "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
-             netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n\
-             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
-        );
-        if !exe_path.is_empty() {
-            // `$exe` is assigned with a single-quoted literal (see above) and
-            // expanded by PowerShell into the quoted netsh `program=` value.
-            script.push_str(&format!(
-                "$exe = '{exe_path}'; netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
-            ));
-        }
+        // UAC prompt instead of failing silently as a standard user.
+        let script = build_windows_firewall_open_script(&exe_path);
         let encoded = encode_powershell_utf16le_base64(&script);
         let elevated = silent_command("powershell")
             .args([
@@ -1393,16 +1794,29 @@ pub fn open_os_firewall_ports() -> String {
                 ),
             ])
             .status();
-        if elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured() {
-            "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into()
+        let configured =
+            elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured();
+        if configured {
+            (
+                "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
+                true,
+            )
         } else {
-            "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into()
+            (
+                "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
+                false,
+            )
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        "Unsupported OS".into()
+        ("Unsupported OS".into(), true)
     }
+}
+
+/// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender Firewall
+pub fn open_os_firewall_ports() -> String {
+    open_os_firewall_ports_with_status().0
 }
 
 /// Configures or removes OS Boot Auto-Start (Solves Issue #170 on Linux XDG & Windows Registry)
@@ -1484,21 +1898,38 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
 /// real-time audio TX loop.
 pub struct HostVolumeMonitor {
     running: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    subscribe_child: Arc<Mutex<Option<Child>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HostVolumeMonitor {
     pub fn start(telemetry: Arc<HostTelemetry>) -> Self {
         let running = Arc::new(AtomicBool::new(true));
-        let run_clone = Arc::clone(&running);
 
-        let handle = std::thread::Builder::new()
-            .name("as-ultra-volume-monitor".into())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
+        #[cfg(target_os = "windows")]
+        {
+            // On Windows, keep `host_volume` at full 100% digital unity
+            // (0 dBFS) unless the user adjusts the AudioShare Ultra Master
+            // Volume slider. Skip spawning a dead-end monitor thread.
+            let _ = telemetry;
+            return Self {
+                running,
+                handle: None,
+            };
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let run_clone = Arc::clone(&running);
+            let subscribe_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let child_slot = Arc::clone(&subscribe_child);
+
+            let handle = std::thread::Builder::new()
+                .name("as-ultra-volume-monitor".into())
+                .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
-                    while run_clone.load(Ordering::Relaxed) {
+                    let sync_volume = || {
                         if let Some(volume) = read_linux_master_volume() {
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
@@ -1509,48 +1940,55 @@ impl HostVolumeMonitor {
                                 last_os_volume = Some(volume);
                             }
                         }
-                        for _ in 0..10 {
-                            if !run_clone.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    // On Windows, keep `host_volume` at full 100% digital unity
-                    // (0 dBFS) unless the user adjusts the AudioShare Ultra
-                    // Master Volume slider. Mirroring Windows physical speaker
-                    // endpoint volume halved/muted phone audio whenever the user
-                    // turned down laptop speakers to avoid echo, and doubled
-                    // attenuation on APO endpoints where WASAPI loopback already
-                    // reflects software volume.
-                    let _ = telemetry;
-                    let _ = run_clone;
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                {
-                    let _ = telemetry;
-                    while run_clone.load(Ordering::Relaxed) {
-                        for _ in 0..10 {
-                            if !run_clone.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                }
-            })
-            .ok();
+                    };
+                    run_linux_volume_subscribe_loop(
+                        &run_clone,
+                        &child_slot,
+                        || {
+                            pactl_command()
+                                .arg("subscribe")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null())
+                                .spawn()
+                        },
+                        sync_volume,
+                        Duration::from_millis(500),
+                    );
+                })
+                .ok();
 
-        Self { running, handle }
+            Self {
+                running,
+                subscribe_child,
+                handle,
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = telemetry;
+            Self {
+                running,
+                handle: None,
+            }
+        }
     }
 }
 
 impl Drop for HostVolumeMonitor {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(mut child) = self
+            .subscribe_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1563,6 +2001,87 @@ fn parse_pactl_volume_percent(output: &str) -> Option<u8> {
     let pct_end = output.find('%')?;
     let number = output[..pct_end].split_whitespace().last()?;
     number.parse::<u32>().ok().map(|v| v.min(100) as u8)
+}
+
+/// Run the Linux `pactl subscribe` volume monitor loop, reconnecting after EOF
+/// (e.g. `pipewire-pulse` / `pulseaudio` restart or suspend/resume) and falling
+/// back to periodic polling when spawning `pactl subscribe` fails.
+#[cfg(target_os = "linux")]
+fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
+    running: &AtomicBool,
+    child_slot: &Mutex<Option<Child>>,
+    mut spawn_subscribe: FSpawn,
+    mut sync_volume: FSync,
+    reconnect_backoff: Duration,
+) where
+    FSpawn: FnMut() -> std::io::Result<Child>,
+    FSync: FnMut(),
+{
+    let sleep_interruptible = |dur: Duration| {
+        let slice = Duration::from_millis(50);
+        let mut remaining = dur;
+        while !remaining.is_zero() && running.load(Ordering::Relaxed) {
+            let step = remaining.min(slice);
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+    };
+
+    sync_volume();
+    while running.load(Ordering::Relaxed) {
+        match spawn_subscribe() {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                {
+                    let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if !running.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    *guard = Some(child);
+                }
+                if let Some(pipe) = stdout {
+                    let mut reader = BufReader::new(pipe);
+                    let mut line = String::new();
+                    while running.load(Ordering::Relaxed) {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if !running.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if line.contains("Event 'change' on sink")
+                                    || line.contains("server")
+                                {
+                                    sync_volume();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(mut c) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                sleep_interruptible(reconnect_backoff);
+                if running.load(Ordering::Relaxed) {
+                    sync_volume();
+                }
+            }
+            Err(_) => {
+                sleep_interruptible(reconnect_backoff);
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                sync_volume();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1601,14 +2120,7 @@ fn read_linux_master_volume() -> Option<u8> {
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
+    type Guid = WindowsGuid;
 
     #[repr(C)]
     struct IMMDeviceEnumeratorVtbl {
@@ -1781,6 +2293,37 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     }
 }
 
+/// RAII guard for low-latency Wi-Fi radio mode.
+///
+/// On Windows, keeps an open `WlanOpenHandle` with
+/// `wlan_intf_opcode_media_streaming_mode = 1` so `Wlansvc` suppresses
+/// 60-second background Wi-Fi channel scans for the lifetime of the guard.
+/// On Linux, disables Wi-Fi power save across all `wl*` interfaces.
+pub struct RadioLowLatencyGuard {
+    #[cfg(target_os = "windows")]
+    _wlan_streaming_guard: Option<WindowsWlanMediaStreamingGuard>,
+}
+
+impl RadioLowLatencyGuard {
+    pub fn acquire() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            disable_wifi_power_save();
+            Self {}
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                _wlan_streaming_guard: WindowsWlanMediaStreamingGuard::acquire(),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Self {}
+        }
+    }
+}
+
 /// Virtual Speaker & OS Wi-Fi Scan Suppressor Guard.
 ///
 /// `acquire()` loads/registers the virtual endpoint but leaves the user's
@@ -1802,11 +2345,9 @@ pub struct VirtualSpeakerAndRadioGuard {
     prev_default_sink_id: Option<Vec<u16>>,
     #[cfg(target_os = "windows")]
     virtual_sink_id: Option<Vec<u16>>,
-    /// Keeps the `WlanOpenHandle` session open so Windows `Wlansvc` actually
-    /// holds `wlan_intf_opcode_media_streaming_mode = 1` for the duration of
-    /// the stream (closing the handle immediately reverts the setting!).
-    #[cfg(target_os = "windows")]
-    wlan_streaming_guard: Option<WindowsWlanMediaStreamingGuard>,
+    /// Keeps the OS Wi-Fi low-latency mode active for the lifetime of the guard
+    /// (unchanged when toggling virtual speaker in place).
+    _radio_guard: RadioLowLatencyGuard,
 }
 
 #[cfg(target_os = "linux")]
@@ -1832,7 +2373,7 @@ fn pactl_set_default(kind: &str, value: &str) {
 
 /// True when a PulseAudio sink with this exact name is already registered.
 #[cfg(target_os = "linux")]
-fn pactl_sink_exists(name: &str) -> bool {
+pub(crate) fn pactl_sink_exists(name: &str) -> bool {
     let Ok(output) = pactl_command()
         .args(["list", "short", "sinks"])
         .output()
@@ -1882,6 +2423,14 @@ fn disable_wifi_power_save() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn should_restore_default_source_on_deactivate(
+    preserve_source: bool,
+    has_isolated_apps: bool,
+) -> bool {
+    !preserve_source && !has_isolated_apps
+}
+
 impl VirtualSpeakerAndRadioGuard {
     /// Register the virtual endpoint (if enabled) without changing the user's
     /// current default sink/source. Call `activate()` when a client connects.
@@ -1901,28 +2450,13 @@ impl VirtualSpeakerAndRadioGuard {
                     pactl_module_id = crate::app_routing::take_created_sink_module_id();
                     true
                 } else {
-                    if let Ok(output) = pactl_command()
-                        .args([
-                            "load-module",
-                            "module-null-sink",
-                            "sink_name=AudioShare_Ultra",
-                            "sink_properties=device.description=AudioShare_Wireless_Speaker",
-                        ])
-                        .output()
-                    {
-                        if output.status.success() {
-                            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                            if !id.is_empty() {
-                                pactl_module_id = Some(id);
-                            }
-                        }
-                    }
+                    pactl_module_id = load_audioshare_null_sink_module();
                     pactl_module_id.is_some()
                 }
             } else {
                 false
             };
-            disable_wifi_power_save();
+            let _radio_guard = RadioLowLatencyGuard::acquire();
 
             Self {
                 enabled: sink_ready,
@@ -1930,6 +2464,7 @@ impl VirtualSpeakerAndRadioGuard {
                 pactl_module_id,
                 prev_default_sink,
                 prev_default_source,
+                _radio_guard,
             }
         }
 
@@ -1937,7 +2472,7 @@ impl VirtualSpeakerAndRadioGuard {
         {
             // Keep the WlanOpenHandle alive until Drop so Windows actually
             // suppresses 60-second background Wi-Fi channel scans.
-            let wlan_streaming_guard = WindowsWlanMediaStreamingGuard::acquire();
+            let _radio_guard = RadioLowLatencyGuard::acquire();
             let virtual_sink_id = if enable_virtual_speaker {
                 crate::app_routing::windows_endpoint_switch::find_virtual_playback_id()
             } else {
@@ -1954,7 +2489,7 @@ impl VirtualSpeakerAndRadioGuard {
                 active: false,
                 prev_default_sink_id,
                 virtual_sink_id,
-                wlan_streaming_guard,
+                _radio_guard,
             }
         }
 
@@ -1964,6 +2499,7 @@ impl VirtualSpeakerAndRadioGuard {
             Self {
                 enabled: false,
                 active: false,
+                _radio_guard: RadioLowLatencyGuard::acquire(),
             }
         }
     }
@@ -1982,6 +2518,17 @@ impl VirtualSpeakerAndRadioGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            // Re-snapshot the user's current default sink/source right before
+            // switching so plugging in headphones between Start and client
+            // connect restores the headphones on disconnect rather than stale speakers.
+            if let Some(sink) = pactl_get_default("sink").filter(|s| s != "AudioShare_Ultra") {
+                self.prev_default_sink = Some(sink);
+            }
+            if let Some(source) =
+                pactl_get_default("source").filter(|s| s != "AudioShare_Ultra.monitor")
+            {
+                self.prev_default_source = Some(source);
+            }
             pactl_set_default("sink", "AudioShare_Ultra");
             pactl_set_default("source", "AudioShare_Ultra.monitor");
             self.active = true;
@@ -2009,7 +2556,23 @@ impl VirtualSpeakerAndRadioGuard {
     }
 
     /// Restore the physical default sink/source. Idempotent.
+    ///
+    /// On Linux, if per-app isolation currently owns `AudioShare_Ultra.monitor`,
+    /// `@DEFAULT_SOURCE@` is preserved so deactivating Virtual Speaker never
+    /// flips capture to the inverse set of apps.
     pub fn deactivate(&mut self) {
+        self.deactivate_inner(false);
+    }
+
+    /// Restore the physical default playback sink while preserving
+    /// `@DEFAULT_SOURCE@` for Linux per-app isolation. Call before (or when
+    /// handing off to) `route_single_app_to_audioshare` so non-isolated apps
+    /// return to physical speakers without clobbering `AudioShare_Ultra.monitor`.
+    pub fn deactivate_for_app_isolation(&mut self) {
+        self.deactivate_inner(true);
+    }
+
+    fn deactivate_inner(&mut self, preserve_source: bool) {
         if !self.active {
             return;
         }
@@ -2018,17 +2581,119 @@ impl VirtualSpeakerAndRadioGuard {
             if let Some(ref sink) = self.prev_default_sink {
                 pactl_set_default("sink", sink);
             }
-            if let Some(ref source) = self.prev_default_source {
-                pactl_set_default("source", source);
+            let restore_source = should_restore_default_source_on_deactivate(
+                preserve_source,
+                crate::app_routing::has_isolated_linux_apps(),
+            );
+            if restore_source {
+                if let Some(ref source) = self.prev_default_source {
+                    pactl_set_default("source", source);
+                }
+            } else if let Some(ref source) = self.prev_default_source {
+                crate::app_routing::seed_prev_default_source_if_empty(source);
             }
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = preserve_source;
             if let Some(ref id) = self.prev_default_sink_id {
                 crate::app_routing::windows_endpoint_switch::set_default_endpoint(id);
             }
         }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = preserve_source;
+        }
         self.active = false;
+    }
+
+    /// Enable or disable the virtual speaker endpoint in place without
+    /// dropping the guard or reopening the Windows `WlanOpenHandle` mid-stream.
+    pub fn set_virtual_speaker_enabled(&mut self, enable: bool) {
+        if enable {
+            if self.enabled {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if self.prev_default_sink.is_none() {
+                    self.prev_default_sink =
+                        pactl_get_default("sink").filter(|s| s != "AudioShare_Ultra");
+                }
+                if self.prev_default_source.is_none() {
+                    self.prev_default_source =
+                        pactl_get_default("source").filter(|s| s != "AudioShare_Ultra.monitor");
+                }
+                let sink_ready = if pactl_sink_exists("AudioShare_Ultra") {
+                    if self.pactl_module_id.is_none() {
+                        self.pactl_module_id = crate::app_routing::take_created_sink_module_id();
+                    }
+                    true
+                } else {
+                    self.pactl_module_id = load_audioshare_null_sink_module();
+                    self.pactl_module_id.is_some()
+                };
+                self.enabled = sink_ready;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let virtual_sink_id =
+                    crate::app_routing::windows_endpoint_switch::find_virtual_playback_id();
+                let prev_default_sink_id = if virtual_sink_id.is_some() {
+                    crate::app_routing::windows_endpoint_switch::default_playback_id()
+                        .filter(|id| Some(id) != virtual_sink_id.as_ref())
+                } else {
+                    None
+                };
+                self.enabled = virtual_sink_id.is_some();
+                self.virtual_sink_id = virtual_sink_id;
+                self.prev_default_sink_id = prev_default_sink_id;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                self.enabled = false;
+            }
+        } else {
+            let detached = self.disable_virtual_speaker_deferred_unload();
+            Self::unload_detached_virtual_speaker_module(detached);
+        }
+    }
+
+    /// Deactivate virtual speaker routing in place and detach any owned Linux
+    /// `AudioShare_Ultra` null-sink module ID so the caller can unload it AFTER
+    /// asynchronous per-app restoration finishes (preventing a UI-thread race
+    /// that tears down `AudioShare_Ultra` while apps are being moved back).
+    ///
+    /// On Windows, this deactivates virtual speaker in place while keeping
+    /// `wlan_streaming_guard` open, and always returns `None`.
+    pub fn disable_virtual_speaker_deferred_unload(&mut self) -> Option<String> {
+        self.deactivate();
+        self.enabled = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.pactl_module_id.take()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.virtual_sink_id = None;
+            self.prev_default_sink_id = None;
+            None
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    /// Unload a detached Linux `module-null-sink` ID previously returned by
+    /// [`Self::disable_virtual_speaker_deferred_unload`]. No-op on non-Linux.
+    pub fn unload_detached_virtual_speaker_module(module_id: Option<String>) {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = module_id {
+            let _ = pactl_command().args(["unload-module", &id]).output();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = module_id;
     }
 }
 
@@ -2041,10 +2706,7 @@ impl Drop for VirtualSpeakerAndRadioGuard {
             let _ = pactl_command().args(["unload-module", id]).output();
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            let _ = self.wlan_streaming_guard.take();
-        }
+        // `_radio_guard` drops automatically right after `Drop::drop` returns.
     }
 }
 
@@ -2061,14 +2723,7 @@ struct WindowsWlanMediaStreamingGuard {
 #[cfg(target_os = "windows")]
 impl WindowsWlanMediaStreamingGuard {
     fn acquire() -> Option<Self> {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
-        }
+        use crate::discovery_and_os::WindowsGuid as Guid;
 
         #[repr(C)]
         struct WlanInterfaceInfo {
@@ -2197,14 +2852,7 @@ impl WindowsWlanMediaStreamingGuard {
 #[cfg(target_os = "windows")]
 impl Drop for WindowsWlanMediaStreamingGuard {
     fn drop(&mut self) {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
-        }
+        use crate::discovery_and_os::WindowsGuid as Guid;
 
         #[repr(C)]
         struct WlanInterfaceInfo {
@@ -2321,11 +2969,98 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_adb_poll_targets_arms_second_phone_during_active_session_without_rearming_first() {
+        let mut armed = HashSet::new();
+        armed.insert("phone-a".to_string());
+
+        // Phone A is actively streaming (active_sessions = 1) and periodic timer elapsed:
+        // Phone A must NOT be re-armed, while newly plugged-in Phone B MUST be armed.
+        let both = vec!["phone-a".to_string(), "phone-b".to_string()];
+        let targets = plan_adb_poll_targets(&both, &mut armed, 1, true);
+        assert_eq!(targets, vec!["phone-b"]);
+        armed.insert("phone-b".to_string());
+
+        // Once both are armed and streaming, neither is touched even when periodic_due is true.
+        assert!(plan_adb_poll_targets(&both, &mut armed, 1, true).is_empty());
+
+        // Unplugging Phone B prunes it from `armed`, so replugging it while Phone A streams
+        // arms Phone B again immediately.
+        let only_a = vec!["phone-a".to_string()];
+        assert!(plan_adb_poll_targets(&only_a, &mut armed, 1, true).is_empty());
+        assert!(!armed.contains("phone-b"));
+        assert_eq!(plan_adb_poll_targets(&both, &mut armed, 1, false), vec!["phone-b"]);
+
+        // When idle (active_sessions = 0) and periodic_due is true, all attached serials re-arm.
+        armed.insert("phone-b".to_string());
+        assert_eq!(
+            plan_adb_poll_targets(&both, &mut armed, 0, true),
+            vec!["phone-a", "phone-b"]
+        );
+
+        // Polling slows down gently while a session is active.
+        assert_eq!(adb_poll_interval_ticks(0), 40);
+        assert_eq!(adb_poll_interval_ticks(1), 80);
+    }
+
+    #[test]
     fn test_encode_powershell_utf16le_base64() {
         // Acceptance test (n1 item 2): "hi" -> UTF-16LE `68 00 69 00` -> base64.
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
         // Non-ASCII: "é" (U+00E9) -> UTF-16LE `E9 00` -> base64.
         assert_eq!(encode_powershell_utf16le_base64("é"), "6QA=");
+    }
+
+    #[test]
+    fn test_normalize_windows_exe_path_handles_unc_verbatim_and_slashes() {
+        assert_eq!(
+            normalize_windows_exe_path(r"\\?\UNC\server\share\app.exe"),
+            r"\\server\share\app.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"  \\?\unc\filesrv\builds/audioshare-gui.exe  "),
+            r"\\filesrv\builds\audioshare-gui.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"\\?\C:\dir/app.exe"),
+            r"C:\dir\app.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"C:/Program Files/AudioShare/audioshare-gui.exe"),
+            r"C:\Program Files\AudioShare\audioshare-gui.exe"
+        );
+        assert_eq!(
+            normalize_windows_exe_path(r"  \\server\share\app.exe "),
+            r"\\server\share\app.exe"
+        );
+    }
+
+    #[test]
+    fn test_windows_firewall_scripts_handle_per_exe_block_rules_and_quoting() {
+        let exe = r"\\?\C:\Users\O'Brien\AudioShare/audioshare-gui.exe";
+        assert_eq!(
+            normalize_windows_exe_path(exe),
+            r"C:\Users\O'Brien\AudioShare\audioshare-gui.exe"
+        );
+
+        let probe = build_windows_firewall_probe_script(exe);
+        assert!(probe.contains("AudioShare_Ultra_UDP"));
+        assert!(probe.contains("O''Brien"));
+        assert!(!probe.contains(r"\\?\"));
+        assert!(probe.contains("$_.Profile.ToString() -match 'Any|Public'"));
+        assert!(probe.contains("-not [string]::IsNullOrEmpty($_.Program)"));
+        assert!(probe.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
+        assert!(probe.contains("$_.Action.ToString() -eq 'Block'"));
+        assert!(probe.contains("if ($udpOk -and -not $exeBlocked) { 'OK' }"));
+
+        let open = build_windows_firewall_open_script(exe);
+        assert!(open.contains("O''Brien"));
+        assert!(open.contains("-not [string]::IsNullOrEmpty($_.Program)"));
+        assert!(open.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
+        assert!(open.contains("Remove-NetFirewallRule"));
+        assert!(open.contains("$_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block'"));
+        assert!(open.contains("AudioShare_Ultra_App"));
+        assert!(open.contains("AudioShare_Ultra_UDP"));
+        assert!(open.contains("profile=any"));
     }
 
     #[test]
@@ -2335,6 +3070,34 @@ mod tests {
         assert!(validate_windows_softap_credentials("AudioShare_5G", "short").is_err());
         assert!(validate_windows_softap_credentials("AudioShare_5G", "1234567").is_err());
         assert!(validate_windows_softap_credentials("AudioShare_5G", "audioshare88").is_ok());
+    }
+
+    #[test]
+    fn test_linux_hotspot_credentials_validation() {
+        assert!(validate_linux_hotspot_credentials("", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("   ", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("-bad-flag", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("  -leading-dash", "audioshare88").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "short").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "1234567").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "-leading-dash").is_err());
+        assert!(validate_linux_hotspot_credentials("AudioShare_5G", "12345678").is_ok());
+        assert!(validate_linux_hotspot_credentials("AudioShare-5G", "audioshare88").is_ok());
+    }
+
+    #[test]
+    fn test_windows_softap_script_uses_parent_pid_watchdog() {
+        let script = build_windows_softap_script("Audio'Share_5G", "pass'1234", 42424);
+        assert!(
+            script.contains("while (Get-Process -Id 42424 -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }"),
+            "SoftAP script must watch parent PID instead of sleeping forever: {script}"
+        );
+        assert!(
+            !script.contains("while ($true)"),
+            "SoftAP script must not contain infinite while ($true) loop: {script}"
+        );
+        assert!(script.contains("$legacy.Ssid = 'Audio''Share_5G';"));
+        assert!(script.contains("$cred.Password = 'pass''1234';"));
     }
 
     #[cfg(target_os = "windows")]
@@ -2549,5 +3312,236 @@ mod tests {
             assert_eq!(frame_len, 32);
             assert_eq!(item.framed[4], expected_seq);
         }
+    }
+
+    #[test]
+    fn test_adb_direct_write_fast_path_and_length_framing() {
+        let mut direct_buf = [0xAAu8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
+        let payload = [audioshare_protocol::wire::WIRE_MAGIC, 2 << 3, 0x11, 0x22, 0x33];
+        direct_buf[2..2 + payload.len()].copy_from_slice(&payload);
+
+        let (framed_len, subframes) =
+            stamp_adb_frame_prefix(&mut direct_buf, payload.len()).expect("valid payload");
+        assert_eq!(framed_len, 2 + payload.len());
+        assert_eq!(subframes, 2);
+        assert_eq!(&direct_buf[0..2], &(payload.len() as u16).to_be_bytes());
+        assert_eq!(&direct_buf[2..framed_len], &payload);
+
+        // Out-of-range lengths must be rejected cleanly.
+        assert!(stamp_adb_frame_prefix(&mut direct_buf, 0).is_none());
+        assert!(stamp_adb_frame_prefix(&mut direct_buf, crate::MAX_SAFE_UDP_PAYLOAD + 1).is_none());
+
+        // Uncontested direct write must emit framed bytes and leave queue untouched.
+        let mut wire = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut queued_subframes = 0usize;
+        let mut free_bufs = Vec::new();
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+
+        let outcome = try_write_adb_frame_direct(
+            &mut wire,
+            &direct_buf[..framed_len],
+            subframes,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("direct write");
+
+        assert_eq!(outcome, DirectWriteOutcome::Complete);
+        assert!(queue.is_empty());
+        assert_eq!(queued_subframes, 0);
+        assert_eq!(wire, &direct_buf[..framed_len]);
+    }
+
+    #[test]
+    fn test_adb_direct_write_partial_and_wouldblock_fallback_to_queue() {
+        struct MockWriter {
+            mode: &'static str,
+            out: Vec<u8>,
+        }
+        impl Write for MockWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.mode {
+                    "wouldblock" => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                    "partial3" => {
+                        let n = buf.len().min(3);
+                        self.out.extend_from_slice(&buf[..n]);
+                        Ok(n)
+                    }
+                    _ => {
+                        self.out.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+
+        // 1) WouldBlock falls back to queue with write_offset == 0.
+        let mut direct_buf = [0u8; 2 + crate::MAX_SAFE_UDP_PAYLOAD];
+        let p1 = [audioshare_protocol::wire::WIRE_MAGIC, 1 << 3, 0xDE, 0xAD, 0xBE, 0xEF];
+        direct_buf[2..2 + p1.len()].copy_from_slice(&p1);
+        let (fl1, sf1) = stamp_adb_frame_prefix(&mut direct_buf, p1.len()).unwrap();
+
+        let mut writer = MockWriter {
+            mode: "wouldblock",
+            out: Vec::new(),
+        };
+        let mut queue = VecDeque::new();
+        let mut queued_subframes = 0usize;
+        let mut free_bufs = Vec::new();
+
+        let outcome = try_write_adb_frame_direct(
+            &mut writer,
+            &direct_buf[..fl1],
+            sf1,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("wouldblock fallback");
+        assert_eq!(outcome, DirectWriteOutcome::Queued);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].write_offset, 0);
+        assert_eq!(queue[0].framed, &direct_buf[..fl1]);
+        assert!(writer.out.is_empty());
+
+        // 2) Partial write queues remaining tail with write_offset == n, and shedding
+        // must never evict the partially-written head frame.
+        queue.clear();
+        queued_subframes = 0;
+        writer.mode = "partial3";
+
+        let outcome = try_write_adb_frame_direct(
+            &mut writer,
+            &direct_buf[..fl1],
+            sf1,
+            &mut queue,
+            &mut queued_subframes,
+            &mut free_bufs,
+            &alive,
+            &running,
+        )
+        .expect("partial write fallback");
+        assert_eq!(outcome, DirectWriteOutcome::Partial(3));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].write_offset, 3);
+        assert_eq!(writer.out, &direct_buf[..3]);
+
+        // Push extra frames exceeding max_subframes; head (write_offset=3) must stay intact.
+        for seq in 0..10u8 {
+            let pkt = [audioshare_protocol::wire::WIRE_MAGIC, 2 << 3, seq, 0x55];
+            let frame = AdbQueuedFrame::from_udp_payload_reusing(&pkt, free_bufs.pop()).unwrap();
+            push_and_shed_adb_frame_reusing(
+                &mut queue,
+                &mut queued_subframes,
+                frame,
+                4,
+                ADB_OUT_QUEUE_CAP,
+                Some(&mut free_bufs),
+            );
+        }
+        assert_eq!(queue[0].write_offset, 3, "in-flight head frame must never be shed");
+        assert_eq!(queue[0].framed, &direct_buf[..fl1]);
+
+        // Flushing the head completes the exact wire frame with zero corruption.
+        writer.mode = "full";
+        let front = queue.pop_front().unwrap();
+        write_all_interruptible(
+            &mut writer,
+            &front.framed[front.write_offset..],
+            &alive,
+            &running,
+        )
+        .expect("flush partial tail");
+        assert_eq!(writer.out, &direct_buf[..fl1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug01_deactivate_for_app_isolation_preserves_default_source() {
+        assert!(should_restore_default_source_on_deactivate(false, false));
+        assert!(!should_restore_default_source_on_deactivate(true, false));
+        assert!(!should_restore_default_source_on_deactivate(false, true));
+        assert!(!should_restore_default_source_on_deactivate(true, true));
+
+        // Verify deactivate_for_app_isolation transitions active -> false
+        // idempotently without panicking when pactl is absent.
+        let mut guard = VirtualSpeakerAndRadioGuard {
+            enabled: true,
+            active: true,
+            pactl_module_id: None,
+            prev_default_sink: Some("alsa_output.test-speakers".into()),
+            prev_default_source: Some("alsa_input.test-mic".into()),
+            _radio_guard: RadioLowLatencyGuard::acquire(),
+        };
+        guard.deactivate_for_app_isolation();
+        assert!(!guard.active);
+        // Second call is a clean idempotent no-op.
+        guard.deactivate_for_app_isolation();
+        assert!(!guard.active);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bug06_linux_volume_subscribe_reconnects_after_eof() {
+        let running = Arc::new(AtomicBool::new(true));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sync_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let r = Arc::clone(&running);
+        let cs = Arc::clone(&child_slot);
+        let sc = Arc::clone(&spawn_count);
+        let sy = Arc::clone(&sync_count);
+
+        let handle = std::thread::spawn(move || {
+            run_linux_volume_subscribe_loop(
+                &r,
+                &cs,
+                || {
+                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 3 {
+                        r.store(false, Ordering::Release);
+                    }
+                    // Emit one sink change event and exit immediately (EOF),
+                    // simulating a pipewire-pulse / pulseaudio daemon restart.
+                    Command::new("sh")
+                        .args(["-c", r#"printf '%s\n' "Event 'change' on sink #1""#])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                },
+                || {
+                    sy.fetch_add(1, Ordering::SeqCst);
+                },
+                Duration::from_millis(10),
+            );
+        });
+
+        handle.join().expect("subscribe loop thread panicked");
+        assert!(
+            spawn_count.load(Ordering::SeqCst) >= 3,
+            "HostVolumeMonitor must reconnect pactl subscribe after EOF (got {} spawns)",
+            spawn_count.load(Ordering::SeqCst)
+        );
+        // Initial sync + at least one event/reconnect sync per spawn.
+        assert!(
+            sync_count.load(Ordering::SeqCst) >= 4,
+            "Expected volume syncs across reconnects (got {})",
+            sync_count.load(Ordering::SeqCst)
+        );
     }
 }

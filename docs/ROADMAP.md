@@ -1,0 +1,147 @@
+# AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
+
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 (`baba2fa`) + Pre-Merge Stabilization Rounds 1–3 (`93cce9a`), planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+
+---
+
+## Shipped Baseline (`v1.0.0` → `v1.0.1`)
+
+- **`v1.0.0` (`5529d04`):** Pure Rust 7-crate real-time audio engine (`48 kHz`, `65530`/`65531`/`65532`, Wi-Fi + USB ADB, `wire v2` `0xA4`), 3-band parametric EQ + Preamp, Night Mode DRC, 3D Crossfeed, Gaming Lock, Multi-Phone Speaker Roles, Phone Mic, Party Mode, `sim_probe` & 3-leg CI.
+- **`v1.0.1` (`2d9db85`, `origin/main`):** Android 17 (`targetSdk=37`, AGP `9.5.1`, `ACCESS_LOCAL_NETWORK`, edge-to-edge `WindowInsets`), Per-App Audio Capture (`AppAudioSourcePicker.kt`), desktop GUI OS-call offload off UI thread, updated `docs/`.
+
+---
+
+## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
+
+**Branch:** `v1.1-dev` (audited through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
+
+### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
+- **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
+- **[Done] Lossless Wi-Fi Resilience:** Adaptive 0/1/2-order LPC (`TAG_LPC_ADAPTIVE` at `344.6 ns/sf`, 100% bit-exact) + **Stateless Hybrid Exact-LPC / 9-bit LPC-RED** (`TAG_LPC_RED = 0xF2`, `MAX_LPC_RED_BYTES = 483`) side-FEC + raised-cosine boundary blending (`+3.1` to `+5.0 dB` under 15–25% bursty loss).
+- **[Done] 48 B `ASULCTR3` Feedback (`b"ASULCTR3-MAC"` HMAC-SHA256):** Splits `true_loss_permille` vs. `late_drop_permille`, adds `jitter_p95_us`, `owd_gradient_ms_x10`, `echo_tx_timestamp_us`, plus `0xA4` / `ASULCTR2` version-mismatch detection.
+- **[Done — New] WSOLA PLC Pitch-Search Optimization:** Caching + coarse-to-fine refinement cutting hot-path CPU by **`-55.8%`** (`4,596.2 → 2,030.9 ns/sf`).
+- **[Done — Pulled Forward from `v1.2`] Studio DSP Primitives:** Stereo L/R VU peak, lock-free **30s PCM16 WAV `AudioSnapshotRing`**, and **1 kHz `PingChimeGenerator`**.
+
+### Wave 1A — Engine Wiring, Stability & Deep Telemetry Sims (`3c373a5`, `ebb95c4`, `ff2fbac`, `50e7c0c`, `d564a42`, `1ce7696`)
+- **[Done] Host & Client Engine Stability:** Delayed uplink feedback queue in `engine_sim.rs`, warm Opus skip recovery (zero-alloc empty-gap guard), 2-window `HighLossWindowGate`, `190 ms` non-BT `ScanShield` cap, wrap-safe `OwdTracker` across `u32::MAX` rollover, widened 10 ms RED stride `(1,2) → (1,3)`, and `virtual_mic.rs` `sf=2/4` continuation-slot fix (with `i32` span overflow guard).
+- **[Done — New] Edge-Case Sims & Deep Audio Stream Telemetry (`W1A-EDGE-SIMS`):** Added 9 `SimReport` diagnostic metrics (`lat_p95/p99/max`, `red_healed`, `late_drop`, `late_arrival_max_ms`, `cushion_headroom_min_ms`, `worst_click_dbfs`, `stereo_imbalance_db`, `bottleneck_summary()`) + 6 real-world edge-case sims (2.4 GHz BT coex torture, Mesh AP roam blackout, asymmetric uplink congestion, `±150 ppm` drift + `u32::MAX` wrap, rapid percussive mode switching, 15–25% Gilbert-Elliott bursty loss) alongside 7 `v1_1_wire_v3_sims`.
+
+### Wave 1B & 1C — Modular Android Compose UI, JNI Bridge & Desktop GUI (`cb593a5`, `6d339f9`, `432ba5f`)
+- **[Done] Modular Compose UI (9 Files):** Refactored monolithic `MainScreen.kt` into 9 modular screens/sheets matching the flagship prototype with **Studio Obsidian** default + **Material You Dynamic Color** toggle, Tablet/Foldable 2-pane adaptive layout (`>= 600.dp`), **Listen + Broadcast** live spaces (Camera slot cleanly omitted until `v2.0`), **2D Spatial Room** (`Stereo`, `Left`, `Right`, `Center Vocal`, `Rear Surround` + **1 kHz Ping Speaker**), Direct-Drag EQ, Telemetry Sheet, Pro Settings Sheet, Manual PIN Sheet, and zero unbacked `v1.2` controls.
+- **[Done — Pulled Forward from `v1.2`] Wake-on-LAN:** Kotlin UDP magic-packet sender + MAC store (`WakeOnLanHelper.kt`).
+- **[Done] Android JNI & Desktop GUI:** Appended JNI telemetry slots `25–27` (`vu_l`, `vu_r`, `protocol_mismatch`), exported `nativeTriggerPingChime` + `nativeExportSnapshotWav` into `AudioEngineService.kt`, and added Desktop dismissible `v2`/`v3` protocol mismatch banner + `ASULCTR3` rich telemetry.
+
+### Wave 2 — Targeted Mesh Roam Fast-Relock + BT 2.4 GHz Coex (`b6c6625`)
+- **[Done] Mesh AP Roam Fast-Relock:** Click-free medium-blackout (`>= 200 ms`) live-edge relock (`clear_skipped_playhead_slots` + `arm_declick` + `reset_clock_window`), slashing roam `tail_p50` from **`292.6 ms → 31.8 ms`** (`p99 32.5 ms`, `0/0/0` clicks).
+- **[Done] BT 2.4 GHz Coex Guardrails:** BT-only cushion floor lift (`12.0 sf` / `30 ms`), auto 10 ms framing at `>= 2%` loss, and `(N-1, N-3)` burst-spread RED—improving BT torture SNR **`8.74 → 11.02 dB`** (`seg_min -4.53 → -3.01 dB`, `0/0/0` clicks) and `wifi_bt_a2dp_44k1_coex` (`rms_flickers 13 → 9`, `flux_spikes 1 → 0`) while keeping non-BT low-latency paths untouched.
+
+### Waves 3–5 — Engine Hardening, Flagship UI Polish & Smooth Latency (`f514f40` → `85c8ba9`)
+- **[Done] Engine Hardening (`W3`–`W5`):** Opus CELT PLC + blackout relock gating (`W4-EXTREME28`), BT 10 ms hysteresis gate + glitch-free `ScanShield` decay (`W5-SMOOTH-LATENCY`), and `400 ms` medium-blackout RX silence threshold (`W5-SCAN250`) eliminating hard skips during `250 ms` OS Wi-Fi scans (`jumps 3 → 0`).
+- **[Done] Android Polish (`W4`):** MediaStore 30s WAV replay export, flagship prototype visual alignment across `MainScreen`, `LiveStageScreen`, and `ConnectStageScreen`, and network/UI stability polish.
+
+### Wave 6 & Experimental Wave — Crash Hardening, Late-Drop Cushion & Proven DSP Wins
+- **[Done — `W6-ANDROID`]:** Fixed 5 real bugs + 1-Tap Stream connect crash:
+  - Restores live gain and exclusive MMAP when Exclusive Audio Focus is toggled OFF mid-call/duck (`AudioEngineService.kt`).
+  - Hold PTT preserves an already-live mic on release (`LiveStageScreen.kt`).
+  - Hold DJ Announce applies a true relative `-12 dB` duck (down to `-96 dB` floor) and disables when Phone Mic sharing is OFF (`MainScreen.kt`, `LiveStageScreen.kt`).
+  - Aligned `Room 2D` dock label with `2D Spatial Room Stage`, wired JNI slot `27` into a dismissible legacy `v2` mismatch banner (`AudioShareViewModel.kt`, `LiveStageScreen.kt`), and hardened 1-Tap Stream connect against zero-radius `RadialGradient`/`Canvas` crashes, spring alpha overshoot, NaN preamp values, and uncaught FGS/`MediaSession`/BT-route exceptions.
+- **[Done — `W6-DESKTOP`]:** Exposed **1 kHz Speaker Ping** and non-blocking **30s WAV Snapshot Replay** in Desktop Client mode (`crates/desktop-gui/src/main.rs`) with 3 unit tests.
+- **[Done — `W6-ENGINE`]:** Added zero-allocation `LateDropCushionTracker` (32-slot missed-seq ring with overflow-safe `delta.unsigned_abs()` wraparound + bounded `[0.5, 1.0]` sf lift) and OWD-gradient-guarded Opus RED primary hold, plus `bt_10ms_gate` (`host-engine`) and `scan_shield_active`/`scan_shield_ms` (`client-engine`) diagnostic summary fields:
+  - `drift_plus200_44k1_96k`: `late 280 → 28` (**-90%**), `fec 290 → 40`, `plc 8 → 0`, `clicks(maj/mic) 33/628 → 7/60`, `TrackedSNR 20.12 → 25.16 dB` (**+5.04 dB**).
+  - `edge_asymmetric_uplink_congestion` (Moderate DL): `late_drop 601 → 224` (**-63%**), `plc 18 → 0`, `p50 42.2 → 34.5 ms`, `TrackedSNR 14.74 → 21.01 dB` (**+6.27 dB**).
+  - `edge_bt_a2dp_2g4_coex_torture` / `wifi_bt_a2dp_44k1_coex`: `late_drop` cut **`-68%` / `-69%`** (`568 → 181`, `532 → 167`) with `wifi_clean_*` locked at `20.02 ms` (`0/0` clicks).
+- **[Done — `W-EXP` Proven Winners]:**
+  - **Consecutive Partial-Underrun Fade-In (`dsp.rs`):** 16-frame raised-cosine fade-in eliminates **100% of major clicks and `d1_spikes`** in `wifi_live_edge_60` (`clicks 3/6 → 0/4`, `OOB -80.3 → -108.9 dBFS`, `LSD 6.09 → 5.15 dB`) and `wifi_ap_clump_184` (`clicks 1/1 → 0/0`, `d1_spikes 1 → 0`) at `0.00 ms` latency cost.
+  - **Studio DSP Vectorization (`dsp.rs`, `sync_and_eq.rs`):** `AudioSnapshotRing::push_subframe` **`500.4 → 70.5 ns/sf`** (**-85.9%**, well inside the `400 ns/sf` hot-path budget) and `PingChimeGenerator::mix_into_subframe` **`1,347.5 → 592.1 ns/sf`** (**-56.1%**).
+
+### Post-`W-EXP` — Studio Console v4, `W3-BH-*` Hardening, Full-Stack `StreamPreset` & SmartAuto Damping (`ebbcc99` → `f74f476`)
+- **[Done] Studio Console v4 & Cross-Platform UI Craft (`ebbcc99`, `ebd6d30`, `98ea899`, `a3f7de4`, `e1b7af1`, `f81806a`, `0376554`, `48e9cb2`, `f74f476`):**
+  - Shipped **Studio Console v4** in `desktop-gui` with **Carbon-Obsidian Dark** and **Braun Warm Aluminum Light** themes, live PPM meters, machined fader **double-click reset**, and a separated Desktop rail **Quit** power button.
+  - Completed Android UI overhaul, stable parity fixes, red-team FGS/state/firewall hardening, boosted **Android aura glow**, and **double-tap slider reset**.
+- **[Done] Zero-Regression Optimization & `W3-BH-*` Bug-Hunting Wave (`0e48761`, `2f01f51`, `6b51a22`, `ba6fdc5`, `bb539b1`, `82e1086`, `74a56df`):**
+  - Landed CPU/latency optimizations across Android/JNI, OS/desktop, and engine paths.
+  - Resolved 14+ confirmed defects across `W3-BH-ANDROID` (FGS mic/listen checks, API 37 local-net, IPv6 & idle guards), `W3-BH-ROUTING-CLI-BT` (6 routing, lip-sync & CLI bugs), and `W3-BH-PROTOCOL` (8 sequencer, wire, DSP & channel-role bugs).
+- **[Done] Full-Stack `StreamPreset`, `benchmark --opus` & Manual Lip-Sync Trim (`4f8cc49`, `bbbf2ac`, `ecb86b3`, `7ebc6d0`, `8cf6644`, `0497993`, `f5d3409`):**
+  - Froze `StreamPreset` (`Balanced` = `42`, `Gaming` = `43`, `Audiophile` = `44`) in `crates/protocol` (plus smooth FEC boundary splice) and wired it end-to-end across `host-engine` (with lower WASAPI buffer & instant BYE), `client-engine`/`sim-tests` (recovery deadlock & AAudio downgrade fixes, expanding `ci_quality_gate` to **22 gates** and **649 tests**), `android`/`jni` (RT-thread leak & ADPF fixes, roam rebind, codec-aware BT), `desktop-gui`, and `cli`.
+  - Added `as-ultra benchmark --opus`, manual video lip-sync trim, USB/AP hints, deferred null-sink cleanup on quit, and live override preservation across 2s refresh & socket rebinds.
+- **[Done] SmartAuto Wi-Fi Scan Ping-Pong Damping (`221c746`, `0048e05`):**
+  - Tuned `SMART_AUTO_SEVERE_ESCALATION_PERMILLE = 450` and `SMART_AUTO_RELEASE_REARM_WINDOW = 75 s` to eliminate SmartAuto oscillation under periodic OS Wi-Fi scans, fixed duplicate stop logs, and isolated CAS PID tests.
+
+### Pre-Release Bug-Fix Swarm & `v1.1.1` Quick-Win Hardening (`f9ccbb7` → `612f819` + `v1.1.1`)
+- **[Done] Pre-Release Full-Codebase Bug-Fix Swarm (`f9ccbb7`..`612f819`):** Fixed **35+ verified bugs & provable hypotheses** across Protocol, Host, Client/Sim, Desktop/CLI, Android JNI/Services, and Android Compose UI with zero regressions and **23/23** release CI quality gates passing.
+- **[Done] `v1.1.1` Quick-Win Hardening Bundle:**
+  - Pre-keyed non-`Copy` `SessionKey` for zero-clone hot-path packet auth and key-material hygiene.
+  - Zero-allocation Android RT `OpusStreamEncoder::reset_state` to avoid heap churn on real-time capture/broadcast threads.
+  - Real native p95 ADPF work-duration reporting (`nativeGetWorkDurationUs()`) in `AudioEngineService.kt` with PLC-delta heuristic fallback.
+  - Mesh/BSSID Wi-Fi roam detection via `ConnectivityManager.NetworkCallback.onLinkPropertiesChanged` tracking non-loopback `LinkAddress` changes for `<50 ms` socket rebind.
+  - Scoped 16 Hz Compose telemetry collection to tiny leaf composables in `WirelessMicCard` and `PartyBroadcastCard` (`LiveStageScreen.kt`), keeping card chrome, buttons, and toggles outside the 16 Hz recomposition scope.
+
+### `v1.1-exp` Optimization & Verification Wave — Merged into `v1.1-dev` (Cycles 1–12, `9d9bf48` → `baba2fa`)
+- **[Done — Pulled Forward from `v1.2`] `x86_64` AVX-512 / AVX2+FMA/BMI2 & Portable ARM64 DSP Acceleration:** Strict 1-to-1 feature-gated SIMD kernels plus zero-`unsafe` portable scalar fast paths across `ClockDriftResampler` (`2.00×` portable sinc, `2.16×` AVX2 drift, `4.77×` unity), WSOLA PLC (`19.57×` AVX-512, `4.86×–7.14×` AVX2, `1.82×` portable scalar), VBR/Lossless/FEC (`1.69×–6.64×` x86_64, `1.27×–3.96×` ARM64 GPR), `soft_limit_post_resample` (`12.8×` quiet / `3.8×` hot), `vu_peak_lr_packed`, `downmix_to_stereo` 5.1/7.1, `TruePeakLimiter`, `AudioSnapshotRing`, `PingChimeGenerator`, `crc16`, and scalar EQ/limiter/NSQ ILP.
+- **[Done] Zero-Click PLC/FEC Splices & Extreme-Loss Burst-Adaptive Opus RED:** Armed boundary ramps on PLC paths, C1 cubic-Hermite smoothing on short CELT PLC and ADPCM FEC splices, raised-cosine CELT PLC fade-out, permanent 30% Wi-Fi bursty-loss resilience guard (`extreme_loss_tests`), and wire-compatible 6-slot `(2, 6)` Opus RED strides above 25% loss (`wifi_loss_30pct` `TrackedSNR 9.05 → 9.75 dB`, `gap_plc −24.4%`, `dropouts −30.1%`, `silence_gaps −32%`, `0/0` clicks).
+- **[Done] Post-Storm Latency Recovery & Engine/JNI Polish:** Non-BT `scan_shield` decoupling + 6-window clean disarm, 12-window `sf=4 → sf=2` release, Gaming USB `10.0 ms` floor (`4.0 sf`), 32× batched `PacketTraceBatch` (`400 Hz → 12.5 Hz` mutex RMWs), zero-copy `android-jni` FEC history, AAudio I16 hoisted converters, and full `engine_sim.rs` parity + property-based invariant test suites. Full audit trail in [v1.1-exp Experiments Log](v1.1-exp-experiments.md).
+
+### Pre-Merge Stabilization, `ASULHST3` Sync & Optimization Wave (`c737bd5` → `93cce9a`)
+- **[Done] `ASULHST3` Host-to-Client Stream Feel Sync & Group Sync Defaults (`c737bd5`, `5db2df1`, `ff8425a`):** Added host-authoritative `ASULHST3` Stream Feel sync (stopping 2 s periodic `40`/`41` heartbeat overwrites), defaulted Group Sync off until 2+ receivers connect (with enable banner), and unified Studio Bridge branding.
+- **[Done] Clumpy-AP Clock & Stability Hardening (`4b4f4f9`):** Fixed clumpy-AP `ClockSetpointAnchor` dead-zone windup, `wifi_jitter_p95_floor` snap-down, stale `scan_shield` sync, and `low_jitter_fast_acq` p95 gating.
+- **[Done] Rounds 1–3 Bug-Hunt & Zero-Regression Perf Pass (`325b454` → `93cce9a`):** Resolved 22 confirmed bugs across all 7 crates and Android (including multi-subframe Opus late-drop accounting, RT startup version/generation counter ordering, AVX-512 NaN VU lane safety, Listen pill sync, and zero-lost-wakeup `CaptureWakeup`) alongside SIMD `NightModeCompressor`/`NoiseShapedQuantizer`, below-knee `TruePeakLimiter`, lazy WSOLA history, zero-alloc JNI telemetry, Compose state slicing, zero-copy USB bridge fast path, and desktop idle repaint.
+
+### Remaining to Cut `v1.1.0` Release
+- Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.
+
+---
+
+## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 *(Planned)*
+
+- **PC ↔ Phone Synergy:**
+  - **SMTC / MPRIS2 Now-Playing Aura + Bidirectional Bridge:** Track/album-art ambient aura in the Listen Halo, lock-screen `MediaStyle` + Android 16/17 Promoted Live Update latency pill, and bidirectional volume/transport sync (`wire.rs` `10/11/12`).
+  - **USB-C Instant-Attach Hot-Handoff:** Auto-run `adb reverse` on plug-in and promote Wi-Fi → USB (`2.5 ms`) without tearing down `AAudio`.
+  - **Desktop Companion Ergonomics (`desktop-gui`):** `tray-icon` mini-mixer popover, 1-click Windows Defender Firewall port check (`65530/65531/65532`), Wi-Fi SSID auto-reconnect + automatic Wake-on-LAN MAC capture on first pairing *(WoL sender already shipped in `v1.1`)*, Multi-PC Quick Switcher, and `1×1` / `4×1` Glance Home Widgets.
+- **Pro Audio & Calibration:**
+  - **Multi-Phone Room Auto-Calibrate:** Wire `GroupSyncEstimator` + `LatencySonar` chirp to auto-align 2–5 surround phones + spoken Channel Check (`Left... Center... Rear`; *1 kHz `Ping Speaker` chime already shipped in `v1.1`*).
+  - **RNNoise PC Mic + Sidetone + PTT:** Pure-Rust `nnnoiseless` (48 kHz / 10 ms) in `PhoneMicReceiver` (`65532`) + `<10 ms` phone-side AAudio sidetone + hardware Push-to-Talk.
+  - **Per-App PC Routing & 30s Replay UI Polish:** Expose `WindowsProcessLoopbackStream` / PipeWire per-app picker in `desktop-gui` and add save/share UX polish around the `v1.1` 30s `AudioSnapshotRing` WAV exporter.
+  - **Android UI Parity Follow-Ups:** Per-route auto-profiles (Wired DAC / BT / Speaker), Disconnect Guard / Exclusive Audio Focus safeguards, Quick Settings Tile live latency sub-label, and optional `Mono` 6th spatial role if needed.
+- **Party Mode 2.0:**
+  - Per-peer gain & `±50 ms` delay trim (`PartyPeerState`), and **QR-to-Browser** zero-install WebAudio listener fallback *(Hold-to-talk DJ Ducking `-12 dB` already shipped in `v1.1`)*.
+- **Core Engine, Protocol & Platform Architecture Hardening:**
+  - **Explicit `aarch64` NEON SIMD Kernels:** Hand-tuned ARM64 NEON kernels for `ClockDriftResampler` (20-tap sinc), WSOLA autocorrelation, and `soft_limit_post_resample` benchmarked on real ARM64 hardware *(x86_64 AVX-512/AVX2 kernels and 1.8×–3.96× portable ARM64 scalar fast paths already shipped in `v1.1`)*.
+  - **Dual-Tier Per-Transport TX Fanout:** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so slow wireless peers never downgrade wired or 5 GHz peers.
+  - **Unified `RxCore` + Group Sync Sim + Real-Device Trace Corpus:** Share a single-source-of-truth `RxCore` state machine across `client-engine` and `sim-tests`, add a Multi-Client Group Sync simulator, and build a real-device `PacketTraceRing` CSV regression corpus.
+  - **Protocol Security & FEC Extensions:** Per-session handshake salt / SPAKE2 PAKE, `WireHeader.flags` bit 7 (`0x80`) capability negotiation (closing `BUG-PROTO-02`), MTU-budget-aware `OpusRedHistory`, and optional Golomb-Rice LPC mode.
+  - **Event-Driven Desktop Audio Backends:** Unified event-driven Linux audio coordinator (`libpulse` / `pipewire-rs` or single `pactl subscribe` dispatcher) and native event-driven Windows `IAudioClient3` system loopback (`IMMNotificationClient`).
+  - **Android Service, Security & Accessibility Hardening:** Consolidate `AudioEngineService` state into `ServiceSessionState` `StateFlow`, enforce minimal per-capability `FOREGROUND_SERVICE_TYPE` bitmasks + Android 15 (API 35) `Service.onTimeout()`, migrate `HostPinStore` to Android Keystore encryption, and add full TalkBack accessibility semantics.
+  - **CLI Ergonomics & Monolith Decomposition:** Migrate `as-ultra` CLI parsing to `clap` with machine-readable `--json` output for `benchmark`/`soak`/`discover`, and decompose large monoliths (`client-engine/src/lib.rs`, `desktop-gui/src/main.rs`, `LiveStageScreen.kt`).
+- **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
+  - **Warm-Standby USB → Wi-Fi Cord-Pull Failover *(over Active-Active Dual-Transmit)*:** Cache the host's LAN Wi-Fi IP during USB playback so a cable yank triggers an immediate handshake fallback (`~50–150 ms` recovery) without waiting for mDNS rediscovery. *Downsides to weigh:* Full `0.0 ms` active-active dual-transmit keeps the phone's Wi-Fi radio pinned in high-power low-latency mode while wired (extra battery/heat) and mixes conflicting `ASULCTR3` loss/jitter feedback between `2.5 ms` USB and `5.0 / 10.0 ms` bundled Wi-Fi; even warm-standby adds socket/state-machine complexity on top of USB-C hot-handoff.
+  - **Windows Virtual Speaker Onboarding vs. Custom Kernel Driver:** Add clearer in-app detection/guidance when toggling Virtual Speaker on Windows without a virtual playback endpoint (e.g., VB-Cable) installed. *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver (SysVAD) requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode, creating significant cost and driver-maintenance risk for an open-source project.
+
+---
+
+## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
+
+- **Isolated `crates/video-engine` + Camera Live Space:** Native Android `CameraX` + `MediaCodec` H.264 Baseline over `UDP 65531` / ADB `tcp:65531` with a strict **`500 ms` audio-health circuit breaker** (audio always wins), unlocking the 3rd Live Space (**Camera**) in the Android UI:
+  - **M1:** USB ADB + desktop preview.
+  - **M2:** Linux PipeWire `NV12` virtual webcam.
+  - **M3:** Windows preview / OBS bridge + optional signed `MFCreateVirtualCamera` COM DLL.
+  - **M4:** Wi-Fi video + **ON AIR / PREVIEW** tally light (when OBS/Zoom opens the node), **Ghost Teleprompter** overlay, **Dual-Cam PiP**, and **Clapless Shared-Clock Lip-Sync** (stamping `ASULVID1` to `ASULCTR3` + `PhoneMic`).
+
+---
+
+## Explicitly Rejected / Dropped (Do Not Revisit)
+
+- `libpulse-simple` replacing `parec`
+- Wi-Fi Selective NACK & block Reed-Solomon (`>2–4` packets)
+- Stateful Opus/CELT side-FEC for Lossless (`oldBandE` gap blowups) & Opus Hybrid/Audio in-band FEC (`+4 ms` lookahead)
+- `1.5 ms` aggressive / unpaced bursting PLC pacer & aggressive mid-ramp `delay_pressure` (confirmed regression in `sim_probe` during `v1.1` `EXP-OPT-02` verification)
+- Weakening `SCAN_SHIELD_HOLD` (`25 s → 2 s`) or accelerating scan-shield decay during periodic `250 ms` OS Wi-Fi scans (`W-EXP` `EXP-2`: `225–390 ms` blackouts every `3.2–3.8 s` enforce a `~275–307 ms` physical buffering floor; faster decay kept `p95` flat at `307.5 ms` while regressing SNR `-1.64 dB`, trims `8 → 11`, and late drops `253 → 299`)
+- `scrcpy` as core camera transport & UDP payloads `> 1,380 B` MTU
+
+---
+
+## Related Documentation
+
+- **[Architecture & Audio Engine](architecture.md)** — `wire v3`, resilience engines, Studio DSP, and security model.
+- **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
+- **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.
+- **[Documentation Index](README.md)** — Full documentation directory.

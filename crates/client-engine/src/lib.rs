@@ -8,32 +8,34 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::os::fd::AsRawFd;
-
 use audioshare_host_engine::{configure_realtime_udp_socket, RealtimeThreadGuard};
 use audioshare_protocol::crypto::SessionKey;
 use audioshare_protocol::dsp::{
-    soft_limit_post_resample, BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter,
+    soft_limit_post_resample, unpack_vu_lr, vu_peak_lr_packed, AudioSnapshotRing,
+    BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter,
 };
 use audioshare_protocol::latency::ClientLatencySnapshot;
 #[cfg(not(target_os = "android"))]
 use audioshare_protocol::latency::DESKTOP_OUTPUT_BUFFER_MS;
 use audioshare_protocol::lpc_lossless::{
     decode_fec_subframe_to_f32, decode_lossless_pcm24_to_f32, decode_lossless_subframe,
-    decode_vbr_subframe_to_f32, ADPCM_FEC_BYTES, TAG_VBR_BFP,
+    decode_lpc_red_to_f32, decode_vbr_subframe_to_f32, ADPCM_FEC_BYTES, TAG_LPC_RED, TAG_VBR_BFP,
 };
 use audioshare_protocol::opus_codec::{
-    OpusStreamDecoder, MAX_OPUS_SUBFRAME_BYTES, OPUS_LOOKAHEAD_MS, TAG_OPUS_RED, TAG_OPUS_RLD,
+    OpusStreamDecoder, MAX_OPUS_NATIVE_FRAME_BYTES, MAX_OPUS_SUBFRAME_BYTES,
+    OPUS_FRAME_10MS_STEREO_SAMPLES, OPUS_LOOKAHEAD_MS, TAG_OPUS_RED, TAG_OPUS_RLD,
 };
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
+pub use audioshare_protocol::StreamPreset;
 use audioshare_protocol::wire::{
-    ClientFeedbackPacket, CodecMode, ParsedPacket, WireError, CONTROL_FEEDBACK_LEN,
-    CONTROL_FEEDBACK_MAGIC,
+    is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, HostStatePacket, ParsedPacket, WireError,
+    CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC, HOST_STATE_LEN, HOST_STATE_MAGIC,
 };
-use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_STEREO_SAMPLES};
+use audioshare_protocol::{
+    MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
+};
 
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -66,6 +68,14 @@ pub struct ClientStartupOptions {
     pub gaming_mode_hard_lock: bool,
     /// Compressed-codec backend command sent at startup (`21` = Opus RLD).
     pub default_codec_backend_command: u8,
+    /// High-level streaming preset (`Balanced`, `Gaming`, `Audiophile`).
+    pub latency_preset: StreamPreset,
+    /// Optional initial quality profile command (`1..=5`, `0` = no change)
+    /// applied on connect and restored on socket-rebind reconnect.
+    pub initial_quality_cmd: u8,
+    /// Optional initial compressed bitrate command (`30..=34`, `0` = no change)
+    /// applied on connect and restored on socket-rebind reconnect.
+    pub initial_bitrate_cmd: u8,
 }
 
 impl Default for ClientStartupOptions {
@@ -79,21 +89,27 @@ impl Default for ClientStartupOptions {
             enable_night_mode: false,
             gaming_mode_hard_lock: false,
             default_codec_backend_command: 21,
+            latency_preset: StreamPreset::Balanced,
+            initial_quality_cmd: 0,
+            initial_bitrate_cmd: 0,
         }
     }
 }
+
+mod sim_policy {
+use super::*;
 
 /// Emergency PLC is allowed only after the output decoupler has less than one
 /// 2.5 ms subframe of real audio left. Keeping a full subframe of margin
 /// (instead of the old two) stops a slightly late packet from triggering
 /// WSOLA while the DAC still has audio it can play.
-const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize = 1;
+pub const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize = 1;
 
 /// Minimum post-stall fast-forward headroom above `target_buf`, in 2.5 ms
 /// subframes. The old fixed `+16` allowance let one Wi-Fi stall leave up to
 /// 40 ms of permanent playback latency behind; the +6 floor keeps the
 /// historical bound for 1-2 subframe framing.
-const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 = 6.0;
+pub const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 = 6.0;
 
 /// Post-stall headroom for the sender's current framing.
 ///
@@ -104,20 +120,20 @@ const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 = 6.0;
 /// packets plus one subframe of FIFO rounding/scheduling margin keeps the
 /// fast-forward for genuine stalls only.
 #[inline]
-fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
+pub fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
     let pkt = pkt_subframes.max(1) as f32;
     (pkt * 2.0 + 2.0).max(MIN_BACKLOG_OVER_TARGET_SUBFRAMES)
 }
 
 /// Whether the link uses wired USB tethering (no 2.4 GHz Wi-Fi/BT contention).
 #[inline]
-fn is_usb_link(target_buffer_subframes: f32) -> bool {
+pub fn is_usb_link(target_buffer_subframes: f32) -> bool {
     target_buffer_subframes <= 2.5
 }
 
 /// Configured minimum network cushion before the sender's framing is known.
 #[inline]
-fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
+pub fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
     if is_usb_link(target_buffer_subframes) {
         // 15.0 ms USB floor leaves 10.0 ms above the 5.0 ms PLC watermark,
         // absorbing Linux 11-12 ms PipeWire and Windows 10 ms WASAPI quanta
@@ -128,12 +144,13 @@ fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
     }
 }
 
-/// Route-aware Wi-Fi floor: BT+Wi-Fi lifts the floor to 8.0 sf (20.0 ms) for
-/// single-antenna coexistence, while wired USB keeps `configured_floor`.
+/// Route-aware Wi-Fi floor: BT+Wi-Fi lifts the floor to 12.0 sf (30.0 ms, +15 ms
+/// over the 15 ms Wi-Fi baseline) for 2.4 GHz shared-antenna coexistence stalls,
+/// while non-BT Wi-Fi and wired USB keep `configured_floor` unchanged.
 #[inline]
-fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
+pub fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
     if bt_coex_active {
-        configured_floor.max(8.0)
+        configured_floor.max(12.0)
     } else {
         configured_floor
     }
@@ -145,22 +162,33 @@ fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
 /// 8-10.7 sf per callback, so `+7.0 sf` (`17.5 ms`) keeps the ring safely
 /// above the `5.0 ms` PLC watermark across Linux `8-12 ms` PipeWire quanta
 /// plus USB scheduling jitter. Smaller wired USB bursts keep `+3.0 sf`
-/// (`7.5 ms`) and smaller Wi-Fi bursts keep `+5.0 sf`.
+/// (`7.5 ms`) and smaller Wi-Fi bursts keep `+4.0 sf` (`10.0 ms`, aligning a
+/// `5.0 ms` HAL burst cleanly with the `6.0 sf` / `15.0 ms` Wi-Fi floor).
 #[inline]
-fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
+pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
     if hal_burst_sf >= 6.0 {
         7.0
     } else if usb_link {
         3.0
     } else {
-        5.0
+        4.0
     }
 }
 
+/// Mode-aware HAL headroom in subframes above `hal_burst_sf`.
+///
+/// Strictly inside `StreamPreset::Gaming` (`gaming_lock = true`) on clean wired
+/// USB links with `hal <= 5 ms` (`hal_burst_sf <= 2.0`), tightens headroom to
+/// `2.0 sf` (`5.0 ms`) so `hal_burst_sf + hal_margin_sf = 4.0 sf` (`10.0 ms`)
+/// aligns with `gaming_base_target_subframes(1, 0.0)` and prebuffers at `4.0 sf`
+/// without affecting Balanced or Audiophile/Hi-Fi modes.
 #[inline]
-#[allow(dead_code)]
-fn hal_burst_margin_subframes(hal_burst_sf: f32) -> f32 {
-    hal_burst_margin_for_link(hal_burst_sf, false)
+pub fn hal_burst_margin_for_mode(hal_burst_sf: f32, usb_link: bool, gaming_lock: bool) -> f32 {
+    if gaming_lock && usb_link && hal_burst_sf <= 2.0 {
+        2.0
+    } else {
+        hal_burst_margin_for_link(hal_burst_sf, usb_link)
+    }
 }
 
 /// Fast-attack cushion expansion for single-packet Wi-Fi stalls (signal-bar
@@ -178,12 +206,136 @@ fn hal_burst_margin_subframes(hal_burst_sf: f32) -> f32 {
 /// Wi-Fi hiccup and then took ~90 s to decay back (170 ms -> 70 ms of audible
 /// lag after every connect or signal dip).
 #[inline]
-fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
+pub fn spike_cushion_subframes_with_hal(
+    initial_floor: f32,
+    raw_transit_delta_us: f32,
+    hal_burst_sf: f32,
+    ceiling: f32,
+) -> f32 {
     if raw_transit_delta_us < 18_000.0 {
         return initial_floor;
     }
-    let needed_sf = raw_transit_delta_us.min(100_000.0) / 2500.0 + 1.0;
+    let needed_sf = raw_transit_delta_us.min(100_000.0) / 2500.0 + 1.0 + hal_burst_sf.max(0.0);
     needed_sf.clamp(initial_floor, ceiling.max(initial_floor))
+}
+
+#[cfg(any(test, feature = "sim-internals"))]
+#[inline]
+pub fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
+    spike_cushion_subframes_with_hal(initial_floor, raw_transit_delta_us, 0.0, ceiling)
+}
+
+/// Maximum playhead-behind distance (in 2.5 ms subframes = 50 ms) treated as a
+/// moderate Wi-Fi jitter-tail late arrival rather than a stale post-roam or
+/// post-blackout burst.
+pub(super) const LATE_DROP_MAX_JITTER_SUBFRAMES: u16 = 20;
+
+/// Bounded per-packet adaptive cushion lift (in 2.5 ms subframes) when a
+/// genuinely missed primary subframe arrives inside the jitter-tail window.
+///
+/// Returns `0.0` on USB links or for stale bursts beyond
+/// [`LATE_DROP_MAX_JITTER_SUBFRAMES`], and clamps Wi-Fi lifts to `[0.5, 1.0]`
+/// subframes (+1.25 ms to +2.5 ms per late packet) so the cushion converges
+/// smoothly above the jitter tail without resetting `ClockAnchor` warmup.
+#[inline]
+pub fn late_drop_cushion_lift_subframes(late_sf: u16, usb_link: bool) -> f32 {
+    if usb_link || late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+        return 0.0;
+    }
+    ((late_sf as f32) * 0.5).clamp(0.5, 1.0)
+}
+
+/// Maximum pending physical cushion expansion budget (in 2.5 ms subframes = 15 ms)
+/// credited from confirmed jitter-tail late arrivals.
+pub(super) const LATE_DROP_MAX_EXPAND_BUDGET_SF: u8 = 6;
+
+/// Zero-allocation 32-slot ring tracking recently concealed (FEC/RED/PLC)
+/// sequence numbers so late-arrival cushion lifts distinguish genuine
+/// jitter-tail misses from late duplicates (Party-mode / dual-path / reorder
+/// storms) and stale post-roam bursts.
+pub struct LateDropCushionTracker {
+    missed_ring: [u32; 32],
+    pending_expand_sf: u8,
+}
+
+impl Default for LateDropCushionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LateDropCushionTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            missed_ring: [u32::MAX; 32],
+            pending_expand_sf: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.missed_ring.fill(u32::MAX);
+        self.pending_expand_sf = 0;
+    }
+
+    #[inline]
+    pub fn record_played_primary(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = u32::MAX;
+    }
+
+    #[inline]
+    pub fn record_played_concealed(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = seq as u32;
+    }
+
+    /// Returns `Some(late_sf)` if `seq` arrived `1..=LATE_DROP_MAX_JITTER_SUBFRAMES`
+    /// behind `next_play_seq` AND was genuinely missed (concealed) at playout.
+    /// Clears the slot so a duplicate copy cannot double-count.
+    #[inline]
+    pub fn consume_missed_late_arrival(&mut self, seq: u16, next_play_seq: u16) -> Option<u16> {
+        let delta = seq.wrapping_sub(next_play_seq) as i16;
+        if delta >= 0 {
+            return None;
+        }
+        let late_sf = delta.unsigned_abs();
+        if late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+            return None;
+        }
+        let slot = &mut self.missed_ring[(seq as usize) & 31];
+        if *slot == seq as u32 {
+            *slot = u32::MAX;
+            Some(late_sf)
+        } else {
+            None
+        }
+    }
+
+    /// Credit physical cushion expansion budget when a packet arrives late
+    /// inside the jitter-tail window on Wi-Fi.
+    #[inline]
+    pub fn credit_expand_from_late_packet(&mut self, max_late_sf: u16, usb_link: bool) {
+        if !usb_link && max_late_sf > 0 && max_late_sf <= LATE_DROP_MAX_JITTER_SUBFRAMES {
+            self.pending_expand_sf = self
+                .pending_expand_sf
+                .saturating_add(1)
+                .min(LATE_DROP_MAX_EXPAND_BUDGET_SF);
+        }
+    }
+
+    /// Consume 1 subframe of physical cushion expansion budget when actual
+    /// `fifo_sf` is still below `adaptive_wifi_subframes`, letting the refill
+    /// loop insert one smooth WSOLA hold frame instead of prematurely popping
+    /// lossy ADPCM FEC.
+    #[inline]
+    pub fn take_expand_step(&mut self, fifo_sf: f32, adaptive_wifi_subframes: f32) -> bool {
+        if self.pending_expand_sf > 0 && fifo_sf + 1.0 < adaptive_wifi_subframes {
+            self.pending_expand_sf -= 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Floor that covers one sender packet plus one subframe of margin.
@@ -191,7 +343,7 @@ fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceilin
 /// Tracking the current framing instead of ratcheting upward lets the client
 /// return to 2.5/5 ms framing after a SmartAuto excursion into 10 ms mode.
 #[inline]
-fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
+pub fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
     configured_floor.max((subframe_count.max(1) as f32) * 2.0 + 1.0)
 }
 
@@ -200,7 +352,7 @@ fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
 /// playhead 4 subframes behind the newer packet, so a fixed `< 3` legitimate
 /// wait window synthesized PLC while 20+ ms of audio was still queued.
 #[inline]
-fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
+pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
     ((pkt_subframes.max(1) as i16) * 2).max(3)
 }
 
@@ -208,7 +360,7 @@ fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
 /// cushion (up to 76 sf = 190 ms) while keeping `in_flight_wait_subframes(pkt)`
 /// as the minimum floor.
 #[inline]
-fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -> i16 {
+pub fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -> i16 {
     (adaptive_wifi_subframes.floor() as i16 - 4).clamp(in_flight_wait_subframes(pkt_subframes), 76)
 }
 
@@ -224,7 +376,7 @@ fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -
 /// the watermark and paces live-edge concealment at exact 1.0x DAC speed
 /// instead of walking `next_play_seq` ahead at the 1 ms socket-timeout rate.
 #[inline]
-fn should_hold_missing_slot(
+pub fn should_hold_missing_slot(
     slot_lacks_primary: bool,
     fifo_samples: usize,
     plc_emergency_watermark: usize,
@@ -237,7 +389,7 @@ fn should_hold_missing_slot(
 /// Returns `true` when a UDP `send_to` error indicates a broken or roamed
 /// network route (e.g. Wi-Fi roam or sleep/wake leaving an ephemeral socket
 /// bound to a stale interface/source IP).
-fn is_udp_route_error(err: &std::io::Error) -> bool {
+pub(super) fn is_udp_route_error(err: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     if matches!(
         err.kind(),
@@ -264,7 +416,7 @@ fn is_udp_route_error(err: &std::io::Error) -> bool {
 /// Rebinds a non-blocking client UDP socket to an ephemeral wildcard address
 /// matching `server_addr`'s address family (`0.0.0.0:0` or `[::]:0`) with the
 /// same real-time socket options used at startup.
-fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Result<UdpSocket> {
+pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let bind_addr: SocketAddr = if server_addr.is_ipv6() {
         SocketAddr::from(([0u16; 8], 0))
     } else {
@@ -284,7 +436,7 @@ fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Result<UdpSocke
 ///   (which previously subtracted 2.5 ms per dip and trapped 20 ms A2DP bursts
 ///   in a self-sustaining Ghost Cushion loop).
 #[inline]
-fn should_advance_client_playhead(
+pub fn should_advance_client_playhead(
     status: u32,
     latest_rx_seq: u16,
     next_play_seq: u16,
@@ -297,11 +449,11 @@ fn should_advance_client_playhead(
 /// every packet arrival starts from behind and the clock loop has to drain.
 /// One measured packet interval (2.5 ms) is already covered by the packet
 /// floor; only jitter above that adds cushion.
-const GAMING_MAX_TARGET_SUBFRAMES: f32 = 8.0;
-const GAMING_JITTER_MARGIN_GAIN: f32 = 1.4;
+pub(super) const GAMING_MAX_TARGET_SUBFRAMES: f32 = 8.0;
+pub(super) const GAMING_JITTER_MARGIN_GAIN: f32 = 1.4;
 
 #[inline]
-fn gaming_base_target_subframes(pkt_subframes: u8, jitter_us: f32) -> f32 {
+pub fn gaming_base_target_subframes(pkt_subframes: u8, jitter_us: f32) -> f32 {
     let packet_subframes = pkt_subframes.max(1);
     let packet_floor = match packet_subframes {
         1 => 4.0, // 10.0 ms: one in-flight packet + 2 subframes above PLC
@@ -318,7 +470,7 @@ fn gaming_base_target_subframes(pkt_subframes: u8, jitter_us: f32) -> f32 {
 /// heals count as loss in the feedback window, so requiring exactly zero
 /// pinned a 35 ms cushion forever on a link with even 0.5% background
 /// recovery.
-const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 = 15;
+pub const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 = 15;
 
 /// Shrink the adaptive cushion toward the floor after a healthy feedback
 /// window. Proportional decay removes most of a large burst-induced cushion in
@@ -326,7 +478,7 @@ const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 = 15;
 /// 100%-clean Wi-Fi (`0‰`) uses `30%` (min `0.50 sf`), and low-FEC Wi-Fi uses
 /// `22%` (min `0.30 sf`).
 #[inline]
-fn decay_adaptive_cushion_for_link(
+pub fn decay_adaptive_cushion_for_link(
     adaptive: f32,
     floor: f32,
     fec_permille: u16,
@@ -348,19 +500,134 @@ fn decay_adaptive_cushion_for_link(
 
 #[inline]
 #[allow(dead_code)]
-fn decay_adaptive_cushion(adaptive: f32, floor: f32, fec_permille: u16) -> f32 {
+pub(super) fn decay_adaptive_cushion(adaptive: f32, floor: f32, fec_permille: u16) -> f32 {
     decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false)
 }
 
-const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
+/// Synchronized post-spike cushion decay for live Wi-Fi / USB streams.
+///
+/// Returns `(next_adaptive, consolidate_trim)`:
+/// - On USB links, delegates to [`decay_adaptive_cushion_for_link`].
+/// - On a genuinely clean Wi-Fi link (`fec_permille == 0`, at least 2
+///   consecutive clean 500 ms windows past the stability hold) with large
+///   excess cushion (`adaptive - floor > 6.0` sf), collapses `adaptive` to
+///   `floor` in a single step and signals `consolidate_trim = true` so the
+///   RX loop waits for the decoupler to drain and performs one single
+///   declicked trim instead of 8 fragmented 500 ms skips.
+/// - Otherwise (low-FEC Wi-Fi `1..=15‰`, active/decaying scan shield before
+///   sustained clean confirmation, or small `<= 6.0 sf` excess), caps the
+///   per-window step so the clock resampler drains it smoothly without
+///   tripping `trim_post_stall_backlog_with_hal` mid-song.
+#[inline]
+pub fn decay_adaptive_cushion_synced(
+    adaptive: f32,
+    floor: f32,
+    fec_permille: u16,
+    usb_link: bool,
+    scan_shield_subframes: f32,
+    clean_recovery_windows: u16,
+) -> (f32, bool) {
+    if adaptive <= floor || fec_permille > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
+        return (adaptive, false);
+    }
+    if usb_link {
+        return (
+            decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, true),
+            false,
+        );
+    }
+    let excess = adaptive - floor;
+    if fec_permille == 0 && clean_recovery_windows >= 2 && excess > 6.0 {
+        return (floor, true);
+    }
+    let max_step = if scan_shield_subframes > 0.0 || fec_permille > 0 {
+        SCAN_SHIELD_DECAY_STEP_SUBFRAMES * 2.0
+    } else {
+        0.50
+    };
+    let raw_next = decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false);
+    let step = (adaptive - raw_next).min(max_step);
+    ((adaptive - step).max(floor), false)
+}
+
+/// Raises the Wi-Fi adaptive decay floor above recurring AP batching clumps
+/// when `OwdTracker`'s 95th-percentile jitter (`jitter_p95_us`) is elevated
+/// (`>= 8 ms`), even though the RFC3550 EWMA (`jitter_estimate_us`) ignores
+/// batched packets. Leaves clean Wi-Fi (`jitter_p95_us < 8 ms`) untouched.
+#[inline]
+pub fn wifi_jitter_p95_floor(base_floor: f32, jitter_p95_us: u16, pkt_subframes: u8) -> f32 {
+    if jitter_p95_us < 8_000 {
+        return base_floor;
+    }
+    let jitter_sf = (jitter_p95_us as f32) / 2500.0;
+    let clump_floor = (jitter_sf * 1.5 + (pkt_subframes.max(1) as f32) + 1.5).min(20.0);
+    base_floor.max(clump_floor)
+}
+
+pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
 
 #[inline]
-fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
+pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
     if usb_link {
         Duration::from_millis(1_500)
     } else {
         Duration::from_millis(wifi_ms)
     }
+}
+
+/// Computes the cushion hold duration for a `>= 18 ms` arrival spike.
+/// Isolated spikes keep a 3 s Wi-Fi (1.5 s USB) hold for fast clean recovery;
+/// repeat `>= 18 ms` spikes within 10 s extend the hold to 6 s on Wi-Fi (3 s
+/// on USB) so periodic Wi-Fi/BT or USB scheduler stalls do not let the cushion
+/// collapse between stalls.
+#[inline]
+pub fn spike_hold_duration(
+    usb_link: bool,
+    now: Instant,
+    last_spike_instant: &mut Option<Instant>,
+) -> Duration {
+    let is_repeat = last_spike_instant
+        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(10));
+    *last_spike_instant = Some(now);
+    if usb_link {
+        return Duration::from_millis(if is_repeat { 3_000 } else { 1_500 });
+    }
+    let wifi_ms = if is_repeat { 6_000 } else { 3_000 };
+    adaptive_hold_duration(false, wifi_ms)
+}
+
+/// Returns `true` when the clock-drift controller should pause and reset its
+/// observation window instead of updating `integral_err`:
+/// - `fifo_subframes > wm_subframes + 2.0`: a shrunken cushion is draining.
+/// - `radio_stalled`: Wi-Fi packet arrival is stalled.
+/// - Post-stall AP clump: `net_subframes > pkt + 2.0` AND total buffered depth
+///   `fifo_subframes + net_subframes > wm_subframes + pkt + 2.0` (distinguishing
+///   true post-stall clump overflow from a single delayed/reordered packet where
+///   `fifo_subframes` drained by the same amount that `net_subframes` grew).
+#[inline]
+#[allow(dead_code)]
+pub fn should_pause_clock_loop(
+    fifo_subframes: f32,
+    wm_subframes: f32,
+    net_subframes: f32,
+    pkt_subframes: u8,
+    radio_stalled: bool,
+) -> bool {
+    let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+    let ap_clump = net_subframes > clump_limit
+        && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+    fifo_subframes > wm_subframes + 2.0 || radio_stalled || ap_clump
+}
+
+/// Reports scan-shield as active both during the hold window and while the
+/// shield cushion is still decaying (`scan_shield_subframes > 0.0`).
+#[inline]
+pub(super) fn is_scan_shield_reported_active(
+    scan_shield_until: Option<Instant>,
+    scan_shield_subframes: f32,
+    now: Instant,
+) -> bool {
+    scan_shield_until.is_some_and(|until| now < until) || scan_shield_subframes > 0.0
 }
 
 /// Observation fed to the clock-drift controller.
@@ -378,12 +645,15 @@ fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
 /// starvation is signalled by `STATUS_EMPTY`/FEC and grows the adaptive target;
 /// slowing the resampler by a few hundred ppm cannot replace the missing audio.
 #[inline]
-fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
+pub fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
     net_subframes.max(0.0) + fifo_subframes.max(0.0)
 }
 
-mod rx_state {
-    use super::{max_backlog_over_target_subframes, ClockDriftResampler, MAX_OPUS_SUBFRAME_BYTES};
+pub(super) mod rx_state {
+    use super::{
+        max_backlog_over_target_subframes, ClockDriftResampler, MAX_OPUS_NATIVE_FRAME_BYTES,
+        SUBFRAME_STEREO_SAMPLES,
+    };
 
     /// Phase-calibrated setpoint tracker for `ClockDriftResampler`.
     ///
@@ -403,6 +673,51 @@ mod rx_state {
         pub wm_sf: f32,
         pub hal_burst_sf: f32,
         pub pkt_subframes: u8,
+    }
+
+    /// Stateful wrapper around [`super::should_pause_clock_loop`] that pauses
+    /// on genuine transient AP clumps and radio stalls, but releases the pause
+    /// if steady non-stalled excess in `(pkt+2, 2*pkt+5]` persists for
+    /// `>= 120` clock ticks (`300 ms`) so the resampler drains it smoothly
+    /// instead of deadlocking at `ppm ~= 0`.
+    #[derive(Default)]
+    pub struct ClockLoopPauseTracker {
+        sustained_ap_clump_ticks: u16,
+    }
+
+    impl ClockLoopPauseTracker {
+        const STEADY_EXCESS_RELEASE_TICKS: u16 = 120;
+
+        #[inline]
+        #[allow(dead_code)]
+        pub fn reset(&mut self) {
+            self.sustained_ap_clump_ticks = 0;
+        }
+
+        #[inline]
+        pub fn should_pause(
+            &mut self,
+            fifo_subframes: f32,
+            wm_subframes: f32,
+            net_subframes: f32,
+            pkt_subframes: u8,
+            radio_stalled: bool,
+        ) -> bool {
+            if fifo_subframes > wm_subframes + 2.0 || radio_stalled {
+                self.sustained_ap_clump_ticks = 0;
+                return true;
+            }
+            let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+            let ap_clump = net_subframes > clump_limit
+                && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+            if ap_clump {
+                self.sustained_ap_clump_ticks = self.sustained_ap_clump_ticks.saturating_add(1);
+                self.sustained_ap_clump_ticks < Self::STEADY_EXCESS_RELEASE_TICKS
+            } else {
+                self.sustained_ap_clump_ticks = 0;
+                false
+            }
+        }
     }
 
     #[derive(Default)]
@@ -470,17 +785,21 @@ mod rx_state {
                 anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
-            } else if upper_bound > anchor + 1.0 || inflated_above_raw || below_raw {
+            } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
                 self.win_obs_sum += sample.obs as f64;
                 self.win_obs_count += 1;
                 if self.win_obs_count >= 200 {
                     let mean = (self.win_obs_sum / 200.0) as f32;
                     self.win_obs_sum = 0.0;
                     self.win_obs_count = 0;
-                    if (below_raw && mean >= sample.raw_setpoint - 2.5 && mean > anchor + 0.8)
-                        || (mean > anchor + 2.5 && upper_bound > anchor + 1.0)
+                    let settled_near_expanded_raw = (below_raw || sample.raw_setpoint > anchor + 1.0)
+                        && mean >= sample.raw_setpoint - 2.5
+                        && mean > anchor + 0.8;
+                    if settled_near_expanded_raw
+                        || (mean > anchor + 2.5 && sample.raw_setpoint > anchor + 1.0)
                     {
-                        let target_up = mean.clamp(lower_bound, upper_bound);
+                        let target_up =
+                            mean.min(sample.raw_setpoint).clamp(lower_bound, upper_bound);
                         if target_up > anchor {
                             anchor = target_up;
                             resampler.reset_clock_window();
@@ -514,7 +833,11 @@ mod rx_state {
     pub struct LossWindow {
         primary: u32,
         fec: u32,
+        plc: u32,
+        late_drops: u32,
         last_permille: u16,
+        last_true_loss_permille: u16,
+        last_late_drop_permille: u16,
     }
 
     impl LossWindow {
@@ -528,13 +851,38 @@ mod rx_state {
             self.fec += 1;
         }
 
+        /// Record an unrecovered PLC-extrapolated frame. Counts toward both the
+        /// legacy combined `fec_rate_permille` and v3 `true_loss_permille`.
+        #[inline]
+        pub fn record_plc(&mut self) {
+            self.fec += 1;
+            self.plc += 1;
+        }
+
+        /// Record late-arrival subframe drops for v3 `late_drop_permille`.
+        #[inline]
+        pub fn record_late_drop(&mut self, count: u32) {
+            self.late_drops = self.late_drops.saturating_add(count);
+        }
+
         /// Close the window and return the FEC recovery rate in permille.
         #[inline]
         pub fn close(&mut self) -> u16 {
-            let total = (self.primary + self.fec).max(1);
-            self.last_permille = ((self.fec * 1000) / total) as u16;
+            let primary = u64::from(self.primary);
+            let fec = u64::from(self.fec);
+            let plc = u64::from(self.plc);
+            let late_drops = u64::from(self.late_drops);
+            let total = (primary + fec).max(1);
+            self.last_permille = ((fec * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+            self.last_true_loss_permille =
+                ((plc * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+            let late_denom = (primary + fec + late_drops).max(1);
+            self.last_late_drop_permille =
+                ((late_drops * 1000) / late_denom).min(1000).min(u64::from(u16::MAX)) as u16;
             self.primary = 0;
             self.fec = 0;
+            self.plc = 0;
+            self.late_drops = 0;
             self.last_permille
         }
 
@@ -545,13 +893,186 @@ mod rx_state {
             self.last_permille
         }
 
+        #[inline]
+        pub fn last_true_loss_permille(&self) -> u16 {
+            self.last_true_loss_permille
+        }
+
+        #[inline]
+        pub fn last_late_drop_permille(&self) -> u16 {
+            self.last_late_drop_permille
+        }
+
         /// Discard partial and cached counters across HAL stream reopens so
         /// blocking AAudio/CPAL reopens never report a false loss spike to the host.
         #[inline]
         pub fn reset(&mut self) {
             self.primary = 0;
             self.fec = 0;
+            self.plc = 0;
+            self.late_drops = 0;
             self.last_permille = 0;
+            self.last_true_loss_permille = 0;
+            self.last_late_drop_permille = 0;
+        }
+    }
+
+    /// Wrap-safe One-Way Delay (OWD) & 95th-percentile inter-arrival jitter
+    /// tracker across `u32` `±2^31 µs` (~71.58 min) timestamp rollovers.
+    ///
+    /// Uses wrapping unsigned deltas cast to signed `i32` -> `i64` so neither
+    /// `rx_us` nor `tx_us` rollover ever produces a wraparound spike.
+    pub struct OwdTracker {
+        prev_rx_us: Option<u32>,
+        prev_tx_us: u32,
+        last_tx_timestamp_us: u32,
+        rel_owd_us: i64,
+        window_owd_sum: i64,
+        window_owd_count: u32,
+        window_first_owd_us: Option<i64>,
+        prev_window_mean_owd_us: Option<i64>,
+        jitter_samples: [u16; 64],
+        jitter_write: usize,
+        jitter_count: usize,
+        last_jitter_p95_us: u16,
+        last_owd_gradient_ms_x10: i16,
+    }
+
+    impl Default for OwdTracker {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl OwdTracker {
+        pub const fn new() -> Self {
+            Self {
+                prev_rx_us: None,
+                prev_tx_us: 0,
+                last_tx_timestamp_us: 0,
+                rel_owd_us: 0,
+                window_owd_sum: 0,
+                window_owd_count: 0,
+                window_first_owd_us: None,
+                prev_window_mean_owd_us: None,
+                jitter_samples: [0u16; 64],
+                jitter_write: 0,
+                jitter_count: 0,
+                last_jitter_p95_us: 0,
+                last_owd_gradient_ms_x10: 0,
+            }
+        }
+
+        /// Observe a fresh audio packet arrival.
+        ///
+        /// Returns `Some(raw_transit_delta_us)` when `sample_jitter` is `true`
+        /// and a previous packet reference exists. Always updates the wrap-safe
+        /// cumulative relative OWD (`rel_owd_us`) so A-MPDU clumps telescope
+        /// accurately without leaving permanent OWD bias.
+        #[inline]
+        pub fn observe(
+            &mut self,
+            rx_now_us: u32,
+            tx_now_us: u32,
+            sample_jitter: bool,
+        ) -> Option<u32> {
+            self.last_tx_timestamp_us = tx_now_us;
+            let raw_delta = if let Some(last_r) = self.prev_rx_us {
+                let d_rx = (rx_now_us.wrapping_sub(last_r) as i32) as i64;
+                let d_tx = (tx_now_us.wrapping_sub(self.prev_tx_us) as i32) as i64;
+                let diff = d_rx - d_tx;
+                let clamped_diff = diff.clamp(-500_000, 500_000);
+                self.rel_owd_us = self.rel_owd_us.saturating_add(clamped_diff);
+                if self.window_first_owd_us.is_none() {
+                    self.window_first_owd_us = Some(self.rel_owd_us);
+                }
+                self.window_owd_sum = self.window_owd_sum.saturating_add(self.rel_owd_us);
+                self.window_owd_count = self.window_owd_count.saturating_add(1);
+                let delta_abs = diff.unsigned_abs().min(u32::MAX as u64) as u32;
+                if sample_jitter {
+                    self.jitter_samples[self.jitter_write] =
+                        delta_abs.min(u16::MAX as u32) as u16;
+                    self.jitter_write = (self.jitter_write + 1) & 63;
+                    self.jitter_count = (self.jitter_count + 1).min(64);
+                    Some(delta_abs)
+                } else {
+                    None
+                }
+            } else {
+                self.window_first_owd_us = Some(0);
+                self.window_owd_count = 1;
+                None
+            };
+            self.prev_rx_us = Some(rx_now_us);
+            self.prev_tx_us = tx_now_us;
+            raw_delta
+        }
+
+        /// Close the current 500 ms feedback window, updating `jitter_p95_us`
+        /// and `owd_gradient_ms_x10` without heap allocations.
+        #[inline]
+        pub fn close_window(&mut self) {
+            if self.window_owd_count > 0 {
+                let cur_mean = self.window_owd_sum / (self.window_owd_count as i64);
+                let delta_us = if let Some(prev_mean) = self.prev_window_mean_owd_us {
+                    cur_mean - prev_mean
+                } else if let Some(first) = self.window_first_owd_us {
+                    cur_mean - first
+                } else {
+                    0
+                };
+                self.last_owd_gradient_ms_x10 =
+                    (delta_us / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                self.prev_window_mean_owd_us = Some(cur_mean);
+                self.window_owd_sum = 0;
+                self.window_owd_count = 0;
+                self.window_first_owd_us = None;
+            } else {
+                self.last_owd_gradient_ms_x10 = 0;
+            }
+
+            if self.jitter_count > 0 {
+                let n = self.jitter_count;
+                let mut sorted = [0u16; 64];
+                sorted[..n].copy_from_slice(&self.jitter_samples[..n]);
+                sorted[..n].sort_unstable();
+                let idx = ((n * 95).saturating_sub(1)) / 100;
+                self.last_jitter_p95_us = sorted[idx.min(n - 1)];
+            } else {
+                self.last_jitter_p95_us = 0;
+            }
+        }
+
+        #[inline]
+        pub fn last_jitter_p95_us(&self) -> u16 {
+            self.last_jitter_p95_us
+        }
+
+        #[inline]
+        pub fn last_owd_gradient_ms_x10(&self) -> i16 {
+            self.last_owd_gradient_ms_x10
+        }
+
+        #[inline]
+        pub fn last_tx_timestamp_us(&self) -> u32 {
+            self.last_tx_timestamp_us
+        }
+
+        /// Reset timestamp references and OWD accumulators across DTX, resync,
+        /// or HAL stream reopens so a host restart never causes an OWD spike.
+        #[inline]
+        pub fn reset(&mut self) {
+            self.prev_rx_us = None;
+            self.prev_tx_us = 0;
+            self.rel_owd_us = 0;
+            self.window_owd_sum = 0;
+            self.window_owd_count = 0;
+            self.window_first_owd_us = None;
+            self.prev_window_mean_owd_us = None;
+            self.jitter_write = 0;
+            self.jitter_count = 0;
+            self.last_jitter_p95_us = 0;
+            self.last_owd_gradient_ms_x10 = 0;
         }
     }
 
@@ -559,9 +1080,9 @@ mod rx_state {
     pub struct OpusPacketSlot {
         pub seq: Option<u16>,
         pub len: u16,
-        pub data: [u8; MAX_OPUS_SUBFRAME_BYTES],
-        /// True when this subframe was recovered from an Opus RED blob in a
-        /// neighbour's FEC field instead of arriving as primary audio.
+        pub data: [u8; MAX_OPUS_NATIVE_FRAME_BYTES],
+        /// True when this subframe/frame was recovered from an Opus RED blob in
+        /// a neighbour's FEC field instead of arriving as primary audio.
         /// Pop-time accounting uses it to count recovery as FEC, never as
         /// a played primary frame (mirrors the ADPCM FEC path).
         pub from_red: bool,
@@ -572,14 +1093,78 @@ mod rx_state {
             Self {
                 seq: None,
                 len: 0,
-                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+                data: [0u8; MAX_OPUS_NATIVE_FRAME_BYTES],
                 from_red: false,
             }
         }
     }
+
+    /// Zero-allocation 3-subframe decoded tail queue for native 5.0 ms (2 sf)
+    /// and 10.0 ms (4 sf) Opus frames decoded at playhead pop time.
+    pub struct OpusDecodedTail {
+        bufs: [[f32; SUBFRAME_STEREO_SAMPLES]; 3],
+        meta: [Option<(u16, bool)>; 3],
+        pub last_native_end_seq: Option<u16>,
+    }
+
+    impl Default for OpusDecodedTail {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl OpusDecodedTail {
+        pub const fn new() -> Self {
+            Self {
+                bufs: [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 3],
+                meta: [None; 3],
+                last_native_end_seq: None,
+            }
+        }
+
+        #[inline]
+        pub fn clear(&mut self) {
+            self.meta = [None; 3];
+            self.last_native_end_seq = None;
+        }
+
+        #[inline]
+        pub fn has_seq(&self, seq: u16) -> bool {
+            self.meta.iter().any(|m| matches!(m, Some((s, _)) if *s == seq))
+        }
+
+        #[inline]
+        pub fn push(&mut self, slot_idx: usize, seq: u16, from_red: bool, pcm: &[f32]) {
+            if slot_idx < 3 && pcm.len() == SUBFRAME_STEREO_SAMPLES {
+                self.bufs[slot_idx].copy_from_slice(pcm);
+                self.meta[slot_idx] = Some((seq, from_red));
+            }
+        }
+
+        #[inline]
+        pub fn pop_seq(
+            &mut self,
+            seq: u16,
+            out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+        ) -> Option<bool> {
+            for i in 0..3 {
+                if let Some((s, from_red)) = self.meta[i] {
+                    if s == seq {
+                        out.copy_from_slice(&self.bufs[i]);
+                        self.meta[i] = None;
+                        return Some(from_red);
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
-use rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusPacketSlot};
+pub(super) use rx_state::{
+    ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor, LossWindow, OpusDecodedTail,
+    OpusPacketSlot, OwdTracker,
+};
 
 /// Update `last_played` at the playhead and return `true` if and only if
 /// `cur_slot_mode` is a real decoded frame whose codec differs from the
@@ -588,7 +1173,7 @@ use rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusPacketSlo
 /// Missing/PLC slots pass `None` and leave `last_played` unchanged so CELT PLC
 /// keeps tracking the active playhead codec across short drops.
 #[inline]
-fn detect_playhead_codec_switch(
+pub fn detect_playhead_codec_switch(
     last_played: &mut Option<CodecMode>,
     cur_slot_mode: Option<CodecMode>,
 ) -> bool {
@@ -617,7 +1202,7 @@ pub fn vu_peak_percent(samples: &[f32]) -> u8 {
 /// Generate a 1-LSB triangular-PDF dither value in `[-1.0, +1.0]` using a
 /// fast xorshift32 PRNG so 16-bit DAC quantization noise stays uncorrelated.
 #[inline]
-fn next_tpdf_lsb(rng: &mut u32) -> f32 {
+pub(super) fn next_tpdf_lsb(rng: &mut u32) -> f32 {
     let mut x = *rng;
     x ^= x << 13;
     x ^= x >> 17;
@@ -629,14 +1214,54 @@ fn next_tpdf_lsb(rng: &mut u32) -> f32 {
 }
 
 #[inline]
-fn quantize_f32_to_i16_tpdf(s: f32, rng: &mut u32) -> i16 {
+pub(super) fn quantize_f32_to_i16_tpdf(s: f32, rng: &mut u32) -> i16 {
     let scaled = s.clamp(-1.0, 1.0) * 32767.0 + next_tpdf_lsb(rng);
     scaled.round().clamp(-32768.0, 32767.0) as i16
 }
 
+/// Convert interleaved `f32` samples to `i16` with TPDF dither in a single
+/// bounds-check-free pass, keeping the PRNG state in a local register.
+/// Clamps `+/-Inf` to full scale and maps `NaN` safely to `0`.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn convert_f32_to_i16_tpdf_slice(src: &[f32], dst: &mut [i16], rng: &mut u32) {
+    let mut local_rng = *rng;
+    for (out, &s) in dst.iter_mut().zip(src.iter()) {
+        *out = quantize_f32_to_i16_tpdf(s, &mut local_rng);
+    }
+    *rng = local_rng;
+}
+
+/// Downmix interleaved stereo `f32` frames (`src.len() == 2 * dst.len()`) to
+/// mono `i16` with TPDF dither in a single bounds-check-free pass.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn convert_stereo_f32_to_mono_i16_tpdf_slice(
+    src: &[f32],
+    dst: &mut [i16],
+    rng: &mut u32,
+) {
+    let mut local_rng = *rng;
+    for (out, frame) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        let mono = 0.5 * (frame[0] + frame[1]);
+        *out = quantize_f32_to_i16_tpdf(mono, &mut local_rng);
+    }
+    *rng = local_rng;
+}
+
+/// Downmix interleaved stereo `f32` frames (`src.len() == 2 * dst.len()`) to
+/// mono `f32` in a single bounds-check-free pass.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn downmix_stereo_to_mono_f32(src: &[f32], dst: &mut [f32]) {
+    for (out, frame) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *out = 0.5 * (frame[0] + frame[1]);
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[inline]
-fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
+pub(super) fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
     let scaled = s.clamp(-1.0, 1.0) * 32767.0 + 32768.0 + next_tpdf_lsb(rng);
     scaled.round().clamp(0.0, 65535.0) as u16
 }
@@ -649,7 +1274,7 @@ fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
 /// and snap back to exact unity once settled so an unused gain stage stays
 /// bit-transparent.
 #[inline]
-fn apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target: f32) {
+pub(super) fn apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target: f32) {
     if (target - 1.0).abs() <= 0.005 && (*smoothed - 1.0).abs() <= 0.001 {
         *smoothed = 1.0;
         return;
@@ -674,7 +1299,7 @@ fn apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target: f32) {
 /// is computed *before* group-sync alignment, this value is independent of
 /// `max_group_delay_ms` and cannot oscillate in a feedback loop.
 #[inline]
-fn effective_unaligned_delay_ms(base_fifo_subframes: usize, downstream_delay_ms: u16) -> u16 {
+pub(super) fn effective_unaligned_delay_ms(base_fifo_subframes: usize, downstream_delay_ms: u16) -> u16 {
     let excess_fifo_ms = ((base_fifo_subframes.saturating_sub(4) as u32) * 5) / 2;
     downstream_delay_ms.saturating_add(excess_fifo_ms.min(255) as u16)
 }
@@ -682,7 +1307,7 @@ fn effective_unaligned_delay_ms(base_fifo_subframes: usize, downstream_delay_ms:
 /// Platform minimum downstream output stage when hardware timestamping is
 /// unavailable (e.g. Desktop CPAL or shared-mixer Android routes).
 #[inline]
-fn fallback_output_delay_ms(hw_delay_ms: u16) -> u16 {
+pub(super) fn fallback_output_delay_ms(hw_delay_ms: u16) -> u16 {
     #[cfg(not(target_os = "android"))]
     {
         hw_delay_ms.max(DESKTOP_OUTPUT_BUFFER_MS.round() as u16)
@@ -702,7 +1327,7 @@ fn fallback_output_delay_ms(hw_delay_ms: u16) -> u16 {
 /// 24-bit frame exceeds the wire budget, so adopting the split size
 /// immediately collapsed the client's Wi-Fi floor for a single transient.
 #[inline]
-fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u8) {
+pub fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u8) {
     if incoming >= *current {
         *current = incoming;
         *smaller_run = 0;
@@ -724,7 +1349,7 @@ fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u
 /// at 96 kHz `base_ratio` is 0.5, so one subframe is 480 samples and 120
 /// subframes are 57,600 samples, leaving 7,936 samples of headroom.
 #[inline]
-fn fifo_target_subframes(target_buf: f32) -> usize {
+pub fn fifo_target_subframes(target_buf: f32) -> usize {
     // 120 subframes (300 ms) fits the 65,536-sample decoupler even at 96 kHz
     // (120 * 480 = 57,600 samples, leaving 7,936 samples of headroom).
     (target_buf.ceil() as usize).clamp(4, 120)
@@ -734,7 +1359,7 @@ fn fifo_target_subframes(target_buf: f32) -> usize {
 /// watermark and one sender packet are consumed, before emergency PLC starts.
 #[cfg(test)]
 #[inline]
-fn plc_jitter_margin_subframes(target_fifo: usize, packet_subframes: usize) -> i32 {
+pub(super) fn plc_jitter_margin_subframes(target_fifo: usize, packet_subframes: usize) -> i32 {
     target_fifo as i32 - PLC_EMERGENCY_WATERMARK_SUBFRAMES as i32 - packet_subframes as i32
 }
 
@@ -748,25 +1373,21 @@ fn plc_jitter_margin_subframes(target_fifo: usize, packet_subframes: usize) -> i
 /// It is clamped to the current sequencer depth so a decoupler that is already
 /// at the cap can never rewind `next_play_seq` and replay old audio.
 #[inline]
-fn trim_post_stall_backlog_with_hal(
+#[allow(clippy::too_many_arguments)]
+fn trim_backlog_to_margin(
     latest_rx_seq: u16,
     next_play_seq: &mut u16,
     net_subframes: &mut f32,
     fifo_subframes: f32,
     target_buf: f32,
-    pkt_subframes: u8,
-    hal_burst_sf: f32,
+    margin: f32,
+    trigger_extra: f32,
+    min_keep: f32,
 ) -> bool {
-    let max_over = max_backlog_over_target_subframes(pkt_subframes)
-        .max(hal_burst_sf + (pkt_subframes.max(1) as f32) + 1.0);
-    let combined = *net_subframes + fifo_subframes;
-    if combined <= target_buf + max_over + 3.0 {
+    if *net_subframes + fifo_subframes <= target_buf + margin + trigger_extra {
         return false;
     }
-
-    let max_net = (target_buf + max_over - fifo_subframes)
-        .max(0.0)
-        .min(*net_subframes);
+    let max_net = (target_buf + margin - fifo_subframes).max(min_keep).min(*net_subframes);
     let keep = max_net.floor() as u16;
     let new_next = latest_rx_seq.wrapping_add(1).wrapping_sub(keep);
     if (new_next.wrapping_sub(*next_play_seq) as i16) < 4 {
@@ -778,8 +1399,25 @@ fn trim_post_stall_backlog_with_hal(
 }
 
 #[inline]
+pub fn trim_post_stall_backlog_with_hal(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+    hal_burst_sf: f32,
+) -> bool {
+    let max_over = max_backlog_over_target_subframes(pkt_subframes)
+        .max(hal_burst_sf + (pkt_subframes.max(1) as f32) + 1.0);
+    trim_backlog_to_margin(
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, max_over, 3.0, 0.0,
+    )
+}
+
+#[inline]
 #[allow(dead_code)]
-fn trim_post_stall_backlog(
+pub(super) fn trim_post_stall_backlog(
     latest_rx_seq: u16,
     next_play_seq: &mut u16,
     net_subframes: &mut f32,
@@ -788,13 +1426,24 @@ fn trim_post_stall_backlog(
     pkt_subframes: u8,
 ) -> bool {
     trim_post_stall_backlog_with_hal(
-        latest_rx_seq,
-        next_play_seq,
-        net_subframes,
-        fifo_subframes,
-        target_buf,
-        pkt_subframes,
-        0.0,
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, pkt_subframes, 0.0,
+    )
+}
+
+/// Consolidated single-step clean-recovery trim once the decoupler has drained
+/// down to `target_buf + 2.0` after a post-spike cushion collapse.
+#[inline]
+pub fn trim_clean_recovery_backlog_with_hal(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+) -> bool {
+    let keep_margin = ((pkt_subframes.max(1) as f32) * 0.5).max(1.0);
+    trim_backlog_to_margin(
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, keep_margin, 1.5, 1.0,
     )
 }
 
@@ -807,8 +1456,65 @@ fn trim_post_stall_backlog(
 /// any slot is non-zero) instead of the later store overwriting the earlier
 /// one. Gaming lock is last because it is refreshed every two seconds and must
 /// never delay a one-shot user action.
+/// Account for a primary entry whose starting sequence `s` is already behind
+/// `next_play_seq`. For a single native multi-subframe Opus frame (`span > 1`,
+/// e.g. 5.0 ms = 2 sf or 10.0 ms = 4 sf), counts and consumes every covered
+/// subframe `k in 0..span` that is behind `next_play_seq` so late-drop metrics
+/// and `LateDropCushionTracker::missed_ring` never undercount or leak slots.
 #[inline]
-fn take_pending_command(
+pub(super) fn account_late_primary_entry(
+    s: u16,
+    next_play_seq: u16,
+    single_native_opus_span: u16,
+    window: &mut LossWindow,
+    late_drop_tracker: &mut LateDropCushionTracker,
+) -> (u32, u16) {
+    let span = single_native_opus_span.max(1);
+    let mut dropped: u32 = 0;
+    let mut max_late_sf: u16 = 0;
+    for k in 0..span {
+        let sk = s.wrapping_add(k);
+        if (sk.wrapping_sub(next_play_seq) as i16) < 0 {
+            dropped += 1;
+            if let Some(late_sf) = late_drop_tracker.consume_missed_late_arrival(sk, next_play_seq)
+            {
+                max_late_sf = max_late_sf.max(late_sf);
+            }
+        }
+    }
+    if dropped > 0 {
+        window.record_late_drop(dropped);
+    }
+    (dropped, max_late_sf)
+}
+
+/// Returns `true` when any outbound control command slot is non-zero.
+#[inline]
+pub(super) fn has_pending_outbound_commands(telemetry: &ClientTelemetry) -> bool {
+    telemetry.pending_media_command.load(Ordering::Relaxed) != 0
+        || telemetry
+            .pending_codec_backend_command
+            .load(Ordering::Relaxed)
+            != 0
+        || telemetry.pending_bitrate_command.load(Ordering::Relaxed) != 0
+        || telemetry
+            .pending_gaming_lock_command
+            .load(Ordering::Relaxed)
+            != 0
+}
+
+/// Returns `true` when the RX loop should sleep in `wait_udp_readable`.
+/// Skips sleeping while refill can make progress OR while outbound commands
+/// remain queued (each loop pass drains 1 of the 4 atomic slots via
+/// `take_pending_command`, so multi-command bursts flush in <0.1 ms with zero
+/// busy-spin).
+#[inline]
+pub(super) fn should_poll_udp_socket(refill_poll: bool, has_pending_commands: bool) -> bool {
+    !refill_poll && !has_pending_commands
+}
+
+#[inline]
+pub(super) fn take_pending_command(
     media: &AtomicU8,
     bitrate: &AtomicU8,
     codec: &AtomicU8,
@@ -829,20 +1535,238 @@ fn take_pending_command(
     gaming.swap(0, Ordering::Relaxed)
 }
 
+#[inline]
+pub(super) fn preset_default_quality_cmd(preset: StreamPreset) -> u8 {
+    (preset.default_quality_profile() as u8) + 1
+}
+
+/// Tracks the live quality, bitrate, preset, and gaming-lock feedback state on
+/// the client RX thread so mid-session overrides are neither clobbered by the
+/// 2 s preset refresh nor overwritten with stale connect-time startup options on
+/// a UDP socket rebind.
+#[derive(Clone, Copy)]
+pub(super) struct RxFeedbackCommandState {
+    pub(super) active_quality_cmd: u8,
+    pub(super) active_bitrate_cmd: u8,
+    pub(super) manual_quality_override: bool,
+    initial_quality_pending: bool,
+    last_gaming_lock_state: Option<bool>,
+    last_preset_state: Option<StreamPreset>,
+    synced_from_host: bool,
+}
+
+impl RxFeedbackCommandState {
+    pub(super) fn new(startup: &ClientStartupOptions) -> Self {
+        let preset_default = preset_default_quality_cmd(startup.latency_preset);
+        let manual_quality_override =
+            startup.initial_quality_cmd != 0 && startup.initial_quality_cmd != preset_default;
+        Self {
+            active_quality_cmd: startup.initial_quality_cmd,
+            active_bitrate_cmd: startup.initial_bitrate_cmd,
+            manual_quality_override,
+            initial_quality_pending: startup.initial_quality_cmd != 0,
+            last_gaming_lock_state: None,
+            last_preset_state: None,
+            synced_from_host: false,
+        }
+    }
+
+    pub(super) fn poll_heartbeat_command(
+        &mut self,
+        gaming_lock_now: bool,
+        preset_now: StreamPreset,
+        elapsed_since_last: Duration,
+    ) -> Option<u8> {
+        // On initial connect in default (Balanced, gaming_lock=false), seed
+        // local state without emitting `40` so the first handshake packet uses
+        // `requested_mode = 0` and never demotes a PC host that is in Gaming.
+        if self.last_gaming_lock_state.is_none()
+            && self.last_preset_state.is_none()
+            && !gaming_lock_now
+            && preset_now == StreamPreset::Balanced
+        {
+            self.last_gaming_lock_state = Some(false);
+            self.last_preset_state = Some(StreamPreset::Balanced);
+            return None;
+        }
+        let preset_changed = self.last_preset_state != Some(preset_now);
+        if self.last_preset_state.is_some_and(|p| p != preset_now) {
+            self.manual_quality_override = false;
+            self.active_quality_cmd = 0;
+            self.initial_quality_pending = false;
+            self.synced_from_host = false;
+        }
+        if self.last_gaming_lock_state == Some(gaming_lock_now)
+            && !preset_changed
+            && elapsed_since_last < Duration::from_secs(2)
+        {
+            return None;
+        }
+        // Only emit a StreamPreset command (42..=44) when the client's preset
+        // actually changed; periodic 2 s heartbeats only refresh gaming-lock
+        // status (40/41) so they never overwrite a PC host-side Stream Feel change.
+        let cmd = if preset_changed
+            && !self.manual_quality_override
+            && gaming_lock_now == preset_now.enables_gaming_lock()
+            && (preset_now != StreamPreset::Balanced
+                || self.last_preset_state.is_some_and(|p| p != preset_now))
+        {
+            preset_now.to_requested_mode()
+        } else if gaming_lock_now {
+            41
+        } else {
+            40
+        };
+        self.last_gaming_lock_state = Some(gaming_lock_now);
+        self.last_preset_state = Some(preset_now);
+        Some(cmd)
+    }
+
+    pub(super) fn on_command_taken(&mut self, cmd: u8) {
+        if (1..=5).contains(&cmd) {
+            self.active_quality_cmd = cmd;
+            self.synced_from_host = false;
+            if self.initial_quality_pending {
+                self.initial_quality_pending = false;
+            } else {
+                self.manual_quality_override = true;
+            }
+        } else if (30..=34).contains(&cmd) {
+            self.active_bitrate_cmd = cmd;
+        } else if let Some(preset) = StreamPreset::from_requested_mode(cmd) {
+            self.manual_quality_override = false;
+            self.active_quality_cmd = 0;
+            self.initial_quality_pending = false;
+            self.synced_from_host = false;
+            self.last_preset_state = Some(preset);
+            self.last_gaming_lock_state = Some(preset.enables_gaming_lock());
+        }
+    }
+
+    /// Synchronize local feedback tracking when the host broadcasts an
+    /// authoritative `ASULHST3` state update so the client does not echo the
+    /// host's own change back.
+    pub(super) fn sync_from_host(&mut self, preset: StreamPreset, gaming_lock: bool) {
+        self.manual_quality_override = false;
+        self.active_quality_cmd = 0;
+        self.initial_quality_pending = false;
+        self.synced_from_host = true;
+        self.last_preset_state = Some(preset);
+        self.last_gaming_lock_state = Some(gaming_lock);
+    }
+
+    pub(super) fn on_socket_rebound(&mut self, telemetry: &ClientTelemetry, preset_now: StreamPreset) {
+        // If current preset/profile came from the host (`ASULHST3`), keep it
+        // suppressed across socket rebinds so reconnecting does not emit a
+        // synthetic `44` (Audiophile) that downgrades a 24-bit Lossless host.
+        if !self.synced_from_host {
+            self.last_gaming_lock_state = None;
+            self.last_preset_state = None;
+        }
+        if self.active_quality_cmd != 0
+            && (self.manual_quality_override || preset_now == StreamPreset::Balanced)
+            && telemetry.pending_media_command.load(Ordering::Relaxed) == 0
+        {
+            telemetry
+                .pending_media_command
+                .store(self.active_quality_cmd, Ordering::Relaxed);
+        }
+        if self.active_bitrate_cmd != 0
+            && telemetry.pending_bitrate_command.load(Ordering::Relaxed) == 0
+        {
+            telemetry
+                .pending_bitrate_command
+                .store(self.active_bitrate_cmd, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Install a polled heartbeat/preset command into `pending_gaming_lock_command`
+/// only if the slot is still empty (`0`), using a CAS so a concurrent UI
+/// `set_stream_preset` (`42..=44`) is never clobbered.
+#[inline]
+pub(super) fn try_install_heartbeat_command(
+    pending_gaming_lock_command: &AtomicU8,
+    cmd: u8,
+) -> bool {
+    pending_gaming_lock_command
+        .compare_exchange(0, cmd, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Poll `cmd_state` and atomically install the resulting command if
+/// `pending_gaming_lock_command` is still `0`. On CAS failure (concurrent UI
+/// command), rolls back `cmd_state` and returns `false`.
+#[inline]
+pub(super) fn try_queue_heartbeat_command(
+    cmd_state: &mut RxFeedbackCommandState,
+    pending_gaming_lock_command: &AtomicU8,
+    gaming_lock_now: bool,
+    preset_now: StreamPreset,
+    elapsed_since_last: Duration,
+) -> bool {
+    if pending_gaming_lock_command.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    let prev_state = *cmd_state;
+    let Some(cmd) = cmd_state.poll_heartbeat_command(gaming_lock_now, preset_now, elapsed_since_last)
+    else {
+        return false;
+    };
+    if try_install_heartbeat_command(pending_gaming_lock_command, cmd) {
+        true
+    } else {
+        *cmd_state = prev_state;
+        false
+    }
+}
+
+/// Monotonic sequence guard for authenticated `ASULHST3` host state packets.
+/// Accepts any initial sequence when `last_seq == 0` (fresh join, blackout,
+/// socket rebind, or host-restart resync) and strictly newer wrapping
+/// sequences thereafter so delayed or replayed `seq == 1` packets never revert
+/// active host state.
+#[inline]
+pub(super) fn should_accept_host_state_seq(last_seq: u32, incoming_seq: u32) -> bool {
+    last_seq == 0 || (incoming_seq.wrapping_sub(last_seq) as i32) > 0
+}
+
+/// Clear stale outbound preset/profile commands superseded by an authoritative
+/// `ASULHST3` host state broadcast, leaving non-profile media commands (such as
+/// transport `10..=12` or codec backend `20`/`21`) untouched.
+#[inline]
+pub(super) fn clear_superseded_host_sync_commands(telemetry: &ClientTelemetry) {
+    telemetry
+        .pending_gaming_lock_command
+        .store(0, Ordering::Release);
+    let mut cmd = telemetry.pending_media_command.load(Ordering::Acquire);
+    while (1..=5).contains(&cmd) || (40..=44).contains(&cmd) {
+        match telemetry.pending_media_command.compare_exchange_weak(
+            cmd,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cmd = observed,
+        }
+    }
+}
+
 /// Allow up to 450 ms (180 subframes, safely inside RING_SLOTS = 256) so
 /// 225-394 ms stock-OS Wi-Fi background scans never trigger hard resync storms.
-const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = 180;
+pub const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = 180;
 
 /// Radio-freeze threshold (50 ms) that arms the temporary scan-burst shield
 /// on Bluetooth and 10 ms 2.4 GHz streams, plus high-threshold (120 ms) shield
 /// for 2-sf non-BT Wi-Fi so prolonged scan blackouts stop resync cycling.
-const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 = 20;
-const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 = 48;
-const SCAN_SHIELD_MAX_SUBFRAMES: f32 = 110.0; // 275 ms
-const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
+pub const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 = 20;
+pub const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 = 48;
+pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = 110.0; // 275 ms
+pub const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
 
 #[inline]
-fn update_scan_shield(
+pub fn update_scan_shield(
     bt_active: bool,
     pkt_subframes: u8,
     consecutive_empty_ticks: u16,
@@ -850,7 +1774,8 @@ fn update_scan_shield(
     shield_until: &mut Option<Instant>,
     shield_subframes: &mut f32,
 ) -> bool {
-    let trigger = if bt_active || pkt_subframes >= 4 {
+    let _ = pkt_subframes;
+    let trigger = if bt_active {
         consecutive_empty_ticks >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
     } else {
         consecutive_empty_ticks >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
@@ -869,7 +1794,7 @@ fn update_scan_shield(
 /// Suppressed while `scan_shield` is active or while `seq_delta` fits within
 /// the active target FIFO depth.
 #[inline]
-fn should_jump_live_edge_blackout(
+pub fn should_jump_live_edge_blackout(
     consecutive_empty_ticks: u16,
     latest_rx_delta: i16,
     seq_delta: i16,
@@ -884,34 +1809,187 @@ fn should_jump_live_edge_blackout(
         && seq_delta <= resync_ahead
 }
 
+/// Consecutive empty/PLC ticks (200 ms, well past the 60 ms fade-to-silence
+/// window) that classify an outage as a medium Wi-Fi roaming blackout rather
+/// than a brief jitter stall.
+pub const MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS: u16 = 80;
+/// Minimum wall-clock RX packet silence required to classify a blackout as a
+/// genuine isolated AP roam (zero audio packets arriving), distinguishing it
+/// from both sustained extreme Wi-Fi loss (where late/bursty packets keep
+/// trickling in) and periodic off-channel OS Wi-Fi scans (which stall up to
+/// ~250-390 ms and re-arm scan_shield immediately on recovery).
+pub const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = Duration::from_millis(400);
+/// Short post-blackout window so a fresh live-edge clump arriving right after
+/// a stale AP flush burst can still snap cleanly to the live edge.
+pub const MEDIUM_BLACKOUT_RELOCK_WINDOW: Duration = Duration::from_millis(250);
+/// Minimum cooldown after a medium-blackout relock before another relock may
+/// arm, preventing repeated cushion collapses during sustained storms or
+/// periodic OS Wi-Fi scans.
+pub const MEDIUM_BLACKOUT_RELOCK_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Modest post-roam cushion target (subframes) restored when a medium blackout
+/// re-locks to the fresh live edge, clearing 275 ms scan-shield inflation.
 #[inline]
-fn effective_wifi_ceiling(
+pub fn medium_blackout_relock_cushion(
+    initial_wifi_floor: f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+) -> f32 {
+    (initial_wifi_floor + 4.0).max(hal_burst_sf + hal_margin_sf)
+}
+
+/// Returns `true` when an empty-tick stall qualifies as a genuine isolated AP
+/// roam blackout (both `>= 200 ms` playhead starvation and `>= 400 ms` total
+/// RX packet silence, not already inside an active storm `scan_shield`, and
+/// outside the post-relock cooldown).
+#[inline]
+pub fn should_arm_medium_blackout_relock(
+    consecutive_empty_ticks: u16,
+    rx_silence: Duration,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
+) -> bool {
+    !pre_blackout_scan_shield_active
+        && !relock_cooldown_active
+        && consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE
+}
+
+/// Returns `true` when recovering from a genuine isolated medium Wi-Fi roaming
+/// blackout (`>= 200 ms` empty ticks AND `>= 400 ms` total RX silence, with no
+/// pre-existing storm `scan_shield` and outside the post-relock cooldown) and
+/// a fresh arrival clump sits substantially ahead of the post-roam target
+/// cushion. Bypasses the roam-induced `scan_shield` so the playhead re-locks
+/// cleanly to live instead of staying pinned ~290 ms behind.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn should_relock_medium_blackout(
+    pre_batch_empty_ticks: u16,
+    pre_batch_rx_silence: Duration,
+    relock_window_active: bool,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
+    seq_delta_max: i16,
+    relock_target_subframes: i16,
+    resync_ahead: i16,
+) -> bool {
+    if pre_blackout_scan_shield_active || relock_cooldown_active {
+        return false;
+    }
+    let blackout_armed = (pre_batch_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && pre_batch_rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE)
+        || relock_window_active;
+    blackout_armed
+        && seq_delta_max > relock_target_subframes.saturating_add(8)
+        && seq_delta_max <= resync_ahead
+}
+
+/// Consecutive `0‰` clean 500 ms feedback windows (3.0 s) required to disarm a
+/// non-BT Wi-Fi `scan_shield` early instead of waiting out the 25 s hold and
+/// 1.0 ms/s decay tail. Bluetooth coexistence keeps its full hold window.
+pub const SCAN_SHIELD_CLEAN_DISARM_WINDOWS: u16 = 6;
+
+/// Disarm a non-BT `scan_shield` cleanly once `clean_windows` consecutive `0‰`
+/// feedback windows have elapsed with zero empty ticks. Returns `true` when an
+/// active or decaying non-BT shield was cleared; always leaves BT coex shielded.
+#[inline]
+pub fn disarm_non_bt_scan_shield_on_clean_windows(
+    bt_active: bool,
+    clean_windows: u16,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    if bt_active || clean_windows < SCAN_SHIELD_CLEAN_DISARM_WINDOWS {
+        return false;
+    }
+    if shield_until.is_some() || *shield_subframes > 0.0 {
+        *shield_until = None;
+        *shield_subframes = 0.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Decay step per 500 ms feedback window once `SCAN_SHIELD_HOLD` expires during
+/// active audio (`0.20 sf / 500 ms = 0.40 sf/s = 1.0 ms/s`). Staying below the
+/// resampler's inaudible `+1100 ppm` excess-cushion drain rate (`0.44 sf/s`)
+/// lets the clock loop drain the extra buffer smoothly without ever tripping
+/// `trim_post_stall_backlog_with_hal` mid-song.
+pub const SCAN_SHIELD_DECAY_STEP_SUBFRAMES: f32 = 0.20;
+
+#[inline]
+pub(super) fn base_wifi_ceiling(bt_active: bool, pkt_subframes: u8) -> f32 {
+    if bt_active {
+        48.0 // 120 ms: BT keeps its generous scan headroom
+    } else if pkt_subframes >= 4 {
+        36.0 // 90 ms: non-BT 10 ms framing
+    } else {
+        28.0 // 70 ms: non-BT 2-subframe Wi-Fi (down from 40 sf / 100 ms)
+    }
+}
+
+/// Gradually ramp down an expired `scan_shield_subframes` ceiling during active
+/// audio so `target_buf` never drops off a cliff and triggers a mid-song hard
+/// skip in `trim_post_stall_backlog_with_hal`.
+#[inline]
+pub fn decay_expired_scan_shield(
+    bt_active: bool,
+    pkt_subframes: u8,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+    step_sf: f32,
+) {
+    if let Some(until) = *shield_until {
+        if now < until {
+            return;
+        }
+        *shield_until = None;
+    }
+    if *shield_subframes <= 0.0 {
+        *shield_subframes = 0.0;
+        return;
+    }
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
+    let next = (*shield_subframes - step_sf.max(0.0)).max(0.0);
+    if next <= base_cap {
+        *shield_subframes = 0.0;
+    } else {
+        *shield_subframes = next;
+    }
+}
+
+#[inline]
+pub fn effective_wifi_ceiling(
     bt_active: bool,
     pkt_subframes: u8,
     now: Instant,
     shield_until: &mut Option<Instant>,
     shield_subframes: &mut f32,
 ) -> f32 {
-    let base_cap: f32 = if bt_active {
-        48.0 // 120 ms: BT keeps its generous scan headroom
-    } else if pkt_subframes >= 4 {
-        36.0 // 90 ms: non-BT 10 ms framing
-    } else {
-        28.0 // 70 ms: non-BT 2-subframe Wi-Fi (down from 40 sf / 100 ms)
-    };
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
     if let Some(until) = *shield_until {
-        if now < until {
-            return base_cap.max(*shield_subframes);
+        if now >= until {
+            // Hold expired: disarm the hold timer but retain `shield_subframes`
+            // so `decay_expired_scan_shield` ramps it down smoothly instead of
+            // dropping the ceiling off a cliff during live audio.
+            *shield_until = None;
         }
-        *shield_until = None;
-        *shield_subframes = 0.0;
     }
-    base_cap
+    if *shield_subframes > base_cap {
+        *shield_subframes
+    } else {
+        if shield_until.is_none() {
+            *shield_subframes = 0.0;
+        }
+        base_cap
+    }
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn effective_link_ceiling(
+pub fn effective_link_ceiling(
     usb_link: bool,
     bt_active: bool,
     pkt_subframes: u8,
@@ -926,17 +2004,27 @@ fn effective_link_ceiling(
         *shield_subframes = 0.0;
         return USB_ADAPTIVE_MAX_SUBFRAMES.max(hal_burst_sf + hal_margin_sf + 4.0);
     }
-    effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes)
+    let wifi_cap =
+        effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes);
+    // Large output HAL bursts (e.g. 20 ms BT A2DP or 26.7 ms Samsung Dolby)
+    // consume more of the decoupler than a 5 ms HAL (6.0 sf baseline). Preserving
+    // the same net jitter headroom above the HAL floor prevents repeated
+    // BacklogTrim -> underrun -> PLC oscillations on Dolby/20 ms HAL routes.
+    if bt_active {
+        return wifi_cap;
+    }
+    let hal_extra = (hal_burst_sf + hal_margin_sf - 6.0).max(0.0);
+    wifi_cap.max(base_wifi_ceiling(false, pkt_subframes) + hal_extra)
 }
 
 /// A packet this far behind the playhead is outside the 35 ms maximum jitter
 /// buffer. Treat it as a new stream instead of discarding hundreds of
 /// milliseconds of audio after a host restart. 32 subframes = 80 ms.
-const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = -32;
+pub const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = -32;
 
 #[inline]
 #[cfg(any(test, feature = "sim-internals"))]
-fn needs_stream_resync(seq_delta: i16) -> bool {
+pub fn needs_stream_resync(seq_delta: i16) -> bool {
     !(STREAM_RESYNC_BEHIND_SUBFRAMES..=STREAM_RESYNC_AHEAD_SUBFRAMES).contains(&seq_delta)
 }
 
@@ -947,7 +2035,7 @@ fn needs_stream_resync(seq_delta: i16) -> bool {
 /// an existing slot and stale audio resurfaced. Keep at least four slots of
 /// separation from the ring wrap.
 #[inline]
-fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
+pub fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
     STREAM_RESYNC_AHEAD_SUBFRAMES
         .max(fifo_now_subframes.saturating_add(16))
         .min((RING_SLOTS as i16) - 4)
@@ -962,7 +2050,7 @@ fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
 /// mid-batch `seq_delta = 184` stream resyncs while guaranteeing newer
 /// subframes never exceed the `RING_SLOTS` (256) ring capacity.
 #[inline]
-fn is_contiguous_clump_continuation(
+pub fn is_contiguous_clump_continuation(
     batch_packets: usize,
     batch_max_end_seq: u16,
     base_seq: u16,
@@ -984,7 +2072,7 @@ fn is_contiguous_clump_continuation(
 /// fade-out instead of partial-callback underruns. The result stays below one
 /// subframe of FIFO headroom.
 #[inline]
-fn plc_emergency_watermark_samples(
+pub fn plc_emergency_watermark_samples(
     base_plc_samples: usize,
     hal_burst_samples: usize,
     one_subframe_samples: usize,
@@ -1003,7 +2091,7 @@ fn plc_emergency_watermark_samples(
 }
 
 #[inline]
-fn is_link_jittering(
+pub fn is_link_jittering(
     adaptive_wifi_subframes: f32,
     initial_wifi_floor: f32,
     hal_burst_sf: f32,
@@ -1021,7 +2109,7 @@ fn is_link_jittering(
 /// triggering a hard backwards stream resync storm while keeping the tight -32
 /// (-80 ms) host-restart detector during normal steady-state streaming.
 #[inline]
-fn resync_behind_subframes(adaptive_wifi_subframes: f32, consecutive_empty_ticks: u16) -> i16 {
+pub fn resync_behind_subframes(adaptive_wifi_subframes: f32, consecutive_empty_ticks: u16) -> i16 {
     let cushion_allowance = (adaptive_wifi_subframes.ceil() as i16).saturating_add(16);
     let plc_allowance = (consecutive_empty_ticks as i16).saturating_add(16);
     STREAM_RESYNC_BEHIND_SUBFRAMES
@@ -1036,7 +2124,7 @@ fn resync_behind_subframes(adaptive_wifi_subframes: f32, consecutive_empty_ticks
 /// (`TAG_RAW_PCM16` + 480 bytes). A raw-mode sender may also omit the tag and
 /// send exactly 480 bytes. Accept both so the mode is not tied to one
 /// historical framing choice.
-fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMPLES]) -> bool {
+pub fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMPLES]) -> bool {
     if payload.len() == SUBFRAME_STEREO_SAMPLES * 2 {
         for i in 0..SUBFRAME_STEREO_SAMPLES {
             let s = i16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]);
@@ -1055,6 +2143,24 @@ fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMP
     false
 }
 
+/// Detects a CELT inter-frame band-energy (`oldBandE`) runaway right after
+/// consecutive PLC frames (where a channel hard-rails at `>= 0.999` across
+/// `>= 4` samples in a single 2.5 ms subframe).
+#[inline]
+pub fn opus_post_plc_rail_blowup(subframe: &[f32]) -> bool {
+    let mut clipped_l = 0usize;
+    let mut clipped_r = 0usize;
+    for pair in subframe.as_chunks::<2>().0 {
+        if pair[0].abs() >= 0.999 {
+            clipped_l += 1;
+        }
+        if pair[1].abs() >= 0.999 {
+            clipped_r += 1;
+        }
+    }
+    clipped_l >= 4 || clipped_r >= 4
+}
+
 /// True when a compressed packet's primary payload is Opus RLD.
 ///
 /// The header mode is authoritative for current hosts. The payload tag check
@@ -1063,16 +2169,155 @@ fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMP
 /// Opus, and splicing zero-lookahead ADPCM FEC into that stream would jump
 /// the waveform by one subframe.
 #[inline]
-fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
+pub fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
     mode == CodecMode::OpusRld || primary_payload.get(2) == Some(&TAG_OPUS_RLD)
 }
 
-/// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
-/// sequencer, Opus ring, and per-slot codec-mode table, and reset the stateful
-/// Opus/CELT decoder when a jump skips more than 4 subframes (>10 ms) so
-/// stale CELT bit-reservoir/LPC state cannot corrupt the new playhead position.
+/// Returns `true` when `encoded` is a tagged 2.5 ms single-frame CELT Opus
+/// payload (`config >= 16`, `(config & 3) == 0`, single frame `c == 0`).
 #[inline]
-fn clear_skipped_playhead_slots(
+pub(super) fn opus_frame_is_2_5ms(encoded: &[u8]) -> bool {
+    if encoded.len() < 2 || encoded[0] != TAG_OPUS_RLD {
+        return false;
+    }
+    let toc = encoded[1];
+    let config = toc >> 3;
+    config >= 16 && (config & 3) == 0 && (toc & 3) == 0
+}
+
+/// Decode a buffered Opus ring slot (native 2.5 ms, 5.0 ms, or 10.0 ms) at
+/// playhead pop time. For 5.0 ms (2 sf) or 10.0 ms (4 sf) native frames, the
+/// first subframe is returned in `out_f32` and the remaining 1..=3 subframes
+/// are queued into `opus_tail` so subsequent playhead pops stay inside Opus
+/// without resetting the stateful CELT decoder.
+pub(super) fn decode_opus_ring_slot(
+    decoder: &mut OpusStreamDecoder,
+    seq: u16,
+    encoded: &[u8],
+    from_red: bool,
+    opus_tail: &mut OpusDecodedTail,
+    out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) -> bool {
+    if opus_frame_is_2_5ms(encoded) && encoded.len() <= MAX_OPUS_SUBFRAME_BYTES {
+        opus_tail.last_native_end_seq = None;
+        return decoder.decode_subframe_at_seq(seq, encoded, out_f32);
+    }
+
+    if let Some(prev_end) = opus_tail.last_native_end_seq {
+        if (seq.wrapping_sub(prev_end) as i16) <= 0 {
+            return false;
+        }
+    }
+
+    let mut native_buf = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+    let Some(frames) = decoder.decode_frame_at_seq(seq, encoded, &mut native_buf) else {
+        return false;
+    };
+    let sf_count = frames / SUBFRAME_FRAMES;
+    if sf_count == 0 || sf_count > 4 {
+        return false;
+    }
+    out_f32.copy_from_slice(&native_buf[..SUBFRAME_STEREO_SAMPLES]);
+    opus_tail.clear();
+    for k in 1..sf_count {
+        let start = k * SUBFRAME_STEREO_SAMPLES;
+        opus_tail.push(
+            k - 1,
+            seq.wrapping_add(k as u16),
+            from_red,
+            &native_buf[start..start + SUBFRAME_STEREO_SAMPLES],
+        );
+    }
+    opus_tail.last_native_end_seq = Some(seq.wrapping_add((sf_count - 1) as u16));
+    true
+}
+
+/// Number of skipped Opus subframes immediately preceding `new_play_seq`
+/// decoded into a fresh `OpusStreamDecoder` to warm CELT MDCT overlap and
+/// band-energy predictors after a `> 4` subframe playhead jump.
+pub(super) const OPUS_SKIP_WARMUP_SUBFRAMES: u16 = 4;
+
+/// Returns `true` when at least one non-empty Opus payload exists in the
+/// warmup window `[warm_start, new_play_seq)` so lossless or empty-gap skips
+/// avoid allocating a fresh `OpusStreamDecoder`.
+#[inline]
+pub(super) fn has_opus_warmup_slot(warm_start: u16, new_play_seq: u16, opus_ring: &[OpusPacketSlot]) -> bool {
+    let mut w = warm_start;
+    while w != new_play_seq {
+        let idx = (w as usize) & (RING_SLOTS - 1);
+        if opus_ring[idx].seq == Some(w) && opus_ring[idx].len > 0 {
+            return true;
+        }
+        w = w.wrapping_add(1);
+    }
+    false
+}
+
+/// Decide whether an Opus RED-recovered slot at `next_play_seq` should be held
+/// briefly for an in-flight primary packet before decoding RED.
+///
+/// Shared by `refill_poll` and the refill loop so the RX thread sleeps cleanly
+/// in `wait_udp_readable` whenever the refill loop will hold for the primary.
+#[inline]
+pub(super) fn should_hold_opus_red_slot(
+    has_opus_tail: bool,
+    has_opus_ring: bool,
+    opus_ring_from_red: bool,
+    owd_gradient_ms_x10: i16,
+) -> bool {
+    !has_opus_tail && has_opus_ring && opus_ring_from_red && owd_gradient_ms_x10 <= 20
+}
+
+/// Snap a backlog-trim target sequence to a populated packet boundary so
+/// native multi-subframe Opus frames (5 ms = 2 sf, 10 ms = 4 sf) are never
+/// split mid-frame into synthetic WSOLA PLC.
+///
+/// Scans forward across `[target..=latest_rx_seq]` (bounded by `RING_SLOTS`)
+/// for the first populated `sequencer` or `opus_ring` slot. If `target` lands
+/// inside the trailing multi-subframe Opus packet (`target <= latest_rx_seq`
+/// with no populated slot ahead), steps back up to 3 subframes (strictly after
+/// `old_play_seq`) to land on that packet's base sequence; never skips past
+/// `latest_rx_seq`.
+#[inline]
+pub(super) fn snap_trim_target_to_packet_boundary(
+    old_play_seq: u16,
+    target: u16,
+    latest_rx_seq: u16,
+    sequencer: &ZeroJitterSequencer,
+    opus_ring: &[OpusPacketSlot],
+) -> u16 {
+    let max_forward = (latest_rx_seq.wrapping_sub(target) as i16).min((RING_SLOTS - 1) as i16);
+    if max_forward < 0 {
+        return target;
+    }
+    for step in 0..=(max_forward as u16) {
+        let probe = target.wrapping_add(step);
+        let idx = (probe as usize) & (RING_SLOTS - 1);
+        if !sequencer.is_slot_missing(probe) || opus_ring[idx].seq == Some(probe) {
+            return probe;
+        }
+    }
+    for back in 1u16..=3 {
+        let probe = target.wrapping_sub(back);
+        if (probe.wrapping_sub(old_play_seq) as i16) <= 0 {
+            break;
+        }
+        let idx = (probe as usize) & (RING_SLOTS - 1);
+        if opus_ring[idx].seq == Some(probe) {
+            return probe;
+        }
+    }
+    target
+}
+
+/// Invalidate every skipped slot across `[old_play_seq, new_play_seq)` in the
+/// sequencer, Opus ring, and per-slot codec-mode table. When a jump skips more
+/// than 4 subframes (>10 ms), pre-scan the last 4 skipped slots for a valid
+/// Opus payload before allocating a fresh `OpusStreamDecoder` (zero allocation
+/// on lossless or empty-gap skips), then warm-recover CELT MDCT overlap and
+/// band-energy predictors before clearing all skipped slots.
+#[inline]
+pub fn clear_skipped_playhead_slots(
     old_play_seq: u16,
     new_play_seq: u16,
     sequencer: &ZeroJitterSequencer,
@@ -1083,6 +2328,43 @@ fn clear_skipped_playhead_slots(
     let skipped = new_play_seq.wrapping_sub(old_play_seq) as i16;
     if skipped <= 0 {
         return;
+    }
+    if skipped > 4 {
+        let warmup = (skipped as u16).min(OPUS_SKIP_WARMUP_SUBFRAMES);
+        let warm_start = new_play_seq.wrapping_sub(warmup);
+        if has_opus_warmup_slot(warm_start, new_play_seq, opus_ring) {
+            let mut warmed_decoder = OpusStreamDecoder::new();
+            let mut warmed = false;
+            if let Some(dec) = warmed_decoder.as_mut() {
+                let mut discard = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let mut w = warm_start;
+                while w != new_play_seq {
+                    let idx = (w as usize) & (RING_SLOTS - 1);
+                    if opus_ring[idx].seq == Some(w) {
+                        let len = opus_ring[idx].len as usize;
+                        if len > 0 {
+                            let payload = &opus_ring[idx].data[..len];
+                            let ok = if opus_frame_is_2_5ms(payload)
+                                && len <= MAX_OPUS_SUBFRAME_BYTES
+                            {
+                                dec.decode_subframe_at_seq(w, payload, &mut discard)
+                            } else {
+                                let mut native_discard = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+                                dec.decode_frame_at_seq(w, payload, &mut native_discard)
+                                    .is_some()
+                            };
+                            if ok {
+                                warmed = true;
+                            }
+                        }
+                    }
+                    w = w.wrapping_add(1);
+                }
+            }
+            *opus_decoder = if warmed { warmed_decoder } else { None };
+        } else {
+            *opus_decoder = None;
+        }
     }
     let mut s = old_play_seq;
     while s != new_play_seq {
@@ -1097,9 +2379,6 @@ fn clear_skipped_playhead_slots(
         }
         s = s.wrapping_add(1);
     }
-    if skipped > 4 {
-        *opus_decoder = None;
-    }
 }
 
 /// Reset client RX stream state when 400 consecutive live-edge empty ticks
@@ -1110,7 +2389,7 @@ fn clear_skipped_playhead_slots(
 /// on the consumer thread without racing `read_idx`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn reset_on_plc_burst_resync(
+pub fn reset_on_plc_burst_resync(
     telemetry: &ClientTelemetry,
     sequencer: &mut ZeroJitterSequencer,
     burst_fifo: &BurstDecouplerRing,
@@ -1124,11 +2403,20 @@ fn reset_on_plc_burst_resync(
     telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
     telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
     telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
+    telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
     sequencer.reset();
     burst_fifo.request_clear();
     *opus_decoder = None;
     resampler.reset_clock_controller();
     clock_anchor.reset();
+    clear_opus_ring_and_modes(opus_ring, slot_codec_mode);
+}
+
+#[inline]
+pub(super) fn clear_opus_ring_and_modes(
+    opus_ring: &mut [OpusPacketSlot],
+    slot_codec_mode: &mut [Option<(u16, CodecMode)>],
+) {
     slot_codec_mode.fill(None);
     for slot in opus_ring {
         slot.seq = None;
@@ -1136,411 +2424,6 @@ fn reset_on_plc_burst_resync(
     }
 }
 
-/// Production RX state-machine primitives exposed behind `--features sim-internals`
-/// so deterministic integration tests and debug tools in `audioshare-sim-tests`
-/// exercise the exact production logic with zero duplication.
-#[cfg(feature = "sim-internals")]
-pub mod sim_internals {
-    use std::time::{Duration, Instant};
-
-    use audioshare_protocol::dsp::{BurstDecouplerRing, ClockDriftResampler};
-    use audioshare_protocol::sequencer::ZeroJitterSequencer;
-    use audioshare_protocol::SUBFRAME_STEREO_SAMPLES;
-
-    pub use audioshare_protocol::opus_codec::OpusStreamDecoder;
-    pub use audioshare_protocol::wire::CodecMode;
-
-    pub use super::rx_state::OpusPacketSlot as OpusRingSlot;
-    pub use super::rx_state::{ClockAnchorSample, ClockSetpointAnchor, LossWindow};
-    pub use super::ClientTelemetry;
-
-    pub const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize =
-        super::PLC_EMERGENCY_WATERMARK_SUBFRAMES;
-    pub const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 =
-        super::MIN_BACKLOG_OVER_TARGET_SUBFRAMES;
-    pub const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 =
-        super::ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
-    pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = super::USB_ADAPTIVE_MAX_SUBFRAMES;
-    pub const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = super::STREAM_RESYNC_AHEAD_SUBFRAMES;
-    pub const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = super::STREAM_RESYNC_BEHIND_SUBFRAMES;
-    pub const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 =
-        super::SCAN_SHIELD_TRIGGER_EMPTY_TICKS;
-    pub const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 =
-        super::SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS;
-    pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = super::SCAN_SHIELD_MAX_SUBFRAMES;
-    pub const SCAN_SHIELD_HOLD: Duration = super::SCAN_SHIELD_HOLD;
-
-    #[inline]
-    pub fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
-        super::max_backlog_over_target_subframes(pkt_subframes)
-    }
-
-    #[inline]
-    pub fn is_usb_link(target_buffer_subframes: f32) -> bool {
-        super::is_usb_link(target_buffer_subframes)
-    }
-
-    #[inline]
-    pub fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
-        super::configured_wifi_floor(target_buffer_subframes)
-    }
-
-    #[inline]
-    pub fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
-        super::bt_coex_floor_for_link(configured_floor, bt_coex_active)
-    }
-
-    #[inline]
-    pub fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
-        super::wifi_floor_for_packet(configured_floor, subframe_count)
-    }
-
-    #[inline]
-    pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
-        super::hal_burst_margin_for_link(hal_burst_sf, usb_link)
-    }
-
-    #[inline]
-    pub fn spike_cushion_subframes(
-        initial_floor: f32,
-        raw_transit_delta_us: f32,
-        ceiling: f32,
-    ) -> f32 {
-        super::spike_cushion_subframes(initial_floor, raw_transit_delta_us, ceiling)
-    }
-
-    #[inline]
-    pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
-        super::in_flight_wait_subframes(pkt_subframes)
-    }
-
-    #[inline]
-    pub fn in_flight_wait_for_cushion(
-        pkt_subframes: u8,
-        adaptive_wifi_subframes: f32,
-    ) -> i16 {
-        super::in_flight_wait_for_cushion(pkt_subframes, adaptive_wifi_subframes)
-    }
-
-    #[inline]
-    pub fn should_hold_missing_slot(
-        slot_lacks_primary: bool,
-        fifo_samples: usize,
-        plc_emergency_watermark: usize,
-        missing_delta: i16,
-        in_flight_wait: i16,
-    ) -> bool {
-        super::should_hold_missing_slot(
-            slot_lacks_primary,
-            fifo_samples,
-            plc_emergency_watermark,
-            missing_delta,
-            in_flight_wait,
-        )
-    }
-
-    #[inline]
-    pub fn should_advance_client_playhead(
-        status: u32,
-        latest_rx_seq: u16,
-        next_play_seq: u16,
-    ) -> bool {
-        super::should_advance_client_playhead(status, latest_rx_seq, next_play_seq)
-    }
-
-    #[inline]
-    pub fn decay_adaptive_cushion_for_link(
-        adaptive: f32,
-        floor: f32,
-        fec_permille: u16,
-        usb_link: bool,
-    ) -> f32 {
-        super::decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, usb_link)
-    }
-
-    #[inline]
-    pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
-        super::adaptive_hold_duration(usb_link, wifi_ms)
-    }
-
-    #[inline]
-    pub fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
-        super::clock_loop_observation(net_subframes, fifo_subframes)
-    }
-
-    #[inline]
-    pub fn fifo_target_subframes(target_buf: f32) -> usize {
-        super::fifo_target_subframes(target_buf)
-    }
-
-    #[inline]
-    pub fn trim_post_stall_backlog_with_hal(
-        latest_rx_seq: u16,
-        next_play_seq: &mut u16,
-        net_subframes: &mut f32,
-        fifo_subframes: f32,
-        target_buf: f32,
-        pkt_subframes: u8,
-        hal_burst_sf: f32,
-    ) -> bool {
-        super::trim_post_stall_backlog_with_hal(
-            latest_rx_seq,
-            next_play_seq,
-            net_subframes,
-            fifo_subframes,
-            target_buf,
-            pkt_subframes,
-            hal_burst_sf,
-        )
-    }
-
-    #[inline]
-    pub fn update_scan_shield(
-        bt_active: bool,
-        pkt_subframes: u8,
-        consecutive_empty_ticks: u16,
-        now: Instant,
-        shield_until: &mut Option<Instant>,
-        shield_subframes: &mut f32,
-    ) -> bool {
-        super::update_scan_shield(
-            bt_active,
-            pkt_subframes,
-            consecutive_empty_ticks,
-            now,
-            shield_until,
-            shield_subframes,
-        )
-    }
-
-    #[inline]
-    pub fn should_jump_live_edge_blackout(
-        consecutive_empty_ticks: u16,
-        latest_rx_delta: i16,
-        seq_delta: i16,
-        target_fifo_subframes: i16,
-        resync_ahead: i16,
-        scan_shield_active: bool,
-    ) -> bool {
-        super::should_jump_live_edge_blackout(
-            consecutive_empty_ticks,
-            latest_rx_delta,
-            seq_delta,
-            target_fifo_subframes,
-            resync_ahead,
-            scan_shield_active,
-        )
-    }
-
-    #[inline]
-    pub fn effective_wifi_ceiling(
-        bt_active: bool,
-        pkt_subframes: u8,
-        now: Instant,
-        shield_until: &mut Option<Instant>,
-        shield_subframes: &mut f32,
-    ) -> f32 {
-        super::effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes)
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn effective_link_ceiling(
-        usb_link: bool,
-        bt_active: bool,
-        pkt_subframes: u8,
-        now: Instant,
-        shield_until: &mut Option<Instant>,
-        shield_subframes: &mut f32,
-        hal_burst_sf: f32,
-        hal_margin_sf: f32,
-    ) -> f32 {
-        super::effective_link_ceiling(
-            usb_link,
-            bt_active,
-            pkt_subframes,
-            now,
-            shield_until,
-            shield_subframes,
-            hal_burst_sf,
-            hal_margin_sf,
-        )
-    }
-
-    #[inline]
-    pub fn needs_stream_resync(seq_delta: i16) -> bool {
-        super::needs_stream_resync(seq_delta)
-    }
-
-    #[inline]
-    pub fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
-        super::resync_ahead_subframes(fifo_now_subframes)
-    }
-
-    #[inline]
-    pub fn resync_behind_subframes(
-        adaptive_wifi_subframes: f32,
-        consecutive_empty_ticks: u16,
-    ) -> i16 {
-        super::resync_behind_subframes(adaptive_wifi_subframes, consecutive_empty_ticks)
-    }
-
-    #[inline]
-    pub fn is_contiguous_clump_continuation(
-        batch_packets: usize,
-        batch_max_end_seq: u16,
-        base_seq: u16,
-        seq_delta: i16,
-    ) -> bool {
-        super::is_contiguous_clump_continuation(
-            batch_packets,
-            batch_max_end_seq,
-            base_seq,
-            seq_delta,
-        )
-    }
-
-    #[inline]
-    pub fn plc_emergency_watermark_samples(
-        base_plc_samples: usize,
-        hal_burst_samples: usize,
-        one_subframe_samples: usize,
-        fifo_watermark: usize,
-        consecutive_empty_ticks: u16,
-        link_jittering: bool,
-    ) -> usize {
-        super::plc_emergency_watermark_samples(
-            base_plc_samples,
-            hal_burst_samples,
-            one_subframe_samples,
-            fifo_watermark,
-            consecutive_empty_ticks,
-            link_jittering,
-        )
-    }
-
-    #[inline]
-    pub fn is_link_jittering(
-        adaptive_wifi_subframes: f32,
-        initial_wifi_floor: f32,
-        hal_burst_sf: f32,
-        hal_margin_sf: f32,
-    ) -> bool {
-        super::is_link_jittering(
-            adaptive_wifi_subframes,
-            initial_wifi_floor,
-            hal_burst_sf,
-            hal_margin_sf,
-        )
-    }
-
-    #[inline]
-    pub fn detect_playhead_codec_switch(
-        last_played: &mut Option<CodecMode>,
-        cur_slot_mode: Option<CodecMode>,
-    ) -> bool {
-        super::detect_playhead_codec_switch(last_played, cur_slot_mode)
-    }
-
-    #[inline]
-    pub fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u8) {
-        super::update_pkt_subframe_count(current, smaller_run, incoming);
-    }
-
-    #[inline]
-    pub fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
-        super::primary_is_opus(mode, primary_payload)
-    }
-
-    #[inline]
-    pub fn decode_compressed_payload(
-        payload: &[u8],
-        seq: u16,
-        opus_decoder: &mut Option<OpusStreamDecoder>,
-        sequencer: &ZeroJitterSequencer,
-        next_play_seq: u16,
-        out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
-    ) -> bool {
-        super::decode_compressed_payload(
-            payload,
-            seq,
-            opus_decoder,
-            sequencer,
-            next_play_seq,
-            out,
-        )
-    }
-
-    #[inline]
-    pub fn decode_raw_pcm16_payload(
-        payload: &[u8],
-        out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
-    ) -> bool {
-        super::decode_raw_pcm16_payload(payload, out)
-    }
-
-    #[inline]
-    pub fn heal_packet_fec_with_modes(
-        base_seq: u16,
-        next_play_seq: u16,
-        fec_n1: &[u8],
-        fec_n2: &[u8],
-        sequencer: &ZeroJitterSequencer,
-        slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
-    ) {
-        super::heal_packet_fec_with_modes(
-            base_seq,
-            next_play_seq,
-            fec_n1,
-            fec_n2,
-            sequencer,
-            slot_codec_mode,
-        );
-    }
-
-    #[inline]
-    pub fn clear_skipped_playhead_slots(
-        old_play_seq: u16,
-        new_play_seq: u16,
-        sequencer: &ZeroJitterSequencer,
-        opus_ring: &mut [OpusRingSlot],
-        slot_codec_mode: &mut [Option<(u16, CodecMode)>],
-        opus_decoder: &mut Option<OpusStreamDecoder>,
-    ) {
-        super::clear_skipped_playhead_slots(
-            old_play_seq,
-            new_play_seq,
-            sequencer,
-            opus_ring,
-            slot_codec_mode,
-            opus_decoder,
-        );
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn reset_on_plc_burst_resync(
-        telemetry: &ClientTelemetry,
-        sequencer: &mut ZeroJitterSequencer,
-        burst_fifo: &BurstDecouplerRing,
-        resampler: &mut ClockDriftResampler,
-        clock_anchor: &mut ClockSetpointAnchor,
-        opus_decoder: &mut Option<OpusStreamDecoder>,
-        opus_ring: &mut [OpusRingSlot],
-        slot_codec_mode: &mut [Option<(u16, CodecMode)>],
-    ) {
-        super::reset_on_plc_burst_resync(
-            telemetry,
-            sequencer,
-            burst_fifo,
-            resampler,
-            clock_anchor,
-            opus_decoder,
-            opus_ring,
-            slot_codec_mode,
-        );
-    }
-}
 
 /// Decode a compressed-mode primary payload by its self-identifying tag.
 ///
@@ -1555,7 +2438,7 @@ pub mod sim_internals {
 /// 2.5 ms lookahead, so those PLC frames are phase-aligned with the primary
 /// stream; the zero-lookahead IMA-ADPCM FEC backup is not (it would jump the
 /// waveform by one subframe), so the caller skips that backup for Opus.
-fn decode_compressed_payload(
+pub fn decode_compressed_payload(
     payload: &[u8],
     seq: u16,
     opus_decoder: &mut Option<OpusStreamDecoder>,
@@ -1601,34 +2484,68 @@ fn decode_compressed_payload(
 /// Only slots still ahead of the playhead and genuinely missing are touched;
 /// a late primary copy can always replace the concealment afterwards.
 #[inline]
-fn heal_fec_slot(
+pub(super) fn heal_fec_slot(
     sequencer: &ZeroJitterSequencer,
     seq: u16,
     next_play_seq: u16,
     payload: &[u8],
     slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
 ) {
-    if (seq.wrapping_sub(next_play_seq) as i16).is_negative() || !sequencer.is_slot_missing(seq) {
+    let delta = seq.wrapping_sub(next_play_seq) as i16;
+    if delta < 0 || delta >= RING_SLOTS as i16 || !sequencer.is_slot_missing(seq) {
         return;
     }
     let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-    if decode_fec_subframe_to_f32(payload, &mut pcm_f32) {
+    let is_lpc_red = payload.first() == Some(&TAG_LPC_RED);
+    let decoded = if is_lpc_red {
+        decode_lpc_red_to_f32(payload, &mut pcm_f32)
+    } else if decode_fec_subframe_to_f32(payload, &mut pcm_f32) {
+        // Legacy 4-bit IMA ADPCM FEC exhibits high-frequency staircase
+        // quantization steps (especially at frame onset and when upsampled to
+        // 96 kHz). One zero-phase 3-tap symmetric [0.15, 0.70, 0.15] pass
+        // removes Nyquist staircase clicks while preserving audio-band phase
+        // and amplitude (< 0.01 dB loss at 1 kHz).
+        let mut prev_l = pcm_f32[0];
+        let mut prev_r = pcm_f32[1];
+        for i in 1..(SUBFRAME_FRAMES - 1) {
+            let cur_l = pcm_f32[i * 2];
+            let cur_r = pcm_f32[i * 2 + 1];
+            let next_l = pcm_f32[(i + 1) * 2];
+            let next_r = pcm_f32[(i + 1) * 2 + 1];
+            pcm_f32[i * 2] = 0.15 * prev_l + 0.70 * cur_l + 0.15 * next_l;
+            pcm_f32[i * 2 + 1] = 0.15 * prev_r + 0.70 * cur_r + 0.15 * next_r;
+            prev_l = cur_l;
+            prev_r = cur_r;
+        }
+        true
+    } else {
+        false
+    };
+    if decoded {
+        // `ZeroJitterSequencer::pop_next` performs an 8-frame raised-cosine
+        // boundary splice on every `STATUS_HEALED_BY_FEC` entry and exit so
+        // lossless <-> LPC-RED / ADPCM transitions never click.
         sequencer.try_heal_with_fec(seq, &pcm_f32);
         if let Some(modes) = slot_codec_mode {
             let idx = (seq as usize) & (RING_SLOTS - 1);
             if idx < modes.len() {
-                // ADPCM FEC has 0 ms lookahead (same phase as Lossless/VBR).
-                modes[idx] = Some((seq, CodecMode::CompressedLowDelay));
+                let mode = if is_lpc_red {
+                    CodecMode::StudioLosslessLpc
+                } else {
+                    CodecMode::CompressedLowDelay
+                };
+                modes[idx] = Some((seq, mode));
             }
         }
     }
 }
 
-/// Heal every complete 124-byte frame in one FEC field. `first_back` is the
-/// sequence distance of the first frame from the packet base, and `step` is
-/// the distance between frames (1 for legacy fields, 2 for interleaved
-/// paired fields). A trailing partial frame is ignored.
-fn heal_fec_field(
+/// Heal every complete FEC frame in one FEC field.
+///
+/// Supports both variable-length stateless Hybrid LPC-RED (`TAG_LPC_RED`)
+/// backups and legacy 124-byte ADPCM FEC frames (`step = 1` single or
+/// `step = 2` interleaved paired fields). A trailing partial frame is ignored.
+pub(super) fn heal_fec_field(
     sequencer: &ZeroJitterSequencer,
     base_seq: u16,
     next_play_seq: u16,
@@ -1637,6 +2554,16 @@ fn heal_fec_field(
     step: u16,
     mut slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
 ) {
+    if payload.first() == Some(&TAG_LPC_RED) {
+        heal_fec_slot(
+            sequencer,
+            base_seq.wrapping_sub(first_back),
+            next_play_seq,
+            payload,
+            slot_codec_mode,
+        );
+        return;
+    }
     let mut remaining = payload;
     let mut back = first_back;
     while remaining.len() >= ADPCM_FEC_BYTES {
@@ -1665,7 +2592,7 @@ fn heal_fec_field(
 /// `[N-1,N-2]`/`[N-3,N-4]` layout would make old clients place N-3 audio in
 /// N-2's slot. A trailing partial frame is ignored.
 #[allow(dead_code)]
-fn heal_packet_fec(
+pub(super) fn heal_packet_fec(
     base_seq: u16,
     next_play_seq: u16,
     fec_n1: &[u8],
@@ -1675,7 +2602,7 @@ fn heal_packet_fec(
     heal_packet_fec_with_modes(base_seq, next_play_seq, fec_n1, fec_n2, sequencer, None);
 }
 
-fn heal_packet_fec_with_modes(
+pub fn heal_packet_fec_with_modes(
     base_seq: u16,
     next_play_seq: u16,
     fec_n1: &[u8],
@@ -1683,7 +2610,9 @@ fn heal_packet_fec_with_modes(
     sequencer: &ZeroJitterSequencer,
     mut slot_codec_mode: Option<&mut [Option<(u16, CodecMode)>]>,
 ) {
-    let paired = fec_n1.len() >= ADPCM_FEC_BYTES * 2;
+    let paired = fec_n1.first() != Some(&TAG_LPC_RED)
+        && fec_n2.first() != Some(&TAG_LPC_RED)
+        && fec_n1.len() >= ADPCM_FEC_BYTES * 2;
     let step = if paired { 2 } else { 1 };
     heal_fec_field(
         sequencer,
@@ -1703,6 +2632,91 @@ fn heal_packet_fec_with_modes(
         step,
         slot_codec_mode,
     );
+}
+
+}
+use sim_policy::*;
+pub use sim_policy::{vu_peak_percent, LateDropCushionTracker};
+
+/// Production RX state-machine primitives exposed behind `--features sim-internals`
+/// so deterministic integration tests and debug tools in `audioshare-sim-tests`
+/// exercise the exact production logic with zero duplication.
+#[cfg(feature = "sim-internals")]
+pub mod sim_internals {
+    pub use audioshare_protocol::opus_codec::OpusStreamDecoder;
+    pub use audioshare_protocol::wire::CodecMode;
+
+    pub use super::sim_policy::rx_state::OpusPacketSlot as OpusRingSlot;
+    pub use super::sim_policy::rx_state::{
+        ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor, LossWindow, OwdTracker,
+    };
+    pub use super::ClientTelemetry;
+    pub use super::LateDropCushionTracker;
+    pub use super::sim_policy::{
+        PLC_EMERGENCY_WATERMARK_SUBFRAMES,
+        MIN_BACKLOG_OVER_TARGET_SUBFRAMES,
+        ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
+        USB_ADAPTIVE_MAX_SUBFRAMES,
+        STREAM_RESYNC_AHEAD_SUBFRAMES,
+        STREAM_RESYNC_BEHIND_SUBFRAMES,
+        SCAN_SHIELD_TRIGGER_EMPTY_TICKS,
+        SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS,
+        SCAN_SHIELD_MAX_SUBFRAMES,
+        SCAN_SHIELD_HOLD,
+        SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+        MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS,
+        MEDIUM_BLACKOUT_MIN_RX_SILENCE,
+        MEDIUM_BLACKOUT_RELOCK_WINDOW,
+        MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
+        max_backlog_over_target_subframes,
+        is_usb_link,
+        configured_wifi_floor,
+        bt_coex_floor_for_link,
+        wifi_floor_for_packet,
+        hal_burst_margin_for_link,
+        hal_burst_margin_for_mode,
+        spike_cushion_subframes,
+        spike_cushion_subframes_with_hal,
+        spike_hold_duration,
+        should_pause_clock_loop,
+        late_drop_cushion_lift_subframes,
+        in_flight_wait_subframes,
+        in_flight_wait_for_cushion,
+        should_hold_missing_slot,
+        should_advance_client_playhead,
+        gaming_base_target_subframes,
+        decay_adaptive_cushion_for_link,
+        decay_adaptive_cushion_synced, wifi_jitter_p95_floor,
+        adaptive_hold_duration,
+        clock_loop_observation,
+        fifo_target_subframes,
+        trim_post_stall_backlog_with_hal,
+        trim_clean_recovery_backlog_with_hal,
+        update_scan_shield,
+        disarm_non_bt_scan_shield_on_clean_windows,
+        decay_expired_scan_shield,
+        should_jump_live_edge_blackout,
+        medium_blackout_relock_cushion,
+        should_arm_medium_blackout_relock,
+        should_relock_medium_blackout,
+        effective_wifi_ceiling,
+        effective_link_ceiling,
+        needs_stream_resync,
+        resync_ahead_subframes,
+        resync_behind_subframes,
+        is_contiguous_clump_continuation,
+        plc_emergency_watermark_samples,
+        is_link_jittering,
+        detect_playhead_codec_switch,
+        update_pkt_subframe_count,
+        opus_post_plc_rail_blowup,
+        primary_is_opus,
+        decode_compressed_payload,
+        decode_raw_pcm16_payload,
+        heal_packet_fec_with_modes,
+        clear_skipped_playhead_slots,
+        reset_on_plc_burst_resync,
+    };
 }
 
 /// Convert an AAudio timestamp snapshot into the milliseconds still queued
@@ -1730,6 +2744,23 @@ fn pending_hardware_delay_ms(
     let pending_frames = frames_written.saturating_sub(presented_now).max(0);
     let delay_ms = ((pending_frames * 1000) / rate).clamp(0, 450) as u16;
     Some(delay_ms)
+}
+
+/// Numeric value of Android NDK `AAUDIO_PERFORMANCE_MODE_NONE` (normal mixer).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const AAUDIO_PERFORMANCE_MODE_NONE_ID: i32 = 10;
+
+/// Returns `true` when the opened AAudio stream is effectively running on the
+/// normal AudioFlinger mixer — either because `PERFORMANCE_MODE_NONE` was
+/// explicitly requested (Dolby / system EQ) or because the HAL silently
+/// downgraded a low-latency request to `AAUDIO_PERFORMANCE_MODE_NONE`.
+#[inline]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn aaudio_is_effective_normal_mixer(
+    normal_mixer_request: bool,
+    granted_performance_mode: i32,
+) -> bool {
+    normal_mixer_request || granted_performance_mode == AAUDIO_PERFORMANCE_MODE_NONE_ID
 }
 
 /// Returns `true` when AAudio should start double-buffered (`2 * burst`) rather
@@ -1875,13 +2906,13 @@ fn aaudio_latency_tuner_growth(
 /// Minimum XRun-free cooldown before `AAudioOutputGuard::tune_buffer_on_xrun`
 /// steps a previously grown low-latency buffer back down by one burst.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const AAUDIO_SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+const AAUDIO_SHRINK_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// Pure decision core for conservative AAudio `LatencyTuner` shrink-back.
 ///
 /// When a low-latency stream (`!normal_mixer`) previously grew above
 /// `initial_buf_frames` due to transient XRuns and has stayed XRun-free
-/// (`xruns == last_xrun_count`) for at least 60 seconds, step the buffer down
+/// (`xruns == last_xrun_count`) for at least 20 seconds, step the buffer down
 /// by one burst, never below `initial_buf_frames`.
 #[inline]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -2037,6 +3068,107 @@ impl PacketTraceRing {
     }
 }
 
+/// Number of trace entries buffered locally on the RX thread before taking a
+/// single non-blocking `try_lock` on [`PacketTraceRing`], cutting mutex RMWs
+/// by 32× (from 400 Hz down to 12.5 Hz) while keeping tracing enabled by default.
+const PACKET_TRACE_BATCH_SIZE: usize = 32;
+
+/// Zero-allocation RX-thread batch buffer for [`PacketTraceRing`].
+struct PacketTraceBatch {
+    entries: [PacketTraceEntry; PACKET_TRACE_BATCH_SIZE],
+    len: usize,
+}
+
+impl Default for PacketTraceBatch {
+    fn default() -> Self {
+        Self {
+            entries: [PacketTraceEntry::default(); PACKET_TRACE_BATCH_SIZE],
+            len: 0,
+        }
+    }
+}
+
+impl PacketTraceBatch {
+    #[inline]
+    fn push(&mut self, entry: PacketTraceEntry, ring: &Mutex<PacketTraceRing>) {
+        if self.len == PACKET_TRACE_BATCH_SIZE {
+            self.flush(ring);
+        }
+        self.entries[self.len] = entry;
+        self.len += 1;
+        if self.len == PACKET_TRACE_BATCH_SIZE {
+            self.flush(ring);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, ring: &Mutex<PacketTraceRing>) {
+        if self.len == 0 {
+            return;
+        }
+        if let Ok(mut guard) = ring.try_lock() {
+            for entry in &self.entries[..self.len] {
+                guard.push(*entry);
+            }
+        }
+        self.len = 0;
+    }
+}
+
+/// Number of 2.5 ms subframes buffered locally on the RX thread before taking
+/// a single non-blocking `try_lock` on [`AudioSnapshotRing`], cutting mutex
+/// RMWs 16× (from 400 Hz down to 25 Hz = 40 ms batches) with zero RT-path
+/// heap allocations.
+const AUDIO_SNAPSHOT_BATCH_SIZE: usize = 16;
+
+/// Zero-RT-allocation RX-thread batch buffer for [`AudioSnapshotRing`].
+/// Backed by a single pre-allocated boxed slice so the RX loop stack frame
+/// stays small on Android threads.
+struct AudioSnapshotBatch {
+    subframes: Box<[[f32; SUBFRAME_STEREO_SAMPLES]]>,
+    len: usize,
+}
+
+impl AudioSnapshotBatch {
+    fn new() -> Self {
+        Self {
+            subframes: vec![[0.0f32; SUBFRAME_STEREO_SAMPLES]; AUDIO_SNAPSHOT_BATCH_SIZE]
+                .into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, subframe: &[f32; SUBFRAME_STEREO_SAMPLES], ring: &Mutex<AudioSnapshotRing>) {
+        if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            self.flush(ring);
+        }
+        self.subframes[self.len] = *subframe;
+        self.len += 1;
+        if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            self.flush(ring);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, ring: &Mutex<AudioSnapshotRing>) {
+        if self.len == 0 {
+            return;
+        }
+        if let Ok(mut guard) = ring.try_lock() {
+            for sf in &self.subframes[..self.len] {
+                guard.push_subframe(sf);
+            }
+            self.len = 0;
+        } else if self.len == AUDIO_SNAPSHOT_BATCH_SIZE {
+            // Ring is momentarily contended (e.g. `export_snapshot_wav()` is
+            // copying the 30 s WAV buffer). Drop the full batch rather than
+            // blocking the RT thread or overflowing `self.subframes`.
+            self.len = 0;
+        }
+    }
+}
+
 /// Monotonic live RX packet-trace tracker that synthesizes `lost: true` gap
 /// rows without moving the highest-seen sequence backward on out-of-order
 /// arrivals and without stepping gaps by the new packet's subframe count.
@@ -2054,32 +3186,33 @@ impl LivePacketTraceTracker {
         self.highest_subframes = 0;
     }
 
-    fn record_packet(
+    #[inline]
+    fn record_packet_with<F: FnMut(PacketTraceEntry)>(
         &mut self,
-        ring: Option<&mut PacketTraceRing>,
         base_seq: u16,
         subframes: u8,
         codec_mode: CodecMode,
         arrival_ms: f64,
+        mut emit: F,
     ) {
         let step_sf = subframes.max(1);
         let Some(high_seq) = self.highest_seq else {
+            let arrival_unwrapped = (arrival_ms.max(0.0) / 2.5).round() as i64;
+            self.highest_unwrapped = self.highest_unwrapped.max(arrival_unwrapped);
             self.highest_seq = Some(base_seq);
             self.highest_subframes = if codec_mode == CodecMode::SilenceHeartbeat {
                 0
             } else {
                 step_sf
             };
-            if let Some(ring) = ring {
-                ring.push(PacketTraceEntry {
-                    seq: base_seq,
-                    send_ms: (self.highest_unwrapped.max(0) as f64) * 2.5,
-                    arrival_ms,
-                    lost: false,
-                    subframes,
-                    codec_mode,
-                });
-            }
+            emit(PacketTraceEntry {
+                seq: base_seq,
+                send_ms: (self.highest_unwrapped.max(0) as f64) * 2.5,
+                arrival_ms,
+                lost: false,
+                subframes,
+                codec_mode,
+            });
             return;
         };
 
@@ -2088,32 +3221,30 @@ impl LivePacketTraceTracker {
         let prev_unwrapped = self.highest_unwrapped;
         let prev_step = self.highest_subframes as i64;
 
-        if let Some(ring) = ring {
-            if codec_mode != CodecMode::SilenceHeartbeat && delta > prev_step && delta <= 64 {
-                let mut off = prev_step;
-                while off < delta {
-                    let chunk_sf = ((delta - off).min(step_sf as i64)).max(1) as u8;
-                    let lost_seq = high_seq.wrapping_add(off as u16);
-                    ring.push(PacketTraceEntry {
-                        seq: lost_seq,
-                        send_ms: ((prev_unwrapped + off).max(0) as f64) * 2.5,
-                        arrival_ms,
-                        lost: true,
-                        subframes: chunk_sf,
-                        codec_mode,
-                    });
-                    off += chunk_sf as i64;
-                }
+        if codec_mode != CodecMode::SilenceHeartbeat && delta > prev_step && delta <= 64 {
+            let mut off = prev_step;
+            while off < delta {
+                let chunk_sf = ((delta - off).min(step_sf as i64)).max(1) as u8;
+                let lost_seq = high_seq.wrapping_add(off as u16);
+                emit(PacketTraceEntry {
+                    seq: lost_seq,
+                    send_ms: ((prev_unwrapped + off).max(0) as f64) * 2.5,
+                    arrival_ms,
+                    lost: true,
+                    subframes: chunk_sf,
+                    codec_mode,
+                });
+                off += chunk_sf as i64;
             }
-            ring.push(PacketTraceEntry {
-                seq: base_seq,
-                send_ms: (pkt_unwrapped as f64) * 2.5,
-                arrival_ms,
-                lost: false,
-                subframes,
-                codec_mode,
-            });
         }
+        emit(PacketTraceEntry {
+            seq: base_seq,
+            send_ms: (pkt_unwrapped as f64) * 2.5,
+            arrival_ms,
+            lost: false,
+            subframes,
+            codec_mode,
+        });
 
         if delta > 0 {
             self.highest_seq = Some(base_seq);
@@ -2124,6 +3255,37 @@ impl LivePacketTraceTracker {
             };
             self.highest_unwrapped = pkt_unwrapped;
         }
+    }
+
+    #[cfg(test)]
+    fn record_packet(
+        &mut self,
+        mut ring: Option<&mut PacketTraceRing>,
+        base_seq: u16,
+        subframes: u8,
+        codec_mode: CodecMode,
+        arrival_ms: f64,
+    ) {
+        self.record_packet_with(base_seq, subframes, codec_mode, arrival_ms, |entry| {
+            if let Some(ring) = ring.as_deref_mut() {
+                ring.push(entry);
+            }
+        });
+    }
+
+    #[inline]
+    fn record_packet_batched(
+        &mut self,
+        batch: &mut PacketTraceBatch,
+        ring: &Mutex<PacketTraceRing>,
+        base_seq: u16,
+        subframes: u8,
+        codec_mode: CodecMode,
+        arrival_ms: f64,
+    ) {
+        self.record_packet_with(base_seq, subframes, codec_mode, arrival_ms, |entry| {
+            batch.push(entry, ring);
+        });
     }
 }
 
@@ -2154,7 +3316,6 @@ fn should_reopen_aaudio_soft(
     (bt_route_reopen, exclusive_reclaim)
 }
 
-#[derive(Default)]
 pub struct ClientTelemetry {
     pub packets_received: AtomicU64,
     pub primary_frames_played: AtomicU64,
@@ -2172,6 +3333,16 @@ pub struct ClientTelemetry {
     pub enable_binaural_crossfeed: AtomicBool,
     pub enable_night_mode: AtomicBool,
     pub gaming_mode_hard_lock: AtomicBool,
+    /// Active [`StreamPreset`] (`0` = Balanced, `1` = Gaming, `2` = Audiophile).
+    pub latency_preset: AtomicU8,
+    /// Packed latest host-authoritative state received via `ASULHST3`:
+    /// `(rev << 16) | (gaming_lock << 12) | (quality_profile << 4) | stream_preset`.
+    /// `0` until the first `ASULHST3` packet arrives in the current session.
+    pub host_synced_state_packed: AtomicU64,
+    /// Monotonic counter bumped by [`Self::request_socket_rebind`] (e.g. from
+    /// Android's `NetworkCallback`) to trigger an immediate (<50 ms) UDP socket
+    /// rebind instead of waiting for the 3 s silence blackout timer.
+    pub force_rebind_seq: AtomicU32,
     /// Android: `true` keeps the shared mixer + OEM post-processing path
     /// (Dolby/Atmos/system EQ); `false` selects the raw low-latency path.
     pub enable_dolby_effects: AtomicBool,
@@ -2220,6 +3391,9 @@ pub struct ClientTelemetry {
     pub prebuffer_ready: AtomicBool,
     /// Post-volume output peak level (0..=100%) for the live VU meter.
     pub client_vu_peak_pct: AtomicU8,
+    /// Packed stereo L/R VU peak (`(left_pct << 8) | right_pct`, 0..=100 each)
+    /// produced by [`vu_peak_lr_packed`].
+    pub client_vu_peak_lr_packed: AtomicU16,
     /// Subframe fragments whose playhead slot had already passed when they
     /// arrived (negative sequence delta). Counted separately from generic
     /// out-of-window duplicates so diagnostics can see true late loss.
@@ -2238,9 +3412,220 @@ pub struct ClientTelemetry {
     pub max_consecutive_plc: AtomicU16,
     /// AAudio underrun (XRun) count reported by the HAL since stream start.
     pub aaudio_xrun_count: AtomicU32,
+    /// Count of legacy wire v2 (`0xA4`) packets detected via [`is_legacy_v2_packet`].
+    pub legacy_v2_packets: AtomicU64,
+    /// Set to `true` when legacy wire v2 (`0xA4`) packets arrive from the host;
+    /// cleared automatically once a valid wire v3 (`0xA5`) packet is received.
+    pub protocol_mismatch: AtomicBool,
+    /// One-shot atomic trigger for the 1 kHz role-identification ping chime.
+    pub ping_chime_trigger: AtomicBool,
+    /// Whether the Wi-Fi background-scan shield hold timer is currently active.
+    pub scan_shield_active: AtomicBool,
+    /// Current scan-shield ceiling in microseconds (`scan_shield_subframes * 2500`).
+    pub scan_shield_us: AtomicU32,
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence), exported to Android ADPF hint sessions.
+    pub work_duration_p95_us: AtomicU64,
+    /// Fast atomic gate for the RX `packet_trace` ring recorder. Enabled by
+    /// default (with 32-entry RX-thread batching to cut mutex RMWs by 32×) so
+    /// out-of-the-box CSV export always works; callers may opt out with `false`.
+    pub packet_trace_enabled: AtomicBool,
 }
 
 impl ClientTelemetry {
+    /// Construct a fresh telemetry block with `packet_trace_enabled = true`.
+    pub fn new() -> Self {
+        Self {
+            packets_received: AtomicU64::new(0),
+            primary_frames_played: AtomicU64::new(0),
+            fec_healed_frames: AtomicU64::new(0),
+            plc_extrapolated_frames: AtomicU64::new(0),
+            auth_failures: AtomicU64::new(0),
+            clock_drift_ppm: AtomicI32::new(0),
+            rt_thread_tid: AtomicI32::new(0),
+            preamp_gain_db_tenths: AtomicI32::new(0),
+            eq_bass_db_tenths: AtomicI32::new(0),
+            eq_presence_db_tenths: AtomicI32::new(0),
+            eq_treble_db_tenths: AtomicI32::new(0),
+            channel_role: AtomicU8::new(0),
+            enable_binaural_crossfeed: AtomicBool::new(false),
+            enable_night_mode: AtomicBool::new(false),
+            gaming_mode_hard_lock: AtomicBool::new(false),
+            latency_preset: AtomicU8::new(0),
+            host_synced_state_packed: AtomicU64::new(0),
+            force_rebind_seq: AtomicU32::new(0),
+            enable_dolby_effects: AtomicBool::new(false),
+            reclaim_exclusive_mmap: AtomicBool::new(false),
+            downstream_bt_delay_ms: AtomicU16::new(0),
+            downstream_hw_delay_ms: AtomicU16::new(0),
+            pending_media_command: AtomicU8::new(0),
+            pending_codec_backend_command: AtomicU8::new(0),
+            pending_bitrate_command: AtomicU8::new(0),
+            pending_gaming_lock_command: AtomicU8::new(0),
+            host_volume: AtomicU8::new(0),
+            max_group_delay_ms: AtomicU16::new(0),
+            seconds_since_last_packet: AtomicU16::new(0),
+            server_dtx_silent: AtomicBool::new(false),
+            network_jitter_us: AtomicU32::new(0),
+            adaptive_buffer_us: AtomicU32::new(0),
+            target_buffer_us: AtomicU32::new(0),
+            buffered_audio_us: AtomicU32::new(0),
+            group_sync_extra_us: AtomicU32::new(0),
+            packet_interval_us: AtomicU32::new(0),
+            codec_mode: AtomicU8::new(0),
+            prebuffer_ready: AtomicBool::new(false),
+            client_vu_peak_pct: AtomicU8::new(0),
+            client_vu_peak_lr_packed: AtomicU16::new(0),
+            late_subframes_dropped: AtomicU64::new(0),
+            stream_resyncs: AtomicU64::new(0),
+            backlog_trims: AtomicU64::new(0),
+            plc_live_frames: AtomicU64::new(0),
+            plc_gap_frames: AtomicU64::new(0),
+            max_consecutive_plc: AtomicU16::new(0),
+            aaudio_xrun_count: AtomicU32::new(0),
+            legacy_v2_packets: AtomicU64::new(0),
+            protocol_mismatch: AtomicBool::new(false),
+            ping_chime_trigger: AtomicBool::new(false),
+            scan_shield_active: AtomicBool::new(false),
+            scan_shield_us: AtomicU32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
+            packet_trace_enabled: AtomicBool::new(true),
+        }
+    }
+
+    /// Returns whether live packet-arrival tracing is currently enabled.
+    #[inline]
+    pub fn packet_trace_enabled(&self) -> bool {
+        self.packet_trace_enabled.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for ClientTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Zero-allocation, RT-safe rolling p95 tracker for audio quantum work duration
+/// in microseconds. Keeps a 64-sample ring on the real-time thread and computes
+/// exact nearest-rank p95 in O(N) without locking or heap allocation.
+pub struct QuantumWorkTracker {
+    samples: [u32; 64],
+    len: usize,
+    cursor: usize,
+    since_publish: usize,
+    last_p95_us: u64,
+}
+
+impl Default for QuantumWorkTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuantumWorkTracker {
+    const PUBLISH_STRIDE: usize = 8;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            samples: [0u32; 64],
+            len: 0,
+            cursor: 0,
+            since_publish: 0,
+            last_p95_us: 0,
+        }
+    }
+
+    /// Record one measured active quantum work duration in microseconds and
+    /// return `Some(p95_us)` when a refreshed p95 value should be published.
+    #[inline]
+    pub fn record(&mut self, duration_us: u32) -> Option<u64> {
+        self.samples[self.cursor] = duration_us;
+        self.cursor = (self.cursor + 1) & 63;
+        if self.len < 64 {
+            self.len += 1;
+        }
+        self.since_publish += 1;
+        if self.len == 1 || self.since_publish >= Self::PUBLISH_STRIDE {
+            self.since_publish = 0;
+            let p95 = self.p95_us();
+            self.last_p95_us = p95;
+            Some(p95)
+        } else {
+            None
+        }
+    }
+
+    /// Exact nearest-rank 95th percentile in microseconds over buffered samples
+    /// (`0` when empty).
+    #[inline]
+    pub fn p95_us(&self) -> u64 {
+        let n = self.len;
+        if n == 0 {
+            return 0;
+        }
+        let mut scratch = [0u32; 64];
+        scratch[..n].copy_from_slice(&self.samples[..n]);
+        let p95_idx = ((n * 95).saturating_add(99) / 100)
+            .saturating_sub(1)
+            .min(n - 1);
+        let (_, nth, _) = scratch[..n].select_nth_unstable(p95_idx);
+        u64::from(*nth)
+    }
+
+    /// Clear buffered samples when entering idle or DTX standby.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        self.since_publish = 0;
+        self.last_p95_us = 0;
+    }
+}
+
+impl ClientTelemetry {
+    /// Apply a high-level [`StreamPreset`]: updates `latency_preset`, syncs
+    /// `gaming_mode_hard_lock` (`preset.enables_gaming_lock()`), and queues the
+    /// Pack an incoming `ASULHST3` state update into a single atomic `u64` for
+    /// lock-free JNI / desktop UI consumption:
+    /// `(rev << 16) | (gaming_lock << 12) | (quality_profile << 4) | stream_preset`.
+    #[inline]
+    pub fn pack_host_synced_state(
+        stream_preset: u8,
+        quality_profile: u8,
+        gaming_lock: bool,
+        rev: u16,
+    ) -> u64 {
+        (u64::from(rev) << 16)
+            | (u64::from(gaming_lock) << 12)
+            | (u64::from(quality_profile & 0x0F) << 4)
+            | u64::from(stream_preset & 0x0F)
+    }
+
+    /// wire `preset.to_requested_mode()` feedback command to the host.
+    pub fn set_stream_preset(&self, preset: StreamPreset) {
+        self.latency_preset.store(preset.as_u8(), Ordering::Relaxed);
+        self.gaming_mode_hard_lock
+            .store(preset.enables_gaming_lock(), Ordering::Relaxed);
+        self.pending_gaming_lock_command
+            .store(preset.to_requested_mode(), Ordering::Release);
+    }
+
+    /// Trigger an immediate (<50 ms) UDP socket rebind on the client RX loop
+    /// (e.g. after a Wi-Fi roam or wake event reported by Android's
+    /// `NetworkCallback`).
+    pub fn request_socket_rebind(&self) {
+        self.force_rebind_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence).
+    #[inline]
+    pub fn work_duration_p95_us(&self) -> u64 {
+        self.work_duration_p95_us.load(Ordering::Relaxed)
+    }
+
     /// Build a point-in-time breakdown for the live debug views.
     ///
     /// `output_buffer_ms` is the platform's configured output stage: 5 ms on
@@ -2284,7 +3669,8 @@ impl ClientTelemetry {
              output_buffer_ms={:.2} codec_lookahead_ms={:.2} prebuffer_ready={} \
              codec_mode={} ({}) estimated_one_way_ms={:.1}\n\
              Client Stream: late_subframes_dropped={} stream_resyncs={} trims={} \
-             max_consecutive_plc={} subframes ({:.1}ms) aaudio_xrun_count={}\n\
+             max_consecutive_plc={} subframes ({:.1}ms) aaudio_xrun_count={} \
+             scan_shield_active={} scan_shield_ms={:.1}\n\
              Client Recovery: fec_healed_frames={} plc_extrapolated_frames={} \
              plc_live={} plc_gap={} clock_drift_ppm={} auth_failures={}",
             snap.packet_interval_ms,
@@ -2307,6 +3693,8 @@ impl ClientTelemetry {
             max_plc,
             max_plc as f32 * 2.5,
             self.aaudio_xrun_count.load(Ordering::Relaxed),
+            self.scan_shield_active.load(Ordering::Relaxed),
+            self.scan_shield_us.load(Ordering::Relaxed) as f32 / 1000.0,
             self.fec_healed_frames.load(Ordering::Relaxed),
             self.plc_extrapolated_frames.load(Ordering::Relaxed),
             self.plc_live_frames.load(Ordering::Relaxed),
@@ -2560,25 +3948,13 @@ impl AdbTcpClientBridge {
                         *active_tcp_sup.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(shutdown_handle);
                     }
-                    let mut tcp_writer = match tcp_reader.try_clone() {
-                        Ok(s) => s,
-                        Err(_) => {
-                            *active_tcp_sup.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
-                            continue;
-                        }
-                    };
-                    let udp_tx = match udp_base.try_clone() {
-                        Ok(s) => s,
-                        Err(_) => {
-                            *active_tcp_sup.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
-                            continue;
-                        }
-                    };
-                    let udp_rx = match udp_base.try_clone() {
-                        Ok(s) => s,
-                        Err(_) => {
+                    let (mut tcp_writer, udp_tx, udp_rx) = match (
+                        tcp_reader.try_clone(),
+                        udp_base.try_clone(),
+                        udp_base.try_clone(),
+                    ) {
+                        (Ok(tw), Ok(utx), Ok(urx)) => (tw, utx, urx),
+                        _ => {
                             *active_tcp_sup.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
                             continue;
@@ -2727,6 +4103,94 @@ type DesktopStreamHandle = (
     Arc<AtomicU32>,
 );
 
+/// Wait up to `timeout` for `socket` to become readable without busy-spinning.
+/// Uses `poll` on Linux/Android/macOS/Unix and Winsock `select` on Windows.
+#[inline]
+fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, ms) };
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+        }
+        const POLLIN: i16 = 0x0001;
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = PollFd {
+            fd: socket.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { poll(&mut pfd, 1, ms) };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct FdSet {
+            fd_count: u32,
+            fd_array: [usize; 64],
+        }
+        #[repr(C)]
+        struct Timeval {
+            tv_sec: i32,
+            tv_usec: i32,
+        }
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn select(
+                nfds: i32,
+                readfds: *mut FdSet,
+                writefds: *mut core::ffi::c_void,
+                exceptfds: *mut core::ffi::c_void,
+                timeout: *const Timeval,
+            ) -> i32;
+        }
+        let mut readfds = FdSet {
+            fd_count: 1,
+            fd_array: [0; 64],
+        };
+        readfds.fd_array[0] = socket.as_raw_socket() as usize;
+        let tv = Timeval {
+            tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+            tv_usec: timeout.subsec_micros() as i32,
+        };
+        let _ = unsafe {
+            select(
+                0,
+                &mut readfds,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &tv,
+            )
+        };
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = socket;
+        std::thread::sleep(timeout);
+    }
+}
+
 pub struct ClientEngine {
     running: Arc<AtomicBool>,
     pub telemetry: Arc<ClientTelemetry>,
@@ -2737,6 +4201,7 @@ pub struct ClientEngine {
     /// Bumped on every key swap so the RX loop knows to refresh its cache.
     key_version: Arc<AtomicU64>,
     packet_trace: Arc<Mutex<PacketTraceRing>>,
+    audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
     adb_bridge: Option<AdbTcpClientBridge>,
     rx_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -2796,15 +4261,39 @@ impl ClientEngine {
             channel_role: AtomicU8::new(options.channel_role),
             enable_binaural_crossfeed: AtomicBool::new(options.enable_binaural_crossfeed),
             enable_night_mode: AtomicBool::new(options.enable_night_mode),
-            gaming_mode_hard_lock: AtomicBool::new(options.gaming_mode_hard_lock),
+            gaming_mode_hard_lock: AtomicBool::new(
+                options.gaming_mode_hard_lock || options.latency_preset.enables_gaming_lock(),
+            ),
+            latency_preset: AtomicU8::new(options.latency_preset.as_u8()),
+            host_synced_state_packed: AtomicU64::new(0),
+            force_rebind_seq: AtomicU32::new(0),
             enable_dolby_effects: AtomicBool::new(config.dolby_effects),
             reclaim_exclusive_mmap: AtomicBool::new(false),
             downstream_bt_delay_ms: AtomicU16::new(initial_bt_delay_ms),
             downstream_hw_delay_ms: AtomicU16::new(0),
-            pending_media_command: AtomicU8::new(0),
+            pending_media_command: AtomicU8::new(options.initial_quality_cmd),
             pending_codec_backend_command: AtomicU8::new(options.default_codec_backend_command),
-            pending_bitrate_command: AtomicU8::new(0),
-            pending_gaming_lock_command: AtomicU8::new(0),
+            pending_bitrate_command: AtomicU8::new(options.initial_bitrate_cmd),
+            pending_gaming_lock_command: AtomicU8::new(
+                if options.latency_preset != StreamPreset::Balanced {
+                    let custom_quality = options.initial_quality_cmd != 0
+                        && options.initial_quality_cmd
+                            != preset_default_quality_cmd(options.latency_preset);
+                    if custom_quality {
+                        if options.gaming_mode_hard_lock
+                            || options.latency_preset.enables_gaming_lock()
+                        {
+                            41
+                        } else {
+                            40
+                        }
+                    } else {
+                        options.latency_preset.to_requested_mode()
+                    }
+                } else {
+                    0
+                },
+            ),
             host_volume: AtomicU8::new(100),
             max_group_delay_ms: AtomicU16::new(0),
             seconds_since_last_packet: AtomicU16::new(0),
@@ -2818,6 +4307,7 @@ impl ClientEngine {
             codec_mode: AtomicU8::new(CodecMode::StudioLosslessLpc as u8),
             prebuffer_ready: AtomicBool::new(false),
             client_vu_peak_pct: AtomicU8::new(0),
+            client_vu_peak_lr_packed: AtomicU16::new(0),
             late_subframes_dropped: AtomicU64::new(0),
             stream_resyncs: AtomicU64::new(0),
             backlog_trims: AtomicU64::new(0),
@@ -2825,6 +4315,13 @@ impl ClientEngine {
             plc_gap_frames: AtomicU64::new(0),
             max_consecutive_plc: AtomicU16::new(0),
             aaudio_xrun_count: AtomicU32::new(0),
+            legacy_v2_packets: AtomicU64::new(0),
+            protocol_mismatch: AtomicBool::new(false),
+            ping_chime_trigger: AtomicBool::new(false),
+            scan_shield_active: AtomicBool::new(false),
+            scan_shield_us: AtomicU32::new(0),
+            work_duration_p95_us: AtomicU64::new(0),
+            packet_trace_enabled: AtomicBool::new(true),
         });
 
         let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
@@ -2862,7 +4359,7 @@ impl ClientEngine {
         }
 
         // Only send the bare unauthenticated HELLO when no PIN is active. With
-        // a PIN, the RX loop immediately sends a signed ASULCTR2 feedback
+        // a PIN, the RX loop immediately sends a signed ASULCTR3 feedback
         // packet on its first pass (last_gaming_lock_state = None), so a bare
         // HELLO would be rejected by the host and bump `rejected_handshakes`
         // on every legitimate encrypted connection.
@@ -2877,6 +4374,8 @@ impl ClientEngine {
         let key_version_clone = Arc::clone(&key_version);
         let packet_trace = Arc::new(Mutex::new(PacketTraceRing::new()));
         let packet_trace_clone = Arc::clone(&packet_trace);
+        let audio_snapshot = Arc::new(Mutex::new(AudioSnapshotRing::new()));
+        let audio_snapshot_clone = Arc::clone(&audio_snapshot);
 
         let rx_handle = std::thread::Builder::new()
             .name("as-ultra-client-rx".into())
@@ -2899,6 +4398,7 @@ impl ClientEngine {
                     socket,
                     effective_config,
                     effective_config.server_addr,
+                    options,
                     burst_fifo,
                     #[cfg(not(target_os = "android"))]
                     &mut _audio_stream,
@@ -2909,6 +4409,7 @@ impl ClientEngine {
                     key_clone,
                     key_version_clone,
                     packet_trace_clone,
+                    audio_snapshot_clone,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -2932,9 +4433,17 @@ impl ClientEngine {
             session_key,
             key_version,
             packet_trace,
+            audio_snapshot,
             adb_bridge,
             rx_handle: Some(rx_handle),
         })
+    }
+
+    /// Measured p95 active audio-refill quantum work duration in microseconds
+    /// (`0` when idle or in DTX silence).
+    #[inline]
+    pub fn work_duration_p95_us(&self) -> u64 {
+        self.telemetry.work_duration_p95_us()
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -2959,6 +4468,21 @@ impl ClientEngine {
         self.telemetry.auth_failures.store(0, Ordering::Relaxed);
     }
 
+    /// Enable or disable live packet-arrival tracing into the rolling CSV ring
+    /// buffer. Enabled by default (batched every 32 packets on the RX thread).
+    #[inline]
+    pub fn set_packet_trace_enabled(&self, enabled: bool) {
+        self.telemetry
+            .packet_trace_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether live packet-arrival tracing is currently enabled.
+    #[inline]
+    pub fn packet_trace_enabled(&self) -> bool {
+        self.telemetry.packet_trace_enabled.load(Ordering::Relaxed)
+    }
+
     /// Export the rolling packet-arrival trace ring in `sim_probe --trace-in`
     /// CSV format (`seq,send_ms,arrival_ms,lost,subframes,codec_mode`).
     pub fn export_trace_csv(&self) -> String {
@@ -2968,12 +4492,52 @@ impl ClientEngine {
             .export_csv()
     }
 
+    /// Export the rolling 30-second stereo PCM16 audio snapshot as a complete
+    /// RIFF/WAVE file (`48 kHz`, 16-bit stereo).
+    pub fn export_snapshot_wav(&self) -> Vec<u8> {
+        let mut wav = Vec::new();
+        self.audio_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .export_wav(&mut wav);
+        wav
+    }
+
+    /// Clone a shared handle to the rolling 30-second audio snapshot ring so
+    /// callers (e.g. desktop UI) can move WAV serialization off the UI thread.
+    pub fn snapshot_ring_handle(&self) -> Arc<Mutex<AudioSnapshotRing>> {
+        Arc::clone(&self.audio_snapshot)
+    }
+
+    /// Apply a high-level [`StreamPreset`] atomically and queue its wire
+    /// command to the host.
+    pub fn set_stream_preset(&self, preset: StreamPreset) {
+        self.telemetry.set_stream_preset(preset);
+    }
+
+    /// Trigger an immediate (<50 ms) UDP socket rebind (e.g. on Wi-Fi roam/wake).
+    pub fn request_socket_rebind(&self) {
+        self.telemetry.request_socket_rebind();
+    }
+
+    /// Trigger a 180 ms 1 kHz Hann-enveloped acoustic role-identification ping
+    /// chime mixed cleanly into output according to the active [`ChannelRole`].
+    pub fn trigger_ping_chime(&self) {
+        self.telemetry
+            .ping_chime_trigger
+            .store(true, Ordering::Release);
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.adb_bridge = None;
         if let Some(h) = self.rx_handle.take() {
             let _ = h.join();
         }
+        self.telemetry
+            .scan_shield_active
+            .store(false, Ordering::Relaxed);
+        self.telemetry.scan_shield_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = *self.session_key.lock().unwrap_or_else(|e| e.into_inner()) {
             k.zeroize();
         }
@@ -3072,88 +4636,78 @@ impl ClientEngine {
             let underruns = Arc::clone(&ring_underruns);
             let ch = cfg.channels.max(1) as usize;
             let rate = cfg.sample_rate.0;
-            let mut dither_rng = 0x9E37_79B9u32;
-            let mut quant_dither_rng = 0x243F_6A88u32;
-            let mut scratch = [0.0f32; 2048];
             let err_cb = move |_: cpal::StreamError| {
                 err_flag.store(true, Ordering::Release);
             };
+            #[allow(clippy::too_many_arguments)]
+            fn build_typed<T: cpal::SizedSample>(
+                device: &cpal::Device,
+                cfg: &cpal::StreamConfig,
+                fifo: Arc<BurstDecouplerRing>,
+                frames_seen: Arc<AtomicUsize>,
+                underruns: Arc<AtomicU32>,
+                ch: usize,
+                err_cb: impl FnMut(cpal::StreamError) + Send + 'static,
+                mut convert: impl FnMut(f32, &mut u32) -> T + Send + 'static,
+            ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+                let mut dither_rng = 0x9E37_79B9u32;
+                let mut quant_dither_rng = 0x243F_6A88u32;
+                let mut scratch = [0.0f32; 2048];
+                device.build_output_stream(
+                    cfg,
+                    move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+                        let frames = out.len() / ch;
+                        frames_seen.store(frames, Ordering::Relaxed);
+                        if !ClientEngine::pull_stereo_to_channels(
+                            &fifo, ch, frames, &mut scratch, &mut dither_rng,
+                            |idx, s| out[idx] = convert(s, &mut quant_dither_rng),
+                        ) {
+                            underruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    err_cb,
+                    None,
+                )
+            }
             let stream = match sample_format {
-                cpal::SampleFormat::I16 => device.build_output_stream(
-                    cfg,
-                    move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        let frames = out.len() / ch;
-                        frames_seen.store(frames, Ordering::Relaxed);
-                        if !Self::pull_stereo_to_channels(&fifo, ch, frames, &mut scratch, &mut dither_rng, |idx, s| {
-                            out[idx] = quantize_f32_to_i16_tpdf(s, &mut quant_dither_rng);
-                        }) {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    err_cb,
-                    None,
+                cpal::SampleFormat::I16 => build_typed(
+                    &device, cfg, fifo, frames_seen, underruns, ch, err_cb, quantize_f32_to_i16_tpdf,
                 )?,
-                cpal::SampleFormat::U16 => device.build_output_stream(
-                    cfg,
-                    move |out: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                        let frames = out.len() / ch;
-                        frames_seen.store(frames, Ordering::Relaxed);
-                        if !Self::pull_stereo_to_channels(&fifo, ch, frames, &mut scratch, &mut dither_rng, |idx, s| {
-                            out[idx] = quantize_f32_to_u16_tpdf(s, &mut quant_dither_rng);
-                        }) {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    err_cb,
-                    None,
+                cpal::SampleFormat::U16 => build_typed(
+                    &device, cfg, fifo, frames_seen, underruns, ch, err_cb, quantize_f32_to_u16_tpdf,
                 )?,
-                cpal::SampleFormat::I32 => device.build_output_stream(
-                    cfg,
-                    move |out: &mut [i32], _: &cpal::OutputCallbackInfo| {
-                        let frames = out.len() / ch;
-                        frames_seen.store(frames, Ordering::Relaxed);
-                        if !Self::pull_stereo_to_channels(&fifo, ch, frames, &mut scratch, &mut dither_rng, |idx, s| {
-                            out[idx] = (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32;
-                        }) {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    err_cb,
-                    None,
+                cpal::SampleFormat::I32 => build_typed(
+                    &device, cfg, fifo, frames_seen, underruns, ch, err_cb,
+                    |s, _| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32,
                 )?,
-                cpal::SampleFormat::F64 => device.build_output_stream(
-                    cfg,
-                    move |out: &mut [f64], _: &cpal::OutputCallbackInfo| {
-                        let frames = out.len() / ch;
-                        frames_seen.store(frames, Ordering::Relaxed);
-                        if !Self::pull_stereo_to_channels(&fifo, ch, frames, &mut scratch, &mut dither_rng, |idx, s| {
-                            out[idx] = f64::from(s.clamp(-1.0, 1.0));
-                        }) {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    err_cb,
-                    None,
+                cpal::SampleFormat::F64 => build_typed(
+                    &device, cfg, fifo, frames_seen, underruns, ch, err_cb,
+                    |s, _| f64::from(s.clamp(-1.0, 1.0)),
                 )?,
-                _ => device.build_output_stream(
-                    cfg,
-                    move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        let frames = out.len() / ch;
-                        frames_seen.store(frames, Ordering::Relaxed);
-                        let ok = if ch == 2 {
-                            fifo.pop_exact_or_dither(out, &mut dither_rng)
-                        } else {
-                            Self::pull_stereo_to_channels(&fifo, ch, frames, &mut scratch, &mut dither_rng, |idx, s| {
-                                out[idx] = s;
-                            })
-                        };
-                        if !ok {
-                            underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    err_cb,
-                    None,
-                )?,
+                _ => {
+                    let mut dither_rng = 0x9E37_79B9u32;
+                    let mut scratch = [0.0f32; 2048];
+                    device.build_output_stream(
+                        cfg,
+                        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                            let frames = out.len() / ch;
+                            frames_seen.store(frames, Ordering::Relaxed);
+                            let ok = if ch == 2 {
+                                fifo.pop_exact_or_dither(out, &mut dither_rng)
+                            } else {
+                                Self::pull_stereo_to_channels(
+                                    &fifo, ch, frames, &mut scratch, &mut dither_rng,
+                                    |idx, s| out[idx] = s,
+                                )
+                            };
+                            if !ok {
+                                underruns.fetch_add(1, Ordering::Relaxed);
+                            }
+                        },
+                        err_cb,
+                        None,
+                    )?
+                }
             };
             Ok((stream, rate))
         };
@@ -3177,6 +4731,7 @@ impl ClientEngine {
         mut socket: UdpSocket,
         config: ClientConfig,
         effective_server_addr: SocketAddr,
+        startup_options: ClientStartupOptions,
         burst_fifo: Arc<BurstDecouplerRing>,
         #[cfg(not(target_os = "android"))] desktop_stream: &mut Option<DesktopStreamHandle>,
         #[cfg(target_os = "android")] aaudio_guard: &mut Option<android_aaudio::AAudioOutputGuard>,
@@ -3185,6 +4740,7 @@ impl ClientEngine {
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
         packet_trace: Arc<Mutex<PacketTraceRing>>,
+        audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
     ) {
         let mut sequencer = ZeroJitterSequencer::new();
         let mut resampler = ClockDriftResampler::new();
@@ -3192,6 +4748,7 @@ impl ClientEngine {
         let mut last_gain_db_tenths: i32 = i32::MIN;
         let mut studio_eq = audioshare_protocol::sync_and_eq::StudioEqualizer::new();
         let mut role_blender = audioshare_protocol::sync_and_eq::ChannelRoleBlender::new();
+        let mut ping_chime = audioshare_protocol::sync_and_eq::PingChimeGenerator::new();
         let mut crossfeed = audioshare_protocol::sync_and_eq::BauerCrossfeedFilter::new();
         let mut night_compressor = audioshare_protocol::sync_and_eq::NightModeCompressor::new();
         let group_sync = audioshare_protocol::sync_and_eq::GroupSyncEstimator::new();
@@ -3200,6 +4757,7 @@ impl ClientEngine {
         // or a ring underrun, so Wi-Fi never oscillates back into crackles
         // seconds after recovering while latency still decays promptly.
         let mut cushion_hold_until = Instant::now();
+        let mut last_spike_instant: Option<Instant> = None;
         // Created lazily on the first Opus packet. Dropped on DTX/resync and
         // whenever the host switches back to VBR.
         let mut opus_decoder: Option<OpusStreamDecoder> = None;
@@ -3207,21 +4765,17 @@ impl ClientEngine {
         // time, so a single reordered Wi-Fi packet (<15 ms before playback)
         // is decoded in strict stream order instead of being permanently
         // discarded by the stateful CELT decoder.
-        let mut opus_ring = vec![
-            OpusPacketSlot {
-                seq: None,
-                len: 0,
-                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
-                from_red: false,
-            };
-            RING_SLOTS
-        ];
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        let mut opus_tail = OpusDecodedTail::new();
         // Per-slot codec mode recorded at RX time and consumed at playhead pop
         // time so codec-switch declick fires on the EXACT transition frame
         // (not 15-40 ms early at UDP arrival time).
         let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
         let trace_epoch = Instant::now();
         let mut trace_tracker = LivePacketTraceTracker::default();
+        let mut trace_batch = PacketTraceBatch::default();
+        let mut snapshot_batch = AudioSnapshotBatch::new();
+        let mut trace_was_enabled = telemetry.packet_trace_enabled.load(Ordering::Relaxed);
         let mut last_audio_codec_mode: Option<CodecMode> = None;
         let mut last_played_codec_mode: Option<CodecMode> = None;
         let mut last_observed_ring_underruns: u32 = 0;
@@ -3258,6 +4812,12 @@ impl ClientEngine {
         let mut last_audio_rx_instant: Option<Instant> = None;
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
+        let mut observed_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+        let mut clean_recovery_windows: u16 = 0;
+        let mut clean_recovery_trim_until: Option<Instant> = None;
+        let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
+        let mut last_host_state_seq: u32 = 0;
+        let mut host_state_rev: u16 = 0;
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
@@ -3286,6 +4846,7 @@ impl ClientEngine {
             !usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0,
         );
         let mut adaptive_wifi_subframes = initial_wifi_floor;
+        let mut late_drop_tracker = LateDropCushionTracker::new();
         let mut last_pkt_subframe_count: u8 = 1;
         let mut smaller_pkt_run: u8 = 0;
         // The refill loop targets this watermark. Keeping the last value lets
@@ -3300,15 +4861,19 @@ impl ClientEngine {
         // (4-subframe) 2.4 GHz streams, cleared on DTX or after the hold expires.
         let mut scan_shield_until: Option<Instant> = None;
         let mut scan_shield_subframes: f32 = 0.0;
+        let mut scan_shield_clean_windows: u16 = 0;
+        let mut medium_blackout_relock_until: Option<Instant> = None;
+        let mut medium_blackout_relock_cooldown_until: Option<Instant> = None;
+        let mut pre_blackout_scan_shield_active = false;
         let mut smoothed_host_vol: f32 = 1.0;
         let mut last_aligned_target_subframes: usize = fifo_target_subframes(initial_wifi_floor);
         let mut prev_clock_target_subframes: usize = last_aligned_target_subframes;
         let mut clock_anchor = ClockSetpointAnchor::default();
+        let mut clock_pause_tracker = ClockLoopPauseTracker::default();
         let mut last_hal_burst_samples: usize = 480;
         let mut last_hal_burst_sf: f32 = 2.0;
-        // RFC 3550 Inter-Arrival Jitter Estimator state (microseconds)
-        let mut prev_rx_us: Option<u32> = None;
-        let mut prev_tx_us: u32 = 0;
+        // Wrap-safe OWD & RFC 3550 Inter-Arrival Jitter Estimator state (microseconds)
+        let mut owd_tracker = OwdTracker::new();
         let mut jitter_estimate_us: f32 = 2500.0;
         let mut last_clock_sample = Instant::now();
         // Strictly monotonic feedback sequence: bound into the AEAD nonce so a
@@ -3329,7 +4894,6 @@ impl ClientEngine {
         // Send the current gaming-lock state on the first pass, then refresh it
         // every two seconds so a restarted host converges even if the client
         // never toggles again.
-        let mut last_gaming_lock_state: Option<bool> = None;
         let mut last_gaming_feedback = Instant::now();
         // Wall-clock pacing for emergency PLC. A concealed subframe advances
         // the playhead in DAC time, so emitting more than one per 2.5 ms slot
@@ -3340,21 +4904,63 @@ impl ClientEngine {
         // Cache the AEAD key outside the loop. `key_version` is the only
         // hot-path read; the mutex is touched solely when a key actually
         // changed (PIN/QR swap), which keeps the per-packet path lock-free.
-        let mut active_key = *session_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Load `key_version` BEFORE locking `session_key` (writer updates the
+        // mutex first and bumps `key_version` second), so a concurrent
+        // `set_session_key` during thread startup cannot wedge `active_key`
+        // on a stale key with the new version.
         let mut cached_key_version = key_version.load(Ordering::Acquire);
+        let mut active_key = session_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {
+            let mut pass_now = Instant::now();
             let current_key_version = key_version.load(Ordering::Acquire);
             if current_key_version != cached_key_version {
                 cached_key_version = current_key_version;
                 if let Some(ref mut old_key) = active_key {
                     old_key.zeroize();
                 }
-                active_key = *session_key
+                active_key = session_key
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
+
+            macro_rules! prepare_output_reopen {
+                () => {{
+                    burst_fifo.clear_when_quiescent();
+                    prebuffer_ready = false;
+                    telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+                    last_plc_emit = None;
+                    sequencer.arm_fade_in();
+                    last_observed_ring_underruns = 0;
+                }};
+            }
+            macro_rules! finish_output_reopen {
+                () => {{
+                    resampler.reset_clock_controller();
+                    clock_anchor.reset();
+                    window.reset();
+                    owd_tracker.reset();
+                    if stream_initialized {
+                        stream_initialized = false;
+                        sequencer.reset();
+                        opus_decoder = None;
+                        opus_tail.clear();
+                        consecutive_empty_ticks = 0;
+                        backwards_resync_candidate = None;
+                        last_played_codec_mode = None;
+                        clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
+                        for _ in 0..512 {
+                            if socket.recv_from(&mut recv_buf).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }};
             }
 
             #[cfg(not(target_os = "android"))]
@@ -3365,19 +4971,11 @@ impl ClientEngine {
                     .unwrap_or(false);
                 let retry_due = desktop_stream.is_none()
                     && last_desktop_open_attempt
-                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                        .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_millis(500))
                         .unwrap_or(true);
                 if failed || retry_due {
                     *desktop_stream = None;
-                    // Discard old-rate samples now that no consumer is active
-                    // so a sample-rate switch (e.g. 48 kHz <-> 44.1/96 kHz)
-                    // never plays pitch-shifted buffered audio.
-                    burst_fifo.clear_when_quiescent();
-                    prebuffer_ready = false;
-                    telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                    last_plc_emit = None;
-                    sequencer.arm_fade_in();
-                    last_observed_ring_underruns = 0;
+                    prepare_output_reopen!();
                     if let Ok((stream, rate, err, observed_frames, ring_underruns)) =
                         Self::spawn_desktop_output_sink(Arc::clone(&burst_fifo))
                     {
@@ -3385,31 +4983,10 @@ impl ClientEngine {
                         *desktop_stream =
                             Some((stream, rate, err, observed_frames, ring_underruns));
                     }
-                    resampler.reset_clock_controller();
-                    clock_anchor.reset();
-                    window.reset();
-                    last_desktop_open_attempt = Some(Instant::now());
-                    // Do not feed the blocking CPAL open duration into jitter/spike
-                    // estimators, and re-anchor on the live edge after mid-stream reopen.
-                    prev_rx_us = None;
-                    if stream_initialized {
-                        stream_initialized = false;
-                        sequencer.reset();
-                        opus_decoder = None;
-                        consecutive_empty_ticks = 0;
-                        backwards_resync_candidate = None;
-                        last_played_codec_mode = None;
-                        slot_codec_mode.fill(None);
-                        for slot in &mut opus_ring {
-                            slot.seq = None;
-                            slot.from_red = false;
-                        }
-                        for _ in 0..512 {
-                            if socket.recv_from(&mut recv_buf).is_err() {
-                                break;
-                            }
-                        }
-                    }
+                    let reopened_now = Instant::now();
+                    last_desktop_open_attempt = Some(reopened_now);
+                    pass_now = reopened_now;
+                    finish_output_reopen!();
                 }
             }
 
@@ -3424,7 +5001,9 @@ impl ClientEngine {
                 let bt_active = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                 let retry_due = aaudio_guard.is_none()
                     && last_aaudio_open_attempt
-                        .map(|attempt| attempt.elapsed() >= Duration::from_millis(500))
+                        .map(|attempt| {
+                            pass_now.saturating_duration_since(attempt) >= Duration::from_millis(500)
+                        })
                         .unwrap_or(true);
                 let disconnected = aaudio_guard
                     .as_ref()
@@ -3440,7 +5019,9 @@ impl ClientEngine {
                 // handled immediately.
                 let route_change = bt_active != last_bt_active;
                 let recent_open = last_aaudio_open_attempt
-                    .map(|attempt| attempt.elapsed() < Duration::from_millis(300))
+                    .map(|attempt| {
+                        pass_now.saturating_duration_since(attempt) < Duration::from_millis(300)
+                    })
                     .unwrap_or(false);
                 // While Dolby is ON, AAudio is already on the shared normal
                 // mixer, and when leaving BT for speaker/wired while already on
@@ -3511,15 +5092,7 @@ impl ClientEngine {
                         aaudio_xrun_base = aaudio_xrun_base.saturating_add(prev_guard.xrun_count());
                     }
                     *aaudio_guard = None;
-                    // Flush stale old-rate samples while quiescent (no consumer
-                    // running) so 44.1 kHz <-> 48 kHz <-> 96 kHz transitions
-                    // never play buffered samples at the wrong pitch.
-                    burst_fifo.clear_when_quiescent();
-                    prebuffer_ready = false;
-                    telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                    last_plc_emit = None;
-                    sequencer.arm_fade_in();
-                    last_observed_ring_underruns = 0;
+                    prepare_output_reopen!();
                     *aaudio_guard = android_aaudio::AAudioOutputGuard::open_with_mode(
                         Arc::clone(&burst_fifo),
                         want_dolby,
@@ -3528,44 +5101,20 @@ impl ClientEngine {
                     // Re-anchor debounce AFTER the blocking HAL open completes so a
                     // 300+ ms open cannot expire its own 300 ms debounce window.
                     let opened_now = Instant::now();
+                    pass_now = opened_now;
                     last_aaudio_open_attempt = Some(opened_now);
                     aaudio_opened_at = opened_now;
                     last_xrun_tune_poll = opened_now;
                     if let Some(guard) = aaudio_guard.as_ref() {
                         resampler.set_output_sample_rate(guard.sample_rate());
                     }
-                    resampler.reset_clock_controller();
-                    clock_anchor.reset();
-                    window.reset();
-                    // AAudio open can block 150-370 ms on Android HALs. Clear the
-                    // jitter reference so that open latency never triggers a false
-                    // spike cushion, and on mid-stream reopens drain stale pre-open
-                    // datagrams so playback resumes cleanly on the live edge.
-                    prev_rx_us = None;
-                    if stream_initialized {
-                        stream_initialized = false;
-                        sequencer.reset();
-                        opus_decoder = None;
-                        consecutive_empty_ticks = 0;
-                        backwards_resync_candidate = None;
-                        last_played_codec_mode = None;
-                        slot_codec_mode.fill(None);
-                        for slot in &mut opus_ring {
-                            slot.seq = None;
-                            slot.from_red = false;
-                        }
-                        for _ in 0..512 {
-                            if socket.recv_from(&mut recv_buf).is_err() {
-                                break;
-                            }
-                        }
-                    }
+                    finish_output_reopen!();
                     // The previous route's measurement is no longer valid.
                     // Trigger an immediate feedback report so the host clears
                     // stale BT `max_group_delay_ms` instead of echoing it for
                     // up to 500 ms and injecting spurious Group Sync silence.
                     telemetry.downstream_hw_delay_ms.store(0, Ordering::Relaxed);
-                    if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(1)) {
+                    if let Some(earlier) = opened_now.checked_sub(Duration::from_secs(1)) {
                         last_feedback = earlier;
                     }
                 }
@@ -3576,8 +5125,10 @@ impl ClientEngine {
             // any initial 1x-burst XRun recovers within ~100 ms instead of 500 ms.
             #[cfg(target_os = "android")]
             {
-                if last_hw_latency_poll.elapsed() >= Duration::from_millis(500) {
-                    last_hw_latency_poll = Instant::now();
+                if pass_now.saturating_duration_since(last_hw_latency_poll)
+                    >= Duration::from_millis(500)
+                {
+                    last_hw_latency_poll = pass_now;
                     if let Some(delay_ms) = aaudio_guard
                         .as_ref()
                         .and_then(|guard| guard.measure_hardware_latency_ms())
@@ -3587,13 +5138,15 @@ impl ClientEngine {
                             .store(delay_ms, Ordering::Relaxed);
                     }
                 }
-                let tune_interval = if aaudio_opened_at.elapsed() < Duration::from_secs(5) {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_millis(500)
-                };
-                if last_xrun_tune_poll.elapsed() >= tune_interval {
-                    last_xrun_tune_poll = Instant::now();
+                let tune_interval =
+                    if pass_now.saturating_duration_since(aaudio_opened_at) < Duration::from_secs(5)
+                    {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(500)
+                    };
+                if pass_now.saturating_duration_since(last_xrun_tune_poll) >= tune_interval {
+                    last_xrun_tune_poll = pass_now;
                     if let Some(guard) = aaudio_guard.as_mut() {
                         telemetry.aaudio_xrun_count.store(
                             aaudio_xrun_base.saturating_add(guard.xrun_count()),
@@ -3609,27 +5162,34 @@ impl ClientEngine {
             // `active_key` is cached at the top of the loop and only reloaded
             // when `key_version` changed; never take the mutex here.
 
-            // Tell the host whenever 5 ms hard-lock changes, and refresh the
-            // state every two seconds so a host restart or client reconnect
-            // converges even if the user never toggles again.
+            // Tell the host whenever 5 ms hard-lock or StreamPreset changes, and
+            // refresh every two seconds so a host restart or reconnect converges
+            // without overwriting explicit mid-session quality overrides.
             let gaming_lock_now = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
-            if last_gaming_lock_state != Some(gaming_lock_now)
-                || last_gaming_feedback.elapsed() >= Duration::from_secs(2)
-            {
-                telemetry
-                    .pending_gaming_lock_command
-                    .store(if gaming_lock_now { 41 } else { 40 }, Ordering::Relaxed);
-                last_gaming_lock_state = Some(gaming_lock_now);
-                last_gaming_feedback = Instant::now();
+            let preset_now =
+                StreamPreset::from_u8(telemetry.latency_preset.load(Ordering::Relaxed));
+            if try_queue_heartbeat_command(
+                &mut cmd_state,
+                &telemetry.pending_gaming_lock_command,
+                gaming_lock_now,
+                preset_now,
+                pass_now.saturating_duration_since(last_gaming_feedback),
+            ) {
+                last_gaming_feedback = pass_now;
             }
 
             // While connecting (0 packets received) or recovering from a
             // prolonged non-DTX silence blackout (>= 3 s), retry
             // handshake/feedback every 150 ms so Wi-Fi roams and host wakes
             // lock on promptly; once streaming, keep the steady 500 ms cadence.
+            let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+            let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
-            let silence_blackout_now =
-                !dtx_silent_now && last_packet_instant.elapsed() >= Duration::from_secs(3);
+            let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
+            let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
+            if silence_blackout_now {
+                last_host_state_seq = 0;
+            }
             let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
                 || silence_blackout_now
             {
@@ -3637,21 +5197,13 @@ impl ClientEngine {
             } else {
                 Duration::from_millis(500)
             };
-            let periodic_due = last_feedback.elapsed() >= feedback_interval;
+            let periodic_due = pass_now.saturating_duration_since(last_feedback) >= feedback_interval;
             if periodic_due
-                || telemetry.pending_media_command.load(Ordering::Relaxed) != 0
-                || telemetry
-                    .pending_codec_backend_command
-                    .load(Ordering::Relaxed)
-                    != 0
-                || telemetry.pending_bitrate_command.load(Ordering::Relaxed) != 0
-                || telemetry
-                    .pending_gaming_lock_command
-                    .load(Ordering::Relaxed)
-                    != 0
+                || forced_rebind_requested
+                || has_pending_outbound_commands(&telemetry)
             {
                 telemetry.seconds_since_last_packet.store(
-                    last_packet_instant.elapsed().as_secs().min(65535) as u16,
+                    since_last_packet.as_secs().min(65535) as u16,
                     Ordering::Relaxed,
                 );
 
@@ -3662,24 +5214,94 @@ impl ClientEngine {
                 // window's rate instead.
                 let fec_permille = if periodic_due {
                     let closed = window.close();
+                    owd_tracker.close_window();
 
                     // Decay the Wi-Fi cushion only after the stability hold
                     // expires and the link is healthy enough that FEC is
                     // keeping up. Holding for 8 s after elevated loss removes
                     // periodic sawtooth underrun crackles on fluctuating Wi-Fi.
-                    let now_fb = Instant::now();
-                    let dtx_or_unready =
-                        !prebuffer_ready || telemetry.server_dtx_silent.load(Ordering::Relaxed);
+                    let now_fb = pass_now;
+                    let dtx_silent = telemetry.server_dtx_silent.load(Ordering::Relaxed);
+                    let dtx_or_unready = !prebuffer_ready || dtx_silent;
+                    if dtx_silent {
+                        scan_shield_until = None;
+                        scan_shield_subframes = 0.0;
+                        scan_shield_clean_windows = 0;
+                    } else if !usb_link && prebuffer_ready {
+                        let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                        if now_fb >= cushion_hold_until
+                            && closed == 0
+                            && consecutive_empty_ticks == 0
+                        {
+                            scan_shield_clean_windows = scan_shield_clean_windows.saturating_add(1);
+                        } else {
+                            scan_shield_clean_windows = 0;
+                        }
+                        if disarm_non_bt_scan_shield_on_clean_windows(
+                            bt_fb,
+                            scan_shield_clean_windows,
+                            &mut scan_shield_until,
+                            &mut scan_shield_subframes,
+                        ) {
+                            scan_shield_clean_windows = 0;
+                            clean_recovery_trim_until =
+                                Some(now_fb + Duration::from_millis(400));
+                        }
+                        decay_expired_scan_shield(
+                            bt_fb,
+                            last_pkt_subframe_count,
+                            now_fb,
+                            &mut scan_shield_until,
+                            &mut scan_shield_subframes,
+                            SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+                        );
+                    } else {
+                        scan_shield_clean_windows = 0;
+                    }
                     if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
                         cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
+                        clean_recovery_windows = 0;
                     } else if !dtx_or_unready && now_fb >= cushion_hold_until {
-                        adaptive_wifi_subframes = decay_adaptive_cushion_for_link(
+                        if closed == 0 && consecutive_empty_ticks == 0 {
+                            clean_recovery_windows = clean_recovery_windows.saturating_add(1);
+                        } else {
+                            clean_recovery_windows = 0;
+                        }
+                        let decay_floor = if usb_link {
+                            initial_wifi_floor
+                        } else {
+                            wifi_jitter_p95_floor(
+                                initial_wifi_floor,
+                                owd_tracker.last_jitter_p95_us(),
+                                last_pkt_subframe_count,
+                            )
+                        };
+                        let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
                             adaptive_wifi_subframes,
-                            initial_wifi_floor,
+                            decay_floor,
                             closed,
                             usb_link,
+                            scan_shield_subframes,
+                            clean_recovery_windows,
                         );
+                        adaptive_wifi_subframes = next_adaptive;
+                        if consolidate_trim {
+                            clean_recovery_trim_until =
+                                Some(now_fb + Duration::from_millis(400));
+                            resampler.reset_clock_window();
+                            let bt_fb =
+                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            if !usb_link && !bt_fb && scan_shield_subframes > next_adaptive {
+                                scan_shield_until = None;
+                                scan_shield_subframes = 0.0;
+                                scan_shield_clean_windows = 0;
+                            }
+                        }
+                    } else {
+                        clean_recovery_windows = 0;
                     }
+                    trace_batch.flush(&packet_trace);
+                    snapshot_batch.flush(&audio_snapshot);
                     last_feedback = now_fb;
                     closed
                 } else {
@@ -3695,6 +5317,7 @@ impl ClientEngine {
                     &telemetry.pending_codec_backend_command,
                     &telemetry.pending_gaming_lock_command,
                 );
+                cmd_state.on_command_taken(media_cmd);
 
                 let gain_db =
                     (telemetry.preamp_gain_db_tenths.load(Ordering::Relaxed) as f32) / 10.0;
@@ -3717,7 +5340,10 @@ impl ClientEngine {
                 } else {
                     adaptive_wifi_subframes
                 })
-                .max(last_hal_burst_sf + hal_burst_margin_for_link(last_hal_burst_sf, usb_link));
+                .max(
+                    last_hal_burst_sf
+                        + hal_burst_margin_for_mode(last_hal_burst_sf, usb_link, gaming_lock_now),
+                );
                 let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
                 let effective_hw_delay_ms = effective_unaligned_delay_ms(
                     base_fifo_for_fb,
@@ -3732,6 +5358,11 @@ impl ClientEngine {
                     client_volume: client_vol,
                     requested_mode: media_cmd,
                     feedback_seq,
+                    true_loss_permille: window.last_true_loss_permille(),
+                    late_drop_permille: window.last_late_drop_permille(),
+                    jitter_p95_us: owd_tracker.last_jitter_p95_us(),
+                    owd_gradient_ms_x10: owd_tracker.last_owd_gradient_ms_x10(),
+                    echo_tx_timestamp_us: owd_tracker.last_tx_timestamp_us(),
                     auth_tag: [0u8; 16],
                 };
                 let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
@@ -3748,19 +5379,25 @@ impl ClientEngine {
                     Err(_) => {}
                 }
 
+                observed_rebind_seq = current_rebind_seq;
                 let route_error_triggered = consecutive_send_route_errors >= 2;
-                let rebind_due = (route_error_triggered || silence_blackout_now)
-                    && !usb_link
-                    && !effective_server_addr.ip().is_loopback()
-                    && last_socket_rebind
-                        .map(|t| t.elapsed() >= Duration::from_secs(3))
-                        .unwrap_or(true);
+                let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
+                let rebind_due = can_rebind
+                    && (forced_rebind_requested
+                        || ((route_error_triggered || silence_blackout_now)
+                            && last_socket_rebind
+                                .map(|t| {
+                                    pass_now.saturating_duration_since(t) >= Duration::from_secs(3)
+                                })
+                                .unwrap_or(true)));
                 if rebind_due {
-                    last_socket_rebind = Some(Instant::now());
+                    last_socket_rebind = Some(pass_now);
                     match rebind_client_udp_socket(config.server_addr) {
                         Ok(new_socket) => {
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
+                            cmd_state.on_socket_rebound(&telemetry, preset_now);
+                            last_host_state_seq = 0;
                             if active_key.is_none() {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
@@ -3769,7 +5406,9 @@ impl ClientEngine {
                                 "client-rx",
                                 format!(
                                     "rebound UDP socket after {} (dst={})",
-                                    if route_error_triggered {
+                                    if forced_rebind_requested {
+                                        "forced network-change rebind"
+                                    } else if route_error_triggered {
                                         "route error"
                                     } else {
                                         "3s silence blackout"
@@ -3796,8 +5435,17 @@ impl ClientEngine {
             let fifo_free_now = burst_fifo.capacity_samples().saturating_sub(fifo_avail_now);
             let min_refill_free_now = resampler.subframes_to_samples(1) + 32;
             let next_idx_now = (next_play_seq as usize) & (RING_SLOTS - 1);
-            let opus_ready_now = opus_ring[next_idx_now].seq == Some(next_play_seq);
-            let has_primary_now = sequencer.has_primary(next_play_seq) || opus_ready_now;
+            let has_opus_tail_now = opus_tail.has_seq(next_play_seq);
+            let has_opus_ring_now = opus_ring[next_idx_now].seq == Some(next_play_seq);
+            let opus_ready_now = has_opus_tail_now || has_opus_ring_now;
+            let hold_opus_red_now = should_hold_opus_red_slot(
+                has_opus_tail_now,
+                has_opus_ring_now,
+                opus_ring[next_idx_now].from_red,
+                owd_tracker.last_owd_gradient_ms_x10(),
+            );
+            let has_primary_now =
+                sequencer.has_primary(next_play_seq) || (opus_ready_now && !hold_opus_red_now);
             // Drive the non-blocking poll from the EXACT same predicate the
             // refill loop uses to decide whether it can make progress. If the
             // loop will immediately `break` (slot lacks a primary with real
@@ -3808,7 +5456,7 @@ impl ClientEngine {
                 in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
             let plc_pace_ok = last_plc_emit
-                .map(|t| t.elapsed() >= Duration::from_micros(2_500))
+                .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_micros(2_500))
                 .unwrap_or(true);
             let can_refill_now = !should_hold_missing_slot(
                 !has_primary_now,
@@ -3823,13 +5471,17 @@ impl ClientEngine {
                 && fifo_free_now >= min_refill_free_now
                 && can_refill_now;
 
-            // When refill does not need the CPU, wait at most 1 ms for the
+            // When refill does not need the CPU and no outbound commands remain
+            // queued, wait at most 1 ms (or 10 ms in standby/DTX) for the
             // socket to become readable instead of spinning on non-blocking
-            // recv. Reuse libc's poll binding (already used by host-engine)
-            // so no new dependency is needed. Platforms without libc here
-            // fall back to a 1 ms sleep; the socket stays non-blocking either
-            // way, so a spurious wake never stalls the decoupler.
-            if !refill_poll {
+            // recv. Skipping the sleep while outbound commands remain queued
+            // flushes multi-command startup/rebind bursts in <0.1 ms instead
+            // of waiting 10-30 ms per command.
+            let polled_udp = should_poll_udp_socket(
+                refill_poll,
+                has_pending_outbound_commands(&telemetry),
+            );
+            if polled_udp {
                 // During DTX silence or pre-stream standby, wait up to 10 ms in
                 // poll() (wakes immediately on POLLIN when the first audio
                 // packet arrives) to cut idle mobile wakeups from 1000 Hz to 100 Hz.
@@ -3840,23 +5492,10 @@ impl ClientEngine {
                 } else {
                     1
                 };
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    let mut pfd = libc::pollfd {
-                        fd: socket.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    unsafe {
-                        let _ = libc::poll(&mut pfd, 1, poll_timeout_ms);
-                    }
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                {
-                    let _ = poll_timeout_ms;
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                wait_udp_readable(&socket, Duration::from_millis(poll_timeout_ms as u64));
             }
+            let after_poll_now = if polled_udp { Instant::now() } else { pass_now };
+            let mut latest_pass_now = after_poll_now;
 
             // Route-aware Wi-Fi cushion ceiling (28 sf = 70 ms non-BT 2-sf,
             // 36 sf = 90 ms non-BT 4-sf, 48 sf = 120 ms BT, or up to 110 sf
@@ -3869,7 +5508,7 @@ impl ClientEngine {
                 usb_link,
                 bt_pass,
                 last_pkt_subframe_count,
-                Instant::now(),
+                after_poll_now,
                 &mut scan_shield_until,
                 &mut scan_shield_subframes,
                 last_hal_burst_sf,
@@ -3890,6 +5529,7 @@ impl ClientEngine {
             let mut audio_packets_drained = 0u8;
             let pre_batch_empty_ticks = consecutive_empty_ticks;
             let pre_batch_latest_rx_seq = latest_rx_seq;
+            let pre_batch_audio_rx_instant = last_audio_rx_instant;
             let mut batch_packets = 0usize;
             let mut batch_was_dtx = false;
             let mut batch_min_seq: u16 = 0;
@@ -3909,6 +5549,43 @@ impl ClientEngine {
                 }
                 packets_drained = packets_drained.saturating_add(1);
 
+                // Handle authenticated Host -> Client Stream Feel / Quality Profile sync (`ASULHST3`)
+                if len == HOST_STATE_LEN && &recv_buf[..8] == HOST_STATE_MAGIC {
+                    match HostStatePacket::decode_verified(&recv_buf[..len], active_key.as_ref()) {
+                        Some(host_state) => {
+                            if should_accept_host_state_seq(
+                                last_host_state_seq,
+                                host_state.state_seq,
+                            ) {
+                                last_host_state_seq = host_state.state_seq;
+                                let preset = StreamPreset::from_u8(host_state.stream_preset);
+                                let qp = host_state.quality_profile.min(4);
+                                telemetry
+                                    .latency_preset
+                                    .store(preset.as_u8(), Ordering::Relaxed);
+                                telemetry
+                                    .gaming_mode_hard_lock
+                                    .store(host_state.gaming_lock, Ordering::Relaxed);
+                                clear_superseded_host_sync_commands(&telemetry);
+                                cmd_state.sync_from_host(preset, host_state.gaming_lock);
+                                host_state_rev = host_state_rev.wrapping_add(1).max(1);
+                                telemetry.host_synced_state_packed.store(
+                                    ClientTelemetry::pack_host_synced_state(
+                                        preset.as_u8(),
+                                        qp,
+                                        host_state.gaming_lock,
+                                        host_state_rev,
+                                    ),
+                                    Ordering::Release,
+                                );
+                            }
+                        }
+                        None => {
+                            telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
                 // Ignore control packets (ASULTRA1 / ASULCTRL) if received on shared port 65530
                 if len >= 8
                     && (&recv_buf[..8] == CONTROL_MAGIC_HELLO
@@ -3918,19 +5595,33 @@ impl ClientEngine {
                 }
                 match ParsedPacket::parse_and_decrypt(&mut recv_buf[..len], active_key.as_ref()) {
                     Ok(parsed) => {
-                        last_packet_instant = Instant::now();
+                        telemetry.protocol_mismatch.store(false, Ordering::Relaxed);
+                        let pkt_now = Instant::now();
+                        last_packet_instant = pkt_now;
+                        latest_pass_now = pkt_now;
                         consecutive_send_route_errors = 0;
                         let base_seq = parsed.header.sequence;
-                        let arrival_ms_now = trace_epoch.elapsed().as_secs_f64() * 1000.0;
-                        let mut trace_guard = packet_trace.try_lock().ok();
-                        trace_tracker.record_packet(
-                            trace_guard.as_deref_mut(),
-                            base_seq,
-                            parsed.header.subframe_count,
-                            parsed.header.mode,
-                            arrival_ms_now,
-                        );
-                        drop(trace_guard);
+                        if telemetry.packet_trace_enabled.load(Ordering::Relaxed) {
+                            if !trace_was_enabled {
+                                trace_tracker.reset_sequence_epoch();
+                                trace_was_enabled = true;
+                            }
+                            let arrival_ms_now = pkt_now
+                                .saturating_duration_since(trace_epoch)
+                                .as_secs_f64()
+                                * 1000.0;
+                            trace_tracker.record_packet_batched(
+                                &mut trace_batch,
+                                &packet_trace,
+                                base_seq,
+                                parsed.header.subframe_count,
+                                parsed.header.mode,
+                                arrival_ms_now,
+                            );
+                        } else if trace_was_enabled {
+                            trace_batch.flush(&packet_trace);
+                            trace_was_enabled = false;
+                        }
 
                         telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
                         telemetry
@@ -3973,36 +5664,41 @@ impl ClientEngine {
                             batch_packets = 0;
                             telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
                             telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
+                            telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
                             // DTX means the burst is over: drop any expanded
                             // scan shield, while keeping the learned Wi-Fi
                             // cushion across pauses so resuming audio never
                             // starves on the first jitter bump.
                             scan_shield_until = None;
                             scan_shield_subframes = 0.0;
+                            last_spike_instant = None;
+                            medium_blackout_relock_until = None;
+                            medium_blackout_relock_cooldown_until = None;
+                            pre_blackout_scan_shield_active = false;
                             prebuffer_ready = false;
                             telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
                             last_observed_ring_underruns = current_ring_underruns!();
                             next_play_seq = base_seq;
                             latest_rx_seq = base_seq;
-                            prev_rx_us = None;
+                            owd_tracker.reset();
                             // DTX means the host stopped sending audio. Drop
                             // any buffered slots and PLC history from before
                             // the silence so a later stream restart cannot
                             // replay stale payloads.
                             sequencer.reset();
                             opus_decoder = None;
+                            opus_tail.clear();
                             last_plc_emit = None;
                             consecutive_empty_ticks = 0;
                             backwards_resync_candidate = None;
                             consecutive_fec_heals = 0;
+                            late_drop_tracker.reset();
                             last_played_codec_mode = None;
                             clock_anchor.reset();
+                            trace_batch.flush(&packet_trace);
+                            snapshot_batch.flush(&audio_snapshot);
                             trace_tracker.reset_sequence_epoch();
-                            slot_codec_mode.fill(None);
-                            for slot in &mut opus_ring {
-                                slot.seq = None;
-                                slot.from_red = false;
-                            }
+                            clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                             continue;
                         }
 
@@ -4076,9 +5772,11 @@ impl ClientEngine {
                                 if next_streak >= 2 {
                                     trigger_backwards_resync = true;
                                 } else {
+                                    let dropped = parsed.header.subframe_count as u32;
+                                    window.record_late_drop(dropped);
                                     telemetry
                                         .late_subframes_dropped
-                                        .fetch_add(parsed.header.subframe_count as u64, Ordering::Relaxed);
+                                        .fetch_add(dropped as u64, Ordering::Relaxed);
                                     continue;
                                 }
                             }
@@ -4100,6 +5798,7 @@ impl ClientEngine {
                                 // playhead; only count/log genuine stream
                                 // restarts and sequence-tracker losses.
                                 telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
+                                last_host_state_seq = 0;
                                 audioshare_protocol::diagnostics::warn(
                                     "client-rx",
                                     format!(
@@ -4119,11 +5818,15 @@ impl ClientEngine {
                             telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
                             last_plc_emit = None;
                             consecutive_empty_ticks = 0;
+                            medium_blackout_relock_until = None;
+                            pre_blackout_scan_shield_active = false;
                             backwards_resync_candidate = None;
                             consecutive_fec_heals = 0;
-                            prev_rx_us = None;
+                            owd_tracker.reset();
+                            late_drop_tracker.reset();
                             last_audio_rx_instant = None;
                             opus_decoder = None;
+                            opus_tail.clear();
                             last_played_codec_mode = None;
                             if was_dtx {
                                 resampler.reset_clock_window();
@@ -4133,12 +5836,10 @@ impl ClientEngine {
                                 resampler.reset_filter_state();
                             }
                             clock_anchor.reset();
+                            trace_batch.flush(&packet_trace);
+                            snapshot_batch.flush(&audio_snapshot);
                             trace_tracker.reset_sequence_epoch();
-                            slot_codec_mode.fill(None);
-                            for slot in &mut opus_ring {
-                                slot.seq = None;
-                                slot.from_red = false;
-                            }
+                            clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                         }
 
                         // Check whether this packet is a duplicate or already
@@ -4178,28 +5879,21 @@ impl ClientEngine {
                             // already queued in the socket would otherwise report a
                             // near-zero receive gap against a full sender interval.
                             audio_packets_drained = audio_packets_drained.saturating_add(1);
-                            let rx_now_us = start_instant.elapsed().as_micros() as u32;
+                            let rx_now_us = pkt_now
+                                .saturating_duration_since(start_instant)
+                                .as_micros() as u32;
                             let tx_now_us = parsed.header.tx_timestamp_us;
                             let mut raw_spike_us = 0.0f32;
-                            if audio_packets_drained == 1 {
-                                if let Some(last_r) = prev_rx_us {
-                                    let d_rx = (rx_now_us.wrapping_sub(last_r) as i32) as i64;
-                                    let d_tx = (tx_now_us.wrapping_sub(prev_tx_us) as i32) as i64;
-                                    let raw_delta =
-                                        (d_rx - d_tx).unsigned_abs().min(u32::MAX as u64) as u32;
-                                    raw_spike_us = raw_delta.min(150_000) as f32;
-                                    let transit_delta = raw_delta.min(50_000) as f32;
-                                    jitter_estimate_us +=
-                                        (transit_delta - jitter_estimate_us) * (1.0 / 16.0);
-                                }
+                            if let Some(raw_delta) = owd_tracker.observe(
+                                rx_now_us,
+                                tx_now_us,
+                                audio_packets_drained == 1,
+                            ) {
+                                raw_spike_us = raw_delta.min(150_000) as f32;
+                                let transit_delta = raw_delta.min(50_000) as f32;
+                                jitter_estimate_us +=
+                                    (transit_delta - jitter_estimate_us) * (1.0 / 16.0);
                             }
-                            // Advance the reference on EVERY fresh audio packet in the
-                            // drain. A Wi-Fi A-MPDU delivers packets 2..4 only µs
-                            // after packet 1; leaving prev_* at packet 1 made the
-                            // next on-time packet compare a 5 ms receive gap
-                            // against a 20 ms sender gap (+15 ms fake jitter).
-                            prev_rx_us = Some(rx_now_us);
-                            prev_tx_us = tx_now_us;
                             telemetry
                                 .network_jitter_us
                                 .store(jitter_estimate_us.max(0.0) as u32, Ordering::Relaxed);
@@ -4212,7 +5906,7 @@ impl ClientEngine {
                             // AND react immediately to single-packet >=12 ms Wi-Fi bar-drop
                             // stalls so the arriving recovery burst lands inside the cushion
                             // instead of triggering a post-stall audio skip.
-                            let now_rx = Instant::now();
+                            let now_rx = pkt_now;
                             let hal_margin_now =
                                 hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
                             let hal_floor_now = last_hal_burst_sf + hal_margin_now;
@@ -4230,9 +5924,10 @@ impl ClientEngine {
                             let proactive_floor = ((jitter_estimate_us / 2500.0) * 2.6)
                                 .clamp(initial_wifi_floor, wifi_ceiling);
                             let spike_floor = if raw_spike_us >= 18_000.0 {
-                                spike_cushion_subframes(
+                                spike_cushion_subframes_with_hal(
                                     initial_wifi_floor.max(hal_floor_now),
                                     raw_spike_us,
+                                    last_hal_burst_sf,
                                     wifi_ceiling,
                                 )
                             } else {
@@ -4258,9 +5953,10 @@ impl ClientEngine {
                                         adaptive_wifi_subframes.max(scan_shield_subframes);
                                 }
                             }
-                            if spike_floor > adaptive_wifi_subframes + 0.1 {
-                                cushion_hold_until =
-                                    now_rx + adaptive_hold_duration(usb_link, 3_000);
+                            if raw_spike_us >= 18_000.0 {
+                                let hold_dur =
+                                    spike_hold_duration(usb_link, now_rx, &mut last_spike_instant);
+                                cushion_hold_until = cushion_hold_until.max(now_rx + hold_dur);
                             }
                             adaptive_wifi_subframes = adaptive_wifi_subframes
                                 .max(proactive_floor)
@@ -4296,6 +5992,7 @@ impl ClientEngine {
                         }
 
                         let mut cursor = 0usize;
+                        let mut pkt_max_late_sf = 0u16;
                         let prim = parsed.primary_payload;
                         for sub_idx in 0..(parsed.header.subframe_count as u16) {
                             if cursor + 2 > prim.len() {
@@ -4315,9 +6012,27 @@ impl ClientEngine {
                             // skipping so diagnostics can separate true late
                             // arrivals from generic out-of-window duplicates.
                             if seq_delta_to_playhead < 0 {
+                                let payload = &prim[cursor..cursor + sub_len];
+                                let native_opus_span = if sub_idx == 0
+                                    && cursor + sub_len == prim.len()
+                                    && parsed.header.subframe_count > 1
+                                    && payload.first() == Some(&TAG_OPUS_RLD)
+                                {
+                                    parsed.header.subframe_count as u16
+                                } else {
+                                    1
+                                };
+                                let (dropped, late_sf) = account_late_primary_entry(
+                                    s,
+                                    next_play_seq,
+                                    native_opus_span,
+                                    &mut window,
+                                    &mut late_drop_tracker,
+                                );
                                 telemetry
                                     .late_subframes_dropped
-                                    .fetch_add(1, Ordering::Relaxed);
+                                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                                pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
                                 cursor += sub_len;
                                 continue;
                             }
@@ -4335,21 +6050,21 @@ impl ClientEngine {
 
                             let payload = &prim[cursor..cursor + sub_len];
                             // A corrupt or truncated Opus frame can carry a
-                            // length beyond the decoder's fixed scratch buffer.
+                            // length beyond the native 10 ms scratch buffer.
                             // Drop it rather than slicing past the ring slot or
                             // feeding an oversized payload to the CELT decoder.
                             if payload.first() == Some(&TAG_OPUS_RLD)
-                                && sub_len > MAX_OPUS_SUBFRAME_BYTES
+                                && sub_len > MAX_OPUS_NATIVE_FRAME_BYTES
                             {
                                 cursor += sub_len;
                                 continue;
                             }
-                            // Decode-at-pop for Opus: buffer the raw bytes so
-                            // reordered Wi-Fi packets decode losslessly in
-                            // strict stream order at the playhead. The stateful
-                            // CELT decoder must never see out-of-order frames.
+                            // Decode-at-pop for Opus (2.5 ms, native 5.0 ms, or
+                            // native 10.0 ms): buffer raw bytes so reordered
+                            // Wi-Fi packets decode losslessly in strict stream
+                            // order at the playhead.
                             if payload.first() == Some(&TAG_OPUS_RLD)
-                                && sub_len <= MAX_OPUS_SUBFRAME_BYTES
+                                && sub_len <= MAX_OPUS_NATIVE_FRAME_BYTES
                             {
                                 if (s.wrapping_sub(next_play_seq) as i16) >= 0 {
                                     let ring_idx = (s as usize) & (RING_SLOTS - 1);
@@ -4365,8 +6080,30 @@ impl ClientEngine {
                                         slot_codec_mode[ring_idx] = Some((s, CodecMode::OpusRld));
                                         sequencer.clear_slot(s);
                                     }
-                                    if (s.wrapping_sub(latest_rx_seq) as i16) > 0 {
-                                        latest_rx_seq = s;
+                                    // A native 5.0 ms (2 sf) or 10.0 ms (4 sf)
+                                    // Opus frame arrives as one primary entry
+                                    // covering `subframe_count` sequence slots.
+                                    let single_native_span = sub_idx == 0
+                                        && cursor + sub_len == prim.len()
+                                        && parsed.header.subframe_count > 1;
+                                    let end_seq = if single_native_span {
+                                        let span = parsed.header.subframe_count as u16;
+                                        for k in 1..span {
+                                            let sk = s.wrapping_add(k);
+                                            let kidx = (sk as usize) & (RING_SLOTS - 1);
+                                            if opus_ring[kidx].seq == Some(sk) {
+                                                opus_ring[kidx].seq = None;
+                                                opus_ring[kidx].from_red = false;
+                                            }
+                                            slot_codec_mode[kidx] = Some((sk, CodecMode::OpusRld));
+                                            sequencer.clear_slot(sk);
+                                        }
+                                        s.wrapping_add(span - 1)
+                                    } else {
+                                        s
+                                    };
+                                    if (end_seq.wrapping_sub(latest_rx_seq) as i16) > 0 {
+                                        latest_rx_seq = end_seq;
                                     }
                                 }
                                 cursor += sub_len;
@@ -4451,6 +6188,31 @@ impl ClientEngine {
                         // intentionally deferred to pop time below: counting
                         // at insertion AND at pop would double-count, and
                         // pop-time matches the ADPCM FEC path exactly.
+                        let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
+                        if late_lift > 0.0 {
+                            late_drop_tracker.credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
+                            let now_late = pkt_now;
+                            let bt_late =
+                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            let hal_margin_late =
+                                hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
+                            let late_ceiling = effective_link_ceiling(
+                                usb_link,
+                                bt_late,
+                                last_pkt_subframe_count,
+                                now_late,
+                                &mut scan_shield_until,
+                                &mut scan_shield_subframes,
+                                last_hal_burst_sf,
+                                hal_margin_late,
+                            )
+                            .max(initial_wifi_floor);
+                            adaptive_wifi_subframes =
+                                (adaptive_wifi_subframes + late_lift).min(late_ceiling);
+                            cushion_hold_until = cushion_hold_until
+                                .max(now_late + adaptive_hold_duration(usb_link, 4_000));
+                        }
+
                         if parsed.header.mode == CodecMode::OpusRld {
                             for red_blob in
                                 [parsed.fec_n1_payload, parsed.fec_n2_payload]
@@ -4464,7 +6226,7 @@ impl ClientEngine {
                                             if delta >= 0
                                                 && delta < RING_SLOTS as i16
                                                 && !sequencer.has_primary(red_seq)
-                                                && red_payload.len() <= MAX_OPUS_SUBFRAME_BYTES
+                                                && red_payload.len() <= MAX_OPUS_NATIVE_FRAME_BYTES
                                             {
                                                 let ring_idx =
                                                     (red_seq as usize) & (RING_SLOTS - 1);
@@ -4499,6 +6261,23 @@ impl ClientEngine {
                             );
                         }
                     }
+                    Err(WireError::InvalidMagic | WireError::PacketTooShort) => {
+                        if is_legacy_v2_packet(&recv_buf[..len]) {
+                            let count = telemetry
+                                .legacy_v2_packets
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            telemetry.protocol_mismatch.store(true, Ordering::Relaxed);
+                            if count == 1 || count.is_multiple_of(100) {
+                                audioshare_protocol::diagnostics::warn(
+                                    "client-rx",
+                                    format!(
+                                        "legacy wire v2 (0xA4) packet received (count={count}, peer={src_addr}); peer update required"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     Err(_) => {}
                 }
                 if packets_drained >= 128 {
@@ -4509,89 +6288,131 @@ impl ClientEngine {
             // entire UDP batch so we jump cleanly to the newest buffered window
             // (preserving `effective_target` frames of arriving clumps instead
             // of stalling behind packet #1 of a burst).
-            if batch_packets > 0 && !batch_was_dtx && pre_batch_empty_ticks >= 16 {
-                let now_jump = Instant::now();
-                let scan_shield_active =
-                    scan_shield_until.is_some_and(|until| now_jump < until);
-                let hal_margin_jump = hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
-                let current_target_fifo_subframes = fifo_target_subframes(
-                    adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
-                ) as i16;
-                let fifo_now_subframes =
-                    resampler.samples_to_subframes(burst_fifo.available_samples()) as i16;
-                let resync_ahead = resync_ahead_subframes(fifo_now_subframes);
-                let seq_delta_min = batch_min_seq.wrapping_sub(next_play_seq) as i16;
-                let seq_delta_max = batch_max_end_seq.wrapping_sub(next_play_seq) as i16;
-                if should_jump_live_edge_blackout(
-                    pre_batch_empty_ticks,
-                    pre_batch_latest_rx_seq.wrapping_sub(next_play_seq) as i16,
-                    seq_delta_min.max(seq_delta_max),
-                    current_target_fifo_subframes,
-                    resync_ahead,
-                    scan_shield_active,
-                ) {
-                    if !usb_link {
-                        let bt_now =
-                            telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        let stall_span = pre_batch_empty_ticks.max(seq_delta_max.max(0) as u16);
-                        let shield_armed = update_scan_shield(
-                            bt_now,
-                            last_pkt_subframe_count,
-                            stall_span,
-                            now_jump,
-                            &mut scan_shield_until,
-                            &mut scan_shield_subframes,
+            if batch_packets > 0 && !batch_was_dtx {
+                let now_jump = latest_pass_now;
+                let relock_window_active =
+                    medium_blackout_relock_until.is_some_and(|until| now_jump < until);
+                if pre_batch_empty_ticks >= 16 || relock_window_active {
+                    let scan_shield_active =
+                        scan_shield_until.is_some_and(|until| now_jump < until);
+                    let hal_margin_jump = hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
+                    let current_target_fifo_subframes = fifo_target_subframes(
+                        adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
+                    ) as i16;
+                    let relock_cushion = medium_blackout_relock_cushion(
+                        initial_wifi_floor,
+                        last_hal_burst_sf,
+                        hal_margin_jump,
+                    );
+                    let relock_target_sf = fifo_target_subframes(relock_cushion) as i16;
+                    let fifo_now_subframes =
+                        resampler.samples_to_subframes(burst_fifo.available_samples()) as i16;
+                    let resync_ahead = resync_ahead_subframes(fifo_now_subframes);
+                    let seq_delta_min = batch_min_seq.wrapping_sub(next_play_seq) as i16;
+                    let seq_delta_max = batch_max_end_seq.wrapping_sub(next_play_seq) as i16;
+                    let pre_batch_rx_silence = pre_batch_audio_rx_instant
+                        .map_or(Duration::ZERO, |rx_at| {
+                            now_jump.saturating_duration_since(rx_at)
+                        });
+                    let relock_cooldown_active =
+                        medium_blackout_relock_cooldown_until.is_some_and(|until| now_jump < until);
+                    let medium_relock = should_relock_medium_blackout(
+                        pre_batch_empty_ticks,
+                        pre_batch_rx_silence,
+                        relock_window_active,
+                        pre_blackout_scan_shield_active,
+                        relock_cooldown_active,
+                        seq_delta_max,
+                        relock_target_sf,
+                        resync_ahead,
+                    );
+                    let standard_jump = !medium_relock
+                        && should_jump_live_edge_blackout(
+                            pre_batch_empty_ticks,
+                            pre_batch_latest_rx_seq.wrapping_sub(next_play_seq) as i16,
+                            seq_delta_min.max(seq_delta_max),
+                            current_target_fifo_subframes,
+                            resync_ahead,
+                            scan_shield_active,
                         );
-                        if shield_armed {
-                            let ceil = effective_link_ceiling(
-                                usb_link,
+                    if medium_relock || standard_jump {
+                        if medium_relock {
+                            scan_shield_until = None;
+                            scan_shield_subframes = 0.0;
+                            adaptive_wifi_subframes = relock_cushion;
+                            late_drop_tracker.reset();
+                            cushion_hold_until = now_jump + adaptive_hold_duration(usb_link, 2_000);
+                            medium_blackout_relock_until = None;
+                            medium_blackout_relock_cooldown_until =
+                                Some(now_jump + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
+                            pre_blackout_scan_shield_active = false;
+                        } else if !usb_link {
+                            let bt_now =
+                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            let stall_span =
+                                pre_batch_empty_ticks.max(seq_delta_max.max(0) as u16);
+                            let shield_armed = update_scan_shield(
                                 bt_now,
                                 last_pkt_subframe_count,
+                                stall_span,
                                 now_jump,
                                 &mut scan_shield_until,
                                 &mut scan_shield_subframes,
-                                last_hal_burst_sf,
-                                hal_margin_jump,
                             );
-                            adaptive_wifi_subframes = adaptive_wifi_subframes
-                                .max(scan_shield_subframes)
-                                .min(ceil);
+                            if shield_armed {
+                                let ceil = effective_link_ceiling(
+                                    usb_link,
+                                    bt_now,
+                                    last_pkt_subframe_count,
+                                    now_jump,
+                                    &mut scan_shield_until,
+                                    &mut scan_shield_subframes,
+                                    last_hal_burst_sf,
+                                    hal_margin_jump,
+                                );
+                                adaptive_wifi_subframes = adaptive_wifi_subframes
+                                    .max(scan_shield_subframes)
+                                    .min(ceil);
+                            }
                         }
-                    }
-                    let effective_target = fifo_target_subframes(
-                        adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
-                    ) as u16;
-                    let window_start = batch_max_end_seq.wrapping_sub(effective_target);
-                    let mut target = if (window_start.wrapping_sub(batch_min_seq) as i16) > 0 {
-                        window_start
-                    } else {
-                        batch_min_seq
-                    };
-                    let mut probe = target;
-                    loop {
-                        let idx = (probe as usize) & (RING_SLOTS - 1);
-                        let has_slot =
-                            !sequencer.is_slot_missing(probe) || opus_ring[idx].seq == Some(probe);
-                        if has_slot || probe == batch_max_end_seq {
-                            target = probe;
-                            break;
+                        let effective_target = fifo_target_subframes(
+                            adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
+                        ) as u16;
+                        let window_start = batch_max_end_seq.wrapping_sub(effective_target);
+                        let mut target = if (window_start.wrapping_sub(batch_min_seq) as i16) > 0 {
+                            window_start
+                        } else {
+                            batch_min_seq
+                        };
+                        let mut probe = target;
+                        loop {
+                            let idx = (probe as usize) & (RING_SLOTS - 1);
+                            let has_slot = !sequencer.is_slot_missing(probe)
+                                || opus_ring[idx].seq == Some(probe);
+                            if has_slot || probe == batch_max_end_seq {
+                                target = probe;
+                                break;
+                            }
+                            probe = probe.wrapping_add(1);
                         }
-                        probe = probe.wrapping_add(1);
-                    }
-                    if (target.wrapping_sub(next_play_seq) as i16) > 0 {
-                        clear_skipped_playhead_slots(
-                            next_play_seq,
-                            target,
-                            &sequencer,
-                            &mut opus_ring,
-                            &mut slot_codec_mode,
-                            &mut opus_decoder,
-                        );
-                        next_play_seq = target;
-                        sequencer.arm_declick();
-                        consecutive_empty_ticks = 0;
-                        last_plc_emit = None;
-                        resampler.reset_clock_window();
+                        if (target.wrapping_sub(next_play_seq) as i16) > 0 {
+                            opus_tail.clear();
+                            clear_skipped_playhead_slots(
+                                next_play_seq,
+                                target,
+                                &sequencer,
+                                &mut opus_ring,
+                                &mut slot_codec_mode,
+                                &mut opus_decoder,
+                            );
+                            next_play_seq = target;
+                            sequencer.arm_declick();
+                            consecutive_empty_ticks = 0;
+                            pre_blackout_scan_shield_active = false;
+                            late_drop_tracker.reset();
+                            last_plc_emit = None;
+                            resampler.reset_clock_window();
+                        }
                     }
                 }
             }
@@ -4626,7 +6447,8 @@ impl ClientEngine {
             }
             let hal_burst_sf = resampler.samples_to_subframes(hal_burst_samples);
             last_hal_burst_sf = hal_burst_sf;
-            let hal_margin_sf = hal_burst_margin_for_link(hal_burst_sf, usb_link);
+            let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
+            let hal_margin_sf = hal_burst_margin_for_mode(hal_burst_sf, usb_link, gaming_lock);
             // Detect silent `BurstDecouplerRing` partial/empty underruns from
             // the audio callback (invisible to HAL XRun counts because the
             // callback returns CONTINUE with faded/zero-filled samples). When
@@ -4649,7 +6471,7 @@ impl ClientEngine {
                         usb_link,
                         false,
                         last_pkt_subframe_count,
-                        Instant::now(),
+                        latest_pass_now,
                         &mut scan_shield_until,
                         &mut scan_shield_subframes,
                         hal_burst_sf,
@@ -4661,15 +6483,25 @@ impl ClientEngine {
                 };
                 let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
                 adaptive_wifi_subframes = (growth_base + 2.0).min(underrun_ceiling);
-                cushion_hold_until = Instant::now() + adaptive_hold_duration(usb_link, 6_000);
+                cushion_hold_until = latest_pass_now + adaptive_hold_duration(usb_link, 6_000);
             }
 
             // 4. Multi-Phone Group Sync Alignment + Competitive Gaming Hard-Lock
-            let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
+            let relock_cap_active =
+                medium_blackout_relock_until.is_some_and(|until| latest_pass_now < until);
+            let effective_adaptive = if relock_cap_active {
+                adaptive_wifi_subframes.min(medium_blackout_relock_cushion(
+                    initial_wifi_floor,
+                    hal_burst_sf,
+                    hal_margin_sf,
+                ))
+            } else {
+                adaptive_wifi_subframes
+            };
             let base_target = (if gaming_lock {
                 gaming_base_target_subframes(last_pkt_subframe_count, jitter_estimate_us)
             } else {
-                adaptive_wifi_subframes
+                effective_adaptive
             })
             .max(hal_burst_sf + hal_margin_sf);
             let base_fifo_subframes = fifo_target_subframes(base_target);
@@ -4850,16 +6682,44 @@ impl ClientEngine {
                     as i16)
                     .max(0) as f32;
                 let old_play_seq = next_play_seq;
-                if trim_post_stall_backlog_with_hal(
-                    latest_rx_seq,
-                    &mut next_play_seq,
-                    &mut net_sf,
-                    fifo_sf,
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark)),
-                    last_pkt_subframe_count,
-                    hal_burst_sf,
-                ) {
+                let effective_trim_target =
+                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
+                let now_trim = latest_pass_now;
+                let mut trimmed_now = false;
+                if let Some(deadline) = clean_recovery_trim_until {
+                    if fifo_sf <= effective_trim_target + 1.0 || now_trim >= deadline {
+                        clean_recovery_trim_until = None;
+                        trimmed_now = trim_clean_recovery_backlog_with_hal(
+                            latest_rx_seq,
+                            &mut next_play_seq,
+                            &mut net_sf,
+                            fifo_sf,
+                            effective_trim_target,
+                            last_pkt_subframe_count,
+                        );
+                    }
+                } else {
+                    trimmed_now = trim_post_stall_backlog_with_hal(
+                        latest_rx_seq,
+                        &mut next_play_seq,
+                        &mut net_sf,
+                        fifo_sf,
+                        effective_trim_target,
+                        last_pkt_subframe_count,
+                        hal_burst_sf,
+                    );
+                }
+                if trimmed_now {
+                    next_play_seq = snap_trim_target_to_packet_boundary(
+                        old_play_seq,
+                        next_play_seq,
+                        latest_rx_seq,
+                        &sequencer,
+                        &opus_ring,
+                    );
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
+                    resampler.reset_clock_window();
+                    opus_tail.clear();
                     clear_skipped_playhead_slots(
                         old_play_seq,
                         next_play_seq,
@@ -4872,6 +6732,7 @@ impl ClientEngine {
                 }
             }
 
+            let mut did_refill = false;
             while stream_initialized
                 && prebuffer_ready
                 && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
@@ -4894,8 +6755,24 @@ impl ClientEngine {
                 let in_flight_wait =
                     in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
                 let opus_slot_idx = (next_play_seq as usize) & (RING_SLOTS - 1);
-                let has_opus_slot = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
-                let has_primary_slot = sequencer.has_primary(next_play_seq) || has_opus_slot;
+                let has_opus_tail = opus_tail.has_seq(next_play_seq);
+                let has_opus_ring = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
+                let has_opus_slot = has_opus_tail || has_opus_ring;
+                // Unless the OWD gradient indicates a rising queue ramp
+                // (`owd_tracker.last_owd_gradient_ms_x10() > 20`, i.e. > 2.0 ms/s),
+                // wait for an in-flight primary Opus packet while the FIFO has
+                // headroom instead of prematurely consuming Opus RED and dropping
+                // the arriving primary as a late arrival. During a rising OWD
+                // ramp (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so
+                // the FIFO keeps maximum shock-absorber depth.
+                let hold_opus_red = should_hold_opus_red_slot(
+                    has_opus_tail,
+                    has_opus_ring,
+                    opus_ring[opus_slot_idx].from_red,
+                    owd_tracker.last_owd_gradient_ms_x10(),
+                );
+                let has_primary_slot =
+                    sequencer.has_primary(next_play_seq) || (has_opus_slot && !hold_opus_red);
                 let slot_missing = sequencer.is_slot_missing(next_play_seq) && !has_opus_slot;
                 let live_edge_miss = slot_missing && missing_delta < 0;
                 // A concealed live-edge subframe buys exactly one 2.5 ms DAC
@@ -4918,6 +6795,8 @@ impl ClientEngine {
                     // WSOLA PLC or consuming lossy FEC/RED.
                     break;
                 }
+                did_refill = true;
+                let quantum_work_start = Instant::now();
                 // Playhead-aligned codec-switch detection: arm the 1.0 ms
                 // raised-cosine declick splice on the exact transition frame
                 // when `next_play_seq` crosses between codecs (e.g. Lossless
@@ -4941,7 +6820,12 @@ impl ClientEngine {
                 // so the STATUS_PRIMARY_LOSSLESS arm below can reclassify the
                 // frame as FEC recovery instead of new primary audio.
                 let mut played_from_red = false;
-                let status = if has_opus_slot {
+                let status = if let Some(from_red) = opus_tail.pop_seq(next_play_seq, &mut raw_subframe)
+                {
+                    played_from_red = from_red;
+                    sequencer.finalize_external_frame(&mut raw_subframe, false);
+                    STATUS_PRIMARY_LOSSLESS
+                } else if has_opus_ring {
                     let slot = &mut opus_ring[opus_slot_idx];
                     let len = slot.len as usize;
                     let from_red = slot.from_red;
@@ -4949,16 +6833,47 @@ impl ClientEngine {
                     if opus_decoder.is_none() {
                         opus_decoder = OpusStreamDecoder::new();
                     }
-                    let decoded_ok = opus_decoder
+                    let mut decoded_ok = opus_decoder
                         .as_mut()
                         .map(|d| {
-                            d.decode_subframe_at_seq(
+                            decode_opus_ring_slot(
+                                d,
                                 next_play_seq,
                                 &slot.data[..len],
+                                from_red,
+                                &mut opus_tail,
                                 &mut raw_subframe,
                             )
                         })
                         .unwrap_or(false);
+                    if decoded_ok
+                        && consecutive_empty_ticks > 0
+                        && opus_post_plc_rail_blowup(&raw_subframe)
+                    {
+                        if let Some(d) = opus_decoder.as_mut() {
+                            let _ = d.reset();
+                            opus_tail.clear();
+                            decoded_ok = decode_opus_ring_slot(
+                                d,
+                                next_play_seq,
+                                &slot.data[..len],
+                                from_red,
+                                &mut opus_tail,
+                                &mut raw_subframe,
+                            );
+                            if decoded_ok && opus_post_plc_rail_blowup(&raw_subframe) {
+                                // Inter-frame delta energy still rails on a fresh decoder;
+                                // reset again so poisoned oldBandE does not cascade into
+                                // subsequent frames, and conceal this 2.5 ms slot smoothly.
+                                let _ = d.reset();
+                                opus_tail.clear();
+                                decoded_ok = false;
+                            }
+                            if decoded_ok {
+                                sequencer.arm_declick();
+                            }
+                        }
+                    }
                     if decoded_ok {
                         played_from_red = from_red;
                         sequencer.finalize_external_frame(&mut raw_subframe, false);
@@ -4980,41 +6895,64 @@ impl ClientEngine {
                         .map(|d| d.decode_plc(next_play_seq, &mut raw_subframe))
                         .unwrap_or(false)
                     {
+                        if opus_tail.last_native_end_seq.is_some() {
+                            opus_tail.last_native_end_seq = Some(next_play_seq);
+                        }
                         sequencer.finalize_external_frame(&mut raw_subframe, true);
                         STATUS_EMPTY
                     } else {
                         sequencer.pop_next(next_play_seq, &mut raw_subframe)
                     }
                 } else {
-                    let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
-                    if st != STATUS_EMPTY {
-                        // Leaving Opus for Lossless/VBR: drop stale Opus state so a
-                        // later switch back after >82s cannot hit 16-bit wrap lockout.
+                    let fifo_sf_now =
+                        resampler.samples_to_subframes(burst_fifo.available_samples());
+                    let plc_probe_seq = next_play_seq.wrapping_add(128);
+                    let expand_hold = !usb_link
+                        && !has_primary_slot
+                        && !slot_missing
+                        && plc_pace_ok
+                        && missing_delta < in_flight_wait
+                        && sequencer.is_slot_missing(plc_probe_seq)
+                        && late_drop_tracker
+                            .take_expand_step(fifo_sf_now, adaptive_wifi_subframes);
+                    if expand_hold {
+                        // Insert 1 smooth WSOLA hold frame without advancing
+                        // `next_play_seq` so the physical FIFO grows above the
+                        // jitter tail instead of staying trapped in ADPCM FEC.
+                        sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
                         opus_decoder = None;
+                        opus_tail.clear();
+                        // Mark via sentinel so playout match skips advancing `next_play_seq`.
+                        u32::MAX
+                    } else {
+                        let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
+                        if st != STATUS_EMPTY {
+                            // Leaving Opus for Lossless/VBR: drop stale Opus state so a
+                            // later switch back after >82s cannot hit 16-bit wrap lockout.
+                            opus_decoder = None;
+                            opus_tail.clear();
+                        }
+                        st
                     }
-                    st
                 };
 
                 let mut was_live_edge = false;
                 match status {
-                    STATUS_PRIMARY_LOSSLESS => {
+                    STATUS_PRIMARY_LOSSLESS | STATUS_HEALED_BY_FEC => {
+                        let is_fec = status == STATUS_HEALED_BY_FEC || played_from_red;
+                        let played_seq = next_play_seq;
                         if consecutive_empty_ticks > 0 {
                             resampler.reset_clock_window();
                         }
                         next_play_seq = next_play_seq.wrapping_add(1);
                         consecutive_empty_ticks = 0;
-                        last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
-                            Some(Instant::now())
-                        } else {
-                            None
-                        };
-                        if played_from_red {
-                            // Exact Opus RED recovery is FEC, not a newly
-                            // received primary. Only extend `cushion_hold_until`
-                            // on burst heals or elevated loss (>1.5%) so
-                            // isolated ~0.03% Wi-Fi drops cannot permanently
-                            // block `decay_adaptive_cushion` and ratchet
-                            // latency up to the route-aware ceiling.
+                        pre_blackout_scan_shield_active = false;
+                        last_plc_emit = (burst_fifo.available_samples() < plc_emergency_watermark)
+                            .then(Instant::now);
+                        if is_fec {
+                            // Exact Opus RED or ADPCM FEC recovery. Only extend
+                            // `cushion_hold_until` on burst heals or elevated loss (>1.5%).
+                            late_drop_tracker.record_played_concealed(played_seq);
                             window.record_fec();
                             consecutive_fec_heals = consecutive_fec_heals.saturating_add(1);
                             let elevated_loss =
@@ -5023,45 +6961,20 @@ impl ClientEngine {
                                 adaptive_wifi_subframes =
                                     (adaptive_wifi_subframes + 0.45).min(adaptive_ceiling);
                                 cushion_hold_until =
-                                    Instant::now() + adaptive_hold_duration(usb_link, 6_000);
+                                    quantum_work_start + adaptive_hold_duration(usb_link, 6_000);
                             } else {
                                 adaptive_wifi_subframes =
                                     (adaptive_wifi_subframes + 0.15).min(adaptive_ceiling);
                             }
                             telemetry.fec_healed_frames.fetch_add(1, Ordering::Relaxed);
                         } else {
+                            late_drop_tracker.record_played_primary(played_seq);
                             consecutive_fec_heals = 0;
                             window.record_primary();
                             telemetry
                                 .primary_frames_played
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                    }
-                    STATUS_HEALED_BY_FEC => {
-                        if consecutive_empty_ticks > 0 {
-                            resampler.reset_clock_window();
-                        }
-                        next_play_seq = next_play_seq.wrapping_add(1);
-                        consecutive_empty_ticks = 0;
-                        last_plc_emit = if burst_fifo.available_samples() < plc_emergency_watermark {
-                            Some(Instant::now())
-                        } else {
-                            None
-                        };
-                        window.record_fec();
-                        consecutive_fec_heals = consecutive_fec_heals.saturating_add(1);
-                        let elevated_loss =
-                            window.last_permille() > ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
-                        if consecutive_fec_heals >= 2 || elevated_loss {
-                            adaptive_wifi_subframes =
-                                (adaptive_wifi_subframes + 0.45).min(adaptive_ceiling);
-                            cushion_hold_until =
-                                Instant::now() + adaptive_hold_duration(usb_link, 6_000);
-                        } else {
-                            adaptive_wifi_subframes =
-                                (adaptive_wifi_subframes + 0.15).min(adaptive_ceiling);
-                        }
-                        telemetry.fec_healed_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     STATUS_EMPTY => {
                         // Advance past a real packet-loss hole (`latest >= next`)
@@ -5071,15 +6984,17 @@ impl ClientEngine {
                             latest_rx_seq,
                             next_play_seq,
                         ) {
+                            late_drop_tracker.record_played_concealed(next_play_seq);
                             next_play_seq = next_play_seq.wrapping_add(1);
                         } else {
                             was_live_edge = true;
                         }
                         consecutive_empty_ticks = consecutive_empty_ticks.saturating_add(1);
+                        let now_empty = Instant::now();
                         // Start the real-time pacing window only on live-edge
                         // misses; known past gaps refill immediately.
                         last_plc_emit = if was_live_edge {
-                            Some(Instant::now())
+                            Some(now_empty)
                         } else {
                             None
                         };
@@ -5089,13 +7004,31 @@ impl ClientEngine {
                         telemetry
                             .max_consecutive_plc
                             .fetch_max(consecutive_empty_ticks, Ordering::Relaxed);
-                        window.record_fec();
+                        window.record_plc();
                         // 2.4GHz burst delay exceeded cushion: expand cushion by
                         // +1.0 subframe, clamped to the route-aware ceiling.
                         let bt_now = !usb_link
                             && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        let now_empty = Instant::now();
                         cushion_hold_until = now_empty + adaptive_hold_duration(usb_link, 4_000);
+                        if consecutive_empty_ticks == 1 {
+                            pre_blackout_scan_shield_active =
+                                scan_shield_until.is_some_and(|until| now_empty < until);
+                        }
+                        let rx_silence = last_audio_rx_instant
+                            .map_or(Duration::ZERO, |rx_at| {
+                                now_empty.saturating_duration_since(rx_at)
+                            });
+                        let relock_cooldown_active = medium_blackout_relock_cooldown_until
+                            .is_some_and(|until| now_empty < until);
+                        if should_arm_medium_blackout_relock(
+                            consecutive_empty_ticks,
+                            rx_silence,
+                            pre_blackout_scan_shield_active,
+                            relock_cooldown_active,
+                        ) {
+                            medium_blackout_relock_until =
+                                Some(now_empty + MEDIUM_BLACKOUT_RELOCK_WINDOW);
+                        }
                         let shield_armed = if usb_link {
                             false
                         } else {
@@ -5122,6 +7055,7 @@ impl ClientEngine {
                         let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
                         adaptive_wifi_subframes = (growth_base + 1.0).min(wifi_ceiling);
                         if shield_armed {
+                            scan_shield_clean_windows = 0;
                             // Grow cushion immediately so Hit #1's arriving packet clump is
                             // retained in the FIFO and shields Hits #2..#12 of the scan.
                             adaptive_wifi_subframes =
@@ -5152,11 +7086,16 @@ impl ClientEngine {
                             );
                             prebuffer_ready = false;
                             stream_initialized = false;
+                            last_host_state_seq = 0;
                             last_plc_emit = None;
-                            prev_rx_us = None;
+                            owd_tracker.reset();
+                            opus_tail.clear();
                             last_audio_rx_instant = None;
                             last_played_codec_mode = None;
                             consecutive_empty_ticks = 0;
+                            medium_blackout_relock_until = None;
+                            pre_blackout_scan_shield_active = false;
+                            late_drop_tracker.reset();
                             trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,
@@ -5168,7 +7107,13 @@ impl ClientEngine {
                                 &mut opus_ring,
                                 &mut slot_codec_mode,
                             );
+                            break;
                         }
+                    }
+                    u32::MAX => {
+                        // Cushion-expansion WSOLA hold frame: keep `next_play_seq`
+                        // parked so the delayed primary arrives into the grown FIFO.
+                        last_plc_emit = Some(Instant::now());
                     }
                     _ => {
                         next_play_seq = next_play_seq.wrapping_add(1);
@@ -5216,9 +7161,27 @@ impl ClientEngine {
                 // ramp so PC volume keys do not step the waveform.
                 let host_vol = (telemetry.host_volume.load(Ordering::Relaxed) as f32) / 100.0;
                 apply_host_volume(&mut raw_subframe, &mut smoothed_host_vol, host_vol);
+
+                // Mix optional 1 kHz role-identification ping chime according to
+                // the active ChannelRole (capped at -6 dBFS, zero-alloc).
+                if telemetry.ping_chime_trigger.swap(false, Ordering::AcqRel) {
+                    ping_chime.trigger(role);
+                }
+                ping_chime.mix_into_subframe(&mut raw_subframe);
+
+                // Stereo L/R VU peak meter + legacy max-channel VU percentage.
+                let vu_lr = vu_peak_lr_packed(&raw_subframe);
+                let (vu_l, vu_r) = unpack_vu_lr(vu_lr);
+                telemetry
+                    .client_vu_peak_lr_packed
+                    .store(vu_lr, Ordering::Relaxed);
                 telemetry
                     .client_vu_peak_pct
-                    .store(vu_peak_percent(&raw_subframe), Ordering::Relaxed);
+                    .store(vu_l.max(vu_r), Ordering::Relaxed);
+
+                // Feed 30s PCM16 WAV snapshot ring in 16-subframe (40 ms)
+                // batches without blocking the RT path (400 Hz -> 25 Hz RMWs).
+                snapshot_batch.push(&raw_subframe, &audio_snapshot);
 
                 // Move the popped subframe through the resampler and into the
                 // decoupler before measuring either queue. Measuring first
@@ -5253,23 +7216,39 @@ impl ClientEngine {
                 // Wi-Fi stall. Only the sequencer share can be shortened; the
                 // decoupler is already feeding the DAC.
                 let old_play_seq = next_play_seq;
-                if trim_post_stall_backlog_with_hal(
-                    latest_rx_seq,
-                    &mut next_play_seq,
-                    &mut net_subframes,
-                    fifo_subframes,
-                    // A large HAL burst legitimately keeps the decoupler deep
-                    // between callbacks. Fast-forwarding that depth would
-                    // replay real audio and re-trigger PLC, so measure the cap
-                    // against the actual filled watermark instead of the bare
-                    // network target.
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark)),
-                    last_pkt_subframe_count,
-                    hal_burst_sf,
-                ) {
+                let effective_trim_target =
+                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
+                let trimmed_now = if clean_recovery_trim_until.is_some() {
+                    false
+                } else {
+                    trim_post_stall_backlog_with_hal(
+                        latest_rx_seq,
+                        &mut next_play_seq,
+                        &mut net_subframes,
+                        fifo_subframes,
+                        // A large HAL burst legitimately keeps the decoupler deep
+                        // between callbacks. Fast-forwarding that depth would
+                        // replay real audio and re-trigger PLC, so measure the cap
+                        // against the actual filled watermark instead of the bare
+                        // network target.
+                        effective_trim_target,
+                        last_pkt_subframe_count,
+                        hal_burst_sf,
+                    )
+                };
+                if trimmed_now {
+                    next_play_seq = snap_trim_target_to_packet_boundary(
+                        old_play_seq,
+                        next_play_seq,
+                        latest_rx_seq,
+                        &sequencer,
+                        &opus_ring,
+                    );
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
+                    resampler.reset_clock_window();
                     // Invalidate every skipped slot in `sequencer`, `opus_ring`,
-                    // and `slot_codec_mode`, and reset `opus_decoder` on >4-frame skips.
+                    // `opus_tail`, and `slot_codec_mode`, and warm/reset `opus_decoder`.
+                    opus_tail.clear();
                     clear_skipped_playhead_slots(
                         old_play_seq,
                         next_play_seq,
@@ -5283,6 +7262,16 @@ impl ClientEngine {
                     sequencer.arm_declick();
                 }
 
+                let work_us = quantum_work_start
+                    .elapsed()
+                    .as_micros()
+                    .clamp(1, u32::MAX as u128) as u32;
+                if let Some(p95_us) = work_tracker.record(work_us) {
+                    telemetry
+                        .work_duration_p95_us
+                        .store(p95_us, Ordering::Relaxed);
+                }
+
                 // Never synthesize more than one live-edge PLC subframe per
                 // loop pass without first polling the socket again. Known past
                 // holes (`!was_live_edge`) advance and immediately refill from
@@ -5291,9 +7280,22 @@ impl ClientEngine {
                     break;
                 }
             }
+            if !stream_initialized
+                || !prebuffer_ready
+                || telemetry.server_dtx_silent.load(Ordering::Relaxed)
+            {
+                work_tracker.reset();
+                telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
+            }
             if prebuffer_just_became_ready {
                 last_observed_ring_underruns = current_ring_underruns!();
             }
+
+            let post_refill_now = if did_refill {
+                Instant::now()
+            } else {
+                latest_pass_now
+            };
 
             // Feed the clock-drift controller once per pass, using the planned
             // cushion rather than the decoupler level the output callback just
@@ -5316,25 +7318,39 @@ impl ClientEngine {
                 // Sample on a fixed 2.5 ms cadence. Polling at the socket
                 // timeout rate injected fake error spikes; the windowed-mean
                 // controller assumes evenly spaced observations.
-                if last_clock_sample.elapsed() >= Duration::from_micros(2_500) {
+                if post_refill_now.saturating_duration_since(last_clock_sample)
+                    >= Duration::from_micros(2_500)
+                {
                     // Advance the deadline instead of resetting to "now" so a
                     // few late passes do not accumulate into a slower sample
                     // cadence. After a long stall (suspend/route change) the
                     // accumulated debt is meaningless, so re-anchor once.
                     last_clock_sample += Duration::from_micros(2_500);
-                    if last_clock_sample.elapsed() > Duration::from_millis(25) {
-                        last_clock_sample = Instant::now();
+                    if post_refill_now.saturating_duration_since(last_clock_sample)
+                        > Duration::from_millis(25)
+                    {
+                        last_clock_sample = post_refill_now;
                     }
                     let wm_subframes = resampler.samples_to_subframes(fifo_watermark);
                     let pkt_interval_ms = (last_pkt_subframe_count.max(1) as f32) * 2.5;
                     let stall_thresh =
                         Duration::from_secs_f32((pkt_interval_ms + 20.0).max(20.0) / 1000.0);
                     let radio_stalled = !usb_link
-                        && last_audio_rx_instant.is_some_and(|rx_at| rx_at.elapsed() >= stall_thresh);
+                        && last_audio_rx_instant.is_some_and(|rx_at| {
+                            post_refill_now.saturating_duration_since(rx_at) >= stall_thresh
+                        });
                     // Pause clock updates while a shrunken cushion drains to the
                     // new watermark OR while Wi-Fi packet arrival is stalled so
                     // emptying FIFO during a scan never winds integral error negative.
-                    if fifo_subframes > wm_subframes + 2.0 || radio_stalled {
+                    if clean_recovery_trim_until.is_some()
+                        || clock_pause_tracker.should_pause(
+                            fifo_subframes,
+                            wm_subframes,
+                            net_subframes,
+                            last_pkt_subframe_count,
+                            radio_stalled,
+                        )
+                    {
                         resampler.reset_clock_window();
                     } else {
                         let burst_subframes = resampler.samples_to_subframes(hal_burst_samples);
@@ -5348,7 +7364,9 @@ impl ClientEngine {
                             .max(1.0);
                         let obs = clock_loop_observation(net_subframes, fifo_subframes);
                         resampler.set_low_jitter_fast_acq(
-                            jitter_estimate_us < 2000.0 && consecutive_empty_ticks == 0,
+                            jitter_estimate_us < 2000.0
+                                && owd_tracker.last_jitter_p95_us() < 4_000
+                                && consecutive_empty_ticks == 0,
                         );
                         if let Some(clock_setpoint) = clock_anchor.update(
                             ClockAnchorSample {
@@ -5376,10 +7394,25 @@ impl ClientEngine {
                 (adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
                 Ordering::Relaxed,
             );
+            telemetry.scan_shield_active.store(
+                is_scan_shield_reported_active(
+                    scan_shield_until,
+                    scan_shield_subframes,
+                    post_refill_now,
+                ),
+                Ordering::Relaxed,
+            );
+            telemetry.scan_shield_us.store(
+                (scan_shield_subframes.max(0.0) * 2500.0) as u32,
+                Ordering::Relaxed,
+            );
             telemetry
                 .prebuffer_ready
                 .store(prebuffer_ready, Ordering::Relaxed);
         }
+        trace_batch.flush(&packet_trace);
+        snapshot_batch.flush(&audio_snapshot);
+        telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = active_key {
             k.zeroize();
         }
@@ -5395,6 +7428,7 @@ impl Drop for ClientEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audioshare_protocol::opus_codec::OpusFrameSize;
 
     /// Start a HostEngine on a fresh ephemeral UDP port. The probe/bind gap is
     /// racy when tests run in parallel (including across test binaries), so
@@ -6019,6 +8053,70 @@ mod tests {
     }
 
     #[test]
+    fn test_effective_link_ceiling_preserves_wifi_jitter_headroom_for_large_hal_bursts() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+        // 5 ms HAL (2.0 sf burst + 4.0 sf margin = 6.0 sf baseline) leaves Wi-Fi ceiling unchanged.
+        assert_eq!(
+            effective_link_ceiling(false, false, 2, now, &mut until, &mut shield, 2.0, 4.0),
+            28.0
+        );
+        // 26.67 ms Dolby HAL (10.67 sf burst + 7.0 sf margin = 17.67 sf) adds +11.67 sf headroom
+        // so non-BT Wi-Fi retains the same net jitter margin above the HAL floor.
+        let dolby_cap = effective_link_ceiling(
+            false,
+            false,
+            2,
+            now,
+            &mut until,
+            &mut shield,
+            10.67,
+            7.0,
+        );
+        assert!((dolby_cap - 39.67).abs() < 0.01, "dolby_cap={dolby_cap}");
+        // BT A2DP already carries a 48.0 sf ceiling and is left untouched.
+        assert_eq!(
+            effective_link_ceiling(false, true, 2, now, &mut until, &mut shield, 8.0, 7.0),
+            48.0
+        );
+    }
+
+    #[test]
+    fn test_heal_fec_slot_adpcm_destaircase_reduces_d2_spikes() {
+        let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = ((2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin()
+                * 16_384.0) as i16;
+            pcm_i16[i * 2] = v;
+            pcm_i16[i * 2 + 1] = v;
+        }
+        let mut adpcm = [0u8; ADPCM_FEC_BYTES];
+        audioshare_protocol::lpc_lossless::encode_fec_subframe(&pcm_i16, &mut adpcm);
+
+        let mut raw_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_fec_subframe_to_f32(&adpcm, &mut raw_f32));
+        let raw_max_d2 = (2..SUBFRAME_FRAMES)
+            .map(|i| (raw_f32[i * 2] - 2.0 * raw_f32[(i - 1) * 2] + raw_f32[(i - 2) * 2]).abs())
+            .fold(0.0f32, f32::max);
+
+        let mut seq = ZeroJitterSequencer::new();
+        heal_fec_slot(&seq, 1, 1, &adpcm, None);
+        let mut healed_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert_eq!(seq.pop_next(1, &mut healed_f32), STATUS_HEALED_BY_FEC);
+        // Skip the 8-frame entry splice so we measure the interior ADPCM waveform.
+        let healed_max_d2 = (10..SUBFRAME_FRAMES)
+            .map(|i| {
+                (healed_f32[i * 2] - 2.0 * healed_f32[(i - 1) * 2] + healed_f32[(i - 2) * 2]).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            healed_max_d2 < raw_max_d2,
+            "expected ADPCM de-staircase to reduce max d2: healed={healed_max_d2} raw={raw_max_d2}"
+        );
+    }
+
+    #[test]
     fn test_in_flight_wait_scales_with_packet_size() {
         assert_eq!(in_flight_wait_subframes(1), 3);
         assert_eq!(in_flight_wait_subframes(2), 4);
@@ -6319,6 +8417,100 @@ mod tests {
     }
 
     #[test]
+    fn test_aaudio_i16_slice_conversion_clamping_nan_inf_and_mono() {
+        let src = [
+            1.5f32,
+            -1.5,
+            0.0,
+            0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+        ];
+        let mut stereo_out = [0i16; 8];
+        let mut rng = 0x1234_5678u32;
+        convert_f32_to_i16_tpdf_slice(&src, &mut stereo_out, &mut rng);
+        assert!(stereo_out[0] >= 32766, "positive clamp: {}", stereo_out[0]);
+        assert!(stereo_out[1] <= -32766, "negative clamp: {}", stereo_out[1]);
+        assert!(stereo_out[2].abs() <= 1, "zero dither: {}", stereo_out[2]);
+        assert!((stereo_out[3] - 16384).abs() <= 1, "0.5 scale: {}", stereo_out[3]);
+        assert_eq!(stereo_out[4], 0, "NaN must map safely to 0");
+        assert!(stereo_out[5] >= 32766, "+Inf must clamp to +FS: {}", stereo_out[5]);
+        assert!(stereo_out[6] <= -32766, "-Inf must clamp to -FS: {}", stereo_out[6]);
+        assert!((stereo_out[7] + 16384).abs() <= 1, "-0.5 scale: {}", stereo_out[7]);
+
+        let mono_src = [1.0f32, 0.0, -1.0, -1.0, f32::NAN, 0.5];
+        let mut mono_i16 = [0i16; 3];
+        let mut mono_f32 = [0.0f32; 3];
+        convert_stereo_f32_to_mono_i16_tpdf_slice(&mono_src, &mut mono_i16, &mut rng);
+        downmix_stereo_to_mono_f32(&mono_src, &mut mono_f32);
+        assert!((mono_i16[0] - 16384).abs() <= 1);
+        assert!(mono_i16[1] <= -32766);
+        assert_eq!(mono_i16[2], 0, "NaN stereo pair must downmix safely to 0");
+        assert!((mono_f32[0] - 0.5).abs() < 1e-6);
+        assert!((mono_f32[1] + 1.0).abs() < 1e-6);
+        assert!(mono_f32[2].is_nan());
+    }
+
+    #[test]
+    fn test_packet_trace_enabled_defaults_true_and_batches_flushes() {
+        let tel = ClientTelemetry::new();
+        assert!(tel.packet_trace_enabled());
+        assert!(ClientTelemetry::default().packet_trace_enabled());
+        tel.packet_trace_enabled.store(false, Ordering::Relaxed);
+        assert!(!tel.packet_trace_enabled());
+        tel.packet_trace_enabled.store(true, Ordering::Relaxed);
+        assert!(tel.packet_trace_enabled());
+
+        // Verify out-of-the-box batched recording: 31 packets stay local
+        // (zero mutex RMWs), 32nd flushes the batch, and explicit flush
+        // drains any trailing partial batch for export_csv().
+        let ring = Mutex::new(PacketTraceRing::with_capacity(64));
+        let mut tracker = LivePacketTraceTracker::default();
+        let mut batch = PacketTraceBatch::default();
+
+        for i in 0..31u16 {
+            tracker.record_packet_batched(
+                &mut batch,
+                &ring,
+                i * 2,
+                2,
+                CodecMode::OpusRld,
+                (i as f64) * 5.0,
+            );
+        }
+        assert_eq!(
+            ring.lock().unwrap().len(),
+            0,
+            "first 31 entries must remain in RX-local batch without locking ring"
+        );
+
+        tracker.record_packet_batched(&mut batch, &ring, 62, 2, CodecMode::OpusRld, 155.0);
+        assert_eq!(
+            ring.lock().unwrap().len(),
+            PACKET_TRACE_BATCH_SIZE,
+            "32nd entry must flush the full batch in a single lock"
+        );
+
+        for i in 32..35u16 {
+            tracker.record_packet_batched(
+                &mut batch,
+                &ring,
+                i * 2,
+                2,
+                CodecMode::OpusRld,
+                (i as f64) * 5.0,
+            );
+        }
+        assert_eq!(ring.lock().unwrap().len(), PACKET_TRACE_BATCH_SIZE);
+        batch.flush(&ring);
+        assert_eq!(ring.lock().unwrap().len(), 35);
+        let csv = ring.lock().unwrap().export_csv();
+        assert_eq!(csv.lines().count(), 36); // header + 35 rows
+    }
+
+    #[test]
     fn test_plc_advance_drops_late_primary_instead_of_duplicating() {
         // `pop_next` returned STATUS_EMPTY for slot 101, so the refill loop
         // rendered 2.5 ms of PLC and advanced the playhead to 102. The late
@@ -6461,14 +8653,14 @@ mod tests {
 
     #[test]
     fn test_aaudio_shrink_target_frames() {
-        // Below 60 s cooldown: must not shrink.
+        // Below 20 s cooldown: must not shrink.
         assert_eq!(
-            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(59)),
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(19)),
             None
         );
-        // At 60 s XRun-free cooldown: step down by 1 burst.
+        // At 20 s XRun-free cooldown: step down by 1 burst.
         assert_eq!(
-            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(60)),
+            aaudio_shrink_target_frames(2, 2, false, 192, 768, 384, Duration::from_secs(20)),
             Some((768, 576))
         );
         // Second step down reaches initial_buf_frames floor.
@@ -6976,10 +9168,169 @@ mod tests {
         let cap = effective_wifi_ceiling(true, 2, now, &mut until, &mut shield);
         assert_eq!(cap, 102.0);
 
-        // Expires cleanly after 25 s back to the 48 sf BT baseline ceiling.
+        // After 25 s hold expires during active audio, the hold timer clears
+        // without dropping the ceiling off a cliff, then ramps smoothly back to
+        // the 48 sf BT baseline ceiling.
         let later = now + SCAN_SHIELD_HOLD + Duration::from_secs(1);
+        assert_eq!(effective_wifi_ceiling(true, 2, later, &mut until, &mut shield), 102.0);
+        assert!(until.is_none());
+        for _ in 0..300 {
+            decay_expired_scan_shield(true, 2, later, &mut until, &mut shield, SCAN_SHIELD_DECAY_STEP_SUBFRAMES);
+        }
         assert_eq!(effective_wifi_ceiling(true, 2, later, &mut until, &mut shield), 48.0);
         assert_eq!(shield, 0.0);
+    }
+
+    #[test]
+    fn test_scan_shield_non_bt_4sf_requires_48_ticks() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+
+        // Non-BT 4-sf Wi-Fi must NOT fast-arm at 20..47 empty ticks (50..117.5 ms).
+        assert!(!update_scan_shield(false, 4, 20, now, &mut until, &mut shield));
+        assert!(!update_scan_shield(false, 4, 47, now, &mut until, &mut shield));
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+
+        // Non-BT 4-sf Wi-Fi arms at >= 48 empty ticks (120 ms).
+        assert!(update_scan_shield(false, 4, 48, now, &mut until, &mut shield));
+        assert_eq!(shield, 60.0);
+
+        // BT coex still fast-arms at 20 empty ticks (50 ms).
+        let mut bt_until = None;
+        let mut bt_shield = 0.0f32;
+        assert!(update_scan_shield(true, 4, 20, now, &mut bt_until, &mut bt_shield));
+        assert_eq!(bt_shield, 32.0);
+    }
+
+    #[test]
+    fn test_non_bt_scan_shield_disarms_after_6_clean_windows() {
+        let now = Instant::now();
+        let mut until = Some(now + SCAN_SHIELD_HOLD);
+        let mut shield = 80.0f32;
+
+        // Non-BT shield stays armed through 5 consecutive clean windows.
+        for clean in 1..SCAN_SHIELD_CLEAN_DISARM_WINDOWS {
+            assert!(!disarm_non_bt_scan_shield_on_clean_windows(
+                false,
+                clean,
+                &mut until,
+                &mut shield
+            ));
+            assert!(until.is_some());
+            assert_eq!(shield, 80.0);
+        }
+
+        // At 6 consecutive 0‰ clean windows, non-BT shield disarms cleanly.
+        assert!(disarm_non_bt_scan_shield_on_clean_windows(
+            false,
+            SCAN_SHIELD_CLEAN_DISARM_WINDOWS,
+            &mut until,
+            &mut shield
+        ));
+        assert!(until.is_none());
+        assert_eq!(shield, 0.0);
+
+        // BT coex remains shielded even after 12 consecutive clean windows.
+        let mut bt_until = Some(now + SCAN_SHIELD_HOLD);
+        let mut bt_shield = 102.0f32;
+        assert!(!disarm_non_bt_scan_shield_on_clean_windows(
+            true,
+            12,
+            &mut bt_until,
+            &mut bt_shield
+        ));
+        assert!(bt_until.is_some());
+        assert_eq!(bt_shield, 102.0);
+    }
+
+    #[test]
+    fn test_gaming_usb_hal_margin_tightens_only_for_gaming_small_hal() {
+        // Gaming + USB + hal <= 5 ms (2.0 sf): tightened to 2.0 sf so base_target = 4.0 sf (10 ms).
+        let gaming_margin = hal_burst_margin_for_mode(2.0, true, true);
+        assert_eq!(gaming_margin, 2.0);
+        let gaming_target = gaming_base_target_subframes(1, 0.0).max(2.0 + gaming_margin);
+        assert_eq!(gaming_target, 4.0);
+
+        // Balanced/Audiophile on USB stays untouched at 3.0 sf.
+        assert_eq!(hal_burst_margin_for_mode(2.0, true, false), 3.0);
+        // Gaming on Wi-Fi stays untouched at 4.0 sf.
+        assert_eq!(hal_burst_margin_for_mode(2.0, false, true), 4.0);
+        // Large HAL bursts (>= 15 ms / 6.0 sf) stay untouched at 7.0 sf even in Gaming USB.
+        assert_eq!(hal_burst_margin_for_mode(8.0, true, true), 7.0);
+    }
+
+    #[test]
+    fn test_expired_scan_shield_decays_smoothly_without_trim_and_clears_on_dtx() {
+        let now = Instant::now();
+        let mut until = None;
+        let mut shield = 0.0f32;
+
+        // Arm a 79 sf (197.5 ms) scan shield on a 2-sf non-BT Wi-Fi stream.
+        assert!(update_scan_shield(false, 2, 67, now, &mut until, &mut shield));
+        assert_eq!(shield, 79.0);
+        let mut adaptive = shield;
+
+        // Simulate active playback queued at ~79 sf when the 25 s hold expires.
+        let expired = now + SCAN_SHIELD_HOLD + Duration::from_millis(10);
+        let mut latest_rx_seq: u16 = 500;
+        let mut net_sf: f32 = 50.0;
+        let mut fifo_sf: f32 = 29.0; // combined = 79.0 sf
+
+        // Stepping through 500 ms feedback windows: ceiling decays at 0.20 sf/window
+        // while the resampler's +1100 ppm excess drain removes 0.22 sf/window.
+        // Backlog trim must NEVER fire mid-song.
+        let mut trim_count = 0usize;
+        for step in 0..260u64 {
+            let t = expired + Duration::from_millis(step * 500);
+            decay_expired_scan_shield(
+                false,
+                2,
+                t,
+                &mut until,
+                &mut shield,
+                SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+            );
+            let ceil = effective_wifi_ceiling(false, 2, t, &mut until, &mut shield);
+            adaptive = adaptive.min(ceil);
+            // Resampler drains buffered excess smoothly when combined > adaptive.
+            if net_sf + fifo_sf > adaptive {
+                let drain = 0.22f32.min((net_sf + fifo_sf) - adaptive);
+                if net_sf >= drain {
+                    net_sf -= drain;
+                } else {
+                    fifo_sf -= drain - net_sf;
+                    net_sf = 0.0;
+                }
+            }
+            latest_rx_seq = latest_rx_seq.wrapping_add(200);
+            let mut next_play_seq = latest_rx_seq
+                .wrapping_add(1)
+                .wrapping_sub(net_sf.round() as u16);
+            if trim_post_stall_backlog_with_hal(
+                latest_rx_seq,
+                &mut next_play_seq,
+                &mut net_sf,
+                fifo_sf,
+                adaptive,
+                2,
+                2.0,
+            ) {
+                trim_count += 1;
+            }
+        }
+        assert_eq!(trim_count, 0, "expired scan_shield decay must never trigger hard-skip trims");
+        assert_eq!(shield, 0.0, "scan_shield must finish decaying to 0.0");
+        assert_eq!(adaptive, 28.0, "adaptive ceiling must settle at 28 sf baseline");
+
+        // Re-arm shield and verify DTX/silence clears it immediately to baseline.
+        assert!(update_scan_shield(false, 2, 67, expired, &mut until, &mut shield));
+        assert_eq!(shield, 79.0);
+        // DTX silence reset path:
+        until = None;
+        shield = 0.0;
+        assert_eq!(effective_wifi_ceiling(false, 2, expired, &mut until, &mut shield), 28.0);
     }
 
     /// A length prefix split by a timeout (or EINTR) must resume at the byte
@@ -7672,6 +10023,73 @@ mod tests {
     }
 
     #[test]
+    fn test_client_diagnostics_summary_includes_scan_shield_fields() {
+        let mut client = ClientEngine::connect_with_pin(
+            ClientConfig {
+                server_addr: SocketAddr::from(([127, 0, 0, 1], 9)),
+                target_buffer_subframes: 4.0,
+                preamp_gain_db: 0.0,
+                dolby_effects: false,
+            },
+            Some("1234"),
+        )
+        .expect("connect client for scan shield diagnostics test");
+
+        let baseline = client.telemetry.diagnostics_summary(5.0);
+        assert!(baseline.contains("scan_shield_active=false"), "{baseline}");
+        assert!(baseline.contains("scan_shield_ms=0.0"), "{baseline}");
+
+        client
+            .telemetry
+            .scan_shield_active
+            .store(true, Ordering::Relaxed);
+        client
+            .telemetry
+            .scan_shield_us
+            .store(120_000, Ordering::Relaxed);
+        let active = client.telemetry.diagnostics_summary(5.0);
+        assert!(active.contains("scan_shield_active=true"), "{active}");
+        assert!(active.contains("scan_shield_ms=120.0"), "{active}");
+        client.stop();
+    }
+
+    #[test]
+    fn test_late_drop_tracker_lifts_for_missed_jitter_tail_and_ignores_duplicates_and_stale_bursts() {
+        let mut tracker = LateDropCushionTracker::new();
+        // Primary played cleanly: late duplicate arrival must NOT trigger a lift.
+        tracker.record_played_primary(100);
+        assert_eq!(tracker.consume_missed_late_arrival(100, 104), None);
+
+        // Concealed via FEC/RED/PLC: late arrival 4 sf behind playhead triggers bounded lift.
+        tracker.record_played_concealed(101);
+        assert_eq!(tracker.consume_missed_late_arrival(101, 105), Some(4));
+        // Second duplicate of same seq must NOT double-count.
+        assert_eq!(tracker.consume_missed_late_arrival(101, 105), None);
+
+        // Stale post-roam/blackout packet (> LATE_DROP_MAX_JITTER_SUBFRAMES behind) is ignored.
+        tracker.record_played_concealed(110);
+        assert_eq!(tracker.consume_missed_late_arrival(110, 145), None);
+
+        // i16::MIN boundary (delta == -32768) must not overflow/panic in debug builds.
+        tracker.record_played_concealed(0);
+        assert_eq!(tracker.consume_missed_late_arrival(0, 32_768), None);
+
+        // u16 sequence wraparound: seq 65535 arriving when playhead is at 2 is 3 subframes late.
+        tracker.record_played_concealed(65_535);
+        assert_eq!(tracker.consume_missed_late_arrival(65_535, 2), Some(3));
+        assert_eq!(tracker.consume_missed_late_arrival(65_535, 2), None);
+
+        // Bounded lift helper: 0 on USB or out-of-range, bounded [0.5, 1.0] on Wi-Fi.
+        assert_eq!(late_drop_cushion_lift_subframes(4, true), 0.0);
+        assert_eq!(late_drop_cushion_lift_subframes(0, false), 0.0);
+        assert_eq!(late_drop_cushion_lift_subframes(25, false), 0.0);
+        assert!((late_drop_cushion_lift_subframes(1, false) - 0.5).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(2, false) - 1.0).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(4, false) - 1.0).abs() < 1e-6);
+        assert!((late_drop_cushion_lift_subframes(16, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn test_playhead_codec_switch_fires_on_exact_transition_frame() {
         let mut last_played: Option<CodecMode> = None;
 
@@ -7855,12 +10273,7 @@ mod tests {
         let sequencer = ZeroJitterSequencer::new();
         let frame = [0.25f32; SUBFRAME_STEREO_SAMPLES];
         let mut opus_ring = vec![
-            OpusPacketSlot {
-                seq: None,
-                len: 0,
-                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
-                from_red: false,
-            };
+            OpusPacketSlot::default();
             RING_SLOTS
         ];
         let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
@@ -7919,6 +10332,328 @@ mod tests {
     }
 
     #[test]
+    fn test_blackout_relock_clears_opus_tail_and_preserves_warmed_decoder() {
+        use audioshare_protocol::opus_codec::{OpusFrameSize, OpusStreamEncoder};
+
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let mut encoder = OpusStreamEncoder::new(192).expect("opus encoder");
+
+        let mut frames_5ms = Vec::new();
+        for n in 0usize..12 {
+            let mut pcm = [0.0f32; OpusFrameSize::Ms5.stereo_samples()];
+            for i in 0..OpusFrameSize::Ms5.frames_per_channel() {
+                let t = ((n * OpusFrameSize::Ms5.frames_per_channel() + i) as f32)
+                    / (SAMPLE_RATE as f32);
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.35;
+                pcm[i * 2] = v;
+                pcm[i * 2 + 1] = v;
+            }
+            let mut buf = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+            let len = encoder
+                .encode_frame_f32(&pcm, OpusFrameSize::Ms5, 192, &mut buf)
+                .expect("encode 5ms frame");
+            frames_5ms.push((buf, len));
+        }
+
+        // Populate stale opus_tail from before blackout (seq 100..101).
+        let mut opus_tail = OpusDecodedTail::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        assert!(decode_opus_ring_slot(
+            opus_decoder.as_mut().unwrap(),
+            100,
+            &frames_5ms[0].0[..frames_5ms[0].1],
+            false,
+            &mut opus_tail,
+            &mut out,
+        ));
+        assert!(opus_tail.has_seq(101));
+        assert_eq!(opus_tail.last_native_end_seq, Some(101));
+
+        // Populate skipped warmup slots at seq 116 and 118 (5 ms frames covering 116..120).
+        for (slot_seq, frame_idx) in [(116u16, 8usize), (118u16, 9usize)] {
+            let idx = (slot_seq as usize) & (RING_SLOTS - 1);
+            let (buf, len) = &frames_5ms[frame_idx];
+            opus_ring[idx].seq = Some(slot_seq);
+            opus_ring[idx].len = *len as u16;
+            opus_ring[idx].data[..*len].copy_from_slice(&buf[..*len]);
+            slot_codec_mode[idx] = Some((slot_seq, CodecMode::OpusRld));
+        }
+
+        // Blackout relock jump from 101 -> 120 must clear opus_tail alongside skipped slots.
+        opus_tail.clear();
+        clear_skipped_playhead_slots(
+            101,
+            120,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+
+        assert!(!opus_tail.has_seq(101));
+        assert_eq!(opus_tail.last_native_end_seq, None);
+        assert!(opus_decoder.is_some());
+
+        // First post-jump 5 ms frame at seq 120 decodes cleanly without stale-tail rejection.
+        let mut post_jump = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_opus_ring_slot(
+            opus_decoder.as_mut().unwrap(),
+            120,
+            &frames_5ms[10].0[..frames_5ms[10].1],
+            false,
+            &mut opus_tail,
+            &mut post_jump,
+        ));
+        assert_eq!(opus_tail.last_native_end_seq, Some(121));
+        assert!(opus_tail.has_seq(121));
+    }
+
+    #[test]
+    fn test_loss_window_close_widens_to_u64_without_overflow() {
+        let mut w = LossWindow::default();
+        w.record_primary();
+        w.record_fec();
+        w.record_late_drop(u32::MAX);
+        let permille = w.close();
+        assert_eq!(permille, 500);
+        assert_eq!(w.last_late_drop_permille(), 999);
+    }
+
+    #[test]
+    fn test_skip_over_four_subframes_warms_opus_decoder_from_skipped_slots() {
+        use audioshare_protocol::opus_codec::OpusStreamEncoder;
+        use audioshare_protocol::SUBFRAME_FRAMES;
+
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![
+            OpusPacketSlot::default();
+            RING_SLOTS
+        ];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let mut encoder = OpusStreamEncoder::new(160).expect("opus encoder");
+
+        let mut encoded_frames = Vec::new();
+        for n in 0usize..12 {
+            let mut pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = ((n * SUBFRAME_FRAMES + i) as f32) / (SAMPLE_RATE as f32);
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.4;
+                pcm[i * 2] = v;
+                pcm[i * 2 + 1] = v;
+            }
+            let mut buf = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+            let len = encoder
+                .encode_subframe_f32(&pcm, 160, &mut buf)
+                .expect("encode opus subframe");
+            encoded_frames.push((buf, len));
+        }
+
+        for offset in 0u16..10 {
+            let s = 100u16.wrapping_add(offset);
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            let (buf, len) = &encoded_frames[offset as usize];
+            opus_ring[idx].seq = Some(s);
+            opus_ring[idx].len = *len as u16;
+            opus_ring[idx].data[..*len].copy_from_slice(&buf[..*len]);
+            slot_codec_mode[idx] = Some((s, CodecMode::OpusRld));
+        }
+
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        clear_skipped_playhead_slots(
+            100,
+            110,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+
+        for offset in 0u16..10 {
+            let s = 100u16.wrapping_add(offset);
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            assert_eq!(opus_ring[idx].seq, None);
+            assert_eq!(slot_codec_mode[idx], None);
+        }
+        assert!(
+            opus_decoder.is_some(),
+            "skip > 4 with valid skipped Opus frames must warm-recover opus_decoder"
+        );
+
+        let mut ref_dec = OpusStreamDecoder::new().expect("ref decoder");
+        let mut ref_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for (idx, (buf, len)) in encoded_frames.iter().enumerate().take(11) {
+            assert!(ref_dec.decode_subframe_at_seq(
+                100u16.wrapping_add(idx as u16),
+                &buf[..*len],
+                &mut ref_out
+            ));
+        }
+        let mut warm_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let (buf10, len10) = &encoded_frames[10];
+        assert!(opus_decoder
+            .as_mut()
+            .unwrap()
+            .decode_subframe_at_seq(110, &buf10[..*len10], &mut warm_out));
+
+        let mut cold_dec = OpusStreamDecoder::new().expect("cold decoder");
+        let mut cold_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(cold_dec.decode_subframe_at_seq(110, &buf10[..*len10], &mut cold_out));
+
+        let warm_err: f32 = warm_out
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        let cold_err: f32 = cold_out
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            warm_err < cold_err * 0.25,
+            "warmed decoder error ({warm_err:.5}) must be far below cold reset error ({cold_err:.5})"
+        );
+    }
+
+    #[test]
+    fn test_skip_over_four_subframes_warms_opus_across_u16_wraparound() {
+        use audioshare_protocol::opus_codec::OpusStreamEncoder;
+        use audioshare_protocol::SUBFRAME_FRAMES;
+
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![
+            OpusPacketSlot::default();
+            RING_SLOTS
+        ];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let mut encoder = OpusStreamEncoder::new(160).expect("opus encoder");
+
+        // Skip 12 subframes across u16 wraparound: 65_530..6 (wrapped).
+        let old_seq = 65_530u16;
+        let new_seq = old_seq.wrapping_add(12); // 6
+        let mut encoded_frames = Vec::new();
+        for n in 0usize..13 {
+            let mut pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = ((n * SUBFRAME_FRAMES + i) as f32) / (SAMPLE_RATE as f32);
+                let v = (t * 523.25 * std::f32::consts::TAU).sin() * 0.35;
+                pcm[i * 2] = v;
+                pcm[i * 2 + 1] = v;
+            }
+            let mut buf = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+            let len = encoder
+                .encode_subframe_f32(&pcm, 160, &mut buf)
+                .expect("encode opus subframe");
+            encoded_frames.push((buf, len));
+        }
+
+        for offset in 0u16..12 {
+            let s = old_seq.wrapping_add(offset);
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            let (buf, len) = &encoded_frames[offset as usize];
+            opus_ring[idx].seq = Some(s);
+            opus_ring[idx].len = *len as u16;
+            opus_ring[idx].data[..*len].copy_from_slice(&buf[..*len]);
+            slot_codec_mode[idx] = Some((s, CodecMode::OpusRld));
+        }
+
+        assert!(has_opus_warmup_slot(
+            new_seq.wrapping_sub(OPUS_SKIP_WARMUP_SUBFRAMES),
+            new_seq,
+            &opus_ring
+        ));
+
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        clear_skipped_playhead_slots(
+            old_seq,
+            new_seq,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+
+        assert!(
+            opus_decoder.is_some(),
+            "wraparound skip > 4 must warm-recover opus_decoder"
+        );
+        for offset in 0u16..12 {
+            let s = old_seq.wrapping_add(offset);
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            assert_eq!(opus_ring[idx].seq, None);
+            assert_eq!(slot_codec_mode[idx], None);
+        }
+
+        let mut warm_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let (buf12, len12) = &encoded_frames[12];
+        assert!(opus_decoder
+            .as_mut()
+            .unwrap()
+            .decode_subframe_at_seq(new_seq, &buf12[..*len12], &mut warm_out));
+        let peak = warm_out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.15, "warmed wraparound decode peak {peak:.4} too low");
+    }
+
+    #[test]
+    fn test_skip_over_four_subframes_empty_gap_skips_decoder_alloc_and_resets() {
+        let sequencer = ZeroJitterSequencer::new();
+        let frame = [0.2f32; SUBFRAME_STEREO_SAMPLES];
+        let mut opus_ring = vec![
+            OpusPacketSlot::default();
+            RING_SLOTS
+        ];
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+
+        // Case 1: Empty blackout gap (no Opus slots in warmup window) -> pre-scan false, resets to None.
+        let warm_start = 250u16.wrapping_sub(OPUS_SKIP_WARMUP_SUBFRAMES);
+        assert!(!has_opus_warmup_slot(warm_start, 250, &opus_ring));
+        let mut opus_decoder = Some(OpusStreamDecoder::new().expect("opus decoder"));
+        clear_skipped_playhead_slots(
+            200,
+            250,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder,
+        );
+        assert!(
+            opus_decoder.is_none(),
+            "empty gap must reset opus_decoder to None without warming"
+        );
+
+        // Case 2: Lossless-only skipped slots (sequencer populated, opus_ring empty) -> pre-scan false.
+        for s in 300u16..310u16 {
+            assert!(sequencer.push_primary(s, &frame));
+            let idx = (s as usize) & (RING_SLOTS - 1);
+            slot_codec_mode[idx] = Some((s, CodecMode::StudioLosslessLpc));
+        }
+        assert!(!has_opus_warmup_slot(
+            310u16.wrapping_sub(OPUS_SKIP_WARMUP_SUBFRAMES),
+            310,
+            &opus_ring
+        ));
+        let mut opus_decoder_lossless = None;
+        clear_skipped_playhead_slots(
+            300,
+            310,
+            &sequencer,
+            &mut opus_ring,
+            &mut slot_codec_mode,
+            &mut opus_decoder_lossless,
+        );
+        assert!(opus_decoder_lossless.is_none());
+        for s in 300u16..310u16 {
+            assert!(sequencer.is_slot_missing(s));
+            assert_eq!(slot_codec_mode[(s as usize) & (RING_SLOTS - 1)], None);
+        }
+    }
+
+    #[test]
     fn test_contiguous_ap_clump_continuation_guard() {
         // Empty batch (fresh jump / first packet) must NOT be treated as a clump.
         assert!(!is_contiguous_clump_continuation(0, 180, 184, 184));
@@ -7961,7 +10696,7 @@ mod tests {
             OpusPacketSlot {
                 seq: Some(12),
                 len: 4,
-                data: [0u8; MAX_OPUS_SUBFRAME_BYTES],
+                data: [0u8; MAX_OPUS_NATIVE_FRAME_BYTES],
                 from_red: false,
             };
             RING_SLOTS
@@ -8165,7 +10900,7 @@ mod tests {
     #[test]
     fn test_usb_margins_ceiling_decay_and_bt_trim_guard() {
         assert_eq!(hal_burst_margin_for_link(2.0, true), 3.0);
-        assert_eq!(hal_burst_margin_for_link(2.0, false), 5.0);
+        assert_eq!(hal_burst_margin_for_link(2.0, false), 4.0);
         assert_eq!(hal_burst_margin_for_link(8.0, true), 7.0);
 
         let now = Instant::now();
@@ -8413,6 +11148,1193 @@ mod tests {
         assert!(!should_jump_live_edge_blackout(15, -4, 37, 36, 180, false));
         assert!(!should_jump_live_edge_blackout(16, -4, 181, 36, 180, false));
     }
+
+    #[test]
+    fn test_medium_blackout_relock_and_bt_coex_floor() {
+        let roam_silence = Duration::from_millis(420);
+        // True isolated roam blackout (>= 80 empty ticks AND >= 400 ms total RX silence)
+        // arms and re-locks even after roam-induced scan_shield inflated.
+        assert!(should_arm_medium_blackout_relock(
+            80,
+            roam_silence,
+            false,
+            false
+        ));
+        assert!(should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        // Also fires during the 250 ms post-blackout window after a stale AP flush burst.
+        assert!(should_relock_medium_blackout(
+            0,
+            Duration::from_millis(10),
+            true,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        // Suppressed below 80 ticks without active window, or when backlog is small / above resync_ahead.
+        assert!(!should_relock_medium_blackout(
+            79,
+            roam_silence,
+            false,
+            false,
+            false,
+            128,
+            12,
+            180
+        ));
+        assert!(!should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            20,
+            12,
+            180
+        ));
+        assert!(!should_relock_medium_blackout(
+            80,
+            roam_silence,
+            false,
+            false,
+            false,
+            181,
+            12,
+            180
+        ));
+
+        // BT coex floor lifts to 12.0 sf (30 ms) only when BT is active; non-BT unchanged.
+        assert_eq!(bt_coex_floor_for_link(6.0, true), 12.0);
+        assert_eq!(bt_coex_floor_for_link(6.0, false), 6.0);
+    }
+
+    #[test]
+    fn test_opus_post_plc_rail_blowup_detector() {
+        let mut clean = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for pair in clean.as_chunks_mut::<2>().0 {
+            pair[0] = 0.985;
+            pair[1] = -0.985;
+        }
+        assert!(!opus_post_plc_rail_blowup(&clean));
+
+        // Brief 3-sample peak stays below the 4-sample hard-rail threshold.
+        for i in 0..3 {
+            clean[i * 2 + 1] = 1.0;
+        }
+        assert!(!opus_post_plc_rail_blowup(&clean));
+
+        // Sustained >= 4 full-scale rail samples on either channel triggers blowup detection.
+        clean[3 * 2 + 1] = -1.0;
+        assert!(opus_post_plc_rail_blowup(&clean));
+    }
+
+    #[test]
+    fn test_medium_blackout_relock_blocks_mid_storm_extreme_loss_allows_isolated_roam() {
+        // Mid-storm 28% Wi-Fi loss or periodic OS Wi-Fi scan (<= 390 ms stall):
+        // RX silence < 400 ms -> must NOT arm or relock.
+        let trickle_silence = Duration::from_millis(390);
+        assert!(!should_arm_medium_blackout_relock(
+            96,
+            trickle_silence,
+            false,
+            false
+        ));
+        assert!(!should_relock_medium_blackout(
+            96,
+            trickle_silence,
+            false,
+            false,
+            false,
+            120,
+            12,
+            180
+        ));
+
+        // Mid-storm with pre-existing scan_shield already active before the stall:
+        // even a >= 420 ms silence gap must NOT collapse scan_shield or relock.
+        let deep_silence = Duration::from_millis(420);
+        assert!(!should_arm_medium_blackout_relock(
+            120,
+            deep_silence,
+            true,
+            false
+        ));
+        assert!(!should_relock_medium_blackout(
+            120,
+            deep_silence,
+            true,
+            true,
+            false,
+            128,
+            12,
+            180
+        ));
+
+        // Post-relock cooldown blocks repeated mid-storm relocks.
+        assert!(!should_arm_medium_blackout_relock(
+            120,
+            deep_silence,
+            false,
+            true
+        ));
+        assert!(!should_relock_medium_blackout(
+            120,
+            deep_silence,
+            true,
+            false,
+            true,
+            128,
+            12,
+            180
+        ));
+
+        // Genuine isolated >= 400 ms AP roam blackout (zero RX packets, no pre-blackout
+        // scan_shield, outside cooldown) arms and relocks cleanly.
+        for roam_ms in [400u64, 420u64] {
+            let silence = Duration::from_millis(roam_ms);
+            assert!(should_arm_medium_blackout_relock(100, silence, false, false));
+            assert!(should_relock_medium_blackout(
+                100,
+                silence,
+                false,
+                false,
+                false,
+                128,
+                12,
+                180
+            ));
+        }
+    }
+    #[test]
+    fn test_owd_tracker_wrap_safe_u32_rollover_and_jitter_p95() {
+        let mut tracker = OwdTracker::new();
+        // Start right before u32::MAX on both rx and tx clocks.
+        let mut rx = u32::MAX - 25_000;
+        let mut tx = u32::MAX - 10_000;
+        assert_eq!(tracker.observe(rx, tx, true), None);
+
+        // 20 packets spaced by exact 5000 us across both u32 rollovers -> 0 jitter, 0 gradient.
+        for _ in 0..20 {
+            rx = rx.wrapping_add(5_000);
+            tx = tx.wrapping_add(5_000);
+            let delta = tracker.observe(rx, tx, true).expect("delta after first");
+            assert_eq!(delta, 0, "wraparound must never produce a spike");
+        }
+        tracker.close_window();
+        assert_eq!(tracker.last_jitter_p95_us(), 0);
+        assert_eq!(tracker.last_owd_gradient_ms_x10(), 0);
+        assert_eq!(tracker.last_tx_timestamp_us(), tx);
+
+        // Next window: queuing delay builds by +3000 us (+3.0 ms -> +30 ms*10).
+        rx = rx.wrapping_add(5_000 + 3_000);
+        tx = tx.wrapping_add(5_000);
+        assert_eq!(tracker.observe(rx, tx, true), Some(3_000));
+        for _ in 0..19 {
+            rx = rx.wrapping_add(5_000);
+            tx = tx.wrapping_add(5_000);
+            assert_eq!(tracker.observe(rx, tx, true), Some(0));
+        }
+        tracker.close_window();
+        assert_eq!(tracker.last_owd_gradient_ms_x10(), 30);
+
+        for _ in 0..4 {
+            rx = rx.wrapping_add(5_000 + 1_500);
+            tx = tx.wrapping_add(5_000);
+            assert_eq!(tracker.observe(rx, tx, true), Some(1_500));
+        }
+        tracker.close_window();
+        assert!(tracker.last_jitter_p95_us() >= 1_500);
+    }
+
+    #[test]
+    fn test_loss_window_v3_and_feedback_packet_fields() {
+        let mut win = LossWindow::default();
+        for _ in 0..80 {
+            win.record_primary();
+        }
+        for _ in 0..15 {
+            win.record_fec();
+        }
+        for _ in 0..5 {
+            win.record_plc();
+        }
+        win.record_late_drop(10);
+        let fec_pm = win.close();
+        assert_eq!(fec_pm, 200); // (15 + 5) / 100
+        assert_eq!(win.last_true_loss_permille(), 50); // 5 / 100
+        assert_eq!(win.last_late_drop_permille(), 90); // 10 / 110 = 90.9 -> 90
+
+        let fb = ClientFeedbackPacket {
+            fec_rate_permille: fec_pm,
+            bluetooth_delay_ms: 40,
+            hardware_delay_ms: 12,
+            client_volume: 85,
+            requested_mode: 1,
+            feedback_seq: 7,
+            true_loss_permille: win.last_true_loss_permille(),
+            late_drop_permille: win.last_late_drop_permille(),
+            jitter_p95_us: 1_850,
+            owd_gradient_ms_x10: -15,
+            echo_tx_timestamp_us: 0xDEAD_BEEF,
+            auth_tag: [0u8; 16],
+        };
+        let mut wire = [0u8; CONTROL_FEEDBACK_LEN];
+        fb.encode_signed(None, &mut wire);
+        assert_eq!(&wire[..8], CONTROL_FEEDBACK_MAGIC);
+        let decoded = ClientFeedbackPacket::decode_verified(&wire, None).expect("v3 decode");
+        assert_eq!(decoded.true_loss_permille, 50);
+        assert_eq!(decoded.late_drop_permille, 90);
+        assert_eq!(decoded.jitter_p95_us, 1_850);
+        assert_eq!(decoded.owd_gradient_ms_x10, -15);
+        assert_eq!(decoded.echo_tx_timestamp_us, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn test_legacy_v2_packet_sets_protocol_mismatch_telemetry() {
+        // Construct a valid 16-byte legacy 0xA4 packet with CRC-16 over bytes 0..14.
+        let mut v2 = [0u8; 16];
+        v2[0] = 0xA4;
+        v2[1] = 0x08;
+        let mut crc: u16 = 0xFFFF;
+        for &b in &v2[..14] {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x1021;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        v2[14..16].copy_from_slice(&crc.to_be_bytes());
+        assert!(is_legacy_v2_packet(&v2));
+        assert!(ParsedPacket::parse_and_decrypt(&mut v2.clone(), None).is_err());
+
+        let telemetry = ClientTelemetry::default();
+        assert!(!telemetry.protocol_mismatch.load(Ordering::Relaxed));
+        if is_legacy_v2_packet(&v2) {
+            telemetry.legacy_v2_packets.fetch_add(1, Ordering::Relaxed);
+            telemetry.protocol_mismatch.store(true, Ordering::Relaxed);
+        }
+        assert_eq!(telemetry.legacy_v2_packets.load(Ordering::Relaxed), 1);
+        assert!(telemetry.protocol_mismatch.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_native_5ms_and_10ms_opus_and_u16_red_decode() {
+        use audioshare_protocol::opus_codec::{
+            pack_opus_red_blob, unpack_opus_red_blob, OpusStreamEncoder, MAX_OPUS_RED_BYTES,
+        };
+
+        let mut enc = OpusStreamEncoder::new(320).expect("opus encoder");
+        let mut dec = OpusStreamDecoder::new().expect("opus decoder");
+        let mut tail = OpusDecodedTail::new();
+
+        for (frame_size, expected_sf) in [
+            (OpusFrameSize::Ms5, 2usize),
+            (OpusFrameSize::Ms10, 4usize),
+        ] {
+            let samples = frame_size.stereo_samples();
+            let mut pcm = vec![0.0f32; samples];
+            for f in 0..frame_size.frames_per_channel() {
+                let s = ((f as f32) * 0.08).sin() * 0.4;
+                pcm[f * 2] = s;
+                pcm[f * 2 + 1] = -s;
+            }
+            let mut encoded = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+            let enc_len = enc
+                .encode_frame_f32(&pcm, frame_size, 320, &mut encoded)
+                .expect("native opus encode");
+            assert!(enc_len > 2 && enc_len <= MAX_OPUS_NATIVE_FRAME_BYTES);
+
+            // Pack into u16 TAG_OPUS_RED blob and verify unpack preserves full payload.
+            let mut red_blob = [0u8; MAX_OPUS_RED_BYTES];
+            let red_len = pack_opus_red_blob(200, &[&encoded[..enc_len]], &mut red_blob)
+                .expect("pack native opus red");
+            let mut unpacked_len = 0usize;
+            let mut unpacked_payload = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
+            assert!(unpack_opus_red_blob(&red_blob[..red_len], |seq, payload| {
+                assert_eq!(seq, 200);
+                unpacked_len = payload.len();
+                unpacked_payload[..payload.len()].copy_from_slice(payload);
+            }));
+            assert_eq!(unpacked_len, enc_len);
+
+            // Decode via decode_opus_ring_slot and verify all subframes pop cleanly.
+            let _ = dec.reset();
+            tail.clear();
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(decode_opus_ring_slot(
+                &mut dec,
+                200,
+                &unpacked_payload[..unpacked_len],
+                true,
+                &mut tail,
+                &mut out,
+            ));
+            for k in 1..expected_sf {
+                let sk = 200u16.wrapping_add(k as u16);
+                assert!(tail.has_seq(sk));
+                assert_eq!(tail.pop_seq(sk, &mut out), Some(true));
+            }
+            assert!(!tail.has_seq(200u16.wrapping_add(expected_sf as u16)));
+        }
+    }
+
+    #[test]
+    fn test_hybrid_lpc_red_fec_healing_and_raised_cosine_boundary_blend() {
+        use audioshare_protocol::lpc_lossless::{encode_lpc_red_subframe, MAX_LOSSLESS_SUBFRAME_BYTES};
+
+        let mut seq_buf = ZeroJitterSequencer::new();
+        let make_pcm = |sf_idx: usize| -> ([i16; SUBFRAME_STEREO_SAMPLES], [f32; SUBFRAME_STEREO_SAMPLES]) {
+            let mut pi = [0i16; SUBFRAME_STEREO_SAMPLES];
+            let mut pf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = ((sf_idx * SUBFRAME_FRAMES + i) as f32) / (SAMPLE_RATE as f32);
+                let l = (t * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+                let r = (t * 660.0 * std::f32::consts::TAU).sin() * 0.5;
+                pi[i * 2] = (l * 32_767.0) as i16;
+                pi[i * 2 + 1] = (r * 32_767.0) as i16;
+                pf[i * 2] = (pi[i * 2] as f32) / 32_768.0;
+                pf[i * 2 + 1] = (pi[i * 2 + 1] as f32) / 32_768.0;
+            }
+            (pi, pf)
+        };
+
+        let (_p0_i, p0_f) = make_pcm(0);
+        let (p1_i, _p1_f) = make_pcm(1);
+        let (p2_i, _p2_f) = make_pcm(2);
+        let (_p3_i, p3_f) = make_pcm(3);
+
+        // Primary slots 10 and 13 arrive; slots 11 (9-bit LPC-RED) and 12 (exact LPC-RED) are lost.
+        seq_buf.push_primary(10, &p0_f);
+        seq_buf.push_primary(13, &p3_f);
+
+        let mut red_exact = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES + 2];
+        let exact_len = encode_lpc_red_subframe(&p2_i, None, MAX_LOSSLESS_SUBFRAME_BYTES + 2, &mut red_exact)
+            .expect("exact lpc red");
+        assert_eq!(red_exact[0], TAG_LPC_RED);
+        assert_eq!(red_exact[1], 0);
+
+        let mut red_9bit = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES + 2];
+        let q9_len = encode_lpc_red_subframe(&p1_i, None, 220, &mut red_9bit)
+            .expect("9-bit lpc red");
+        assert_eq!(red_9bit[0], TAG_LPC_RED);
+
+        let mut slot_modes: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        // Packet base_seq = 13 carries fec_n1 = slot 12 (exact) and fec_n2 = slot 11 (9-bit).
+        heal_packet_fec_with_modes(
+            13,
+            10,
+            &red_exact[..exact_len],
+            &red_9bit[..q9_len],
+            &seq_buf,
+            Some(&mut slot_modes),
+        );
+        assert_eq!(slot_modes[12 & (RING_SLOTS - 1)], Some((12, CodecMode::StudioLosslessLpc)));
+        assert_eq!(slot_modes[11 & (RING_SLOTS - 1)], Some((11, CodecMode::StudioLosslessLpc)));
+
+        // Pop 10 (primary) -> 11 (LPC-RED) -> 12 (LPC-RED) -> 13 (primary) and verify click-free boundaries.
+        let mut prev_tail = [0.0f32; 2];
+        for (idx, expected_seq) in (10u16..=13).enumerate() {
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let st = seq_buf.pop_next(expected_seq, &mut out);
+            if expected_seq == 11 || expected_seq == 12 {
+                assert_eq!(st, STATUS_HEALED_BY_FEC);
+            } else {
+                assert_eq!(st, STATUS_PRIMARY_LOSSLESS);
+            }
+            if idx > 0 {
+                let jump_l = (out[0] - prev_tail[0]).abs();
+                let jump_r = (out[1] - prev_tail[1]).abs();
+                assert!(
+                    jump_l < 0.06 && jump_r < 0.06,
+                    "boundary click at seq {expected_seq}: jump=({jump_l:.4}, {jump_r:.4})"
+                );
+            }
+            prev_tail = [
+                out[SUBFRAME_STEREO_SAMPLES - 2],
+                out[SUBFRAME_STEREO_SAMPLES - 1],
+            ];
+        }
+    }
+
+    #[test]
+    fn test_studio_dsp_primitives_vu_lr_snapshot_wav_and_ping_chime() {
+        use audioshare_protocol::sync_and_eq::{ChannelRole, PingChimeGenerator};
+
+        // 1. Stereo L/R VU peak packing
+        let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            frame[i * 2] = 0.25;
+            frame[i * 2 + 1] = -0.75;
+        }
+        let packed = vu_peak_lr_packed(&frame);
+        assert_eq!(unpack_vu_lr(packed), (25, 75));
+
+        // 2. AudioSnapshotRing WAV export
+        let mut ring = AudioSnapshotRing::new();
+        ring.push_subframe(&frame);
+        let mut wav = Vec::new();
+        ring.export_wav(&mut wav);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + SUBFRAME_STEREO_SAMPLES * 2);
+
+        // 3. PingChimeGenerator honoring ChannelRole::LeftMono across Hann peak
+        let mut chime = PingChimeGenerator::new();
+        chime.trigger(ChannelRole::LeftMono);
+        let mut max_l = 0u8;
+        let mut max_r = 0u8;
+        for _ in 0..72 {
+            let mut silent = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            chime.mix_into_subframe(&mut silent);
+            let (lp, rp) = unpack_vu_lr(vu_peak_lr_packed(&silent));
+            max_l = max_l.max(lp);
+            max_r = max_r.max(rp);
+        }
+        assert!((45..=50).contains(&max_l), "left chime peak={max_l}");
+        assert_eq!(max_r, 0, "LeftMono chime must leave right channel silent");
+    }
+
+    #[test]
+    fn test_clock_loop_pause_tracker_releases_steady_post_recovery_excess() {
+        let mut tracker = ClockLoopPauseTracker::default();
+        // Genuine transient AP clump pauses for < 120 ticks (300 ms).
+        for _ in 0..119 {
+            assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+        }
+        // Sustained steady excess in (pkt+2, 2*pkt+5] releases so resampler drains it.
+        assert!(!tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+        assert!(!tracker.should_pause(8.0, 8.0, 9.5, 4, false));
+        // Radio stall immediately re-pauses and resets counter.
+        assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, true));
+        assert!(tracker.should_pause(8.0, 8.0, 10.0, 4, false));
+    }
+
+    #[test]
+    fn test_clock_setpoint_anchor_does_not_ratchet_up_onto_steady_excess_above_floor() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let mut resampler = ClockDriftResampler::new();
+        let make = |obs: f32, raw_sp: f32, wm: f32| ClockAnchorSample {
+            obs,
+            raw_setpoint: raw_sp,
+            base_setpoint: 9.0,
+            wm_sf: wm,
+            hal_burst_sf: 2.0,
+            pkt_subframes: 4,
+        };
+        for _ in 0..224 {
+            let _ = anchor.update(make(9.5, 9.5, 10.0), &mut resampler);
+        }
+        let base = anchor.update(make(9.5, 9.5, 10.0), &mut resampler).unwrap();
+        assert!((base - 9.5).abs() < 1e-4);
+        // Steady excess obs=19.0 while raw_setpoint stays at floor=9.5 must NOT lift anchor.
+        for _ in 0..400 {
+            let sp = anchor.update(make(19.0, 9.5, 10.0), &mut resampler).unwrap();
+            assert!((sp - 9.5).abs() < 1e-4, "anchor ratcheted up to {sp}");
+        }
+    }
+
+    #[test]
+    fn test_clock_setpoint_anchor_tracks_expanded_cushion_without_deadzone_windup() {
+        let mut anchor = ClockSetpointAnchor::default();
+        let mut resampler = ClockDriftResampler::new();
+        let make = |obs: f32, raw_sp: f32, wm: f32| ClockAnchorSample {
+            obs,
+            raw_setpoint: raw_sp,
+            base_setpoint: 7.0,
+            wm_sf: wm,
+            hal_burst_sf: 2.0,
+            pkt_subframes: 2,
+        };
+        for _ in 0..224 {
+            let _ = anchor.update(make(15.5, 15.5, 16.0), &mut resampler);
+        }
+        let base = anchor.update(make(15.5, 15.5, 16.0), &mut resampler).unwrap();
+        assert!((base - 15.5).abs() < 1e-4);
+        // Cushion expands to 18.5 and queue depth settles at 17.8 (+2.3 above anchor,
+        // within 2.5 sf of raw_setpoint; previously trapped in the <2.5 dead-zone
+        // causing +285..+552 ppm windup).
+        for _ in 0..199 {
+            let a = anchor.update(make(17.8, 18.5, 19.0), &mut resampler).unwrap();
+            assert!((a - 15.5).abs() < 1e-4);
+        }
+        let lifted = anchor.update(make(17.8, 18.5, 19.0), &mut resampler).unwrap();
+        assert!((lifted - 17.8).abs() < 1e-3, "expected anchor to lift to 17.8, got {lifted}");
+    }
+
+    #[test]
+    fn test_wifi_jitter_p95_floor_leaves_clean_wifi_unchanged_and_shields_clumpy_ap() {
+        // Clean Wi-Fi (< 8 ms p95) stays at base_floor.
+        assert_eq!(wifi_jitter_p95_floor(7.0, 0, 2), 7.0);
+        assert_eq!(wifi_jitter_p95_floor(7.0, 5_000, 2), 7.0);
+        // Clumpy AP (17.16 ms p95 = 6.86 sf) lifts floor to ~13.8 sf (~34.5 ms).
+        let clumpy = wifi_jitter_p95_floor(7.0, 17_159, 2);
+        assert!(
+            (13.0..=15.0).contains(&clumpy),
+            "expected ~13.8 sf for 17.16 ms p95, got {clumpy}"
+        );
+        // Extreme jitter is capped at 20.0 sf (50 ms).
+        assert_eq!(wifi_jitter_p95_floor(7.0, 50_000, 2), 20.0);
+    }
+
+    #[test]
+    fn test_decay_adaptive_cushion_synced_avoids_cliff_and_consolidates_clean_recovery() {
+        // Low-FEC or scan-shield-active window caps step to avoid mid-song trim cliffs.
+        let (next_low_fec, consolidate) =
+            decay_adaptive_cushion_synced(60.0, 9.0, 5, false, 60.0, 0);
+        assert!(!consolidate);
+        assert!(
+            (60.0 - next_low_fec) <= 0.41,
+            "low-FEC decay step too steep: {}",
+            60.0 - next_low_fec
+        );
+        // Sustained 100% clean Wi-Fi past stability hold consolidates large excess in one step.
+        let (collapsed, consolidate) =
+            decay_adaptive_cushion_synced(60.0, 9.0, 0, false, 60.0, 2);
+        assert!(consolidate);
+        assert_eq!(collapsed, 9.0);
+        // Small excess (<= 6 sf) drains smoothly without consolidation trim.
+        let (small_next, small_consolidate) =
+            decay_adaptive_cushion_synced(13.0, 9.0, 0, false, 0.0, 3);
+        assert!(!small_consolidate);
+        assert!((13.0 - small_next) <= 0.51);
+    }
+
+    #[test]
+    fn test_aaudio_silent_hal_downgrade_gets_double_buffered() {
+        // Requesting LOW_LATENCY (normal_mixer_request = false) when HAL silently
+        // downgrades to AAUDIO_PERFORMANCE_MODE_NONE (10) must double-buffer (2x burst).
+        let eff_downgraded = aaudio_is_effective_normal_mixer(false, AAUDIO_PERFORMANCE_MODE_NONE_ID);
+        assert!(eff_downgraded);
+        let dbl = aaudio_should_double_buffer(eff_downgraded, false, Some(false), false);
+        assert!(dbl);
+        assert_eq!(aaudio_buffer_frames_for_profile(960, 3840, dbl), Some(1920));
+
+        // Granted LOW_LATENCY (12) on non-BT large burst stays single-buffered (1x burst).
+        let eff_ll = aaudio_is_effective_normal_mixer(false, 12);
+        assert!(!eff_ll);
+        let no_dbl = aaudio_should_double_buffer(eff_ll, false, Some(true), true);
+        assert!(!no_dbl);
+        assert_eq!(aaudio_buffer_frames_for_profile(960, 3840, no_dbl), Some(960));
+    }
+
+    #[test]
+    fn test_stream_preset_and_force_rebind_telemetry_helpers() {
+        let opts = ClientStartupOptions::default();
+        assert_eq!(opts.latency_preset, StreamPreset::Balanced);
+        assert_eq!(opts.initial_quality_cmd, 0);
+        assert_eq!(opts.initial_bitrate_cmd, 0);
+
+        let tel = ClientTelemetry::default();
+        tel.set_stream_preset(StreamPreset::Gaming);
+        assert_eq!(
+            StreamPreset::from_u8(tel.latency_preset.load(Ordering::Relaxed)),
+            StreamPreset::Gaming
+        );
+        assert!(tel.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            tel.pending_gaming_lock_command.load(Ordering::Relaxed),
+            StreamPreset::Gaming.to_requested_mode()
+        );
+
+        tel.set_stream_preset(StreamPreset::Audiophile);
+        assert!(!tel.gaming_mode_hard_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            tel.pending_gaming_lock_command.load(Ordering::Relaxed),
+            StreamPreset::Audiophile.to_requested_mode()
+        );
+
+        assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 0);
+        tel.request_socket_rebind();
+        tel.request_socket_rebind();
+        assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_rx_feedback_command_state_preserves_manual_override_and_rebound_live_prefs() {
+        let startup = ClientStartupOptions {
+            latency_preset: StreamPreset::Gaming,
+            initial_quality_cmd: 3, // LowLatencyCompressed (matches Gaming)
+            initial_bitrate_cmd: 31, // 160 kbps
+            ..ClientStartupOptions::default()
+        };
+        let mut state = RxFeedbackCommandState::new(&startup);
+        let tel = ClientTelemetry::default();
+
+        // Initial preset heartbeat sends Gaming (43); draining initial_quality_cmd (3)
+        // must not trip manual_quality_override.
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            Some(StreamPreset::Gaming.to_requested_mode())
+        );
+        state.on_command_taken(3);
+        assert!(!state.manual_quality_override);
+        state.on_command_taken(31);
+
+        // Runtime manual switch to StudioLossless (2) and 320 kbps (33):
+        state.on_command_taken(2);
+        state.on_command_taken(33);
+        assert!(state.manual_quality_override);
+
+        // 2 s heartbeat must refresh gaming lock (41), NOT overwrite manual quality with 43.
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(3)),
+            Some(41)
+        );
+
+        // Socket rebind replays the live quality (2) and bitrate (33), not startup (3, 31).
+        state.on_socket_rebound(&tel, StreamPreset::Gaming);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 2);
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            Some(41)
+        );
+
+        // Explicitly applying a new preset clears the manual override.
+        // Subsequent 2 s periodic heartbeats only refresh gaming-lock (40/41) so
+        // they never overwrite a PC host-side Stream Feel change.
+        state.on_command_taken(StreamPreset::Audiophile.to_requested_mode());
+        assert!(!state.manual_quality_override);
+        assert_eq!(state.active_quality_cmd, 0);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(3)),
+            Some(40)
+        );
+        // Host-synced state suppresses echo back to the host.
+        state.sync_from_host(StreamPreset::Gaming, true);
+        assert_eq!(
+            state.poll_heartbeat_command(true, StreamPreset::Gaming, Duration::from_secs(0)),
+            None
+        );
+
+        // Host-synced Audiophile (including 24-bit Lossless) must NOT emit a
+        // synthetic `44` on socket rebind that would downgrade the host to 16-bit.
+        state.sync_from_host(StreamPreset::Audiophile, false);
+        state.on_socket_rebound(&tel, StreamPreset::Audiophile);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(0)),
+            None
+        );
+
+        // Fresh default join (Balanced, gaming_lock=false) must NOT emit `40`
+        // on initial connect so it never clobbers a host in Gaming preset.
+        let mut fresh = RxFeedbackCommandState::new(&ClientStartupOptions::default());
+        assert_eq!(
+            fresh.poll_heartbeat_command(false, StreamPreset::Balanced, Duration::from_secs(0)),
+            None
+        );
+
+        // Client-selected Audiophile (not host-synced) still refreshes on rebind.
+        state.on_command_taken(StreamPreset::Audiophile.to_requested_mode());
+        // Rebind on non-Balanced preset without override keeps bitrate (33) and lets preset refresh.
+        tel.pending_media_command.store(0, Ordering::Relaxed);
+        tel.pending_bitrate_command.store(0, Ordering::Relaxed);
+        state.on_socket_rebound(&tel, StreamPreset::Audiophile);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            state.poll_heartbeat_command(false, StreamPreset::Audiophile, Duration::from_secs(0)),
+            Some(StreamPreset::Audiophile.to_requested_mode())
+        );
+    }
+
+    #[test]
+    fn test_should_pause_clock_loop_pauses_on_ap_clump_but_allows_reordered_packet_and_drift() {
+        // Normal steady-state updates without pausing.
+        assert!(!should_pause_clock_loop(8.0, 8.0, 2.0, 4, false));
+        assert!(!should_pause_clock_loop(8.0, 8.0, 6.0, 4, false));
+        // Reordered/delayed single packet: fifo drained while net grew, total <= wm + pkt + 2.0 -> do NOT pause.
+        assert!(!should_pause_clock_loop(10.6, 28.0, 12.0, 2, false));
+        // Post-stall AP clump: fifo near wm AND net > pkt + 2.0 -> MUST pause & reset window.
+        assert!(should_pause_clock_loop(8.0, 8.0, 6.5, 4, false));
+        assert!(should_pause_clock_loop(28.0, 28.0, 10.0, 2, false));
+        // Existing pause conditions remain active.
+        assert!(should_pause_clock_loop(10.5, 8.0, 1.0, 4, false));
+        assert!(should_pause_clock_loop(8.0, 8.0, 1.0, 4, true));
+    }
+
+    #[test]
+    fn test_spike_cushion_with_hal_adds_headroom_only_above_18ms() {
+        assert_eq!(spike_cushion_subframes_with_hal(8.0, 10_000.0, 8.0, 48.0), 8.0);
+        assert_eq!(spike_cushion_subframes_with_hal(8.0, 17_999.0, 8.0, 48.0), 8.0);
+        let bt_30ms = spike_cushion_subframes_with_hal(12.0, 30_000.0, 8.0, 48.0);
+        assert!((bt_30ms - 21.0).abs() < 1e-4, "expected 21.0 sf, got {bt_30ms}");
+        assert_eq!(spike_cushion_subframes_with_hal(12.0, 100_000.0, 8.0, 40.0), 40.0);
+    }
+
+    #[test]
+    fn test_spike_hold_duration_extends_on_repeat_spikes_and_keeps_isolated_short() {
+        let t0 = Instant::now();
+        let mut last_spike: Option<Instant> = None;
+        assert_eq!(
+            spike_hold_duration(false, t0, &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        let t1 = t0 + Duration::from_millis(2_500);
+        assert_eq!(
+            spike_hold_duration(false, t1, &mut last_spike),
+            Duration::from_millis(6_000)
+        );
+        let t2 = t1 + Duration::from_secs(11);
+        assert_eq!(
+            spike_hold_duration(false, t2, &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            spike_hold_duration(true, t2 + Duration::from_secs(1), &mut last_spike),
+            Duration::from_millis(3_000)
+        );
+        let t3 = t2 + Duration::from_secs(12);
+        assert_eq!(
+            spike_hold_duration(true, t3, &mut last_spike),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    #[test]
+    fn test_scan_shield_reported_active_during_decay_tail() {
+        let now = Instant::now();
+        let expired = now.checked_sub(Duration::from_secs(1));
+        let active_until = Some(now + Duration::from_secs(5));
+        assert!(is_scan_shield_reported_active(active_until, 0.0, now));
+        assert!(is_scan_shield_reported_active(expired, 4.0, now));
+        assert!(is_scan_shield_reported_active(None, 2.5, now));
+        assert!(!is_scan_shield_reported_active(expired, 0.0, now));
+        assert!(!is_scan_shield_reported_active(None, 0.0, now));
+    }
+
+    #[test]
+    fn test_live_packet_trace_tracker_advances_send_ms_across_dtx_heartbeats() {
+        let mut ring = PacketTraceRing::with_capacity(16);
+        let mut tracker = LivePacketTraceTracker::default();
+
+        tracker.record_packet(Some(&mut ring), 100, 4, CodecMode::OpusRld, 0.0);
+        tracker.record_packet(Some(&mut ring), 104, 4, CodecMode::OpusRld, 10.0);
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 210.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 410.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 0, CodecMode::SilenceHeartbeat, 610.0);
+        tracker.reset_sequence_epoch();
+        tracker.record_packet(Some(&mut ring), 108, 4, CodecMode::OpusRld, 700.0);
+        tracker.record_packet(Some(&mut ring), 112, 4, CodecMode::OpusRld, 710.0);
+
+        let entries: Vec<PacketTraceEntry> = ring.iter().copied().collect();
+        assert_eq!(entries.len(), 7);
+        assert!(
+            entries[3].send_ms >= 400.0,
+            "second heartbeat send_ms froze: {}",
+            entries[3].send_ms
+        );
+        assert!(
+            entries[4].send_ms > entries[3].send_ms,
+            "third heartbeat send_ms did not advance: {} vs {}",
+            entries[4].send_ms,
+            entries[3].send_ms
+        );
+        assert!(
+            entries[5].send_ms >= 690.0 && entries[6].send_ms > entries[5].send_ms,
+            "resumed audio send_ms did not advance: {} -> {}",
+            entries[5].send_ms,
+            entries[6].send_ms
+        );
+    }
+
+    #[test]
+    fn test_bug01_heal_fec_slot_rejects_ring_slot_alias_beyond_window() {
+        let mut sequencer = ZeroJitterSequencer::new();
+        let next_play_seq: u16 = 10;
+        let primary = [0.42f32; SUBFRAME_STEREO_SAMPLES];
+        sequencer.push_primary(next_play_seq, &primary);
+
+        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
+        let idx = (next_play_seq as usize) & (RING_SLOTS - 1);
+        slot_codec_mode[idx] = Some((next_play_seq, CodecMode::StudioLosslessLpc));
+
+        // Construct a valid 124-byte ADPCM FEC payload (all zeros decodes cleanly)
+        // for an aliased sequence exactly RING_SLOTS ahead of next_play_seq.
+        let aliased_seq = next_play_seq.wrapping_add(RING_SLOTS as u16);
+        let fec_payload = [0u8; 124];
+        heal_fec_slot(
+            &sequencer,
+            aliased_seq,
+            next_play_seq,
+            &fec_payload,
+            Some(&mut slot_codec_mode),
+        );
+
+        assert!(
+            sequencer.has_primary(next_play_seq),
+            "heal_fec_slot must not clobber primary audio via RING_SLOTS aliasing"
+        );
+        assert_eq!(
+            slot_codec_mode[idx],
+            Some((next_play_seq, CodecMode::StudioLosslessLpc)),
+            "heal_fec_slot must not overwrite slot_codec_mode via RING_SLOTS aliasing"
+        );
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let status = sequencer.pop_next(next_play_seq, &mut out);
+        assert_eq!(status, STATUS_PRIMARY_LOSSLESS);
+        assert!((out[SUBFRAME_STEREO_SAMPLES - 1] - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_client01_should_accept_host_state_seq_rejects_replayed_seq_one() {
+        // Initial connect (last_seq == 0) accepts seq=1 or any initial seq.
+        assert!(should_accept_host_state_seq(0, 1));
+        assert!(should_accept_host_state_seq(0, 5));
+
+        // Normal monotonic progression is accepted.
+        assert!(should_accept_host_state_seq(1, 2));
+        assert!(should_accept_host_state_seq(2, 3));
+
+        // Duplicate or older sequences—including replayed/delayed seq=1 during
+        // active streaming when last_seq >= 2—must be rejected.
+        assert!(!should_accept_host_state_seq(1, 1));
+        assert!(!should_accept_host_state_seq(2, 1));
+        assert!(!should_accept_host_state_seq(5, 1));
+        assert!(!should_accept_host_state_seq(5, 4));
+        assert!(!should_accept_host_state_seq(5, 5));
+
+        // Wraparound across u32::MAX advances forward cleanly.
+        assert!(should_accept_host_state_seq(u32::MAX, 1));
+        assert!(!should_accept_host_state_seq(1, u32::MAX));
+
+        // After a genuine reset to 0 (blackout / rebind / host-restart resync),
+        // seq=1 from the restarted host is accepted again.
+        assert!(should_accept_host_state_seq(0, 1));
+    }
+
+    #[test]
+    fn test_client02_clear_superseded_host_sync_commands_prevents_ping_pong() {
+        let tel = ClientTelemetry::default();
+
+        // Simulate client connecting with Gaming preset + codec backend 21,
+        // codec backend already popped, leaving stale pending_gaming_lock_command=43
+        // and stale quality profile pending_media_command=3.
+        tel.pending_gaming_lock_command.store(43, Ordering::Relaxed);
+        tel.pending_media_command.store(3, Ordering::Relaxed);
+        tel.pending_bitrate_command.store(33, Ordering::Relaxed);
+        tel.pending_codec_backend_command.store(21, Ordering::Relaxed);
+
+        let mut cmd_state = RxFeedbackCommandState::new(&ClientStartupOptions {
+            latency_preset: StreamPreset::Gaming,
+            initial_quality_cmd: 3,
+            ..ClientStartupOptions::default()
+        });
+
+        // Authoritative ASULHST3 arrives with (Balanced, gaming_lock=false).
+        tel.latency_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        tel.gaming_mode_hard_lock.store(false, Ordering::Relaxed);
+        clear_superseded_host_sync_commands(&tel);
+        cmd_state.sync_from_host(StreamPreset::Balanced, false);
+
+        assert_eq!(tel.pending_gaming_lock_command.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.pending_media_command.load(Ordering::Relaxed), 0);
+        // Unrelated bitrate & codec backend slots are untouched.
+        assert_eq!(tel.pending_bitrate_command.load(Ordering::Relaxed), 33);
+        assert_eq!(
+            tel.pending_codec_backend_command.load(Ordering::Relaxed),
+            21
+        );
+
+        // Next heartbeat must NOT emit a ping-pong preset command.
+        assert_eq!(
+            cmd_state.poll_heartbeat_command(false, StreamPreset::Balanced, Duration::from_secs(0)),
+            None
+        );
+
+        // Profile/preset commands in pending_media_command (1..=5 and 40..=44) are cleared.
+        for cmd in (1u8..=5).chain(40u8..=44) {
+            tel.pending_media_command.store(cmd, Ordering::Relaxed);
+            clear_superseded_host_sync_commands(&tel);
+            assert_eq!(
+                tel.pending_media_command.load(Ordering::Relaxed),
+                0,
+                "expected profile/preset media cmd {cmd} to be cleared"
+            );
+        }
+
+        // Non-profile commands in pending_media_command (transport 10..=12, codec 20/21)
+        // must NOT be cleared by ASULHST3 sync.
+        for cmd in [10u8, 11, 12, 20, 21] {
+            tel.pending_media_command.store(cmd, Ordering::Relaxed);
+            clear_superseded_host_sync_commands(&tel);
+            assert_eq!(
+                tel.pending_media_command.load(Ordering::Relaxed),
+                cmd,
+                "expected non-profile media cmd {cmd} to be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn test_client03_should_hold_opus_red_slot_prevents_refill_poll_busy_spin() {
+        // RED-only ring slot with calm OWD gradient (<= 20) must be held so
+        // refill_poll mirrors the refill loop and sleeps in wait_udp_readable.
+        assert!(should_hold_opus_red_slot(false, true, true, 0));
+        assert!(should_hold_opus_red_slot(false, true, true, 20));
+
+        // Rising OWD ramp (> 20) pops bit-exact Opus RED immediately.
+        assert!(!should_hold_opus_red_slot(false, true, true, 21));
+
+        // Primary Opus packet (from_red == false) or already-decoded opus_tail
+        // must never be held.
+        assert!(!should_hold_opus_red_slot(false, true, false, 0));
+        assert!(!should_hold_opus_red_slot(true, true, true, 0));
+        assert!(!should_hold_opus_red_slot(false, false, true, 0));
+
+        // Verify the exact refill_poll decision: with FIFO above emergency PLC
+        // watermark and missing_delta < in_flight_wait, holding RED makes
+        // has_primary_now == false -> should_hold_missing_slot == true (sleep, no spin).
+        let hold_red = should_hold_opus_red_slot(false, true, true, 10);
+        let has_primary_now = false || (true && !hold_red);
+        assert!(should_hold_missing_slot(
+            !has_primary_now,
+            2400, // fifo_avail above plc watermark
+            960,  // plc watermark
+            2,    // missing_delta < in_flight_wait
+            6,    // in_flight_wait
+        ));
+    }
+
+    #[test]
+    fn test_client04_snap_trim_target_to_packet_boundary_aligns_native_opus() {
+        let sequencer = ZeroJitterSequencer::new();
+        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+
+        // Native 10 ms (4-sf) Opus packets at 100, 104, 108, 112, 116, 120 (latest_rx_seq = 123).
+        for base in [100u16, 104, 108, 112, 116, 120] {
+            let idx = (base as usize) & (RING_SLOTS - 1);
+            opus_ring[idx].seq = Some(base);
+            opus_ring[idx].len = 40;
+        }
+        let latest_rx_seq = 123u16;
+
+        // Mid-frame trim target 110 snaps forward to populated boundary 112.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 110, latest_rx_seq, &sequencer, &opus_ring),
+            112
+        );
+        // Already-aligned boundary 108 stays 108.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 108, latest_rx_seq, &sequencer, &opus_ring),
+            108
+        );
+        // Mid-frame target inside the final packet (121 in 120..=123) snaps back to 120
+        // rather than skipping past latest_rx_seq or landing on an empty slot.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 121, latest_rx_seq, &sequencer, &opus_ring),
+            120
+        );
+        // Full live-edge trim (keep == 0 -> target == latest_rx_seq + 1 == 124) stays 124.
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 124, latest_rx_seq, &sequencer, &opus_ring),
+            124
+        );
+
+        // Native 5 ms (2-sf) Opus across u16 wraparound: 65534, 0, 2 (latest_rx_seq = 3).
+        let mut wrap_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
+        for base in [65534u16, 0, 2] {
+            let idx = (base as usize) & (RING_SLOTS - 1);
+            wrap_ring[idx].seq = Some(base);
+            wrap_ring[idx].len = 24;
+        }
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(65530, 65535, 3, &sequencer, &wrap_ring),
+            0
+        );
+
+        // Lossless 1-sf sequencer slots are already populated at every seq, so target is unchanged.
+        let pcm_seq = ZeroJitterSequencer::new();
+        let frame = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+        for s in 100u16..=123 {
+            pcm_seq.push_primary(s, &frame);
+        }
+        let empty_opus = vec![OpusPacketSlot::default(); RING_SLOTS];
+        assert_eq!(
+            snap_trim_target_to_packet_boundary(100, 110, 123, &pcm_seq, &empty_opus),
+            110
+        );
+    }
+
+    #[test]
+    fn r2_client_01_native_opus_late_drop_counts_full_span_and_clears_missed_ring() {
+        // Native 10 ms (4 sf) Opus packet at seq 100..=103 arriving when next_play_seq == 104.
+        let mut window = LossWindow::default();
+        let mut tracker = LateDropCushionTracker::new();
+        for seq in 100u16..104 {
+            tracker.record_played_concealed(seq);
+        }
+        let (dropped, max_late) =
+            account_late_primary_entry(100, 104, 4, &mut window, &mut tracker);
+        assert_eq!(dropped, 4);
+        assert_eq!(max_late, 4);
+        // Every covered slot in missed_ring must now be consumed (no leak).
+        for seq in 100u16..104 {
+            assert_eq!(tracker.consume_missed_late_arrival(seq, 104), None);
+        }
+        for _ in 0..96 {
+            window.record_primary();
+        }
+        window.close();
+        assert_eq!(window.last_late_drop_permille(), 40);
+
+        // Partial overlap across u16 wraparound: native 4-sf packet at 65534..=1, playhead at 0.
+        let mut wrap_window = LossWindow::default();
+        let mut wrap_tracker = LateDropCushionTracker::new();
+        wrap_tracker.record_played_concealed(65534);
+        wrap_tracker.record_played_concealed(65535);
+        let (wrap_dropped, wrap_max_late) =
+            account_late_primary_entry(65534, 0, 4, &mut wrap_window, &mut wrap_tracker);
+        assert_eq!(wrap_dropped, 2);
+        assert_eq!(wrap_max_late, 2);
+        assert_eq!(wrap_tracker.consume_missed_late_arrival(65534, 0), None);
+        assert_eq!(wrap_tracker.consume_missed_late_arrival(65535, 0), None);
+
+        // Native 5 ms (2 sf) Opus packet at seq 20..=21 when playhead is at 23.
+        let mut w5 = LossWindow::default();
+        let mut t5 = LateDropCushionTracker::new();
+        t5.record_played_concealed(20);
+        t5.record_played_concealed(21);
+        let (d5, m5) = account_late_primary_entry(20, 23, 2, &mut w5, &mut t5);
+        assert_eq!(d5, 2);
+        assert_eq!(m5, 3);
+        assert_eq!(t5.consume_missed_late_arrival(20, 23), None);
+        assert_eq!(t5.consume_missed_late_arrival(21, 23), None);
+    }
+
+    #[test]
+    fn r2_client_02_heartbeat_cas_does_not_clobber_concurrent_stream_preset() {
+        let telemetry = ClientTelemetry::new();
+        let mut cmd_state = RxFeedbackCommandState::new(&ClientStartupOptions::default());
+
+        // Seed Balanced state on first connect.
+        assert!(!try_queue_heartbeat_command(
+            &mut cmd_state,
+            &telemetry.pending_gaming_lock_command,
+            false,
+            StreamPreset::Balanced,
+            Duration::from_secs(0),
+        ));
+        assert_eq!(telemetry.pending_gaming_lock_command.load(Ordering::Acquire), 0);
+
+        // Simulate TOCTOU race: UI calls `set_stream_preset(StreamPreset::Gaming)` (cmd 42)
+        // after RX saw 0 and polled heartbeat `40`, right before CAS install.
+        telemetry.set_stream_preset(StreamPreset::Gaming);
+        assert!(!try_install_heartbeat_command(
+            &telemetry.pending_gaming_lock_command,
+            40,
+        ));
+        // Concurrent user preset command 42 must survive intact.
+        assert_eq!(
+            telemetry.pending_gaming_lock_command.load(Ordering::Acquire),
+            StreamPreset::Gaming.to_requested_mode()
+        );
+
+        // When slot is empty (0), 2 s heartbeat CAS succeeds and installs 40.
+        telemetry.pending_gaming_lock_command.store(0, Ordering::Release);
+        assert!(try_queue_heartbeat_command(
+            &mut cmd_state,
+            &telemetry.pending_gaming_lock_command,
+            false,
+            StreamPreset::Balanced,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(telemetry.pending_gaming_lock_command.load(Ordering::Acquire), 40);
+    }
+
+    #[test]
+    fn r2_client_04_audio_snapshot_batch_flushes_at_16_and_on_explicit_flush() {
+        let ring = Mutex::new(AudioSnapshotRing::new());
+        let mut batch = AudioSnapshotBatch::new();
+        let frame = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Pushing 15 subframes stays buffered locally (0 mutex writes).
+        for _ in 0..(AUDIO_SNAPSHOT_BATCH_SIZE - 1) {
+            batch.push(&frame, &ring);
+        }
+        assert_eq!(ring.lock().unwrap().len_samples(), 0);
+
+        // 16th subframe triggers automatic batch flush into the ring.
+        batch.push(&frame, &ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            AUDIO_SNAPSHOT_BATCH_SIZE * SUBFRAME_STEREO_SAMPLES
+        );
+
+        // Partial batch flushes cleanly on explicit flush (DTX / feedback / exit).
+        batch.push(&frame, &ring);
+        batch.push(&frame, &ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            AUDIO_SNAPSHOT_BATCH_SIZE * SUBFRAME_STEREO_SAMPLES
+        );
+        batch.flush(&ring);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            (AUDIO_SNAPSHOT_BATCH_SIZE + 2) * SUBFRAME_STEREO_SAMPLES
+        );
+
+        // Under lock contention (simulated WAV export), batch never blocks and drops cleanly when full.
+        let held = ring.lock().unwrap();
+        for _ in 0..AUDIO_SNAPSHOT_BATCH_SIZE {
+            batch.push(&frame, &ring);
+        }
+        drop(held);
+        assert_eq!(
+            ring.lock().unwrap().len_samples(),
+            (AUDIO_SNAPSHOT_BATCH_SIZE + 2) * SUBFRAME_STEREO_SAMPLES
+        );
+    }
+
+    #[test]
+    fn r2_client_04_skip_udp_poll_when_outbound_commands_pending_and_drain_terminates() {
+        let telemetry = ClientTelemetry::new();
+        assert!(!has_pending_outbound_commands(&telemetry));
+        assert!(should_poll_udp_socket(false, has_pending_outbound_commands(&telemetry)));
+
+        // Queue 3 simultaneous outbound commands (startup / post-rebind burst).
+        telemetry.pending_media_command.store(2, Ordering::Relaxed);
+        telemetry.pending_bitrate_command.store(32, Ordering::Relaxed);
+        telemetry.pending_gaming_lock_command.store(42, Ordering::Release);
+
+        let mut drained = Vec::new();
+        let mut passes = 0usize;
+        while has_pending_outbound_commands(&telemetry) {
+            assert!(!should_poll_udp_socket(
+                false,
+                has_pending_outbound_commands(&telemetry)
+            ));
+            let cmd = take_pending_command(
+                &telemetry.pending_media_command,
+                &telemetry.pending_bitrate_command,
+                &telemetry.pending_codec_backend_command,
+                &telemetry.pending_gaming_lock_command,
+            );
+            assert_ne!(cmd, 0);
+            drained.push(cmd);
+            passes += 1;
+            assert!(passes <= 4, "pending command drain must terminate in <= 4 passes");
+        }
+        assert_eq!(drained, vec![2, 32, 42]);
+        // Once drained, UDP poll resumes immediately (zero busy-spin).
+        assert!(should_poll_udp_socket(false, has_pending_outbound_commands(&telemetry)));
+    }
 }
 
 /// Direct Zero-Dependency Android NDK `libaaudio.so` Hardware MMAP Binding
@@ -8647,41 +12569,46 @@ pub mod android_aaudio {
                 }
             } else {
                 // Chunked zero-allocation conversion path for PCM_I16 or mono HALs.
+                // Dispatch format/channels once outside the chunk loop and iterate
+                // over disjoint slices so LLVM eliminates per-sample bounds checks.
                 const CHUNK_FRAMES: usize = 256;
                 let mut scratch = [0.0f32; CHUNK_FRAMES * 2];
                 let mut had_underrun = false;
-                let mut offset = 0usize;
-                while offset < frames {
-                    let step = (frames - offset).min(CHUNK_FRAMES);
-                    if !ctx
-                        .fifo
-                        .pop_exact_or_dither(&mut scratch[..step * 2], &mut rng)
-                    {
-                        had_underrun = true;
-                    }
-                    if format == AAUDIO_FORMAT_PCM_FLOAT && channels == 1 {
-                        let out_f32 =
-                            core::slice::from_raw_parts_mut(audio_data as *mut f32, frames);
-                        for i in 0..step {
-                            out_f32[offset + i] =
-                                0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
-                        }
-                    } else if format == AAUDIO_FORMAT_PCM_I16 && channels == 2 {
+                match (format, channels) {
+                    (AAUDIO_FORMAT_PCM_I16, 2) => {
                         let out_i16 =
                             core::slice::from_raw_parts_mut(audio_data as *mut i16, frames * 2);
-                        for i in 0..(step * 2) {
-                            out_i16[offset * 2 + i] =
-                                quantize_f32_to_i16_tpdf(scratch[i], &mut rng);
-                        }
-                    } else if format == AAUDIO_FORMAT_PCM_I16 && channels == 1 {
-                        let out_i16 =
-                            core::slice::from_raw_parts_mut(audio_data as *mut i16, frames);
-                        for i in 0..step {
-                            let mono = 0.5 * (scratch[i * 2] + scratch[i * 2 + 1]);
-                            out_i16[offset + i] = quantize_f32_to_i16_tpdf(mono, &mut rng);
+                        for dst in out_i16.chunks_mut(CHUNK_FRAMES * 2) {
+                            let src = &mut scratch[..dst.len()];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            convert_f32_to_i16_tpdf_slice(src, dst, &mut rng);
                         }
                     }
-                    offset += step;
+                    (AAUDIO_FORMAT_PCM_I16, 1) => {
+                        let out_i16 =
+                            core::slice::from_raw_parts_mut(audio_data as *mut i16, frames);
+                        for dst in out_i16.chunks_mut(CHUNK_FRAMES) {
+                            let src = &mut scratch[..dst.len() * 2];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            convert_stereo_f32_to_mono_i16_tpdf_slice(src, dst, &mut rng);
+                        }
+                    }
+                    (AAUDIO_FORMAT_PCM_FLOAT, 1) => {
+                        let out_f32 =
+                            core::slice::from_raw_parts_mut(audio_data as *mut f32, frames);
+                        for dst in out_f32.chunks_mut(CHUNK_FRAMES) {
+                            let src = &mut scratch[..dst.len() * 2];
+                            if !ctx.fifo.pop_exact_or_dither(src, &mut rng) {
+                                had_underrun = true;
+                            }
+                            downmix_stereo_to_mono_f32(src, dst);
+                        }
+                    }
+                    _ => {}
                 }
                 if had_underrun {
                     ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);
@@ -9063,6 +12990,11 @@ pub mod android_aaudio {
                 // AudioFlinger gets scheduling headroom instead of running
                 // single-buffered. Exclusive MMAP hardware paths remain untouched.
                 let granted_sharing_mode = AAudioStream_getSharingMode(stream);
+                let granted_performance_mode = AAudioStream_getPerformanceMode(stream);
+                let effective_normal_mixer = aaudio_is_effective_normal_mixer(
+                    normal_mixer_request,
+                    granted_performance_mode,
+                );
                 // API 36: AAudioStream_isMMapUsed is not in the API 26 NDK
                 // surface. Resolve it by dlsym ONLY so this library never
                 // carries a direct link dependency on a symbol absent on older
@@ -9078,7 +13010,7 @@ pub mod android_aaudio {
                     None
                 };
                 let double_buffer = aaudio_should_double_buffer(
-                    normal_mixer_request,
+                    effective_normal_mixer,
                     bt_active,
                     mmap_used,
                     granted_sharing_mode == AAUDIO_SHARING_MODE_EXCLUSIVE,
@@ -9111,7 +13043,7 @@ pub mod android_aaudio {
                         AAudioStream_getBufferSizeInFrames(stream),
                         cap_for_burst,
                         granted_sharing_mode,
-                        AAudioStream_getPerformanceMode(stream),
+                        granted_performance_mode,
                         match mmap_used {
                             Some(true) => "yes",
                             Some(false) => "no",
@@ -9131,7 +13063,7 @@ pub mod android_aaudio {
                     current_buf_frames,
                     burst_frames: raw_burst,
                     max_auto_buf_frames,
-                    normal_mixer: normal_mixer_request,
+                    normal_mixer: effective_normal_mixer,
                     granted_sharing_mode,
                 })
             }
@@ -9152,8 +13084,14 @@ pub mod android_aaudio {
         }
     }
 
+    /// `AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE` (Android API 29+): requests the
+    /// HAL's lowest-latency real-time voice capture path (MMAP / fast track).
+    const AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE: i32 = 10;
+
     struct InputContext {
         fifo: Arc<BurstDecouplerRing>,
+        wake_thread: Option<std::thread::Thread>,
+        wake_threshold_samples: usize,
         disconnected: AtomicBool,
         /// Granted AAudio sample format (`AAUDIO_FORMAT_PCM_FLOAT` or
         /// `AAUDIO_FORMAT_PCM_I16`). Many Android capture HALs only grant I16.
@@ -9240,6 +13178,11 @@ pub mod android_aaudio {
                     offset += chunk;
                 }
             }
+            if let Some(ref wake) = ctx.wake_thread {
+                if ctx.fifo.available_samples() >= ctx.wake_threshold_samples {
+                    wake.unpark();
+                }
+            }
         }
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
@@ -9278,11 +13221,28 @@ pub mod android_aaudio {
         /// exclusive/shared, float/i16, and low-latency/normal capture paths
         /// so Android HALs that only grant PCM_I16 or normal mode still stream.
         pub fn open_low_latency_mic(fifo: Arc<BurstDecouplerRing>) -> Option<Self> {
+            Self::open_low_latency_mic_with_wake(fifo, None, 0)
+        }
+
+        /// Variant of `open_low_latency_mic` that unparks `wake_thread` when
+        /// captured samples reach `wake_threshold_samples`.
+        pub fn open_low_latency_mic_with_wake(
+            fifo: Arc<BurstDecouplerRing>,
+            wake_thread: Option<std::thread::Thread>,
+            wake_threshold_samples: usize,
+        ) -> Option<Self> {
             let attempts = [
                 (
                     AAUDIO_SHARING_MODE_EXCLUSIVE,
                     AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
                     AAUDIO_FORMAT_PCM_FLOAT,
+                    SAMPLE_RATE as i32,
+                ),
+                // Many Android HALs only grant Exclusive MMAP capture on PCM_I16.
+                (
+                    AAUDIO_SHARING_MODE_EXCLUSIVE,
+                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+                    AAUDIO_FORMAT_PCM_I16,
                     SAMPLE_RATE as i32,
                 ),
                 (
@@ -9313,8 +13273,15 @@ pub mod android_aaudio {
                 ),
             ];
             for (sharing, perf, fmt, rate) in attempts {
-                if let Some(guard) = Self::open_internal(Arc::clone(&fifo), sharing, perf, fmt, rate)
-                {
+                if let Some(guard) = Self::open_internal(
+                    Arc::clone(&fifo),
+                    wake_thread.clone(),
+                    wake_threshold_samples,
+                    sharing,
+                    perf,
+                    fmt,
+                    rate,
+                ) {
                     return Some(guard);
                 }
             }
@@ -9327,6 +13294,8 @@ pub mod android_aaudio {
 
         fn open_internal(
             fifo: Arc<BurstDecouplerRing>,
+            wake_thread: Option<std::thread::Thread>,
+            wake_threshold_samples: usize,
             sharing_mode: i32,
             perf_mode: i32,
             format: i32,
@@ -9340,6 +13309,8 @@ pub mod android_aaudio {
 
                 let ctx = Box::new(InputContext {
                     fifo,
+                    wake_thread,
+                    wake_threshold_samples,
                     disconnected: AtomicBool::new(false),
                     actual_format: format,
                     actual_channels: 1,
@@ -9353,6 +13324,14 @@ pub mod android_aaudio {
                 AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
                 AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
                 AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
+                if perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY {
+                    if let Some(sym) =
+                        aaudio_builder_symbol(b"AAudioStreamBuilder_setInputPreset\0")
+                    {
+                        let set_preset: SetI32Fn = core::mem::transmute(sym);
+                        set_preset(builder, AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
+                    }
+                }
                 AAudioStreamBuilder_setSampleRate(builder, requested_rate);
                 AAudioStreamBuilder_setChannelCount(builder, 1);
                 AAudioStreamBuilder_setFormat(builder, format);
@@ -9449,4 +13428,5 @@ pub mod android_aaudio {
             }
         }
     }
+
 }

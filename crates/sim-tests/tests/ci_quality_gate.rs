@@ -358,7 +358,12 @@ fn gate_wifi_spike_then_clean_recovery() {
         r.counters.target_buf_max_ms
     );
     assert!(
-        r.lat_tail_p50_ms <= 70.0 && r.lat_tail_p50_ms < r.latency.p95_ms - 40.0,
+        r.counters.backlog_trims <= 6,
+        "post-spike recovery should consolidate trims rather than cliff-skipping: trims={}",
+        r.counters.backlog_trims
+    );
+    assert!(
+        r.lat_tail_p50_ms <= 36.0 && r.lat_tail_p50_ms < r.latency.p95_ms - 40.0,
         "tail latency failed to recover after clumps: tail_p50={:.2} ms p95={:.2} ms",
         r.lat_tail_p50_ms,
         r.latency.p95_ms
@@ -534,7 +539,7 @@ fn gate_hotpath_cpu_budgets() {
     let resamp_ns = t0.elapsed().as_nanos() as f64 / (iters_resamp as f64);
 
     // 2. WireHeader::compute_crc16
-    let hdr_bytes = [0xA5u8; 14];
+    let hdr_bytes = [0xA5u8; 16];
     let iters_crc: u32 = 500_000;
     let t1 = Instant::now();
     let mut crc_acc = 0u16;
@@ -685,5 +690,207 @@ fn gate_packet_trace_ring_csv_roundtrip() {
         r.counters.primary_frames >= 1_000,
         "expected >= 1000 replayed primary frames, got {}",
         r.counters.primary_frames
+    );
+}
+
+#[test]
+fn gate_wifi_bt_a2dp_coex_torture() {
+    let r = run_preset_by_id("wifi_bt_a2dp_coex_torture");
+    assert_eq!(r.counters.xruns, 0, "xruns={}", r.counters.xruns);
+    assert_eq!(r.counters.resync_stops, 0, "resyncs={}", r.counters.resync_stops);
+    assert_eq!(r.click_count_major, 0, "click_major={}", r.click_count_major);
+    assert_eq!(r.clipped_samples, 0, "clipped={}", r.clipped_samples);
+    assert_eq!(r.switch_clicks, 0, "switch_clicks={}", r.switch_clicks);
+    assert_eq!(r.counters.backlog_trims, 0, "trims={}", r.counters.backlog_trims);
+    assert!(
+        r.counters.plc_frames <= 80,
+        "wifi_bt_a2dp_coex_torture PLC blowup: {}",
+        r.counters.plc_frames
+    );
+    assert!(
+        r.tracked_snr_db >= 16.0,
+        "wifi_bt_a2dp_coex_torture tracked SNR regression: {:.2} dB",
+        r.tracked_snr_db
+    );
+    assert!(
+        r.latency.p95_ms <= 125.0,
+        "wifi_bt_a2dp_coex_torture p95 latency regression: {:.2} ms",
+        r.latency.p95_ms
+    );
+}
+
+#[test]
+fn gate_wifi_mesh_roaming_blackout() {
+    let r = run_preset_by_id("wifi_mesh_roaming_blackout");
+    assert_eq!(r.counters.xruns, 0, "xruns={}", r.counters.xruns);
+    assert_eq!(r.counters.resync_stops, 0, "resyncs={}", r.counters.resync_stops);
+    assert_eq!(r.clipped_samples, 0, "clipped={}", r.clipped_samples);
+    assert!(
+        r.click_count_major <= 2,
+        "wifi_mesh_roaming_blackout major clicks regression: {}",
+        r.click_count_major
+    );
+    assert!(
+        r.counters.plc_frames <= 180,
+        "wifi_mesh_roaming_blackout PLC blowup: {}",
+        r.counters.plc_frames
+    );
+    assert!(
+        r.tracked_snr_db >= 16.0,
+        "wifi_mesh_roaming_blackout tracked SNR regression: {:.2} dB",
+        r.tracked_snr_db
+    );
+    assert!(
+        r.lat_tail_p50_ms <= 45.0,
+        "wifi_mesh_roaming_blackout failed to recover latency after roam: tail_p50={:.2} ms",
+        r.lat_tail_p50_ms
+    );
+}
+
+#[test]
+fn gate_wifi_multi_spike_30s_recovery() {
+    let preset = build_preset("wifi_multi_spike_30s_recovery")
+        .expect("wifi_multi_spike_30s_recovery preset must exist");
+    let out = run_sim(&preset.config);
+    let r = &out.report;
+    assert_eq!(r.counters.xruns, 0, "xruns={}", r.counters.xruns);
+    assert_eq!(r.counters.resync_stops, 0, "resyncs={}", r.counters.resync_stops);
+    assert_eq!(r.click_count_major, 0, "click_major={}", r.click_count_major);
+    assert_eq!(r.clipped_samples, 0, "clipped={}", r.clipped_samples);
+    assert_eq!(r.switch_clicks, 0, "switch_clicks={}", r.switch_clicks);
+    assert!(
+        r.counters.backlog_trims <= 6,
+        "wifi_multi_spike_30s_recovery excessive trims: {}",
+        r.counters.backlog_trims
+    );
+    let recovery_trims = out
+        .events
+        .iter()
+        .filter(|e| {
+            e.time_ms >= 16_000.0
+                && matches!(
+                    e.kind,
+                    audioshare_sim_tests::engine_sim::SimEventKind::BacklogTrim { .. }
+                )
+        })
+        .count();
+    assert!(
+        recovery_trims <= 2,
+        "30s clean tail should not repeatedly cliff-trim: recovery_trims={recovery_trims}"
+    );
+    assert!(
+        r.lat_tail_p50_ms <= 30.0,
+        "30s clean tail failed to recover to low latency: tail_p50={:.2} ms",
+        r.lat_tail_p50_ms
+    );
+}
+
+#[test]
+fn gate_gaming_vs_balanced_wifi_moderate() {
+    use audioshare_protocol::wire::StreamPreset;
+
+    let gaming_preset = build_preset("gaming_vs_balanced_wifi_moderate")
+        .expect("gaming_vs_balanced_wifi_moderate preset must exist");
+    assert_eq!(gaming_preset.config.stream_preset, StreamPreset::Gaming);
+    let mut balanced_cfg = gaming_preset.config.clone();
+    balanced_cfg.stream_preset = StreamPreset::Balanced;
+
+    let gaming = run_sim(&gaming_preset.config).report;
+    let balanced = run_sim(&balanced_cfg).report;
+
+    for (label, r) in [("gaming", &gaming), ("balanced", &balanced)] {
+        assert_eq!(r.counters.xruns, 0, "{label} xruns={}", r.counters.xruns);
+        assert_eq!(r.counters.resync_stops, 0, "{label} resyncs={}", r.counters.resync_stops);
+        assert_eq!(r.click_count_major, 0, "{label} click_major={}", r.click_count_major);
+        assert_eq!(r.clipped_samples, 0, "{label} clipped={}", r.clipped_samples);
+        assert_eq!(r.counters.backlog_trims, 0, "{label} trims={}", r.counters.backlog_trims);
+        assert!(
+            r.tracked_snr_db >= 25.0,
+            "{label} tracked SNR regression: {:.2} dB",
+            r.tracked_snr_db
+        );
+    }
+
+    assert!(
+        gaming.counters.target_buf_max_ms <= 25.0,
+        "StreamPreset::Gaming must keep target_buf_max_ms capped (got {:.1} ms)",
+        gaming.counters.target_buf_max_ms
+    );
+    assert!(
+        balanced.counters.target_buf_max_ms >= gaming.counters.target_buf_max_ms + 25.0,
+        "Balanced should expand adaptive cushion beyond Gaming cap: gaming={:.1} ms balanced={:.1} ms",
+        gaming.counters.target_buf_max_ms,
+        balanced.counters.target_buf_max_ms
+    );
+}
+
+#[test]
+fn gate_plc_burst_resync_400_ticks_recovers_cleanly() {
+    use audioshare_sim_tests::engine_sim::SimEventKind;
+    use audioshare_sim_tests::signals::SignalKind;
+    use audioshare_sim_tests::trace_replay::{
+        replay_trace, ReplayConfig, TraceCodecMode, TracePacketRecord,
+    };
+
+    // 0..2000 ms clean -> 2000..3500 ms complete blackout (1500 ms, >= 400 PLC ticks)
+    // -> 3500..6500 ms clean recovery.
+    let mut trace = Vec::with_capacity(1300);
+    let mut seq = 0u16;
+    for i in 0..1300u32 {
+        let send_ms = (i as f64) * 5.0;
+        let lost = (2_000.0..3_500.0).contains(&send_ms);
+        trace.push(TracePacketRecord {
+            seq,
+            send_ms,
+            arrival_ms: send_ms + 1.5,
+            lost,
+            subframes: 2,
+            codec_mode: TraceCodecMode::Lossless16,
+        });
+        seq = seq.wrapping_add(2);
+    }
+
+    let outcome = replay_trace(
+        &trace,
+        &ReplayConfig {
+            signal: SignalKind::SlowHighDuo,
+            out_rate_hz: 48_000,
+            hal_period_ms: 5.0,
+            is_usb: false,
+            bt_coex: false,
+            encrypted: true,
+            capture_wavs: false,
+        },
+    );
+    let r = &outcome.report;
+
+    assert_eq!(
+        r.counters.resync_plc_400, 1,
+        "1500 ms blackout must trigger exactly 1 >= 400-tick PLC burst resync (got {})",
+        r.counters.resync_plc_400
+    );
+    let plc_resync_event = outcome.events.iter().find_map(|ev| match ev.kind {
+        SimEventKind::PlcBurstResync { consecutive_plc } => Some(consecutive_plc),
+        _ => None,
+    });
+    assert_eq!(
+        plc_resync_event,
+        Some(400),
+        "PlcBurstResync must fire at exactly 400 consecutive empty ticks"
+    );
+    assert_eq!(
+        r.counters.resync_stops, 1,
+        "recovery after PLC burst resync must not cascade into extra resyncs (resync_stops={})",
+        r.counters.resync_stops
+    );
+    assert_eq!(
+        r.clipped_samples, 0,
+        "PLC burst resync recovery must not clip (clipped={})",
+        r.clipped_samples
+    );
+    assert!(
+        r.lat_tail_p50_ms <= 45.0,
+        "tail latency failed to recover after 1500 ms blackout: tail_p50={:.2} ms",
+        r.lat_tail_p50_ms
     );
 }

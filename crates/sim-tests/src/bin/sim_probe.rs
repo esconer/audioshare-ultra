@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::process;
 
 use audioshare_sim_tests::engine_sim::{
-    build_preset, presets, run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
+    run_sim, CodecChoice, SimConfig, SimEvent, SimEventKind, TransportMode,
 };
+use audioshare_sim_tests::{all_scenario_presets, resolve_scenario_preset};
 use audioshare_sim_tests::metrics::{write_wav, QualityReport, WavFormat};
+use audioshare_protocol::wire::StreamPreset;
 use audioshare_sim_tests::signals::SignalKind;
 use audioshare_sim_tests::trace_replay::{parse_trace_file, replay_trace, ReplayConfig};
 
@@ -36,6 +38,7 @@ OPTIONS:
   --sf <1..4>                Subframes per TX packet
   --bt-coex                  Simulate BT A2DP coexistence on Wi-Fi
   --smart-dtx                Enable Smart DTX silence suppression
+  --preset-mode <mode>       Stream latency preset: balanced | gaming | audiophile
   --trace-in <path>          Replay a packet arrival CSV trace instead of live TX+network
   --events                   Print chronological SimEvent timeline
   --dump-wav <dir>           Write aligned ref.wav, out.wav, and diff.wav (32-bit float) into <dir>
@@ -46,7 +49,7 @@ OPTIONS:
 
 fn print_list() {
     println!("Presets (--scenario <id>):");
-    for p in presets() {
+    for p in all_scenario_presets() {
         println!("  {:<30} {}", p.id, p.description);
     }
     println!("\nTransports (--transport <name>):");
@@ -269,7 +272,7 @@ fn main() {
         match arg {
             "--preset" | "--scenario" => {
                 let id = next_val(&mut i, arg);
-                let Some(p) = build_preset(&id) else {
+                let Some(p) = resolve_scenario_preset(&id) else {
                     eprintln!("error: unknown scenario '{id}' (use --list)");
                     process::exit(2);
                 };
@@ -337,6 +340,18 @@ fn main() {
             }
             "--bt-coex" => cfg.bt_coex = true,
             "--smart-dtx" => cfg.smart_dtx = true,
+            "--preset-mode" => {
+                let v = next_val(&mut i, arg);
+                cfg.stream_preset = match v.to_ascii_lowercase().as_str() {
+                    "balanced" => StreamPreset::Balanced,
+                    "gaming" => StreamPreset::Gaming,
+                    "audiophile" => StreamPreset::Audiophile,
+                    _ => {
+                        eprintln!("error: unknown --preset-mode '{v}' (expected balanced|gaming|audiophile)");
+                        process::exit(2);
+                    }
+                };
+            }
             "--trace-in" => trace_in = Some(PathBuf::from(next_val(&mut i, arg))),
             "--dump-wav" => {
                 dump_wav = Some(PathBuf::from(next_val(&mut i, arg)));
