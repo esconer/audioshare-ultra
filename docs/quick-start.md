@@ -1,6 +1,6 @@
 # Quick Start Guide
 
-Set up **AudioShare Ultra** (`v1.1-dev`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
+Set up **AudioShare Ultra** (`v1.1.0`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
 
 > **Version Compatibility (`wire v2` vs `wire v3`):** `v1.1` uses the **`wire v3`** protocol (`0xA5` / `ASULCTR3`), which is not wire-compatible with `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`). Install matching **`v1.1`** builds on both Desktop and Android—mixing versions triggers an automatic protocol mismatch banner. See [Troubleshooting](troubleshooting.md#1-protocol-version-mismatch-wire-v2-vs-wire-v3) if you see that warning.
 

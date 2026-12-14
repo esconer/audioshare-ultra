@@ -1,6 +1,6 @@
-# AudioShare Ultra Architecture & Real-Time Audio Engine (`v1.1-dev`)
+# AudioShare Ultra Architecture & Real-Time Audio Engine (`v1.1.0`)
 
-AudioShare Ultra is a seven-crate Rust workspace paired with a native Kotlin/Jetpack Compose Android client (`v1.1.0-dev`). All real-time audio capture, packetization, `wire v3` framing, ChaCha20-Poly1305 AEAD cryptography, adaptive codecs, packet-loss concealment (PLC), Kaiser-sinc resampling, and Studio DSP execute in Rust (`crates/protocol`, `crates/host-engine`, `crates/client-engine`).
+AudioShare Ultra is a seven-crate Rust workspace paired with a native Kotlin/Jetpack Compose Android client (`v1.1.0`). All real-time audio capture, packetization, `wire v3` framing, ChaCha20-Poly1305 AEAD cryptography, adaptive codecs, packet-loss concealment (PLC), Kaiser-sinc resampling, and Studio DSP execute in Rust (`crates/protocol`, `crates/host-engine`, `crates/client-engine`).
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
     Rx -. "ASULCTR3 (48 B HMAC-SHA256)\ntrue_loss, late_drop, jitter_p95,\nowd_gradient, StreamPreset (42/43/44)" .-> HostGov
 ```
 
-## Workspace Architecture (`v1.1.0-dev`)
+## Workspace Architecture (`v1.1.0`)
 
 | Crate / Directory | Responsibility |
 | --- | --- |
@@ -25,11 +25,11 @@ flowchart LR
 | `crates/desktop-gui` | Native `egui` Studio Console v4 desktop interface (Windows & Linux) with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, live PPM meters, machined faders, Speaker Ping, and 30s WAV replay |
 | `crates/cli` | `as-ultra` headless host, client, `--preset` control, `benchmark [--opus]`, and `soak` CLI |
 | `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam, 30% bursty loss), `ci_quality_gate` (**23 gates**), `extreme_loss_tests`, `property_engine_invariants`, and `sim_probe` across **815 workspace tests** (795 default + 20 `#[ignore]`) |
-| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0-dev`, `versionCode 26`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
+| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0`, `versionCode 27`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
 
 ## `wire v3` Transport & Control Protocol
 
-`v1.1-dev` upgrades the wire protocol to **`wire v3`**, keeping every datagram strictly within `MAX_SAFE_UDP_PAYLOAD = 1380` bytes to prevent IP fragmentation on Wi-Fi and VLAN links.
+`v1.1.0` upgrades the wire protocol to **`wire v3`**, keeping every datagram strictly within `MAX_SAFE_UDP_PAYLOAD = 1380` bytes to prevent IP fragmentation on Wi-Fi and VLAN links.
 
 ### Audio Datagram (`WIRE_MAGIC = 0xA5`, `HEADER_LEN = 18` bytes)
 
@@ -122,5 +122,5 @@ The workspace enforces deterministic audio and transport regression testing via 
 - **[Project Overview](../README.md)** — Feature highlights, installation, and quick downloads.
 - **[Documentation Index](README.md)** — Full guide directory and `wire v2` / `wire v3` compatibility notes.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, live telemetry fields, and `sim_probe` / CI gate commands.
-- **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** — Shipped `v1.0.x` baseline, completed `v1.1-dev` waves, and planned `v1.2` / `v2.0` milestones.
+- **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** — Shipped `v1.0.x` baseline, completed `v1.1.0` waves, and planned `v1.2` / `v2.0` milestones.
 - **[Simulation & Quality Gate Suite](../crates/sim-tests/README.md)** — Deterministic network emulator, 12 integration suites, and trace replay workflow.

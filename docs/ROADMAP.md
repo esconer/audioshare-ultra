@@ -11,7 +11,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Done on `v1.1-dev`**)
+## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Shipped on `main`**)
 
 **Branch:** `v1.1-dev` (audited through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
 
@@ -86,8 +86,8 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - **[Done] Clumpy-AP Clock & Stability Hardening (`4b4f4f9`):** Fixed clumpy-AP `ClockSetpointAnchor` dead-zone windup, `wifi_jitter_p95_floor` snap-down, stale `scan_shield` sync, and `low_jitter_fast_acq` p95 gating.
 - **[Done] Rounds 1–3 Bug-Hunt & Zero-Regression Perf Pass (`325b454` → `93cce9a`):** Resolved 22 confirmed bugs across all 7 crates and Android (including multi-subframe Opus late-drop accounting, RT startup version/generation counter ordering, AVX-512 NaN VU lane safety, Listen pill sync, and zero-lost-wakeup `CaptureWakeup`) alongside SIMD `NightModeCompressor`/`NoiseShapedQuantizer`, below-knee `TruePeakLimiter`, lazy WSOLA history, zero-alloc JNI telemetry, Compose state slicing, zero-copy USB bridge fast path, and desktop idle repaint.
 
-### Remaining to Cut `v1.1.0` Release
-- Run Android Gradle CI build & APK verification on `v1.1-dev`, hardware smoke-test (Android + Windows/Linux), and merge `v1.1-dev → main`.
+### Release Cut (`v1.1.0`)
+- **[Done]** Ran Android Gradle release build & full Rust workspace verification, hardware smoke-tested (Android + Linux), and merged `v1.1-dev → main` for `v1.1.0`.
 
 ---
 
