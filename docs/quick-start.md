@@ -12,7 +12,7 @@ Download matching `v1.1` release artifacts from [GitHub Releases](https://github
 
 - **Windows (x64):** Extract `audioshare-gui.exe` (and optional `as-ultra.exe` CLI). No extra runtime dependencies are needed.
 - **Linux (x64):** Extract `audioshare-gui` (and `as-ultra`). Requires PipeWire (with `pipewire-pulse`) or PulseAudio.
-- **Android 8.0–17 (API 26–37):** Install the signed `.apk` (`minSdk = 26`, `targetSdk = 37`).
+- **Android 8.0–17 (API 26–37):** Install the signed `.apk` (`minSdk = 26`, `targetSdk = 37`). Streaming PC audio or using Phone Mic requires the free Windows/Linux PC host app above (you can also open the **Get PC App** or **USB Setup** bottom sheets inside the Android app for quick download links and wired setup steps).
 
 ---
 
@@ -24,7 +24,7 @@ Download matching `v1.1` release artifacts from [GitHub Releases](https://github
    - **Linux (`ufw`):** `sudo ufw allow 65530:65532/udp`
    - **Linux (`firewalld`):** `sudo firewall-cmd --add-port=65530-65532/udp --permanent && sudo firewall-cmd --reload`
 3. Open **AudioShare Ultra** on Android (on the same Wi-Fi network).
-   - **Android 17 (`targetSdk = 37`) Local Network Permission:** When prompted, tap **Allow Local Network** to grant the **`ACCESS_LOCAL_NETWORK`** runtime permission so the app can discover PCs (`65531/UDP`) and exchange LAN audio/mic packets (`65530/UDP`, `65532/UDP`). If you previously denied it, enable **Local Network** under **Android Settings → Apps → AudioShare Ultra → Permissions**. (Wired **USB ADB** mode on `127.0.0.1` works without Local Network access.)
+   - **Android 17 (`targetSdk = 37`) Local Network Permission:** When prompted, tap **Allow Local Network** to grant the **`ACCESS_LOCAL_NETWORK`** runtime permission so the app can discover PCs (`65531/UDP`) and exchange UDP audio/mic packets (`65530/UDP`, `65532/UDP`) with **LAN Wi-Fi** and **USB Tethering** RFC1918 peers. If you previously denied it, enable **Local Network** under **Android Settings → Apps → AudioShare Ultra → Permissions**. (Wired **USB ADB** loopback mode on `127.0.0.1` works without Local Network access.)
 4. Tap your auto-discovered PC in the host list, or tap **Scan QR** and scan the QR code from the desktop GUI. You can also save sleeping PCs in Android's **Wake-on-LAN (WoL)** list to wake them over your subnet.
 
 ### Optional Pairing PIN Encryption
@@ -35,10 +35,23 @@ Enable **Require Pairing PIN** on the desktop host to encrypt all audio, control
 
 ## 3. Wired USB Audio Streaming (Lowest Latency)
 
-Use either wired USB transport for `< 17 ms` lossless playback with zero Wi-Fi interference:
+Use either wired USB transport for `< 17 ms` lossless playback on the 1-subframe (`2.5 ms`) USB fast path with zero Wi-Fi interference. You can also tap **USB Setup** in the Android app at any time for an in-app quick-reference sheet.
 
-- **USB ADB (Zero-IP Tunnel):** Enable **USB Debugging** on Android, connect a USB cable, and enable **USB Mode** on the host. AudioShare Ultra automatically manages `adb reverse` (`TCP_NODELAY`) tunnels on ports `65530` (PC-to-Phone) and `65532` (Phone-to-PC Mic) with automatic reconnect. Does not require Android 17 Local Network permission.
-- **USB Tethering (Zero-ADB):** Enable **USB Tethering** in Android Settings (RNDIS/NCM). No Developer Options or ADB are required—connect directly to your PC's USB tether IP.
+### Option A: USB Tethering (Zero-ADB, `< 17 ms` 1-Subframe Fast Path)
+
+Recommended for most users—requires **no Developer Options and no ADB**:
+
+1. Connect your Android phone to your PC with a USB data cable.
+2. On Android, open **Settings → Network & internet → Hotspot & tethering** (or **Connections → Mobile Hotspot and Tethering**) and enable **USB Tethering** (RNDIS/NCM).
+3. On Android 17, ensure **Local Network (`ACCESS_LOCAL_NETWORK`)** is granted (USB Tethering uses an RFC1918 peer address).
+4. Start the host on your PC (if your firewall classifies the new USB adapter as Public, click **Open Firewall** on Windows or allow UDP `65530–65532` on Linux).
+5. In the Android app, tap your auto-discovered PC, or pick the PC's USB tether IP shown in the Desktop **Network** tab (or scan its QR code). AudioShare Ultra automatically engages the same `< 17 ms` 1-subframe USB fast path as USB ADB.
+
+### Option B: USB ADB (Zero-IP Tunnel, `127.0.0.1`)
+
+1. Enable **USB Debugging** in Android **Developer Options** and connect a USB data cable (accept the PC's RSA fingerprint prompt on Android).
+2. Enable **USB Mode** on the desktop host. AudioShare Ultra automatically manages `adb reverse` (`TCP_NODELAY`) tunnels on ports `65530` (PC-to-Phone) and `65532` (Phone-to-PC Mic) with automatic reconnect.
+3. Connect to `127.0.0.1` from Android. Because traffic stays on loopback (`127.0.0.1`), USB ADB works without Android 17 Local Network permission.
 
 ---
 

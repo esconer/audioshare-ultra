@@ -19,8 +19,8 @@ flowchart LR
 | Crate / Directory | Responsibility |
 | --- | --- |
 | `crates/protocol` | `wire v3` (`0xA5`) packet format & `ASULCTR3` feedback, CRC-16-CCITT LUT, ChaCha20-Poly1305 AEAD, adaptive 0/1/2-order 16/24-bit LPC + `TAG_LPC_RED`, Opus RLD (`opus-rs 0.1.42`) + `TAG_OPUS_RED`, WSOLA sequencer, 20-tap Kaiser-sinc resampler, Studio DSP (`StudioEqualizer`, `NightModeCompressor`, `BauerCrossfeedFilter`, `ChannelRoleBlender`, `AudioSnapshotRing`, `PingChimeGenerator`) |
-| `crates/host-engine` | OS loopback & per-app capture (WASAPI / PipeWire `parec`), `LossGovernor`, `HighLossWindowGate`, `SmartAutoProbeGate`, `CleanLinkPromoter`, `bt_10ms_gate`, manual lip-sync trim, capture pacer, UDP/ADB fan-out, LAN discovery, Windows SoftAP, and Phone Mic receiver |
-| `crates/client-engine` | UDP & ADB TCP receiver, adaptive jitter buffer, `LateDropCushionTracker`, `ScanShield`, `PacketTraceRing` CSV export, Opus/LPC decode, WSOLA/CELT PLC, error-relative PI clock controller, and AAudio/CPAL output |
+| `crates/host-engine` | OS loopback & per-app capture (WASAPI / PipeWire `parec`), `LossGovernor`, `HighLossWindowGate`, `SmartAutoProbeGate`, `CleanLinkPromoter`, `bt_10ms_gate`, manual lip-sync trim, capture pacer, UDP (Wi-Fi / USB Tethering RNDIS/NCM) & ADB fan-out, LAN discovery, Windows SoftAP, and Phone Mic receiver |
+| `crates/client-engine` | UDP (Wi-Fi / USB Tethering RNDIS/NCM) & ADB TCP receiver, adaptive jitter buffer, `LateDropCushionTracker`, `ScanShield`, `PacketTraceRing` CSV export, Opus/LPC decode, WSOLA/CELT PLC, error-relative PI clock controller, and AAudio/CPAL output |
 | `crates/android-jni` | JNI entry points, AAudio output lifecycle, L/R VU & `protocol_mismatch` telemetry slots, `nativeTriggerPingChime`, `nativeExportSnapshotWav`, hardware mic & Party Mode (`AudioPlaybackCapture`) transmitter |
 | `crates/desktop-gui` | Native `egui` Studio Console v4 desktop interface (Windows & Linux) with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, live PPM meters, machined faders, Speaker Ping, and 30s WAV replay |
 | `crates/cli` | `as-ultra` headless host, client, `--preset` control, `benchmark [--opus]`, and `soak` CLI |
@@ -35,7 +35,7 @@ flowchart LR
 
 - **18-Byte Big-Endian `WireHeader`:** 16 bytes of AEAD Additional Authenticated Data (AAD) followed by a 2-byte CRC-16-CCITT (polynomial `0x1021`, L1-cache 256-entry lookup table). Upgrading `fec_n1_len` and `fec_n2_len` from `u8` to **`u16`** unlocks large Opus and LPC redundancy blobs up to `MAX_OPUS_RED_BYTES = 660` bytes inside the `1380`-byte MTU (`MAX_ENCRYPTED_PAYLOAD_LEN = 1342` bytes = `1380 - 18 - 20`).
 - **Audio Subframe Quantum:** `2.5 ms` (`120` stereo frames / `240` interleaved samples at `48 kHz`):
-  - Wired USB ADB uses `1 sf` (`2.5 ms`, `400 pps`).
+  - Both Wired USB ADB and USB Tethering (RNDIS/NCM) use `1 sf` (`2.5 ms`, `400 pps`).
   - Standard Wi-Fi uses `2 sf` (`5.0 ms`, `200 pps`).
   - `Max Stability (2.4 GHz)`, severe-loss `Smart Auto`, and BT coexistence (`bt_10ms_gate`) use `4 sf` (`10.0 ms`, `100 pps`).
 - **Legacy `wire v2` Rejection (`v2_mismatch`):** Legacy `v1.0.x` peers (`WIRE_MAGIC_V2 = 0xA4`, `CONTROL_FEEDBACK_MAGIC_V2 = b"ASULCTR2"`) are detected via `is_legacy_v2_packet` and `is_legacy_v2_feedback` and cleanly rejected without corrupting state, incrementing `legacy_v2_mismatch_packets` (`v2_mismatch` in host diagnostics and JNI telemetry slot `27`) so Desktop and Android display a dismissible upgrade banner.
@@ -115,7 +115,7 @@ The workspace enforces deterministic audio and transport regression testing via 
 - **Low-Latency Default:** Native **AAudio Exclusive MMAP** (`sharing=0, perf=12, mmap=yes`, ~4–5 ms hardware burst), automatically reclaimed after transient notification/call `AUDIOFOCUS_GAIN`.
 - **Dolby Atmos & Bluetooth Compatibility:** Automatically routes through the shared mixer with `2 × burst` double-buffering when Dolby Atmos / System Effects or Bluetooth A2DP/SCO/BLE is active, resetting `LossWindow` across HAL reopens so transient stream reopens never trigger false packet-loss spikes.
 - **Per-App Audio Playback Capture (Android 10+ / API 29+):** `PhoneAudioCaster` builds an `AudioPlaybackCaptureConfiguration` targeting `USAGE_MEDIA`, `USAGE_GAME`, and `USAGE_UNKNOWN` while excluding AudioShare Ultra's own UID (`excludeUid(Process.myUid())`). Selected launcher app UIDs are registered via `addMatchingUid`; an empty selection captures all eligible playback audio (subject to OS `allowAudioPlaybackCapture="false"` and DRM opt-outs).
-- **Android 17 (`targetSdk = 37`) Local Network Permission:** Android 17 gates LAN/RFC1918 socket access behind `ACCESS_LOCAL_NETWORK`. Without this grant, UDP `sendto`/`recvfrom` on LAN peers (`65530/UDP` audio, `65531/UDP` discovery, `65532/UDP` Phone Mic) fails with `EPERM`, while loopback `127.0.0.1` ADB reverse tunnels remain unaffected.
+- **Android 17 (`targetSdk = 37`) Local Network Permission:** Android 17 gates LAN/RFC1918 socket access behind `ACCESS_LOCAL_NETWORK`. Without this grant, UDP `sendto`/`recvfrom` on **LAN Wi-Fi** and **USB Tethering (RFC1918)** peers (`65530/UDP` audio, `65531/UDP` discovery, `65532/UDP` Phone Mic) fails with `EPERM`, whereas loopback `127.0.0.1` USB ADB reverse tunnels remain unaffected.
 
 ## Related Documentation
 

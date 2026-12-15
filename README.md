@@ -20,9 +20,12 @@ AudioShare Ultra (`v1.1.0`) is a real-time wireless and wired audio bridge writt
 
 ## Download & Quick Start
 
-1. Download the latest **Windows**, **Linux**, and **Android APK** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
+1. **Install the free PC host app + Android app:** The Android app requires the free **Windows** or **Linux** PC companion (`AudioShare Ultra`) to stream PC audio or receive Phone Mic audio. Download matching `v1.1.0` desktop and Android `.apk` builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
 2. Launch **AudioShare Ultra** on your PC, choose a 1-click preset (**Balanced**, **Gaming**, or **Audiophile**), and click **Start Host** (allow UDP ports `65530–65532` when prompted by your firewall).
-3. Open the Android app on the same Wi-Fi network—or plug in over USB—grant Local Network access on Android 17 if prompted, tap your discovered PC or scan the **QR code**, and start streaming.
+3. Open the Android app and connect using any of the 3 transport paths:
+   - **Wi-Fi:** Join the same Wi-Fi network (grant Local Network access on Android 17 if prompted), then tap your discovered PC or scan the **QR code**.
+   - **USB Tethering (easiest wired, zero ADB / Developer Options):** Plug in a USB cable, enable **USB Tethering** in Android Settings (grant Local Network access on Android 17 if prompted), and tap your discovered PC or enter the PC's USB tether IP from the Desktop **Network** tab.
+   - **USB ADB (`127.0.0.1`):** Enable **USB Debugging** on Android, plug in over USB, and enable **USB Mode** on the PC host (works without Android 17 Local Network access).
 
 > **Protocol Compatibility (`v1.1.0`):** `v1.1.0` uses **`wire v3`** (`0xA5` / `ASULCTR3`). Keep Desktop and Android on matching `v1.1` builds—mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
 
@@ -61,7 +64,7 @@ Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB 
   <tr>
     <td align="center" width="25%">
       <img src="assets/screenshots/phone-1.webp" alt="Android Studio Radar Discovery" width="205" /><br />
-      <sub><b>Studio Radar</b> — Auto-discovery, WoL, USB Direct &amp; QR</sub>
+      <sub><b>Studio Radar</b> — Auto-discovery, WoL, USB ADB &amp; Tethering &amp; QR</sub>
     </td>
     <td align="center" width="25%">
       <img src="assets/screenshots/phone-2.webp" alt="Android Live Stage Listen Mode" width="205" /><br />
@@ -101,7 +104,7 @@ Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB 
 - **Bit-Perfect Lossless + Native 2.5 / 5.0 / 10.0 ms Opus RLD** — Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16-bit and true 24-bit studio master) with stateless **LPC-RED** lossless packet recovery, plus bundled pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 ms`, `5.0 ms`, and `10.0 ms` stereo frames preserving 2.5 ms CELT lookahead, up to **510 kbps**, with wire v3 RED payload support above the legacy 255 B cap) and automatic zero-lookahead VBR fallback.
 - **SmartAuto Coexistence for 2.4 GHz Wi-Fi, Mesh Roaming & Bluetooth** — Loss-adaptive `(1, 2)` / `(1, 3)` / `(1, 4)` / `(2, 6)` Opus RED interleaving, sub-sample pitch-interpolated WSOLA/CELT PLC with raised-cosine crossfades, `LossGovernor` + `HighLossWindowGate` + `SmartAutoProbeGate` + `CleanLinkPromoter`, Wi-Fi scan ping-pong damping, glitch-free `scan_shield` decay, BT 10 ms hysteresis gate, Windows 60-second background Wi-Fi scan suppression (`WlanOpenHandle`), and automatic socket rebind on mesh AP roaming.
 - **Studio Clock-Drift Immunity** — Error-relative PI clock controller and a **20-tap Kaiser-windowed sinc fractional resampler** (`44.1 / 48 / 96 kHz`) built for multi-hour sessions without pitch drift or audio XRuns.
-- **Bidirectional Phone-to-PC Microphone (`Phone -> PC` / `Phone -> Spk`)** — Use your Android phone as a low-latency PC microphone for Discord, Zoom, OBS, or Teams over Wi-Fi UDP or USB ADB (`port 65532`), with split Desktop routing controls, automatic Windows 11 **VB-Cable** detection, 4 KiB low-latency Linux PipeWire/PulseAudio pipe streaming, and automatic sink recovery.
+- **Bidirectional Phone-to-PC Microphone (`Phone -> PC` / `Phone -> Spk`)** — Use your Android phone as a low-latency PC microphone for Discord, Zoom, OBS, or Teams over Wi-Fi UDP, **USB Tethering**, or USB ADB (`port 65532`), with split Desktop routing controls, automatic Windows 11 **VB-Cable** detection, 4 KiB low-latency Linux PipeWire/PulseAudio pipe streaming, and automatic sink recovery.
 - **Studio DSP Suite** — Real-time **EQ**, **Compressor**, **Limiter**, and **Spatial / Room 2D** processing built into the Rust audio engine and accessible from Desktop and Android.
 - **Per-App Audio Isolation** — Stream a single game, browser, or media player instead of full system audio using Windows CoreAudio Process Loopback or Linux PipeWire/PulseAudio sink-input routing.
 - **Multi-Device Sync & Party Mode** — Stream from one PC to multiple phones simultaneously (with Group Sync defaulting off until 2+ receivers connect), or broadcast internal Android audio directly from one phone to nearby phones with user-locked codecs.
@@ -148,9 +151,9 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 
 | Port | Protocol | Purpose |
 | --- | --- | --- |
-| `65530` | UDP / ADB TCP | PC-to-Phone primary audio stream (`wire v3`, `0xA5`) and authenticated `ASULCTR3` client feedback |
+| `65530` | UDP (Wi-Fi / USB Tethering) / ADB TCP | PC-to-Phone primary audio stream (`wire v3`, `0xA5`) and authenticated `ASULCTR3` client feedback |
 | `65531` | UDP | Local network auto-discovery beacon |
-| `65532` | UDP / ADB TCP | Phone-to-PC Virtual Microphone (`Phone -> PC` / `Phone -> Spk`) and Party Mode receiver |
+| `65532` | UDP (Wi-Fi / USB Tethering) / ADB TCP | Phone-to-PC Virtual Microphone (`Phone -> PC` / `Phone -> Spk`) and Party Mode receiver |
 
 ## Workspace Layout
 

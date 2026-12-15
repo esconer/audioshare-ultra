@@ -91,7 +91,9 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 ---
 
-## 5. USB ADB Tunnel Fails to Connect
+## 5. USB ADB or USB Tethering Fails to Connect
+
+### USB ADB Tunnel (`127.0.0.1`)
 
 **Symptom:** **USB Mode** stays disconnected or Android cannot reach `127.0.0.1:65530`.
 
@@ -103,6 +105,14 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
   ```
   (If you use manual `adb forward` for custom CLI setups, clear with `adb forward --remove-all`.)
 - Alternatively, switch to **USB Tethering** in Android Settings (zero ADB required).
+
+### USB Tethering (RNDIS/NCM)
+
+**Symptom:** USB Tethering is enabled on Android, but the PC is not discovered over USB, UDP packets time out, or Android still routes over Wi-Fi.
+
+- **Public Network Firewall Block on RNDIS/NCM:** Windows and Linux often classify a newly created USB RNDIS/NCM network interface as a **Public** network and block inbound UDP `65530–65532`. On Windows, click **Open Firewall** in the Desktop GUI (allows UDP `65530–65532` on both Private and Public profiles and purges per-executable `Block` rules); on Linux, allow UDP `65530–65532` in `ufw` or `firewalld`.
+- **Android 17 `ACCESS_LOCAL_NETWORK` Permission:** USB Tethering assigns an RFC1918 local subnet, so Android 17+ requires the **Local Network (`ACCESS_LOCAL_NETWORK`)** permission (unlike `127.0.0.1` USB ADB). Tap **Allow Local Network** in the app or grant it under **Android Settings → Apps → AudioShare Ultra → Permissions**.
+- **Discovery Stays on Wi-Fi:** If both Wi-Fi and USB Tethering are active and auto-discovery keeps picking the Wi-Fi address, open the Desktop **Network** tab, select the PC's USB tether IP address, and connect to that IP directly (or scan its updated QR code).
 
 ---
 
