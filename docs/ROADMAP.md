@@ -86,8 +86,9 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 - **[Done] Clumpy-AP Clock & Stability Hardening (`4b4f4f9`):** Fixed clumpy-AP `ClockSetpointAnchor` dead-zone windup, `wifi_jitter_p95_floor` snap-down, stale `scan_shield` sync, and `low_jitter_fast_acq` p95 gating.
 - **[Done] Rounds 1–3 Bug-Hunt & Zero-Regression Perf Pass (`325b454` → `93cce9a`):** Resolved 22 confirmed bugs across all 7 crates and Android (including multi-subframe Opus late-drop accounting, RT startup version/generation counter ordering, AVX-512 NaN VU lane safety, Listen pill sync, and zero-lost-wakeup `CaptureWakeup`) alongside SIMD `NightModeCompressor`/`NoiseShapedQuantizer`, below-knee `TruePeakLimiter`, lazy WSOLA history, zero-alloc JNI telemetry, Compose state slicing, zero-copy USB bridge fast path, and desktop idle repaint.
 
-### Release Cut (`v1.1.0`)
-- **[Done]** Ran Android Gradle release build & full Rust workspace verification, hardware smoke-tested (Android + Linux), and merged `v1.1-dev → main` for `v1.1.0`.
+### Release Cut (`v1.1.0` → `v1.1.1`)
+- **[Done — `v1.1.0`]** Ran Android Gradle release build & full Rust workspace verification, hardware smoke-tested (Android + Linux), and merged `v1.1-dev → main` for `v1.1.0`.
+- **[Done — `v1.1.1`]** Added minimalist Android PC companion card (`Get PC App` / `USB Setup` modal sheet), standardized `USB ADB` naming across Android & Desktop UI, updated CLI `--help` flags (`--usb`, `--opus`, `--debug`, `--seconds`, `--drift-ppm`, `--loss-pct`), and clarified USB Tethering vs USB ADB docs.
 
 ---
 

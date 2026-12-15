@@ -1,6 +1,6 @@
 # CLI & Diagnostics Reference
 
-The `as-ultra` CLI provides headless host/client streaming, live latency diagnostics, and deterministic network-emulation benchmarks for AudioShare Ultra (`v1.1.0`).
+The `as-ultra` CLI provides headless host/client streaming, live latency diagnostics, and deterministic network-emulation benchmarks for AudioShare Ultra (`v1.1.1`).
 
 ## Commands & Flags
 

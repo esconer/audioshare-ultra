@@ -14,20 +14,20 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-2ea44f)](docs/quick-start.md)
 [![Tests](https://img.shields.io/badge/Tests-795%20Passing%20%7C%2023%20CI%20Gates-brightgreen)](crates/sim-tests/README.md)
 
-AudioShare Ultra (`v1.1.0`) is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone (or secondary PC) into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
+AudioShare Ultra (`v1.1.1`) is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone (or secondary PC) into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
 
 > Inspired by the original [audio-share](https://github.com/mkckr0/audio-share) project, AudioShare Ultra is an independent Rust implementation engineered for deterministic low latency, congested 2.4 GHz Wi-Fi & Bluetooth coexistence, studio 16/24-bit lossless audio, Studio DSP, and cross-platform reliability.
 
 ## Download & Quick Start
 
-1. **Install the free PC host app + Android app:** The Android app requires the free **Windows** or **Linux** PC companion (`AudioShare Ultra`) to stream PC audio or receive Phone Mic audio. Download matching `v1.1.0` desktop and Android `.apk` builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
+1. **Install the free PC host app + Android app:** The Android app requires the free **Windows** or **Linux** PC companion (`AudioShare Ultra`) to stream PC audio or receive Phone Mic audio. Download matching `v1.1.1` desktop and Android `.apk` builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
 2. Launch **AudioShare Ultra** on your PC, choose a 1-click preset (**Balanced**, **Gaming**, or **Audiophile**), and click **Start Host** (allow UDP ports `65530–65532` when prompted by your firewall).
 3. Open the Android app and connect using any of the 3 transport paths:
    - **Wi-Fi:** Join the same Wi-Fi network (grant Local Network access on Android 17 if prompted), then tap your discovered PC or scan the **QR code**.
    - **USB Tethering (easiest wired, zero ADB / Developer Options):** Plug in a USB cable, enable **USB Tethering** in Android Settings (grant Local Network access on Android 17 if prompted), and tap your discovered PC or enter the PC's USB tether IP from the Desktop **Network** tab.
    - **USB ADB (`127.0.0.1`):** Enable **USB Debugging** on Android, plug in over USB, and enable **USB Mode** on the PC host (works without Android 17 Local Network access).
 
-> **Protocol Compatibility (`v1.1.0`):** `v1.1.0` uses **`wire v3`** (`0xA5` / `ASULCTR3`). Keep Desktop and Android on matching `v1.1` builds—mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
+> **Protocol Compatibility (`v1.1.1`):** `v1.1.1` uses **`wire v3`** (`0xA5` / `ASULCTR3`). Keep Desktop and Android on matching `v1.1` builds—mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
 
 Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB / Tethering**, or **Per-App Audio Isolation**? Read the [Quick Start Guide](docs/quick-start.md) or browse the [Documentation Hub](docs/README.md).
 
@@ -98,7 +98,7 @@ Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB 
   </tr>
 </table>
 
-## Key Features (`v1.1.0`)
+## Key Features (`v1.1.1`)
 
 - **1-Click `StreamPreset` Modes & `ASULHST3` Sync** — Unified **Balanced** (adaptive Wi-Fi / Smart Auto), **Gaming** (ultra-low latency with 5 ms lock and USB low-latency pacing), and **Audiophile** (bit-exact 16/24-bit Studio Lossless) presets synchronized host-to-client via **`ASULHST3`** across Host, Client, Android JNI, Desktop GUI, and CLI (`--preset`).
 - **Bit-Perfect Lossless + Native 2.5 / 5.0 / 10.0 ms Opus RLD** — Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16-bit and true 24-bit studio master) with stateless **LPC-RED** lossless packet recovery, plus bundled pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 ms`, `5.0 ms`, and `10.0 ms` stereo frames preserving 2.5 ms CELT lookahead, up to **510 kbps**, with wire v3 RED payload support above the legacy 255 B cap) and automatic zero-lookahead VBR fallback.
@@ -124,7 +124,7 @@ Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB 
 
 ### AudioShare Ultra vs. Typical Wireless Audio Apps
 
-| Capability | AudioShare Ultra (`v1.1.0`) | Typical Closed-Source Wireless Audio Apps |
+| Capability | AudioShare Ultra (`v1.1.1`) | Typical Closed-Source Wireless Audio Apps |
 | --- | --- | --- |
 | **License & Pricing** | 100% Open Source (`GPL-3.0-only`), no ads, no paywalls | Freemium tiers, ads, time/quality limits, or paid unlocks |
 | **Privacy & Drivers** | Local-only LAN/USB, zero accounts, zero kernel drivers | Often require accounts, telemetry, or custom virtual drivers |
@@ -139,7 +139,7 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 
 | Guide | What It Covers |
 | --- | --- |
-| [Documentation Hub](docs/README.md) | Overview of all `v1.1.0` guides, `wire v3` highlights, and release compatibility |
+| [Documentation Hub](docs/README.md) | Overview of all `v1.1.1` guides, `wire v3` highlights, and release compatibility |
 | [Quick Start Guide](docs/quick-start.md) | Windows, Linux, and Android 8.0–17 setup, presets, QR/PIN pairing, Virtual Mic, Per-App Isolation, and USB modes |
 | [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3`) protocol, 16/24-bit LPC + LPC-RED, 2.5/5/10 ms Opus RLD, SmartAuto, Studio DSP, and AEAD security |
 | [CLI & Diagnostics Reference](docs/cli-and-diagnostics.md) | `as-ultra` commands (`--preset`, `benchmark --opus`, `soak`), telemetry counters, and `sim_probe` |

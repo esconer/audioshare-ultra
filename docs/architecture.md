@@ -1,6 +1,6 @@
-# AudioShare Ultra Architecture & Real-Time Audio Engine (`v1.1.0`)
+# AudioShare Ultra Architecture & Real-Time Audio Engine (`v1.1.1`)
 
-AudioShare Ultra is a seven-crate Rust workspace paired with a native Kotlin/Jetpack Compose Android client (`v1.1.0`). All real-time audio capture, packetization, `wire v3` framing, ChaCha20-Poly1305 AEAD cryptography, adaptive codecs, packet-loss concealment (PLC), Kaiser-sinc resampling, and Studio DSP execute in Rust (`crates/protocol`, `crates/host-engine`, `crates/client-engine`).
+AudioShare Ultra is a seven-crate Rust workspace paired with a native Kotlin/Jetpack Compose Android client (`v1.1.1`). All real-time audio capture, packetization, `wire v3` framing, ChaCha20-Poly1305 AEAD cryptography, adaptive codecs, packet-loss concealment (PLC), Kaiser-sinc resampling, and Studio DSP execute in Rust (`crates/protocol`, `crates/host-engine`, `crates/client-engine`).
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
     Rx -. "ASULCTR3 (48 B HMAC-SHA256)\ntrue_loss, late_drop, jitter_p95,\nowd_gradient, StreamPreset (42/43/44)" .-> HostGov
 ```
 
-## Workspace Architecture (`v1.1.0`)
+## Workspace Architecture (`v1.1.1`)
 
 | Crate / Directory | Responsibility |
 | --- | --- |
@@ -25,7 +25,7 @@ flowchart LR
 | `crates/desktop-gui` | Native `egui` Studio Console v4 desktop interface (Windows & Linux) with Carbon-Obsidian Dark & Braun Warm Aluminum Light themes, live PPM meters, machined faders, Speaker Ping, and 30s WAV replay |
 | `crates/cli` | `as-ultra` headless host, client, `--preset` control, `benchmark [--opus]`, and `soak` CLI |
 | `crates/sim-tests` | Deterministic network emulator (loss, clumps, drift, jitter, Dolby/BT HAL bursts, mesh roam, 30% bursty loss), `ci_quality_gate` (**23 gates**), `extreme_loss_tests`, `property_engine_invariants`, and `sim_probe` across **815 workspace tests** (795 default + 20 `#[ignore]`) |
-| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.0`, `versionCode 27`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
+| `android/` | Kotlin + Jetpack Compose Android app (`v1.1.1`, `versionCode 28`, `minSdk 26`, `compileSdk 37`, `targetSdk 37`), modular Studio Obsidian / Material You UI, AAudio Exclusive MMAP + shared Dolby/BT routing, per-app `AudioPlaybackCapture`, Wake-on-LAN, and `ACCESS_LOCAL_NETWORK` permission flow |
 
 ## `wire v3` Transport & Control Protocol
 
