@@ -1,6 +1,12 @@
 package com.audioshare.ultra.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -10,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,18 +40,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,10 +66,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +87,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+
+private const val PC_APP_RELEASES_URL = "https://github.com/esconer/audioshare-ultra/releases"
+
+private enum class PcSetupTab(val label: String) {
+    WIFI("Wi-Fi"),
+    USB_TETHER("USB Tether"),
+    USB_ADB("USB ADB")
+}
 
 @Composable
 fun ConnectStageScreen(
@@ -100,6 +124,8 @@ fun ConnectStageScreen(
 ) {
     val tokens = LocalStudioTokens.current
     var showAddWolDialog by rememberSaveable { mutableStateOf(false) }
+    var showPcSetupSheet by rememberSaveable { mutableStateOf(false) }
+    var pcSetupInitialTabIndex by rememberSaveable { mutableIntStateOf(PcSetupTab.WIFI.ordinal) }
 
     BoxWithConstraints(
         modifier = modifier
@@ -280,7 +306,11 @@ fun ConnectStageScreen(
                             onConnectLastHost = onConnectLastHost,
                             onWakeWolHost = onWakeWolHost,
                             onRemoveWolHost = onRemoveWolHost,
-                            onAddWolClick = { showAddWolDialog = true }
+                            onAddWolClick = { showAddWolDialog = true },
+                            onOpenPcSetupGuide = { tab ->
+                                pcSetupInitialTabIndex = tab.ordinal
+                                showPcSetupSheet = true
+                            }
                         )
                     }
                     Column(
@@ -306,7 +336,11 @@ fun ConnectStageScreen(
                     onConnectLastHost = onConnectLastHost,
                     onWakeWolHost = onWakeWolHost,
                     onRemoveWolHost = onRemoveWolHost,
-                    onAddWolClick = { showAddWolDialog = true }
+                    onAddWolClick = { showAddWolDialog = true },
+                    onOpenPcSetupGuide = { tab ->
+                        pcSetupInitialTabIndex = tab.ordinal
+                        showPcSetupSheet = true
+                    }
                 )
 
                 SendFromPhoneCard(onClick = onQuickParty)
@@ -331,6 +365,14 @@ fun ConnectStageScreen(
                 ok
             },
             onDismiss = { showAddWolDialog = false }
+        )
+    }
+
+    if (showPcSetupSheet) {
+        val initialTab = PcSetupTab.entries.getOrElse(pcSetupInitialTabIndex) { PcSetupTab.WIFI }
+        PcSetupGuideSheet(
+            initialTab = initialTab,
+            onDismiss = { showPcSetupSheet = false }
         )
     }
 }
@@ -392,7 +434,7 @@ private fun RadarStatusBanner(
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Local Network & USB Ready",
+                    text = if (hostCount > 0) "Local Network & USB Ready" else "Listening for your PC",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.textPrimary,
@@ -403,7 +445,7 @@ private fun RadarStatusBanner(
                     text = if (hostCount > 0) {
                         "$hostCount host(s) online · Wi-Fi & USB"
                     } else {
-                        "Scanning LAN & USB for hosts..."
+                        "Wi-Fi · USB Tethering · USB ADB"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.textSecondary,
@@ -450,7 +492,8 @@ private fun HostsAndWolSection(
     onConnectLastHost: () -> Unit,
     onWakeWolHost: (WolHostEntry) -> Unit,
     onRemoveWolHost: (mac: String) -> Unit,
-    onAddWolClick: () -> Unit
+    onAddWolClick: () -> Unit,
+    onOpenPcSetupGuide: (PcSetupTab) -> Unit
 ) {
     val tokens = LocalStudioTokens.current
     val hasRealSavedHost = lastHostAddress.isNotBlank() && lastHostAddress != "192.168.42.129:65530"
@@ -599,36 +642,142 @@ private fun HostsAndWolSection(
                 }
             }
         }
-    } else {
-        FlagshipCard(contentPadding = 14.dp, contentSpacing = 10.dp) {
-            Text(
-                text = "No Online PCs Detected Yet",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = tokens.textPrimary
-            )
-            Text(
-                text = "Open AudioShare Ultra on your PC on the same Wi-Fi, or tap USB Direct below.",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.textSecondary
-            )
-            if (hasRealSavedHost) {
-                FlagshipSecondaryButton(
-                    onClick = onConnectLastHost,
-                    enabled = !awaitingConnectResult,
+    } else if (!hasRealSavedHost) {
+        FlagshipCard(contentPadding = 14.dp, contentSpacing = 12.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(tokens.accentSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Computer,
+                        contentDescription = null,
+                        tint = tokens.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = "Requires Free PC App",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.textPrimary
+                    )
+                    Text(
+                        text = "Install AudioShare Ultra on Windows or Linux to stream audio over Wi-Fi, USB Tethering, or USB ADB.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary
+                    )
+                }
+            }
+
+            HorizontalDivider(color = tokens.borderHair)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlagshipPrimaryButton(
+                    onClick = { onOpenPcSetupGuide(PcSetupTab.WIFI) },
+                    modifier = Modifier
+                        .weight(1f)
                         .heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Reconnect Last: ${AudioEngineService.extractHostAddress(lastHostAddress)}",
+                        text = "Get PC App",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                FlagshipSecondaryButton(
+                    onClick = { onOpenPcSetupGuide(PcSetupTab.USB_TETHER) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Usb,
+                        contentDescription = null,
+                        tint = tokens.accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "USB Setup",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+        }
+    } else {
+        FlagshipCard(contentPadding = 14.dp, contentSpacing = 10.dp) {
+            Text(
+                text = "Waiting for Your PC",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = tokens.textPrimary
+            )
+            Text(
+                text = "Open AudioShare Ultra on your PC over Wi-Fi, USB Tethering, or USB ADB.",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textSecondary
+            )
+            FlagshipSecondaryButton(
+                onClick = onConnectLastHost,
+                enabled = !awaitingConnectResult,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = "Reconnect Last: ${AudioEngineService.extractHostAddress(lastHostAddress)}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onOpenPcSetupGuide(PcSetupTab.WIFI) }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "PC download & USB Tethering guide",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = tokens.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -852,7 +1001,7 @@ private fun ConnectActionButtonsRow(
             ) {
                 ConnectActionButton(
                     icon = Icons.Rounded.Usb,
-                    label = "USB Direct",
+                    label = "USB ADB",
                     tint = tokens.accent,
                     fontWeight = FontWeight.Bold,
                     borderColor = tokens.accent.copy(alpha = 0.35f),
@@ -888,7 +1037,7 @@ private fun ConnectActionButtonsRow(
             ) {
                 ConnectActionButton(
                     icon = Icons.Rounded.Usb,
-                    label = "USB Direct",
+                    label = "USB ADB",
                     tint = tokens.accent,
                     fontWeight = FontWeight.Bold,
                     borderColor = tokens.accent.copy(alpha = 0.35f),
@@ -1010,4 +1159,420 @@ private fun AddWolHostDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PcSetupGuideSheet(
+    initialTab: PcSetupTab,
+    onDismiss: () -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedTabIndex by rememberSaveable(initialTab) { mutableIntStateOf(initialTab.ordinal) }
+    val selectedTab = PcSetupTab.entries.getOrElse(selectedTabIndex) { PcSetupTab.WIFI }
+
+    FlagshipModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "PC App & Setup Guide",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Windows & Linux companion · Wi-Fi or USB",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.surface2)
+                            .border(1.dp, tokens.borderHair, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = tokens.textSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = tokens.borderHair, modifier = Modifier.padding(top = 4.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Top card: Free PC App download & share
+                FlagshipSubCard(contentPadding = 12.dp, contentSpacing = 10.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(tokens.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Computer,
+                                contentDescription = null,
+                                tint = tokens.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Free PC App (Windows & Linux)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = PC_APP_RELEASES_URL,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = tokens.accent,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FlagshipPrimaryButton(
+                            onClick = {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "AudioShare Ultra PC App")
+                                    putExtra(
+                                        Intent.EXTRA_TEXT,
+                                        "Download AudioShare Ultra for Windows & Linux: $PC_APP_RELEASES_URL"
+                                    )
+                                }
+                                runCatching {
+                                    context.startActivity(
+                                        Intent.createChooser(sendIntent, "Send PC App Link")
+                                    )
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "Unable to open share menu",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Send to PC",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FlagshipSecondaryButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(
+                                    ClipData.newPlainText("AudioShare Ultra PC App", PC_APP_RELEASES_URL)
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "PC app link copied",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = tokens.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Copy Link",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // 3-way segmented selector: Wi-Fi | USB Tether | USB ADB
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(tokens.surface2)
+                        .border(1.dp, tokens.borderHair, RoundedCornerShape(14.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PcSetupTab.entries.forEach { tab ->
+                        val isSelected = tab == selectedTab
+                        val segmentShape = RoundedCornerShape(10.dp)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                                .clip(segmentShape)
+                                .background(if (isSelected) tokens.accentSoft else Color.Transparent)
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(
+                                            1.dp,
+                                            tokens.accent.copy(alpha = 0.45f),
+                                            segmentShape
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { selectedTabIndex = tab.ordinal }
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tab.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) tokens.accent else tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Mode-specific setup steps
+                FlagshipSubCard(contentPadding = 12.dp, contentSpacing = 10.dp) {
+                    when (selectedTab) {
+                        PcSetupTab.WIFI -> {
+                            Text(
+                                text = "Wi-Fi Automatic Radar",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.textPrimary
+                            )
+                            SetupStepRow(
+                                step = "1",
+                                text = "Open AudioShare Ultra on your PC and click Start Host."
+                            )
+                            SetupStepRow(
+                                step = "2",
+                                text = "Your PC appears on Studio Radar automatically on the same Wi-Fi, or tap Scan QR."
+                            )
+                        }
+
+                        PcSetupTab.USB_TETHER -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "USB Tethering",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.textPrimary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = tokens.accentSoft,
+                                    border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
+                                ) {
+                                    Text(
+                                        text = "< 17 ms · No ADB Needed",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tokens.accent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            SetupStepRow(
+                                step = "1",
+                                text = "Plug in a USB cable and enable USB Tethering in Android Settings (no Developer Options required)."
+                            )
+                            SetupStepRow(
+                                step = "2",
+                                text = "Start AudioShare Ultra on your PC and connect directly to your PC's USB IP."
+                            )
+                            FlagshipSecondaryButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+                                    }.onFailure {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                                        }.onFailure {
+                                            Toast.makeText(
+                                                context,
+                                                "Unable to open Android Settings",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Open Tethering Settings",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        PcSetupTab.USB_ADB -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "USB ADB Tunnel",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.textPrimary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = tokens.accentSoft,
+                                    border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f))
+                                ) {
+                                    Text(
+                                        text = "127.0.0.1",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tokens.accent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            SetupStepRow(
+                                step = "1",
+                                text = "Enable USB Debugging on Android and connect your phone to your PC via USB."
+                            )
+                            SetupStepRow(
+                                step = "2",
+                                text = "Tap USB ADB below Studio Radar — works without Wi-Fi or Android 17 Local Network permission."
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupStepRow(
+    step: String,
+    text: String
+) {
+    val tokens = LocalStudioTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(tokens.accentSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = step,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = tokens.accent
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.textSecondary,
+            modifier = Modifier.weight(1f)
+        )
+    }
 }
