@@ -13,7 +13,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Shipped on `main`**)
 
-**Branch:** `v1.1-dev` (audited through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
+**Branch:** `main` (`v1.1.0`, merged from `v1.1-dev` through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).

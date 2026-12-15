@@ -1484,7 +1484,7 @@ private fun HeroAudioHaloCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "No audio received yet — check PC firewall, PIN, or switch to USB Direct.",
+                        text = "No audio received yet — check PC firewall, PIN, or switch to USB ADB.",
                         fontSize = 11.sp,
                         color = tokens.warn
                     )
@@ -1514,7 +1514,7 @@ private fun HeroAudioHaloCard(
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = "USB Direct",
+                                    text = "USB ADB",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = tokens.textPrimary,

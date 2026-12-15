@@ -3873,7 +3873,7 @@ impl AudioShareApp {
                             }
                             self.save_persistent_config();
                             self.show_toast(
-                                "USB ADB ready: connect phone via USB with USB Debugging enabled (or tap USB in the phone app).",
+                                "USB ADB ready: connect phone via USB with USB Debugging enabled and tap USB ADB in the phone app (or use USB Tethering with no ADB).",
                             );
                         }
             });

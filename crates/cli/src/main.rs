@@ -107,14 +107,18 @@ fn print_usage() {
     println!("  as-ultra benchmark [--opus]           Run Wi-Fi Loss & Latency Benchmark");
     println!("  as-ultra soak [--seconds N] [--drift-ppm D] [--loss-pct P] [--opus]");
     println!();
-    println!("  --preset <MODE>  Select streaming preset: balanced (default), gaming, or audiophile.");
-    println!("  --opus           In `benchmark`, also measure Opus RLD CPU time & size reduction.");
-    println!("  --latency-debug  Show the live component latency breakdown.");
-    println!("                   Also enabled by AUDIOSHARE_LATENCY_DEBUG=1.");
-    println!("  --vbr            Use the zero-lookahead pure-Rust VBR fallback instead");
-    println!("                   of the default bundled Opus RLD compressed codec.");
-    println!("  --pin <PIN>      Encrypt the session with the given pairing PIN.");
+    println!("  --preset <MODE>   Select streaming preset: balanced (default), gaming, or audiophile.");
+    println!("  --usb             Optimize host framing for wired USB ADB or USB Tethering (1 sf / 2.5 ms).");
+    println!("  --opus            In `benchmark`/`soak`, also use or benchmark Opus RLD.");
+    println!("  --latency-debug   Show the live component latency breakdown (alias: --debug).");
+    println!("                    Also enabled by AUDIOSHARE_LATENCY_DEBUG=1.");
+    println!("  --vbr             Use the zero-lookahead pure-Rust VBR fallback instead");
+    println!("                    of the default bundled Opus RLD compressed codec.");
+    println!("  --pin <PIN>       Encrypt the session with the given pairing PIN.");
     println!("  --virtual-speaker Route system audio through the virtual speaker.");
+    println!("  --seconds <N>     In `soak`, duration in seconds (>= 1, default 60).");
+    println!("  --drift-ppm <D>   In `soak`, simulated clock drift in ppm (default -200).");
+    println!("  --loss-pct <P>    In `soak`, simulated packet loss % (0..=100, default 3).");
 }
 
 fn has_latency_debug_flag(args: &[String]) -> bool {
