@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
@@ -4200,6 +4200,8 @@ pub struct ClientEngine {
     session_key: Arc<Mutex<Option<SessionKey>>>,
     /// Bumped on every key swap so the RX loop knows to refresh its cache.
     key_version: Arc<AtomicU64>,
+    active_server_addr: Arc<Mutex<SocketAddr>>,
+    pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
     packet_trace: Arc<Mutex<PacketTraceRing>>,
     audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
     adb_bridge: Option<AdbTcpClientBridge>,
@@ -4377,6 +4379,11 @@ impl ClientEngine {
         let audio_snapshot = Arc::new(Mutex::new(AudioSnapshotRing::new()));
         let audio_snapshot_clone = Arc::clone(&audio_snapshot);
 
+        let active_server_addr = Arc::new(Mutex::new(effective_config.server_addr));
+        let active_server_addr_clone = Arc::clone(&active_server_addr);
+        let pending_rebind_target = Arc::new(Mutex::new(None));
+        let pending_rebind_target_clone = Arc::clone(&pending_rebind_target);
+
         let rx_handle = std::thread::Builder::new()
             .name("as-ultra-client-rx".into())
             .spawn(move || {
@@ -4410,6 +4417,8 @@ impl ClientEngine {
                     key_version_clone,
                     packet_trace_clone,
                     audio_snapshot_clone,
+                    active_server_addr_clone,
+                    pending_rebind_target_clone,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -4432,6 +4441,8 @@ impl ClientEngine {
             telemetry,
             session_key,
             key_version,
+            active_server_addr,
+            pending_rebind_target,
             packet_trace,
             audio_snapshot,
             adb_bridge,
@@ -4518,6 +4529,81 @@ impl ClientEngine {
     /// Trigger an immediate (<50 ms) UDP socket rebind (e.g. on Wi-Fi roam/wake).
     pub fn request_socket_rebind(&self) {
         self.telemetry.request_socket_rebind();
+    }
+
+    /// Plan a Wi-Fi LAN -> USB-C fast-rebind handoff target.
+    ///
+    /// Validates ADB reverse loopback (`127.0.0.1` / `::1`) and RFC1918 / IPv6
+    /// ULA USB tethering gateway addresses, prevents redundant rebinds when
+    /// already streaming over loopback or the same `/24` USB tethering subnet,
+    /// and rejects unspecified, multicast, broadcast, link-local, or public IPs.
+    pub fn plan_usb_handoff_target(
+        current_host: IpAddr,
+        usb_candidate: IpAddr,
+    ) -> Option<IpAddr> {
+        if current_host.is_unspecified() || current_host.is_multicast() {
+            return None;
+        }
+        if !Self::is_valid_usb_handoff_ip(usb_candidate) {
+            return None;
+        }
+        if current_host == usb_candidate || current_host.is_loopback() {
+            return None;
+        }
+        if let (IpAddr::V4(cur), IpAddr::V4(cand)) = (current_host, usb_candidate) {
+            if cur.is_private()
+                && cand.is_private()
+                && cur.octets()[..3] == cand.octets()[..3]
+            {
+                return None;
+            }
+        }
+        Some(usb_candidate)
+    }
+
+    fn is_valid_usb_handoff_ip(ip: IpAddr) -> bool {
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_broadcast() || v4.is_link_local() {
+                    return false;
+                }
+                v4.is_loopback() || v4.is_private()
+            }
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+
+    /// Stage a validated USB-C fast-rebind target and trigger an immediate UDP
+    /// socket rebind on the RX loop without touching any lock on the packet hot
+    /// path. Returns `None` if `usb_candidate` is invalid, port `0`, or
+    /// redundant with the current host endpoint.
+    pub fn set_rebind_target(&self, usb_candidate: SocketAddr) -> Option<SocketAddr> {
+        if usb_candidate.port() == 0 {
+            return None;
+        }
+        let current = *self
+            .active_server_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let planned_ip = Self::plan_usb_handoff_target(current.ip(), usb_candidate.ip())?;
+        let planned = SocketAddr::new(planned_ip, usb_candidate.port());
+        *self
+            .pending_rebind_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(planned);
+        self.telemetry.request_socket_rebind();
+        Some(planned)
+    }
+
+    /// Returns the currently active host endpoint observed by this client.
+    pub fn active_server_addr(&self) -> SocketAddr {
+        *self
+            .active_server_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Trigger a 180 ms 1 kHz Hann-enveloped acoustic role-identification ping
@@ -4729,8 +4815,8 @@ impl ClientEngine {
     #[allow(clippy::too_many_arguments)]
     fn realtime_rx_and_dsp_loop(
         mut socket: UdpSocket,
-        config: ClientConfig,
-        effective_server_addr: SocketAddr,
+        mut config: ClientConfig,
+        mut effective_server_addr: SocketAddr,
         startup_options: ClientStartupOptions,
         burst_fifo: Arc<BurstDecouplerRing>,
         #[cfg(not(target_os = "android"))] desktop_stream: &mut Option<DesktopStreamHandle>,
@@ -4741,6 +4827,8 @@ impl ClientEngine {
         key_version: Arc<AtomicU64>,
         packet_trace: Arc<Mutex<PacketTraceRing>>,
         audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
+        active_server_addr: Arc<Mutex<SocketAddr>>,
+        pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
     ) {
         let mut sequencer = ZeroJitterSequencer::new();
         let mut resampler = ClockDriftResampler::new();
@@ -5391,6 +5479,27 @@ impl ClientEngine {
                                 })
                                 .unwrap_or(true)));
                 if rebind_due {
+                    if forced_rebind_requested {
+                        let staged = pending_rebind_target
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(new_target) = staged {
+                            if !new_target.ip().is_loopback()
+                                && Self::plan_usb_handoff_target(
+                                    effective_server_addr.ip(),
+                                    new_target.ip(),
+                                )
+                                .is_some()
+                            {
+                                config.server_addr = new_target;
+                                effective_server_addr = new_target;
+                                *active_server_addr
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = new_target;
+                            }
+                        }
+                    }
                     last_socket_rebind = Some(pass_now);
                     match rebind_client_udp_socket(config.server_addr) {
                         Ok(new_socket) => {
@@ -11760,6 +11869,111 @@ mod tests {
         tel.request_socket_rebind();
         tel.request_socket_rebind();
         assert_eq!(tel.force_rebind_seq.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_plan_usb_handoff_target_wifi_to_adb_loopback() {
+        let wifi_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let adb_v6: IpAddr = "::1".parse().unwrap();
+
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, adb_v4),
+            Some(adb_v4)
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, adb_v6),
+            Some(adb_v6)
+        );
+    }
+
+    #[test]
+    fn test_plan_usb_handoff_target_wifi_to_usb_tethering_subnet() {
+        let wifi_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let tether_192: IpAddr = "192.168.42.129".parse().unwrap();
+        let tether_10: IpAddr = "10.0.12.1".parse().unwrap();
+        let tether_172: IpAddr = "172.16.8.1".parse().unwrap();
+        let tether_ula: IpAddr = "fd12:3456:789a::1".parse().unwrap();
+
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, tether_192),
+            Some(tether_192)
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, tether_10),
+            Some(tether_10)
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, tether_172),
+            Some(tether_172)
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(wifi_ip, tether_ula),
+            Some(tether_ula)
+        );
+    }
+
+    #[test]
+    fn test_plan_usb_handoff_target_already_on_usb_noop() {
+        let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let adb_v6: IpAddr = "::1".parse().unwrap();
+        let tether_gw: IpAddr = "192.168.42.129".parse().unwrap();
+        let tether_peer: IpAddr = "192.168.42.1".parse().unwrap();
+
+        // Already on ADB loopback -> no-op even if a tether candidate appears
+        assert_eq!(ClientEngine::plan_usb_handoff_target(adb_v4, adb_v4), None);
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(adb_v4, tether_gw),
+            None
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(adb_v6, adb_v4),
+            None
+        );
+        // Already on the exact USB tether IP or same /24 USB tether subnet -> no-op
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(tether_gw, tether_gw),
+            None
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(tether_gw, tether_peer),
+            None
+        );
+    }
+
+    #[test]
+    fn test_plan_usb_handoff_target_rejects_invalid_and_non_private_ips() {
+        let wifi_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let invalid_candidates: [&str; 9] = [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+            "169.254.1.1",
+            "8.8.8.8",
+            "1.1.1.1",
+            "2001:4860:4860::8888",
+        ];
+        for raw in invalid_candidates {
+            let cand: IpAddr = raw.parse().unwrap();
+            assert_eq!(
+                ClientEngine::plan_usb_handoff_target(wifi_ip, cand),
+                None,
+                "expected invalid USB candidate {raw} to be rejected"
+            );
+        }
+
+        // Unspecified or multicast current host is also rejected
+        let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target("0.0.0.0".parse().unwrap(), adb_v4),
+            None
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target("224.0.0.251".parse().unwrap(), adb_v4),
+            None
+        );
     }
 
     #[test]

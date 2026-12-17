@@ -2,10 +2,15 @@ package com.audioshare.ultra.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.service.SnapshotExportResult
+import com.audioshare.ultra.service.UsbHandoffCandidate
+import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -244,6 +249,105 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val _partyPeers = MutableStateFlow<List<PartyPeerUiState>>(emptyList())
     val partyPeers: StateFlow<List<PartyPeerUiState>> = _partyPeers.asStateFlow()
     private var tickCounter = 0
+
+    private val usbHandoffMonitor = UsbHandoffMonitor(
+        context = app,
+        initialAutoEnabled = prefs.getBoolean("auto_usb_handoff_enabled", true)
+    )
+    val usbHandoffAvailable: StateFlow<UsbHandoffCandidate?> = usbHandoffMonitor.availableCandidate
+    val autoUsbHandoffEnabled: StateFlow<Boolean> = usbHandoffMonitor.autoUsbHandoffEnabled
+
+    init {
+        usbHandoffMonitor.start(
+            scope = viewModelScope,
+            portProvider = { UsbHandoffMonitor.extractPort(_uiState.value.hostAddress) },
+            discoveredUsbHostIpProvider = {
+                _uiState.value.discoveredHosts.firstOrNull { it.isUsb }?.addr
+            }
+        )
+    }
+
+    fun setAutoUsbHandoffEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_usb_handoff_enabled", enabled).apply()
+        usbHandoffMonitor.setAutoUsbHandoffEnabled(enabled)
+    }
+
+    /**
+     * Switches from the current Wi-Fi host to the detected USB-C endpoint
+     * (`127.0.0.1` ADB reverse or USB tethering gateway) while preserving
+     * pairing PIN, gain, and stream preset, and nudging fast socket rebind.
+     */
+    fun triggerUsbFastHandoff(context: Context = getApplication()): Boolean {
+        val state = _uiState.value
+        val candidate = UsbHandoffMonitor.planWifiToUsbHandoff(
+            currentHostAddress = state.hostAddress,
+            candidate = usbHandoffAvailable.value
+        ) ?: return false
+
+        val port = UsbHandoffMonitor.extractPort(state.hostAddress)
+        val targetAddr = candidate.toHostAddress(port)
+        val cleanPin = state.pinCode.trim().ifEmpty {
+            HostPinStore.getPin(prefs, targetAddr).trim()
+        }
+
+        prefs.edit().putString("last_host_addr", targetAddr).apply()
+        HostPinStore.savePin(prefs, targetAddr, cleanPin)
+
+        runCatching {
+            AudioEngineService.nativeSetStartupPreferences(
+                state.streamPreset,
+                AudioEngineService.qualityModeToMediaCmd(state.qualityMode),
+                AudioEngineService.bitrateKbpsToMediaCmd(state.compressedBitrateKbps)
+            )
+        }
+
+        _uiState.update {
+            it.copy(
+                hostAddress = targetAddr,
+                pinCode = cleanPin,
+                selectedTab = 0,
+                awaitingConnectResult = true,
+                connectAttemptId = it.connectAttemptId + 1,
+                lastHandledAuthFailures = 0L,
+                manualAuthError = null,
+                manualAuthInfo = null,
+                pendingAuthFailureAbort = false,
+                manualPinTargetOnly = false,
+                protocolMismatchDismissed = false
+            )
+        }
+        AudioEngineService.resetProtocolMismatchState()
+        resetTelemetry()
+
+        val intent = Intent(context, AudioEngineService::class.java).apply {
+            putExtra("HOST_ADDR", targetAddr)
+            putExtra("IS_USB", true)
+            putExtra("GAIN_DB", state.preampGainDb)
+            putExtra("PIN", cleanPin)
+        }
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            _uiState.update { it.copy(awaitingConnectResult = false) }
+            return false
+        }
+        if (state.isConnected) {
+            runCatching { AudioEngineService.nativeTriggerSocketRebind() }
+        }
+        usbHandoffMonitor.clearAvailableCandidate()
+        return true
+    }
+
+    override fun onCleared() {
+        usbHandoffMonitor.stop()
+        super.onCleared()
+    }
 
     private fun loadInitial(): AudioShareUiState {
         val savedBitrate = prefs.getInt("target_bitrate_kbps", 256).let {
