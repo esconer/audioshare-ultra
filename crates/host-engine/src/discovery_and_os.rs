@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::media_metadata::NowPlayingMetadata;
 use crate::HostTelemetry;
 
 pub const DISCOVERY_PORT: u16 = 65531;
@@ -216,6 +217,27 @@ fn beacon_payload_with_mac(
     }
 }
 
+/// Build a discovery beacon payload with optional trailing Wake-on-LAN MAC
+/// (`|mac=...`) and optional text-only "Now Playing" metadata
+/// (`|np_state=...|np_title=...|np_artist=...`).
+///
+/// 100% backward-compatible with v1.1.x clients, which only parse the first
+/// three `|`-delimited fields (`hostname|port|enc`) and ignore trailing keys.
+pub fn beacon_payload_with_metadata(
+    host_label: &str,
+    stream_port: u16,
+    encrypted: bool,
+    mac: Option<&str>,
+    now_playing: Option<&NowPlayingMetadata>,
+) -> String {
+    let mut payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
+    if let Some(np_fields) = now_playing.and_then(NowPlayingMetadata::to_beacon_fields) {
+        payload.push('|');
+        payload.push_str(&np_fields);
+    }
+    payload
+}
+
 /// Parse the `[hostname]|[port]|[enc][|mac=AA:BB:CC:DD:EE:FF]` body of a
 /// discovery beacon.
 fn parse_beacon_fields_with_mac(rest: &str) -> Option<(&str, u16, bool, Option<String>)> {
@@ -239,6 +261,18 @@ fn parse_beacon_fields_with_mac(rest: &str) -> Option<(&str, u16, bool, Option<S
 #[allow(dead_code)]
 fn parse_beacon_fields(rest: &str) -> Option<(&str, u16, bool)> {
     parse_beacon_fields_with_mac(rest).map(|(hostname, port, encrypted, _)| (hostname, port, encrypted))
+}
+
+/// Parsed fields from a discovery beacon body:
+/// `(hostname, stream_port, encrypted, optional_mac, optional_now_playing)`.
+pub type ParsedBeaconFields<'a> = (&'a str, u16, bool, Option<String>, Option<NowPlayingMetadata>);
+
+/// Parse a discovery beacon body including optional MAC and text-only
+/// "Now Playing" metadata attributes.
+pub fn parse_beacon_fields_with_metadata(rest: &str) -> Option<ParsedBeaconFields<'_>> {
+    let (hostname, port, encrypted, mac) = parse_beacon_fields_with_mac(rest)?;
+    let now_playing = NowPlayingMetadata::from_beacon_fields(rest);
+    Some((hostname, port, encrypted, mac, now_playing))
 }
 
 /// Docker/WSL/VMware/VirtualBox, VPN/tunnel, and bridge interfaces are not real
@@ -386,6 +420,21 @@ impl DiscoveryBeacon {
         )
     }
 
+    /// Start a discovery beacon bound to [`HostTelemetry`] so optional
+    /// Wake-on-LAN MAC and text-only "Now Playing" metadata are advertised
+    /// automatically in a backward-compatible way.
+    pub fn start_with_telemetry(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        telemetry: Arc<HostTelemetry>,
+    ) -> Self {
+        let host_mac = telemetry
+            .host_mac_address()
+            .or_else(detect_primary_mac_address);
+        Self::start_inner(stream_port, host_label, encrypted, host_mac, Some(telemetry))
+    }
+
     /// Start a discovery beacon with an explicit optional Wake-on-LAN MAC
     /// address (validated and normalized before transmission).
     pub fn start_with_encryption_and_mac(
@@ -393,6 +442,16 @@ impl DiscoveryBeacon {
         host_label: String,
         encrypted: Arc<AtomicBool>,
         host_mac: Option<String>,
+    ) -> Self {
+        Self::start_inner(stream_port, host_label, encrypted, host_mac, None)
+    }
+
+    fn start_inner(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        host_mac: Option<String>,
+        telemetry: Option<Arc<HostTelemetry>>,
     ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let run_clone = Arc::clone(&running);
@@ -412,17 +471,21 @@ impl DiscoveryBeacon {
                 let mut iface_targets: Vec<(Ipv4Addr, SocketAddr)> = Vec::new();
                 let mut last_iface_scan: Option<Instant> = None;
                 let mut last_encrypted: Option<bool> = None;
+                let mut last_now_playing: Option<NowPlayingMetadata> = None;
                 let mut cached_payload = String::new();
                 while run_clone.load(Ordering::Relaxed) {
                     let enc = encrypted.load(Ordering::Relaxed);
-                    if last_encrypted != Some(enc) {
-                        cached_payload = beacon_payload_with_mac(
+                    let current_np = telemetry.as_ref().and_then(|t| t.now_playing());
+                    if last_encrypted != Some(enc) || last_now_playing != current_np {
+                        cached_payload = beacon_payload_with_metadata(
                             &host_label,
                             stream_port,
                             enc,
                             normalized_mac.as_deref(),
+                            current_np.as_ref(),
                         );
                         last_encrypted = Some(enc);
+                        last_now_playing = current_np;
                     }
                     let payload = cached_payload.as_str();
                     let _ = sock.send_to(
@@ -502,6 +565,7 @@ pub struct DiscoveryScanner {
     paused: Arc<AtomicBool>,
     hosts: Arc<Mutex<HashMap<SocketAddr, DiscoveredHost>>>,
     host_macs: Arc<Mutex<HashMap<SocketAddr, String>>>,
+    host_now_playing: Arc<Mutex<HashMap<SocketAddr, NowPlayingMetadata>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -511,10 +575,12 @@ impl DiscoveryScanner {
         let paused = Arc::new(AtomicBool::new(false));
         let hosts = Arc::new(Mutex::new(HashMap::<SocketAddr, DiscoveredHost>::new()));
         let host_macs = Arc::new(Mutex::new(HashMap::<SocketAddr, String>::new()));
+        let host_now_playing = Arc::new(Mutex::new(HashMap::<SocketAddr, NowPlayingMetadata>::new()));
         let run_clone = Arc::clone(&running);
         let paused_clone = Arc::clone(&paused);
         let hosts_clone = Arc::clone(&hosts);
         let host_macs_clone = Arc::clone(&host_macs);
+        let host_now_playing_clone = Arc::clone(&host_now_playing);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-scanner".into())
@@ -549,7 +615,7 @@ impl DiscoveryScanner {
                     }
                 }
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-                let mut buf = [0u8; 256];
+                let mut buf = [0u8; 1024];
                 let mut last_mcast_refresh = Instant::now();
                 let mut last_prune = Instant::now();
 
@@ -598,14 +664,17 @@ impl DiscoveryScanner {
                         }
                         if let Ok(msg) = std::str::from_utf8(&buf[..len]) {
                             if let Some(rest) = msg.strip_prefix(BEACON_PREFIX) {
-                                if let Some((hostname, port, encrypted, mac)) =
-                                    parse_beacon_fields_with_mac(rest)
+                                if let Some((hostname, port, encrypted, mac, now_playing)) =
+                                    parse_beacon_fields_with_metadata(rest)
                                 {
                                     let host_addr = SocketAddr::new(src.ip(), port);
                                     let is_usb = crate::is_usb_subnet_ip(src.ip());
 
                                     let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
                                     let mut macs = host_macs_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut np_map = host_now_playing_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     // Bound the map against beacon floods /
                                     // stale entries: evict the least recently
                                     // seen host before adding a new one.
@@ -619,6 +688,7 @@ impl DiscoveryScanner {
                                         {
                                             hosts.remove(&oldest);
                                             macs.remove(&oldest);
+                                            np_map.remove(&oldest);
                                         }
                                     }
                                     hosts.insert(
@@ -634,11 +704,20 @@ impl DiscoveryScanner {
                                     if let Some(valid_mac) = mac {
                                         macs.insert(host_addr, valid_mac);
                                     }
+                                    match now_playing {
+                                        Some(meta) => {
+                                            np_map.insert(host_addr, meta);
+                                        }
+                                        None => {
+                                            np_map.remove(&host_addr);
+                                        }
+                                    }
                                     if last_prune.elapsed() >= Duration::from_secs(1) {
                                         hosts.retain(|_, v| {
                                             v.last_seen.elapsed() < Duration::from_secs(4)
                                         });
                                         macs.retain(|addr, _| hosts.contains_key(addr));
+                                        np_map.retain(|addr, _| hosts.contains_key(addr));
                                         last_prune = Instant::now();
                                         pruned_in_insert = true;
                                     }
@@ -653,6 +732,10 @@ impl DiscoveryScanner {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .retain(|addr, _| hosts.contains_key(addr));
+                        host_now_playing_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|addr, _| hosts.contains_key(addr));
                         last_prune = Instant::now();
                     }
                 }
@@ -664,6 +747,7 @@ impl DiscoveryScanner {
             paused,
             hosts,
             host_macs,
+            host_now_playing,
             handle,
         }
     }
@@ -702,6 +786,26 @@ impl DiscoveryScanner {
             return None;
         }
         self.host_macs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .cloned()
+    }
+
+    /// Return the sanitized text-only "Now Playing" metadata advertised by a
+    /// recently discovered host, if present.
+    pub fn discovered_host_now_playing(&self, addr: SocketAddr) -> Option<NowPlayingMetadata> {
+        let is_fresh = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .map(|h| h.last_seen.elapsed() < Duration::from_secs(4))
+            .unwrap_or(false);
+        if !is_fresh {
+            return None;
+        }
+        self.host_now_playing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&addr)
@@ -4072,5 +4176,81 @@ mod tests {
         telemetry.set_host_mac_address(Some("ff:ff:ff:ff:ff:ff"));
         assert_eq!(telemetry.host_mac_address(), None);
     }
-}
 
+    #[test]
+    fn test_beacon_now_playing_metadata_is_backward_compatible() {
+        let meta = NowPlayingMetadata::sanitized(
+            "Instant Crush | Live\n",
+            "Daft Punk",
+            true,
+        );
+        let payload = beacon_payload_with_metadata(
+            "Studio-PC",
+            65530,
+            true,
+            Some("d4-5d-64-11-22-33"),
+            Some(&meta),
+        );
+        assert_eq!(
+            payload,
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33|np_state=1|np_title=Instant Crush  Live|np_artist=Daft Punk"
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+
+        // v1.1.x legacy 3-field parser ignores trailing mac & np_* attributes.
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
+        // MAC-only parser ignores trailing np_* attributes.
+        assert_eq!(
+            parse_beacon_fields_with_mac(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string())
+            ))
+        );
+        // Full v1.2 parser extracts all fields cleanly.
+        assert_eq!(
+            parse_beacon_fields_with_metadata(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string()),
+                Some(meta),
+            ))
+        );
+
+        // When metadata is absent or blank, payload is byte-identical to legacy format.
+        let without_np = beacon_payload_with_metadata("Open-PC", 65530, false, None, None);
+        assert_eq!(without_np, "ASULTRA_BEACON|Open-PC|65530|0");
+    }
+
+    #[test]
+    fn test_host_telemetry_now_playing_sanitizes_and_clears() {
+        let telemetry = HostTelemetry::new();
+        assert_eq!(telemetry.now_playing(), None);
+
+        telemetry.set_now_playing(Some(NowPlayingMetadata {
+            title: "Song | Name\r\n".to_string(),
+            artist: "Artist\x00".to_string(),
+            is_playing: true,
+        }));
+        assert_eq!(
+            telemetry.now_playing(),
+            Some(NowPlayingMetadata {
+                title: "Song  Name".to_string(),
+                artist: "Artist".to_string(),
+                is_playing: true,
+            })
+        );
+
+        // Empty/control-only metadata clears the slot to None.
+        telemetry.set_now_playing(Some(NowPlayingMetadata {
+            title: "|||".to_string(),
+            artist: "\n\r".to_string(),
+            is_playing: false,
+        }));
+        assert_eq!(telemetry.now_playing(), None);
+    }
+}

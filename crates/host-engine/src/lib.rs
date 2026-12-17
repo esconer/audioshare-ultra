@@ -36,6 +36,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 pub mod app_routing;
 pub mod bt_optimization;
 pub mod discovery_and_os;
+pub mod media_metadata;
 pub mod virtual_mic;
 
 use discovery_and_os::HostVolumeMonitor;
@@ -2535,6 +2536,9 @@ pub struct HostTelemetry {
     /// Primary LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`) detected for
     /// Wake-on-LAN advertisement and QR/GUI display, if available.
     host_mac_address: Mutex<Option<String>>,
+    /// Optional sanitized "Now Playing" text metadata (SMTC/MPRIS2)
+    /// advertised in discovery beacons when present.
+    now_playing: Mutex<Option<media_metadata::NowPlayingMetadata>>,
     pub host_vu_peak_pct: AtomicU8,
     pub active_clients_count: AtomicU8,
     /// Max genuine Bluetooth A2DP delay (for the BT banner and video lip-sync).
@@ -2611,6 +2615,7 @@ impl Default for HostTelemetry {
             volume_mirror_enabled: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(None),
+            now_playing: Mutex::new(None),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(0),
             max_client_bt_delay_ms: AtomicU16::new(0),
@@ -2696,6 +2701,23 @@ impl HostTelemetry {
             .host_mac_address
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = normalized;
+    }
+
+    /// Return the current sanitized "Now Playing" text metadata, if any.
+    pub fn now_playing(&self) -> Option<media_metadata::NowPlayingMetadata> {
+        self.now_playing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update or clear the cached "Now Playing" text metadata, sanitizing
+    /// fields and dropping empty entries so beacons stay compact and safe.
+    pub fn set_now_playing(&self, metadata: Option<media_metadata::NowPlayingMetadata>) {
+        let sanitized = metadata
+            .map(|m| media_metadata::NowPlayingMetadata::sanitized(&m.title, &m.artist, m.is_playing))
+            .filter(|m| !m.is_empty());
+        *self.now_playing.lock().unwrap_or_else(|e| e.into_inner()) = sanitized;
     }
 
     /// Pasteable one-line snapshot of the sender side for diagnostics reports.
@@ -3162,6 +3184,7 @@ impl HostEngine {
             volume_mirror_enabled: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
+            now_playing: Mutex::new(None),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),

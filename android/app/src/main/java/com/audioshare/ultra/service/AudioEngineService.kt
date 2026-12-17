@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -153,6 +154,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_SET_PARTY_LOCAL_SPEAKER_MUTE = "ACTION_SET_PARTY_LOCAL_SPEAKER_MUTE"
         const val ACTION_DEEP_LINK_HOST = "ACTION_DEEP_LINK_HOST"
         const val ACTION_REMOTE_PLAY_PAUSE = "ACTION_REMOTE_PLAY_PAUSE"
+        const val ACTION_MEDIA_PREV = "ACTION_MEDIA_PREV"
+        const val ACTION_MEDIA_PLAY_PAUSE = "ACTION_MEDIA_PLAY_PAUSE"
+        const val ACTION_MEDIA_NEXT = "ACTION_MEDIA_NEXT"
         const val EXTRA_PHONE_MIC_ERROR = "PHONE_MIC_ERROR"
         const val ACTION_SET_DOLBY = "ACTION_SET_DOLBY"
         const val ACTION_TOGGLE_MUTE = "ACTION_TOGGLE_MUTE"
@@ -692,6 +696,15 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var mediaSession: MediaSession? = null
+    private var currentTrackTitle: String = ""
+    private var currentTrackArtist: String = ""
+    private var lastMetadataNotificationRefreshElapsedMs: Long = 0L
+    private val metadataNotificationRefreshRunnable = Runnable {
+        if (!serviceDestroyed && !serviceStopped && foregroundStarted && (isStreaming || isClientConnecting)) {
+            lastMetadataNotificationRefreshElapsedMs = SystemClock.elapsedRealtime()
+            startForegroundNotification(currentHostAddr, currentIsUsb)
+        }
+    }
     private var audioDeviceCallback: AudioDeviceCallback? = null
     // Re-check 350 ms after device add/remove (AudioFlinger often updates
     // getAudioDevicesForAttributes after the callback fires) and poll every
@@ -1322,7 +1335,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             startForegroundNotification(currentHostAddr, currentIsUsb)
             return START_STICKY
         }
-        if (intent?.action == ACTION_REMOTE_PLAY_PAUSE) {
+        if (intent?.action == ACTION_REMOTE_PLAY_PAUSE || intent?.action == ACTION_MEDIA_PLAY_PAUSE) {
             if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 ensureForegroundBeforeStop()
                 stopSelf()
@@ -1331,6 +1344,24 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             updateMediaSessionPlaybackState(!remoteMediaPlaying)
             nativeSendMediaCommand(10)
             startForegroundNotification(currentHostAddr, currentIsUsb)
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_MEDIA_PREV) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                ensureForegroundBeforeStop()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            nativeSendMediaCommand(12)
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_MEDIA_NEXT) {
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                ensureForegroundBeforeStop()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            nativeSendMediaCommand(11)
             return START_STICKY
         }
 
@@ -1524,6 +1555,64 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         scheduleAdpfRefresh()
     }
 
+    /**
+     * Updates the active [MediaSession] "Now Playing" title/artist metadata and
+     * playback state, refreshing the lock-screen [Notification.MediaStyle]
+     * transport notification cleanly while deduping identical updates and
+     * throttling rapid bursts.
+     */
+    fun updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean) {
+        val cleanTitle = sanitizeMetadataText(title)
+        val cleanArtist = sanitizeMetadataText(artist)
+        val playbackStateChanged = isPlaying != remoteMediaPlaying
+        if (cleanTitle == currentTrackTitle &&
+            cleanArtist == currentTrackArtist &&
+            !playbackStateChanged
+        ) {
+            return
+        }
+        currentTrackTitle = cleanTitle
+        currentTrackArtist = cleanArtist
+
+        val displayTitle = cleanTitle.ifBlank { "AudioShare Ultra" }
+        val displayArtist = cleanArtist.ifBlank { "PC Audio" }
+        mediaSession?.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, displayTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, displayArtist)
+                .build()
+        )
+        updateMediaSessionPlaybackState(isPlaying)
+
+        if (foregroundStarted && (isStreaming || isClientConnecting)) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val elapsed = nowMs - lastMetadataNotificationRefreshElapsedMs
+            val minRefreshIntervalMs = 250L
+            mainHandler.removeCallbacks(metadataNotificationRefreshRunnable)
+            if (playbackStateChanged || elapsed >= minRefreshIntervalMs) {
+                lastMetadataNotificationRefreshElapsedMs = nowMs
+                startForegroundNotification(currentHostAddr, currentIsUsb)
+            } else {
+                mainHandler.postDelayed(
+                    metadataNotificationRefreshRunnable,
+                    (minRefreshIntervalMs - elapsed).coerceAtLeast(16L)
+                )
+            }
+        }
+    }
+
+    private fun sanitizeMetadataText(raw: String, maxChars: Int = 80): String {
+        if (raw.isEmpty() || maxChars <= 0) return ""
+        val sb = StringBuilder(raw.length.coerceAtMost(maxChars))
+        for (ch in raw) {
+            if (!ch.isISOControl() && ch != '|') {
+                sb.append(ch)
+            }
+        }
+        val trimmed = sb.toString().trim()
+        return if (trimmed.length <= maxChars) trimmed else trimmed.take(maxChars).trimEnd()
+    }
+
     private fun updateMediaSessionPlaybackState(playing: Boolean) {
         remoteMediaPlaying = playing
         mediaSession?.setPlaybackState(
@@ -1558,8 +1647,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             mediaSession = MediaSession(this, "AudioShareUltraMediaSession").apply {
             setMetadata(
                 MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, "AudioShare Ultra")
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, "PC Audio")
+                    .putString(
+                        MediaMetadata.METADATA_KEY_TITLE,
+                        currentTrackTitle.ifBlank { "AudioShare Ultra" }
+                    )
+                    .putString(
+                        MediaMetadata.METADATA_KEY_ARTIST,
+                        currentTrackArtist.ifBlank { "PC Audio" }
+                    )
                     .build()
             )
             setCallback(object : MediaSession.Callback() {
@@ -2759,7 +2854,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     stopMicPending
                 )
         } else {
-            val playPauseLabel = if (remoteMediaPlaying) "Pause PC" else "Play PC"
             val badge = if (isUsb) "USB Lossless (<11ms)" else "Wi-Fi Lossless + FEC"
             val statusText = if (isLocallyMuted) "MUTED • $hostAddr" else "Streaming • $hostAddr"
             val micSuffix = if (micCaptureActive) {
@@ -2767,6 +2861,87 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } else {
                 ""
             }
+            val activeMediaSession = mediaSession
+            if (activeMediaSession != null) {
+                val prevIntent = Intent(this, AudioEngineService::class.java).apply {
+                    action = ACTION_MEDIA_PREV
+                }
+                val prevPending = PendingIntent.getService(
+                    this, 8, prevIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val mediaPlayPauseIntent = Intent(this, AudioEngineService::class.java).apply {
+                    action = ACTION_MEDIA_PLAY_PAUSE
+                }
+                val mediaPlayPausePending = PendingIntent.getService(
+                    this, 9, mediaPlayPauseIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val nextIntent = Intent(this, AudioEngineService::class.java).apply {
+                    action = ACTION_MEDIA_NEXT
+                }
+                val nextPending = PendingIntent.getService(
+                    this, 10, nextIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notifTitle = if (currentTrackTitle.isNotBlank()) {
+                    currentTrackTitle
+                } else {
+                    "AudioShare Ultra • $badge"
+                }
+                val notifText = if (currentTrackTitle.isNotBlank() && currentTrackArtist.isNotBlank()) {
+                    "$currentTrackArtist • $badge$micSuffix"
+                } else {
+                    statusText + micSuffix
+                }
+                val prevAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                    "Previous",
+                    prevPending
+                ).build()
+                val playPauseAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, playPauseIcon),
+                    if (remoteMediaPlaying) "Pause" else "Play",
+                    mediaPlayPausePending
+                ).build()
+                val nextAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_next),
+                    "Next",
+                    nextPending
+                ).build()
+                val muteAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_lock_silent_mode),
+                    if (isLocallyMuted) "Unmute" else "Mute",
+                    mutePending
+                ).build()
+                val disconnectAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "Disconnect",
+                    stopPending
+                ).build()
+                val mediaNotification = Notification.Builder(this, channelId)
+                    .setSmallIcon(R.drawable.ic_qs_tile_audio)
+                    .setContentIntent(openAppPending)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setCategory(Notification.CATEGORY_TRANSPORT)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setContentTitle(notifTitle)
+                    .setContentText(notifText)
+                    .addAction(prevAction)
+                    .addAction(playPauseAction)
+                    .addAction(nextAction)
+                    .addAction(muteAction)
+                    .addAction(disconnectAction)
+                    .setStyle(
+                        Notification.MediaStyle()
+                            .setMediaSession(activeMediaSession.sessionToken)
+                            .setShowActionsInCompactView(0, 1, 2)
+                    )
+                    .build()
+                return postForegroundNotification(mediaNotification, includeMicType, includeProjectionType)
+            }
+            val playPauseLabel = if (remoteMediaPlaying) "Pause PC" else "Play PC"
             builder
                 .setContentTitle("AudioShare Ultra • $badge")
                 .setContentText(statusText + micSuffix)
@@ -2779,6 +2954,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPending)
         }
         val notification = builder.build()
+        return postForegroundNotification(notification, includeMicType, includeProjectionType)
+    }
+
+    private fun postForegroundNotification(
+        notification: Notification,
+        includeMicType: Boolean,
+        includeProjectionType: Boolean
+    ): Boolean {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -2957,6 +3140,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } catch (_: Exception) {}
             screenWakeReceiverRegistered = false
         }
+        mainHandler.removeCallbacks(metadataNotificationRefreshRunnable)
+        currentTrackTitle = ""
+        currentTrackArtist = ""
+        lastMetadataNotificationRefreshElapsedMs = 0L
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
