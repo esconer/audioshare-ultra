@@ -1136,6 +1136,123 @@ fn select_tx_profile(
     }
 }
 
+/// Maximum packet loss (1.0% = 10 permille) for a USB/wired peer to qualify for
+/// the [`TxTransportTier::CleanWired`] lossless tier in mixed-transport
+/// `SmartAuto` dual-tier fanout.
+pub const DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE: u16 = 10;
+
+/// Maximum p95 inter-arrival jitter (8 ms = 8,000 µs) for a USB/wired peer to
+/// qualify for [`TxTransportTier::CleanWired`] lossless delivery.
+pub const DUAL_TIER_CLEAN_MAX_JITTER_US: u16 = 8_000;
+
+/// Transport tier classification for per-transport TX fanout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxTransportTier {
+    /// Clean USB ADB loopback / USB tethering peer with low loss (< 1%) and low jitter.
+    CleanWired,
+    /// Wi-Fi, Bluetooth A2DP, or congested peer requiring adaptive compressed delivery.
+    AdaptiveWireless,
+}
+
+/// Fanout execution plan for a single TX tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualTierFanoutPlan {
+    /// Zero-overhead single-tier fast path: encode once and broadcast to all targets.
+    SingleTier,
+    /// Mixed-transport `SmartAuto` dual-tier fanout:
+    /// - Wireless tier receives the primary adaptive compressed datagram at `tx_timestamp_us`.
+    /// - Clean wired/USB tier receives a lossless (`StudioLosslessLpc`) datagram at
+    ///   `tx_timestamp_us.wrapping_add(clean_wired_timestamp_offset_us)` so encrypted
+    ///   sessions never reuse `(key, nonce)` across different ciphertexts for the same `seq`.
+    DualTier {
+        wireless_codec: CodecMode,
+        clean_wired_codec: CodecMode,
+        clean_wired_timestamp_offset_us: u32,
+    },
+}
+
+/// Classify an active peer into [`TxTransportTier::CleanWired`] or
+/// [`TxTransportTier::AdaptiveWireless`].
+#[inline]
+pub fn classify_peer_transport_tier(client: &ConnectedClient) -> TxTransportTier {
+    let effective_loss = client.true_loss_permille.max(client.fec_rate_permille);
+    if client.is_usb
+        && client.bluetooth_delay_ms == 0
+        && effective_loss < DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE
+        && client.jitter_p95_us < DUAL_TIER_CLEAN_MAX_JITTER_US
+    {
+        TxTransportTier::CleanWired
+    } else {
+        TxTransportTier::AdaptiveWireless
+    }
+}
+
+/// Partition unmuted peers into `(clean_wired_out, adaptive_wireless_out)`
+/// target lists, reusing caller-provided scratch buffers to avoid allocations
+/// on the real-time TX path.
+pub fn split_peers_by_transport_tier<'a>(
+    clients: impl IntoIterator<Item = &'a ConnectedClient>,
+    clean_wired_out: &mut Vec<SocketAddr>,
+    adaptive_wireless_out: &mut Vec<SocketAddr>,
+) {
+    clean_wired_out.clear();
+    adaptive_wireless_out.clear();
+    for client in clients {
+        if client.muted {
+            continue;
+        }
+        match classify_peer_transport_tier(client) {
+            TxTransportTier::CleanWired => clean_wired_out.push(client.addr),
+            TxTransportTier::AdaptiveWireless => adaptive_wireless_out.push(client.addr),
+        }
+    }
+}
+
+/// Decide whether the current TX tick should use the zero-overhead single-tier
+/// fast path or split into dual-tier per-transport fanout.
+///
+/// Dual-tier fanout activates ONLY when:
+/// 1. `profile == QualityProfile::SmartAuto` (manual profiles stay single-tier),
+/// 2. both `clean_wired_count > 0` and `adaptive_wireless_count > 0`, and
+/// 3. the wireless/adaptive codec has stepped down to a compressed mode
+///    (`CodecMode::OpusRld` or `CodecMode::CompressedLowDelay`).
+#[inline]
+pub const fn plan_dual_tier_fanout(
+    profile: QualityProfile,
+    wireless_codec: CodecMode,
+    clean_wired_count: usize,
+    adaptive_wireless_count: usize,
+) -> DualTierFanoutPlan {
+    if matches!(profile, QualityProfile::SmartAuto)
+        && clean_wired_count > 0
+        && adaptive_wireless_count > 0
+        && matches!(
+            wireless_codec,
+            CodecMode::OpusRld | CodecMode::CompressedLowDelay
+        )
+    {
+        DualTierFanoutPlan::DualTier {
+            wireless_codec,
+            clean_wired_codec: CodecMode::StudioLosslessLpc,
+            clean_wired_timestamp_offset_us: 1,
+        }
+    } else {
+        DualTierFanoutPlan::SingleTier
+    }
+}
+
+/// Derive the secondary (`CleanWired`) tier's `tx_timestamp_us` from the
+/// primary (`AdaptiveWireless`) tier's timestamp so encrypted dual-tier
+/// datagrams emitted for the same `sequence` never reuse a ChaCha20-Poly1305
+/// `(key, nonce)` pair.
+#[inline]
+pub const fn dual_tier_secondary_timestamp_us(
+    primary_tx_timestamp_us: u32,
+    offset_us: u32,
+) -> u32 {
+    primary_tx_timestamp_us.wrapping_add(offset_us)
+}
+
 #[cfg(not(target_os = "android"))]
 pub(crate) struct ClientPreviewSink;
 
@@ -2583,6 +2700,11 @@ pub struct HostTelemetry {
     pub legacy_v2_mismatch_packets: AtomicU64,
     /// Whether the Bluetooth 2.4 GHz coex 10 ms (`sf=4`) hysteresis gate is active.
     pub bt_10ms_gate_active: AtomicBool,
+    /// Count of TX ticks emitted via dual-tier per-transport fanout
+    /// (Lossless to clean wired/USB peers + adaptive compressed to wireless peers).
+    pub dual_tier_fanout_packets: AtomicU64,
+    /// Whether dual-tier per-transport TX fanout is currently active.
+    pub dual_tier_fanout_active: AtomicBool,
     /// Test-only instrumentation: Opus encoders created by this host's TX loop.
     /// Used by the zero-client idle-allocation regression test.
     #[cfg(test)]
@@ -2637,6 +2759,8 @@ impl Default for HostTelemetry {
             max_client_owd_gradient_ms_x10: AtomicI16::new(0),
             legacy_v2_mismatch_packets: AtomicU64::new(0),
             bt_10ms_gate_active: AtomicBool::new(false),
+            dual_tier_fanout_packets: AtomicU64::new(0),
+            dual_tier_fanout_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         }
@@ -3208,6 +3332,8 @@ impl HostEngine {
             max_client_owd_gradient_ms_x10: AtomicI16::new(0),
             legacy_v2_mismatch_packets: AtomicU64::new(0),
             bt_10ms_gate_active: AtomicBool::new(false),
+            dual_tier_fanout_packets: AtomicU64::new(0),
+            dual_tier_fanout_active: AtomicBool::new(false),
             #[cfg(test)]
             opus_encoder_allocs: AtomicU64::new(0),
         });
@@ -3526,12 +3652,19 @@ impl HostEngine {
         telemetry: &HostTelemetry,
         cached_targets: &mut Vec<SocketAddr>,
         cached_all_usb: &mut bool,
+        cached_clean_wired_targets: &mut Vec<SocketAddr>,
+        cached_adaptive_wireless_targets: &mut Vec<SocketAddr>,
     ) {
         Self::refresh_client_delay_telemetry(map, telemetry);
         Self::refresh_gaming_lock_telemetry(map, telemetry);
         cached_targets.clear();
         cached_targets.extend(map.values().filter(|c| !c.muted).map(|c| c.addr));
         *cached_all_usb = Self::all_active_targets_are_usb(map);
+        split_peers_by_transport_tier(
+            map.values(),
+            cached_clean_wired_targets,
+            cached_adaptive_wireless_targets,
+        );
     }
 
     fn all_active_targets_are_usb(map: &HashMap<SocketAddr, ConnectedClient>) -> bool {
@@ -4339,6 +4472,8 @@ impl HostEngine {
         let mut clients_version_seen = clients_version.load(Ordering::Acquire);
         let mut usb_cache_generation = UsbSubnetCache::global().generation();
         let mut cached_targets: Vec<SocketAddr> = Vec::with_capacity(8);
+        let mut cached_clean_wired_targets: Vec<SocketAddr> = Vec::with_capacity(8);
+        let mut cached_adaptive_wireless_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
         if let Ok(map) = clients.lock() {
             for c in map.values() {
@@ -4347,6 +4482,11 @@ impl HostEngine {
                 }
             }
             cached_all_usb = Self::all_active_targets_are_usb(&map);
+            split_peers_by_transport_tier(
+                map.values(),
+                &mut cached_clean_wired_targets,
+                &mut cached_adaptive_wireless_targets,
+            );
         }
         // Cache the session key locally. The UI swaps it through
         // `set_session_key`/`set_encryption_pin`, which bump `key_version`; the
@@ -4376,6 +4516,7 @@ impl HostEngine {
         let mut last_logged_codec_mode = telemetry.active_codec_mode.load(Ordering::Relaxed);
         let mut last_logged_subframes = telemetry.tx_subframes_per_packet.load(Ordering::Relaxed);
         let mut last_logged_bitrate_kbps = telemetry.effective_bitrate_kbps.load(Ordering::Relaxed);
+        let mut last_logged_dual_tier = false;
         let mut last_profile =
             QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
         let mut host_state_seq: u32 = 1;
@@ -4402,6 +4543,11 @@ impl HostEngine {
         let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
         let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
+        // Dual-tier per-transport fanout scratch buffers (unused on the single-tier fast path).
+        let mut dual_lossless_bundle = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES * 4 + 12];
+        let mut dual_lossless_ranges = [(0usize, 0usize); 4];
+        let mut dual_lossless_noise_shaper =
+            audioshare_protocol::sync_and_eq::NoiseShapedQuantizer::new();
 
         while running.load(Ordering::Relaxed) {
             let use_test_tone = telemetry.use_test_tone.load(Ordering::Relaxed);
@@ -4463,6 +4609,11 @@ impl HostEngine {
                         }
                     }
                     cached_all_usb = Self::all_active_targets_are_usb(&map);
+                    split_peers_by_transport_tier(
+                        map.values(),
+                        &mut cached_clean_wired_targets,
+                        &mut cached_adaptive_wireless_targets,
+                    );
                     if map.is_empty() {
                         loss_governor = LossGovernor::new(Instant::now());
                         high_loss_gate = HighLossWindowGate::new();
@@ -4711,7 +4862,7 @@ impl HostEngine {
                     telemetry
                         .active_clients_count
                         .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -4922,7 +5073,7 @@ impl HostEngine {
                         // the governor.
                         let now_fb = Instant::now();
                         let raw_worst = worst_active_client_loss_permille(map.values(), now_fb);
-                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -5102,7 +5253,7 @@ impl HostEngine {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
+                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
@@ -5150,7 +5301,7 @@ impl HostEngine {
                             ),
                         );
                     }
-                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb);
+                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
                     let now_sweep = Instant::now();
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
@@ -5934,6 +6085,7 @@ impl HostEngine {
                         },
                         header_crc16: 0,
                     };
+                    let prev_targets_len = cached_targets.len();
                     sent_any = pack_and_send(
                         &socket,
                         &mut datagram,
@@ -5958,7 +6110,19 @@ impl HostEngine {
                         &mut probe_gate,
                         &mut any_peer_has_send_errors,
                     );
+                    if cached_targets.len() != prev_targets_len {
+                        if let Ok(map) = clients.lock() {
+                            split_peers_by_transport_tier(
+                                map.values(),
+                                &mut cached_clean_wired_targets,
+                                &mut cached_adaptive_wireless_targets,
+                            );
+                        }
+                    }
                 }
+                telemetry
+                    .dual_tier_fanout_active
+                    .store(false, Ordering::Relaxed);
                 was_dtx_active = true;
             } else if has_targets {
                 was_dtx_active = false;
@@ -6073,6 +6237,36 @@ impl HostEngine {
                         n2: false,
                     };
                 }
+                let fanout_plan = plan_dual_tier_fanout(
+                    profile,
+                    dynamic_codec_mode,
+                    cached_clean_wired_targets.len(),
+                    cached_adaptive_wireless_targets.len(),
+                );
+                let dual_tier_active = matches!(fanout_plan, DualTierFanoutPlan::DualTier { .. });
+                telemetry
+                    .dual_tier_fanout_active
+                    .store(dual_tier_active, Ordering::Relaxed);
+                if dual_tier_active != last_logged_dual_tier {
+                    audioshare_protocol::diagnostics::info(
+                        "host-tx",
+                        format!(
+                            "dual_tier_fanout={} clean_wired={} adaptive_wireless={} wireless_codec={:?}",
+                            dual_tier_active,
+                            cached_clean_wired_targets.len(),
+                            cached_adaptive_wireless_targets.len(),
+                            dynamic_codec_mode,
+                        ),
+                    );
+                    last_logged_dual_tier = dual_tier_active;
+                }
+                let primary_targets: &[SocketAddr] = if dual_tier_active {
+                    &cached_adaptive_wireless_targets
+                } else {
+                    &cached_targets
+                };
+
+                let prev_targets_len_before_send = cached_targets.len();
                 match plan {
                     DatagramPlan::Single { n1, n2 } => {
                         let f1_slice = if n1 { full_n1 } else { &[] };
@@ -6085,7 +6279,7 @@ impl HostEngine {
                             f1_slice,
                             f2_slice,
                             active_key,
-                            &cached_targets,
+                            primary_targets,
                             &telemetry,
                             any_peer_has_send_errors,
                             &mut send_outcomes,
@@ -6177,6 +6371,11 @@ impl HostEngine {
                             };
                             let f1_slice = if n1 { cand_n1 } else { &[] };
                             let f2_slice = if n2 { cand_n2 } else { &[] };
+                            let split_targets: &[SocketAddr] = if dual_tier_active {
+                                &cached_adaptive_wireless_targets
+                            } else {
+                                &cached_targets
+                            };
                             sent_any |= pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -6185,7 +6384,7 @@ impl HostEngine {
                                 f1_slice,
                                 f2_slice,
                                 active_key,
-                                &cached_targets,
+                                split_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
                                 &mut send_outcomes,
@@ -6205,6 +6404,127 @@ impl HostEngine {
                                 break;
                             }
                         }
+                    }
+                }
+
+                // Secondary CleanWired lossless fanout when mixed USB + congested Wi-Fi
+                // peers are active under SmartAuto. Skipped completely on the single-tier
+                // fast path (zero extra encode or allocation overhead).
+                if let DualTierFanoutPlan::DualTier {
+                    clean_wired_codec,
+                    clean_wired_timestamp_offset_us,
+                    ..
+                } = fanout_plan
+                {
+                    let mut clean_cursor = 0usize;
+                    for sub_idx in 0..subframes_per_pkt {
+                        dual_lossless_noise_shaper.quantize_stereo_subframe(
+                            &f32_subframes[sub_idx],
+                            &mut i16_subframes[sub_idx],
+                        );
+                        let entry_start = clean_cursor;
+                        let enc_len =
+                            encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc_primary);
+                        let len_be = (enc_len as u16).to_be_bytes();
+                        dual_lossless_bundle[clean_cursor] = len_be[0];
+                        dual_lossless_bundle[clean_cursor + 1] = len_be[1];
+                        clean_cursor += 2;
+                        dual_lossless_bundle[clean_cursor..clean_cursor + enc_len]
+                            .copy_from_slice(&enc_primary[..enc_len]);
+                        clean_cursor += enc_len;
+                        dual_lossless_ranges[sub_idx] = (entry_start, clean_cursor);
+                    }
+                    let mut clean_hdr = hdr;
+                    clean_hdr.mode = clean_wired_codec;
+                    clean_hdr.tx_timestamp_us = dual_tier_secondary_timestamp_us(
+                        tx_timestamp_us,
+                        clean_wired_timestamp_offset_us,
+                    );
+                    let mut clean_sent = false;
+                    match plan_datagram_with_fec(clean_cursor, active_key.is_some(), 0, 0) {
+                        DatagramPlan::Single { .. } => {
+                            clean_sent = pack_and_send(
+                                &socket,
+                                &mut datagram,
+                                clean_hdr,
+                                &dual_lossless_bundle[..clean_cursor],
+                                &[],
+                                &[],
+                                active_key,
+                                &cached_clean_wired_targets,
+                                &telemetry,
+                                any_peer_has_send_errors,
+                                &mut send_outcomes,
+                            );
+                            reconcile_peer_send_outcomes(
+                                &send_outcomes,
+                                &clients,
+                                &telemetry,
+                                &mut cached_targets,
+                                &mut cached_all_usb,
+                                &mut loss_governor,
+                                &mut high_loss_gate,
+                                &mut probe_gate,
+                                &mut any_peer_has_send_errors,
+                            );
+                        }
+                        DatagramPlan::SplitPerSubframe => {
+                            for (split_idx, &(start, end)) in dual_lossless_ranges
+                                .iter()
+                                .take(subframes_per_pkt)
+                                .enumerate()
+                            {
+                                let mut split_hdr = clean_hdr;
+                                split_hdr.subframe_count = 1;
+                                split_hdr.sequence = base_seq.wrapping_add(split_idx as u16);
+                                split_hdr.tx_timestamp_us = dual_tier_secondary_timestamp_us(
+                                    tx_timestamp_us,
+                                    clean_wired_timestamp_offset_us + split_idx as u32,
+                                );
+                                clean_sent |= pack_and_send(
+                                    &socket,
+                                    &mut datagram,
+                                    split_hdr,
+                                    &dual_lossless_bundle[start..end],
+                                    &[],
+                                    &[],
+                                    active_key,
+                                    &cached_clean_wired_targets,
+                                    &telemetry,
+                                    any_peer_has_send_errors,
+                                    &mut send_outcomes,
+                                );
+                                reconcile_peer_send_outcomes(
+                                    &send_outcomes,
+                                    &clients,
+                                    &telemetry,
+                                    &mut cached_targets,
+                                    &mut cached_all_usb,
+                                    &mut loss_governor,
+                                    &mut high_loss_gate,
+                                    &mut probe_gate,
+                                    &mut any_peer_has_send_errors,
+                                );
+                                if cached_targets.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if clean_sent {
+                        sent_any = true;
+                        telemetry
+                            .dual_tier_fanout_packets
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if cached_targets.len() != prev_targets_len_before_send {
+                    if let Ok(map) = clients.lock() {
+                        split_peers_by_transport_tier(
+                            map.values(),
+                            &mut cached_clean_wired_targets,
+                            &mut cached_adaptive_wireless_targets,
+                        );
                     }
                 }
                 // Advance the 4-slot circular FEC rings after sending so all
@@ -6227,6 +6547,9 @@ impl HostEngine {
                     }
                 }
             } else {
+                telemetry
+                    .dual_tier_fanout_active
+                    .store(false, Ordering::Relaxed);
                 was_dtx_active = false;
                 dtx_entry_confirm_pending = false;
             }
@@ -11082,6 +11405,364 @@ mod tests {
             telemetry.host_volume.load(Ordering::Relaxed),
             discovery_and_os::UNITY_HOST_VOLUME
         );
+    }
+
+    fn make_test_peer(
+        addr: &str,
+        is_usb: bool,
+        muted: bool,
+        true_loss_permille: u16,
+        fec_rate_permille: u16,
+        jitter_p95_us: u16,
+        bluetooth_delay_ms: u16,
+    ) -> ConnectedClient {
+        ConnectedClient {
+            addr: addr.parse().unwrap(),
+            last_seen: Instant::now(),
+            is_usb,
+            muted,
+            fec_rate_permille,
+            true_loss_permille,
+            late_drop_permille: 0,
+            jitter_p95_us,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms,
+            hardware_delay_ms: 0,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+        }
+    }
+
+    #[test]
+    fn test_dual_tier_single_tier_fast_path_for_homogeneous_or_manual_sessions() {
+        // 0 peers -> SingleTier
+        assert_eq!(
+            plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 0, 0),
+            DualTierFanoutPlan::SingleTier
+        );
+        // 1 peer (USB only or Wi-Fi only) -> SingleTier
+        assert_eq!(
+            plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 1, 0),
+            DualTierFanoutPlan::SingleTier
+        );
+        assert_eq!(
+            plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 0, 1),
+            DualTierFanoutPlan::SingleTier
+        );
+        // Multiple homogeneous peers (all-USB or all-Wi-Fi) -> SingleTier
+        assert_eq!(
+            plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 3, 0),
+            DualTierFanoutPlan::SingleTier
+        );
+        assert_eq!(
+            plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 0, 3),
+            DualTierFanoutPlan::SingleTier
+        );
+        // Mixed USB + Wi-Fi in SmartAuto when Wi-Fi is still clean Lossless -> SingleTier
+        assert_eq!(
+            plan_dual_tier_fanout(
+                QualityProfile::SmartAuto,
+                CodecMode::StudioLosslessLpc,
+                1,
+                1,
+            ),
+            DualTierFanoutPlan::SingleTier
+        );
+        // Mixed USB + Wi-Fi with any user-locked manual profile -> SingleTier
+        for manual_profile in [
+            QualityProfile::StudioLossless,
+            QualityProfile::StudioLossless24Bit,
+            QualityProfile::LowLatencyCompressed,
+            QualityProfile::MaxStability24Ghz,
+        ] {
+            assert_eq!(
+                plan_dual_tier_fanout(manual_profile, CodecMode::OpusRld, 1, 1),
+                DualTierFanoutPlan::SingleTier,
+                "manual profile {manual_profile:?} must stay on single-tier fast path"
+            );
+            assert_eq!(
+                plan_dual_tier_fanout(manual_profile, CodecMode::CompressedLowDelay, 1, 1),
+                DualTierFanoutPlan::SingleTier,
+                "manual profile {manual_profile:?} must stay on single-tier fast path"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dual_tier_peer_classification_and_split() {
+        let usb_clean = make_test_peer("127.0.0.1:50001", true, false, 0, 0, 500, 0);
+        let usb_high_loss = make_test_peer(
+            "127.0.0.1:50002",
+            true,
+            false,
+            DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE,
+            0,
+            500,
+            0,
+        );
+        let usb_high_jitter = make_test_peer(
+            "127.0.0.1:50003",
+            true,
+            false,
+            0,
+            0,
+            DUAL_TIER_CLEAN_MAX_JITTER_US,
+            0,
+        );
+        let usb_bt = make_test_peer("127.0.0.1:50004", true, false, 0, 0, 500, 180);
+        let wifi_clean = make_test_peer("192.168.1.50:50005", false, false, 0, 0, 1000, 0);
+        let usb_muted = make_test_peer("127.0.0.1:50006", true, true, 0, 0, 200, 0);
+
+        assert_eq!(
+            classify_peer_transport_tier(&usb_clean),
+            TxTransportTier::CleanWired
+        );
+        assert_eq!(
+            classify_peer_transport_tier(&usb_high_loss),
+            TxTransportTier::AdaptiveWireless
+        );
+        assert_eq!(
+            classify_peer_transport_tier(&usb_high_jitter),
+            TxTransportTier::AdaptiveWireless
+        );
+        assert_eq!(
+            classify_peer_transport_tier(&usb_bt),
+            TxTransportTier::AdaptiveWireless
+        );
+        assert_eq!(
+            classify_peer_transport_tier(&wifi_clean),
+            TxTransportTier::AdaptiveWireless
+        );
+
+        let peers = [
+            usb_clean.clone(),
+            usb_high_loss.clone(),
+            usb_high_jitter.clone(),
+            usb_bt.clone(),
+            wifi_clean.clone(),
+            usb_muted.clone(),
+        ];
+        let mut clean_wired = vec!["10.0.0.1:1".parse().unwrap()];
+        let mut adaptive_wireless = vec!["10.0.0.2:2".parse().unwrap()];
+        split_peers_by_transport_tier(peers.iter(), &mut clean_wired, &mut adaptive_wireless);
+
+        assert_eq!(clean_wired, vec![usb_clean.addr]);
+        assert_eq!(
+            adaptive_wireless,
+            vec![
+                usb_high_loss.addr,
+                usb_high_jitter.addr,
+                usb_bt.addr,
+                wifi_clean.addr,
+            ]
+        );
+        assert!(!clean_wired.contains(&usb_muted.addr));
+        assert!(!adaptive_wireless.contains(&usb_muted.addr));
+    }
+
+    #[test]
+    fn test_dual_tier_activates_for_mixed_usb_and_congested_wifi_in_smart_auto() {
+        let usb_peer = make_test_peer("127.0.0.1:50101", true, false, 0, 0, 400, 0);
+        let wifi_peer = make_test_peer("192.168.1.99:50102", false, false, 80, 80, 12_000, 0);
+        let peers = [usb_peer, wifi_peer];
+        let mut clean_wired = Vec::new();
+        let mut adaptive_wireless = Vec::new();
+        split_peers_by_transport_tier(peers.iter(), &mut clean_wired, &mut adaptive_wireless);
+        assert_eq!(clean_wired.len(), 1);
+        assert_eq!(adaptive_wireless.len(), 1);
+
+        // SmartAuto with 8% Wi-Fi loss steps down to CompressedLowDelay -> OpusRld.
+        let (selected_mode, sf, kbps) = select_tx_profile(
+            QualityProfile::SmartAuto,
+            2,
+            256,
+            80,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(selected_mode, CodecMode::CompressedLowDelay);
+        assert_eq!(sf, 2);
+        assert!(kbps <= 320);
+
+        // When prefer_opus promotes CompressedLowDelay -> OpusRld, dual-tier fanout
+        // sends OpusRld to Wi-Fi and StudioLosslessLpc to clean USB with +1 us nonce offset.
+        let plan_opus = plan_dual_tier_fanout(
+            QualityProfile::SmartAuto,
+            CodecMode::OpusRld,
+            clean_wired.len(),
+            adaptive_wireless.len(),
+        );
+        assert_eq!(
+            plan_opus,
+            DualTierFanoutPlan::DualTier {
+                wireless_codec: CodecMode::OpusRld,
+                clean_wired_codec: CodecMode::StudioLosslessLpc,
+                clean_wired_timestamp_offset_us: 1,
+            }
+        );
+
+        // VBR fallback (CompressedLowDelay) also preserves Lossless on clean USB.
+        let plan_vbr = plan_dual_tier_fanout(
+            QualityProfile::SmartAuto,
+            CodecMode::CompressedLowDelay,
+            clean_wired.len(),
+            adaptive_wireless.len(),
+        );
+        assert_eq!(
+            plan_vbr,
+            DualTierFanoutPlan::DualTier {
+                wireless_codec: CodecMode::CompressedLowDelay,
+                clean_wired_codec: CodecMode::StudioLosslessLpc,
+                clean_wired_timestamp_offset_us: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_dual_tier_encrypted_packets_distinct_nonces_and_clean_decryption() {
+        let key = SessionKey::from_pin("847291");
+        let base_seq: u16 = 42;
+        let primary_ts: u32 = 1_000_000;
+
+        // Verify wrap-around safety at u32::MAX as well.
+        assert_eq!(dual_tier_secondary_timestamp_us(primary_ts, 1), 1_000_001);
+        assert_eq!(dual_tier_secondary_timestamp_us(u32::MAX, 1), 0);
+
+        let plan = plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 1, 1);
+        let DualTierFanoutPlan::DualTier {
+            wireless_codec,
+            clean_wired_codec,
+            clean_wired_timestamp_offset_us,
+        } = plan
+        else {
+            panic!("expected DualTier plan");
+        };
+
+        let wireless_payload = b"opus-compressed-wireless-frame-payload";
+        let lossless_payload = b"pcm16-lpc-lossless-usb-wired-frame-payload-longer";
+
+        let wireless_hdr = WireHeader {
+            mode: wireless_codec,
+            subframe_count: 2,
+            encrypted: true,
+            sequence: base_seq,
+            tx_timestamp_us: primary_ts,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let clean_hdr = WireHeader {
+            mode: clean_wired_codec,
+            tx_timestamp_us: dual_tier_secondary_timestamp_us(
+                primary_ts,
+                clean_wired_timestamp_offset_us,
+            ),
+            ..wireless_hdr
+        };
+
+        assert_eq!(wireless_hdr.sequence, clean_hdr.sequence);
+        assert_eq!(
+            clean_hdr.tx_timestamp_us.wrapping_sub(wireless_hdr.tx_timestamp_us),
+            1
+        );
+
+        let mut wireless_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut clean_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let wireless_len = pack_datagram_with_key(
+            wireless_hdr,
+            wireless_payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut wireless_buf,
+        )
+        .expect("encrypt wireless OpusRld datagram");
+        let clean_len = pack_datagram_with_key(
+            clean_hdr,
+            lossless_payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut clean_buf,
+        )
+        .expect("encrypt clean wired Lossless datagram");
+
+        // Send over real loopback UDP sockets to verify end-to-end delivery & decryption.
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let wifi_rx = UdpSocket::bind("127.0.0.1:0").expect("bind wifi rx");
+        let usb_rx = UdpSocket::bind("127.0.0.1:0").expect("bind usb rx");
+        wifi_rx
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        usb_rx
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let telemetry = HostTelemetry::new();
+        let mut scratch = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut outcomes = Vec::new();
+
+        assert!(pack_and_send(
+            &tx_sock,
+            &mut scratch,
+            wireless_hdr,
+            wireless_payload,
+            &[],
+            &[],
+            Some(&key),
+            &[wifi_rx.local_addr().unwrap()],
+            &telemetry,
+            false,
+            &mut outcomes,
+        ));
+        assert!(pack_and_send(
+            &tx_sock,
+            &mut scratch,
+            clean_hdr,
+            lossless_payload,
+            &[],
+            &[],
+            Some(&key),
+            &[usb_rx.local_addr().unwrap()],
+            &telemetry,
+            false,
+            &mut outcomes,
+        ));
+
+        let mut wifi_recv = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut usb_recv = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let (n_wifi, _) = wifi_rx.recv_from(&mut wifi_recv).expect("recv wifi");
+        let (n_usb, _) = usb_rx.recv_from(&mut usb_recv).expect("recv usb");
+        assert_eq!(n_wifi, wireless_len);
+        assert_eq!(n_usb, clean_len);
+        assert_ne!(&wifi_recv[..n_wifi], &usb_recv[..n_usb]);
+
+        let dec_wifi = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+            &mut wifi_recv[..n_wifi],
+            Some(&key),
+        )
+        .expect("decrypt wifi OpusRld packet");
+        let dec_usb = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+            &mut usb_recv[..n_usb],
+            Some(&key),
+        )
+        .expect("decrypt usb Lossless packet");
+
+        assert_eq!(dec_wifi.header.mode, CodecMode::OpusRld);
+        assert_eq!(dec_wifi.header.sequence, base_seq);
+        assert_eq!(dec_wifi.header.tx_timestamp_us, primary_ts);
+        assert_eq!(dec_wifi.primary_payload, wireless_payload);
+
+        assert_eq!(dec_usb.header.mode, CodecMode::StudioLosslessLpc);
+        assert_eq!(dec_usb.header.sequence, base_seq);
+        assert_eq!(dec_usb.header.tx_timestamp_us, primary_ts + 1);
+        assert_eq!(dec_usb.primary_payload, lossless_payload);
     }
 
 }
