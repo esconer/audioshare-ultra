@@ -149,7 +149,13 @@ impl TraySnapshot {
     }
 }
 
+/// Error message returned when Linux `linux-tray` is compiled without a GTK main loop.
+#[cfg_attr(not(any(all(target_os = "linux", feature = "linux-tray"), test)), allow(dead_code))]
+pub(crate) const LINUX_TRAY_GTK_UNSUPPORTED_ERR: &str =
+    "Linux tray-icon requires an initialized GTK main loop; falling back to headless windowed mode";
+
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-tray"))]
+#[cfg_attr(all(target_os = "linux", feature = "linux-tray"), allow(dead_code))]
 struct NativeTrayHandle {
     tray_icon: tray_icon::TrayIcon,
     status_item: tray_icon::menu::MenuItem,
@@ -162,13 +168,27 @@ struct NativeTrayHandle {
 
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-tray"))]
 impl NativeTrayHandle {
+    #[cfg(all(target_os = "linux", feature = "linux-tray"))]
+    fn try_create(
+        _ctx: &egui::Context,
+        _icon_rgba: Vec<u8>,
+        _icon_width: u32,
+        _icon_height: u32,
+        _action_tx: mpsc::Sender<TrayAction>,
+    ) -> Result<Self, &'static str> {
+        // eframe on Linux uses winit without GTK3 initialization or a GTK main loop;
+        // calling tray-icon/muda's gtk::Menu::new() would panic inside assert_initialized_main_thread!().
+        Err(LINUX_TRAY_GTK_UNSUPPORTED_ERR)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn try_create(
         ctx: &egui::Context,
         icon_rgba: Vec<u8>,
         icon_width: u32,
         icon_height: u32,
         action_tx: mpsc::Sender<TrayAction>,
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
         use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -225,14 +245,15 @@ impl NativeTrayHandle {
             &quit_item,
         ]);
 
-        let icon = Icon::from_rgba(icon_rgba, icon_width, icon_height).ok()?;
+        let icon = Icon::from_rgba(icon_rgba, icon_width, icon_height)
+            .map_err(|_| "invalid tray icon RGBA buffer")?;
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(initial.tooltip())
             .with_icon(icon)
             .with_menu_on_left_click(false)
             .build()
-            .ok()?;
+            .map_err(|_| "failed to initialize native tray icon")?;
 
         // Wake the egui event loop immediately when a tray menu item or tray icon is clicked.
         // Wrap mpsc::Sender in Arc<Mutex<_>> because muda/tray-icon require Fn + Send + Sync + 'static
@@ -271,7 +292,7 @@ impl NativeTrayHandle {
             }
         }));
 
-        Some(Self {
+        Ok(Self {
             tray_icon,
             status_item,
             mute_item,
@@ -357,7 +378,8 @@ impl TrayController {
             icon_width,
             icon_height,
             action_tx.clone(),
-        );
+        )
+        .ok();
         #[cfg(not(any(target_os = "windows", target_os = "macos", feature = "linux-tray")))]
         let _ = (ctx, icon_rgba, icon_width, icon_height);
 
@@ -548,5 +570,20 @@ mod tests {
         handler(TrayAction::ShowWindow);
         assert_handler_bounds(handler);
         assert_eq!(rx.try_recv().ok(), Some(TrayAction::ShowWindow));
+    }
+
+    #[test]
+    fn test_tray_controller_new_falls_back_gracefully_without_panicking_on_linux() {
+        assert!(LINUX_TRAY_GTK_UNSUPPORTED_ERR.contains("GTK main loop"));
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = egui::Context::default();
+            let rgba = vec![255u8; 4 * 4 * 4];
+            let ctrl = TrayController::new(&ctx, rgba, 4, 4);
+            assert!(
+                !ctrl.is_native_active(),
+                "Linux without GTK main loop must fall back gracefully instead of panicking"
+            );
+        }
     }
 }

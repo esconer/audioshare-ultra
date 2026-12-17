@@ -75,7 +75,10 @@ impl AudioShareApp {
              gaming_hard_lock={}\n\
              phone_rx_mode={}\n\
              stream_preset={}\n\
-             manual_lipsync_trim_ms={}\n",
+             manual_lipsync_trim_ms={}\n\
+             enable_volume_mirror={}\n\
+             phone_rx_rnnoise={}\n\
+             phone_rx_ptt_mode={}\n",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,
@@ -106,10 +109,16 @@ impl AudioShareApp {
             self.phone_rx_mode as u8,
             self.stream_preset.as_u8(),
             self.manual_lipsync_trim_ms,
+            self.enable_volume_mirror,
+            self.phone_rx_rnnoise,
+            self.phone_rx_ptt_mode,
         )
     }
 
     pub(crate) fn save_persistent_config(&self) {
+        #[cfg(test)]
+        self.config_save_count
+            .set(self.config_save_count.get().saturating_add(1));
         let content = self.format_persistent_config();
         // Write to a temp file then rename so a crash cannot truncate the live
         // config, and keep the secrets owner-only on Unix.
@@ -242,6 +251,9 @@ impl AudioShareApp {
                                 n.clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
                         }
                     }
+                    "enable_volume_mirror" => self.enable_volume_mirror = v.trim() == "true",
+                    "phone_rx_rnnoise" => self.phone_rx_rnnoise = v.trim() == "true",
+                    "phone_rx_ptt_mode" => self.phone_rx_ptt_mode = v.trim() == "true",
                     _ => {}
                 }
             }

@@ -303,6 +303,8 @@ struct AudioShareApp {
     autostart_stream_on_launch: bool,
     os_boot_autostart: bool,
     force_quit: bool,
+    #[cfg(test)]
+    config_save_count: std::cell::Cell<usize>,
 
     // Progressive Disclosure Drawer States ("Simple First, Complex When Needed")
     host_pro_codec_open: bool,
@@ -324,6 +326,7 @@ struct AudioShareApp {
     usb_low_latency_pacing: bool,
     enable_smart_dtx: bool,
     enable_virtual_speaker: bool,
+    enable_volume_mirror: bool,
     auto_bt_video_lipsync: bool,
     manual_lipsync_trim_ms: i16,
     enable_group_sync: bool,
@@ -354,6 +357,9 @@ struct AudioShareApp {
     app_route_status: String,
     phone_mic_receiver: Option<PhoneMicReceiver>,
     phone_rx_mode: PhoneRxRoutingMode,
+    phone_rx_rnnoise: bool,
+    phone_rx_ptt_mode: bool,
+    phone_rx_ptt_active: bool,
     phone_rx_status: String,
 
     // Client & Studio DSP State
@@ -438,6 +444,8 @@ impl AudioShareApp {
             autostart_stream_on_launch: false,
             os_boot_autostart: false,
             force_quit: false,
+            #[cfg(test)]
+            config_save_count: std::cell::Cell::new(0),
             host_pro_codec_open: false,
             client_manual_ip_open: true,
             host_engine: None,
@@ -452,6 +460,7 @@ impl AudioShareApp {
             usb_low_latency_pacing: false,
             enable_smart_dtx: true,
             enable_virtual_speaker: false,
+            enable_volume_mirror: false,
             auto_bt_video_lipsync: true,
             manual_lipsync_trim_ms: 0,
             enable_group_sync: false,
@@ -479,6 +488,9 @@ impl AudioShareApp {
             app_route_status: "Capturing Full System Audio".into(),
             phone_mic_receiver: None,
             phone_rx_mode: PhoneRxRoutingMode::VirtualMicForCalls,
+            phone_rx_rnnoise: false,
+            phone_rx_ptt_mode: false,
+            phone_rx_ptt_active: false,
             phone_rx_status: "Stopped — click Start Phone Receiver, then enable Share Phone Microphone on your phone.".into(),
             scanner: None,
             client_engine: None,
@@ -659,6 +671,12 @@ impl AudioShareApp {
                     engine
                         .telemetry
                         .set_manual_lipsync_trim_ms(self.manual_lipsync_trim_ms);
+                    engine
+                        .telemetry
+                        .set_volume_mirror_enabled(self.enable_volume_mirror);
+                    engine
+                        .telemetry
+                        .set_virtual_speaker_active(false);
                     self.os_guard = Some(guard);
                     // The beacon reads this atomic on every advertisement, so
                     // apply_pin_now can flip `enc` live without a restart.
@@ -666,10 +684,11 @@ impl AudioShareApp {
                         effective_pin.is_some(),
                         Ordering::Relaxed,
                     );
-                    self.beacon = Some(DiscoveryBeacon::start_with_encryption_flag(
+                    self.beacon = Some(DiscoveryBeacon::start_with_telemetry(
                         DEFAULT_PORT,
                         "PC-AudioShare-Ultra".into(),
                         Arc::clone(&self.beacon_encrypted),
+                        Arc::clone(&engine.telemetry),
                     ));
                     self.adb_watcher = Some(AdbUsbWatcher::start(DEFAULT_PORT));
                     self.host_engine = Some(engine);
@@ -1095,15 +1114,17 @@ impl eframe::App for AudioShareApp {
             self.show_toast(err);
         }
 
+        let is_hidden_or_minimized = self.is_hidden_or_minimized(is_minimized);
+
         // Event-driven repaint: 0 Hz on the idle Host tab (no GPU/CPU burn),
         // ~16 Hz while streaming for smooth VU/oscilloscope, 1 Hz while the
         // Receive tab scans LAN beacons, 2 Hz while hidden/minimized, and
         // 4 Hz while a toast is visible so it expires promptly.
         // Only scan LAN/USB beacons while the Receive tab is visible.
         if let Some(ref scanner) = self.scanner {
-            scanner.set_paused(self.tab != WorkspaceTab::Listen || is_minimized);
+            scanner.set_paused(self.tab != WorkspaceTab::Listen || is_hidden_or_minimized);
             let listen_idle_empty = self.tab == WorkspaceTab::Listen
-                && !is_minimized
+                && !is_hidden_or_minimized
                 && self.client_engine.is_none()
                 && scanner.discovered_hosts().is_empty();
             if listen_idle_empty {
@@ -1148,17 +1169,7 @@ impl eframe::App for AudioShareApp {
             self.phone_ppm.update(0, false, dt_secs);
         }
 
-        if let Some(interval_ms) = adaptive_repaint_interval_ms(
-            self.tab,
-            is_minimized,
-            self.host_engine.is_some(),
-            self.client_engine.is_some(),
-            self.phone_mic_receiver.is_some(),
-            self.host_ppm.has_motion(),
-            self.client_ppm.has_motion(),
-            self.phone_ppm.has_motion(),
-            self.toast.is_some() || self.has_bg_task_in_flight(),
-        ) {
+        if let Some(interval_ms) = self.current_repaint_interval_ms(is_minimized) {
             ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
@@ -1280,8 +1291,11 @@ impl eframe::App for AudioShareApp {
 
                 if client_count > 0 && !virtual_speaker_blocked {
                     guard.activate();
+                    host.telemetry
+                        .set_virtual_speaker_active(guard.is_virtual_speaker_available());
                 } else {
                     guard.deactivate();
+                    host.telemetry.set_virtual_speaker_active(false);
                 }
             }
         }
@@ -1574,8 +1588,10 @@ impl AudioShareApp {
             }
             TrayAction::SetPreset(preset) => {
                 self.apply_stream_preset(preset);
+                self.save_persistent_config();
             }
             TrayAction::Quit => {
+                self.save_persistent_config();
                 self.force_quit = true;
                 if let Some(c) = ctx {
                     c.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1584,17 +1600,79 @@ impl AudioShareApp {
         }
     }
 
+    fn is_hidden_or_minimized(&self, is_minimized: bool) -> bool {
+        is_minimized || !self.window_visible
+    }
+
+    fn current_repaint_interval_ms(&self, is_minimized: bool) -> Option<u64> {
+        let is_hidden_or_minimized = self.is_hidden_or_minimized(is_minimized);
+        adaptive_repaint_interval_ms(
+            self.tab,
+            is_hidden_or_minimized,
+            self.host_engine.is_some(),
+            self.client_engine.is_some(),
+            self.phone_mic_receiver.is_some(),
+            self.host_ppm.has_motion(),
+            self.client_ppm.has_motion(),
+            self.phone_ppm.has_motion(),
+            self.toast.is_some() || self.has_bg_task_in_flight(),
+        )
+    }
+
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    fn current_vbcable_status(&self) -> VbCableStatus {
-        let devices: Vec<&str> = self.vbcable_detected_device.as_deref().into_iter().collect();
-        let selected = if self.enable_virtual_speaker {
-            self.selected_vbcable_output
-                .as_deref()
-                .or(self.vbcable_detected_device.as_deref())
-        } else {
-            None
+    fn vbcable_status_for_state(
+        tab: WorkspaceTab,
+        detected_device: Option<&str>,
+        selected_output: Option<&str>,
+        enable_virtual_speaker: bool,
+        phone_mic_active: bool,
+        phone_rx_mode: PhoneRxRoutingMode,
+    ) -> VbCableStatus {
+        let devices: Vec<&str> = detected_device.into_iter().collect();
+        let selected = match tab {
+            WorkspaceTab::PhoneToPc => {
+                if phone_mic_active && phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                    detected_device
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if enable_virtual_speaker {
+                    selected_output.or(detected_device)
+                } else {
+                    None
+                }
+            }
         };
         classify_vbcable_devices(&devices, selected)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn vbcable_status_for_tab(&self, tab: WorkspaceTab) -> VbCableStatus {
+        Self::vbcable_status_for_state(
+            tab,
+            self.vbcable_detected_device.as_deref(),
+            self.selected_vbcable_output.as_deref(),
+            self.enable_virtual_speaker,
+            self.phone_mic_receiver.is_some(),
+            self.phone_rx_mode,
+        )
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn current_vbcable_status(&self) -> VbCableStatus {
+        self.vbcable_status_for_tab(self.tab)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn vbcable_card_allows_virtual_speaker_select(tab: WorkspaceTab) -> bool {
+        tab != WorkspaceTab::PhoneToPc
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn is_vbcable_initial_scan_pending(&self) -> bool {
+        self.vbcable_scan_in_flight && self.vbcable_detected_device.is_none()
     }
 
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -1605,14 +1683,27 @@ impl AudioShareApp {
     }
 
     #[cfg(target_os = "windows")]
-    fn render_vbcable_onboarding_card(&mut self, ui: &mut egui::Ui) {
+    fn render_vbcable_onboarding_card(&mut self, ui: &mut egui::Ui, tab: WorkspaceTab) {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
         let ctx = ui.ctx().clone();
-        let status = self.current_vbcable_status();
-        let pill_label = status.status_pill_label();
 
         ui.add_space(6.0);
+        if self.is_vbcable_initial_scan_pending() {
+            ui.horizontal_wrapped(|ui| {
+                uw::status_pill(
+                    ui,
+                    "Scanning for VB-Cable…",
+                    uw::with_alpha(p.sig_cyan, 28),
+                    p.sig_cyan,
+                );
+            });
+            return;
+        }
+
+        let status = self.vbcable_status_for_tab(tab);
+        let pill_label = status.status_pill_label();
+
         match status.state {
             VbCableOnboardingState::InstalledAndSelected => {
                 ui.horizontal_wrapped(|ui| {
@@ -1636,23 +1727,33 @@ impl AudioShareApp {
             VbCableOnboardingState::InstalledNotSelected { device_name } => {
                 uw::studio_card(ui, dark, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        uw::status_pill(
-                            ui,
-                            &pill_label,
-                            uw::with_alpha(p.sig_cyan, 28),
-                            p.sig_cyan,
-                        );
-                        if ui
-                            .button(
-                                egui::RichText::new("Select VB-Cable Output")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.ink_primary),
+                        let allow_vs_select = Self::vbcable_card_allows_virtual_speaker_select(tab);
+                        let (badge_label, badge_bg, badge_fg) = if allow_vs_select {
+                            (
+                                pill_label.clone(),
+                                uw::with_alpha(p.sig_cyan, 28),
+                                p.sig_cyan,
                             )
-                            .on_hover_text(
-                                "Enable Virtual Speaker routing using the highest-priority VB-Cable endpoint",
+                        } else {
+                            (
+                                format!("VB-Cable Ready · {device_name}"),
+                                p.ok_bg,
+                                p.ok_fg,
                             )
-                            .clicked()
+                        };
+                        uw::status_pill(ui, &badge_label, badge_bg, badge_fg);
+                        if allow_vs_select
+                            && ui
+                                .button(
+                                    egui::RichText::new("Select VB-Cable Output")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.ink_primary),
+                                )
+                                .on_hover_text(
+                                    "Enable Virtual Speaker routing using the highest-priority VB-Cable endpoint",
+                                )
+                                .clicked()
                         {
                             self.select_vbcable_output(device_name, Some(&ctx));
                         }
@@ -1751,6 +1852,11 @@ impl AudioShareApp {
         } else if action.update_os_guard_in_place {
             if let Some(ref mut guard) = self.os_guard {
                 guard.set_virtual_speaker_enabled(action.guard_virtual_speaker);
+            }
+        }
+        if !self.enable_virtual_speaker {
+            if let Some(ref host) = self.host_engine {
+                host.telemetry.set_virtual_speaker_active(false);
             }
         }
         self.save_persistent_config();
@@ -2664,7 +2770,7 @@ impl AudioShareApp {
                     }
                 });
             }
-            self.render_vbcable_onboarding_card(ui);
+            self.render_vbcable_onboarding_card(ui, WorkspaceTab::Broadcast);
         }
 
         // Rejected Handshakes & Legacy v2 mismatch banner
@@ -2988,6 +3094,10 @@ impl AudioShareApp {
             if self.enable_group_sync {
                 summary.push("Group");
             }
+            #[cfg(target_os = "windows")]
+            if self.enable_volume_mirror {
+                summary.push("Vol-Mirror");
+            }
             uw::drawer_header(
                 ui,
                 dark,
@@ -3034,6 +3144,20 @@ impl AudioShareApp {
                     "Offset desktop video playback to match connected Bluetooth headset delay",
                     &mut self.auto_bt_video_lipsync,
                 ) {
+                    self.save_persistent_config();
+                }
+                #[cfg(target_os = "windows")]
+                if uw::setting_switch_row(
+                    ui,
+                    dark,
+                    "Windows OS Volume Mirror (Virtual Speaker)",
+                    "Opt-in: mirror Windows master volume slider to receivers while Virtual Speaker is active",
+                    &mut self.enable_volume_mirror,
+                ) {
+                    if let Some(ref host) = self.host_engine {
+                        host.telemetry
+                            .set_volume_mirror_enabled(self.enable_volume_mirror);
+                    }
                     self.save_persistent_config();
                 }
                 {
@@ -4189,7 +4313,7 @@ impl AudioShareApp {
         // Windows VB-Cable status & onboarding helper
         #[cfg(target_os = "windows")]
         {
-            self.render_vbcable_onboarding_card(ui);
+            self.render_vbcable_onboarding_card(ui, WorkspaceTab::PhoneToPc);
             ui.add_space(6.0);
         }
 
@@ -4308,6 +4432,78 @@ impl AudioShareApp {
                     .size(11.0)
                     .color(p.ink_meta),
                 );
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+
+            // Voice Processing (RNNoise Denoiser) & Push-To-Talk (PTT) Gate
+            if uw::setting_switch_row(
+                ui,
+                dark,
+                "RNNoise AI Voice Denoiser",
+                "Suppress fan, keyboard, and room noise on inbound Phone Mic audio",
+                &mut self.phone_rx_rnnoise,
+            ) {
+                if let Some(ref mic) = self.phone_mic_receiver {
+                    mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                }
+                self.save_persistent_config();
+            }
+            if uw::setting_switch_row(
+                ui,
+                dark,
+                "Push-To-Talk (PTT) Gate",
+                "Mute inbound Phone Mic until the Hold-to-Talk button is pressed",
+                &mut self.phone_rx_ptt_mode,
+            ) {
+                if !self.phone_rx_ptt_mode {
+                    self.phone_rx_ptt_active = false;
+                }
+                if let Some(ref mic) = self.phone_mic_receiver {
+                    mic.set_ptt_mode(self.phone_rx_ptt_mode);
+                    mic.set_ptt_active(self.phone_rx_ptt_active);
+                }
+                self.save_persistent_config();
+            }
+            if self.phone_rx_ptt_mode {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let ptt_btn = egui::Button::new(
+                        egui::RichText::new(if self.phone_rx_ptt_active {
+                            "PTT LIVE — Release to Mute"
+                        } else {
+                            "Hold to Talk (PTT)"
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(if self.phone_rx_ptt_active {
+                            p.ok_fg
+                        } else {
+                            p.ink_primary
+                        }),
+                    )
+                    .fill(if self.phone_rx_ptt_active {
+                        p.ok_bg
+                    } else {
+                        p.ctrl_fill
+                    });
+                    let resp = ui.add_enabled(phone_live, ptt_btn);
+                    let next_active = phone_live && resp.is_pointer_button_down_on();
+                    if next_active != self.phone_rx_ptt_active {
+                        self.phone_rx_ptt_active = next_active;
+                        if let Some(ref mic) = self.phone_mic_receiver {
+                            mic.set_ptt_active(next_active);
+                        }
+                    }
+                    if !phone_live {
+                        ui.label(
+                            egui::RichText::new("Start Phone Receiver to use Push-To-Talk.")
+                                .size(11.0)
+                                .color(p.muted_text),
+                        );
+                    }
+                });
             }
 
             ui.add_space(8.0);
@@ -7096,5 +7292,138 @@ manual_lipsync_trim_ms=999
             VbCableOnboardingState::NotDetected
         );
         assert_eq!(app.selected_vbcable_output, None);
+    }
+
+    #[test]
+    fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
+        // Legacy v1.1.1 config without v1.2 keys must keep safe defaults (all false).
+        let mut legacy = AudioShareApp::test_instance();
+        legacy.parse_config_string(
+            "dark_mode=true\n             enable_virtual_speaker=true\n             phone_rx_mode=0\n",
+        );
+        assert!(!legacy.enable_volume_mirror);
+        assert!(!legacy.phone_rx_rnnoise);
+        assert!(!legacy.phone_rx_ptt_mode);
+        assert!(!legacy.phone_rx_ptt_active);
+
+        // Enabling v1.2 flags must serialize and roundtrip cleanly, while transient
+        // phone_rx_ptt_active is never persisted or restored.
+        legacy.enable_volume_mirror = true;
+        legacy.phone_rx_rnnoise = true;
+        legacy.phone_rx_ptt_mode = true;
+        legacy.phone_rx_ptt_active = true;
+        let serialized = legacy.format_persistent_config();
+        assert!(serialized.contains("enable_volume_mirror=true"));
+        assert!(serialized.contains("phone_rx_rnnoise=true"));
+        assert!(serialized.contains("phone_rx_ptt_mode=true"));
+        assert!(!serialized.contains("phone_rx_ptt_active"));
+
+        let mut restored = AudioShareApp::test_instance();
+        restored.parse_config_string(&serialized);
+        assert!(restored.enable_volume_mirror);
+        assert!(restored.phone_rx_rnnoise);
+        assert!(restored.phone_rx_ptt_mode);
+        assert!(!restored.phone_rx_ptt_active);
+    }
+
+    #[test]
+    fn test_hidden_to_tray_window_throttles_repaint_and_scanner() {
+        let mut app = AudioShareApp::test_instance();
+        app.tab = WorkspaceTab::Listen;
+        assert!(app.window_visible);
+        assert!(!app.is_hidden_or_minimized(false));
+        assert!(app.is_hidden_or_minimized(true));
+
+        // Visible idle Listen tab repaints at 1 Hz (1000 ms) for LAN scan.
+        assert_eq!(app.current_repaint_interval_ms(false), Some(1000));
+
+        // Hiding to tray (window_visible = false, is_minimized = false) must
+        // throttle idle Listen tab to 0 Hz (None) instead of waking at 1 Hz.
+        app.apply_tray_action(TrayAction::HideWindow, None);
+        assert!(!app.window_visible);
+        assert!(app.is_hidden_or_minimized(false));
+        assert_eq!(app.current_repaint_interval_ms(false), None);
+
+        // With active VU motion while hidden to tray, repaint must throttle to 500 ms (2 Hz),
+        // not 60 ms (~16.7 Hz).
+        app.tab = WorkspaceTab::Broadcast;
+        app.host_ppm.update(80, true, 0.05);
+        assert!(app.host_ppm.has_motion());
+        assert_eq!(
+            adaptive_repaint_interval_ms(
+                app.tab,
+                app.is_hidden_or_minimized(false),
+                true,
+                false,
+                false,
+                app.host_ppm.has_motion(),
+                false,
+                false,
+                false,
+            ),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn test_tray_set_preset_and_quit_persist_config() {
+        let mut app = AudioShareApp::test_instance();
+        assert_eq!(app.config_save_count.get(), 0);
+
+        app.apply_tray_action(TrayAction::SetPreset(StreamPreset::Gaming), None);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(
+            app.config_save_count.get(),
+            1,
+            "TrayAction::SetPreset must persist config immediately"
+        );
+
+        app.apply_tray_action(TrayAction::Quit, None);
+        assert!(app.force_quit);
+        assert_eq!(
+            app.config_save_count.get(),
+            2,
+            "TrayAction::Quit must persist config before closing"
+        );
+    }
+
+    #[test]
+    fn test_vbcable_phone_to_pc_status_no_virtual_speaker_conflict_and_scan_pending() {
+        let dev = Some("CABLE Input (VB-Audio Virtual Cable)");
+
+        // Active PhoneMicReceiver in VirtualMicForCalls mode on Phone -> PC tab
+        // must classify as InstalledAndSelected even when enable_virtual_speaker is false.
+        let active_phone_mic = AudioShareApp::vbcable_status_for_state(
+            WorkspaceTab::PhoneToPc,
+            dev,
+            None,
+            false,
+            true,
+            PhoneRxRoutingMode::VirtualMicForCalls,
+        );
+        assert_eq!(
+            active_phone_mic.state,
+            VbCableOnboardingState::InstalledAndSelected
+        );
+
+        // Phone -> PC tab must never expose the conflicting "Select VB-Cable Output"
+        // (Virtual Speaker) button, whereas Broadcast tab does.
+        assert!(!AudioShareApp::vbcable_card_allows_virtual_speaker_select(
+            WorkspaceTab::PhoneToPc
+        ));
+        assert!(AudioShareApp::vbcable_card_allows_virtual_speaker_select(
+            WorkspaceTab::Broadcast
+        ));
+
+        // Initial cold-start scan pending state avoids flashing "VB-Cable Not Detected".
+        let mut app = AudioShareApp::test_instance();
+        app.vbcable_scan_in_flight = true;
+        app.vbcable_detected_device = None;
+        assert!(app.is_vbcable_initial_scan_pending());
+
+        app.apply_bg_task_result(BgTaskResult::VbCableScan {
+            detected_device: Some("CABLE Input (VB-Audio Virtual Cable)".to_string()),
+        });
+        assert!(!app.is_vbcable_initial_scan_pending());
     }
 }

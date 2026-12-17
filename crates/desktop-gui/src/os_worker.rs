@@ -262,6 +262,9 @@ impl AudioShareApp {
         if let Some(ref mut guard) = self.os_guard {
             guard.deactivate();
         }
+        if let Some(ref host) = self.host_engine {
+            host.telemetry.set_virtual_speaker_active(false);
+        }
         self.app_route_task_in_flight = true;
         let session_gen = self.app_route_session_gen;
         self.app_route_status = format!("Routing {}…", app.name);
@@ -571,6 +574,9 @@ impl AudioShareApp {
                 }
                 match result {
                     Ok(rx) => {
+                        rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                        rx.set_ptt_mode(self.phone_rx_ptt_mode);
+                        rx.set_ptt_active(self.phone_rx_ptt_active);
                         self.phone_rx_mode = requested_mode;
                         self.phone_rx_status = format_phone_mic_listening_status(
                             requested_mode,
@@ -591,6 +597,7 @@ impl AudioShareApp {
             }
             BgTaskResult::PhoneMicStop => {
                 self.phone_mic_task_in_flight = false;
+                self.phone_rx_ptt_active = false;
                 self.phone_ppm.reset();
                 self.phone_rx_status = "Phone receiver stopped.".into();
                 false
