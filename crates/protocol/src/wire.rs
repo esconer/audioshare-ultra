@@ -9,6 +9,11 @@ pub const WIRE_MAGIC: u8 = 0xA5;
 pub const WIRE_MAGIC_V2: u8 = 0xA4;
 /// Wire v3 header length: 16-byte AAD-protected body + 2-byte CRC-16-CCITT.
 pub const HEADER_LEN: usize = 18;
+/// `WireHeader` flags bit 6: payload is encrypted with ChaCha20-Poly1305 AEAD.
+pub const WIRE_FLAG_ENCRYPTED: u8 = 0x40;
+/// `WireHeader` flags bit 7: peer advertises protocol capability extensions
+/// (reserved in v3 `0xA5` headers; backward-compatible with legacy v3 decoders).
+pub const WIRE_FLAG_CAPABILITY_EXT: u8 = 0x80;
 /// Length of the AAD-protected prefix of [`WireHeader`] (bytes `0..16`).
 pub const HEADER_AAD_LEN: usize = 16;
 /// Encrypted trailer: 4-byte per-session salt + 16-byte Poly1305 tag.
@@ -617,11 +622,34 @@ impl WireHeader {
         Self::compute_crc16_lut(bytes_16)
     }
 
+    /// Compute the serialized v3 `flags` byte (`hdr[1]`), optionally setting
+    /// [`WIRE_FLAG_CAPABILITY_EXT`] (bit 7 / `0x80`).
+    #[inline]
+    pub const fn flags_byte(&self, has_capability_ext: bool) -> u8 {
+        ((self.mode as u8) & 0x07)
+            | ((self.subframe_count & 0x07) << 3)
+            | if self.encrypted {
+                WIRE_FLAG_ENCRYPTED
+            } else {
+                0
+            }
+            | if has_capability_ext {
+                WIRE_FLAG_CAPABILITY_EXT
+            } else {
+                0
+            }
+    }
+
     #[inline]
     pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
-        let flags = ((self.mode as u8) & 0x07)
-            | ((self.subframe_count & 0x07) << 3)
-            | ((self.encrypted as u8) << 6);
+        self.encode_with_capability_ext(false, out);
+    }
+
+    /// Encode this header with explicit control over bit 7
+    /// ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`).
+    #[inline]
+    pub fn encode_with_capability_ext(&self, has_capability_ext: bool, out: &mut [u8; HEADER_LEN]) {
+        let flags = self.flags_byte(has_capability_ext);
 
         // Build the 16-byte AAD header as a single u128 so CRC-16's 16-byte SIMD load
         // avoids a store-to-load forwarding stall from split 8-byte stores.
@@ -644,6 +672,13 @@ impl WireHeader {
 
     #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with_capability_ext(buf).map(|(header, _)| header)
+    }
+
+    /// Decode a v3 wire header and return `(header, has_capability_ext)` where
+    /// `has_capability_ext` reflects `flags & WIRE_FLAG_CAPABILITY_EXT != 0`.
+    #[inline]
+    pub fn decode_with_capability_ext(buf: &[u8]) -> Result<(Self, bool), WireError> {
         if buf.len() < HEADER_LEN {
             return Err(WireError::PacketTooShort);
         }
@@ -671,7 +706,8 @@ impl WireHeader {
         if subframe_count > 4 || (mode != CodecMode::SilenceHeartbeat && subframe_count == 0) {
             return Err(WireError::InvalidSubframeCount);
         }
-        let encrypted = (flags & 0x40) != 0;
+        let encrypted = (flags & WIRE_FLAG_ENCRYPTED) != 0;
+        let has_capability_ext = (flags & WIRE_FLAG_CAPABILITY_EXT) != 0;
 
         let w0 = u64::from_be_bytes([
             hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
@@ -701,24 +737,37 @@ impl WireHeader {
             return Err(WireError::PayloadLengthMismatch);
         }
 
-        Ok(Self {
-            mode,
-            subframe_count,
-            encrypted,
-            sequence,
-            tx_timestamp_us,
-            primary_len,
-            fec_n1_len,
-            fec_n2_len,
-            host_volume,
-            stream_id,
-            header_crc16: actual_crc,
-        })
+        Ok((
+            Self {
+                mode,
+                subframe_count,
+                encrypted,
+                sequence,
+                tx_timestamp_us,
+                primary_len,
+                fec_n1_len,
+                fec_n2_len,
+                host_volume,
+                stream_id,
+                header_crc16: actual_crc,
+            },
+            has_capability_ext,
+        ))
+    }
+
+    /// Validate a v3 datagram header and return whether bit 7
+    /// ([`WIRE_FLAG_CAPABILITY_EXT`]) is set.
+    #[inline]
+    pub fn has_capability_ext(buf: &[u8]) -> Result<bool, WireError> {
+        Self::decode_with_capability_ext(buf).map(|(_, cap)| cap)
     }
 }
 
 pub struct ParsedPacket<'a> {
     pub header: WireHeader,
+    /// Whether bit 7 ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`) was set in the
+    /// authenticated v3 wire header flags byte.
+    pub has_capability_ext: bool,
     pub primary_payload: &'a [u8],
     pub fec_n1_payload: &'a [u8],
     pub fec_n2_payload: &'a [u8],
@@ -727,7 +776,7 @@ pub struct ParsedPacket<'a> {
 impl<'a> ParsedPacket<'a> {
     #[inline]
     pub fn parse(datagram: &'a [u8]) -> Result<Self, WireError> {
-        let header = WireHeader::decode(datagram)?;
+        let (header, has_capability_ext) = WireHeader::decode_with_capability_ext(datagram)?;
         if header.encrypted {
             return Err(WireError::AuthenticationFailed);
         }
@@ -738,6 +787,7 @@ impl<'a> ParsedPacket<'a> {
 
         Ok(Self {
             header,
+            has_capability_ext,
             primary_payload: &datagram[p_start..p_end],
             fec_n1_payload: &datagram[p_end..f1_end],
             fec_n2_payload: &datagram[f1_end..f2_end],
@@ -750,7 +800,7 @@ impl<'a> ParsedPacket<'a> {
         datagram: &'a mut [u8],
         session_key: Option<&SessionKey>,
     ) -> Result<Self, WireError> {
-        let header = WireHeader::decode(datagram)?;
+        let (header, has_capability_ext) = WireHeader::decode_with_capability_ext(datagram)?;
         let payload_len = (header.primary_len as usize)
             + (header.fec_n1_len as usize)
             + (header.fec_n2_len as usize);
@@ -788,6 +838,7 @@ impl<'a> ParsedPacket<'a> {
 
         Ok(Self {
             header,
+            has_capability_ext,
             primary_payload: &datagram[p_start..p_end],
             fec_n1_payload: &datagram[p_end..f1_end],
             fec_n2_payload: &datagram[f1_end..f2_end],
@@ -806,7 +857,21 @@ pub fn pack_datagram(
 }
 
 pub fn pack_datagram_with_key(
+    header: WireHeader,
+    primary: &[u8],
+    fec_n1: &[u8],
+    fec_n2: &[u8],
+    session_key: Option<&SessionKey>,
+    out_buf: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+) -> Result<usize, WireError> {
+    pack_datagram_with_capabilities(header, false, primary, fec_n1, fec_n2, session_key, out_buf)
+}
+
+/// Pack and optionally AEAD-encrypt a v3 datagram while controlling bit 7
+/// ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`) in the authenticated header flags byte.
+pub fn pack_datagram_with_capabilities(
     mut header: WireHeader,
+    has_capability_ext: bool,
     primary: &[u8],
     fec_n1: &[u8],
     fec_n2: &[u8],
@@ -832,7 +897,7 @@ pub fn pack_datagram_with_key(
 
     {
         let hdr_slot: &mut [u8; HEADER_LEN] = (&mut out_buf[..HEADER_LEN]).try_into().unwrap();
-        header.encode(hdr_slot);
+        header.encode_with_capability_ext(has_capability_ext, hdr_slot);
     }
 
     let mut cursor = HEADER_LEN;
@@ -1819,5 +1884,131 @@ mod tests {
         tampered[8] = StreamPreset::Audiophile.as_u8();
         assert!(HostStatePacket::decode_verified(&tampered, Some(&key)).is_none());
         assert!(HostStatePacket::decode_verified(&signed[..HOST_STATE_LEN - 1], Some(&key)).is_none());
+    }
+
+    #[test]
+    fn bug_proto_02_wire_header_capability_ext_bit_roundtrip_and_v3_compat() {
+        assert_eq!(WIRE_FLAG_ENCRYPTED, 0x40);
+        assert_eq!(WIRE_FLAG_CAPABILITY_EXT, 0x80);
+
+        let key = SessionKey::from_pin("7419");
+        let primary = [0x3Cu8; 120];
+        let fec1 = [0x5Au8; 45];
+        let fec2 = [0xA5u8; 30];
+
+        for &encrypted in &[false, true] {
+            for &cap_ext in &[false, true] {
+                let hdr = WireHeader {
+                    mode: CodecMode::OpusRld,
+                    subframe_count: 3,
+                    encrypted,
+                    sequence: 0xBEEF,
+                    tx_timestamp_us: 0x1234_5678,
+                    primary_len: primary.len() as u16,
+                    fec_n1_len: fec1.len() as u16,
+                    fec_n2_len: fec2.len() as u16,
+                    host_volume: 87,
+                    stream_id: 19,
+                    header_crc16: 0,
+                };
+
+                let mut raw_hdr = [0u8; HEADER_LEN];
+                hdr.encode_with_capability_ext(cap_ext, &mut raw_hdr);
+                assert_eq!(
+                    (raw_hdr[1] & WIRE_FLAG_CAPABILITY_EXT) != 0,
+                    cap_ext,
+                    "bit 7 (0x80) must reflect cap_ext={cap_ext}"
+                );
+                assert_eq!(
+                    (raw_hdr[1] & WIRE_FLAG_ENCRYPTED) != 0,
+                    encrypted,
+                    "bit 6 (0x40) must reflect encrypted={encrypted}"
+                );
+                assert_eq!(raw_hdr[1], hdr.flags_byte(cap_ext));
+
+                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let active_key = encrypted.then_some(&key);
+                let len = pack_datagram_with_capabilities(
+                    hdr,
+                    cap_ext,
+                    &primary,
+                    &fec1,
+                    &fec2,
+                    active_key,
+                    &mut dgram,
+                )
+                .expect("pack_datagram_with_capabilities");
+
+                // Header-level decode_with_capability_ext & has_capability_ext
+                let (decoded_hdr, decoded_cap) =
+                    WireHeader::decode_with_capability_ext(&dgram[..len])
+                        .expect("decode_with_capability_ext");
+                assert_eq!(decoded_cap, cap_ext);
+                assert_eq!(
+                    WireHeader::has_capability_ext(&dgram[..len]),
+                    Ok(cap_ext)
+                );
+                assert_eq!(decoded_hdr.mode, CodecMode::OpusRld);
+                assert_eq!(decoded_hdr.subframe_count, 3);
+                assert_eq!(decoded_hdr.encrypted, encrypted);
+                assert_eq!(decoded_hdr.sequence, 0xBEEF);
+                assert_eq!(decoded_hdr.tx_timestamp_us, 0x1234_5678);
+                assert_eq!(decoded_hdr.host_volume, 87);
+                assert_eq!(decoded_hdr.stream_id, 19);
+
+                // Backward compatibility: legacy v3 WireHeader::decode still succeeds
+                let legacy_decoded =
+                    WireHeader::decode(&dgram[..len]).expect("legacy v3 decode must accept 0x80");
+                assert_eq!(legacy_decoded, decoded_hdr);
+
+                // Full ParsedPacket round-trip
+                let mut rx = dgram;
+                let parsed = if encrypted {
+                    ParsedPacket::parse_and_decrypt(&mut rx[..len], Some(&key))
+                        .expect("decrypt with cap_ext")
+                } else {
+                    ParsedPacket::parse(&rx[..len]).expect("parse with cap_ext")
+                };
+                assert_eq!(parsed.has_capability_ext, cap_ext);
+                assert_eq!(parsed.primary_payload, &primary);
+                assert_eq!(parsed.fec_n1_payload, &fec1);
+                assert_eq!(parsed.fec_n2_payload, &fec2);
+
+                // AEAD must authenticate bit 7 (0x80) even if CRC-16 is repaired
+                if encrypted {
+                    let mut tampered = dgram;
+                    tampered[1] ^= WIRE_FLAG_CAPABILITY_EXT;
+                    let repaired_crc = WireHeader::compute_crc16(
+                        tampered[..HEADER_AAD_LEN].try_into().unwrap(),
+                    )
+                    .to_be_bytes();
+                    tampered[16] = repaired_crc[0];
+                    tampered[17] = repaired_crc[1];
+                    assert_eq!(
+                        ParsedPacket::parse_and_decrypt(&mut tampered[..len], Some(&key)).err(),
+                        Some(WireError::AuthenticationFailed),
+                        "flipping capability bit 0x80 must fail AEAD auth"
+                    );
+                }
+            }
+        }
+
+        // Legacy WireHeader::encode must always keep bit 7 cleared (0x00)
+        let mut legacy_hdr_buf = [0u8; HEADER_LEN];
+        let h = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 2,
+            encrypted: false,
+            sequence: 7,
+            tx_timestamp_us: 99,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        h.encode(&mut legacy_hdr_buf);
+        assert_eq!(legacy_hdr_buf[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
     }
 }

@@ -283,6 +283,35 @@ impl OpusRedHistory {
         self.fec_slices_with_strides(1, 2)
     }
 
+    /// Compute the maximum combined RED byte budget (`fec_n1.len() + fec_n2.len()`)
+    /// that fits inside `max_datagram_bytes` alongside the wire v3 header,
+    /// `primary_len`, and optional AEAD encryption trailer without ever dropping
+    /// the primary audio frame.
+    #[inline]
+    pub const fn max_red_budget_for_mtu(
+        max_datagram_bytes: usize,
+        primary_len: usize,
+        encrypted: bool,
+    ) -> usize {
+        let mac_extra = if encrypted {
+            crate::wire::MAC_TAG_LEN
+        } else {
+            0
+        };
+        let fixed_overhead = crate::wire::HEADER_LEN + mac_extra;
+        max_datagram_bytes
+            .saturating_sub(fixed_overhead)
+            .saturating_sub(primary_len)
+    }
+
+    /// Compute the maximum combined RED byte budget inside
+    /// [`crate::MAX_SAFE_UDP_PAYLOAD`] (1,380 B MTU) for a packet with
+    /// `primary_len` primary bytes and optional encryption trailer.
+    #[inline]
+    pub const fn max_red_budget_bytes(primary_len: usize, encrypted: bool) -> usize {
+        Self::max_red_budget_for_mtu(crate::MAX_SAFE_UDP_PAYLOAD, primary_len, encrypted)
+    }
+
     /// Return `(fec_n1, fec_n2)` for 1-based packet offsets `(d1, d2)` in `1..=6`.
     /// When the last packet was split across both slots (>255 B), returns both
     /// halves of `[P-1]` regardless of requested strides.
@@ -295,6 +324,51 @@ impl OpusRedHistory {
             );
         }
         (self.slot_at_offset(d1), self.slot_at_offset(d2))
+    }
+
+    /// MTU-budget-aware variant of [`Self::fec_slices`] ensuring
+    /// `HEADER_LEN + primary_len + fec_n1.len() + fec_n2.len() + mac_extra <= MAX_SAFE_UDP_PAYLOAD`.
+    /// Trims whole RED blobs cleanly when needed so the primary frame is never dropped.
+    #[inline]
+    pub fn fec_slices_for_mtu(&self, primary_len: usize, encrypted: bool) -> (&[u8], &[u8]) {
+        self.fec_slices_with_strides_for_mtu(1, 2, primary_len, encrypted)
+    }
+
+    /// Stride- and MTU-budget-aware variant of [`Self::fec_slices_with_strides`].
+    #[inline]
+    pub fn fec_slices_with_strides_for_mtu(
+        &self,
+        d1: usize,
+        d2: usize,
+        primary_len: usize,
+        encrypted: bool,
+    ) -> (&[u8], &[u8]) {
+        let budget = Self::max_red_budget_bytes(primary_len, encrypted);
+        self.fec_slices_with_strides_and_budget(d1, d2, budget)
+    }
+
+    /// Select RED slices for strides `(d1, d2)` bounded by `max_red_bytes`.
+    ///
+    /// Preserves both blobs when they fit, otherwise keeps the fresher `n1`
+    /// blob alone, falls back to `n2` alone if only `n2` fits, or returns
+    /// `(&[], &[])` so the caller never drops the primary audio payload.
+    #[inline]
+    pub fn fec_slices_with_strides_and_budget(
+        &self,
+        d1: usize,
+        d2: usize,
+        max_red_bytes: usize,
+    ) -> (&[u8], &[u8]) {
+        let (n1, n2) = self.fec_slices_with_strides(d1, d2);
+        if n1.len().saturating_add(n2.len()) <= max_red_bytes {
+            (n1, n2)
+        } else if !n1.is_empty() && n1.len() <= max_red_bytes {
+            (n1, &[])
+        } else if !n2.is_empty() && n2.len() <= max_red_bytes {
+            (n2, &[])
+        } else {
+            (&[], &[])
+        }
     }
 
     #[inline]
@@ -2327,5 +2401,132 @@ mod tests {
         assert!(unpack_opus_red_blob(r1, |seq, _| rs1 = Some(seq)));
         assert_eq!(rs1, Some(200));
         assert!(r2.is_empty(), "older split history must be cleared on return to normal ring");
+    }
+
+    #[test]
+    fn test_opus_red_history_mtu_budget_bounds_oversized_red_without_dropping_primary() {
+        use crate::crypto::SessionKey;
+        use crate::wire::{
+            pack_datagram_with_key, CodecMode, ParsedPacket, WireError, WireHeader, HEADER_LEN,
+            MAC_TAG_LEN, MAX_ENCRYPTED_PAYLOAD_LEN,
+        };
+        use crate::MAX_SAFE_UDP_PAYLOAD;
+
+        // Budget calculation checks (encrypted vs unencrypted + saturation)
+        assert_eq!(
+            OpusRedHistory::max_red_budget_bytes(641, true),
+            MAX_ENCRYPTED_PAYLOAD_LEN - 641
+        );
+        assert_eq!(
+            OpusRedHistory::max_red_budget_bytes(641, false),
+            MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - 641
+        );
+        assert_eq!(
+            OpusRedHistory::max_red_budget_bytes(641, false)
+                - OpusRedHistory::max_red_budget_bytes(641, true),
+            MAC_TAG_LEN
+        );
+        assert_eq!(OpusRedHistory::max_red_budget_bytes(MAX_SAFE_UDP_PAYLOAD + 10, true), 0);
+
+        let key = SessionKey::from_pin("4829");
+        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+
+        // Case 1: High-bitrate 510 kbps (641 B primary + two 647 B RED blobs = 1973 B unbounded)
+        let mut hist = OpusRedHistory::new();
+        let frame_p2 = vec![TAG_OPUS_RLD; MAX_OPUS_10MS_FRAME_BYTES];
+        let frame_p1 = vec![TAG_OPUS_RLD; MAX_OPUS_10MS_FRAME_BYTES];
+        let primary = vec![TAG_OPUS_RLD; MAX_OPUS_10MS_FRAME_BYTES];
+        hist.push_packet(100, &[&frame_p2]);
+        hist.push_packet(104, &[&frame_p1]);
+
+        let (raw_n1, raw_n2) = hist.fec_slices();
+        assert_eq!(raw_n1.len(), 4 + 2 + MAX_OPUS_10MS_FRAME_BYTES);
+        assert_eq!(raw_n2.len(), 4 + 2 + MAX_OPUS_10MS_FRAME_BYTES);
+
+        let hdr = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 4,
+            encrypted: true,
+            sequence: 108,
+            tx_timestamp_us: 55_000,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        // Unbounded RED exceeds MTU
+        assert_eq!(
+            pack_datagram_with_key(hdr, &primary, raw_n1, raw_n2, Some(&key), &mut dgram).err(),
+            Some(WireError::PacketExceedsMtu)
+        );
+
+        // MTU-aware RED keeps [P-1] and trims [P-2] so total <= 1380 B without dropping primary
+        let (n1, n2) = hist.fec_slices_for_mtu(primary.len(), true);
+        assert_eq!(n1.len(), raw_n1.len());
+        assert!(n2.is_empty(), "oversized [P-2] must be trimmed to stay under 1380 B MTU");
+        let packed_len =
+            pack_datagram_with_key(hdr, &primary, n1, n2, Some(&key), &mut dgram)
+                .expect("MTU-bounded RED must pack cleanly");
+        assert!(packed_len <= MAX_SAFE_UDP_PAYLOAD);
+        let parsed = ParsedPacket::parse_and_decrypt(&mut dgram[..packed_len], Some(&key))
+            .expect("decrypt MTU-bounded packet");
+        assert_eq!(parsed.primary_payload, primary.as_slice());
+        let mut recovered_seq = None;
+        assert!(unpack_opus_red_blob(parsed.fec_n1_payload, |seq, _| {
+            recovered_seq = Some(seq);
+        }));
+        assert_eq!(recovered_seq, Some(104));
+
+        // Case 2: [P-1] too large for remaining budget, but smaller [P-2] fits -> keeps [P-2]
+        let mut hist2 = OpusRedHistory::new();
+        let small_p2 = vec![TAG_OPUS_RLD; 100]; // RED blob = 106 B
+        let large_p1 = vec![TAG_OPUS_RLD; 641]; // RED blob = 647 B
+        hist2.push_packet(200, &[&small_p2]);
+        hist2.push_packet(204, &[&large_p1]);
+        let big_primary = vec![0x7Au8; 1200]; // encrypted remaining RED budget = 142 B
+        let (b1, b2) = hist2.fec_slices_for_mtu(big_primary.len(), true);
+        assert_eq!(b1.len(), 106);
+        assert!(b2.is_empty());
+        let mut fallback_seq = None;
+        assert!(unpack_opus_red_blob(b1, |seq, _| fallback_seq = Some(seq)));
+        assert_eq!(fallback_seq, Some(200));
+        let len2 = pack_datagram_with_key(hdr, &big_primary, b1, b2, Some(&key), &mut dgram)
+            .expect("fallback [P-2] RED must fit MTU");
+        assert!(len2 <= MAX_SAFE_UDP_PAYLOAD);
+
+        // Case 3: Primary fills entire encrypted MTU (1342 B) -> RED drops to (&[], &[]), primary survives
+        let full_primary = vec![0x55u8; MAX_ENCRYPTED_PAYLOAD_LEN];
+        let (z1, z2) = hist.fec_slices_for_mtu(full_primary.len(), true);
+        assert!(z1.is_empty() && z2.is_empty());
+        let len3 = pack_datagram_with_key(hdr, &full_primary, z1, z2, Some(&key), &mut dgram)
+            .expect("full-MTU primary must pack with zero RED");
+        assert_eq!(len3, MAX_SAFE_UDP_PAYLOAD);
+
+        // Case 4: Encrypted (20 B trailer) vs unencrypted boundary
+        let mut hist3 = OpusRedHistory::new();
+        let med = vec![TAG_OPUS_RLD; 104]; // RED blob = 110 B
+        hist3.push_packet(300, &[&med]);
+        // primary_len = 1242 -> encrypted budget = 100 B (< 110 B), unencrypted budget = 120 B (>= 110 B)
+        let (e1, e2) = hist3.fec_slices_for_mtu(1242, true);
+        assert!(e1.is_empty() && e2.is_empty());
+        let (u1, u2) = hist3.fec_slices_for_mtu(1242, false);
+        assert_eq!(u1.len(), 110);
+        assert!(u2.is_empty());
+
+        // Case 5: Stride-aware MTU budget helper
+        let mut hist4 = OpusRedHistory::new();
+        for i in 0u16..5 {
+            let p = vec![TAG_OPUS_RLD; 200]; // RED blob = 206 B
+            hist4.push_packet(400 + i * 2, &[&p]);
+        }
+        // Budget 250 B fits 1 blob (206 B) at stride d1=1, trims d2=4
+        let (s1, s2) = hist4.fec_slices_with_strides_and_budget(1, 4, 250);
+        assert_eq!(s1.len(), 206);
+        assert!(s2.is_empty());
+        let mut stride_seq = None;
+        assert!(unpack_opus_red_blob(s1, |seq, _| stride_seq = Some(seq)));
+        assert_eq!(stride_seq, Some(408));
     }
 }
