@@ -2947,6 +2947,325 @@ impl Default for PingChimeGenerator {
     }
 }
 
+/// Peak amplitude ceiling enforced by [`ChannelCheckGenerator`] on mixed output.
+pub const CHANNEL_CHECK_PEAK_CEILING: f32 = 0.95;
+
+#[derive(Debug, Clone, Copy)]
+struct CadenceSegment {
+    frames: usize,
+    start_freq_hz: f64,
+    end_freq_hz: f64,
+    gain_l: f32,
+    gain_r: f32,
+}
+
+impl CadenceSegment {
+    const EMPTY: Self = Self {
+        frames: 0,
+        start_freq_hz: 0.0,
+        end_freq_hz: 0.0,
+        gain_l: 0.0,
+        gain_r: 0.0,
+    };
+}
+
+const CHANNEL_CHECK_MAX_SEGMENTS: usize = 5;
+
+/// Zero-allocation per-role room calibration tonal cadence generator.
+///
+/// Produces unmistakable, phase-continuous, raised-cosine-enveloped multi-pulse
+/// cadences identifying each [`ChannelRole`] during multi-phone room setup:
+/// - [`ChannelRole::Stereo`]: warm dual-pulse 660 Hz -> 880 Hz on L & R.
+/// - [`ChannelRole::LeftMono`]: crisp single-pulse 523.25 Hz (C5) isolated to Left (`R = 0.0`).
+/// - [`ChannelRole::RightMono`]: crisp double-pulse 659.25 Hz (E5) isolated to Right (`L = 0.0`).
+/// - [`ChannelRole::CenterDialogue`]: centered triple-pulse 783.99 Hz (G5) equal on L & R.
+/// - [`ChannelRole::SurroundAmbient`]: gentle alternating L/R 440 Hz -> 554.37 Hz sweep.
+pub struct ChannelCheckGenerator {
+    segments: [CadenceSegment; CHANNEL_CHECK_MAX_SEGMENTS],
+    segment_count: usize,
+    seg_idx: usize,
+    seg_frame: usize,
+    phase: f64,
+    role: ChannelRole,
+    active: bool,
+}
+
+impl ChannelCheckGenerator {
+    /// Construct an idle `ChannelCheckGenerator` (zero heap allocation).
+    pub const fn new() -> Self {
+        Self {
+            segments: [CadenceSegment::EMPTY; CHANNEL_CHECK_MAX_SEGMENTS],
+            segment_count: 0,
+            seg_idx: 0,
+            seg_frame: 0,
+            phase: 0.0,
+            role: ChannelRole::Stereo,
+            active: false,
+        }
+    }
+
+    #[inline]
+    const fn cadence_for_role(role: ChannelRole) -> ([CadenceSegment; CHANNEL_CHECK_MAX_SEGMENTS], usize) {
+        // All durations are exact multiples of SUBFRAME_FRAMES (120 frames = 2.5 ms @ 48 kHz).
+        match role {
+            // Warm dual-pulse 660 Hz -> 880 Hz on both L & R (120 ms + 60 ms gap + 140 ms = 320 ms)
+            ChannelRole::Stereo => (
+                [
+                    CadenceSegment {
+                        frames: 5_760,
+                        start_freq_hz: 660.0,
+                        end_freq_hz: 660.0,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_880,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 880.0,
+                        end_freq_hz: 880.0,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+            // Crisp single-pulse 523.25 Hz (C5) isolated to Left channel (160 ms)
+            ChannelRole::LeftMono => (
+                [
+                    CadenceSegment {
+                        frames: 7_680,
+                        start_freq_hz: 523.25,
+                        end_freq_hz: 523.25,
+                        gain_l: 1.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                1,
+            ),
+            // Crisp double-pulse 659.25 Hz (E5) isolated to Right channel (100 ms + 60 ms + 100 ms = 260 ms)
+            ChannelRole::RightMono => (
+                [
+                    CadenceSegment {
+                        frames: 4_800,
+                        start_freq_hz: 659.25,
+                        end_freq_hz: 659.25,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_880,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 4_800,
+                        start_freq_hz: 659.25,
+                        end_freq_hz: 659.25,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+            // Centered triple-pulse 783.99 Hz (G5) equal on L & R (80 + 50 + 80 + 50 + 80 = 340 ms)
+            ChannelRole::CenterDialogue => (
+                [
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                ],
+                5,
+            ),
+            // Gentle alternating L/R 440 Hz -> 554.37 Hz sweep (140 ms L + 50 ms gap + 140 ms R = 330 ms)
+            ChannelRole::SurroundAmbient => (
+                [
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 440.0,
+                        end_freq_hz: 497.185,
+                        gain_l: 1.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 497.185,
+                        end_freq_hz: 554.37,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+        }
+    }
+
+    /// Total duration in 48 kHz frames for `role`'s calibration cadence.
+    #[inline]
+    pub const fn total_frames_for_role(role: ChannelRole) -> usize {
+        let (segs, count) = Self::cadence_for_role(role);
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < count {
+            total += segs[i].frames;
+            i += 1;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn active_role(&self) -> ChannelRole {
+        self.role
+    }
+
+    /// Trigger (or re-trigger) the calibration cadence for `role`.
+    /// Preserves continuous oscillator phase when re-triggered mid-cadence.
+    #[inline]
+    pub fn trigger(&mut self, role: ChannelRole) {
+        let (segs, count) = Self::cadence_for_role(role);
+        self.segments = segs;
+        self.segment_count = count;
+        self.seg_idx = 0;
+        self.seg_frame = 0;
+        self.role = role;
+        if !self.active || !self.phase.is_finite() {
+            self.phase = 0.0;
+        }
+        self.active = count > 0;
+    }
+
+    /// Mix the active calibration cadence into one 2.5 ms interleaved stereo subframe.
+    /// Zero-allocation, strict no-op when inactive, sanitizes non-finite input, and
+    /// enforces a peak ceiling of `<= 0.95`.
+    #[inline]
+    pub fn mix_into_subframe(&mut self, out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES]) {
+        if !self.active {
+            return;
+        }
+
+        const TONE_PEAK: f64 = 0.45;
+        const INV_SR: f64 = 1.0 / (crate::SAMPLE_RATE as f64);
+        const TAU: f64 = std::f64::consts::TAU;
+        const CEIL: f32 = CHANNEL_CHECK_PEAK_CEILING;
+
+        for frame in out.as_chunks_mut::<2>().0.iter_mut() {
+            if !self.active {
+                break;
+            }
+            let seg = self.segments[self.seg_idx];
+            let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+
+            let tone = if seg.start_freq_hz > 0.0 && seg.frames > 1 {
+                let denom = (seg.frames - 1) as f64;
+                let frac = (self.seg_frame as f64) / denom;
+                let env = (0.5 * (1.0 - (TAU * frac).cos())).clamp(0.0, 1.0);
+                let freq = seg.start_freq_hz + (seg.end_freq_hz - seg.start_freq_hz) * frac;
+                let sample = (self.phase.sin() * env * TONE_PEAK).clamp(-TONE_PEAK, TONE_PEAK);
+                self.phase += TAU * freq * INV_SR;
+                if self.phase >= TAU {
+                    self.phase -= TAU;
+                }
+                sample as f32
+            } else {
+                0.0
+            };
+
+            frame[0] = if seg.gain_l != 0.0 {
+                (s0 + tone * seg.gain_l).clamp(-CEIL, CEIL)
+            } else {
+                s0.clamp(-CEIL, CEIL)
+            };
+            frame[1] = if seg.gain_r != 0.0 {
+                (s1 + tone * seg.gain_r).clamp(-CEIL, CEIL)
+            } else {
+                s1.clamp(-CEIL, CEIL)
+            };
+
+            self.seg_frame += 1;
+            if self.seg_frame >= seg.frames {
+                self.seg_frame = 0;
+                self.seg_idx += 1;
+                while self.seg_idx < self.segment_count
+                    && self.segments[self.seg_idx].frames == 0
+                {
+                    self.seg_idx += 1;
+                }
+                if self.seg_idx >= self.segment_count {
+                    self.active = false;
+                }
+            }
+        }
+    }
+}
+
+impl Default for ChannelCheckGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3954,6 +4273,201 @@ mod tests {
             let mut hot = [0.85f32; crate::SUBFRAME_STEREO_SAMPLES];
             chime.mix_into_subframe(&mut hot);
             assert!(hot.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        }
+    }
+
+    #[test]
+    fn test_channel_check_generator_roles_isolation_pulses_and_deactivation() {
+        let mut gen = ChannelCheckGenerator::new();
+        assert!(!gen.is_active());
+
+        // Idle mix must be a strict no-op (zero cost when inactive).
+        let mut idle_buf = [0.321f32; crate::SUBFRAME_STEREO_SAMPLES];
+        gen.mix_into_subframe(&mut idle_buf);
+        assert!(idle_buf.iter().all(|&s| s == 0.321));
+
+        let roles = [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ];
+
+        // Helper: count distinct envelope pulses in a mono trace using a 10 ms RMS window.
+        let count_pulses = |trace: &[f32]| -> usize {
+            let win = 480; // 10 ms @ 48 kHz
+            let mut in_pulse = false;
+            let mut pulses = 0usize;
+            for chunk in trace.chunks(win) {
+                let peak = chunk.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+                if !in_pulse && peak > 0.15 {
+                    in_pulse = true;
+                    pulses += 1;
+                } else if in_pulse && peak < 0.02 {
+                    in_pulse = false;
+                }
+            }
+            pulses
+        };
+
+        for role in roles {
+            let total_frames = ChannelCheckGenerator::total_frames_for_role(role);
+            assert_eq!(total_frames % crate::SUBFRAME_FRAMES, 0);
+            let subframes = total_frames / crate::SUBFRAME_FRAMES;
+
+            gen.trigger(role);
+            assert!(gen.is_active());
+            assert_eq!(gen.active_role(), role);
+
+            let mut left = Vec::with_capacity(total_frames);
+            let mut right = Vec::with_capacity(total_frames);
+            let mut max_l = 0.0f32;
+            let mut max_r = 0.0f32;
+            let mut max_step_l = 0.0f32;
+            let mut max_step_r = 0.0f32;
+            let mut prev_l = 0.0f32;
+            let mut prev_r = 0.0f32;
+
+            for sf in 0..subframes {
+                assert!(gen.is_active(), "role {role:?} deactivated early at sf {sf}/{subframes}");
+                let mut buf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                gen.mix_into_subframe(&mut buf);
+                for frame in buf.as_chunks::<2>().0 {
+                    assert!(frame[0].is_finite() && frame[1].is_finite());
+                    max_l = max_l.max(frame[0].abs());
+                    max_r = max_r.max(frame[1].abs());
+                    max_step_l = max_step_l.max((frame[0] - prev_l).abs());
+                    max_step_r = max_step_r.max((frame[1] - prev_r).abs());
+                    prev_l = frame[0];
+                    prev_r = frame[1];
+                    left.push(frame[0]);
+                    right.push(frame[1]);
+                }
+            }
+
+            assert!(
+                !gen.is_active(),
+                "role {role:?} must deactivate cleanly after {subframes} subframes"
+            );
+            assert!(
+                max_l <= CHANNEL_CHECK_PEAK_CEILING + 1e-6
+                    && max_r <= CHANNEL_CHECK_PEAK_CEILING + 1e-6,
+                "role {role:?} exceeded peak ceiling: L={max_l}, R={max_r}"
+            );
+            // Raised-cosine envelope + phase continuity keeps max sample-to-sample step small
+            // (max derivative at 880 Hz * 0.45 peak is 2*pi*880/48000*0.45 ~= 0.052).
+            assert!(
+                max_step_l < 0.07 && max_step_r < 0.07,
+                "role {role:?} discontinuity: step_l={max_step_l:.4}, step_r={max_step_r:.4}"
+            );
+
+            match role {
+                ChannelRole::Stereo => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l - r).abs() < 1e-6));
+                    assert_eq!(count_pulses(&left), 2, "Stereo must produce 2 pulses");
+                    let p1 = &left[..5_760];
+                    let p2 = &left[8_640..];
+                    assert!(
+                        tone_amplitude(p1, 660.0) > tone_amplitude(p1, 880.0) * 10.0,
+                        "Stereo pulse 1 must be 660 Hz"
+                    );
+                    assert!(
+                        tone_amplitude(p2, 880.0) > tone_amplitude(p2, 660.0) * 10.0,
+                        "Stereo pulse 2 must be 880 Hz"
+                    );
+                }
+                ChannelRole::LeftMono => {
+                    assert!(max_l > 0.40);
+                    assert_eq!(max_r, 0.0, "LeftMono must be strictly isolated to Left (R == 0.0)");
+                    assert_eq!(count_pulses(&left), 1, "LeftMono must produce 1 pulse");
+                    assert!(
+                        tone_amplitude(&left, 523.25) > tone_amplitude(&left, 659.25) * 10.0,
+                        "LeftMono must be 523.25 Hz (C5)"
+                    );
+                }
+                ChannelRole::RightMono => {
+                    assert_eq!(max_l, 0.0, "RightMono must be strictly isolated to Right (L == 0.0)");
+                    assert!(max_r > 0.40);
+                    assert_eq!(count_pulses(&right), 2, "RightMono must produce 2 pulses");
+                    assert!(
+                        tone_amplitude(&right, 659.25) > tone_amplitude(&right, 523.25) * 10.0,
+                        "RightMono must be 659.25 Hz (E5)"
+                    );
+                }
+                ChannelRole::CenterDialogue => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l - r).abs() < 1e-6));
+                    assert_eq!(count_pulses(&left), 3, "CenterDialogue must produce 3 pulses");
+                    assert!(
+                        tone_amplitude(&left, 783.99) > tone_amplitude(&left, 523.25) * 10.0,
+                        "CenterDialogue must be 783.99 Hz (G5)"
+                    );
+                }
+                ChannelRole::SurroundAmbient => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert_eq!(count_pulses(&left), 1, "SurroundAmbient must pulse Left first");
+                    assert_eq!(count_pulses(&right), 1, "SurroundAmbient must pulse Right second");
+                    // First segment is Left-only (R == 0.0), third segment is Right-only (L == 0.0).
+                    assert!(right[..6_720].iter().all(|&s| s == 0.0));
+                    assert!(left[9_120..].iter().all(|&s| s == 0.0));
+                    // Verify upward frequency sweep: pulse 1 energy centers near 440..497 Hz,
+                    // pulse 2 energy centers near 497..554 Hz.
+                    let seg1 = &left[..6_720];
+                    let seg2 = &right[9_120..];
+                    let s1_low = tone_amplitude(seg1, 468.0);
+                    let s1_hi = tone_amplitude(seg1, 783.99);
+                    let s2_hi = tone_amplitude(seg2, 525.0);
+                    let s2_off = tone_amplitude(seg2, 783.99);
+                    assert!(s1_low > s1_hi * 5.0, "Surround seg1 sweep mismatch");
+                    assert!(s2_hi > s2_off * 5.0, "Surround seg2 sweep mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_channel_check_generator_peak_ceiling_and_nan_sanitization() {
+        let mut gen = ChannelCheckGenerator::new();
+
+        // Additive mix over hot full-scale audio must stay <= 0.95.
+        gen.trigger(ChannelRole::Stereo);
+        let subframes =
+            ChannelCheckGenerator::total_frames_for_role(ChannelRole::Stereo) / crate::SUBFRAME_FRAMES;
+        for _ in 0..subframes {
+            let mut hot = [0.92f32; crate::SUBFRAME_STEREO_SAMPLES];
+            gen.mix_into_subframe(&mut hot);
+            assert!(
+                hot.iter()
+                    .all(|&s| s.is_finite() && (-CHANNEL_CHECK_PEAK_CEILING..=CHANNEL_CHECK_PEAK_CEILING).contains(&s)),
+                "hot mix exceeded 0.95 peak ceiling"
+            );
+        }
+        assert!(!gen.is_active());
+
+        // Non-finite input sanitization across every role.
+        for role in [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ] {
+            gen.trigger(role);
+            let mut poisoned = [f32::NAN; crate::SUBFRAME_STEREO_SAMPLES];
+            poisoned[0] = f32::NAN;
+            poisoned[1] = f32::INFINITY;
+            poisoned[2] = f32::NEG_INFINITY;
+            poisoned[3] = 2.5;
+            gen.mix_into_subframe(&mut poisoned);
+            assert!(
+                poisoned.iter().all(|&s| {
+                    s.is_finite()
+                        && (-CHANNEL_CHECK_PEAK_CEILING..=CHANNEL_CHECK_PEAK_CEILING).contains(&s)
+                }),
+                "role {role:?} leaked non-finite or out-of-range sample"
+            );
         }
     }
 

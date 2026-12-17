@@ -3454,6 +3454,8 @@ pub struct ClientTelemetry {
     pub protocol_mismatch: AtomicBool,
     /// One-shot atomic trigger for the 1 kHz role-identification ping chime.
     pub ping_chime_trigger: AtomicBool,
+    /// Monotonic atomic trigger counter for the per-role room calibration channel check cadence.
+    pub channel_check_trigger: AtomicU32,
     /// Whether the Wi-Fi background-scan shield hold timer is currently active.
     pub scan_shield_active: AtomicBool,
     /// Current scan-shield ceiling in microseconds (`scan_shield_subframes * 2500`).
@@ -3521,6 +3523,7 @@ impl ClientTelemetry {
             legacy_v2_packets: AtomicU64::new(0),
             protocol_mismatch: AtomicBool::new(false),
             ping_chime_trigger: AtomicBool::new(false),
+            channel_check_trigger: AtomicU32::new(0),
             scan_shield_active: AtomicBool::new(false),
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
@@ -4355,6 +4358,7 @@ impl ClientEngine {
             legacy_v2_packets: AtomicU64::new(0),
             protocol_mismatch: AtomicBool::new(false),
             ping_chime_trigger: AtomicBool::new(false),
+            channel_check_trigger: AtomicU32::new(0),
             scan_shield_active: AtomicBool::new(false),
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
@@ -4651,6 +4655,14 @@ impl ClientEngine {
             .store(true, Ordering::Release);
     }
 
+    /// Trigger a per-role raised-cosine room-calibration channel-check cadence
+    /// mixed cleanly into output according to the active [`ChannelRole`].
+    pub fn trigger_channel_check(&self) {
+        self.telemetry
+            .channel_check_trigger
+            .fetch_add(1, Ordering::Release);
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.adb_bridge = None;
@@ -4874,6 +4886,8 @@ impl ClientEngine {
         let mut studio_eq = audioshare_protocol::sync_and_eq::StudioEqualizer::new();
         let mut role_blender = audioshare_protocol::sync_and_eq::ChannelRoleBlender::new();
         let mut ping_chime = audioshare_protocol::sync_and_eq::PingChimeGenerator::new();
+        let mut channel_check = audioshare_protocol::sync_and_eq::ChannelCheckGenerator::new();
+        let mut last_channel_check_seq: u32 = telemetry.channel_check_trigger.load(Ordering::Acquire);
         let mut crossfeed = audioshare_protocol::sync_and_eq::BauerCrossfeedFilter::new();
         let mut night_compressor = audioshare_protocol::sync_and_eq::NightModeCompressor::new();
         let group_sync = audioshare_protocol::sync_and_eq::GroupSyncEstimator::new();
@@ -7322,6 +7336,15 @@ impl ClientEngine {
                     ping_chime.trigger(role);
                 }
                 ping_chime.mix_into_subframe(&mut raw_subframe);
+
+                // Mix optional per-role room-calibration channel check cadence
+                // (zero-alloc, zero cost when inactive, peak ceiling <= 0.95).
+                let check_seq = telemetry.channel_check_trigger.load(Ordering::Acquire);
+                if check_seq != last_channel_check_seq {
+                    last_channel_check_seq = check_seq;
+                    channel_check.trigger(role);
+                }
+                channel_check.mix_into_subframe(&mut raw_subframe);
 
                 // Stereo L/R VU peak meter + legacy max-channel VU percentage.
                 let vu_lr = vu_peak_lr_packed(&raw_subframe);
@@ -11759,6 +11782,58 @@ mod tests {
         }
         assert!((45..=50).contains(&max_l), "left chime peak={max_l}");
         assert_eq!(max_r, 0, "LeftMono chime must leave right channel silent");
+    }
+
+    #[test]
+    fn test_trigger_channel_check_bumps_atomic_and_mixes_cleanly() {
+        use audioshare_protocol::sync_and_eq::{ChannelCheckGenerator, ChannelRole};
+
+        let telemetry = Arc::new(ClientTelemetry::new());
+        telemetry
+            .channel_role
+            .store(ChannelRole::RightMono as u8, Ordering::Relaxed);
+        let engine = ClientEngine {
+            running: Arc::new(AtomicBool::new(false)),
+            telemetry: Arc::clone(&telemetry),
+            session_key: Arc::new(Mutex::new(None)),
+            key_version: Arc::new(AtomicU64::new(0)),
+            active_server_addr: Arc::new(Mutex::new(SocketAddr::from(([127, 0, 0, 1], 65530)))),
+            pending_rebind_target: Arc::new(Mutex::new(None)),
+            packet_trace: Arc::new(Mutex::new(PacketTraceRing::new())),
+            audio_snapshot: Arc::new(Mutex::new(AudioSnapshotRing::new())),
+            adb_bridge: None,
+            rx_handle: None,
+        };
+
+        assert_eq!(telemetry.channel_check_trigger.load(Ordering::Acquire), 0);
+        engine.trigger_channel_check();
+        assert_eq!(telemetry.channel_check_trigger.load(Ordering::Acquire), 1);
+        engine.trigger_channel_check();
+        assert_eq!(telemetry.channel_check_trigger.load(Ordering::Acquire), 2);
+
+        // Simulate RX loop trigger check + zero-alloc mix on the active role.
+        let mut gen = ChannelCheckGenerator::new();
+        let mut last_seq = 0u32;
+        let cur_seq = telemetry.channel_check_trigger.load(Ordering::Acquire);
+        assert_ne!(cur_seq, last_seq);
+        last_seq = cur_seq;
+        let role = ChannelRole::from_u8(telemetry.channel_role.load(Ordering::Relaxed));
+        gen.trigger(role);
+
+        let subframes = ChannelCheckGenerator::total_frames_for_role(role) / SUBFRAME_FRAMES;
+        let mut max_l = 0u8;
+        let mut max_r = 0u8;
+        for _ in 0..subframes {
+            let mut silent = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            gen.mix_into_subframe(&mut silent);
+            let (lp, rp) = unpack_vu_lr(vu_peak_lr_packed(&silent));
+            max_l = max_l.max(lp);
+            max_r = max_r.max(rp);
+        }
+        assert!(!gen.is_active());
+        assert_eq!(max_l, 0, "RightMono channel check must keep Left silent");
+        assert!((40..=50).contains(&max_r), "RightMono peak={max_r}");
+        assert_eq!(telemetry.channel_check_trigger.load(Ordering::Acquire), last_seq);
     }
 
     #[test]

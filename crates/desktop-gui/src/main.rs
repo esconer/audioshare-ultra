@@ -390,6 +390,20 @@ struct AudioShareApp {
 }
 
 
+fn format_channel_check_status(role: ChannelRole) -> String {
+    match role {
+        ChannelRole::Stereo => "Channel Check: Stereo (dual-pulse 660 -> 880 Hz L+R)".to_string(),
+        ChannelRole::LeftMono => "Channel Check: Left (single-pulse 523 Hz L-only)".to_string(),
+        ChannelRole::RightMono => "Channel Check: Right (double-pulse 659 Hz R-only)".to_string(),
+        ChannelRole::CenterDialogue => {
+            "Channel Check: Center (triple-pulse 784 Hz L+R)".to_string()
+        }
+        ChannelRole::SurroundAmbient => {
+            "Channel Check: Surround (alternating L/R 440 -> 554 Hz sweep)".to_string()
+        }
+    }
+}
+
 impl AudioShareApp {
     /// Side-effect-free construction shared by `new()` and the config unit
     /// tests. Deliberately does **not** enumerate NICs, bind the discovery UDP
@@ -1009,6 +1023,17 @@ impl AudioShareApp {
         };
         client.trigger_ping_chime();
         let msg = format_ping_chime_status(self.channel_role);
+        self.client_status_msg = msg.clone();
+        self.show_toast(msg);
+        true
+    }
+
+    fn trigger_client_channel_check(&mut self) -> bool {
+        let Some(ref client) = self.client_engine else {
+            return false;
+        };
+        client.trigger_channel_check();
+        let msg = format_channel_check_status(self.channel_role);
         self.client_status_msg = msg.clone();
         self.show_toast(msg);
         true
@@ -3667,6 +3692,7 @@ impl AudioShareApp {
 
             ui.add_space(6.0);
             let mut ping_clicked = false;
+            let mut channel_check_clicked = false;
             let mut snapshot_ring: Option<Arc<Mutex<AudioSnapshotRing>>> = None;
 
             ui.add_enabled_ui(client_live, |ui| {
@@ -3725,6 +3751,15 @@ impl AudioShareApp {
                     {
                         ping_clicked = true;
                     }
+                    if ui
+                        .small_button("Channel Check")
+                        .on_hover_text(
+                            "Play per-role room calibration tonal cadence on active speaker role",
+                        )
+                        .clicked()
+                    {
+                        channel_check_clicked = true;
+                    }
                     let save_lbl = if self.snapshot_export_in_flight {
                         "Saving WAV…"
                     } else {
@@ -3746,6 +3781,9 @@ impl AudioShareApp {
 
             if ping_clicked {
                 self.trigger_client_ping_chime();
+            }
+            if channel_check_clicked {
+                self.trigger_client_channel_check();
             }
             if let Some(ring) = snapshot_ring {
                 self.dispatch_snapshot_wav_export(ring, ui.ctx());
@@ -6146,9 +6184,16 @@ pairing_pin=482910
         let err_msg = format_snapshot_export_status(&Err("disk full".into()));
         assert!(err_msg.contains("disk full"));
 
+        assert!(format_channel_check_status(ChannelRole::Stereo).contains("660"));
+        assert!(format_channel_check_status(ChannelRole::LeftMono).contains("523"));
+        assert!(format_channel_check_status(ChannelRole::RightMono).contains("659"));
+        assert!(format_channel_check_status(ChannelRole::CenterDialogue).contains("784"));
+        assert!(format_channel_check_status(ChannelRole::SurroundAmbient).contains("440"));
+
         // Triggering ping when disconnected is a safe no-op returning false.
         let mut app = AudioShareApp::test_instance();
         assert!(!app.trigger_client_ping_chime());
+        assert!(!app.trigger_client_channel_check());
 
         // When disconnected (client_engine is None), SnapshotExport clears the busy flag
         // and displays the toast, without clobbering client_status_msg.
