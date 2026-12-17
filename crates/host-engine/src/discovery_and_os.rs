@@ -36,6 +36,156 @@ fn beacon_port(raw: &str) -> u16 {
         .unwrap_or(crate::DEFAULT_PORT)
 }
 
+/// Validate and normalize a 6-octet IEEE 802 MAC address into uppercase
+/// `AA:BB:CC:DD:EE:FF` form.
+///
+/// Accepts `:` or `-` as a consistent separator (with optional surrounding
+/// whitespace) and rejects all-zeros (`00:00:00:00:00:00`), broadcast
+/// (`FF:FF:FF:FF:FF:FF`), multicast (LSB of first octet set), and malformed
+/// inputs.
+pub fn parse_and_validate_mac(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let sep = if trimmed.contains(':') && !trimmed.contains('-') {
+        ':'
+    } else if trimmed.contains('-') && !trimmed.contains(':') {
+        '-'
+    } else {
+        return None;
+    };
+
+    let mut octets = [0u8; 6];
+    let mut count = 0usize;
+    for part in trimmed.split(sep) {
+        if count >= 6 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        octets[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count != 6 {
+        return None;
+    }
+
+    // Reject all-zeros, broadcast (FF:FF:FF:FF:FF:FF), and any multicast MAC
+    // (I/G bit 0 of the first octet set).
+    if octets == [0u8; 6] || octets == [0xFFu8; 6] || (octets[0] & 0x01) != 0 {
+        return None;
+    }
+
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Parse `getmac /fo csv /nh` stdout on Windows and return the first valid
+/// connected unicast MAC address.
+#[allow(dead_code)]
+fn parse_windows_getmac_csv(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split(',');
+        let raw_mac = fields.next()?.trim().trim_matches('"');
+        let transport = fields.next().unwrap_or("").trim().trim_matches('"');
+        let transport_lower = transport.to_ascii_lowercase();
+        if transport_lower.contains("media disconnected")
+            || transport_lower == "n/a"
+            || raw_mac.eq_ignore_ascii_case("n/a")
+        {
+            continue;
+        }
+        if let Some(valid) = parse_and_validate_mac(raw_mac) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Detect the host's primary active LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`)
+/// for Wake-on-LAN advertisement.
+///
+/// Prefers real (non-loopback, non-virtual, non-USB) private IPv4 LAN
+/// interfaces and gracefully returns `None` when unavailable.
+pub fn detect_primary_mac_address() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let ifaces = if_addrs::get_if_addrs().ok()?;
+        let mut ipv4_candidates: Vec<(bool, bool, String)> = Vec::new();
+        let mut fallback_names: Vec<String> = Vec::new();
+
+        for iface in ifaces {
+            if iface.is_loopback()
+                || iface.name == "lo"
+                || is_virtual_interface_name(&iface.name)
+            {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if !v4.ip.is_link_local() && !v4.ip.is_unspecified() {
+                    let is_usb = crate::is_usb_interface_name(&iface.name);
+                    let is_private = v4.ip.is_private();
+                    ipv4_candidates.push((is_usb, !is_private, iface.name.clone()));
+                }
+            }
+            if !fallback_names.contains(&iface.name) {
+                fallback_names.push(iface.name);
+            }
+        }
+
+        // Prefer non-USB, private RFC 1918 LAN interfaces, deterministic by name.
+        ipv4_candidates.sort();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, _, name) in ipv4_candidates {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let sysfs_path = format!("/sys/class/net/{}/address", name);
+            if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
+                if let Some(mac) = parse_and_validate_mac(&raw) {
+                    return Some(mac);
+                }
+            }
+        }
+
+        fallback_names.sort();
+        for name in fallback_names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let sysfs_path = format!("/sys/class/net/{}/address", name);
+            if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
+                if let Some(mac) = parse_and_validate_mac(&raw) {
+                    return Some(mac);
+                }
+            }
+        }
+
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let output = silent_command("getmac")
+            .args(["/fo", "csv", "/nh"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_windows_getmac_csv(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Build a discovery beacon payload. The trailing `enc` field is backward
 /// compatible: legacy clients still read the first two fields and ignore it.
 fn beacon_payload(host_label: &str, stream_port: u16, encrypted: bool) -> String {
@@ -48,13 +198,47 @@ fn beacon_payload(host_label: &str, stream_port: u16, encrypted: bool) -> String
     )
 }
 
-/// Parse the `[hostname]|[port]|[enc]` body of a discovery beacon.
-fn parse_beacon_fields(rest: &str) -> Option<(&str, u16, bool)> {
+/// Build a discovery beacon payload with an optional trailing Wake-on-LAN MAC
+/// attribute (`|mac=AA:BB:CC:DD:EE:FF`).
+///
+/// Backward-compatible with v1.1.x clients, which only read the first three
+/// `|`-delimited fields (`hostname|port|enc`) and ignore trailing attributes.
+fn beacon_payload_with_mac(
+    host_label: &str,
+    stream_port: u16,
+    encrypted: bool,
+    mac: Option<&str>,
+) -> String {
+    let base = beacon_payload(host_label, stream_port, encrypted);
+    match mac.and_then(parse_and_validate_mac) {
+        Some(valid_mac) => format!("{}|mac={}", base, valid_mac),
+        None => base,
+    }
+}
+
+/// Parse the `[hostname]|[port]|[enc][|mac=AA:BB:CC:DD:EE:FF]` body of a
+/// discovery beacon.
+fn parse_beacon_fields_with_mac(rest: &str) -> Option<(&str, u16, bool, Option<String>)> {
     let mut parts = rest.split('|');
     let hostname = parts.next()?;
     let port = beacon_port(parts.next()?);
     let encrypted = parts.next() == Some("1");
-    Some((hostname, port, encrypted))
+    let mut mac = None;
+    for extra in parts {
+        if let Some(raw_mac) = extra.strip_prefix("mac=") {
+            if let Some(valid) = parse_and_validate_mac(raw_mac) {
+                mac = Some(valid);
+                break;
+            }
+        }
+    }
+    Some((hostname, port, encrypted, mac))
+}
+
+/// Parse the `[hostname]|[port]|[enc]` body of a discovery beacon.
+#[allow(dead_code)]
+fn parse_beacon_fields(rest: &str) -> Option<(&str, u16, bool)> {
+    parse_beacon_fields_with_mac(rest).map(|(hostname, port, encrypted, _)| (hostname, port, encrypted))
 }
 
 /// Docker/WSL/VMware/VirtualBox, VPN/tunnel, and bridge interfaces are not real
@@ -186,15 +370,33 @@ impl DiscoveryBeacon {
         Self::start_with_encryption_flag(stream_port, host_label, Arc::new(AtomicBool::new(false)))
     }
 
-    /// Advertise whether this host has a PIN configured so the phone can hide
-    /// the PIN box for open hosts and prompt cleanly for encrypted ones.
+    /// Advertise whether this host has a PIN configured (and its primary LAN
+    /// MAC address for Wake-on-LAN, when detected) so the phone can hide the
+    /// PIN box for open hosts and store WoL metadata automatically.
     pub fn start_with_encryption_flag(
         stream_port: u16,
         host_label: String,
         encrypted: Arc<AtomicBool>,
     ) -> Self {
+        Self::start_with_encryption_and_mac(
+            stream_port,
+            host_label,
+            encrypted,
+            detect_primary_mac_address(),
+        )
+    }
+
+    /// Start a discovery beacon with an explicit optional Wake-on-LAN MAC
+    /// address (validated and normalized before transmission).
+    pub fn start_with_encryption_and_mac(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        host_mac: Option<String>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let run_clone = Arc::clone(&running);
+        let normalized_mac = host_mac.as_deref().and_then(parse_and_validate_mac);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-beacon".into())
@@ -214,7 +416,12 @@ impl DiscoveryBeacon {
                 while run_clone.load(Ordering::Relaxed) {
                     let enc = encrypted.load(Ordering::Relaxed);
                     if last_encrypted != Some(enc) {
-                        cached_payload = beacon_payload(&host_label, stream_port, enc);
+                        cached_payload = beacon_payload_with_mac(
+                            &host_label,
+                            stream_port,
+                            enc,
+                            normalized_mac.as_deref(),
+                        );
                         last_encrypted = Some(enc);
                     }
                     let payload = cached_payload.as_str();
@@ -294,6 +501,7 @@ pub struct DiscoveryScanner {
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     hosts: Arc<Mutex<HashMap<SocketAddr, DiscoveredHost>>>,
+    host_macs: Arc<Mutex<HashMap<SocketAddr, String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -302,9 +510,11 @@ impl DiscoveryScanner {
         let running = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(false));
         let hosts = Arc::new(Mutex::new(HashMap::<SocketAddr, DiscoveredHost>::new()));
+        let host_macs = Arc::new(Mutex::new(HashMap::<SocketAddr, String>::new()));
         let run_clone = Arc::clone(&running);
         let paused_clone = Arc::clone(&paused);
         let hosts_clone = Arc::clone(&hosts);
+        let host_macs_clone = Arc::clone(&host_macs);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-scanner".into())
@@ -388,12 +598,14 @@ impl DiscoveryScanner {
                         }
                         if let Ok(msg) = std::str::from_utf8(&buf[..len]) {
                             if let Some(rest) = msg.strip_prefix(BEACON_PREFIX) {
-                                if let Some((hostname, port, encrypted)) = parse_beacon_fields(rest)
+                                if let Some((hostname, port, encrypted, mac)) =
+                                    parse_beacon_fields_with_mac(rest)
                                 {
                                     let host_addr = SocketAddr::new(src.ip(), port);
                                     let is_usb = crate::is_usb_subnet_ip(src.ip());
 
                                     let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut macs = host_macs_clone.lock().unwrap_or_else(|e| e.into_inner());
                                     // Bound the map against beacon floods /
                                     // stale entries: evict the least recently
                                     // seen host before adding a new one.
@@ -406,6 +618,7 @@ impl DiscoveryScanner {
                                             .map(|(addr, _)| *addr)
                                         {
                                             hosts.remove(&oldest);
+                                            macs.remove(&oldest);
                                         }
                                     }
                                     hosts.insert(
@@ -418,10 +631,14 @@ impl DiscoveryScanner {
                                             last_seen: Instant::now(),
                                         },
                                     );
+                                    if let Some(valid_mac) = mac {
+                                        macs.insert(host_addr, valid_mac);
+                                    }
                                     if last_prune.elapsed() >= Duration::from_secs(1) {
                                         hosts.retain(|_, v| {
                                             v.last_seen.elapsed() < Duration::from_secs(4)
                                         });
+                                        macs.retain(|addr, _| hosts.contains_key(addr));
                                         last_prune = Instant::now();
                                         pruned_in_insert = true;
                                     }
@@ -430,10 +647,12 @@ impl DiscoveryScanner {
                         }
                     }
                     if !pruned_in_insert && last_prune.elapsed() >= Duration::from_secs(1) {
-                        hosts_clone
+                        let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        hosts.retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                        host_macs_clone
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                            .retain(|addr, _| hosts.contains_key(addr));
                         last_prune = Instant::now();
                     }
                 }
@@ -444,6 +663,7 @@ impl DiscoveryScanner {
             running,
             paused,
             hosts,
+            host_macs,
             handle,
         }
     }
@@ -466,6 +686,26 @@ impl DiscoveryScanner {
             .collect();
         list.sort_by_key(|h| (!h.is_usb, h.hostname.to_ascii_lowercase(), h.addr));
         list
+    }
+
+    /// Return the validated Wake-on-LAN MAC address (`AA:BB:CC:DD:EE:FF`)
+    /// advertised by a recently discovered host, if present.
+    pub fn discovered_host_mac(&self, addr: SocketAddr) -> Option<String> {
+        let is_fresh = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .map(|h| h.last_seen.elapsed() < Duration::from_secs(4))
+            .unwrap_or(false);
+        if !is_fresh {
+            return None;
+        }
+        self.host_macs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .cloned()
     }
 }
 
@@ -1892,6 +2132,63 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
     }
 }
 
+/// Neutral digital unity gain (`100` = `1.0` / `0 dB`) for `HostTelemetry::host_volume`.
+pub const UNITY_HOST_VOLUME: u8 = 100;
+
+/// Gating policy for Windows OS master volume mirroring (`ISS-001` / B3).
+///
+/// Windows endpoint volume/mute is only mirrored into `HostTelemetry::host_volume`
+/// when the user has explicitly opted in (`opt_in == true`) AND Virtual Speaker
+/// routing is active (`virtual_speaker_active == true`). Otherwise the stream
+/// stays at unity gain so physical-speaker loopback capture is never double-attenuated
+/// or silently muted.
+#[inline]
+pub fn should_mirror_windows_volume(opt_in: bool, virtual_speaker_active: bool) -> bool {
+    opt_in && virtual_speaker_active
+}
+
+/// Apply one Windows volume-mirror tick against `HostTelemetry`.
+///
+/// - When [`should_mirror_windows_volume`] is `false`, `read_os_volume` is not
+///   invoked; if mirroring was previously active, `host_volume` is restored to
+///   [`UNITY_HOST_VOLUME`] (`100` / `0 dB`) and `last_os_volume` is cleared so
+///   disabling mirroring never leaves the stream stuck attenuated or muted.
+/// - When `true`, `read_os_volume` is queried and `host_volume` is updated only
+///   when the OS endpoint value actually changes.
+#[allow(dead_code)]
+pub(crate) fn apply_windows_volume_mirror_step<F>(
+    telemetry: &HostTelemetry,
+    was_mirroring: &mut bool,
+    last_os_volume: &mut Option<u8>,
+    read_os_volume: F,
+) where
+    F: FnOnce() -> Option<u8>,
+{
+    let should_mirror = should_mirror_windows_volume(
+        telemetry.is_volume_mirror_enabled(),
+        telemetry.is_virtual_speaker_active(),
+    );
+    if !should_mirror {
+        if *was_mirroring {
+            telemetry
+                .host_volume
+                .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+            *last_os_volume = None;
+            *was_mirroring = false;
+        }
+        return;
+    }
+
+    *was_mirroring = true;
+    if let Some(volume) = read_os_volume() {
+        let clamped = volume.min(UNITY_HOST_VOLUME);
+        if *last_os_volume != Some(clamped) {
+            telemetry.host_volume.store(clamped, Ordering::Relaxed);
+            *last_os_volume = Some(clamped);
+        }
+    }
+}
+
 /// Polls the OS master output volume/mute on a dedicated thread and mirrors it
 /// into `HostTelemetry::host_volume`. This lets physical PC keyboard media
 /// keys propagate to connected phones without ever invoking `pactl` from the
@@ -1909,14 +2206,18 @@ impl HostVolumeMonitor {
 
         #[cfg(target_os = "windows")]
         {
-            // On Windows, keep `host_volume` at full 100% digital unity
-            // (0 dBFS) unless the user adjusts the AudioShare Ultra Master
-            // Volume slider. Skip spawning a dead-end monitor thread.
-            let _ = telemetry;
-            return Self {
-                running,
-                handle: None,
-            };
+            // On Windows, OS master volume mirroring is strictly opt-in AND
+            // gated on Virtual Speaker being active (`should_mirror_windows_volume`).
+            // The monitor stays idle at zero COM cost until opted in and restores
+            // unity gain (`100`) immediately whenever mirroring turns off.
+            let run_clone = Arc::clone(&running);
+            let handle = std::thread::Builder::new()
+                .name("as-ultra-volume-monitor".into())
+                .spawn(move || {
+                    run_windows_volume_monitor(&telemetry, &run_clone);
+                })
+                .ok();
+            return Self { running, handle };
         }
 
         #[cfg(target_os = "linux")]
@@ -2112,11 +2413,12 @@ fn read_linux_master_volume() -> Option<u8> {
 
 /// Zero-dependency Windows CoreAudio COM monitor for master speaker volume.
 ///
-/// COM initialization and the `IMMDeviceEnumerator` are created once and kept
-/// for the whole monitor thread lifetime. Rebuilding them on every 500 ms poll
-/// repeatedly tore down COM apartment state and cost far more than the read.
+/// Opt-in and gated on [`should_mirror_windows_volume`]: COM and the
+/// `IMMDeviceEnumerator` are initialized lazily only once mirroring is enabled
+/// with an active Virtual Speaker, and kept for the monitor thread lifetime.
+/// Whenever mirroring is disabled or Virtual Speaker deactivates,
+/// `telemetry.host_volume` is restored to [`UNITY_HOST_VOLUME`] (`100` / `0 dB`).
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
 
@@ -2231,40 +2533,68 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
         data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
     };
 
-    unsafe {
-        let _com_init = ComInit::new();
-        let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
-        if CoCreateInstance(
-            &CLSID_MMDEVICE_ENUMERATOR,
-            core::ptr::null_mut(),
-            1, // CLSCTX_INPROC_SERVER
-            &IID_IMMDEVICE_ENUMERATOR,
-            &mut enumerator as *mut _ as *mut *mut c_void,
-        ) < 0
-            || enumerator.is_null()
-        {
-            return;
+    let sleep_interruptible = |dur: Duration| {
+        let slice = Duration::from_millis(50);
+        let mut remaining = dur;
+        while !remaining.is_zero() && running.load(Ordering::Relaxed) {
+            let step = remaining.min(slice);
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
         }
+    };
+
+    unsafe {
+        let mut com_init: Option<ComInit> = None;
+        let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
+        let mut was_mirroring = false;
         let mut last_os_volume: Option<u8> = None;
+
         while running.load(Ordering::Relaxed) {
-            let mut device: *mut IMMDevice = core::ptr::null_mut();
-            let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
-                enumerator,
-                0, // eRender
-                0, // eConsole
-                &mut device,
-            );
-            if hr_dev >= 0 && !device.is_null() {
-                let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
-                let hr_act = ((*(*device).lp_vtbl).activate)(
-                    device,
-                    &IID_IAUDIO_ENDPOINT_VOLUME,
-                    1,
-                    core::ptr::null(),
-                    &mut ep_vol,
-                );
-                ((*(*device).lp_vtbl).release)(device);
-                if hr_act >= 0 && !ep_vol.is_null() {
+            apply_windows_volume_mirror_step(
+                telemetry,
+                &mut was_mirroring,
+                &mut last_os_volume,
+                || {
+                    if com_init.is_none() {
+                        com_init = Some(ComInit::new());
+                    }
+                    if enumerator.is_null() {
+                        if CoCreateInstance(
+                            &CLSID_MMDEVICE_ENUMERATOR,
+                            core::ptr::null_mut(),
+                            1, // CLSCTX_INPROC_SERVER
+                            &IID_IMMDEVICE_ENUMERATOR,
+                            &mut enumerator as *mut _ as *mut *mut c_void,
+                        ) < 0
+                            || enumerator.is_null()
+                        {
+                            enumerator = core::ptr::null_mut();
+                            return None;
+                        }
+                    }
+
+                    let mut device: *mut IMMDevice = core::ptr::null_mut();
+                    let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
+                        enumerator,
+                        0, // eRender
+                        0, // eConsole
+                        &mut device,
+                    );
+                    if hr_dev < 0 || device.is_null() {
+                        return None;
+                    }
+                    let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
+                    let hr_act = ((*(*device).lp_vtbl).activate)(
+                        device,
+                        &IID_IAUDIO_ENDPOINT_VOLUME,
+                        1,
+                        core::ptr::null(),
+                        &mut ep_vol,
+                    );
+                    ((*(*device).lp_vtbl).release)(device);
+                    if hr_act < 0 || ep_vol.is_null() {
+                        return None;
+                    }
                     let mut muted: i32 = 0;
                     let mut scalar: f32 = 1.0;
                     let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
@@ -2272,24 +2602,27 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                         ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar)
                             >= 0;
                     ((*(*ep_vol).lp_vtbl).release)(ep_vol);
-                    let volume = if ok_mute && muted != 0 {
+                    if ok_mute && muted != 0 {
                         Some(0u8)
                     } else if ok_vol {
                         Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
                     } else {
                         None
-                    };
-                    if let Some(volume) = volume {
-                        if last_os_volume != Some(volume) {
-                            telemetry.host_volume.store(volume, Ordering::Relaxed);
-                            last_os_volume = Some(volume);
-                        }
                     }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(500));
+                },
+            );
+            sleep_interruptible(Duration::from_millis(500));
         }
-        ((*(*enumerator).lp_vtbl).release)(enumerator);
+
+        if was_mirroring {
+            telemetry
+                .host_volume
+                .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+        }
+        if !enumerator.is_null() {
+            ((*(*enumerator).lp_vtbl).release)(enumerator);
+        }
+        drop(com_init);
     }
 }
 
@@ -3544,4 +3877,200 @@ mod tests {
             sync_count.load(Ordering::SeqCst)
         );
     }
+    #[test]
+    fn test_parse_and_validate_mac_normalization_and_rejections() {
+        // Valid colon and hyphen formats normalize to uppercase colon-separated.
+        assert_eq!(
+            parse_and_validate_mac("aa-bb-cc-dd-ee-ff"),
+            Some("AA:BB:CC:DD:EE:FF".to_string())
+        );
+        assert_eq!(
+            parse_and_validate_mac("  02:1a:2b:3c:4d:5e\n"),
+            Some("02:1A:2B:3C:4D:5E".to_string())
+        );
+        assert_eq!(
+            parse_and_validate_mac("FC:34:97:10:20:30"),
+            Some("FC:34:97:10:20:30".to_string())
+        );
+
+        // Reject all-zeros, broadcast, and multicast (LSB of first octet = 1).
+        assert_eq!(parse_and_validate_mac("00:00:00:00:00:00"), None);
+        assert_eq!(parse_and_validate_mac("00-00-00-00-00-00"), None);
+        assert_eq!(parse_and_validate_mac("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(parse_and_validate_mac("FF-FF-FF-FF-FF-FF"), None);
+        assert_eq!(parse_and_validate_mac("01:00:5e:00:00:01"), None);
+        assert_eq!(parse_and_validate_mac("33:33:00:00:00:01"), None);
+
+        // Reject short, long, mixed-separator, and non-hex strings.
+        assert_eq!(parse_and_validate_mac(""), None);
+        assert_eq!(parse_and_validate_mac("AA:BB:CC:DD:EE"), None);
+        assert_eq!(parse_and_validate_mac("AA:BB:CC:DD:EE:FF:00"), None);
+        assert_eq!(parse_and_validate_mac("AA:BB-CC:DD:EE:FF"), None);
+        assert_eq!(parse_and_validate_mac("AABBCCDDEEFF"), None);
+        assert_eq!(parse_and_validate_mac("AA:B:CC:DD:EE:FF"), None);
+        assert_eq!(parse_and_validate_mac("GG:BB:CC:DD:EE:FF"), None);
+    }
+
+    #[test]
+    fn test_parse_windows_getmac_csv_skips_disconnected_and_na() {
+        let sample = concat!(
+            "\"00-00-00-00-00-00\",\"N/A\"\r\n",
+            "\"10-20-30-40-50-60\",\"Media disconnected\"\r\n",
+            "\"N/A\",\"Hardware not present\"\r\n",
+            "\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{12345678-1234-1234-1234-1234567890AB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_csv(sample),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        let none_connected = "\"10-20-30-40-50-60\",\"Media disconnected\"\r\n";
+        assert_eq!(parse_windows_getmac_csv(none_connected), None);
+    }
+
+    #[test]
+    fn test_beacon_mac_advertisement_is_backward_compatible() {
+        let payload = beacon_payload_with_mac(
+            "Studio-PC",
+            65530,
+            true,
+            Some("d4-5d-64-11-22-33"),
+        );
+        assert_eq!(
+            payload,
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33"
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+
+        // v1.1.x legacy 3-field parser ignores the trailing |mac=... field cleanly.
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
+
+        // v1.2 parser extracts both legacy fields and normalized MAC.
+        assert_eq!(
+            parse_beacon_fields_with_mac(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string())
+            ))
+        );
+
+        // Invalid or all-zero MACs are omitted rather than polluting the beacon.
+        let omitted = beacon_payload_with_mac("Open-PC", 65530, false, Some("00:00:00:00:00:00"));
+        assert_eq!(omitted, "ASULTRA_BEACON|Open-PC|65530|0");
+        assert_eq!(
+            parse_beacon_fields_with_mac(omitted.strip_prefix(BEACON_PREFIX).unwrap()),
+            Some(("Open-PC", 65530, false, None))
+        );
+    }
+
+    #[test]
+    fn test_should_mirror_windows_volume_truth_table() {
+        assert!(!should_mirror_windows_volume(false, false));
+        assert!(!should_mirror_windows_volume(false, true));
+        assert!(!should_mirror_windows_volume(true, false));
+        assert!(should_mirror_windows_volume(true, true));
+    }
+
+    #[test]
+    fn test_windows_volume_mirror_step_gates_and_restores_unity_on_disable() {
+        let telemetry = HostTelemetry::new();
+        assert!(!telemetry.is_volume_mirror_enabled());
+        assert!(!telemetry.is_virtual_speaker_active());
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+        let mut polls = 0usize;
+
+        // Default off: never polls OS volume and keeps unity.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(25)
+        });
+        assert_eq!(polls, 0);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Opted in, but Virtual Speaker inactive: still must not poll or attenuate.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(25)
+        });
+        assert_eq!(polls, 0);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Opted in AND Virtual Speaker active: mirrors OS volume (including mute = 0).
+        telemetry.set_virtual_speaker_active(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(35)
+        });
+        assert_eq!(polls, 1);
+        assert!(was_mirroring);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(0)
+        });
+        assert_eq!(polls, 2);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 0);
+
+        // Disabling volume mirror via setter immediately restores unity (100 / 0 dB).
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Monitor step clears internal mirroring state cleanly.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(10)
+        });
+        assert_eq!(polls, 2);
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Re-enable mirroring, attenuate via OS, then toggle raw atomic off without
+        // going through setter: monitor step itself must still restore unity.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(42)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 42);
+        telemetry.volume_mirror_enabled.store(false, Ordering::Release);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(42)
+        });
+        assert!(!was_mirroring);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Deactivating Virtual Speaker while opted-in also restores unity immediately.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(15)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 15);
+        telemetry.set_virtual_speaker_active(false);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+    }
+
+    #[test]
+    fn test_host_telemetry_mac_address_accessor_validates_and_normalizes() {
+        let telemetry = HostTelemetry::new();
+        assert_eq!(telemetry.host_mac_address(), None);
+
+        telemetry.set_host_mac_address(Some("aa-bb-cc-11-22-33"));
+        assert_eq!(
+            telemetry.host_mac_address(),
+            Some("AA:BB:CC:11:22:33".to_string())
+        );
+
+        telemetry.set_host_mac_address(Some("ff:ff:ff:ff:ff:ff"));
+        assert_eq!(telemetry.host_mac_address(), None);
+    }
 }
+

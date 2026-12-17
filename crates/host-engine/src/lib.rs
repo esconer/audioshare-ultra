@@ -1599,7 +1599,7 @@ pub struct NetworkInterfaceInfo {
 /// True for kernel gadget names (`usb0`, `rndis0`, `ncm0`), Windows-style
 /// descriptions, and systemd predictable names for USB tethering NICs:
 /// `enx<mac>` (CDC-ECM) and `enp<bus>s<slot>f<func>u<port>` (RNDIS/NCM).
-fn is_usb_interface_name(name: &str) -> bool {
+pub(crate) fn is_usb_interface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("rndis")
         || lower.contains("remote ndis")
@@ -2524,6 +2524,17 @@ pub struct HostTelemetry {
     /// Effective TX bitrate chosen by `select_tx_profile` on the latest tick.
     pub effective_bitrate_kbps: AtomicU16,
     pub host_volume: AtomicU8,
+    /// Opt-in flag controlling whether Windows OS endpoint volume/mute is
+    /// mirrored into [`Self::host_volume`] when Virtual Speaker is active.
+    /// Defaults to `false`.
+    pub volume_mirror_enabled: AtomicBool,
+    /// Whether Virtual Speaker routing is currently active on this host.
+    /// Used alongside [`Self::volume_mirror_enabled`] to gate Windows OS
+    /// volume mirroring.
+    pub virtual_speaker_active: AtomicBool,
+    /// Primary LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`) detected for
+    /// Wake-on-LAN advertisement and QR/GUI display, if available.
+    host_mac_address: Mutex<Option<String>>,
     pub host_vu_peak_pct: AtomicU8,
     pub active_clients_count: AtomicU8,
     /// Max genuine Bluetooth A2DP delay (for the BT banner and video lip-sync).
@@ -2596,7 +2607,10 @@ impl Default for HostTelemetry {
             manual_lipsync_trim_ms: AtomicI16::new(0),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
-            host_volume: AtomicU8::new(100),
+            host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),
+            volume_mirror_enabled: AtomicBool::new(false),
+            virtual_speaker_active: AtomicBool::new(false),
+            host_mac_address: Mutex::new(None),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(0),
             max_client_bt_delay_ms: AtomicU16::new(0),
@@ -2627,6 +2641,61 @@ impl Default for HostTelemetry {
 impl HostTelemetry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable or disable opt-in Windows OS master volume mirroring into
+    /// [`Self::host_volume`].
+    ///
+    /// Disabling volume mirroring immediately restores [`Self::host_volume`]
+    /// to unity (`100` / `1.0` / `0 dB`) when mirroring was previously enabled
+    /// so the stream is never left stuck attenuated or muted.
+    pub fn set_volume_mirror_enabled(&self, enabled: bool) {
+        let was_enabled = self.volume_mirror_enabled.swap(enabled, Ordering::AcqRel);
+        if was_enabled && !enabled {
+            self.host_volume
+                .store(discovery_and_os::UNITY_HOST_VOLUME, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns whether opt-in Windows OS master volume mirroring is enabled.
+    pub fn is_volume_mirror_enabled(&self) -> bool {
+        self.volume_mirror_enabled.load(Ordering::Acquire)
+    }
+
+    /// Record whether Virtual Speaker routing is currently active on this host.
+    ///
+    /// Deactivating Virtual Speaker while volume mirroring is opted in
+    /// immediately restores [`Self::host_volume`] to unity (`100` / `0 dB`).
+    pub fn set_virtual_speaker_active(&self, active: bool) {
+        let was_active = self.virtual_speaker_active.swap(active, Ordering::AcqRel);
+        if was_active && !active && self.is_volume_mirror_enabled() {
+            self.host_volume
+                .store(discovery_and_os::UNITY_HOST_VOLUME, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns whether Virtual Speaker routing is currently marked active.
+    pub fn is_virtual_speaker_active(&self) -> bool {
+        self.virtual_speaker_active.load(Ordering::Acquire)
+    }
+
+    /// Return the detected primary LAN MAC address (`AA:BB:CC:DD:EE:FF`) for
+    /// Wake-on-LAN advertisement and QR/GUI display, if available.
+    pub fn host_mac_address(&self) -> Option<String> {
+        self.host_mac_address
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Override or refresh the cached host MAC address after validating and
+    /// normalizing it to uppercase `AA:BB:CC:DD:EE:FF`.
+    pub fn set_host_mac_address(&self, mac: Option<&str>) {
+        let normalized = mac.and_then(discovery_and_os::parse_and_validate_mac);
+        *self
+            .host_mac_address
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
     /// Pasteable one-line snapshot of the sender side for diagnostics reports.
@@ -3089,7 +3158,10 @@ impl HostEngine {
             manual_lipsync_trim_ms: AtomicI16::new(0),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
-            host_volume: AtomicU8::new(100),
+            host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),
+            volume_mirror_enabled: AtomicBool::new(false),
+            virtual_speaker_active: AtomicBool::new(false),
+            host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),
