@@ -43,6 +43,27 @@ pub(crate) fn has_isolated_linux_apps() -> bool {
         .is_empty()
 }
 
+/// Drain tracked `ROUTED_SINK_INPUTS` and drop the lock before running
+/// `fetch_live_inputs` (which invokes blocking `pactl` subprocess I/O),
+/// merging any live sink-inputs found on `AudioShare_Ultra`.
+#[cfg(target_os = "linux")]
+fn take_routed_sink_inputs_merged_with(
+    fetch_live_inputs: impl FnOnce() -> Vec<u32>,
+) -> Vec<u32> {
+    let mut ids = {
+        let mut routed = ROUTED_SINK_INPUTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *routed)
+    };
+    for id in fetch_live_inputs() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// Seed `PREV_DEFAULT_SOURCE` from `VirtualSpeakerAndRadioGuard` when handing
 /// off capture ownership to per-app isolation, so `restore_all_apps_to_default_sink`
 /// can still restore the user's real microphone even if `@DEFAULT_SOURCE@` was
@@ -1069,18 +1090,8 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         // Return any previously isolated apps back to the physical sink before
         // isolating the newly selected app so switching App A -> App B never
         // leaves App A muted on the null sink.
-        let prev_routed: Vec<u32> = {
-            let mut routed = ROUTED_SINK_INPUTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut prev = std::mem::take(&mut *routed);
-            for id in sink_inputs_on_sink("AudioShare_Ultra") {
-                if !prev.contains(&id) {
-                    prev.push(id);
-                }
-            }
-            prev
-        };
+        let prev_routed: Vec<u32> =
+            take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         for id in prev_routed {
             if id != app.id {
                 let _ = crate::discovery_and_os::pactl_command()
@@ -1181,18 +1192,8 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         // Restore only what this host moved, plus any live input still parked
         // on AudioShare_Ultra (e.g. after a host restart lost the in-memory
         // record). Applications on their own output are left untouched.
-        let recorded: Vec<u32> = {
-            let mut routed = ROUTED_SINK_INPUTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *routed)
-        };
-        let mut to_restore = recorded;
-        for id in sink_inputs_on_sink("AudioShare_Ultra") {
-            if !to_restore.contains(&id) {
-                to_restore.push(id);
-            }
-        }
+        let to_restore =
+            take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         let (_, fallback_sink) = resolve_non_virtual_fallback_sink();
         let restore_target = fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
         for id in &to_restore {
@@ -1402,5 +1403,29 @@ Sink Input #13
         *PREV_DEFAULT_SOURCE
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_host_bug5_routed_sink_inputs_lock_dropped_before_live_query() {
+        let _op_guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let mut routed = ROUTED_SINK_INPUTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *routed = vec![101, 102];
+        }
+        let merged = take_routed_sink_inputs_merged_with(|| {
+            // ROUTED_SINK_INPUTS must already be unlocked while external pactl I/O runs.
+            assert!(
+                ROUTED_SINK_INPUTS.try_lock().is_ok(),
+                "ROUTED_SINK_INPUTS must not be held during live sink-input query"
+            );
+            assert!(!has_isolated_linux_apps());
+            vec![102, 103]
+        });
+        assert_eq!(merged, vec![101, 102, 103]);
     }
 }
