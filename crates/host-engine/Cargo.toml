@@ -12,6 +12,7 @@ sim-internals = []
 audioshare-protocol = { path = "../protocol" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.13"
+nnnoiseless = { version = "0.5", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = "0.15"

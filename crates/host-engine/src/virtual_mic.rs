@@ -569,6 +569,282 @@ fn decode_primary_bundle(
     decoded
 }
 
+/// RNNoise frame size (480 samples = 10 ms @ 48 kHz).
+const RNNOISE_FRAME_SIZE: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+/// Click-free Push-To-Talk ramp length: 5 ms @ 48 kHz = 240 frames.
+const PTT_RAMP_FRAMES: u16 = 240;
+/// Standard RNNoise float PCM16 scale (`[-32768.0, 32767.0]`).
+const RNNOISE_PCM_SCALE: f32 = 32768.0;
+const RNNOISE_PCM_INV_SCALE: f32 = 1.0 / 32768.0;
+
+#[inline]
+fn sanitize_audio_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn to_rnnoise_pcm(s: f32) -> f32 {
+    (sanitize_audio_sample(s) * RNNOISE_PCM_SCALE).clamp(-32768.0, 32767.0)
+}
+
+#[inline]
+fn from_rnnoise_pcm(y: f32) -> f32 {
+    if y.is_finite() {
+        (y * RNNOISE_PCM_INV_SCALE).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn ptt_half_cosine_gain(ramp_pos: u16) -> f32 {
+    if ramp_pos == 0 {
+        0.0
+    } else if ramp_pos >= PTT_RAMP_FRAMES {
+        1.0
+    } else {
+        let phase = ramp_pos as f32 / PTT_RAMP_FRAMES as f32;
+        0.5 * (1.0 - (core::f32::consts::PI * phase).cos())
+    }
+}
+
+/// Pure-Rust RNNoise denoiser (`nnnoiseless::DenoiseState`) + click-free
+/// host-side Push-To-Talk (PTT) gate for `PhoneMicReceiver`.
+///
+/// - When both RNNoise and PTT mode are disabled (default), processing is a
+///   zero-latency, bit-exact passthrough with zero heap allocation.
+/// - When RNNoise is enabled, incoming 48 kHz mono or stereo frames are
+///   buffered into 480-sample (10 ms) blocks, sanitized against non-finite
+///   values, scaled to RNNoise's `[-32768.0, 32767.0]` range, denoised via
+///   `nnnoiseless::DenoiseState`, and converted back to clamped `[-1.0, 1.0]`
+///   finite floats. Toggling RNNoise off resets internal state and buffers so
+///   stale audio never leaks when re-enabled.
+/// - When PTT mode is enabled, gain smoothly ramps over 5 ms (240 frames @
+///   48 kHz) via a half-cosine envelope between exact `0.0` (inactive) and
+///   `1.0` (active).
+pub(crate) struct PhoneMicVoiceProcessor {
+    denoise_l: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    denoise_r: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    in_l: [f32; RNNOISE_FRAME_SIZE],
+    in_r: [f32; RNNOISE_FRAME_SIZE],
+    out_l: [f32; RNNOISE_FRAME_SIZE],
+    out_r: [f32; RNNOISE_FRAME_SIZE],
+    scratch: [f32; RNNOISE_FRAME_SIZE],
+    frame_pos: usize,
+    rnnoise_was_enabled: bool,
+    ptt_ramp_pos: u16,
+    last_vad_prob: f32,
+}
+
+impl PhoneMicVoiceProcessor {
+    pub(crate) fn new() -> Self {
+        Self {
+            denoise_l: None,
+            denoise_r: None,
+            in_l: [0.0; RNNOISE_FRAME_SIZE],
+            in_r: [0.0; RNNOISE_FRAME_SIZE],
+            out_l: [0.0; RNNOISE_FRAME_SIZE],
+            out_r: [0.0; RNNOISE_FRAME_SIZE],
+            scratch: [0.0; RNNOISE_FRAME_SIZE],
+            frame_pos: 0,
+            rnnoise_was_enabled: false,
+            ptt_ramp_pos: PTT_RAMP_FRAMES,
+            last_vad_prob: 0.0,
+        }
+    }
+
+    /// Clear RNNoise state and ring buffers without disturbing PTT gate state.
+    pub(crate) fn reset_denoiser(&mut self) {
+        self.denoise_l = None;
+        self.denoise_r = None;
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.scratch.fill(0.0);
+        self.frame_pos = 0;
+        self.rnnoise_was_enabled = false;
+        self.last_vad_prob = 0.0;
+    }
+
+    /// Process interleaved 48 kHz stereo (`[L, R, ...]`) audio in place.
+    pub(crate) fn process_stereo_in_place(
+        &mut self,
+        samples: &mut [f32],
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        self.process_interleaved_in_place(samples, 2, rnnoise_enabled, ptt_mode_enabled, ptt_active);
+    }
+
+    /// Process 48 kHz mono audio in place.
+    #[cfg(test)]
+    pub(crate) fn process_mono_in_place(
+        &mut self,
+        samples: &mut [f32],
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        self.process_interleaved_in_place(samples, 1, rnnoise_enabled, ptt_mode_enabled, ptt_active);
+    }
+
+    fn process_interleaved_in_place(
+        &mut self,
+        samples: &mut [f32],
+        channels: usize,
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        if !rnnoise_enabled && self.rnnoise_was_enabled {
+            self.reset_denoiser();
+        }
+
+        // Zero-overhead, zero-latency bit-exact passthrough when both features
+        // are disabled and any previous PTT fade-in has completed.
+        if !rnnoise_enabled && !ptt_mode_enabled && self.ptt_ramp_pos >= PTT_RAMP_FRAMES {
+            return;
+        }
+
+        if rnnoise_enabled {
+            if !self.rnnoise_was_enabled {
+                self.reset_denoiser();
+                self.rnnoise_was_enabled = true;
+            }
+            match channels {
+                1 => {
+                    let state_l = self
+                        .denoise_l
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    for sample in samples.iter_mut() {
+                        let pos = self.frame_pos;
+                        self.in_l[pos] = to_rnnoise_pcm(*sample);
+                        *sample = self.out_l[pos];
+                        self.frame_pos = pos + 1;
+                        if self.frame_pos == RNNOISE_FRAME_SIZE {
+                            let vad = state_l.process_frame(&mut self.scratch, &self.in_l);
+                            self.last_vad_prob = if vad.is_finite() {
+                                vad.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            for (dst, &src) in self.out_l.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            self.frame_pos = 0;
+                        }
+                    }
+                }
+                2 => {
+                    let state_l = self
+                        .denoise_l
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    let state_r = self
+                        .denoise_r
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    for frame in samples.as_chunks_mut::<2>().0 {
+                        let pos = self.frame_pos;
+                        self.in_l[pos] = to_rnnoise_pcm(frame[0]);
+                        self.in_r[pos] = to_rnnoise_pcm(frame[1]);
+                        frame[0] = self.out_l[pos];
+                        frame[1] = self.out_r[pos];
+                        self.frame_pos = pos + 1;
+                        if self.frame_pos == RNNOISE_FRAME_SIZE {
+                            let vad_l = state_l.process_frame(&mut self.scratch, &self.in_l);
+                            for (dst, &src) in self.out_l.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            let vad_r = state_r.process_frame(&mut self.scratch, &self.in_r);
+                            for (dst, &src) in self.out_r.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            let vad = vad_l.max(vad_r);
+                            self.last_vad_prob = if vad.is_finite() {
+                                vad.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            self.frame_pos = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ptt_open = !ptt_mode_enabled || ptt_active;
+        if ptt_mode_enabled || self.ptt_ramp_pos < PTT_RAMP_FRAMES {
+            match channels {
+                1 => {
+                    for sample in samples.iter_mut() {
+                        if ptt_open {
+                            self.ptt_ramp_pos =
+                                self.ptt_ramp_pos.saturating_add(1).min(PTT_RAMP_FRAMES);
+                        } else {
+                            self.ptt_ramp_pos = self.ptt_ramp_pos.saturating_sub(1);
+                        }
+                        let gain = ptt_half_cosine_gain(self.ptt_ramp_pos);
+                        if gain == 0.0 {
+                            *sample = 0.0;
+                        } else if gain == 1.0 {
+                            if !sample.is_finite() {
+                                *sample = 0.0;
+                            }
+                        } else {
+                            let s = if sample.is_finite() { *sample } else { 0.0 };
+                            *sample = s * gain;
+                        }
+                    }
+                }
+                2 => {
+                    for frame in samples.as_chunks_mut::<2>().0 {
+                        if ptt_open {
+                            self.ptt_ramp_pos =
+                                self.ptt_ramp_pos.saturating_add(1).min(PTT_RAMP_FRAMES);
+                        } else {
+                            self.ptt_ramp_pos = self.ptt_ramp_pos.saturating_sub(1);
+                        }
+                        let gain = ptt_half_cosine_gain(self.ptt_ramp_pos);
+                        if gain == 0.0 {
+                            frame[0] = 0.0;
+                            frame[1] = 0.0;
+                        } else if gain == 1.0 {
+                            if !frame[0].is_finite() {
+                                frame[0] = 0.0;
+                            }
+                            if !frame[1].is_finite() {
+                                frame[1] = 0.0;
+                            }
+                        } else {
+                            let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                            let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                            frame[0] = l * gain;
+                            frame[1] = r * gain;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptt_gain(&self) -> f32 {
+        ptt_half_cosine_gain(self.ptt_ramp_pos)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_vad_prob(&self) -> f32 {
+        self.last_vad_prob
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_one_subframe(
     next_seq: &mut u16,
@@ -576,6 +852,10 @@ fn push_one_subframe(
     mode: PhoneRxRoutingMode,
     sequencer: &mut ZeroJitterSequencer,
     mic_gate: &mut audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate,
+    voice_processor: &mut PhoneMicVoiceProcessor,
+    rnnoise_enabled: bool,
+    ptt_mode_enabled: bool,
+    ptt_active: bool,
     limiter: &mut TruePeakLimiter,
     resampler: &mut ClockDriftResampler,
     resampled_out: &mut [f32],
@@ -721,6 +1001,12 @@ fn push_one_subframe(
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
         mic_gate.process_in_place(&mut frame);
     }
+    voice_processor.process_stereo_in_place(
+        &mut frame,
+        rnnoise_enabled,
+        ptt_mode_enabled,
+        ptt_active,
+    );
     limiter.process_in_place(&mut frame);
 
     let frames = resampler.process(&frame, resampled_out);
@@ -965,6 +1251,9 @@ pub struct PhoneMicReceiver {
     /// arrives on the phone-mic receiver so Desktop GUI can render the v2/v3
     /// version-mismatch banner.
     pub legacy_v2_mismatch_packets: Arc<AtomicU64>,
+    rnnoise_enabled: Arc<AtomicBool>,
+    ptt_mode_enabled: Arc<AtomicBool>,
+    ptt_active: Arc<AtomicBool>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -1253,6 +1542,9 @@ impl PhoneMicReceiver {
         let last_chirp_rx_timestamp_us = Arc::new(AtomicU64::new(0));
         let auth_failures = Arc::new(AtomicU64::new(0));
         let legacy_v2_mismatch_packets = Arc::new(AtomicU64::new(0));
+        let rnnoise_enabled = Arc::new(AtomicBool::new(false));
+        let ptt_mode_enabled = Arc::new(AtomicBool::new(false));
+        let ptt_active = Arc::new(AtomicBool::new(false));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -1267,6 +1559,9 @@ impl PhoneMicReceiver {
         let chirp_clone = Arc::clone(&last_chirp_rx_timestamp_us);
         let auth_fail_clone = Arc::clone(&auth_failures);
         let v2_mismatch_clone = Arc::clone(&legacy_v2_mismatch_packets);
+        let rnnoise_thread = Arc::clone(&rnnoise_enabled);
+        let ptt_mode_thread = Arc::clone(&ptt_mode_enabled);
+        let ptt_active_thread = Arc::clone(&ptt_active);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -1286,6 +1581,7 @@ impl PhoneMicReceiver {
                 };
                 let mut limiter = TruePeakLimiter::new(preamp_db);
                 let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+                let mut voice_processor = PhoneMicVoiceProcessor::new();
 
                 // Helper to open (and reopen on hotplug/sleep-resume error) the
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
@@ -1895,6 +2191,7 @@ impl PhoneMicReceiver {
                             slot.clear();
                         }
                         resampler = ClockDriftResampler::new();
+                        voice_processor.reset_denoiser();
                         feedback_window.reset(Instant::now());
                     }
 
@@ -2026,6 +2323,10 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                &mut voice_processor,
+                                rnnoise_thread.load(Ordering::Relaxed),
+                                ptt_mode_thread.load(Ordering::Relaxed),
+                                ptt_active_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2083,6 +2384,10 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                &mut voice_processor,
+                                rnnoise_thread.load(Ordering::Relaxed),
+                                ptt_mode_thread.load(Ordering::Relaxed),
+                                ptt_active_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2185,6 +2490,9 @@ impl PhoneMicReceiver {
             last_chirp_rx_timestamp_us,
             auth_failures,
             legacy_v2_mismatch_packets,
+            rnnoise_enabled,
+            ptt_mode_enabled,
+            ptt_active,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -2209,6 +2517,39 @@ impl PhoneMicReceiver {
     /// True once at least one legacy protocol v2 packet has been detected.
     pub fn has_legacy_v2_mismatch(&self) -> bool {
         self.legacy_v2_mismatch_count() > 0
+    }
+
+    /// Enable or disable pure-Rust RNNoise (`nnnoiseless`) voice denoising.
+    /// Defaults to `false` (0 ms added latency, bit-exact passthrough).
+    pub fn set_rnnoise_enabled(&self, enabled: bool) {
+        self.rnnoise_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether RNNoise voice denoising is currently enabled.
+    pub fn is_rnnoise_enabled(&self) -> bool {
+        self.rnnoise_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable host-side Push-To-Talk (PTT) gating.
+    /// Defaults to `false` (unity-gain passthrough).
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        self.ptt_mode_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether host-side Push-To-Talk (PTT) mode is currently enabled.
+    pub fn is_ptt_mode(&self) -> bool {
+        self.ptt_mode_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Set whether Push-To-Talk is currently active (transmitting).
+    /// Only gates audio when `is_ptt_mode()` is `true`.
+    pub fn set_ptt_active(&self, active: bool) {
+        self.ptt_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Returns whether Push-To-Talk is currently active.
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active.load(Ordering::Relaxed)
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -3353,6 +3694,7 @@ mod tests {
             // opus_decoder stays alive across all continuation slots, packet 0
             // reports STATUS_PRIMARY_LOSSLESS and packet 1 reports STATUS_HEALED_BY_FEC.
             let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+            let mut voice_processor = PhoneMicVoiceProcessor::new();
             let mut limiter = TruePeakLimiter::new(0.0);
             let mut resampler = ClockDriftResampler::new();
             let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
@@ -3369,6 +3711,10 @@ mod tests {
                     PhoneRxRoutingMode::PlayOnPcSpeakers,
                     &mut sequencer,
                     &mut mic_gate,
+                    &mut voice_processor,
+                    false,
+                    false,
+                    false,
                     &mut limiter,
                     &mut resampler,
                     &mut resampled_out,
@@ -3585,5 +3931,211 @@ mod tests {
             short_sinks,
             "AudioShare_Phone_Mic_Sink.2"
         ));
+    }
+
+    #[test]
+    fn test_w1_rnnoise_and_ptt_disabled_is_bit_exact_zero_latency_passthrough() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+        let mut stereo = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for (i, s) in stereo.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.137).sin()) * 0.75;
+        }
+        let expected = stereo;
+        proc.process_stereo_in_place(&mut stereo, false, false, false);
+        for (a, b) in stereo.iter().zip(expected.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "disabled stereo must be bit-identical");
+        }
+
+        let mut mono = [0.0f32; SUBFRAME_FRAMES];
+        for (i, s) in mono.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.211).cos()) * 0.5;
+        }
+        let expected_mono = mono;
+        proc.process_mono_in_place(&mut mono, false, false, false);
+        for (a, b) in mono.iter().zip(expected_mono.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "disabled mono must be bit-identical");
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_w1_rnnoise_attenuates_broadband_noise_and_preserves_voice_band_tone() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+        // Deterministic LCG stationary broadband noise at ~-39 dBFS (typical mic room/fan floor).
+        let mut rng = 0x1234_5678u32;
+        let mut next_noise = || -> f32 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = ((rng >> 8) as f32) * (1.0 / 16_777_216.0);
+            (u * 2.0 - 1.0) * 0.02
+        };
+
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut counted = 0usize;
+        // 240 subframes = 600 ms (60 RNNoise frames of 10 ms) so RNNoise's GRU
+        // noise-floor tracker converges past fricative-like transients; measure
+        // the steady-state tail (last 200 ms).
+        for sf in 0..240 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let n = next_noise();
+                ch[0] = n;
+                ch[1] = n;
+            }
+            let raw = frame;
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+            for &s in &frame {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+            }
+            if sf >= 160 {
+                for (&r, &o) in raw.iter().zip(frame.iter()) {
+                    in_sq += f64::from(r) * f64::from(r);
+                    out_sq += f64::from(o) * f64::from(o);
+                    counted += 1;
+                }
+            }
+        }
+        let in_rms = (in_sq / counted as f64).sqrt();
+        let out_rms = (out_sq / counted as f64).sqrt();
+        assert!(
+            out_rms < in_rms * 0.5,
+            "RNNoise must meaningfully attenuate stationary broadband noise: in_rms={in_rms:.5}, out_rms={out_rms:.5}, vad={:.3}",
+            proc.last_vad_prob()
+        );
+
+        // Toggle off -> on resets state cleanly, then feed a clean 1 kHz voice-band
+        // tone and verify output remains finite, clamped, and clearly preserved.
+        let mut dummy = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        proc.process_stereo_in_place(&mut dummy, false, false, false);
+
+        let mut tone_out_sq = 0.0f64;
+        let mut tone_count = 0usize;
+        let mut sample_idx = 0usize;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * 0.35;
+                ch[0] = v;
+                ch[1] = v;
+                sample_idx += 1;
+            }
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+            for &s in &frame {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+            }
+            if sf >= 20 {
+                for &o in &frame {
+                    tone_out_sq += f64::from(o) * f64::from(o);
+                    tone_count += 1;
+                }
+            }
+        }
+        let tone_rms = (tone_out_sq / tone_count as f64).sqrt();
+        assert!(
+            tone_rms > 0.12,
+            "1 kHz voice-band tone should be preserved after RNNoise: tone_rms={tone_rms:.5}, vad={:.3}",
+            proc.last_vad_prob()
+        );
+    }
+
+    #[test]
+    fn test_w1_ptt_gate_ramps_smoothly_to_exact_silence_and_back_to_unity() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Constant DC 0.8 input makes envelope discontinuities directly measurable.
+        // 4 subframes = 480 frames = 10 ms (> 5 ms / 240-frame ramp).
+        let mut close_l = Vec::new();
+        for _ in 0..4 {
+            let mut frame = [0.8f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, false, true, false);
+            for ch in frame.as_chunks::<2>().0 {
+                assert_eq!(ch[0].to_bits(), ch[1].to_bits());
+                close_l.push(ch[0]);
+            }
+        }
+        // Max single-sample step during half-cosine ramp on 0.8 amplitude:
+        // 0.8 * (pi / 2) / 240 ~= 0.00524 -> bounded well below 0.01.
+        for w in close_l.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.01,
+                "PTT close ramp must be click-free, got step {delta:.6} ({} -> {})",
+                w[0],
+                w[1]
+            );
+        }
+        // After 240 frames, output must be exact +0.0.
+        for &s in &close_l[PTT_RAMP_FRAMES as usize..] {
+            assert_eq!(s.to_bits(), 0.0f32.to_bits(), "closed PTT must emit exact 0.0");
+        }
+        assert_eq!(proc.ptt_gain(), 0.0);
+
+        // Now press PTT (active = true) and verify smooth ramp back to exact unity.
+        let mut open_l = Vec::new();
+        for _ in 0..4 {
+            let mut frame = [0.8f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, false, true, true);
+            for ch in frame.as_chunks::<2>().0 {
+                assert_eq!(ch[0].to_bits(), ch[1].to_bits());
+                open_l.push(ch[0]);
+            }
+        }
+        // Boundary from last closed sample (0.0) into first open sample must also be smooth.
+        assert!(open_l[0].abs() < 0.01);
+        for w in open_l.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.01,
+                "PTT open ramp must be click-free, got step {delta:.6} ({} -> {})",
+                w[0],
+                w[1]
+            );
+        }
+        for &s in &open_l[PTT_RAMP_FRAMES as usize..] {
+            assert_eq!(s.to_bits(), 0.8f32.to_bits(), "open PTT must return to unity gain");
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_w1_non_finite_samples_sanitized_without_poisoning_rnnoise_or_ptt() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Feed NaN, +Inf, -Inf while both RNNoise and PTT (closing then opening) are active.
+        for sf in 0..12 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for (i, s) in frame.iter_mut().enumerate() {
+                *s = match i % 4 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    _ => 0.25,
+                };
+            }
+            let ptt_active = sf >= 6;
+            proc.process_stereo_in_place(&mut frame, true, true, ptt_active);
+            for &s in &frame {
+                assert!(
+                    s.is_finite() && (-1.0..=1.0).contains(&s),
+                    "non-finite output detected at sf={sf}: {s}"
+                );
+            }
+        }
+
+        // Subsequent clean frames must remain finite and valid (neither RNNoise
+        // nor PTT state was poisoned).
+        for sf in 0..12 {
+            let mut frame = [0.2f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, true, true, true);
+            for &s in &frame {
+                assert!(
+                    s.is_finite() && (-1.0..=1.0).contains(&s),
+                    "post-recovery output poisoned at sf={sf}: {s}"
+                );
+            }
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
     }
 }
