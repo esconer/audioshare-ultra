@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-android-jni"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-client-engine",
  "audioshare-host-engine",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-cli"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-client-engine",
  "audioshare-host-engine",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-client-engine"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-host-engine",
  "audioshare-protocol",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-desktop-gui"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-client-engine",
  "audioshare-host-engine",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-host-engine"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-protocol",
  "cpal",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-protocol"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.2.17",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-sim-tests"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "audioshare-client-engine",
  "audioshare-host-engine",
