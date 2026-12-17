@@ -83,6 +83,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.service.SnapshotExportResult
+import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -187,6 +188,8 @@ private fun MainScreenContent(
     val isMicMuted by AudioEngineService.isMicMutedFlow.collectAsState()
     val isRemotePlaying by AudioEngineService.isRemotePlayingFlow.collectAsState()
     val serviceLegacyV2Mismatch by AudioEngineService.hasLegacyV2MismatchFlow.collectAsState()
+    val usbHandoffCandidate by vm.usbHandoffAvailable.collectAsState()
+    val autoUsbHandoffEnabled by vm.autoUsbHandoffEnabled.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -922,7 +925,23 @@ private fun MainScreenContent(
                 val csv = withContext(Dispatchers.IO) {
                     runCatching { AudioEngineService.nativeGetDiscoveredHosts() }.getOrDefault("")
                 }
-                vm.updateDiscoveredHosts(vm.parseDiscoveredCsv(csv))
+                val discovered = vm.parseDiscoveredCsv(csv)
+                vm.updateDiscoveredHosts(discovered)
+                if (discovered.isNotEmpty()) {
+                    val discoveredMacs = withContext(Dispatchers.IO) {
+                        discovered.mapNotNull { host ->
+                            if (host.isUsb || host.name.contains("Party", ignoreCase = true)) {
+                                null
+                            } else {
+                                val mac = AudioEngineService.getDiscoveredHostMac(host.addr)
+                                if (mac.isNotEmpty()) Triple(host.name, host.addr, mac) else null
+                            }
+                        }
+                    }
+                    discoveredMacs.forEach { (name, addr, mac) ->
+                        vm.autoCaptureDiscoveredWolMac(name, addr, mac)
+                    }
+                }
                 val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
                 vm.setActiveOutputRoute(route)
                 delay(2000)
@@ -1043,6 +1062,25 @@ private fun MainScreenContent(
                 // persisting the route preamp and applying EQ bands to native.
                 syncAndSaveDsp(updatePreamp = false)
             }
+        }
+    }
+
+    LaunchedEffect(
+        state.isConnected,
+        state.awaitingConnectResult,
+        state.hostAddress,
+        autoUsbHandoffEnabled,
+        usbHandoffCandidate
+    ) {
+        if (state.awaitingConnectResult) return@LaunchedEffect
+        val eligible = UsbHandoffMonitor.shouldAutoTriggerHandoff(
+            currentHostAddress = state.hostAddress,
+            isConnected = state.isConnected,
+            autoEnabled = autoUsbHandoffEnabled,
+            candidate = usbHandoffCandidate
+        )
+        if (eligible != null && vm.triggerUsbFastHandoff(context)) {
+            snackbarHostState.showSnackbar("Auto-switched to ${eligible.displayLabel}")
         }
     }
 
@@ -1235,7 +1273,16 @@ private fun MainScreenContent(
                                 )
                             }
                         },
-                        onOpenProSettings = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } }
+                        onOpenProSettings = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } },
+                        usbHandoffCandidate = usbHandoffCandidate,
+                        onTriggerUsbFastHandoff = {
+                            val label = usbHandoffCandidate?.displayLabel ?: "USB-C"
+                            if (vm.triggerUsbFastHandoff(context)) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Switching to $label...")
+                                }
+                            }
+                        }
                     )
                 } else {
                     LiveStageScreen(

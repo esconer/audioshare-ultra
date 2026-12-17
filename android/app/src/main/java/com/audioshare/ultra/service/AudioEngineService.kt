@@ -148,6 +148,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_STREAM_STATE = "ACTION_STREAM_STATE"
         const val EXTRA_STREAM_ACTIVE = "STREAM_ACTIVE"
         const val EXTRA_STREAM_ERROR = "STREAM_ERROR"
+        const val EXTRA_PRESERVE_STARTUP_PREFS = "PRESERVE_STARTUP_PREFS"
         // Party Host actions are handled by the service so they work from the
         // foreground notification even when the Compose UI is not running.
         const val ACTION_TOGGLE_PARTY_MUTE = "ACTION_TOGGLE_PARTY_MUTE"
@@ -436,6 +437,20 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @JvmStatic
         fun nativeGetDiscoveredHosts(): String = nativeGetDiscoveredHostsNullable().orEmpty()
+
+        @JvmStatic
+        external fun nativeGetDiscoveredHostMetadata(hostAddr: String): String
+
+        /**
+         * Returns the discovered Wake-on-LAN MAC (`AA:BB:CC:DD:EE:FF`) for
+         * [hostAddr] from the native discovery scanner, or `""` when absent.
+         */
+        fun getDiscoveredHostMac(hostAddr: String): String {
+            if (hostAddr.isBlank()) return ""
+            val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }.getOrDefault("")
+            if (raw.isEmpty()) return ""
+            return raw.substringBefore('|').trim()
+        }
 
         @JvmStatic
         external fun nativeGetRealtimeTids(): IntArray?
@@ -910,6 +925,46 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private fun stopSilenceWatchdog() {
         silenceHandler.removeCallbacks(silenceWatchdogRunnable)
+    }
+
+    // Polls native discovery beacon metadata (`mac|state|title|artist`) for the
+    // active PC host while streaming so lock-screen MediaStyle reflects live
+    // SMTC/MPRIS2 Now Playing changes promptly without blocking the main thread.
+    private val metadataPollRunnable = object : Runnable {
+        override fun run() {
+            if (serviceDestroyed || !isStreaming) return
+            val hostAddr = currentHostAddr
+            if (hostAddr.isNotBlank()) {
+                runOnEngine {
+                    val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }
+                        .getOrDefault("")
+                    if (raw.isNotEmpty()) {
+                        val parts = raw.split('|')
+                        val stateStr = parts.getOrNull(1).orEmpty()
+                        if (stateStr == "0" || stateStr == "1") {
+                            val title = parts.getOrNull(2).orEmpty()
+                            val artist = parts.getOrNull(3).orEmpty()
+                            val playing = stateStr == "1"
+                            mainHandler.post {
+                                if (!serviceDestroyed && isStreaming) {
+                                    updateNowPlayingMetadata(title, artist, playing)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 2_000L)
+        }
+    }
+
+    private fun scheduleMetadataPoll() {
+        mainHandler.removeCallbacks(metadataPollRunnable)
+        mainHandler.postDelayed(metadataPollRunnable, 500L)
+    }
+
+    private fun stopMetadataPoll() {
+        mainHandler.removeCallbacks(metadataPollRunnable)
     }
 
     // Auto-mute if wired headphones are unplugged or Bluetooth earbuds disconnect unexpectedly
@@ -1480,10 +1535,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // Creating the native AAudio client blocks while the stream is
         // negotiated. The foreground notification is already up (synchronously,
         // on main), so the blocking work can safely move to the engine thread.
+        val preserveStartupPrefs =
+            intent?.getBooleanExtra(EXTRA_PRESERVE_STARTUP_PREFS, false) ?: false
         val gen = connectGen.incrementAndGet()
         runOnEngine {
-            runCatching {
-                nativeSetStartupPreferences(0, 0, 0)
+            if (!preserveStartupPrefs) {
+                runCatching {
+                    nativeSetStartupPreferences(0, 0, 0)
+                }
             }
             val started = runCatching {
                 nativeStartClientConfigured(
@@ -1546,6 +1605,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // already running before the stream connected.
         startForegroundNotification(currentHostAddr, currentIsUsb)
         scheduleSilenceWatchdog()
+        scheduleMetadataPoll()
         // Re-apply the active Bluetooth route delay now that the native
         // ClientEngine exists, and refresh DSP prefs in case the user adjusted
         // controls while the AAudio open was blocking.
@@ -3126,6 +3186,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         audioDeviceCallback = null
         mainHandler.removeCallbacks(btRouteRecheckRunnable)
         mainHandler.removeCallbacks(btRoutePollRunnable)
+        stopMetadataPoll()
         audioManager = null
         stopNetworkMonitoring()
         if (noisyReceiverRegistered) {
@@ -3231,7 +3292,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 "Foreground service timeout (startId=$startId, fgsType=$fgsType) — stopping cleanly"
             )
         }
-        stopStreamAndService(stopStartId = startId)
+        stopStreamAndService(stopStartId = null)
     }
 
     override fun onDestroy() {

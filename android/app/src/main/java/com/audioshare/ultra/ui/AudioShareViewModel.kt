@@ -263,6 +263,10 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             portProvider = { UsbHandoffMonitor.extractPort(_uiState.value.hostAddress) },
             discoveredUsbHostIpProvider = {
                 _uiState.value.discoveredHosts.firstOrNull { it.isUsb }?.addr
+            },
+            shouldProbeAdb = {
+                val snap = _uiState.value
+                !(snap.isConnected && AudioEngineService.isLoopbackHost(snap.hostAddress))
             }
         )
     }
@@ -324,6 +328,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             putExtra("IS_USB", true)
             putExtra("GAIN_DB", state.preampGainDb)
             putExtra("PIN", cleanPin)
+            putExtra(AudioEngineService.EXTRA_PRESERVE_STARTUP_PREFS, true)
         }
         val started = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -336,9 +341,6 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         if (!started) {
             _uiState.update { it.copy(awaitingConnectResult = false) }
             return false
-        }
-        if (state.isConnected) {
-            runCatching { AudioEngineService.nativeTriggerSocketRebind() }
         }
         usbHandoffMonitor.clearAvailableCandidate()
         return true
@@ -487,6 +489,24 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeWolHost(mac: String) {
         val updated = WakeOnLanHelper.removeHost(prefs, mac)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+    }
+
+    /**
+     * Auto-captures a Wake-on-LAN MAC address advertised by a discovered PC
+     * host when not already saved (or when its LAN IP changed).
+     */
+    fun autoCaptureDiscoveredWolMac(name: String, hostAddr: String, mac: String) {
+        val normalizedMac = WakeOnLanHelper.normalizeMac(mac) ?: return
+        val cleanIp = AudioEngineService.extractHostAddress(hostAddr)
+        if (cleanIp.isBlank() || AudioEngineService.isLoopbackHost(cleanIp)) return
+        val existing = _uiState.value.savedWolHosts.firstOrNull {
+            it.mac.equals(normalizedMac, ignoreCase = true)
+        }
+        if (existing != null && existing.lastIp == cleanIp && existing.name == name.trim()) {
+            return
+        }
+        val updated = WakeOnLanHelper.saveHost(prefs, name, normalizedMac, cleanIp)
         _uiState.update { it.copy(savedWolHosts = updated) }
     }
 

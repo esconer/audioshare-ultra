@@ -1201,31 +1201,127 @@ fn reset_tx_inactive_state(
     opus_red.clear();
 }
 
-fn send_datagram_to_peers(
+const PARTY_PEER_GAIN_UNITY_EPSILON: f32 = 0.05;
+
+#[inline]
+fn gain_db_to_host_volume(gain_db: f32) -> u8 {
+    let clean = sanitize_party_peer_gain_db(gain_db);
+    if clean.abs() < PARTY_PEER_GAIN_UNITY_EPSILON {
+        return 100;
+    }
+    let linear = 10.0_f32.powf(clean / 20.0);
+    (linear * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+#[inline]
+fn pack_party_peer_datagram(
+    base_hdr: WireHeader,
+    peer_gain_db: f32,
+    primary: &[u8],
+    f1: &[u8],
+    f2: &[u8],
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
+    out: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+) -> Result<usize, audioshare_protocol::wire::WireError> {
+    let mut peer_hdr = base_hdr;
+    peer_hdr.host_volume = gain_db_to_host_volume(peer_gain_db);
+    pack_datagram_with_key(peer_hdr, primary, f1, f2, session_key, out).or_else(|_| {
+        pack_datagram_with_key(peer_hdr, primary, &[], &[], session_key, out)
+    })
+}
+
+#[inline]
+fn send_single_datagram(
     packet: &[u8],
+    target: SocketAddr,
+    socket: &UdpSocket,
+    socket_v6: &mut Option<UdpSocket>,
+    use_hardware_mic: bool,
+    adb_mic_sender: &mut Option<AdbMicTcpSender>,
+) {
+    if use_hardware_mic && target.ip().is_loopback() {
+        if adb_mic_sender.is_none() {
+            *adb_mic_sender = AdbMicTcpSender::spawn(target);
+        }
+        if let Some(ref sender) = *adb_mic_sender {
+            sender.enqueue(packet);
+        }
+    } else if target.is_ipv6() {
+        if socket_v6.is_none() {
+            *socket_v6 = bind_ipv6_udp_socket();
+        }
+        if let Some(ref s6) = *socket_v6 {
+            let _ = s6.send_to(packet, target);
+        }
+    } else {
+        let _ = socket.send_to(packet, target);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_datagram_to_peers(
+    shared_packet: &[u8],
+    base_hdr: WireHeader,
+    primary: &[u8],
+    f1: &[u8],
+    f2: &[u8],
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
+    peer_dgram: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
     peers: &HashMap<SocketAddr, PartyPeerState>,
     socket: &UdpSocket,
     socket_v6: &mut Option<UdpSocket>,
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
 ) {
-    for target in peers.keys() {
-        if use_hardware_mic && target.ip().is_loopback() {
-            if adb_mic_sender.is_none() {
-                *adb_mic_sender = AdbMicTcpSender::spawn(*target);
-            }
-            if let Some(ref sender) = *adb_mic_sender {
-                sender.enqueue(packet);
-            }
-        } else if target.is_ipv6() {
-            if socket_v6.is_none() {
-                *socket_v6 = bind_ipv6_udp_socket();
-            }
-            if let Some(ref s6) = *socket_v6 {
-                let _ = s6.send_to(packet, *target);
-            }
-        } else {
-            let _ = socket.send_to(packet, *target);
+    // Fast path: when all peers are at unity gain, broadcast the single shared
+    // datagram with zero extra packing or HMAC work.
+    if peers
+        .values()
+        .all(|p| p.gain_db.abs() < PARTY_PEER_GAIN_UNITY_EPSILON)
+    {
+        for &target in peers.keys() {
+            send_single_datagram(
+                shared_packet,
+                target,
+                socket,
+                socket_v6,
+                use_hardware_mic,
+                adb_mic_sender,
+            );
+        }
+        return;
+    }
+
+    // Per-peer gain path: reuse the already-encoded payload and only re-pack
+    // the wire header/HMAC for peers whose effective host_volume differs.
+    for (&target, state) in peers {
+        let peer_vol = gain_db_to_host_volume(state.gain_db);
+        if peer_vol == base_hdr.host_volume {
+            send_single_datagram(
+                shared_packet,
+                target,
+                socket,
+                socket_v6,
+                use_hardware_mic,
+                adb_mic_sender,
+            );
+        } else if let Ok(peer_len) = pack_party_peer_datagram(
+            base_hdr,
+            state.gain_db,
+            primary,
+            f1,
+            f2,
+            session_key,
+            peer_dgram,
+        ) {
+            send_single_datagram(
+                &peer_dgram[..peer_len],
+                target,
+                socket,
+                socket_v6,
+                use_hardware_mic,
+                adb_mic_sender,
+            );
         }
     }
 }
@@ -1438,6 +1534,7 @@ impl PhoneMicTransmitter {
                 let mut pcm_frames = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
                 let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
                 let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let mut peer_dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
                 let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut peers = initial_peers;
@@ -1950,6 +2047,12 @@ impl PhoneMicTransmitter {
                         if let Ok(pkt_len) = packed {
                             send_datagram_to_peers(
                                 &dgram[..pkt_len],
+                                hdr,
+                                primary,
+                                f1,
+                                f2,
+                                session_key.as_deref(),
+                                &mut peer_dgram,
                                 &peers,
                                 &socket,
                                 &mut socket_v6,
@@ -2036,6 +2139,12 @@ impl PhoneMicTransmitter {
                                 ) {
                                     send_datagram_to_peers(
                                         &dgram[..pkt_len],
+                                        hdr,
+                                        &[],
+                                        &[],
+                                        &[],
+                                        session_key.as_deref(),
+                                        &mut peer_dgram,
                                         &peers,
                                         &socket,
                                         &mut socket_v6,
@@ -2291,11 +2400,22 @@ pub fn android_stop_stream() {
     android_stop_phone_mic();
 }
 
+fn clear_party_peer_trims() {
+    let mut guard = party_peer_trims_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        guard.clear();
+        PARTY_PEER_TRIMS_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
 pub fn android_stop_phone_mic() {
     let mic = GLOBAL_PHONE_MIC_TX.write().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut mic) = mic {
         mic.stop();
     }
+    clear_party_peer_trims();
 }
 
 /// Mute/unmute the Party cast at the capture source. The service owns this so
@@ -2504,6 +2624,65 @@ pub fn android_get_discovered_hosts_csv() -> String {
     format_discovered_hosts_csv(&hosts, &local_ips)
 }
 
+fn sanitize_pipe_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '|')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn format_discovered_host_metadata(
+    mac: Option<&str>,
+    now_playing: Option<&audioshare_host_engine::media_metadata::NowPlayingMetadata>,
+) -> String {
+    let clean_mac = mac.map(sanitize_pipe_field).unwrap_or_default();
+    if clean_mac.is_empty() && now_playing.is_none() {
+        return String::new();
+    }
+    let (state, title, artist) = match now_playing {
+        Some(np) => (
+            if np.is_playing { "1" } else { "0" },
+            sanitize_pipe_field(&np.title),
+            sanitize_pipe_field(&np.artist),
+        ),
+        None => ("", String::new(), String::new()),
+    };
+    format!("{}|{}|{}|{}", clean_mac, state, title, artist)
+}
+
+/// Returns pipe-delimited metadata (`mac|state|title|artist`) for a recently
+/// discovered host address, or an empty string when unavailable.
+pub fn android_get_discovered_host_metadata(host_addr: &str) -> String {
+    let trimmed = host_addr.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(scanner) = GLOBAL_SCANNER.get() else {
+        return String::new();
+    };
+    let resolved_addr = if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        sock
+    } else {
+        let bare = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        let Ok(ip) = bare.parse::<IpAddr>() else {
+            return String::new();
+        };
+        scanner
+            .discovered_hosts()
+            .into_iter()
+            .find(|h| h.addr.ip() == ip)
+            .map(|h| h.addr)
+            .unwrap_or_else(|| SocketAddr::new(ip, 65530))
+    };
+    let mac = scanner.discovered_host_mac(resolved_addr);
+    let now_playing = scanner.discovered_host_now_playing(resolved_addr);
+    format_discovered_host_metadata(mac.as_deref(), now_playing.as_ref())
+}
+
 /// Return the measured p95 audio quantum work duration in microseconds across
 /// active native real-time threads (max of client RX/DSP p95 and phone-mic/Party
 /// TX p95), or `0` when idle/DTX. Consumed by Android ADPF `reportActualWorkDuration`.
@@ -2674,6 +2853,18 @@ pub mod android_native {
         _class: JClass,
     ) -> jstring {
         jstring_or_null(&env, android_get_discovered_hosts_csv())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetDiscoveredHostMetadata(
+        mut env: JNIEnv,
+        _class: JClass,
+        host_addr: JString,
+    ) -> jstring {
+        let metadata = jstring_to_trimmed_opt(&mut env, &host_addr)
+            .map(|addr| android_get_discovered_host_metadata(&addr))
+            .unwrap_or_default();
+        jstring_or_null(&env, metadata)
     }
 
     /// Pause or resume UDP discovery scanning (e.g. while switching networks).
@@ -4454,8 +4645,11 @@ mod tests {
         );
     }
 
+    static PARTY_TRIM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_android_set_party_peer_trim_persists_in_store_and_validates_ip() {
+        let _guard = PARTY_TRIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!android_set_party_peer_trim("", 0.0, 0));
         assert!(!android_set_party_peer_trim("not-an-ip", 0.0, 0));
         assert!(android_set_party_peer_trim("192.168.88.77:65530", 12.0, -90));
@@ -4469,6 +4663,131 @@ mod tests {
             .expect("trim should be stored");
         assert_eq!(stored.gain_db, 6.0);
         assert_eq!(stored.delay_trim_ms, -50);
+    }
+
+    #[test]
+    fn test_android_stop_phone_mic_clears_stale_party_peer_trims() {
+        let _guard = PARTY_TRIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(android_set_party_peer_trim("192.168.88.99:65530", -6.0, 15));
+        assert!(!party_peer_trims_store().lock().unwrap().is_empty());
+        let gen_before = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+
+        android_stop_phone_mic();
+
+        assert!(party_peer_trims_store().lock().unwrap().is_empty());
+        assert!(PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire) > gen_before);
+    }
+
+    #[test]
+    fn test_gain_db_to_host_volume_mapping() {
+        assert_eq!(gain_db_to_host_volume(0.0), 100);
+        assert_eq!(gain_db_to_host_volume(0.02), 100);
+        assert_eq!(gain_db_to_host_volume(-0.02), 100);
+        assert_eq!(gain_db_to_host_volume(6.0), 100);
+        assert_eq!(gain_db_to_host_volume(f32::NAN), 100);
+        assert_eq!(gain_db_to_host_volume(-6.0), 50);
+        assert_eq!(gain_db_to_host_volume(-12.0), 25);
+        assert_eq!(gain_db_to_host_volume(-20.0), 10);
+        assert_eq!(gain_db_to_host_volume(-24.0), 6);
+    }
+
+    #[test]
+    fn test_party_peer_gain_db_packs_distinct_wire_host_volume_per_peer() {
+        let base_hdr = build_party_header(
+            CodecMode::OpusRld,
+            2,
+            true,
+            42,
+            Instant::now(),
+            20,
+        );
+        let payload = b"encoded-opus-subframe-bytes";
+        let key = audioshare_protocol::crypto::SessionKey::from_pin("123456");
+        let mut buf_unity = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut buf_minus_6 = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut buf_minus_12 = [0u8; MAX_SAFE_UDP_PAYLOAD];
+
+        let len_unity = pack_party_peer_datagram(
+            base_hdr,
+            0.0,
+            payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut buf_unity,
+        )
+        .expect("unity peer datagram should pack");
+        let len_minus_6 = pack_party_peer_datagram(
+            base_hdr,
+            -6.0,
+            payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut buf_minus_6,
+        )
+        .expect("-6 dB peer datagram should pack");
+        let len_minus_12 = pack_party_peer_datagram(
+            base_hdr,
+            -12.0,
+            payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut buf_minus_12,
+        )
+        .expect("-12 dB peer datagram should pack");
+
+        let p_unity = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+            &mut buf_unity[..len_unity],
+            Some(&key),
+        )
+        .expect("unity datagram must authenticate and parse");
+        let p_minus_6 = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+            &mut buf_minus_6[..len_minus_6],
+            Some(&key),
+        )
+        .expect("-6 dB datagram must authenticate and parse");
+        let p_minus_12 = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+            &mut buf_minus_12[..len_minus_12],
+            Some(&key),
+        )
+        .expect("-12 dB datagram must authenticate and parse");
+
+        assert_eq!(p_unity.header.host_volume, 100);
+        assert_eq!(p_minus_6.header.host_volume, 50);
+        assert_eq!(p_minus_12.header.host_volume, 25);
+        assert_eq!(p_unity.primary_payload, payload);
+        assert_eq!(p_minus_6.primary_payload, payload);
+        assert_eq!(p_minus_12.primary_payload, payload);
+    }
+
+    #[test]
+    fn test_format_discovered_host_metadata_fields_and_sanitization() {
+        use audioshare_host_engine::media_metadata::NowPlayingMetadata;
+
+        assert_eq!(format_discovered_host_metadata(None, None), "");
+        assert_eq!(format_discovered_host_metadata(Some("   "), None), "");
+
+        let mac_only = format_discovered_host_metadata(Some("AA:BB:CC:DD:EE:FF"), None);
+        assert_eq!(mac_only, "AA:BB:CC:DD:EE:FF|||");
+
+        let np_playing = NowPlayingMetadata::sanitized("Midnight City", "M83", true);
+        assert_eq!(
+            format_discovered_host_metadata(Some("AA:BB:CC:DD:EE:FF"), Some(&np_playing)),
+            "AA:BB:CC:DD:EE:FF|1|Midnight City|M83"
+        );
+
+        let np_paused = NowPlayingMetadata {
+            title: "Bad|Title\n".to_string(),
+            artist: "Art|ist
+".to_string(),
+            is_playing: false,
+        };
+        assert_eq!(
+            format_discovered_host_metadata(None, Some(&np_paused)),
+            "|0|BadTitle|Artist"
+        );
     }
 }
 

@@ -112,7 +112,8 @@ class UsbHandoffMonitor(
     fun start(
         scope: CoroutineScope,
         portProvider: () -> Int = { DEFAULT_HOST_PORT },
-        discoveredUsbHostIpProvider: () -> String? = { null }
+        discoveredUsbHostIpProvider: () -> String? = { null },
+        shouldProbeAdb: () -> Boolean = { true }
     ) {
         if (monitorJob?.isActive == true) return
         monitorJob = scope.launch(Dispatchers.IO) {
@@ -120,7 +121,8 @@ class UsbHandoffMonitor(
                 val port = portProvider().takeIf { it in 1..65535 } ?: DEFAULT_HOST_PORT
                 val raw = probeRawCandidate(
                     port = port,
-                    discoveredUsbHostIp = discoveredUsbHostIpProvider()
+                    discoveredUsbHostIp = discoveredUsbHostIpProvider(),
+                    shouldProbeAdb = shouldProbeAdb()
                 )
                 val stable = debouncer.update(raw, SystemClock.elapsedRealtime())
                 if (_availableCandidate.value != stable) {
@@ -148,9 +150,10 @@ class UsbHandoffMonitor(
      */
     fun probeRawCandidate(
         port: Int = DEFAULT_HOST_PORT,
-        discoveredUsbHostIp: String? = null
+        discoveredUsbHostIp: String? = null,
+        shouldProbeAdb: Boolean = true
     ): UsbHandoffCandidate? {
-        if (isUsbCableAttached(appContext) && probeAdbLoopbackReachable(port)) {
+        if (shouldProbeAdb && isUsbCableAttached(appContext) && probeAdbLoopbackReachable(port)) {
             return UsbHandoffCandidate.AdbLoopback
         }
         return detectActiveUsbTethering(discoveredUsbHostIp)

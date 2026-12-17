@@ -94,26 +94,52 @@ internal object HostPinStore {
         return keyGenerator.generateKey()
     }
 
+    private fun deleteSecretKeyLocked() {
+        runCatching {
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) {
+                keyStore.deleteEntry(KEY_ALIAS)
+            }
+        }
+    }
+
+    @Throws(GeneralSecurityException::class, IOException::class)
+    private fun encryptOnceLocked(plaintext: String): String {
+        val key = getOrCreateSecretKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        if (iv == null || iv.size != GCM_IV_LENGTH_BYTES) {
+            throw GeneralSecurityException("Unexpected AES/GCM IV length: ${iv?.size ?: 0}")
+        }
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
     private fun encryptForStorage(plaintext: String): String = synchronized(keystoreLock) {
         try {
-            val key = getOrCreateSecretKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            if (iv == null || iv.size != GCM_IV_LENGTH_BYTES) {
-                throw GeneralSecurityException("Unexpected AES/GCM IV length: ${iv?.size ?: 0}")
-            }
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(iv.size + ciphertext.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-            ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+            encryptOnceLocked(plaintext)
         } catch (e: GeneralSecurityException) {
-            Log.w(TAG, "Keystore encryption failed; falling back to plaintext storage", e)
-            plaintext
+            Log.w(TAG, "Keystore encryption failed; regenerating key and retrying once", e)
+            deleteSecretKeyLocked()
+            try {
+                encryptOnceLocked(plaintext)
+            } catch (retryErr: Exception) {
+                Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+                plaintext
+            }
         } catch (e: ProviderException) {
-            Log.w(TAG, "OEM Keystore provider error during encryption; falling back to plaintext storage", e)
-            plaintext
+            Log.w(TAG, "OEM Keystore provider error; regenerating key and retrying once", e)
+            deleteSecretKeyLocked()
+            try {
+                encryptOnceLocked(plaintext)
+            } catch (retryErr: Exception) {
+                Log.w(TAG, "OEM Keystore retry failed; falling back to plaintext storage", retryErr)
+                plaintext
+            }
         } catch (e: IOException) {
             Log.w(TAG, "Keystore I/O error during encryption; falling back to plaintext storage", e)
             plaintext
@@ -167,15 +193,15 @@ internal object HostPinStore {
         if (prefs.contains(LEGACY_KEY)) {
             val legacyPin = (prefs.getString(LEGACY_KEY, "") ?: "").trim()
             val lastHost = normalizeHost(prefs.getString(LAST_HOST_KEY, "") ?: "")
-            if (lastHost.isNotEmpty()) {
-                prefs.edit().apply {
+            prefs.edit().apply {
+                if (lastHost.isNotEmpty() && legacyPin.isNotEmpty()) {
                     val targetKey = keyFor(lastHost)
                     if (!prefs.contains(targetKey)) {
                         putString(targetKey, encryptForStorage(legacyPin))
                     }
-                    remove(LEGACY_KEY)
-                }.apply()
-            }
+                }
+                remove(LEGACY_KEY)
+            }.apply()
         }
 
         if (legacyHostPinsMigrated) return
@@ -215,7 +241,13 @@ internal object HostPinStore {
         if (normHost.isEmpty()) return null
         val key = keyFor(normHost)
         val raw = prefs.getString(key, null) ?: return null
-        val decrypted = decryptFromStorage(raw) ?: return null
+        val decrypted = decryptFromStorage(raw)
+        if (decrypted == null) {
+            if (raw.startsWith(ENC_PREFIX)) {
+                prefs.edit().remove(key).apply()
+            }
+            return null
+        }
         if (decrypted.wasLegacyPlaintext) {
             val encrypted = encryptForStorage(decrypted.value)
             if (encrypted.startsWith(ENC_PREFIX)) {
