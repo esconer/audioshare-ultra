@@ -781,3 +781,377 @@ fn wave3_trace_corpus_bt_coex_loss_and_red_healing() {
         r.tracked_snr_db
     );
 }
+
+// ============================================================================
+// Part C — Dual-Tier TX Fanout Simulation (Mixed USB Lossless + Wi-Fi Opus)
+// ============================================================================
+
+#[test]
+fn wave3_dual_tier_tx_fanout_mixed_usb_lossless_and_wifi_opus() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Instant;
+
+    use audioshare_host_engine::{
+        dual_tier_secondary_timestamp_us, plan_dual_tier_fanout, split_peers_by_transport_tier,
+        ConnectedClient, DualTierFanoutPlan,
+    };
+    use audioshare_protocol::crypto::SessionKey;
+    use audioshare_protocol::lpc_lossless::{
+        decode_lossless_subframe, encode_lossless_subframe, QualityProfile,
+        MAX_LOSSLESS_SUBFRAME_BYTES,
+    };
+    use audioshare_protocol::opus_codec::{
+        OpusStreamDecoder, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES,
+    };
+    use audioshare_protocol::wire::{
+        pack_datagram_with_key, FeedbackReplayWindow, ParsedPacket, WireHeader,
+    };
+    use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_FRAMES};
+
+    let now = Instant::now();
+    let usb_peer = ConnectedClient {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65531),
+        last_seen: now,
+        is_usb: true,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 350,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 2,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+    };
+    let wifi_peer = ConnectedClient {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)), 65532),
+        last_seen: now,
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 35,
+        true_loss_permille: 12,
+        late_drop_permille: 5,
+        jitter_p95_us: 9_500,
+        owd_gradient_ms_x10: 15,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 14,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+    };
+    let muted_usb_peer = ConnectedClient {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65533),
+        muted: true,
+        ..usb_peer.clone()
+    };
+
+    let peers = [usb_peer.clone(), wifi_peer.clone(), muted_usb_peer];
+    let mut clean_wired = Vec::new();
+    let mut adaptive_wireless = Vec::new();
+    split_peers_by_transport_tier(&peers, &mut clean_wired, &mut adaptive_wireless);
+
+    assert_eq!(
+        clean_wired,
+        vec![usb_peer.addr],
+        "only unmuted clean USB peer must enter CleanWired tier"
+    );
+    assert_eq!(
+        adaptive_wireless,
+        vec![wifi_peer.addr],
+        "Wi-Fi peer must enter AdaptiveWireless tier"
+    );
+
+    // SmartAuto + compressed wireless codec with mixed peers must engage DualTier fanout.
+    let plan = plan_dual_tier_fanout(
+        QualityProfile::SmartAuto,
+        CodecMode::OpusRld,
+        clean_wired.len(),
+        adaptive_wireless.len(),
+    );
+    let (wireless_codec, clean_wired_codec, ts_offset_us) = match plan {
+        DualTierFanoutPlan::DualTier {
+            wireless_codec,
+            clean_wired_codec,
+            clean_wired_timestamp_offset_us,
+        } => (wireless_codec, clean_wired_codec, clean_wired_timestamp_offset_us),
+        DualTierFanoutPlan::SingleTier => {
+            panic!("expected DualTier fanout for SmartAuto + OpusRld + mixed USB/Wi-Fi peers")
+        }
+    };
+    assert_eq!(wireless_codec, CodecMode::OpusRld);
+    assert_eq!(clean_wired_codec, CodecMode::StudioLosslessLpc);
+    assert_ne!(ts_offset_us, 0, "secondary tier timestamp offset must be non-zero");
+
+    // Manual profiles and homogeneous peer sets must stay SingleTier.
+    assert_eq!(
+        plan_dual_tier_fanout(
+            QualityProfile::StudioLossless,
+            CodecMode::OpusRld,
+            clean_wired.len(),
+            adaptive_wireless.len(),
+        ),
+        DualTierFanoutPlan::SingleTier
+    );
+    assert_eq!(
+        plan_dual_tier_fanout(
+            QualityProfile::SmartAuto,
+            CodecMode::OpusRld,
+            0,
+            adaptive_wireless.len(),
+        ),
+        DualTierFanoutPlan::SingleTier
+    );
+
+    // End-to-end encrypted TX/RX simulation: 200 subframes (0.5 s @ 48 kHz) sharing one SessionKey.
+    let session_key = SessionKey::from_pin("8421");
+    let mut opus_enc = OpusStreamEncoder::new(192).expect("init Opus encoder");
+    let mut opus_dec = OpusStreamDecoder::new().expect("init Opus decoder");
+    let mut lpc_buf = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+    let mut opus_buf = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+    let mut wire_wifi = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut wire_usb = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut decoded_usb_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
+    let mut decoded_wifi_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+    let mut wifi_decoded_frames = 0u32;
+    let mut wifi_signal_energy = 0.0f64;
+
+    for tick in 0..200u16 {
+        let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let t = ((tick as usize * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
+            pcm_i16[i * 2] = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 20_000.0) as i16;
+            pcm_i16[i * 2 + 1] = ((2.0 * std::f32::consts::PI * 660.0 * t).cos() * 20_000.0) as i16;
+        }
+
+        let primary_ts_us = u32::from(tick).wrapping_mul(2_500).wrapping_add(10_000);
+        let secondary_ts_us = dual_tier_secondary_timestamp_us(primary_ts_us, ts_offset_us);
+        assert_ne!(
+            primary_ts_us, secondary_ts_us,
+            "dual-tier timestamps must diverge to prevent ChaCha20-Poly1305 nonce reuse"
+        );
+
+        let opus_len = opus_enc
+            .encode_subframe(&pcm_i16, 192, &mut opus_buf)
+            .expect("encode Opus subframe");
+        let lpc_len = encode_lossless_subframe(&pcm_i16, &mut lpc_buf);
+
+        let hdr_wifi = WireHeader {
+            mode: wireless_codec,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: tick,
+            tx_timestamp_us: primary_ts_us,
+            primary_len: opus_len as u16,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let hdr_usb = WireHeader {
+            mode: clean_wired_codec,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: tick,
+            tx_timestamp_us: secondary_ts_us,
+            primary_len: lpc_len as u16,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+
+        let wifi_pkt_len = pack_datagram_with_key(
+            hdr_wifi,
+            &opus_buf[..opus_len],
+            &[],
+            &[],
+            Some(&session_key),
+            &mut wire_wifi,
+        )
+        .expect("pack encrypted Wi-Fi Opus datagram");
+        let usb_pkt_len = pack_datagram_with_key(
+            hdr_usb,
+            &lpc_buf[..lpc_len],
+            &[],
+            &[],
+            Some(&session_key),
+            &mut wire_usb,
+        )
+        .expect("pack encrypted USB lossless datagram");
+
+        // Ciphertexts for the same seq must never match.
+        assert_ne!(
+            &wire_wifi[..wifi_pkt_len],
+            &wire_usb[..usb_pkt_len],
+            "dual-tier encrypted datagrams must be distinct"
+        );
+
+        // Decrypt & decode Wi-Fi tier (Opus RLD).
+        let parsed_wifi =
+            ParsedPacket::parse_and_decrypt(&mut wire_wifi[..wifi_pkt_len], Some(&session_key))
+                .expect("decrypt Wi-Fi Opus datagram");
+        assert_eq!(parsed_wifi.header.mode, CodecMode::OpusRld);
+        assert_eq!(parsed_wifi.header.tx_timestamp_us, primary_ts_us);
+        assert!(opus_dec.decode_subframe(parsed_wifi.primary_payload, &mut decoded_wifi_f32));
+        wifi_decoded_frames += 1;
+        for &s in &decoded_wifi_f32 {
+            assert!(s.is_finite(), "decoded Wi-Fi Opus sample must be finite");
+            wifi_signal_energy += f64::from(s) * f64::from(s);
+        }
+
+        // Decrypt & decode USB tier (bit-exact StudioLosslessLpc).
+        let parsed_usb =
+            ParsedPacket::parse_and_decrypt(&mut wire_usb[..usb_pkt_len], Some(&session_key))
+                .expect("decrypt USB lossless datagram");
+        assert_eq!(parsed_usb.header.mode, CodecMode::StudioLosslessLpc);
+        assert_eq!(parsed_usb.header.tx_timestamp_us, secondary_ts_us);
+        decode_lossless_subframe(parsed_usb.primary_payload, &mut decoded_usb_i16)
+            .expect("decode USB lossless subframe");
+        assert_eq!(
+            decoded_usb_i16, pcm_i16,
+            "USB CleanWired tier must reconstruct bit-exact PCM16 at tick {tick}"
+        );
+    }
+
+    assert_eq!(wifi_decoded_frames, 200);
+    assert!(
+        wifi_signal_energy > 10.0,
+        "Wi-Fi Opus tier must produce audible energy, got {wifi_signal_energy}"
+    );
+}
+
+// ============================================================================
+// Part D — ChannelCheckGenerator Cadence & Peak-Clamp Invariance Simulation
+// ============================================================================
+
+#[test]
+fn wave3_channel_check_generator_cadence_and_peak_clamp_invariance() {
+    use audioshare_protocol::sync_and_eq::{ChannelCheckGenerator, CHANNEL_CHECK_PEAK_CEILING};
+    use audioshare_protocol::SUBFRAME_FRAMES;
+
+    let all_roles = [
+        ChannelRole::Stereo,
+        ChannelRole::LeftMono,
+        ChannelRole::RightMono,
+        ChannelRole::CenterDialogue,
+        ChannelRole::SurroundAmbient,
+    ];
+
+    for role in all_roles {
+        let total_frames = ChannelCheckGenerator::total_frames_for_role(role);
+        assert_eq!(
+            total_frames % SUBFRAME_FRAMES,
+            0,
+            "{role:?}: cadence duration must be an exact multiple of SUBFRAME_FRAMES"
+        );
+        let expected_subframes = total_frames / SUBFRAME_FRAMES;
+
+        // 1. Silence mix: verify exact subframe cadence duration and strict channel isolation.
+        let mut gen = ChannelCheckGenerator::new();
+        assert!(!gen.is_active());
+        gen.trigger(role);
+        assert!(gen.is_active());
+        assert_eq!(gen.active_role(), role);
+
+        let mut energy_l = 0.0f64;
+        let mut energy_r = 0.0f64;
+        let mut first_half_l = 0.0f64;
+        let mut first_half_r = 0.0f64;
+        let mut second_half_l = 0.0f64;
+        let mut second_half_r = 0.0f64;
+
+        for sf_idx in 0..expected_subframes {
+            assert!(
+                gen.is_active(),
+                "{role:?}: generator deactivated early at subframe {sf_idx}/{expected_subframes}"
+            );
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            gen.mix_into_subframe(&mut buf);
+            for frame in buf.as_chunks::<2>().0 {
+                let (l, r) = (frame[0], frame[1]);
+                assert!(
+                    l.is_finite()
+                        && r.is_finite()
+                        && l.abs() <= CHANNEL_CHECK_PEAK_CEILING
+                        && r.abs() <= CHANNEL_CHECK_PEAK_CEILING,
+                    "{role:?}: silence mix sample out of bounds: ({l}, {r})"
+                );
+                let el = f64::from(l) * f64::from(l);
+                let er = f64::from(r) * f64::from(r);
+                energy_l += el;
+                energy_r += er;
+                if sf_idx < expected_subframes / 2 {
+                    first_half_l += el;
+                    first_half_r += er;
+                } else {
+                    second_half_l += el;
+                    second_half_r += er;
+                }
+            }
+        }
+        assert!(
+            !gen.is_active(),
+            "{role:?}: generator must auto-stop immediately after {expected_subframes} subframes"
+        );
+
+        // Strict no-op once inactive.
+        let mut sentinel = [0.25f32; SUBFRAME_STEREO_SAMPLES];
+        gen.mix_into_subframe(&mut sentinel);
+        assert!(sentinel.iter().all(|&s| (s - 0.25).abs() < 1e-7));
+
+        match role {
+            ChannelRole::LeftMono => {
+                assert!(energy_l > 1.0, "LeftMono must emit energy on Left");
+                assert_eq!(energy_r, 0.0, "LeftMono must remain strictly silent on Right");
+            }
+            ChannelRole::RightMono => {
+                assert_eq!(energy_l, 0.0, "RightMono must remain strictly silent on Left");
+                assert!(energy_r > 1.0, "RightMono must emit energy on Right");
+            }
+            ChannelRole::Stereo | ChannelRole::CenterDialogue => {
+                assert!(energy_l > 1.0 && energy_r > 1.0);
+                assert!(
+                    (energy_l - energy_r).abs() < 1e-4,
+                    "{role:?}: L/R energy must match ({energy_l} vs {energy_r})"
+                );
+            }
+            ChannelRole::SurroundAmbient => {
+                assert!(first_half_l > 1.0 && first_half_r == 0.0);
+                assert!(second_half_r > 1.0 && second_half_l == 0.0);
+            }
+        }
+
+        // 2. Peak-clamp & non-finite sanitization invariance on hot + corrupted host audio.
+        let mut hot_gen = ChannelCheckGenerator::new();
+        hot_gen.trigger(role);
+        for sf_idx in 0..expected_subframes {
+            let mut buf = [0.92f32; SUBFRAME_STEREO_SAMPLES];
+            if sf_idx == 0 {
+                buf[0] = f32::NAN;
+                buf[1] = f32::INFINITY;
+                buf[2] = f32::NEG_INFINITY;
+                buf[3] = -1.25;
+            }
+            hot_gen.mix_into_subframe(&mut buf);
+            for &s in &buf {
+                assert!(
+                    s.is_finite() && s.abs() <= CHANNEL_CHECK_PEAK_CEILING,
+                    "{role:?}: peak ceiling violated (got {s}, ceiling {CHANNEL_CHECK_PEAK_CEILING})"
+                );
+            }
+            // Mid-cadence re-trigger stability check on Stereo.
+            if role == ChannelRole::Stereo && sf_idx == expected_subframes / 3 {
+                hot_gen.trigger(ChannelRole::CenterDialogue);
+                assert!(hot_gen.is_active());
+                break;
+            }
+        }
+    }
+}

@@ -38,6 +38,7 @@ use os_worker::BgTaskResult;
 #[cfg_attr(not(test), allow(unused_imports))]
 use state::{
     adaptive_repaint_interval_ms, build_snapshot_wav_filename, default_qr_iface_index,
+    format_idle_footer_repaint_label,
     effective_client_pin, format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
     format_client_v3_telemetry, format_host_hardware_delay_banner,
     format_host_peer_diagnostics_line, format_host_peer_hud_line,
@@ -793,6 +794,17 @@ impl AudioShareApp {
     }
 
     fn apply_client_host_synced_state(&mut self, packed: u64) -> bool {
+        self.apply_client_host_synced_state_with_host_active(packed, self.host_engine.is_some())
+    }
+
+    fn apply_client_host_synced_state_with_host_active(
+        &mut self,
+        packed: u64,
+        host_active: bool,
+    ) -> bool {
+        if host_active {
+            return false;
+        }
         if packed == 0 {
             if self.last_client_host_state_rev != 0 {
                 self.last_client_host_state_rev = 0;
@@ -814,6 +826,35 @@ impl AudioShareApp {
         self.usb_low_latency_pacing = matches!(preset, StreamPreset::Gaming);
         self.last_remote_mode_cmd = Some(Self::quality_profile_to_remote_mode_cmd(profile));
         true
+    }
+
+    /// Synchronize local GUI host controls from `HostTelemetry`, updating
+    /// `usb_low_latency_pacing` / `configured_subframes_per_packet` ONLY on
+    /// actual `StreamPreset` transitions (never on `QualityProfile` changes alone).
+    fn sync_host_telemetry_controls(&mut self, telemetry: &audioshare_host_engine::HostTelemetry) {
+        let telemetry_profile =
+            QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
+        let telemetry_preset =
+            StreamPreset::from_u8(telemetry.stream_preset.load(Ordering::Relaxed));
+        let telemetry_gaming_lock = telemetry.host_gaming_lock.load(Ordering::Relaxed);
+        let preset_changed = telemetry_preset != self.stream_preset;
+        if telemetry_profile != self.quality_profile
+            || preset_changed
+            || telemetry_gaming_lock != self.gaming_hard_lock
+        {
+            self.quality_profile = telemetry_profile;
+            self.stream_preset = telemetry_preset;
+            self.gaming_hard_lock = telemetry_gaming_lock;
+            if preset_changed {
+                let next_usb_ll = matches!(telemetry_preset, StreamPreset::Gaming);
+                if self.usb_low_latency_pacing != next_usb_ll {
+                    self.usb_low_latency_pacing = next_usb_ll;
+                    telemetry
+                        .configured_subframes_per_packet
+                        .store(if next_usb_ll { 1 } else { 2 }, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     fn sync_client_dsp_atomics(&self, c: &ClientEngine) {
@@ -1220,6 +1261,10 @@ impl eframe::App for AudioShareApp {
             self.apply_client_host_synced_state(packed);
         }
 
+        if let Some(host_telemetry) = self.host_engine.as_ref().map(|h| Arc::clone(&h.telemetry)) {
+            self.sync_host_telemetry_controls(&host_telemetry);
+        }
+
         if let Some(ref host) = self.host_engine {
             if let Some(ref mic) = self.phone_mic_receiver {
                 let tx_us = host
@@ -1239,26 +1284,6 @@ impl eframe::App for AudioShareApp {
 
             let client_count = host.telemetry.active_clients_count.load(Ordering::Relaxed);
             self.host_master_volume = host.telemetry.host_volume.load(Ordering::Relaxed);
-            let telemetry_profile =
-                QualityProfile::from_u8(host.telemetry.quality_profile.load(Ordering::Relaxed));
-            let telemetry_preset =
-                StreamPreset::from_u8(host.telemetry.stream_preset.load(Ordering::Relaxed));
-            let telemetry_gaming_lock = host.telemetry.host_gaming_lock.load(Ordering::Relaxed);
-            if telemetry_profile != self.quality_profile
-                || telemetry_preset != self.stream_preset
-                || telemetry_gaming_lock != self.gaming_hard_lock
-            {
-                self.quality_profile = telemetry_profile;
-                self.stream_preset = telemetry_preset;
-                self.gaming_hard_lock = telemetry_gaming_lock;
-                let next_usb_ll = matches!(telemetry_preset, StreamPreset::Gaming);
-                if self.usb_low_latency_pacing != next_usb_ll {
-                    self.usb_low_latency_pacing = next_usb_ll;
-                    host.telemetry
-                        .configured_subframes_per_packet
-                        .store(if next_usb_ll { 1 } else { 2 }, Ordering::Relaxed);
-                }
-            }
             self.target_bitrate_kbps = host
                 .telemetry
                 .target_bitrate_kbps
@@ -2424,8 +2449,11 @@ impl AudioShareApp {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 6.0 };
                 if streams.is_empty() {
+                    let idle_label = format_idle_footer_repaint_label(
+                        self.current_repaint_interval_ms(false),
+                    );
                     ui.label(
-                        egui::RichText::new("IDLE · 0 Hz repaint")
+                        egui::RichText::new(idle_label)
                             .size(10.5)
                             .monospace()
                             .color(p.ink_meta),
@@ -7470,5 +7498,129 @@ manual_lipsync_trim_ms=999
             detected_device: Some("CABLE Input (VB-Audio Virtual Cable)".to_string()),
         });
         assert!(!app.is_vbcable_initial_scan_pending());
+    }
+
+    #[test]
+    fn test_host_telemetry_profile_change_preserves_usb_low_latency_pacing() {
+        let mut app = AudioShareApp::test_instance();
+        let telemetry = audioshare_host_engine::HostTelemetry::default();
+        app.stream_preset = StreamPreset::Balanced;
+        app.quality_profile = QualityProfile::SmartAuto;
+        app.usb_low_latency_pacing = true;
+        telemetry
+            .stream_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+        telemetry
+            .configured_subframes_per_packet
+            .store(1, Ordering::Relaxed);
+
+        // Remote client changing quality_profile on the same Balanced preset must NOT
+        // clobber usb_low_latency_pacing or configured_subframes_per_packet.
+        app.sync_host_telemetry_controls(&telemetry);
+        assert_eq!(app.quality_profile, QualityProfile::StudioLossless);
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert!(
+            app.usb_low_latency_pacing,
+            "quality_profile update alone must preserve usb_low_latency_pacing"
+        );
+        assert_eq!(
+            telemetry
+                .configured_subframes_per_packet
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // Transitioning preset Balanced -> Gaming -> Balanced updates pacing as expected.
+        telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        app.sync_host_telemetry_controls(&telemetry);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert!(app.usb_low_latency_pacing);
+        assert_eq!(
+            telemetry
+                .configured_subframes_per_packet
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        telemetry
+            .stream_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        app.sync_host_telemetry_controls(&telemetry);
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert!(!app.usb_low_latency_pacing);
+        assert_eq!(
+            telemetry
+                .configured_subframes_per_packet
+                .load(Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn test_client_host_synced_state_guarded_when_local_host_active() {
+        let mut app = AudioShareApp::test_instance();
+        app.stream_preset = StreamPreset::Audiophile;
+        app.quality_profile = QualityProfile::StudioLossless24Bit;
+        app.gaming_hard_lock = false;
+        app.usb_low_latency_pacing = true;
+
+        let packed_gaming = audioshare_client_engine::ClientTelemetry::pack_host_synced_state(
+            StreamPreset::Gaming.as_u8(),
+            QualityProfile::LowLatencyCompressed as u8,
+            true,
+            1,
+        );
+
+        // When local host_engine is active, remote client host state must not clobber local controls.
+        assert!(!app.apply_client_host_synced_state_with_host_active(packed_gaming, true));
+        assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+        assert_eq!(app.quality_profile, QualityProfile::StudioLossless24Bit);
+        assert!(!app.gaming_hard_lock);
+        assert!(app.usb_low_latency_pacing);
+        assert_eq!(app.last_client_host_state_rev, 0);
+
+        // Once local host_engine is inactive, remote host sync applies normally.
+        assert!(app.apply_client_host_synced_state_with_host_active(packed_gaming, false));
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(app.quality_profile, QualityProfile::LowLatencyCompressed);
+        assert!(app.gaming_hard_lock);
+    }
+
+    #[test]
+    fn test_idle_footer_repaint_label_matches_adaptive_interval() {
+        let mut app = AudioShareApp::test_instance();
+
+        // Broadcast tab idle with no toast/bg task -> None -> 0 Hz repaint.
+        app.tab = WorkspaceTab::Broadcast;
+        assert_eq!(app.current_repaint_interval_ms(false), None);
+        assert_eq!(
+            format_idle_footer_repaint_label(app.current_repaint_interval_ms(false)),
+            "IDLE · 0 Hz repaint"
+        );
+
+        // Listen tab idle -> Some(1000) -> 1 Hz scan.
+        app.tab = WorkspaceTab::Listen;
+        assert_eq!(app.current_repaint_interval_ms(false), Some(1000));
+        assert_eq!(
+            format_idle_footer_repaint_label(app.current_repaint_interval_ms(false)),
+            "IDLE · 1 Hz scan"
+        );
+
+        // Non-Listen tab with active background task -> Some(250) -> 4 Hz.
+        app.tab = WorkspaceTab::Broadcast;
+        app.vbcable_scan_in_flight = true;
+        assert_eq!(app.current_repaint_interval_ms(false), Some(250));
+        assert_eq!(
+            format_idle_footer_repaint_label(app.current_repaint_interval_ms(false)),
+            "IDLE · 4 Hz"
+        );
+
+        // Generic fallback for any other interval.
+        assert_eq!(format_idle_footer_repaint_label(Some(500)), "IDLE · 2 Hz");
     }
 }

@@ -273,7 +273,8 @@ fn validate_client_args(args: &[String]) -> Result<(), String> {
         "`--pin` requires a non-empty PIN value (refusing to connect unencrypted).",
         &["--latency-debug", "--debug"],
         true,
-    )
+    )?;
+    parse_client_target(client_target(args)).map(|_| ())
 }
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -332,6 +333,13 @@ fn parse_client_target(raw: &str) -> Result<SocketAddr, String> {
     raw.parse::<IpAddr>()
         .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
         .map_err(|_| format!("Invalid host address '{}' (expected IP or IP:PORT)", raw))
+}
+
+/// Validate and resolve the `client` target address, returning CLI usage exit
+/// code `2` on invalid host addresses.
+fn resolve_client_target_for_cli(args: &[String]) -> Result<SocketAddr, (i32, String)> {
+    validate_client_args(args).map_err(|e| (2, e))?;
+    parse_client_target(client_target(args)).map_err(|e| (2, e))
 }
 
 /// Apply a CLI `--preset` selection to host telemetry so `ASULHST3` broadcasts
@@ -542,12 +550,12 @@ fn run_client(args: &[String]) {
     let pin = flag_value(args, "--pin");
     let preset = extract_preset_arg(args).unwrap_or(StreamPreset::Balanced);
     // Allow `client --latency-debug 192.168.1.5` as well as the address first.
-    let raw_target = client_target(args);
-    let server_addr = match parse_client_target(raw_target) {
+    let server_addr = match resolve_client_target_for_cli(args) {
         Ok(addr) => addr,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
+        Err((code, msg)) => {
+            eprintln!("Error: {}", msg);
+            print_usage();
+            std::process::exit(code);
         }
     };
 
@@ -661,7 +669,20 @@ struct OpusBenchStats {
     decoded_frames: u32,
 }
 
-fn run_opus_benchmark_pass(total_subframes: u16) -> Result<OpusBenchStats, String> {
+fn format_fec_recovery_summary(fec_healed: u32, unrecovered_drops: u32) -> String {
+    let total = fec_healed.saturating_add(unrecovered_drops);
+    if unrecovered_drops == 0 || total == 0 {
+        "100% seamless recovery".to_string()
+    } else {
+        let pct = (f64::from(fec_healed) / f64::from(total)) * 100.0;
+        format!("{pct:.1}% recovery")
+    }
+}
+
+fn run_opus_benchmark_pass(
+    total_subframes: u16,
+    stop: &AtomicBool,
+) -> Result<Option<OpusBenchStats>, String> {
     let mut encoder = OpusStreamEncoder::new(256)
         .ok_or_else(|| "Failed to initialize Opus RLD encoder".to_string())?;
     let mut decoder = OpusStreamDecoder::new()
@@ -675,6 +696,9 @@ fn run_opus_benchmark_pass(total_subframes: u16) -> Result<OpusBenchStats, Strin
 
     let start = Instant::now();
     for seq in 0..total_subframes {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         for i in 0..SUBFRAME_FRAMES {
             let t = ((seq as usize * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
@@ -692,13 +716,13 @@ fn run_opus_benchmark_pass(total_subframes: u16) -> Result<OpusBenchStats, Strin
             decoded_frames += 1;
         }
     }
-    Ok(OpusBenchStats {
+    Ok(Some(OpusBenchStats {
         subframes: total_subframes,
         elapsed: start.elapsed(),
         raw_bytes,
         encoded_bytes,
         decoded_frames,
-    })
+    }))
 }
 
 /// Automated Torture Benchmark: Simulates 1,000 subframes (2.5 seconds of 48kHz stereo audio)
@@ -841,9 +865,10 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
         "  • Lossless Frames Played    : {} frames (bit-exact)",
         lossless_played
     );
+    let recovery_summary = format_fec_recovery_summary(fec_healed, unrecovered_drops);
     println!(
-        "  • Healed by [N-1]/[N-2] FEC : {} frames (100% seamless recovery)",
-        fec_healed
+        "  • Healed by [N-1]/[N-2] FEC : {} frames ({})",
+        fec_healed, recovery_summary
     );
     println!(
         "  • Audible Dropouts/Clicks   : {} dropouts",
@@ -852,8 +877,12 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
     if bench_args.include_opus {
         println!("----------------------------------------------------------------");
         println!("  Opus RLD Codec Benchmark (256 kbps, 2.5 ms CELT Restricted-Low-Delay)");
-        match run_opus_benchmark_pass(total_subframes) {
-            Ok(stats) => {
+        match run_opus_benchmark_pass(total_subframes, stop) {
+            Ok(None) => {
+                eprintln!("\n[*] Benchmark interrupted.");
+                return 130;
+            }
+            Ok(Some(stats)) => {
                 let opus_ratio =
                     100.0 * (1.0 - (stats.encoded_bytes as f64) / (stats.raw_bytes as f64));
                 let us_per_frame =
@@ -1619,7 +1648,10 @@ mod tests {
 
     #[test]
     fn test_run_opus_benchmark_pass_decodes_all_frames_with_compression() {
-        let stats = run_opus_benchmark_pass(40).expect("opus benchmark pass");
+        let stop = AtomicBool::new(false);
+        let stats = run_opus_benchmark_pass(40, &stop)
+            .expect("opus benchmark pass")
+            .expect("opus benchmark not interrupted");
         assert_eq!(stats.decoded_frames, 40);
         assert!(stats.encoded_bytes > 0);
         assert!(
@@ -1682,5 +1714,30 @@ mod tests {
             run_soak_cli_with_stop(&args(&["--seconds", "60"]), &stop),
             130
         );
+    }
+
+    #[test]
+    fn test_opus_benchmark_pass_respects_stop_flag() {
+        let stop = AtomicBool::new(true);
+        let res = run_opus_benchmark_pass(40, &stop).expect("stop is not an error");
+        assert!(res.is_none(), "Opus benchmark pass must abort when stop flag is set");
+    }
+
+    #[test]
+    fn test_format_fec_recovery_summary_dynamic() {
+        assert_eq!(format_fec_recovery_summary(110, 0), "100% seamless recovery");
+        assert_eq!(format_fec_recovery_summary(0, 0), "100% seamless recovery");
+        assert_eq!(format_fec_recovery_summary(80, 20), "80.0% recovery");
+        assert_eq!(format_fec_recovery_summary(0, 10), "0.0% recovery");
+    }
+
+    #[test]
+    fn test_invalid_client_target_rejected_and_exits_with_code_2() {
+        assert!(validate_client_args(&args(&["not-an-ip"])).is_err());
+        let err = resolve_client_target_for_cli(&args(&["not-an-ip"]))
+            .expect_err("invalid client target must fail");
+        assert_eq!(err.0, 2, "invalid client target must map to CLI usage exit code 2");
+        assert!(err.1.contains("not-an-ip"));
+        assert!(resolve_client_target_for_cli(&args(&["192.168.1.5"])).is_ok());
     }
 }
