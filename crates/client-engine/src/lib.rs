@@ -432,8 +432,9 @@ pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Resu
 /// Executes a UDP socket rebind against `staged_handoff_target.unwrap_or(*config_server_addr)`.
 ///
 /// Commits `config_server_addr`, `effective_server_addr`, `active_server_addr`,
-/// `usb_link`, and `initial_wifi_floor` only after `bind_fn` succeeds so a failed
-/// socket bind never corrupts or bricks an active Wi-Fi session.
+/// `usb_link`, `configured_floor`, `initial_wifi_floor`, and `current_target`
+/// only after `bind_fn` succeeds so a failed socket bind never corrupts or
+/// bricks an active Wi-Fi session.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_udp_rebind<S, F>(
     staged_handoff_target: Option<SocketAddr>,
@@ -441,9 +442,10 @@ pub(super) fn execute_udp_rebind<S, F>(
     effective_server_addr: &mut SocketAddr,
     active_server_addr: &Mutex<SocketAddr>,
     usb_link: &mut bool,
-    configured_floor: f32,
+    configured_floor: &mut f32,
     last_pkt_subframe_count: u8,
     initial_wifi_floor: &mut f32,
+    current_target: &mut f32,
     bind_fn: F,
 ) -> std::io::Result<S>
 where
@@ -458,8 +460,12 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_target;
         *usb_link = true;
-        let bt_coex_floor = bt_coex_floor_for_link(configured_floor, false);
-        *initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, last_pkt_subframe_count);
+        *configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+        let usb_floor =
+            wifi_floor_for_packet(USB_ADAPTIVE_MIN_SUBFRAMES, last_pkt_subframe_count)
+                .clamp(USB_ADAPTIVE_MIN_SUBFRAMES, USB_ADAPTIVE_MAX_SUBFRAMES);
+        *initial_wifi_floor = usb_floor;
+        *current_target = current_target.clamp(usb_floor, USB_ADAPTIVE_MAX_SUBFRAMES);
     }
     Ok(new_socket)
 }
@@ -599,6 +605,7 @@ pub fn wifi_jitter_p95_floor(base_floor: f32, jitter_p95_us: u16, pkt_subframes:
     base_floor.max(clump_floor)
 }
 
+pub const USB_ADAPTIVE_MIN_SUBFRAMES: f32 = 6.0;
 pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
 
 #[inline]
@@ -1297,8 +1304,21 @@ pub(super) fn downmix_stereo_to_mono_f32(src: &[f32], dst: &mut [f32]) {
 #[cfg(not(target_os = "android"))]
 #[inline]
 pub(super) fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
+    if !s.is_finite() {
+        return 32768;
+    }
     let scaled = s.clamp(-1.0, 1.0) * 32767.0 + 32768.0 + next_tpdf_lsb(rng);
     scaled.round().clamp(0.0, 65535.0) as u16
+}
+
+#[cfg(not(target_os = "android"))]
+#[inline]
+pub(super) fn quantize_f32_to_f64_clamped(s: f32, _rng: &mut u32) -> f64 {
+    if s.is_finite() {
+        f64::from(s.clamp(-1.0, 1.0))
+    } else {
+        0.0
+    }
 }
 
 /// Apply the host master volume without a per-subframe step discontinuity.
@@ -2447,6 +2467,104 @@ pub fn reset_on_plc_burst_resync(
     clear_opus_ring_and_modes(opus_ring, slot_codec_mode);
 }
 
+/// Reset both the clock-drift controller and the sinc/anti-aliasing filter
+/// state when an audio output stream reopens so stale pre-reopen audio never
+/// leaks into the post-reopen fade-in.
+#[inline]
+pub(super) fn reset_resampler_on_output_reopen(resampler: &mut ClockDriftResampler) {
+    resampler.reset_clock_controller();
+    resampler.reset_filter_state();
+}
+
+/// Poll atomic diagnostic tone triggers (`ping_chime_trigger` and
+/// `channel_check_trigger`) and arm the corresponding generators for `role`.
+#[inline]
+pub(super) fn poll_diagnostic_tone_triggers(
+    telemetry: &ClientTelemetry,
+    role: audioshare_protocol::sync_and_eq::ChannelRole,
+    ping_chime: &mut audioshare_protocol::sync_and_eq::PingChimeGenerator,
+    channel_check: &mut audioshare_protocol::sync_and_eq::ChannelCheckGenerator,
+    last_channel_check_seq: &mut u32,
+) {
+    if telemetry.ping_chime_trigger.swap(false, Ordering::AcqRel) {
+        ping_chime.trigger(role);
+    }
+    let check_seq = telemetry.channel_check_trigger.load(Ordering::Acquire);
+    if check_seq != *last_channel_check_seq {
+        *last_channel_check_seq = check_seq;
+        channel_check.trigger(role);
+    }
+}
+
+/// Poll diagnostic triggers and synthesize zero-base subframes into `burst_fifo`
+/// during Smart DTX silence or pre-stream standby without advancing `next_play_seq`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refill_diagnostic_tones_during_standby(
+    telemetry: &ClientTelemetry,
+    ping_chime: &mut audioshare_protocol::sync_and_eq::PingChimeGenerator,
+    channel_check: &mut audioshare_protocol::sync_and_eq::ChannelCheckGenerator,
+    last_channel_check_seq: &mut u32,
+    resampler: &mut ClockDriftResampler,
+    resampled_out: &mut [f32],
+    burst_fifo: &BurstDecouplerRing,
+    fifo_watermark: usize,
+    one_subframe_samples: usize,
+    last_pushed_sample: &mut [f32; 2],
+) -> usize {
+    let role = audioshare_protocol::sync_and_eq::ChannelRole::from_u8(
+        telemetry.channel_role.load(Ordering::Relaxed),
+    );
+    poll_diagnostic_tone_triggers(
+        telemetry,
+        role,
+        ping_chime,
+        channel_check,
+        last_channel_check_seq,
+    );
+    let mut synthesized = 0usize;
+    while (ping_chime.is_active() || channel_check.is_active())
+        && burst_fifo.available_samples() < fifo_watermark
+        && burst_fifo
+            .capacity_samples()
+            .saturating_sub(burst_fifo.available_samples())
+            >= one_subframe_samples + 32
+    {
+        let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        ping_chime.mix_into_subframe(&mut raw_subframe);
+        channel_check.mix_into_subframe(&mut raw_subframe);
+
+        let vu_lr = vu_peak_lr_packed(&raw_subframe);
+        let (vu_l, vu_r) = unpack_vu_lr(vu_lr);
+        telemetry
+            .client_vu_peak_lr_packed
+            .store(vu_lr, Ordering::Relaxed);
+        telemetry
+            .client_vu_peak_pct
+            .store(vu_l.max(vu_r), Ordering::Relaxed);
+
+        let written_frames = resampler.process(&raw_subframe, resampled_out);
+        soft_limit_post_resample(&mut resampled_out[..written_frames * 2]);
+        if written_frames > 0 {
+            *last_pushed_sample = [
+                resampled_out[written_frames * 2 - 2],
+                resampled_out[written_frames * 2 - 1],
+            ];
+        }
+        let pushed = burst_fifo.push_samples(&resampled_out[..written_frames * 2]);
+        if pushed == 0 {
+            break;
+        }
+        synthesized += 1;
+    }
+    if synthesized > 0 && !ping_chime.is_active() && !channel_check.is_active() {
+        telemetry
+            .client_vu_peak_lr_packed
+            .store(0, Ordering::Relaxed);
+        telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
+    }
+    synthesized
+}
+
 #[inline]
 pub(super) fn clear_opus_ring_and_modes(
     opus_ring: &mut [OpusPacketSlot],
@@ -2691,6 +2809,7 @@ pub mod sim_internals {
         PLC_EMERGENCY_WATERMARK_SUBFRAMES,
         MIN_BACKLOG_OVER_TARGET_SUBFRAMES,
         ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
+        USB_ADAPTIVE_MIN_SUBFRAMES,
         USB_ADAPTIVE_MAX_SUBFRAMES,
         STREAM_RESYNC_AHEAD_SUBFRAMES,
         STREAM_RESYNC_BEHIND_SUBFRAMES,
@@ -4817,7 +4936,7 @@ impl ClientEngine {
                 )?,
                 cpal::SampleFormat::F64 => build_typed(
                     &device, cfg, fifo, frames_seen, underruns, ch, err_cb,
-                    |s, _| f64::from(s.clamp(-1.0, 1.0)),
+                    quantize_f32_to_f64_clamped,
                 )?,
                 _ => {
                     let mut dither_rng = 0x9E37_79B9u32;
@@ -4979,7 +5098,7 @@ impl ClientEngine {
         // bypass the 20 ms BT coexistence floor/ceiling boost while still reporting
         // BT downstream latency for video lip-sync.
         let mut usb_link = is_usb_link(config.target_buffer_subframes);
-        let configured_floor = configured_wifi_floor(config.target_buffer_subframes);
+        let mut configured_floor = configured_wifi_floor(config.target_buffer_subframes);
         let mut initial_wifi_floor = bt_coex_floor_for_link(
             configured_floor,
             !usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0,
@@ -5080,7 +5199,7 @@ impl ClientEngine {
             }
             macro_rules! finish_output_reopen {
                 () => {{
-                    resampler.reset_clock_controller();
+                    reset_resampler_on_output_reopen(&mut resampler);
                     clock_anchor.reset();
                     window.reset();
                     owd_tracker.reset();
@@ -5556,9 +5675,10 @@ impl ClientEngine {
                         &mut effective_server_addr,
                         &active_server_addr,
                         &mut usb_link,
-                        configured_floor,
+                        &mut configured_floor,
                         last_pkt_subframe_count,
                         &mut initial_wifi_floor,
+                        &mut adaptive_wifi_subframes,
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
@@ -5653,8 +5773,16 @@ impl ClientEngine {
                 // During DTX silence or pre-stream standby, wait up to 10 ms in
                 // poll() (wakes immediately on POLLIN when the first audio
                 // packet arrives) to cut idle mobile wakeups from 1000 Hz to 100 Hz.
-                let poll_timeout_ms: i32 = if !stream_initialized
-                    || telemetry.server_dtx_silent.load(Ordering::Relaxed)
+                let diag_tone_needs_refill = (ping_chime.is_active()
+                    || channel_check.is_active()
+                    || telemetry.ping_chime_trigger.load(Ordering::Relaxed)
+                    || telemetry.channel_check_trigger.load(Ordering::Acquire)
+                        != last_channel_check_seq)
+                    && fifo_avail_now < last_fifo_watermark
+                    && fifo_free_now >= min_refill_free_now;
+                let poll_timeout_ms: i32 = if !diag_tone_needs_refill
+                    && (!stream_initialized
+                        || telemetry.server_dtx_silent.load(Ordering::Relaxed))
                 {
                     10
                 } else {
@@ -6067,7 +6195,12 @@ impl ClientEngine {
                                 .store(jitter_estimate_us.max(0.0) as u32, Ordering::Relaxed);
                             let bt_now = !usb_link
                                 && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                            let bt_coex_floor = bt_coex_floor_for_link(configured_floor, bt_now);
+                            let link_base_floor = if usb_link {
+                                USB_ADAPTIVE_MIN_SUBFRAMES
+                            } else {
+                                configured_floor
+                            };
+                            let bt_coex_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
                             initial_wifi_floor =
                                 wifi_floor_for_packet(bt_coex_floor, last_pkt_subframe_count);
                             // Proactively cushion buffer to >= 2.6x measured network jitter
@@ -7330,20 +7463,16 @@ impl ClientEngine {
                 let host_vol = (telemetry.host_volume.load(Ordering::Relaxed) as f32) / 100.0;
                 apply_host_volume(&mut raw_subframe, &mut smoothed_host_vol, host_vol);
 
-                // Mix optional 1 kHz role-identification ping chime according to
-                // the active ChannelRole (capped at -6 dBFS, zero-alloc).
-                if telemetry.ping_chime_trigger.swap(false, Ordering::AcqRel) {
-                    ping_chime.trigger(role);
-                }
+                // Mix optional 1 kHz role-identification ping chime and per-role
+                // room-calibration channel check cadence (zero-alloc).
+                poll_diagnostic_tone_triggers(
+                    &telemetry,
+                    role,
+                    &mut ping_chime,
+                    &mut channel_check,
+                    &mut last_channel_check_seq,
+                );
                 ping_chime.mix_into_subframe(&mut raw_subframe);
-
-                // Mix optional per-role room-calibration channel check cadence
-                // (zero-alloc, zero cost when inactive, peak ceiling <= 0.95).
-                let check_seq = telemetry.channel_check_trigger.load(Ordering::Acquire);
-                if check_seq != last_channel_check_seq {
-                    last_channel_check_seq = check_seq;
-                    channel_check.trigger(role);
-                }
                 channel_check.mix_into_subframe(&mut raw_subframe);
 
                 // Stereo L/R VU peak meter + legacy max-channel VU percentage.
@@ -7463,6 +7592,21 @@ impl ClientEngine {
             {
                 work_tracker.reset();
                 telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
+                if refill_diagnostic_tones_during_standby(
+                    &telemetry,
+                    &mut ping_chime,
+                    &mut channel_check,
+                    &mut last_channel_check_seq,
+                    &mut resampler,
+                    &mut resampled_out,
+                    &burst_fifo,
+                    fifo_watermark,
+                    one_subframe_samples,
+                    &mut last_pushed_sample,
+                ) > 0
+                {
+                    did_refill = true;
+                }
             }
             if prebuffer_just_became_ready {
                 last_observed_ring_underruns = current_ring_underruns!();
@@ -12205,11 +12349,12 @@ mod tests {
         let mut effective_addr = wifi_addr;
         let active_addr = Mutex::new(wifi_addr);
         let mut usb_link = false;
-        let configured_floor = 6.0;
+        let mut configured_floor = 6.0;
         let last_pkt_subframe_count = 2;
         let mut initial_wifi_floor = 12.0; // BT coex floor while on Wi-Fi
+        let mut current_target = 14.0;
 
-        // 1. Failed bind must NOT mutate server addresses, usb_link, or floor.
+        // 1. Failed bind must NOT mutate server addresses, usb_link, floor, or target.
         let mut attempted_target = None;
         let err_res: std::io::Result<usize> = execute_udp_rebind(
             Some(ipv6_ula),
@@ -12217,9 +12362,10 @@ mod tests {
             &mut effective_addr,
             &active_addr,
             &mut usb_link,
-            configured_floor,
+            &mut configured_floor,
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
+            &mut current_target,
             |target| {
                 attempted_target = Some(target);
                 Err(std::io::Error::new(
@@ -12234,7 +12380,9 @@ mod tests {
         assert_eq!(effective_addr, wifi_addr);
         assert_eq!(*active_addr.lock().unwrap(), wifi_addr);
         assert!(!usb_link);
+        assert_eq!(configured_floor, 6.0);
         assert_eq!(initial_wifi_floor, 12.0);
+        assert_eq!(current_target, 14.0);
 
         // 2. Ordinary rebind (no staged USB target) preserves usb_link=false and BT floor.
         let roam_res = execute_udp_rebind(
@@ -12243,9 +12391,10 @@ mod tests {
             &mut effective_addr,
             &active_addr,
             &mut usb_link,
-            configured_floor,
+            &mut configured_floor,
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
+            &mut current_target,
             |target| {
                 assert_eq!(target, wifi_addr);
                 Ok(7usize)
@@ -12256,18 +12405,20 @@ mod tests {
         assert_eq!(effective_addr, wifi_addr);
         assert!(!usb_link);
         assert_eq!(initial_wifi_floor, 12.0);
+        assert_eq!(current_target, 14.0);
 
         // 3. Successful USB handoff bind commits all endpoints, flips usb_link=true,
-        // and recomputes initial_wifi_floor without BT coexistence penalty.
+        // applies USB floor, and clamps current_target into [6.0, USB_ADAPTIVE_MAX_SUBFRAMES].
         let ok_res = execute_udp_rebind(
             Some(usb_tether),
             &mut config_addr,
             &mut effective_addr,
             &active_addr,
             &mut usb_link,
-            configured_floor,
+            &mut configured_floor,
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
+            &mut current_target,
             |target| {
                 assert_eq!(target, usb_tether);
                 Ok(99usize)
@@ -12278,11 +12429,13 @@ mod tests {
         assert_eq!(effective_addr, usb_tether);
         assert_eq!(*active_addr.lock().unwrap(), usb_tether);
         assert!(usb_link, "usb_link must become true after USB handoff bind");
+        assert_eq!(configured_floor, USB_ADAPTIVE_MIN_SUBFRAMES);
         assert_eq!(
             initial_wifi_floor,
-            wifi_floor_for_packet(bt_coex_floor_for_link(configured_floor, false), last_pkt_subframe_count),
-            "initial_wifi_floor must drop BT coex boost after USB handoff"
+            USB_ADAPTIVE_MIN_SUBFRAMES,
+            "initial_wifi_floor must drop to USB floor after USB handoff"
         );
+        assert_eq!(current_target, USB_ADAPTIVE_MAX_SUBFRAMES);
     }
 
     #[test]
@@ -12857,6 +13010,236 @@ mod tests {
         assert_eq!(drained, vec![2, 32, 42]);
         // Once drained, UDP poll resumes immediately (zero busy-spin).
         assert!(should_poll_udp_socket(false, has_pending_outbound_commands(&telemetry)));
+    }
+
+    #[test]
+    fn test_p2_client_bug01_diagnostic_tones_play_during_dtx_standby_without_advancing_playhead() {
+        use audioshare_protocol::sync_and_eq::{
+            ChannelCheckGenerator, ChannelRole, PingChimeGenerator,
+        };
+
+        let telemetry = ClientTelemetry::new();
+        telemetry.server_dtx_silent.store(true, Ordering::Relaxed);
+        telemetry
+            .channel_role
+            .store(ChannelRole::Stereo as u8, Ordering::Relaxed);
+
+        let mut ping_chime = PingChimeGenerator::new();
+        let mut channel_check = ChannelCheckGenerator::new();
+        let mut last_channel_check_seq = 0u32;
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = vec![0.0f32; 4096];
+        let burst_fifo = BurstDecouplerRing::new();
+        let one_subframe_samples = resampler.subframes_to_samples(1);
+        let fifo_watermark = resampler.subframes_to_samples(6);
+        let mut last_pushed_sample = [0.0f32; 2];
+
+        // 1. Trigger ping chime during Smart DTX silence.
+        telemetry.ping_chime_trigger.store(true, Ordering::Release);
+        let pushed_sf = refill_diagnostic_tones_during_standby(
+            &telemetry,
+            &mut ping_chime,
+            &mut channel_check,
+            &mut last_channel_check_seq,
+            &mut resampler,
+            &mut resampled_out,
+            &burst_fifo,
+            fifo_watermark,
+            one_subframe_samples,
+            &mut last_pushed_sample,
+        );
+        assert!(pushed_sf >= 1, "ping chime must synthesize subframes during DTX silence");
+        assert!(
+            !telemetry.ping_chime_trigger.load(Ordering::Acquire),
+            "ping_chime_trigger must be consumed during DTX silence so no stale chime fires later"
+        );
+        assert!(burst_fifo.available_samples() >= one_subframe_samples);
+
+        // Drain the entire chime across simulated audio callbacks and verify non-zero energy + VU reset.
+        let mut peak_abs = 0.0f32;
+        let mut saw_nonzero_vu = false;
+        let mut drain_buf = vec![0.0f32; one_subframe_samples];
+        let mut dither_rng = 1u32;
+        for _ in 0..200 {
+            if telemetry.client_vu_peak_pct.load(Ordering::Relaxed) > 0 {
+                saw_nonzero_vu = true;
+            }
+            while burst_fifo.available_samples() >= one_subframe_samples {
+                let _ = burst_fifo.pop_exact_or_dither(&mut drain_buf, &mut dither_rng);
+                for &s in &drain_buf {
+                    peak_abs = peak_abs.max(s.abs());
+                }
+            }
+            let _ = refill_diagnostic_tones_during_standby(
+                &telemetry,
+                &mut ping_chime,
+                &mut channel_check,
+                &mut last_channel_check_seq,
+                &mut resampler,
+                &mut resampled_out,
+                &burst_fifo,
+                fifo_watermark,
+                one_subframe_samples,
+                &mut last_pushed_sample,
+            );
+            if !ping_chime.is_active() && burst_fifo.available_samples() < one_subframe_samples {
+                break;
+            }
+        }
+        assert!(peak_abs > 0.05, "expected audible ping chime energy, got peak={peak_abs}");
+        assert!(saw_nonzero_vu, "VU meter must respond to diagnostic chime during DTX");
+        assert!(!ping_chime.is_active(), "ping chime must complete cleanly");
+        assert_eq!(
+            telemetry.client_vu_peak_pct.load(Ordering::Relaxed),
+            0,
+            "VU meter must reset to 0 after diagnostic tone finishes in silence"
+        );
+
+        // 2. Trigger channel check during DTX silence and verify trigger consumption + output.
+        telemetry
+            .channel_check_trigger
+            .fetch_add(1, Ordering::AcqRel);
+        let check_sf = refill_diagnostic_tones_during_standby(
+            &telemetry,
+            &mut ping_chime,
+            &mut channel_check,
+            &mut last_channel_check_seq,
+            &mut resampler,
+            &mut resampled_out,
+            &burst_fifo,
+            fifo_watermark,
+            one_subframe_samples,
+            &mut last_pushed_sample,
+        );
+        assert!(check_sf >= 1, "channel check must synthesize subframes during DTX silence");
+        assert_eq!(
+            last_channel_check_seq,
+            telemetry.channel_check_trigger.load(Ordering::Acquire),
+            "channel_check_trigger must be consumed during DTX silence"
+        );
+        assert!(channel_check.is_active());
+    }
+
+    #[test]
+    fn test_p2_client_bug02_output_reopen_resets_resampler_filter_state() {
+        // 1. Rate-change reopen (44.1 kHz -> 48 kHz)
+        let mut resampler = ClockDriftResampler::new();
+        resampler.set_output_sample_rate(44_100);
+        let hot = [0.9f32; SUBFRAME_STEREO_SAMPLES];
+        let mut out = vec![0.0f32; 4096];
+        for _ in 0..4 {
+            let _ = resampler.process(&hot, &mut out);
+        }
+
+        resampler.set_output_sample_rate(48_000);
+        reset_resampler_on_output_reopen(&mut resampler);
+
+        let zeros = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let written = resampler.process(&zeros, &mut out);
+        assert!(written > 0);
+        let max_leak = out[..written * 2]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_leak < 1e-6,
+            "stale pre-reopen audio leaked after rate-change reopen: {max_leak}"
+        );
+
+        // 2. Same-rate reopen (44.1 kHz -> 44.1 kHz, where set_output_sample_rate is a no-op)
+        let mut resampler_same = ClockDriftResampler::new();
+        resampler_same.set_output_sample_rate(44_100);
+        for _ in 0..4 {
+            let _ = resampler_same.process(&hot, &mut out);
+        }
+        resampler_same.set_output_sample_rate(44_100);
+        reset_resampler_on_output_reopen(&mut resampler_same);
+
+        let written_same = resampler_same.process(&zeros, &mut out);
+        assert!(written_same > 0);
+        let max_leak_same = out[..written_same * 2]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_leak_same < 1e-6,
+            "stale pre-reopen biquad/delay energy leaked after same-rate reopen: {max_leak_same}"
+        );
+    }
+
+    #[test]
+    fn test_p2_client_bug03_usb_handoff_applies_usb_floor_and_clamps_target() {
+        let wifi_addr: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+        let usb_addr: SocketAddr = "192.168.42.129:65530".parse().unwrap();
+
+        // Case A: High Wi-Fi floor (14.0 sf) and elevated target (18.0 sf) must drop to USB floor (6.0) and cap target at 12.0.
+        let mut config_addr = wifi_addr;
+        let mut effective_addr = wifi_addr;
+        let active_addr = Mutex::new(wifi_addr);
+        let mut usb_link = false;
+        let mut configured_floor = 14.0;
+        let mut initial_wifi_floor = 14.0;
+        let mut current_target = 18.0;
+        let _ = execute_udp_rebind(
+            Some(usb_addr),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut configured_floor,
+            1,
+            &mut initial_wifi_floor,
+            &mut current_target,
+            |_| Ok(1usize),
+        )
+        .unwrap();
+        assert!(usb_link);
+        assert_eq!(configured_floor, USB_ADAPTIVE_MIN_SUBFRAMES);
+        assert_eq!(initial_wifi_floor, USB_ADAPTIVE_MIN_SUBFRAMES);
+        assert_eq!(current_target, USB_ADAPTIVE_MAX_SUBFRAMES);
+
+        // Case B: Low target (4.0 sf) clamps up to USB_ADAPTIVE_MIN_SUBFRAMES (6.0 sf).
+        let mut config_addr_b = wifi_addr;
+        let mut effective_addr_b = wifi_addr;
+        let active_addr_b = Mutex::new(wifi_addr);
+        let mut usb_link_b = false;
+        let mut configured_floor_b = 10.0;
+        let mut initial_wifi_floor_b = 10.0;
+        let mut current_target_b = 4.0;
+        let _ = execute_udp_rebind(
+            Some(usb_addr),
+            &mut config_addr_b,
+            &mut effective_addr_b,
+            &active_addr_b,
+            &mut usb_link_b,
+            &mut configured_floor_b,
+            2,
+            &mut initial_wifi_floor_b,
+            &mut current_target_b,
+            |_| Ok(2usize),
+        )
+        .unwrap();
+        assert!(usb_link_b);
+        assert_eq!(configured_floor_b, USB_ADAPTIVE_MIN_SUBFRAMES);
+        assert_eq!(initial_wifi_floor_b, USB_ADAPTIVE_MIN_SUBFRAMES);
+        assert_eq!(current_target_b, USB_ADAPTIVE_MIN_SUBFRAMES);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn test_p2_client_bug04_u16_and_f64_non_finite_samples_map_to_silence() {
+        let mut rng = 1u32;
+        assert_eq!(quantize_f32_to_u16_tpdf(f32::NAN, &mut rng), 32768);
+        assert_eq!(quantize_f32_to_u16_tpdf(f32::INFINITY, &mut rng), 32768);
+        assert_eq!(quantize_f32_to_u16_tpdf(f32::NEG_INFINITY, &mut rng), 32768);
+
+        let mid = quantize_f32_to_u16_tpdf(0.0, &mut rng);
+        assert!((32767..=32769).contains(&mid), "0.0 should quantize near 32768, got {mid}");
+
+        assert_eq!(quantize_f32_to_f64_clamped(f32::NAN, &mut rng), 0.0);
+        assert_eq!(quantize_f32_to_f64_clamped(f32::INFINITY, &mut rng), 0.0);
+        assert_eq!(quantize_f32_to_f64_clamped(f32::NEG_INFINITY, &mut rng), 0.0);
+        assert_eq!(quantize_f32_to_f64_clamped(0.5, &mut rng), 0.5);
+        assert_eq!(quantize_f32_to_f64_clamped(2.0, &mut rng), 1.0);
+        assert_eq!(quantize_f32_to_f64_clamped(-2.0, &mut rng), -1.0);
     }
 }
 
