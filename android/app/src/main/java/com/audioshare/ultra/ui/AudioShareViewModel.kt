@@ -33,12 +33,63 @@ data class PartyPeerUiState(
     val fecPermille: Int = 0
 )
 
+enum class AudioOutputRoute(val displayLabel: String) {
+    SPEAKER("Speaker"),
+    WIRED("Wired DAC"),
+    BLUETOOTH("Bluetooth");
+
+    companion object {
+        fun fromRouteLabel(label: String): AudioOutputRoute = when (label.trim().lowercase()) {
+            "bluetooth", "bt" -> BLUETOOTH
+            "wired", "usb", "wired dac" -> WIRED
+            else -> SPEAKER
+        }
+    }
+}
+
+@Immutable
+data class RouteAudioProfile(
+    val bassDb: Float = 0f,
+    val midDb: Float = 0f,
+    val trebleDb: Float = 0f,
+    val preampDb: Float = 0f,
+    val crossfeed: Boolean = false,
+    val nightMode: Boolean = false
+) {
+    fun serialize(): String =
+        "$bassDb|$midDb|$trebleDb|$preampDb|${if (crossfeed) 1 else 0}|${if (nightMode) 1 else 0}"
+
+    companion object {
+        fun deserialize(raw: String?): RouteAudioProfile? {
+            if (raw.isNullOrBlank()) return null
+            val parts = raw.split('|')
+            if (parts.size < 6) return null
+            val bass = parts[0].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val mid = parts[1].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val treble = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val preamp = parts[3].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 24f) ?: return null
+            val crossfeed = parts[4] == "1" || parts[4].equals("true", ignoreCase = true)
+            val nightMode = parts[5] == "1" || parts[5].equals("true", ignoreCase = true)
+            return RouteAudioProfile(
+                bassDb = bass,
+                midDb = mid,
+                trebleDb = treble,
+                preampDb = preamp,
+                crossfeed = crossfeed,
+                nightMode = nightMode
+            )
+        }
+    }
+}
+
 @Immutable
 data class RouteDspProfile(
     val preampGainDb: Float,
     val bassDb: Float,
     val vocalDb: Float,
-    val trebleDb: Float
+    val trebleDb: Float,
+    val crossfeed: Boolean = false,
+    val nightMode: Boolean = false
 )
 
 enum class ActiveSheet {
@@ -208,8 +259,9 @@ data class AudioShareUiState(
     val exclusiveAudioFocus: Boolean = true,
     val stopOnDisconnect: Boolean = true,
     val mediaStyleNotification: Boolean = true,
-    val perRouteProfilesEnabled: Boolean = true,
+    val perRouteProfilesEnabled: Boolean = false,
     val activeOutputRoute: String = "Speaker",
+    val activeAudioOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
     val showLiveStageOverride: Boolean = false,
     val wireProtocolMismatch: Boolean = false,
     val savedWolHosts: List<WolHostEntry> = emptyList(),
@@ -397,7 +449,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             exclusiveAudioFocus = prefs.getBoolean("exclusive_audio_focus", true),
             stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true),
             mediaStyleNotification = prefs.getBoolean("media_style_notification", true),
-            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", true),
+            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", false),
             savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
         )
     }
@@ -434,50 +486,112 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun setPerRouteProfilesEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
         _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
-    }
-
-    fun setActiveOutputRoute(route: String) {
-        if (_uiState.value.activeOutputRoute != route) {
-            _uiState.update { it.copy(activeOutputRoute = route) }
+        if (enabled && loadRouteAudioProfile(_uiState.value.activeAudioOutputRoute) == null) {
+            saveCurrentDspToActiveRoute()
         }
     }
 
-    private fun routeKey(route: String): String = when (route) {
-        "Wired", "USB", "Bluetooth", "Speaker" -> route
-        else -> "Speaker"
+    fun setActiveOutputRoute(route: String) {
+        val mapped = AudioOutputRoute.fromRouteLabel(route)
+        val cur = _uiState.value
+        if (cur.activeOutputRoute != route || cur.activeAudioOutputRoute != mapped) {
+            _uiState.update { it.copy(activeOutputRoute = route, activeAudioOutputRoute = mapped) }
+        }
     }
 
-    fun loadRouteProfile(route: String): RouteDspProfile? {
-        val key = routeKey(route)
-        if (!prefs.getBoolean("route_prof_${key}_saved", false)) return null
-        return RouteDspProfile(
-            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
-            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f }
+    private fun routeProfilePrefKey(route: AudioOutputRoute): String = "route_profile_${route.name}"
+
+    private fun legacyRouteKeys(route: AudioOutputRoute): List<String> = when (route) {
+        AudioOutputRoute.BLUETOOTH -> listOf("Bluetooth")
+        AudioOutputRoute.WIRED -> listOf("Wired", "USB")
+        AudioOutputRoute.SPEAKER -> listOf("Speaker")
+    }
+
+    fun loadRouteAudioProfile(route: AudioOutputRoute): RouteAudioProfile? {
+        RouteAudioProfile.deserialize(prefs.getString(routeProfilePrefKey(route), null))?.let { return it }
+        for (legacyKey in legacyRouteKeys(route)) {
+            if (prefs.getBoolean("route_prof_${legacyKey}_saved", false)) {
+                return RouteAudioProfile(
+                    bassDb = prefs.getFloat("route_prof_${legacyKey}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                    midDb = prefs.getFloat("route_prof_${legacyKey}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                    trebleDb = prefs.getFloat("route_prof_${legacyKey}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                    preampDb = prefs.getFloat("route_prof_${legacyKey}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+                    crossfeed = false,
+                    nightMode = false
+                )
+            }
+        }
+        return null
+    }
+
+    fun saveRouteAudioProfile(route: AudioOutputRoute, profile: RouteAudioProfile) {
+        prefs.edit().putString(routeProfilePrefKey(route), profile.serialize()).apply()
+    }
+
+    fun saveCurrentDspToActiveRoute() {
+        val snap = _uiState.value
+        saveRouteAudioProfile(
+            snap.activeAudioOutputRoute,
+            RouteAudioProfile(
+                bassDb = snap.bassDb,
+                midDb = snap.vocalDb,
+                trebleDb = snap.trebleDb,
+                preampDb = snap.preampGainDb,
+                crossfeed = snap.crossfeed,
+                nightMode = snap.nightMode
+            )
         )
     }
 
-    fun saveRouteProfile(route: String, preamp: Float, bass: Float, vocal: Float, treble: Float) {
-        val key = routeKey(route)
-        prefs.edit()
-            .putBoolean("route_prof_${key}_saved", true)
-            .putFloat("route_prof_${key}_preamp", preamp)
-            .putFloat("route_prof_${key}_bass", bass)
-            .putFloat("route_prof_${key}_vocal", vocal)
-            .putFloat("route_prof_${key}_treble", treble)
-            .apply()
+    fun resetRouteAudioProfile(route: AudioOutputRoute) {
+        prefs.edit().apply {
+            remove(routeProfilePrefKey(route))
+            for (legacyKey in legacyRouteKeys(route)) {
+                remove("route_prof_${legacyKey}_saved")
+                remove("route_prof_${legacyKey}_preamp")
+                remove("route_prof_${legacyKey}_bass")
+                remove("route_prof_${legacyKey}_vocal")
+                remove("route_prof_${legacyKey}_treble")
+            }
+        }.apply()
+    }
+
+    fun loadRouteProfile(route: String): RouteDspProfile? {
+        val prof = loadRouteAudioProfile(AudioOutputRoute.fromRouteLabel(route)) ?: return null
+        return RouteDspProfile(
+            preampGainDb = prof.preampDb,
+            bassDb = prof.bassDb,
+            vocalDb = prof.midDb,
+            trebleDb = prof.trebleDb,
+            crossfeed = prof.crossfeed,
+            nightMode = prof.nightMode
+        )
+    }
+
+    fun saveRouteProfile(
+        route: String,
+        preamp: Float,
+        bass: Float,
+        vocal: Float,
+        treble: Float,
+        crossfeed: Boolean = _uiState.value.crossfeed,
+        nightMode: Boolean = _uiState.value.nightMode
+    ) {
+        saveRouteAudioProfile(
+            AudioOutputRoute.fromRouteLabel(route),
+            RouteAudioProfile(
+                bassDb = bass,
+                midDb = vocal,
+                trebleDb = treble,
+                preampDb = preamp,
+                crossfeed = crossfeed,
+                nightMode = nightMode
+            )
+        )
     }
 
     fun resetRouteProfile(route: String) {
-        val key = routeKey(route)
-        prefs.edit()
-            .remove("route_prof_${key}_saved")
-            .remove("route_prof_${key}_preamp")
-            .remove("route_prof_${key}_bass")
-            .remove("route_prof_${key}_vocal")
-            .remove("route_prof_${key}_treble")
-            .apply()
+        resetRouteAudioProfile(AudioOutputRoute.fromRouteLabel(route))
     }
 
     fun saveWolHost(name: String, mac: String, lastIp: String = ""): Boolean {

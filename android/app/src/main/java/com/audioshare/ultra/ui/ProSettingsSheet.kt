@@ -66,7 +66,11 @@ fun ProSettingsSheet(
     onToggleMediaStyleNotification: (Boolean) -> Unit,
     onExportTraceCsv: () -> Unit,
     onCopyDiagnostics: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    autoUsbHandoffEnabled: Boolean = false,
+    onToggleAutoUsbHandoff: (Boolean) -> Unit = {},
+    perRouteProfilesEnabled: Boolean = false,
+    onTogglePerRouteProfiles: (Boolean) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -424,6 +428,18 @@ fun ProSettingsSheet(
                     subtitle = "Lock-screen & Bluetooth media controls",
                     checked = mediaStyleNotification,
                     onCheckedChange = onToggleMediaStyleNotification
+                )
+                SafeguardToggleCard(
+                    title = "Auto USB-C Handoff",
+                    subtitle = "Automatically promote Wi-Fi stream to USB-C when plugged in",
+                    checked = autoUsbHandoffEnabled,
+                    onCheckedChange = onToggleAutoUsbHandoff
+                )
+                SafeguardToggleCard(
+                    title = "Per-Route Audio Profiles",
+                    subtitle = "Remember EQ, Pre-Amp, Crossfeed & Night Mode per output route",
+                    checked = perRouteProfilesEnabled,
+                    onCheckedChange = onTogglePerRouteProfiles
                 )
 
                 // Compact Transport Spec Strip bound to live connection / wire protocol state

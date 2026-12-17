@@ -273,8 +273,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         var protocolMismatchCount: Long = 0L
             private set
 
+        @Volatile
+        var activeStreamIsUsb: Boolean = false
+            private set
+
+        @Volatile
+        var latestLatencyMs: Int = 0
+            private set
+
+        /** Updates cached live latency (ms) from telemetry slot 20 (`estimatedLatencyTenthsMs`). */
+        fun updateLiveLatencyFromTelemetry(raw: LongArray): Int {
+            val tenths = if (raw.size > 20) raw[20] else 0L
+            val ms = if (tenths > 0L) ((tenths + 5L) / 10L).toInt().coerceAtLeast(1) else 0
+            latestLatencyMs = ms
+            return ms
+        }
+
         /** Telemetry slot 27 (`TELEMETRY_IDX_PROTOCOL_MISMATCH`) from native JNI. */
         fun updateProtocolMismatchFromTelemetry(raw: LongArray) {
+            updateLiveLatencyFromTelemetry(raw)
             val mismatch = raw.size > 27 && raw[27] != 0L
             if (mismatch) {
                 protocolMismatchCount += 1L
@@ -287,6 +304,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         fun resetProtocolMismatchState() {
             protocolMismatchCount = 0L
             hasLegacyV2Mismatch = false
+            latestLatencyMs = 0
         }
 
         // Process-wide single-thread executor and generation counters matching
@@ -747,6 +765,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // same route repeatedly; log only real transitions to keep the report useful.
     private var lastReportedBtDelayMs: Int = -1
     private var lastReportedBtRouteMode: String = ""
+    private var lastServiceOutputRouteName: String? = null
     private var currentHostAddr: String = ""
     @Volatile
     private var currentIsUsb: Boolean = false
@@ -906,6 +925,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val telemetry = runCatching { nativeGetTelemetry() }.getOrNull()
                 if (telemetry != null) {
                     updateProtocolMismatchFromTelemetry(telemetry)
+                    QuickConnectTileService.requestTileUpdate(this@AudioEngineService)
                 }
                 val silenceSec = telemetry?.getOrElse(6) { 0L } ?: 0L
                 if (silenceSec >= 300L) {
@@ -936,6 +956,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             val hostAddr = currentHostAddr
             if (hostAddr.isNotBlank()) {
                 runOnEngine {
+                    runCatching { nativeGetTelemetry() }.getOrNull()?.let { telemetry ->
+                        val prevLatency = latestLatencyMs
+                        val nextLatency = updateLiveLatencyFromTelemetry(telemetry)
+                        if (nextLatency != prevLatency) {
+                            QuickConnectTileService.requestTileUpdate(applicationContext)
+                        }
+                    }
                     val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }
                         .getOrDefault("")
                     if (raw.isNotEmpty()) {
@@ -1011,6 +1038,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             releaseClientPlaybackResources()
             isClientConnecting = false
             isStreaming = false
+            activeStreamIsUsb = false
             isLocallyMuted = false
             remoteMediaPlaying = true
             resetProtocolMismatchState()
@@ -1456,11 +1484,13 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         currentGainDb = gainDb
         currentHostAddr = hostAddr
         currentIsUsb = isUsb
+        activeStreamIsUsb = isUsb
         isLocallyMuted = false
         lostAudioFocus = false
         focusAttenuated = false
         resetProtocolMismatchState()
         isClientConnecting = true
+        QuickConnectTileService.requestTileUpdate(this, immediate = true)
 
         setupHardwareBluetoothMediaSession()
         if (!startForegroundNotification(hostAddr, isUsb)) {
@@ -1572,6 +1602,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isClientConnecting = false
         isStreaming = started
         if (!started) {
+            activeStreamIsUsb = false
             // Stop any previously-running ClientEngine (e.g. if the user tried
             // switching to an invalid host address while Party/Mic was active,
             // `android_start_stream` returned Err before stopping the old client).
@@ -2012,8 +2043,62 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         if (delayChanged || forceSync) {
             nativeReportBluetoothDelayMs(reportedDelayMs)
         }
+        checkAndApplyPerRouteAudioProfile(am)
         }.onFailure { err ->
             Log.w("AudioEngineService", "Bluetooth route query skipped: ${err.message}")
+        }
+    }
+
+    private fun detectCurrentOutputRouteName(am: AudioManager): String {
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+            ?: return "SPEAKER"
+        val hasBt = outputs.any { d ->
+            d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        }
+        if (hasBt) return "BLUETOOTH"
+        val hasWired = outputs.any { d ->
+            d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+                d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+        }
+        if (hasWired) return "WIRED"
+        return "SPEAKER"
+    }
+
+    private fun checkAndApplyPerRouteAudioProfile(am: AudioManager) {
+        val routeName = detectCurrentOutputRouteName(am)
+        val previousRoute = lastServiceOutputRouteName
+        lastServiceOutputRouteName = routeName
+        if (previousRoute == null || previousRoute == routeName) return
+        val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("per_route_profiles_enabled", false)) return
+        val raw = prefs.getString("route_profile_$routeName", null) ?: return
+        val parts = raw.split('|')
+        if (parts.size < 6) return
+        val bassDb = parts[0].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
+        val midDb = parts[1].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
+        val trebleDb = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
+        val preampDb = parts[3].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 24f) ?: return
+        val crossfeed = parts[4] == "1" || parts[4].equals("true", ignoreCase = true)
+        val nightMode = parts[5] == "1" || parts[5].equals("true", ignoreCase = true)
+        prefs.edit()
+            .putFloat("bass_db", bassDb)
+            .putFloat("vocal_db", midDb)
+            .putFloat("treble_db", trebleDb)
+            .putFloat("gain_db", preampDb)
+            .putBoolean("crossfeed", crossfeed)
+            .putBoolean("night_mode", nightMode)
+            .apply()
+        if (isStreaming) {
+            currentGainDb = preampDb
+            if (!isLocallyMuted && !focusAttenuated) {
+                runCatching { nativeSetGainDb(preampDb) }
+            }
+            applyDspFromPrefs(gamingLock = liveGamingLockFromTelemetry())
         }
     }
 
@@ -2780,16 +2865,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (error != null) putExtra(EXTRA_STREAM_ERROR, error)
         }
         sendBroadcast(intent)
-        // The tile only refreshes while it is listening, so nudge it whenever
-        // the stream state changes (including the async connect result).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            runCatching {
-                android.service.quicksettings.TileService.requestListeningState(
-                    this,
-                    android.content.ComponentName(this, QuickConnectTileService::class.java)
-                )
-            }
-        }
+        // The tile only refreshes while it is listening, so nudge it immediately
+        // whenever the stream state changes (including the async connect result).
+        QuickConnectTileService.requestTileUpdate(this, immediate = true)
     }
 
     private fun startForegroundNotification(
@@ -3186,6 +3264,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         audioDeviceCallback = null
         mainHandler.removeCallbacks(btRouteRecheckRunnable)
         mainHandler.removeCallbacks(btRoutePollRunnable)
+        lastServiceOutputRouteName = null
         stopMetadataPoll()
         audioManager = null
         stopNetworkMonitoring()
@@ -3248,6 +3327,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         isClientConnecting = false
         isStreaming = false
+        activeStreamIsUsb = false
         sleepDeadlineElapsedMs = 0L
         sleepHandler.removeCallbacks(sleepTickRunnable)
         stopSilenceWatchdog()

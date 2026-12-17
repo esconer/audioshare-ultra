@@ -82,6 +82,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.service.QuickConnectTileService
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.Dispatchers
@@ -252,7 +253,7 @@ private fun MainScreenContent(
         )
     }
 
-    fun syncAndSaveDsp(updatePreamp: Boolean = false) {
+    fun syncAndSaveDsp(updatePreamp: Boolean = false, persistRouteProfile: Boolean = true) {
         val snap = vm.uiState.value
         prefs.edit()
             .putFloat("gain_db", snap.preampGainDb)
@@ -265,6 +266,9 @@ private fun MainScreenContent(
             .putBoolean("dolby_fx", snap.dolbyEffects)
             .putInt("channel_role", snap.channelRole)
             .apply()
+        if (persistRouteProfile && snap.perRouteProfilesEnabled) {
+            vm.saveCurrentDspToActiveRoute()
+        }
         applyDspLive(updatePreamp = updatePreamp)
         if (updatePreamp && snap.isConnected && AudioEngineService.isLocallyMutedState) {
             sendServiceAction(
@@ -1001,6 +1005,9 @@ private fun MainScreenContent(
                     continue
                 }
                 AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
+                if (AudioEngineService.isStreaming) {
+                    QuickConnectTileService.requestTileUpdate(context)
+                }
                 vm.updateTelemetry(telemetryBuf)
                 val authErrs = telemetryBuf.getOrElse(5) { 0L }
                 val afterSnap = vm.uiState.value
@@ -1042,25 +1049,27 @@ private fun MainScreenContent(
         vm.setActiveOutputRoute(route)
     }
 
-    LaunchedEffect(state.activeOutputRoute, state.perRouteProfilesEnabled) {
-        val currentRoute = state.activeOutputRoute
-        val previousRoute = vm.uiState.value.lastObservedRoute
-        if (previousRoute != currentRoute) {
-            vm.update { it.copy(lastObservedRoute = currentRoute) }
+    LaunchedEffect(state.activeAudioOutputRoute, state.perRouteProfilesEnabled) {
+        val currentRoute = state.activeAudioOutputRoute
+        val previousRouteName = vm.uiState.value.lastObservedRoute
+        if (previousRouteName != currentRoute.name) {
+            vm.update { it.copy(lastObservedRoute = currentRoute.name) }
         }
-        if (previousRoute != null && previousRoute != currentRoute && state.perRouteProfilesEnabled) {
-            vm.loadRouteProfile(currentRoute)?.let { prof ->
+        if (previousRouteName != null && previousRouteName != currentRoute.name && state.perRouteProfilesEnabled) {
+            vm.loadRouteAudioProfile(currentRoute)?.let { prof ->
                 vm.update {
                     it.copy(
-                        preampGainDb = prof.preampGainDb,
+                        preampGainDb = prof.preampDb,
                         bassDb = prof.bassDb,
-                        vocalDb = prof.vocalDb,
-                        trebleDb = prof.trebleDb
+                        vocalDb = prof.midDb,
+                        trebleDb = prof.trebleDb,
+                        crossfeed = prof.crossfeed,
+                        nightMode = prof.nightMode
                     )
                 }
                 // Preserve local/safety mute (e.g. headphone unplug) while still
-                // persisting the route preamp and applying EQ bands to native.
-                syncAndSaveDsp(updatePreamp = false)
+                // persisting the route preamp and applying EQ/Crossfeed/Night Mode to native.
+                syncAndSaveDsp(updatePreamp = false, persistRouteProfile = false)
             }
         }
     }
@@ -1765,7 +1774,11 @@ private fun MainScreenContent(
             },
             onExportTraceCsv = { exportTraceCsvAction() },
             onCopyDiagnostics = { copyAndShareDiagnosticsAction() },
-            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } }
+            onDismiss = { vm.update { it.copy(activeSheet = ActiveSheet.NONE) } },
+            autoUsbHandoffEnabled = autoUsbHandoffEnabled,
+            onToggleAutoUsbHandoff = { vm.setAutoUsbHandoffEnabled(it) },
+            perRouteProfilesEnabled = state.perRouteProfilesEnabled,
+            onTogglePerRouteProfiles = { vm.setPerRouteProfilesEnabled(it) }
         )
 
         ActiveSheet.MANUAL_PIN -> ManualPinSheet(
@@ -1915,16 +1928,16 @@ private fun MainScreenContent(
     }
 
     if (showRouteProfileDialog) {
-        val route = state.activeOutputRoute
-        val savedProf = vm.loadRouteProfile(route)
-        val isBtRoute = route == "Bluetooth" || state.btEarbudsDetected
+        val outputRoute = state.activeAudioOutputRoute
+        val savedProf = vm.loadRouteAudioProfile(outputRoute)
+        val isBtRoute = outputRoute == AudioOutputRoute.BLUETOOTH || state.btEarbudsDetected
         AlertDialog(
             onDismissRequest = { showRouteProfileDialog = false },
             containerColor = tokens.surface1,
             titleContentColor = tokens.textPrimary,
             textContentColor = tokens.textSecondary,
             shape = RoundedCornerShape(24.dp),
-            title = { Text("Output Route · $route") },
+            title = { Text("Output Route · ${outputRoute.displayLabel}") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1932,14 +1945,20 @@ private fun MainScreenContent(
                 ) {
                     Text(
                         text = if (savedProf != null) {
-                            "Saved DSP: Pre %+.1f · Bass %+.1f · Mid %+.1f · Treble %+.1f dB".format(
-                                savedProf.preampGainDb,
+                            val fxTags = buildList {
+                                if (savedProf.crossfeed) add("Crossfeed")
+                                if (savedProf.nightMode) add("Night")
+                            }
+                            val fxSuffix = if (fxTags.isNotEmpty()) " · ${fxTags.joinToString(" + ")}" else ""
+                            "Saved DSP: Pre %+.1f · Bass %+.1f · Mid %+.1f · Treble %+.1f dB%s".format(
+                                savedProf.preampDb,
                                 savedProf.bassDb,
-                                savedProf.vocalDb,
-                                savedProf.trebleDb
+                                savedProf.midDb,
+                                savedProf.trebleDb,
+                                fxSuffix
                             )
                         } else {
-                            "No custom EQ/Pre-Amp profile saved for $route yet."
+                            "No custom DSP profile saved for ${outputRoute.displayLabel} yet."
                         },
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 12.sp,
@@ -2067,20 +2086,28 @@ private fun MainScreenContent(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val snap = vm.uiState.value
-                    vm.saveRouteProfile(route, snap.preampGainDb, snap.bassDb, snap.vocalDb, snap.trebleDb)
+                    vm.saveCurrentDspToActiveRoute()
                     showRouteProfileDialog = false
-                    scope.launch { snackbarHostState.showSnackbar("Saved EQ + Pre-Amp profile for $route") }
+                    scope.launch { snackbarHostState.showSnackbar("Saved DSP profile for ${outputRoute.displayLabel}") }
                 }) { Text("Save Current EQ") }
             },
             dismissButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = {
-                        vm.resetRouteProfile(route)
-                        vm.update { it.copy(preampGainDb = 0f, bassDb = 0f, vocalDb = 0f, trebleDb = 0f) }
-                        syncAndSaveDsp(updatePreamp = true)
+                        vm.resetRouteAudioProfile(outputRoute)
+                        vm.update {
+                            it.copy(
+                                preampGainDb = 0f,
+                                bassDb = 0f,
+                                vocalDb = 0f,
+                                trebleDb = 0f,
+                                crossfeed = false,
+                                nightMode = false
+                            )
+                        }
+                        syncAndSaveDsp(updatePreamp = true, persistRouteProfile = false)
                         showRouteProfileDialog = false
-                        scope.launch { snackbarHostState.showSnackbar("Reset $route profile to Flat Studio") }
+                        scope.launch { snackbarHostState.showSnackbar("Reset ${outputRoute.displayLabel} profile to Flat Studio") }
                     }) { Text("Reset Route") }
                     TextButton(onClick = { showRouteProfileDialog = false }) { Text("Close") }
                 }
