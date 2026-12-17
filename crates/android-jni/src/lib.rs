@@ -1224,7 +1224,16 @@ fn pack_party_peer_datagram(
     out: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
 ) -> Result<usize, audioshare_protocol::wire::WireError> {
     let mut peer_hdr = base_hdr;
-    peer_hdr.host_volume = gain_db_to_host_volume(peer_gain_db);
+    let peer_vol = gain_db_to_host_volume(peer_gain_db);
+    peer_hdr.host_volume = peer_vol;
+    // Prevent ChaCha20-Poly1305 (key, nonce) reuse across differing host_volume
+    // AADs when encrypted Party packets are re-packed per peer. A bijection of
+    // (peer_vol + 1) <= 100 us guarantees distinct nonces for every distinct
+    // attenuated host_volume vs the unity packet with <0.1 ms timing impact.
+    if session_key.is_some() && peer_vol != base_hdr.host_volume {
+        let nonce_offset = u32::from(peer_vol).wrapping_add(1);
+        peer_hdr.tx_timestamp_us = peer_hdr.tx_timestamp_us.wrapping_add(nonce_offset);
+    }
     pack_datagram_with_key(peer_hdr, primary, f1, f2, session_key, out).or_else(|_| {
         pack_datagram_with_key(peer_hdr, primary, &[], &[], session_key, out)
     })
