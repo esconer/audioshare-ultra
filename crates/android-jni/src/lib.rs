@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
@@ -54,6 +54,15 @@ static STARTUP_STREAM_PRESET: AtomicU8 = AtomicU8::new(0);
 static STARTUP_INITIAL_QUALITY_CMD: AtomicU8 = AtomicU8::new(0);
 /// Persisted initial host compressed bitrate command (`30..=34`, `0` = no change).
 static STARTUP_INITIAL_BITRATE_CMD: AtomicU8 = AtomicU8::new(0);
+/// Per-peer Party gain (dB) and delay trim (ms) keyed by peer IP so user trims
+/// survive brief reconnects and can be updated from JNI without blocking the RT TX thread.
+static PARTY_PEER_TRIMS: OnceLock<Mutex<HashMap<IpAddr, PartyPeerTrim>>> = OnceLock::new();
+static PARTY_PEER_TRIMS_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn party_peer_trims_store() -> &'static Mutex<HashMap<IpAddr, PartyPeerTrim>> {
+    PARTY_PEER_TRIMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[inline]
 fn with_client<R>(f: impl FnOnce(&ClientEngine) -> R) -> Option<R> {
@@ -121,6 +130,8 @@ pub struct PartyHostTelemetry {
     pub rt_thread_tid: AtomicI32,
     /// Measured p95 active TX quantum work duration in microseconds (`0` when idle/DTX).
     pub work_duration_p95_us: AtomicU64,
+    /// Snapshot of currently connected Party peers for UI trim controls.
+    pub active_peers_snapshot: Mutex<Vec<PartyPeerSnapshot>>,
 }
 
 /// Maximum incoming Party control/feedback UDP packets drained per socket per tick.
@@ -407,12 +418,81 @@ fn db_to_tenths(db: f32, min: f32, max: f32) -> i32 {
     (db.clamp(min, max) * 10.0).round() as i32
 }
 
+const PARTY_PEER_GAIN_MIN_DB: f32 = -24.0;
+const PARTY_PEER_GAIN_MAX_DB: f32 = 6.0;
+const PARTY_PEER_DELAY_TRIM_MIN_MS: i16 = -50;
+const PARTY_PEER_DELAY_TRIM_MAX_MS: i16 = 50;
+const PARTY_PEER_EFFECTIVE_DELAY_MAX_MS: u16 = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PartyPeerTrim {
+    gain_db: f32,
+    delay_trim_ms: i16,
+}
+
+impl Default for PartyPeerTrim {
+    fn default() -> Self {
+        Self { gain_db: 0.0, delay_trim_ms: 0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartyPeerSnapshot {
+    pub ip: IpAddr,
+    pub delay_ms: u16,
+    pub gain_db: f32,
+    pub delay_trim_ms: i16,
+    pub fec_permille: u16,
+}
+
+#[inline]
+fn sanitize_party_peer_gain_db(gain_db: f32) -> f32 {
+    if !gain_db.is_finite() {
+        0.0
+    } else {
+        gain_db.clamp(PARTY_PEER_GAIN_MIN_DB, PARTY_PEER_GAIN_MAX_DB)
+    }
+}
+
+#[inline]
+fn sanitize_party_peer_delay_trim_ms(delay_trim_ms: i32) -> i16 {
+    delay_trim_ms.clamp(
+        PARTY_PEER_DELAY_TRIM_MIN_MS as i32,
+        PARTY_PEER_DELAY_TRIM_MAX_MS as i32,
+    ) as i16
+}
+
+/// Compute a peer's effective sync delay using saturating arithmetic clamped to `0..=2000 ms`.
+#[inline]
+fn effective_peer_delay_ms(base_delay_ms: u16, delay_trim_ms: i16) -> u16 {
+    let trim =
+        delay_trim_ms.clamp(PARTY_PEER_DELAY_TRIM_MIN_MS, PARTY_PEER_DELAY_TRIM_MAX_MS) as i32;
+    (base_delay_ms as i32 + trim).clamp(0, PARTY_PEER_EFFECTIVE_DELAY_MAX_MS as i32) as u16
+}
+
+fn parse_party_peer_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 struct PartyPeerState {
     last_seen: Instant,
     delay_ms: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
     fec_permille: u16,
+    /// User-configured per-peer gain trim in dB (`-24.0..=6.0`, default `0.0`).
+    gain_db: f32,
+    /// User-configured per-peer delay trim in ms (`-50..=50`, default `0`).
+    delay_trim_ms: i16,
     /// Anti-replay sliding window for authenticated Party feedback (AEAD v2).
     /// Unencrypted LAN feedback has no sequence guarantee, so the gate is a
     /// no-op there; with a session key, out-of-order packets inside the window
@@ -508,6 +588,8 @@ fn initial_party_peers(
         last_seen: now,
         delay_ms: 0,
         fec_permille: 0,
+        gain_db: 0.0,
+        delay_trim_ms: 0,
         feedback_replay: FeedbackReplayWindow::default(),
     };
     let mut peers = HashMap::new();
@@ -570,10 +652,99 @@ fn retain_static_and_current(
     peers.retain(|addr, _| addr.ip() != src.ip() || *addr == src || static_targets.contains(addr));
 }
 
+fn existing_peer_trim(
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+    src: SocketAddr,
+) -> PartyPeerTrim {
+    if let Some(p) = peers.get(&src) {
+        return PartyPeerTrim {
+            gain_db: sanitize_party_peer_gain_db(p.gain_db),
+            delay_trim_ms: sanitize_party_peer_delay_trim_ms(p.delay_trim_ms as i32),
+        };
+    }
+    peers
+        .iter()
+        .find(|(addr, _)| addr.ip() == src.ip())
+        .map(|(_, p)| PartyPeerTrim {
+            gain_db: sanitize_party_peer_gain_db(p.gain_db),
+            delay_trim_ms: sanitize_party_peer_delay_trim_ms(p.delay_trim_ms as i32),
+        })
+        .unwrap_or_default()
+}
+
+fn apply_party_peer_trims(
+    peers: &mut HashMap<SocketAddr, PartyPeerState>,
+    trims: &HashMap<IpAddr, PartyPeerTrim>,
+) {
+    for (addr, state) in peers.iter_mut() {
+        if let Some(trim) = trims.get(&addr.ip()) {
+            state.gain_db = sanitize_party_peer_gain_db(trim.gain_db);
+            state.delay_trim_ms = sanitize_party_peer_delay_trim_ms(trim.delay_trim_ms as i32);
+        }
+    }
+}
+
+fn build_party_peers_snapshot(
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+) -> Vec<PartyPeerSnapshot> {
+    let mut by_ip: HashMap<IpAddr, PartyPeerState> = HashMap::new();
+    for (addr, state) in peers {
+        by_ip
+            .entry(addr.ip())
+            .and_modify(|existing| {
+                if state.delay_ms > existing.delay_ms
+                    || (state.delay_ms == existing.delay_ms && state.last_seen > existing.last_seen)
+                {
+                    existing.delay_ms = state.delay_ms;
+                    existing.fec_permille = state.fec_permille;
+                    existing.last_seen = state.last_seen;
+                }
+                existing.gain_db = sanitize_party_peer_gain_db(state.gain_db);
+                existing.delay_trim_ms =
+                    sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32);
+            })
+            .or_insert(*state);
+    }
+    let mut out: Vec<PartyPeerSnapshot> = by_ip
+        .into_iter()
+        .map(|(ip, state)| PartyPeerSnapshot {
+            ip,
+            delay_ms: state.delay_ms,
+            gain_db: sanitize_party_peer_gain_db(state.gain_db),
+            delay_trim_ms: sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32),
+            fec_permille: state.fec_permille,
+        })
+        .collect();
+    out.sort_by_key(|a| a.ip.to_string());
+    out
+}
+
+/// Format active Party peers as escaping-safe pipe-delimited rows:
+/// `ip|delay_ms|gain_db|delay_trim_ms|fec_permille` (one peer per line).
+fn format_party_peers_snapshot(peers: &[PartyPeerSnapshot]) -> String {
+    if peers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(peers.len() * 48);
+    for peer in peers {
+        use std::fmt::Write;
+        let _ = writeln!(
+            out,
+            "{}|{}|{:.1}|{}|{}",
+            peer.ip,
+            peer.delay_ms,
+            sanitize_party_peer_gain_db(peer.gain_db),
+            sanitize_party_peer_delay_trim_ms(peer.delay_trim_ms as i32),
+            peer.fec_permille,
+        );
+    }
+    out
+}
+
 fn upsert_party_peer(
     peers: &mut HashMap<SocketAddr, PartyPeerState>,
     src: SocketAddr,
-    state: PartyPeerState,
+    mut state: PartyPeerState,
     static_targets: &[SocketAddr],
 ) -> bool {
     if !peers.contains_key(&src)
@@ -582,6 +753,8 @@ fn upsert_party_peer(
     {
         return false;
     }
+    state.gain_db = sanitize_party_peer_gain_db(state.gain_db);
+    state.delay_trim_ms = sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32);
     retain_static_and_current(peers, src, static_targets);
     peers.insert(src, state);
     true
@@ -594,10 +767,18 @@ fn register_party_peer(
     now: Instant,
 ) {
     let feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    let trim = existing_peer_trim(peers, src);
     upsert_party_peer(
         peers,
         src,
-        PartyPeerState { last_seen: now, delay_ms: 0, fec_permille: 0, feedback_replay },
+        PartyPeerState {
+            last_seen: now,
+            delay_ms: 0,
+            fec_permille: 0,
+            gain_db: trim.gain_db,
+            delay_trim_ms: trim.delay_trim_ms,
+            feedback_replay,
+        },
         static_targets,
     );
 }
@@ -619,10 +800,18 @@ fn update_party_peer_feedback(
     if !feedback_replay.check_and_accept(authenticated, feedback_seq) {
         return false;
     }
+    let trim = existing_peer_trim(peers, src);
     upsert_party_peer(
         peers,
         src,
-        PartyPeerState { last_seen: now, delay_ms, fec_permille, feedback_replay },
+        PartyPeerState {
+            last_seen: now,
+            delay_ms,
+            fec_permille,
+            gain_db: trim.gain_db,
+            delay_trim_ms: trim.delay_trim_ms,
+            feedback_replay,
+        },
         static_targets,
     )
 }
@@ -934,7 +1123,11 @@ fn compute_max_peer_delay_ms(
     peers: &HashMap<SocketAddr, PartyPeerState>,
 ) -> u16 {
     if listener_ips >= 2 {
-        peers.values().map(|p| p.delay_ms).max().unwrap_or(0)
+        peers
+            .values()
+            .map(|p| effective_peer_delay_ms(p.delay_ms, p.delay_trim_ms))
+            .max()
+            .unwrap_or(0)
     } else {
         0
     }
@@ -1070,7 +1263,11 @@ impl PhoneMicTransmitter {
 
         let running = Arc::new(AtomicBool::new(true));
         let mic_input_ring = Arc::new(BurstDecouplerRing::new());
-        let initial_peers = initial_party_peers(&static_targets, Instant::now());
+        let mut initial_peers = initial_party_peers(&static_targets, Instant::now());
+        if let Ok(trims) = party_peer_trims_store().lock() {
+            apply_party_peer_trims(&mut initial_peers, &trims);
+        }
+        let initial_peer_snapshot = build_party_peers_snapshot(&initial_peers);
         let initial_profile = PARTY_DESIRED_CODEC_PROFILE.load(Ordering::Relaxed);
         let initial_bitrate = PARTY_DESIRED_BITRATE_KBPS.load(Ordering::Relaxed);
         let initial_mode = if use_hardware_mic {
@@ -1096,6 +1293,7 @@ impl PhoneMicTransmitter {
             bound_port,
             rt_thread_tid: AtomicI32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
+            active_peers_snapshot: Mutex::new(initial_peer_snapshot),
         });
         let mut session_key = derive_phone_mic_session_key(pin);
         // The PIN is applied at transmitter start on Android, so seed the
@@ -1249,6 +1447,8 @@ impl PhoneMicTransmitter {
                 // cannot reset the anti-replay watermark.
                 let (mut local_ips, mut local_ips_gen) = tx_ip_cache.current_snapshot();
                 let mut last_sweep = Instant::now();
+                let mut last_trim_gen = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+                let mut last_snapshot_publish = Instant::now();
                 let mut last_salt_rotation = Instant::now();
                 let mut silent_subframes: u32 = 0;
                 let mut last_tx: Option<Instant> = None;
@@ -1331,8 +1531,27 @@ impl PhoneMicTransmitter {
                                 peers_changed = true;
                             }
                         }
+                        let mut snapshot_dirty = peers_changed;
+                        let trim_gen = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+                        if peers_changed || trim_gen != last_trim_gen {
+                            if let Ok(trims) = party_peer_trims_store().try_lock() {
+                                apply_party_peer_trims(&mut peers, &trims);
+                                last_trim_gen = trim_gen;
+                                snapshot_dirty = true;
+                            }
+                        }
                         if peers_changed {
                             listener_ips = unique_peer_ip_count(&peers);
+                        }
+                        if snapshot_dirty
+                            || last_snapshot_publish.elapsed() >= Duration::from_millis(500)
+                        {
+                            if let Ok(mut snap_guard) =
+                                party_telem_clone.active_peers_snapshot.try_lock()
+                            {
+                                *snap_guard = build_party_peers_snapshot(&peers);
+                                last_snapshot_publish = Instant::now();
+                            }
                         }
                         // Non-blocking snapshot swap from the background
                         // interface-refresher thread: zero syscalls and zero
@@ -2098,6 +2317,49 @@ pub fn android_set_party_codec_config(profile: u8, bitrate_kbps: u16) {
     });
 }
 
+/// Set per-peer gain (`-24.0..=6.0 dB`) and delay trim (`-50..=50 ms`) for a
+/// Party listener IP. Stored in the thread-safe trim registry so settings survive
+/// brief reconnects and take effect immediately on active Party sessions.
+pub fn android_set_party_peer_trim(peer_ip: &str, gain_db: f32, delay_trim_ms: i32) -> bool {
+    let Some(ip) = parse_party_peer_ip(peer_ip) else {
+        return false;
+    };
+    let clean_gain = sanitize_party_peer_gain_db(gain_db);
+    let clean_delay = sanitize_party_peer_delay_trim_ms(delay_trim_ms);
+    {
+        let mut guard = party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(ip, PartyPeerTrim { gain_db: clean_gain, delay_trim_ms: clean_delay });
+    }
+    PARTY_PEER_TRIMS_GEN.fetch_add(1, Ordering::Release);
+    with_mic_tx(|tx| {
+        let mut snap = tx
+            .party_telemetry
+            .active_peers_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for peer in snap.iter_mut() {
+            if peer.ip == ip {
+                peer.gain_db = clean_gain;
+                peer.delay_trim_ms = clean_delay;
+            }
+        }
+    });
+    true
+}
+
+/// Return a pipe-delimited snapshot of active Party peers (`ip|delay_ms|gain_db|delay_trim_ms|fec_permille`).
+pub fn android_get_party_peers_snapshot() -> String {
+    with_mic_tx(|tx| {
+        let snap = tx
+            .party_telemetry
+            .active_peers_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        format_party_peers_snapshot(&snap)
+    })
+    .unwrap_or_default()
+}
+
 pub fn android_set_gain_db(gain_db: f32) {
     // Allow down to -96 dB so AudioEngineService mute reaches <= -60 dB silence.
     let tenths = db_to_tenths(gain_db, -96.0, 24.0);
@@ -2535,6 +2797,30 @@ pub mod android_native {
             codec_profile.clamp(0, 3) as u8,
             bitrate_kbps.clamp(64, 320) as u16,
         );
+    }
+
+    /// Per-peer Party gain (`-24..+6 dB`) and delay trim (`-50..+50 ms`).
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetPartyPeerTrim(
+        mut env: JNIEnv,
+        _class: JClass,
+        peer_ip: JString,
+        gain_db: jfloat,
+        delay_trim_ms: jint,
+    ) -> jboolean {
+        let Some(ip_str) = jstring_to_trimmed_opt(&mut env, &peer_ip) else {
+            return 0;
+        };
+        if android_set_party_peer_trim(&ip_str, gain_db, delay_trim_ms) { 1 } else { 0 }
+    }
+
+    /// Active Party peers snapshot (`ip|delay_ms|gain_db|delay_trim_ms|fec_permille`).
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetPartyPeersSnapshot(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jstring_or_null(&env, android_get_party_peers_snapshot())
     }
 
     #[no_mangle]
@@ -4044,4 +4330,145 @@ mod tests {
         let snap2 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
         assert!(Arc::ptr_eq(&snap1, &snap2), "second call within TTL must reuse cached Arc snapshot");
     }
+    #[test]
+    fn test_party_peer_trim_clamping_and_nan_sanitization() {
+        assert_eq!(sanitize_party_peer_gain_db(0.0), 0.0);
+        assert_eq!(sanitize_party_peer_gain_db(3.5), 3.5);
+        assert_eq!(sanitize_party_peer_gain_db(-24.0), -24.0);
+        assert_eq!(sanitize_party_peer_gain_db(6.0), 6.0);
+        assert_eq!(sanitize_party_peer_gain_db(-99.0), -24.0);
+        assert_eq!(sanitize_party_peer_gain_db(42.0), 6.0);
+        assert_eq!(sanitize_party_peer_gain_db(f32::NAN), 0.0);
+        assert_eq!(sanitize_party_peer_gain_db(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_party_peer_gain_db(f32::NEG_INFINITY), 0.0);
+
+        assert_eq!(sanitize_party_peer_delay_trim_ms(0), 0);
+        assert_eq!(sanitize_party_peer_delay_trim_ms(-50), -50);
+        assert_eq!(sanitize_party_peer_delay_trim_ms(50), 50);
+        assert_eq!(sanitize_party_peer_delay_trim_ms(-250), -50);
+        assert_eq!(sanitize_party_peer_delay_trim_ms(500), 50);
+    }
+
+    #[test]
+    fn test_effective_peer_delay_ms_saturating_bounds() {
+        // Negative trim must never underflow u16.
+        assert_eq!(effective_peer_delay_ms(0, -50), 0);
+        assert_eq!(effective_peer_delay_ms(12, -50), 0);
+        assert_eq!(effective_peer_delay_ms(50, -50), 0);
+        assert_eq!(effective_peer_delay_ms(120, -25), 95);
+        assert_eq!(effective_peer_delay_ms(120, 30), 150);
+        // Clamp extreme base + trim to 2000 ms ceiling.
+        assert_eq!(effective_peer_delay_ms(1980, 50), 2000);
+        assert_eq!(effective_peer_delay_ms(u16::MAX, 50), 2000);
+        // Out-of-range raw i16 trim is clamped to +-50 ms first.
+        assert_eq!(effective_peer_delay_ms(100, -500), 50);
+        assert_eq!(effective_peer_delay_ms(100, 500), 150);
+    }
+
+    #[test]
+    fn test_party_peer_feedback_preserves_user_trim_and_reconnect_port() {
+        let now = Instant::now();
+        let static_targets: Vec<SocketAddr> = Vec::new();
+        let mut peers = initial_party_peers(&static_targets, now);
+        let peer_p1: SocketAddr = "192.168.1.44:50001".parse().unwrap();
+        let peer_p2: SocketAddr = "192.168.1.44:50002".parse().unwrap();
+
+        register_party_peer(&mut peers, peer_p1, &static_targets, now);
+        {
+            let entry = peers.get_mut(&peer_p1).unwrap();
+            entry.gain_db = -6.5;
+            entry.delay_trim_ms = 22;
+        }
+
+        // Subsequent feedback on same port must preserve user-configured trims.
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            peer_p1,
+            140,
+            15,
+            1,
+            true,
+            &static_targets,
+            now + Duration::from_secs(1),
+        ));
+        let st = peers.get(&peer_p1).unwrap();
+        assert_eq!(st.delay_ms, 140);
+        assert_eq!(st.fec_permille, 15);
+        assert_eq!(st.gain_db, -6.5);
+        assert_eq!(st.delay_trim_ms, 22);
+
+        // Reconnect from the same IP on a new ephemeral port preserves trims too.
+        register_party_peer(&mut peers, peer_p2, &static_targets, now + Duration::from_secs(2));
+        assert!(!peers.contains_key(&peer_p1));
+        let st2 = peers.get(&peer_p2).unwrap();
+        assert_eq!(st2.gain_db, -6.5);
+        assert_eq!(st2.delay_trim_ms, 22);
+    }
+
+    #[test]
+    fn test_compute_max_peer_delay_ms_incorporates_delay_trim() {
+        let now = Instant::now();
+        let static_targets: Vec<SocketAddr> = Vec::new();
+        let mut peers = initial_party_peers(&static_targets, now);
+        let p1: SocketAddr = "192.168.1.10:65530".parse().unwrap();
+        let p2: SocketAddr = "192.168.1.11:65530".parse().unwrap();
+
+        assert!(update_party_peer_feedback(&mut peers, p1, 100, 0, 1, false, &static_targets, now));
+        assert!(update_party_peer_feedback(&mut peers, p2, 120, 0, 1, false, &static_targets, now));
+
+        let mut trims = HashMap::new();
+        trims.insert(p1.ip(), PartyPeerTrim { gain_db: -3.0, delay_trim_ms: 45 });
+        trims.insert(p2.ip(), PartyPeerTrim { gain_db: 2.0, delay_trim_ms: -30 });
+        apply_party_peer_trims(&mut peers, &trims);
+
+        // p1 effective = 145 ms, p2 effective = 90 ms -> group max = 145 ms.
+        assert_eq!(compute_max_peer_delay_ms(2, &peers), 145);
+        // Single listener still reports 0 ms group sync delay.
+        assert_eq!(compute_max_peer_delay_ms(1, &peers), 0);
+    }
+
+    #[test]
+    fn test_party_peers_snapshot_serialization_empty_and_multi_peer() {
+        assert_eq!(format_party_peers_snapshot(&[]), "");
+
+        let now = Instant::now();
+        let static_targets: Vec<SocketAddr> = Vec::new();
+        let mut peers = initial_party_peers(&static_targets, now);
+        let p1: SocketAddr = "192.168.1.20:65530".parse().unwrap();
+        let p2: SocketAddr = "192.168.1.10:65530".parse().unwrap();
+        assert!(update_party_peer_feedback(&mut peers, p1, 80, 12, 1, false, &static_targets, now));
+        assert!(update_party_peer_feedback(&mut peers, p2, 150, 45, 1, false, &static_targets, now));
+        peers.get_mut(&p1).unwrap().gain_db = -4.5;
+        peers.get_mut(&p1).unwrap().delay_trim_ms = -15;
+        peers.get_mut(&p2).unwrap().gain_db = 3.0;
+        peers.get_mut(&p2).unwrap().delay_trim_ms = 25;
+
+        let snap = build_party_peers_snapshot(&peers);
+        assert_eq!(snap.len(), 2);
+        let serialized = format_party_peers_snapshot(&snap);
+        assert_eq!(
+            serialized,
+            "192.168.1.10|150|3.0|25|45
+192.168.1.20|80|-4.5|-15|12
+"
+        );
+    }
+
+    #[test]
+    fn test_android_set_party_peer_trim_persists_in_store_and_validates_ip() {
+        assert!(!android_set_party_peer_trim("", 0.0, 0));
+        assert!(!android_set_party_peer_trim("not-an-ip", 0.0, 0));
+        assert!(android_set_party_peer_trim("192.168.88.77:65530", 12.0, -90));
+
+        let ip: IpAddr = "192.168.88.77".parse().unwrap();
+        let stored = party_peer_trims_store()
+            .lock()
+            .unwrap()
+            .get(&ip)
+            .copied()
+            .expect("trim should be stored");
+        assert_eq!(stored.gain_db, 6.0);
+        assert_eq!(stored.delay_trim_ms, -50);
+    }
 }
+

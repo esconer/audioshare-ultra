@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.QrCode
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -82,7 +83,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -163,6 +166,7 @@ private fun vuPctToDbLabel(pct: Int): String = VU_PCT_DB_LABELS[pct.coerceIn(0, 
 @Composable
 fun LiveStageScreen(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
     discoveredHosts: List<DiscoveredHostItem>,
     hostLabel: String,
     hostAddress: String,
@@ -221,6 +225,7 @@ fun LiveStageScreen(
     onSelectPartyCodec: (profile: Int) -> Unit,
     onSelectPartyBitrate: (kbps: Int) -> Unit,
     onToggleForwardPartyPc: (Boolean) -> Unit,
+    onUpdatePartyPeerTrim: (peerIp: String, gainDb: Float, delayTrimMs: Int) -> Unit,
     onToggleMuteLocalParty: (Boolean) -> Unit,
     onOpenSpatialSheet: () -> Unit,
     onOpenEqSheet: () -> Unit,
@@ -508,6 +513,7 @@ fun LiveStageScreen(
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     PartyBroadcastCard(
                                         telemetryFlow = telemetryFlow,
+                                        partyPeersFlow = partyPeersFlow,
                                         hostLabel = hostLabel,
                                         castPhoneInternalAudio = castPhoneInternalAudio,
                                         partySilenceWarning = partySilenceWarning,
@@ -523,6 +529,7 @@ fun LiveStageScreen(
                                         onSelectPartyCodec = onSelectPartyCodec,
                                         onSelectPartyBitrate = onSelectPartyBitrate,
                                         onToggleForwardPartyPc = onToggleForwardPartyPc,
+                                        onUpdatePartyPeerTrim = onUpdatePartyPeerTrim,
                                         onToggleMuteLocalParty = onToggleMuteLocalParty,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -546,6 +553,7 @@ fun LiveStageScreen(
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
                                     telemetryFlow = telemetryFlow,
+                                    partyPeersFlow = partyPeersFlow,
                                     hostLabel = hostLabel,
                                     castPhoneInternalAudio = castPhoneInternalAudio,
                                     partySilenceWarning = partySilenceWarning,
@@ -561,6 +569,7 @@ fun LiveStageScreen(
                                     onSelectPartyCodec = onSelectPartyCodec,
                                     onSelectPartyBitrate = onSelectPartyBitrate,
                                     onToggleForwardPartyPc = onToggleForwardPartyPc,
+                                    onUpdatePartyPeerTrim = onUpdatePartyPeerTrim,
                                     onToggleMuteLocalParty = onToggleMuteLocalParty
                                 )
                             }
@@ -2648,6 +2657,7 @@ private fun PartyLiveTelemetrySection(
 @Composable
 private fun PartyBroadcastCard(
     telemetryFlow: StateFlow<TelemetrySnapshot>,
+    partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
     hostLabel: String,
     castPhoneInternalAudio: Boolean,
     partySilenceWarning: Boolean,
@@ -2663,6 +2673,7 @@ private fun PartyBroadcastCard(
     onSelectPartyCodec: (profile: Int) -> Unit,
     onSelectPartyBitrate: (kbps: Int) -> Unit,
     onToggleForwardPartyPc: (Boolean) -> Unit,
+    onUpdatePartyPeerTrim: (peerIp: String, gainDb: Float, delayTrimMs: Int) -> Unit,
     onToggleMuteLocalParty: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2823,6 +2834,13 @@ private fun PartyBroadcastCard(
                 onPartySilenceWarning = onPartySilenceWarning
             )
         }
+
+        // Per-Peer Gain & +-50 ms Delay Trim Controls (visible when peers > 0)
+        PartyPeersTrimSection(
+            castPhoneInternalAudio = castPhoneInternalAudio,
+            partyPeersFlow = partyPeersFlow,
+            onUpdatePartyPeerTrim = onUpdatePartyPeerTrim
+        )
 
         // Party QR Invite Button (full width, 48dp height)
         Surface(
@@ -3032,6 +3050,258 @@ private fun PartyBroadcastCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PartyPeersTrimSection(
+    castPhoneInternalAudio: Boolean,
+    partyPeersFlow: StateFlow<List<PartyPeerUiState>>,
+    onUpdatePartyPeerTrim: (peerIp: String, gainDb: Float, delayTrimMs: Int) -> Unit
+) {
+    val partyPeers by partyPeersFlow.collectAsState()
+    val tokens = LocalStudioTokens.current
+
+    AnimatedVisibility(visible = castPhoneInternalAudio && partyPeers.isNotEmpty()) {
+        FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 8.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Peer Mix & Sync Trim",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary
+                )
+                Text(
+                    text = "${partyPeers.size} ${if (partyPeers.size == 1) "peer" else "peers"}",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.partyText
+                )
+            }
+            partyPeers.forEachIndexed { index, peer ->
+                if (index > 0) {
+                    HorizontalDivider(color = tokens.borderHair)
+                }
+                key(peer.ip) {
+                    PartyPeerTrimRow(
+                        peer = peer,
+                        onUpdateTrim = { gainDb, delayTrimMs ->
+                            onUpdatePartyPeerTrim(peer.ip, gainDb, delayTrimMs)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PartyPeerTrimRow(
+    peer: PartyPeerUiState,
+    onUpdateTrim: (gainDb: Float, delayTrimMs: Int) -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    var localGainDb by remember(peer.ip) { mutableFloatStateOf(peer.gainDb) }
+    var localDelayTrimMs by remember(peer.ip) { mutableIntStateOf(peer.delayTrimMs) }
+    var isDraggingGain by remember(peer.ip) { mutableStateOf(false) }
+    var isDraggingDelay by remember(peer.ip) { mutableStateOf(false) }
+
+    LaunchedEffect(peer.gainDb) {
+        if (!isDraggingGain) {
+            localGainDb = peer.gainDb
+        }
+    }
+    LaunchedEffect(peer.delayTrimMs) {
+        if (!isDraggingDelay) {
+            localDelayTrimMs = peer.delayTrimMs
+        }
+    }
+
+    val effectiveDelayMs = (peer.delayMs + localDelayTrimMs).coerceIn(0, 2000)
+    val gainLabel = if (localGainDb >= 0f) {
+        "+${"%.1f".format(localGainDb)} dB"
+    } else {
+        "${"%.1f".format(localGainDb)} dB"
+    }
+    val delayLabel = if (localDelayTrimMs >= 0) {
+        "+${localDelayTrimMs} ms"
+    } else {
+        "${localDelayTrimMs} ms"
+    }
+    val isModified = kotlin.math.abs(localGainDb) >= 0.05f || localDelayTrimMs != 0
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = peer.ip,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (localDelayTrimMs == 0) {
+                        "Sync ${peer.delayMs} ms"
+                    } else {
+                        "Sync ${peer.delayMs} ms → ${effectiveDelayMs} ms"
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (isModified) tokens.partySoft else tokens.unselectedPill,
+                border = BorderStroke(
+                    1.dp,
+                    if (isModified) tokens.party.copy(alpha = 0.45f) else tokens.borderHair
+                ),
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .alpha(if (isModified) 1f else 0.55f)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "Reset gain and delay trim for peer ${peer.ip}"
+                        stateDescription = if (isModified) "Modified" else "Default"
+                    }
+                    .clickable(enabled = isModified) {
+                        isDraggingGain = false
+                        isDraggingDelay = false
+                        localGainDb = 0f
+                        localDelayTrimMs = 0
+                        onUpdateTrim(0f, 0)
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = if (isModified) tokens.partyText else tokens.textMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Reset",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isModified) tokens.partyText else tokens.textMuted
+                    )
+                }
+            }
+        }
+
+        // Compact Gain Trim (-24 dB .. +6 dB)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Gain",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textSecondary
+            )
+            Text(
+                text = gainLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = tokens.partyText
+            )
+        }
+        StudioSlider(
+            value = localGainDb,
+            onValueChange = { raw ->
+                isDraggingGain = true
+                val snapped = (raw * 2f).roundToInt() / 2f
+                localGainDb = snapped.coerceIn(-24f, 6f)
+                onUpdateTrim(localGainDb, localDelayTrimMs)
+            },
+            onValueChangeFinished = {
+                isDraggingGain = false
+                onUpdateTrim(localGainDb, localDelayTrimMs)
+            },
+            valueRange = -24f..6f,
+            centerZero = true,
+            defaultValue = 0f,
+            accentColor = tokens.party,
+            glowColor = tokens.party.copy(alpha = 0.25f),
+            modifier = Modifier.semantics {
+                contentDescription = "Gain trim for peer ${peer.ip}"
+                stateDescription = gainLabel
+            }
+        )
+
+        // Compact Delay Trim (-50 ms .. +50 ms)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Delay Trim",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textSecondary
+            )
+            Text(
+                text = delayLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = tokens.accent
+            )
+        }
+        StudioSlider(
+            value = localDelayTrimMs.toFloat(),
+            onValueChange = { raw ->
+                isDraggingDelay = true
+                localDelayTrimMs = raw.roundToInt().coerceIn(-50, 50)
+                onUpdateTrim(localGainDb, localDelayTrimMs)
+            },
+            onValueChangeFinished = {
+                isDraggingDelay = false
+                onUpdateTrim(localGainDb, localDelayTrimMs)
+            },
+            valueRange = -50f..50f,
+            centerZero = true,
+            defaultValue = 0f,
+            accentColor = tokens.accent,
+            glowColor = tokens.accentGlow,
+            modifier = Modifier.semantics {
+                contentDescription = "Delay trim for peer ${peer.ip}"
+                stateDescription = delayLabel
+            }
+        )
     }
 }
 

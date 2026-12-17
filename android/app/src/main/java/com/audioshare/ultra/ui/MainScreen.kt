@@ -1002,6 +1002,22 @@ private fun MainScreenContent(
         }
     }
 
+    // Poll connected Party peers only while Party Cast is active (zero overhead in normal playback).
+    LaunchedEffect(state.castPhoneInternalAudio) {
+        if (!state.castPhoneInternalAudio) {
+            vm.clearPartyPeers()
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (vm.uiState.value.castPhoneInternalAudio) {
+                withContext(Dispatchers.IO) {
+                    vm.refreshPartyPeers()
+                }
+                delay(1000L)
+            }
+        }
+    }
+
     LaunchedEffect(state.btEarbudsDetected) {
         val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
         vm.setActiveOutputRoute(route)
@@ -1224,6 +1240,7 @@ private fun MainScreenContent(
                 } else {
                     LiveStageScreen(
                         telemetryFlow = vm.telemetry,
+                        partyPeersFlow = vm.partyPeers,
                         discoveredHosts = state.discoveredHosts,
                         hostLabel = resolvedHostName,
                         hostAddress = state.hostAddress,
@@ -1518,6 +1535,9 @@ private fun MainScreenContent(
                                     snackbarHostState.showSnackbar("Restart Party Mode to apply PC forwarding change")
                                 }
                             }
+                        },
+                        onUpdatePartyPeerTrim = { peerIp, gainDb, delayTrimMs ->
+                            vm.updatePartyPeerTrim(peerIp, gainDb, delayTrimMs)
                         },
                         onToggleMuteLocalParty = { mute ->
                             vm.update { it.copy(muteHostSpeakerInParty = mute) }

@@ -20,6 +20,15 @@ data class DiscoveredHostItem(
 )
 
 @Immutable
+data class PartyPeerUiState(
+    val ip: String,
+    val delayMs: Int,
+    val gainDb: Float = 0f,
+    val delayTrimMs: Int = 0,
+    val fecPermille: Int = 0
+)
+
+@Immutable
 data class RouteDspProfile(
     val preampGainDb: Float,
     val bassDb: Float,
@@ -231,6 +240,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
     val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
+
+    private val _partyPeers = MutableStateFlow<List<PartyPeerUiState>>(emptyList())
+    val partyPeers: StateFlow<List<PartyPeerUiState>> = _partyPeers.asStateFlow()
     private var tickCounter = 0
 
     private fun loadInitial(): AudioShareUiState {
@@ -400,6 +412,79 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             val enc = parts.getOrNull(3) == "1"
             DiscoveredHostItem(name, addr, isUsb, enc)
         }
+
+    /**
+     * Parses pipe-delimited rows from [AudioEngineService.getPartyPeersSnapshot]:
+     * `ip|delay_ms|gain_db|delay_trim_ms|fec_permille`.
+     */
+    fun parsePartyPeersSnapshot(snapshot: String): List<PartyPeerUiState> =
+        snapshot.lines().filter { it.isNotBlank() }.mapNotNull { line ->
+            val parts = line.split("|")
+            val ip = parts.getOrNull(0)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val delayMs = parts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceIn(0, 2000) ?: 0
+            val gainDb = parts.getOrNull(2)?.trim()?.toFloatOrNull()?.let {
+                if (it.isFinite()) {
+                    it.coerceIn(
+                        AudioEngineService.PARTY_PEER_GAIN_MIN_DB,
+                        AudioEngineService.PARTY_PEER_GAIN_MAX_DB
+                    )
+                } else {
+                    0f
+                }
+            } ?: 0f
+            val delayTrimMs = parts.getOrNull(3)?.trim()?.toIntOrNull()?.coerceIn(
+                AudioEngineService.PARTY_PEER_DELAY_TRIM_MIN_MS,
+                AudioEngineService.PARTY_PEER_DELAY_TRIM_MAX_MS
+            ) ?: 0
+            val fecPermille = parts.getOrNull(4)?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            PartyPeerUiState(
+                ip = ip,
+                delayMs = delayMs,
+                gainDb = gainDb,
+                delayTrimMs = delayTrimMs,
+                fecPermille = fecPermille
+            )
+        }
+
+    fun refreshPartyPeers() {
+        val parsed = parsePartyPeersSnapshot(AudioEngineService.getPartyPeersSnapshot())
+        if (_partyPeers.value != parsed) {
+            _partyPeers.value = parsed
+        }
+    }
+
+    fun clearPartyPeers() {
+        if (_partyPeers.value.isNotEmpty()) {
+            _partyPeers.value = emptyList()
+        }
+    }
+
+    fun updatePartyPeerTrim(peerIp: String, gainDb: Float, delayTrimMs: Int) {
+        val cleanIp = peerIp.trim()
+        if (cleanIp.isEmpty()) return
+        val safeGain = if (gainDb.isFinite()) {
+            gainDb.coerceIn(
+                AudioEngineService.PARTY_PEER_GAIN_MIN_DB,
+                AudioEngineService.PARTY_PEER_GAIN_MAX_DB
+            )
+        } else {
+            0f
+        }
+        val safeDelay = delayTrimMs.coerceIn(
+            AudioEngineService.PARTY_PEER_DELAY_TRIM_MIN_MS,
+            AudioEngineService.PARTY_PEER_DELAY_TRIM_MAX_MS
+        )
+        AudioEngineService.setPartyPeerTrim(cleanIp, safeGain, safeDelay)
+        _partyPeers.update { list ->
+            list.map { peer ->
+                if (peer.ip == cleanIp) {
+                    peer.copy(gainDb = safeGain, delayTrimMs = safeDelay)
+                } else {
+                    peer
+                }
+            }
+        }
+    }
 
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()

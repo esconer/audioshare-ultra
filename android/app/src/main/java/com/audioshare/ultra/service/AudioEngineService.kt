@@ -419,6 +419,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeSetPartyCodecConfig(codecProfile: Int, bitrateKbps: Int)
 
         @JvmStatic
+        external fun nativeSetPartyPeerTrim(peerIp: String, gainDb: Float, delayTrimMs: Int): Boolean
+
+        @JvmStatic
+        external fun nativeGetPartyPeersSnapshot(): String?
+
+        @JvmStatic
         external fun nativeTakePartyMediaCommand(): Int
 
         @JvmStatic
@@ -456,6 +462,47 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @JvmStatic
         external fun nativeExportSnapshotWav(): ByteArray?
+
+        // =========================================================================
+        // v1.2 Party Per-Peer Trim Hooks (Rust JNI wired with safe fallbacks)
+        // =========================================================================
+
+        const val PARTY_PEER_GAIN_MIN_DB = -24.0f
+        const val PARTY_PEER_GAIN_MAX_DB = 6.0f
+        const val PARTY_PEER_DELAY_TRIM_MIN_MS = -50
+        const val PARTY_PEER_DELAY_TRIM_MAX_MS = 50
+
+        /**
+         * Updates per-peer gain (`-24..+6 dB`) and sync delay trim (`-50..+50 ms`)
+         * for an active Party listener IP. Safe against missing native symbols.
+         */
+        fun setPartyPeerTrim(peerIp: String, gainDb: Float, delayTrimMs: Int): Boolean {
+            val cleanIp = peerIp.trim()
+            if (cleanIp.isEmpty()) return false
+            val safeGain = if (gainDb.isFinite()) {
+                gainDb.coerceIn(PARTY_PEER_GAIN_MIN_DB, PARTY_PEER_GAIN_MAX_DB)
+            } else {
+                0f
+            }
+            val safeDelay = delayTrimMs.coerceIn(PARTY_PEER_DELAY_TRIM_MIN_MS, PARTY_PEER_DELAY_TRIM_MAX_MS)
+            return try {
+                nativeSetPartyPeerTrim(cleanIp, safeGain, safeDelay)
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+        }
+
+        /**
+         * Returns a pipe-delimited snapshot of active Party peers
+         * (`ip|delay_ms|gain_db|delay_trim_ms|fec_permille`), or empty string when idle.
+         */
+        fun getPartyPeersSnapshot(): String {
+            return try {
+                nativeGetPartyPeersSnapshot().orEmpty()
+            } catch (_: UnsatisfiedLinkError) {
+                ""
+            }
+        }
 
         // =========================================================================
         // v1.1 Studio DSP & Snapshot Hooks (Rust JNI wired with safe fallbacks)
