@@ -108,6 +108,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -738,6 +744,14 @@ private fun LiveTopStatusBar(
                 .weight(1f, fill = false)
                 .heightIn(min = 48.dp)
                 .flagshipSurface(shape = CircleShape, elevation = 4.dp)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = if (isConnected) {
+                        "Host $hostLabel, latency ${"%.1f".format(estMs)} milliseconds. Open telemetry"
+                    } else {
+                        "Host $hostLabel, disconnected. Open telemetry"
+                    }
+                }
                 .clickable { onOpenTelemetry() },
             contentAlignment = Alignment.CenterStart
         ) {
@@ -784,6 +798,14 @@ private fun LiveTopStatusBar(
             ),
             modifier = Modifier
                 .heightIn(min = 48.dp)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = if (hasAnyActiveStream) {
+                        "Disconnect active audio stream"
+                    } else {
+                        "Back to connect screen"
+                    }
+                }
                 .clickable { onDisconnect() }
         ) {
             Row(
@@ -833,6 +855,10 @@ private fun ListenQuickToolsRow(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = 48.dp)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = "Save 30 second audio replay WAV snapshot"
+                }
                 .clickable { onExportSnapshotWav() }
         ) {
             Row(
@@ -869,6 +895,11 @@ private fun ListenQuickToolsRow(
             modifier = Modifier
                 .weight(0.85f)
                 .heightIn(min = 48.dp)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (latencyDebug) "On" else "Off"
+                    contentDescription = "Toggle live latency HUD"
+                }
                 .clickable { onToggleHud() }
         ) {
             Box(
@@ -898,6 +929,15 @@ private fun ListenQuickToolsRow(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = 48.dp)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (sleepRemainingMins > 0) {
+                        "$sleepRemainingMins minutes remaining"
+                    } else {
+                        "Off"
+                    }
+                    contentDescription = "Cycle sleep timer"
+                }
                 .clickable { onCycleSleepTimer() }
         ) {
             Row(
@@ -1011,6 +1051,11 @@ private fun SpaceRailTab(
             )
             .clip(tabShape)
             .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Tab
+                this.selected = selected
+                contentDescription = "$label mode"
+            }
             .clickable { onClick() }
             .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center
@@ -1260,6 +1305,10 @@ private fun HeroAudioHaloCard(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .heightIn(min = 36.dp)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "Audio output route: $routeLabel. Open route profile"
+                    }
                     .clickable { onOpenRouteProfile() }
             ) {
                 Box(
@@ -1289,6 +1338,10 @@ private fun HeroAudioHaloCard(
                     border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f)),
                     modifier = Modifier
                         .heightIn(min = 36.dp)
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            contentDescription = "Spatial channel ${channelRoleCode(channelRole)}, group delay ${slice.groupDelayMs} milliseconds. Open 2D Room Stage"
+                        }
                         .clickable { onOpenSpatial() }
                 ) {
                     Box(
@@ -1594,7 +1647,11 @@ private fun HeroAudioHaloCard(
                             contentColor = Color(0xFF1A1000)
                         ),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.heightIn(min = 44.dp)
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .semantics {
+                                contentDescription = "Unmute local audio output"
+                            }
                     ) {
                         Text("Unmute", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
@@ -1974,6 +2031,11 @@ private fun MasterVolumeTransportCard(
                 ),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        stateDescription = if (isLocallyMuted) "Muted" else "Unmuted"
+                        contentDescription = if (isLocallyMuted) "Unmute local audio" else "Mute local audio"
+                    }
                     .clickable { onToggleMute() }
             ) {
                 Row(
@@ -2059,12 +2121,16 @@ private fun TransportIconButton(
                 if (primary) tokens.accent else tokens.borderHair,
                 btnShape
             )
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                this.contentDescription = contentDescription
+            }
             .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = contentDescription,
+            contentDescription = null,
             tint = if (primary) tokens.onAccent else tokens.textPrimary,
             modifier = Modifier.size(20.dp)
         )
@@ -2277,7 +2343,14 @@ private fun WirelessMicCard(
             StudioToggleSwitch(
                 checked = sharePhoneMic,
                 enabled = enabled,
-                onCheckedChange = onTogglePhoneMic
+                onCheckedChange = onTogglePhoneMic,
+                modifier = Modifier.semantics {
+                    contentDescription = if (sharePhoneMic) {
+                        "Disable wireless PC microphone"
+                    } else {
+                        "Enable wireless PC microphone"
+                    }
+                }
             )
         }
 
@@ -2306,6 +2379,15 @@ private fun WirelessMicCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            stateDescription = if (isMicMuted) "Microphone muted" else "Microphone live"
+                            contentDescription = if (isMicMuted) {
+                                "Unmute wireless microphone"
+                            } else {
+                                "Mute wireless microphone"
+                            }
+                        }
                         .clickable(enabled = sharePhoneMic) { onToggleMicMute() }
                 ) {
                     Box(
@@ -2341,6 +2423,21 @@ private fun WirelessMicCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            stateDescription = when {
+                                !sharePhoneMic -> "Unavailable while wireless microphone is off"
+                                isPttTalking -> "Push to talk active"
+                                isHoldMuting -> "Temporarily muted"
+                                isMicMuted -> "Ready for push to talk"
+                                else -> "Ready for hold to mute"
+                            }
+                            contentDescription = if (isMicMuted) {
+                                "Hold for push to talk"
+                            } else {
+                                "Hold to mute microphone"
+                            }
+                        }
                         .pointerInput(sharePhoneMic) {
                             if (!sharePhoneMic) return@pointerInput
                             detectTapGestures(
@@ -2398,6 +2495,15 @@ private fun WirelessMicCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            stateDescription = if (isDjDucking) {
+                                "DJ ducking active, minus 12 decibels"
+                            } else {
+                                "Inactive"
+                            }
+                            contentDescription = "Hold for DJ announce talk-over, ducks PC audio by 12 decibels"
+                        }
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onPress = {
@@ -2651,7 +2757,14 @@ private fun PartyBroadcastCard(
                 checked = castPhoneInternalAudio,
                 onCheckedChange = onTogglePartyCast,
                 checkedTrackColor = tokens.party,
-                checkedThumbColor = Color.White
+                checkedThumbColor = Color.White,
+                modifier = Modifier.semantics {
+                    contentDescription = if (castPhoneInternalAudio) {
+                        "Stop phone media and party broadcast"
+                    } else {
+                        "Start phone media and party broadcast"
+                    }
+                }
             )
         }
 
@@ -2944,6 +3057,7 @@ private fun QuickActionDock(
             DockActionItem(
                 icon = Icons.Rounded.Adjust,
                 label = "Room 2D",
+                accessibilityLabel = "Open 2D Room spatial stage",
                 tint = tokens.textPrimary,
                 onClick = onOpenSpatial,
                 modifier = Modifier.weight(1f)
@@ -2951,6 +3065,7 @@ private fun QuickActionDock(
             DockActionItem(
                 icon = Icons.Rounded.Tune,
                 label = "Tune & EQ",
+                accessibilityLabel = "Open equalizer and sound tuning",
                 tint = tokens.textPrimary,
                 onClick = onOpenEq,
                 modifier = Modifier.weight(1f)
@@ -2958,6 +3073,7 @@ private fun QuickActionDock(
             DockActionItem(
                 icon = Icons.AutoMirrored.Rounded.ShowChart,
                 label = "Telemetry",
+                accessibilityLabel = "Open live stream telemetry",
                 tint = tokens.textPrimary,
                 onClick = onOpenTelemetry,
                 modifier = Modifier.weight(1f)
@@ -2965,6 +3081,7 @@ private fun QuickActionDock(
             DockActionItem(
                 icon = Icons.Rounded.Settings,
                 label = "Pro",
+                accessibilityLabel = "Open pro audio settings",
                 tint = tokens.textPrimary,
                 onClick = onOpenPro,
                 modifier = Modifier.weight(1f)
@@ -2977,6 +3094,7 @@ private fun QuickActionDock(
 private fun DockActionItem(
     icon: ImageVector,
     label: String,
+    accessibilityLabel: String = label,
     tint: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -2994,6 +3112,10 @@ private fun DockActionItem(
             .heightIn(min = 48.dp)
             .graphicsLayer(scaleX = scale, scaleY = scale)
             .clip(RoundedCornerShape(14.dp))
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = accessibilityLabel
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -3005,7 +3127,7 @@ private fun DockActionItem(
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = label,
+            contentDescription = null,
             tint = tint,
             modifier = Modifier.size(18.dp)
         )

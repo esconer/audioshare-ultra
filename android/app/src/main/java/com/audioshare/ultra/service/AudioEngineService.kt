@@ -50,6 +50,24 @@ sealed interface SnapshotExportResult {
     data class Error(val message: String) : SnapshotExportResult
 }
 
+/**
+ * Immutable snapshot of core AudioEngineService session and control state.
+ * Exposed via [AudioEngineService.sessionStateFlow] as the single source of truth
+ * while legacy individual companion properties and flows remain delegated.
+ */
+data class ServiceSessionState(
+    val isStreaming: Boolean = false,
+    val isClientConnecting: Boolean = false,
+    val isPartyCasting: Boolean = false,
+    val isPartyCastStarting: Boolean = false,
+    val isPhoneMicActive: Boolean = false,
+    val sleepRemainingMinutes: Int = 0,
+    val isLocallyMuted: Boolean = false,
+    val isMicMuted: Boolean = false,
+    val isRemotePlaying: Boolean = true,
+    val hasLegacyV2Mismatch: Boolean = false
+)
+
 class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     companion object {
@@ -57,13 +75,48 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             System.loadLibrary("audioshare_jni")
         }
 
-        @Volatile
-        var isStreaming: Boolean = false
-            private set
+        private val sessionStateLock = Any()
+        private val _sessionStateFlow = MutableStateFlow(ServiceSessionState())
+        val sessionStateFlow: StateFlow<ServiceSessionState> = _sessionStateFlow.asStateFlow()
 
-        @Volatile
-        var isClientConnecting: Boolean = false
-            private set
+        private val _isLocallyMutedFlow = MutableStateFlow(false)
+        val isLocallyMutedFlow: StateFlow<Boolean> = _isLocallyMutedFlow.asStateFlow()
+
+        private val _isMicMutedFlow = MutableStateFlow(false)
+        val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
+
+        private val _isRemotePlayingFlow = MutableStateFlow(true)
+        val isRemotePlayingFlow: StateFlow<Boolean> = _isRemotePlayingFlow.asStateFlow()
+
+        private val _hasLegacyV2MismatchFlow = MutableStateFlow(false)
+        val hasLegacyV2MismatchFlow: StateFlow<Boolean> = _hasLegacyV2MismatchFlow.asStateFlow()
+
+        private fun updateSessionState(transform: (ServiceSessionState) -> ServiceSessionState) {
+            synchronized(sessionStateLock) {
+                val updated = transform(_sessionStateFlow.value)
+                _sessionStateFlow.value = updated
+                _isLocallyMutedFlow.value = updated.isLocallyMuted
+                _isMicMutedFlow.value = updated.isMicMuted
+                _isRemotePlayingFlow.value = updated.isRemotePlaying
+                _hasLegacyV2MismatchFlow.value = updated.hasLegacyV2Mismatch
+            }
+        }
+
+        var isStreaming: Boolean
+            get() = _sessionStateFlow.value.isStreaming
+            private set(value) {
+                if (_sessionStateFlow.value.isStreaming != value) {
+                    updateSessionState { it.copy(isStreaming = value) }
+                }
+            }
+
+        var isClientConnecting: Boolean
+            get() = _sessionStateFlow.value.isClientConnecting
+            private set(value) {
+                if (_sessionStateFlow.value.isClientConnecting != value) {
+                    updateSessionState { it.copy(isClientConnecting = value) }
+                }
+            }
 
         // Party Mode (internal-audio cast) is owned by this service, not the
         // Compose UI: the MediaProjection consent token is one-shot and must
@@ -143,49 +196,73 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             return if (firstColon == lastColon) trimmed.substring(0, firstColon) else trimmed
         }
 
-        @Volatile
-        var isPartyCasting: Boolean = false
-            private set
+        var isPartyCasting: Boolean
+            get() = _sessionStateFlow.value.isPartyCasting
+            private set(value) {
+                if (_sessionStateFlow.value.isPartyCasting != value) {
+                    updateSessionState { it.copy(isPartyCasting = value) }
+                }
+            }
 
-        @Volatile
-        var isPartyCastStarting: Boolean = false
-            private set
+        var isPartyCastStarting: Boolean
+            get() = _sessionStateFlow.value.isPartyCastStarting
+            private set(value) {
+                if (_sessionStateFlow.value.isPartyCastStarting != value) {
+                    updateSessionState { it.copy(isPartyCastStarting = value) }
+                }
+            }
 
         @Volatile
         var activePartyPin: String = ""
             private set
 
-        @Volatile
-        var isPhoneMicActive: Boolean = false
-            private set
+        var isPhoneMicActive: Boolean
+            get() = _sessionStateFlow.value.isPhoneMicActive
+            private set(value) {
+                if (_sessionStateFlow.value.isPhoneMicActive != value) {
+                    updateSessionState { it.copy(isPhoneMicActive = value) }
+                }
+            }
 
-        @Volatile
-        var sleepRemainingMinutes: Int = 0
-            private set
+        var sleepRemainingMinutes: Int
+            get() = _sessionStateFlow.value.sleepRemainingMinutes
+            private set(value) {
+                if (_sessionStateFlow.value.sleepRemainingMinutes != value) {
+                    updateSessionState { it.copy(sleepRemainingMinutes = value) }
+                }
+            }
 
-        @Volatile
-        var isLocallyMutedState: Boolean = false
-            private set
-        private val _isLocallyMutedFlow = MutableStateFlow(false)
-        val isLocallyMutedFlow: StateFlow<Boolean> = _isLocallyMutedFlow.asStateFlow()
+        var isLocallyMutedState: Boolean
+            get() = _sessionStateFlow.value.isLocallyMuted
+            private set(value) {
+                if (_sessionStateFlow.value.isLocallyMuted != value) {
+                    updateSessionState { it.copy(isLocallyMuted = value) }
+                }
+            }
 
-        @Volatile
-        var isMicMutedState: Boolean = false
-            private set
-        private val _isMicMutedFlow = MutableStateFlow(false)
-        val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
+        var isMicMutedState: Boolean
+            get() = _sessionStateFlow.value.isMicMuted
+            private set(value) {
+                if (_sessionStateFlow.value.isMicMuted != value) {
+                    updateSessionState { it.copy(isMicMuted = value) }
+                }
+            }
 
-        @Volatile
-        var isRemotePlayingState: Boolean = true
-            private set
-        private val _isRemotePlayingFlow = MutableStateFlow(true)
-        val isRemotePlayingFlow: StateFlow<Boolean> = _isRemotePlayingFlow.asStateFlow()
+        var isRemotePlayingState: Boolean
+            get() = _sessionStateFlow.value.isRemotePlaying
+            private set(value) {
+                if (_sessionStateFlow.value.isRemotePlaying != value) {
+                    updateSessionState { it.copy(isRemotePlaying = value) }
+                }
+            }
 
-        @Volatile
-        var hasLegacyV2Mismatch: Boolean = false
-            private set
-        private val _hasLegacyV2MismatchFlow = MutableStateFlow(false)
-        val hasLegacyV2MismatchFlow: StateFlow<Boolean> = _hasLegacyV2MismatchFlow.asStateFlow()
+        var hasLegacyV2Mismatch: Boolean
+            get() = _sessionStateFlow.value.hasLegacyV2Mismatch
+            private set(value) {
+                if (_sessionStateFlow.value.hasLegacyV2Mismatch != value) {
+                    updateSessionState { it.copy(hasLegacyV2Mismatch = value) }
+                }
+            }
 
         @Volatile
         var protocolMismatchCount: Long = 0L
@@ -199,14 +276,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             if (hasLegacyV2Mismatch != mismatch) {
                 hasLegacyV2Mismatch = mismatch
-                _hasLegacyV2MismatchFlow.value = mismatch
             }
         }
 
         fun resetProtocolMismatchState() {
             protocolMismatchCount = 0L
             hasLegacyV2Mismatch = false
-            _hasLegacyV2MismatchFlow.value = false
         }
 
         // Process-wide single-thread executor and generation counters matching
@@ -592,7 +667,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         set(value) {
             field = value
             isLocallyMutedState = value
-            _isLocallyMutedFlow.value = value
         }
     // Last value handed to native A/V sync. Device callbacks can re-report the
     // same route repeatedly; log only real transitions to keep the report useful.
@@ -633,7 +707,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         set(value) {
             field = value
             isRemotePlayingState = value
-            _isRemotePlayingFlow.value = value
         }
     // Raw low-latency output is the default. `true` opts into the shared
     // mixer so OEM post-processing (Dolby Atmos, Dirac, system EQ) applies.
@@ -673,7 +746,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         set(value) {
             field = value
             isMicMutedState = value
-            _isMicMutedFlow.value = value
         }
     private var serviceDestroyed: Boolean = false
     private var serviceStopped: Boolean = false
@@ -2843,8 +2915,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         mediaSession = null
     }
 
-    private fun stopStreamAndService() {
-        if (serviceStopped) return
+    private fun stopStreamAndService(stopStartId: Int? = null) {
+        if (serviceStopped) {
+            if (stopStartId != null) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf(stopStartId) }
+            }
+            return
+        }
         serviceStopped = true
         // Invalidate any in-flight native-start postback before teardown.
         val cGen = connectGen.incrementAndGet()
@@ -2889,11 +2967,37 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         adpfHandler.removeCallbacks(adpfRefreshRunnable)
         closeAdpfHintSession()
         stopThermalMonitoring()
-        wifiLock?.let { if (it.isHeld) it.release() }
-        highPerfWifiLock?.let { if (it.isHeld) it.release() }
-        wakeLock?.let { if (it.isHeld) it.release() }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        if (stopStartId != null) {
+            runCatching { stopSelf(stopStartId) }
+        } else {
+            stopSelf()
+        }
+    }
+
+    /**
+     * Android 15+ (API 35+) foreground-service timeout hook.
+     * Gracefully tears down active capture, broadcast, mic, and listen loops,
+     * releases wake/Wi-Fi locks and FGS state, and stops the service for
+     * [startId] so the system never raises ForegroundServiceDidNotStopInTimeException.
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(
+            "AudioEngineService",
+            "Foreground service timeout (startId=$startId, fgsType=$fgsType) — stopping cleanly"
+        )
+        runCatching {
+            nativeLogEvent(
+                1,
+                "fgs",
+                "Foreground service timeout (startId=$startId, fgsType=$fgsType) — stopping cleanly"
+            )
+        }
+        stopStreamAndService(stopStartId = startId)
     }
 
     override fun onDestroy() {
