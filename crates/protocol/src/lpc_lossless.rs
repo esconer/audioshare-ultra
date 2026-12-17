@@ -4824,50 +4824,6 @@ pub fn decode_lossless_subframe(
     let mut mid_zz = [0u32; SUBFRAME_FRAMES];
     let mut side_zz = [0u32; SUBFRAME_FRAMES];
     let (m_order, s_order) = match encoded[0] {
-        TAG_LPC_ADAPTIVE => {
-            if encoded.len() < 17 {
-                return Err("Truncated adaptive LPC header");
-            }
-            let orders = encoded[1];
-            if (orders & 0xF0) != 0 {
-                return Err("Invalid adaptive LPC order flags");
-            }
-            let m_ord = orders & 0x03;
-            let s_ord = (orders >> 2) & 0x03;
-            if m_ord > 2 || s_ord > 2 {
-                return Err("Invalid adaptive LPC predictor order");
-            }
-
-            let mut cursor = 17usize;
-            let mut block_idx = 0usize;
-            for channel_zz in [&mut mid_zz, &mut side_zz] {
-                for block in channel_zz.as_chunks_mut::<8>().0 {
-                    let packed_w = encoded[2 + (block_idx >> 1)];
-                    let nib = if (block_idx & 1) == 0 {
-                        packed_w & 0x0F
-                    } else {
-                        packed_w >> 4
-                    };
-                    block_idx += 1;
-
-                    let bit_width = if nib == 15 { 16 } else { nib };
-                    if bit_width == 0 {
-                        block.fill(0);
-                    } else {
-                        let block_bytes = bit_width as usize;
-                        if cursor + block_bytes > encoded.len() {
-                            return Err("Truncated adaptive LPC block payload");
-                        }
-                        unpack_block8_u64(encoded, cursor, bit_width, block);
-                        cursor += block_bytes;
-                    }
-                }
-            }
-            if cursor != encoded.len() {
-                return Err("Trailing bytes after adaptive LPC subframe");
-            }
-            (m_ord, s_ord)
-        }
         TAG_LPC_PACKED => {
             let mut cursor = 1usize;
             for channel_zz in [&mut mid_zz, &mut side_zz] {

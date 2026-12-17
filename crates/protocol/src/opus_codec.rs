@@ -501,6 +501,7 @@ pub const BACKEND_NAME: &str = "Opus RLD (pure Rust)";
 pub struct OpusStreamEncoder {
     inner: OpusEncoder,
     current_kbps: u16,
+    clean_buf: [f32; OPUS_FRAME_10MS_STEREO_SAMPLES],
 }
 
 impl OpusStreamEncoder {
@@ -527,6 +528,7 @@ impl OpusStreamEncoder {
         Some(Self {
             inner,
             current_kbps: initial_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            clean_buf: [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES],
         })
     }
 
@@ -660,8 +662,10 @@ impl OpusStreamEncoder {
         // RestrictedLowDelay bypasses `opus-rs`'s internal delay-history NaN
         // scrubber; sanitize capture floats before CELT sees them so a single
         // driver glitch cannot poison MDCT overlap memory or panic PVQ sorting.
-        let mut clean = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        for (dst, &s) in clean.iter_mut().zip(pcm_f32.iter()) {
+        for (dst, &s) in self.clean_buf[..SUBFRAME_STEREO_SAMPLES]
+            .iter_mut()
+            .zip(pcm_f32.iter())
+        {
             *dst = if s.is_finite() { s.clamp(-16.0, 16.0) } else { 0.0 };
         }
         self.set_bitrate_kbps(kbps);
@@ -669,7 +673,11 @@ impl OpusStreamEncoder {
         out[0] = TAG_OPUS_RLD;
         let written = self
             .inner
-            .encode(&clean, SUBFRAME_FRAMES, &mut out[1..1 + max_pkt])
+            .encode(
+                &self.clean_buf[..SUBFRAME_STEREO_SAMPLES],
+                SUBFRAME_FRAMES,
+                &mut out[1..1 + max_pkt],
+            )
             .ok()?;
         if written == 0 || written > max_pkt {
             return None;
@@ -725,8 +733,10 @@ impl OpusStreamEncoder {
         if pcm_f32.len() < samples || max_pkt == 0 || out.len() < max_tagged {
             return None;
         }
-        let mut clean = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
-        for (dst, &s) in clean[..samples].iter_mut().zip(pcm_f32[..samples].iter()) {
+        for (dst, &s) in self.clean_buf[..samples]
+            .iter_mut()
+            .zip(pcm_f32[..samples].iter())
+        {
             *dst = if s.is_finite() {
                 s.clamp(-16.0, 16.0)
             } else {
@@ -739,7 +749,7 @@ impl OpusStreamEncoder {
         let written = self
             .inner
             .encode(
-                &clean[..samples],
+                &self.clean_buf[..samples],
                 frame_size.frames_per_channel(),
                 &mut out[1..1 + max_pkt],
             )
@@ -1013,12 +1023,18 @@ impl OpusStreamDecoder {
         out_f32: &mut [f32; SUBFRAME_STEREO_SAMPLES],
     ) -> bool {
         let prior_tail = self.last_tail;
-        let had_gap = self
+        // `decode_subframe_with_plc` already splices the hidden-gap boundary on
+        // `delta > 24` when resetting onto a fresh decoder; only splice here for
+        // small gaps (`2..=24`) where intermediate PLC frames were discarded.
+        let had_small_gap = self
             .last_seq
-            .map(|prev| (seq.wrapping_sub(prev) as i16) > 1)
+            .map(|prev| {
+                let delta = seq.wrapping_sub(prev) as i16;
+                delta > 1 && delta <= 24
+            })
             .unwrap_or(false);
         let ok = self.decode_subframe_with_plc(seq, encoded, out_f32, |_, _| {});
-        if ok && had_gap {
+        if ok && had_small_gap {
             if let Some((prev, last)) = prior_tail {
                 Self::smooth_hidden_gap_boundary(out_f32, prev, last);
                 self.record_tail(out_f32);
@@ -2529,4 +2545,83 @@ mod tests {
         assert!(unpack_opus_red_blob(s1, |seq, _| stride_seq = Some(seq)));
         assert_eq!(stride_seq, Some(408));
     }
+    #[test]
+    fn decode_subframe_at_seq_delta_gt_24_does_not_double_splice() {
+        let mut enc = OpusStreamEncoder::new(256).expect("create Opus encoder");
+        let mut pkt = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+        let mut pcm = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_FRAMES {
+            let v = -0.6 + ((i as f32) * 0.1).sin() * 0.1;
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+        let mut len = 0usize;
+        for _ in 0..4 {
+            len = enc.encode_subframe_f32(&pcm, 256, &mut pkt).expect("encode");
+        }
+        let encoded = &pkt[..len];
+
+        let mut dec_at_seq = OpusStreamDecoder::new().expect("dec1");
+        let mut dec_with_plc = OpusStreamDecoder::new().expect("dec2");
+        let mut prime = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(dec_at_seq.decode_subframe_at_seq(10, encoded, &mut prime));
+        assert!(dec_with_plc.decode_subframe_with_plc(10, encoded, &mut prime, |_, _| {}));
+
+        // Steep incoming slope near +1.0: the first smooth_hidden_gap_boundary clamps
+        // out[0] and out[2] to +1.0, leaving slope_jump > 0.08 if called a second time.
+        let steep_tail = Some(([0.90f32, 0.90f32], [1.0f32, 1.0f32]));
+        dec_at_seq.last_tail = steep_tail;
+        dec_with_plc.last_tail = steep_tail;
+
+        let mut out_at_seq = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut out_with_plc = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(dec_at_seq.decode_subframe_at_seq(40, encoded, &mut out_at_seq));
+        assert!(dec_with_plc.decode_subframe_with_plc(40, encoded, &mut out_with_plc, |_, _| {}));
+
+        assert_eq!(
+            out_at_seq, out_with_plc,
+            "decode_subframe_at_seq(delta > 24) must not apply smooth_hidden_gap_boundary twice"
+        );
+    }
+
+    #[test]
+    fn encode_frame_f32_reusable_buffer_sanitizes_and_handles_all_sizes() {
+        let mut enc = OpusStreamEncoder::new(256).expect("create Opus encoder");
+        let mut out = [0u8; MAX_OPUS_10MS_FRAME_BYTES];
+
+        // 10 ms frame with NaN / +/-Inf / out-of-range samples
+        let mut pcm10 = [0.25f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+        pcm10[0] = f32::NAN;
+        pcm10[1] = f32::INFINITY;
+        pcm10[2] = f32::NEG_INFINITY;
+        pcm10[3] = 42.0;
+        pcm10[4] = -42.0;
+        let len10 = enc
+            .encode_frame_f32(&pcm10, OpusFrameSize::Ms10, 256, &mut out)
+            .expect("encode 10ms");
+        assert!(len10 > 1 && len10 <= OpusFrameSize::Ms10.max_tagged_bytes());
+        assert_eq!(out[0], TAG_OPUS_RLD);
+
+        // Immediately follow with 5 ms and 2.5 ms frames reusing `self.clean_buf`
+        let pcm5 = [-0.15f32; OPUS_FRAME_5MS_STEREO_SAMPLES];
+        let len5 = enc
+            .encode_frame_f32(&pcm5, OpusFrameSize::Ms5, 256, &mut out)
+            .expect("encode 5ms");
+        assert!(len5 > 1 && len5 <= OpusFrameSize::Ms5.max_tagged_bytes());
+        assert_eq!(out[0], TAG_OPUS_RLD);
+
+        let pcm2_5 = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+        let len2_5 = enc
+            .encode_frame_f32(&pcm2_5, OpusFrameSize::Ms2_5, 256, &mut out)
+            .expect("encode 2.5ms");
+        assert!(len2_5 > 1 && len2_5 <= OpusFrameSize::Ms2_5.max_tagged_bytes());
+        assert_eq!(out[0], TAG_OPUS_RLD);
+
+        // Decoded output must be finite (sanitized NaN/Inf did not poison CELT state)
+        let mut dec = OpusStreamDecoder::new().expect("create decoder");
+        let mut decoded = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(dec.decode_subframe(&out[..len2_5], &mut decoded));
+        assert!(decoded.iter().all(|s| s.is_finite()));
+    }
+
 }

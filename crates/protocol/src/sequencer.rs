@@ -32,6 +32,51 @@ const PLC_CONSEC_COS_LUT: [f32; CROSSFADE_FRAMES] = [
     0.977_069_6, 0.989_765, 0.997_434_7, 1.0,
 ];
 
+/// Precomputed raised-cosine fade-in weights `0.5 * (1 - cos(i * PI / 32))` for RT boundary ramps.
+const CROSSFADE_32_COS_UP_LUT: [f32; CROSSFADE_FRAMES] = [
+    0.0, 0.0024076402, 0.009607375, 0.021529824,
+    0.038060248, 0.059039384, 0.0842652, 0.11349478,
+    0.14644662, 0.18280336, 0.2222149, 0.26430166,
+    0.3086583, 0.35485768, 0.40245488, 0.45099142,
+    0.5, 0.5490086, 0.59754515, 0.6451424,
+    0.69134176, 0.7356984, 0.7777852, 0.8171966,
+    0.8535534, 0.88650525, 0.9157348, 0.94096065,
+    0.9619398, 0.9784702, 0.9903927, 0.99759233,
+];
+/// Precomputed raised-cosine fade-out weights `0.5 * (1 + cos(i * PI / 32))` for RT boundary ramps.
+const CROSSFADE_32_COS_DOWN_LUT: [f32; CROSSFADE_FRAMES] = [
+    1.0, 0.99759233, 0.9903926, 0.9784702,
+    0.96193975, 0.94096065, 0.91573477, 0.88650525,
+    0.8535534, 0.8171966, 0.77778506, 0.73569834,
+    0.6913417, 0.6451423, 0.59754515, 0.54900855,
+    0.49999997, 0.4509914, 0.40245485, 0.35485762,
+    0.30865824, 0.2643016, 0.22221482, 0.18280336,
+    0.14644662, 0.113494754, 0.08426517, 0.059039325,
+    0.03806019, 0.021529824, 0.009607345, 0.0024076402,
+];
+const DECLICK_ONSET_FRAMES: usize = 8;
+/// Precomputed raised-cosine onset weights `0.5 * (1 + cos(i * PI / 8))` for WSOLA declick.
+const ONSET_8_COS_DOWN_LUT: [f32; DECLICK_ONSET_FRAMES] = [
+    1.0, 0.96193975, 0.8535534, 0.6913417,
+    0.49999997, 0.30865824, 0.14644662, 0.03806019,
+];
+const DC_SPLICE_FRAMES: usize = 48;
+/// Precomputed raised-cosine splice weights `0.5 * (1 + cos(i * PI / 48))` for 1.0 ms DC declick.
+const SPLICE_48_COS_DOWN_LUT: [f32; DC_SPLICE_FRAMES] = [
+    1.0, 0.9989295, 0.9957224, 0.9903926,
+    0.9829629, 0.9734651, 0.96193975, 0.9484364,
+    0.9330127, 0.91573477, 0.89667666, 0.8759199,
+    0.8535534, 0.8296729, 0.8043807, 0.77778506,
+    0.75, 0.7211443, 0.6913417, 0.6607197,
+    0.62940955, 0.59754515, 0.56526303, 0.53270155,
+    0.49999997, 0.46729842, 0.43473685, 0.40245485,
+    0.37059048, 0.33928022, 0.30865824, 0.27885568,
+    0.24999997, 0.22221482, 0.19561929, 0.17032704,
+    0.14644662, 0.12408006, 0.10332325, 0.08426517,
+    0.066987306, 0.05156362, 0.03806019, 0.026534915,
+    0.017037064, 0.009607345, 0.004277557, 0.0010705292,
+];
+
 /// Number of subframes of slack appended to `history_buf` so `append_to_history`
 /// only compacts `1,200` floats once every 16 subframes instead of every call.
 const HIST_SLACK_SLOTS: usize = 32;
@@ -5702,9 +5747,7 @@ impl ZeroJitterSequencer {
     #[inline]
     fn apply_boundary_ramps(&mut self, out: &mut [f32; SUBFRAME_STEREO_SAMPLES]) {
         if self.pending_fade_in {
-            for i in 0..CROSSFADE_FRAMES {
-                let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                let w = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+            for (i, &w) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
                 out[i * 2] *= w;
                 out[i * 2 + 1] *= w;
             }
@@ -5733,14 +5776,10 @@ impl ZeroJitterSequencer {
                 let (hl0, hr0) = self.sample_wsola_at(lag, frac, 0);
                 let err_l = pred0_l - hl0;
                 let err_r = pred0_r - hr0;
-                const ONSET_FRAMES: usize = 8;
-                for i in 0..CROSSFADE_FRAMES {
-                    let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                    let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+                for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().enumerate() {
                     let (mut hl, mut hr) = self.sample_wsola_at(lag, frac, i);
-                    if i < ONSET_FRAMES {
-                        let o_alpha = (i as f32) / (ONSET_FRAMES as f32);
-                        let ow = 0.5 * (1.0 + (o_alpha * std::f32::consts::PI).cos());
+                    if i < DECLICK_ONSET_FRAMES {
+                        let ow = ONSET_8_COS_DOWN_LUT[i];
                         hl = (hl + err_l * ow).clamp(-1.0, 1.0);
                         hr = (hr + err_r * ow).clamp(-1.0, 1.0);
                     }
@@ -5751,10 +5790,7 @@ impl ZeroJitterSequencer {
                 let [last_l, last_r] = self.last_played;
                 // 48 frames = 1.0 ms C1-continuous convex raised-cosine crossfade:
                 // hides DC steps without ever overshooting ±1.0 and slamming the limiter.
-                const SPLICE_FRAMES: usize = 48;
-                for i in 0..SPLICE_FRAMES {
-                    let alpha = (i as f32) / (SPLICE_FRAMES as f32);
-                    let w = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+                for (i, &w) in SPLICE_48_COS_DOWN_LUT.iter().enumerate() {
                     out[i * 2] = last_l * w + out[i * 2] * (1.0 - w);
                     out[i * 2 + 1] = last_r * w + out[i * 2 + 1] * (1.0 - w);
                 }
@@ -5813,9 +5849,7 @@ impl ZeroJitterSequencer {
         if self.consecutive_plc_count > 0 {
             // Smoothly splice both WSOLA -> real Opus and WSOLA -> CELT PLC
             // using the active WSOLA continuation tail before clearing PLC state.
-            for i in 0..CROSSFADE_FRAMES {
-                let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+            for (i, &w_in) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
                 out[i * 2] = out[i * 2] * w_in + self.plc_recovery_tail[i * 2] * (1.0 - w_in);
                 out[i * 2 + 1] =
                     out[i * 2 + 1] * w_in + self.plc_recovery_tail[i * 2 + 1] * (1.0 - w_in);
@@ -6409,9 +6443,7 @@ impl ZeroJitterSequencer {
 
                     // If recovering from a PLC event, crossfade the first 32 frames to prevent phase click!
                     if self.consecutive_plc_count > 0 {
-                        for i in 0..CROSSFADE_FRAMES {
-                            let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                            let w_in = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+                        for (i, &w_in) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
                             let w_plc = 1.0 - w_in;
                             out[i * 2] = out[i * 2] * w_in + self.plc_recovery_tail[i * 2] * w_plc;
                             out[i * 2 + 1] =
@@ -6692,16 +6724,11 @@ impl ZeroJitterSequencer {
         }
 
         // Quiet fade-outs / between-song silence (<-56 dBFS): ramp cleanly to digital silence.
-        for i in 0..SUBFRAME_FRAMES {
-            let w = if i < CROSSFADE_FRAMES {
-                let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
-                0.5 * (1.0 + (alpha * std::f32::consts::PI).cos())
-            } else {
-                0.0
-            };
+        for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().enumerate() {
             out[i * 2] = last_l * w;
             out[i * 2 + 1] = last_r * w;
         }
+        out[CROSSFADE_FRAMES * 2..].fill(0.0);
         self.plc_recovery_tail.fill(0.0);
         self.last_pitch_lag = None;
         self.last_pop_was_fec = false;
@@ -8626,4 +8653,46 @@ mod tests {
         );
         assert!((out[FEC_DECLICK_FRAMES * 2] - 0.25).abs() < 1e-6);
     }
+    #[test]
+    fn rt_boundary_cos_luts_match_runtime_cos_within_1_ulp() {
+        let ulp_diff = |a: f32, b: f32| -> u32 { a.to_bits().abs_diff(b.to_bits()) };
+
+        for (i, &w) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
+            let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
+            let expected = 0.5 * (1.0 - (alpha * std::f32::consts::PI).cos());
+            assert!(
+                ulp_diff(w, expected) <= 1,
+                "CROSSFADE_32_COS_UP_LUT[{i}]: got {w} vs {expected} (ulp={})",
+                ulp_diff(w, expected)
+            );
+        }
+        for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().enumerate() {
+            let alpha = (i as f32) / (CROSSFADE_FRAMES as f32);
+            let expected = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+            assert!(
+                ulp_diff(w, expected) <= 1,
+                "CROSSFADE_32_COS_DOWN_LUT[{i}]: got {w} vs {expected} (ulp={})",
+                ulp_diff(w, expected)
+            );
+        }
+        for (i, &w) in ONSET_8_COS_DOWN_LUT.iter().enumerate() {
+            let alpha = (i as f32) / (DECLICK_ONSET_FRAMES as f32);
+            let expected = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+            assert!(
+                ulp_diff(w, expected) <= 1,
+                "ONSET_8_COS_DOWN_LUT[{i}]: got {w} vs {expected} (ulp={})",
+                ulp_diff(w, expected)
+            );
+        }
+        for (i, &w) in SPLICE_48_COS_DOWN_LUT.iter().enumerate() {
+            let alpha = (i as f32) / (DC_SPLICE_FRAMES as f32);
+            let expected = 0.5 * (1.0 + (alpha * std::f32::consts::PI).cos());
+            assert!(
+                ulp_diff(w, expected) <= 1,
+                "SPLICE_48_COS_DOWN_LUT[{i}]: got {w} vs {expected} (ulp={})",
+                ulp_diff(w, expected)
+            );
+        }
+    }
+
 }
