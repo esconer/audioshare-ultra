@@ -1240,6 +1240,32 @@ fn pack_party_peer_datagram(
 }
 
 #[inline]
+fn select_party_opus_red_slices(
+    opus_red: &OpusRedHistory,
+    primary_len: usize,
+    encrypted: bool,
+) -> (&[u8], &[u8]) {
+    opus_red.fec_slices_for_mtu(primary_len, encrypted)
+}
+
+#[inline]
+fn pack_party_tx_datagram(
+    hdr: WireHeader,
+    primary: &[u8],
+    f1: &[u8],
+    f2: &[u8],
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
+    out: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+) -> Result<usize, audioshare_protocol::wire::WireError> {
+    pack_datagram_with_key(hdr, primary, f1, f2, session_key, out).or_else(|_| {
+        // An oversized lossless burst + FEC would otherwise drop the whole
+        // datagram. Retry without any FEC backups (ADPCM or Opus RED) so loud
+        // audio still reaches listeners.
+        pack_datagram_with_key(hdr, primary, &[], &[], session_key, out)
+    })
+}
+
+#[inline]
 fn send_single_datagram(
     packet: &[u8],
     target: SocketAddr,
@@ -2027,32 +2053,22 @@ impl PhoneMicTransmitter {
                         let (f1, f2): (&[u8], &[u8]) = if dtx {
                             (&[], &[])
                         } else if codec_mode == CodecMode::OpusRld {
-                            opus_red.fec_slices()
+                            select_party_opus_red_slices(
+                                &opus_red,
+                                primary.len(),
+                                session_key.is_some(),
+                            )
                         } else {
                             (&fec_pair_1[..n1_len], &fec_pair_2[..n2_len])
                         };
-                        let packed = pack_datagram_with_key(
+                        let packed = pack_party_tx_datagram(
                             hdr,
                             primary,
                             f1,
                             f2,
                             session_key.as_deref(),
                             &mut dgram,
-                        )
-                        .or_else(|_| {
-                            // An oversized lossless burst + FEC would otherwise
-                            // drop the whole datagram. Retry without any FEC
-                            // backups (ADPCM or Opus RED) so loud audio still
-                            // reaches listeners.
-                            pack_datagram_with_key(
-                                hdr,
-                                primary,
-                                &[],
-                                &[],
-                                session_key.as_deref(),
-                                &mut dgram,
-                            )
-                        });
+                        );
                         if let Ok(pkt_len) = packed {
                             send_datagram_to_peers(
                                 &dgram[..pkt_len],
@@ -4797,6 +4813,175 @@ mod tests {
             format_discovered_host_metadata(None, Some(&np_paused)),
             "|0|BadTitle|Artist"
         );
+    }
+
+    #[test]
+    fn test_party_opus_red_mtu_preserves_both_when_fitting() {
+        use audioshare_protocol::crypto::SessionKey;
+        use audioshare_protocol::wire::{ParsedPacket, HEADER_LEN, MAC_TAG_LEN};
+
+        let mut opus_red = OpusRedHistory::new();
+        let p_minus_2 = [0x22u8; 180];
+        let p_minus_1 = [0x11u8; 180];
+        opus_red.push_packet(10, &[&p_minus_2]);
+        opus_red.push_packet(11, &[&p_minus_1]);
+        let (raw_f1, raw_f2) = opus_red.fec_slices();
+        assert!(!raw_f1.is_empty() && !raw_f2.is_empty());
+        let raw_f1_vec = raw_f1.to_vec();
+        let raw_f2_vec = raw_f2.to_vec();
+
+        let key = SessionKey::from_pin("1234");
+        for session_key in [None, Some(&key)] {
+            let encrypted = session_key.is_some();
+            let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
+            let primary_len =
+                MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - mac_extra - raw_f1_vec.len() - raw_f2_vec.len();
+            let primary = vec![0xAAu8; primary_len];
+            let hdr = build_party_header(
+                CodecMode::OpusRld,
+                1,
+                encrypted,
+                12,
+                Instant::now(),
+                0,
+            );
+
+            let (f1, f2) = select_party_opus_red_slices(&opus_red, primary.len(), encrypted);
+            assert_eq!(f1, raw_f1_vec.as_slice());
+            assert_eq!(f2, raw_f2_vec.as_slice());
+
+            let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let pkt_len =
+                pack_party_tx_datagram(hdr, &primary, f1, f2, session_key, &mut dgram)
+                    .expect("primary + P-1 + P-2 should pack at exact MTU");
+            assert_eq!(pkt_len, MAX_SAFE_UDP_PAYLOAD);
+
+            let parsed = ParsedPacket::parse_and_decrypt(&mut dgram[..pkt_len], session_key)
+                .expect("packed datagram must parse");
+            assert_eq!(parsed.primary_payload, primary.as_slice());
+            assert_eq!(parsed.fec_n1_payload, raw_f1_vec.as_slice());
+            assert_eq!(parsed.fec_n2_payload, raw_f2_vec.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_party_opus_red_mtu_preserves_p1_and_drops_p2_on_overflow() {
+        use audioshare_protocol::crypto::SessionKey;
+        use audioshare_protocol::wire::{ParsedPacket, HEADER_LEN, MAC_TAG_LEN};
+
+        let mut opus_red = OpusRedHistory::new();
+        let p_minus_2 = [0x22u8; 180];
+        let p_minus_1 = [0x11u8; 180];
+        opus_red.push_packet(20, &[&p_minus_2]);
+        opus_red.push_packet(21, &[&p_minus_1]);
+        let (raw_f1, raw_f2) = opus_red.fec_slices();
+        let raw_f1_vec = raw_f1.to_vec();
+        let raw_f2_vec = raw_f2.to_vec();
+
+        let key = SessionKey::from_pin("5678");
+        for session_key in [None, Some(&key)] {
+            let encrypted = session_key.is_some();
+            let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
+            // Fits primary + [P-1] exactly, overflows MTU if [P-2] is also attached.
+            let primary_len = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - mac_extra - raw_f1_vec.len();
+            assert!(
+                HEADER_LEN + mac_extra + primary_len + raw_f1_vec.len() + raw_f2_vec.len()
+                    > MAX_SAFE_UDP_PAYLOAD
+            );
+            let primary = vec![0xBBu8; primary_len];
+            let hdr = build_party_header(
+                CodecMode::OpusRld,
+                1,
+                encrypted,
+                22,
+                Instant::now(),
+                0,
+            );
+
+            let (f1, f2) = select_party_opus_red_slices(&opus_red, primary.len(), encrypted);
+            assert_eq!(
+                f1,
+                raw_f1_vec.as_slice(),
+                "P-1 must be preserved when primary + P-1 fits MTU (encrypted={encrypted})"
+            );
+            assert!(
+                f2.is_empty(),
+                "P-2 must be dropped when primary + P-1 + P-2 exceeds MTU (encrypted={encrypted})"
+            );
+
+            let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let pkt_len =
+                pack_party_tx_datagram(hdr, &primary, f1, f2, session_key, &mut dgram)
+                    .expect("primary + P-1 should pack cleanly");
+            assert_eq!(pkt_len, MAX_SAFE_UDP_PAYLOAD);
+
+            let parsed = ParsedPacket::parse_and_decrypt(&mut dgram[..pkt_len], session_key)
+                .expect("packed datagram must parse");
+            assert_eq!(parsed.primary_payload, primary.as_slice());
+            assert_eq!(parsed.fec_n1_payload, raw_f1_vec.as_slice());
+            assert!(parsed.fec_n2_payload.is_empty());
+        }
+
+        // MAC-tag boundary: primary + P-1 + P-2 fits unencrypted, but encrypted
+        // (+ MAC_TAG_LEN) drops P-2 while still preserving P-1.
+        let boundary_primary_len =
+            MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - raw_f1_vec.len() - raw_f2_vec.len();
+        let (unenc_f1, unenc_f2) =
+            select_party_opus_red_slices(&opus_red, boundary_primary_len, false);
+        assert_eq!(unenc_f1, raw_f1_vec.as_slice());
+        assert_eq!(unenc_f2, raw_f2_vec.as_slice());
+
+        let (enc_f1, enc_f2) =
+            select_party_opus_red_slices(&opus_red, boundary_primary_len, true);
+        assert_eq!(enc_f1, raw_f1_vec.as_slice());
+        assert!(enc_f2.is_empty());
+    }
+
+    #[test]
+    fn test_party_opus_red_mtu_drops_both_when_even_p1_overflows() {
+        use audioshare_protocol::crypto::SessionKey;
+        use audioshare_protocol::wire::{ParsedPacket, HEADER_LEN, MAC_TAG_LEN};
+
+        let mut opus_red = OpusRedHistory::new();
+        let p_minus_2 = [0x22u8; 180];
+        let p_minus_1 = [0x11u8; 180];
+        opus_red.push_packet(30, &[&p_minus_2]);
+        opus_red.push_packet(31, &[&p_minus_1]);
+        let (raw_f1, _) = opus_red.fec_slices();
+        let raw_f1_len = raw_f1.len();
+
+        let key = SessionKey::from_pin("9012");
+        for session_key in [None, Some(&key)] {
+            let encrypted = session_key.is_some();
+            let mac_extra = if encrypted { MAC_TAG_LEN } else { 0 };
+            // Exceeds MTU by 1 byte if [P-1] were attached, so both RED blobs drop.
+            let primary_len = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - mac_extra - raw_f1_len + 1;
+            let primary = vec![0xCCu8; primary_len];
+            let hdr = build_party_header(
+                CodecMode::OpusRld,
+                1,
+                encrypted,
+                32,
+                Instant::now(),
+                0,
+            );
+
+            let (f1, f2) = select_party_opus_red_slices(&opus_red, primary.len(), encrypted);
+            assert!(f1.is_empty());
+            assert!(f2.is_empty());
+
+            let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let pkt_len =
+                pack_party_tx_datagram(hdr, &primary, f1, f2, session_key, &mut dgram)
+                    .expect("primary alone must still pack cleanly");
+            assert_eq!(pkt_len, HEADER_LEN + mac_extra + primary_len);
+
+            let parsed = ParsedPacket::parse_and_decrypt(&mut dgram[..pkt_len], session_key)
+                .expect("primary-only datagram must parse");
+            assert_eq!(parsed.primary_payload, primary.as_slice());
+            assert!(parsed.fec_n1_payload.is_empty());
+            assert!(parsed.fec_n2_payload.is_empty());
+        }
     }
 }
 
