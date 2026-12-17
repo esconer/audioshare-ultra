@@ -131,15 +131,25 @@ pub fn parse_mpris_tab_line(line: &str) -> Option<NowPlayingMetadata> {
     if trimmed_line.is_empty() {
         return None;
     }
-    let mut parts = trimmed_line.split('\t');
+    let mut parts = trimmed_line.splitn(3, '\t');
     let status = parts.next()?.trim();
     if status.is_empty() || status.eq_ignore_ascii_case("stopped") {
         return None;
     }
     let is_playing = status.eq_ignore_ascii_case("playing");
-    let raw_title = parts.next().unwrap_or("");
-    let raw_artist = parts.next().unwrap_or("");
-    let meta = NowPlayingMetadata::sanitized(raw_title, raw_artist, is_playing);
+    let raw_title: String = parts
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let raw_artist: String = parts
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let meta = NowPlayingMetadata::sanitized(&raw_title, &raw_artist, is_playing);
     (!meta.is_empty()).then_some(meta)
 }
 
@@ -186,10 +196,10 @@ pub fn read_linux_mpris_metadata(timeout: Duration) -> Option<NowPlayingMetadata
     }
 }
 
-/// Non-blocking Windows SMTC metadata reader helper.
+/// Windows SMTC metadata reader placeholder.
 ///
-/// Returns `None` gracefully when no active WinRT SMTC media session is
-/// available without spawning slow shell subprocesses or adding WinRT crates.
+/// Currently returns `None` unconditionally until native WinRT SMTC bindings
+/// are added (avoiding slow shell subprocesses on Windows).
 #[cfg(target_os = "windows")]
 pub fn read_windows_smtc_metadata() -> Option<NowPlayingMetadata> {
     None
@@ -316,5 +326,26 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.to_beacon_fields(), None);
         assert_eq!(NowPlayingMetadata::from_beacon_fields("PC|65530|0"), None);
+    }
+
+    #[test]
+    fn test_bh_he_h3_parse_mpris_tab_line_uses_splitn_and_sanitizes_controls() {
+        // Extra tabs in the trailing artist slice must not be dropped, and \t/\r/\n are stripped.
+        assert_eq!(
+            parse_mpris_tab_line("Playing\tMy Track\tArtist A\tFeat B\r\n"),
+            Some(NowPlayingMetadata {
+                title: "My Track".to_string(),
+                artist: "Artist AFeat B".to_string(),
+                is_playing: true,
+            })
+        );
+        assert_eq!(
+            parse_mpris_tab_line("Paused\tLine\rBreak\nTitle\tArtist\tTab\nEnd"),
+            Some(NowPlayingMetadata {
+                title: "LineBreakTitle".to_string(),
+                artist: "ArtistTabEnd".to_string(),
+                is_playing: false,
+            })
+        );
     }
 }

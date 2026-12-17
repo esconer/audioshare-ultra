@@ -28,6 +28,18 @@ const MAX_DISCOVERED_HOSTS: usize = 64;
 /// Refresh cached broadcast targets at most once every 5 s instead of walking
 /// the OS interface table on every 250 ms beacon tick.
 const BEACON_IFACE_REFRESH: Duration = Duration::from_secs(5);
+/// Hard UTF-8 byte ceiling for UDP discovery beacons so every v1.2 beacon fits
+/// cleanly inside v1.1.1's 256-byte `DiscoveryScanner` receive buffer (preventing
+/// Windows `WSAEMSGSIZE` drops and POSIX mid-codepoint UTF-8 truncation).
+const MAX_BEACON_PAYLOAD_BYTES: usize = 255;
+/// Fallback host label used when a caller supplies an empty or control/delimiter-only label.
+const DEFAULT_BEACON_HOST_LABEL: &str = "AudioShare-Host";
+/// Maximum UTF-8 bytes permitted for `host_label` so `base + |mac=...` always
+/// fits within `MAX_BEACON_PAYLOAD_BYTES` (45 B fixed overhead + 210 B = 255 B).
+const MAX_BEACON_HOST_LABEL_BYTES: usize = 210;
+/// Low-frequency cadence for refreshing OS "Now Playing" metadata on the
+/// background `DiscoveryBeacon` thread (never on the real-time audio thread).
+const BEACON_NOW_PLAYING_REFRESH: Duration = Duration::from_secs(2);
 /// Ports advertised by a discovery beacon. Port 0 is not connectable, so a
 /// malformed or truncated beacon must not add a host at `IP:0`.
 fn beacon_port(raw: &str) -> u16 {
@@ -92,8 +104,11 @@ fn parse_windows_getmac_csv(output: &str) -> Option<String> {
         let raw_mac = fields.next()?.trim().trim_matches('"');
         let transport = fields.next().unwrap_or("").trim().trim_matches('"');
         let transport_lower = transport.to_ascii_lowercase();
-        if transport_lower.contains("media disconnected")
-            || transport_lower == "n/a"
+        // Windows `getmac /fo csv /nh` localizes "Media disconnected" across OS
+        // languages ("Medien getrennt", "Média déconnecté", etc.), whereas active
+        // TCP/IP-bound adapters always carry the locale-independent NT device
+        // prefix `\Device\Tcpip_...`.
+        if !transport_lower.starts_with("\\device\\tcpip_")
             || raw_mac.eq_ignore_ascii_case("n/a")
         {
             continue;
@@ -187,13 +202,48 @@ pub fn detect_primary_mac_address() -> Option<String> {
     }
 }
 
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a clean Unicode
+/// scalar value boundary, trimming any trailing whitespace left by the cut.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s[..end].trim_end()
+}
+
+/// Sanitize a discovery beacon `host_label` by stripping the `|` field
+/// delimiter and control characters (`\r`, `\n`, `\0`, etc.), trimming
+/// whitespace, bounding its UTF-8 byte length, and falling back to
+/// [`DEFAULT_BEACON_HOST_LABEL`] if empty.
+fn sanitize_beacon_host_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '|')
+        .collect();
+    let bounded = truncate_utf8_bytes(cleaned.trim(), MAX_BEACON_HOST_LABEL_BYTES);
+    if bounded.is_empty() {
+        DEFAULT_BEACON_HOST_LABEL.to_string()
+    } else {
+        bounded.to_string()
+    }
+}
+
 /// Build a discovery beacon payload. The trailing `enc` field is backward
 /// compatible: legacy clients still read the first two fields and ignore it.
 fn beacon_payload(host_label: &str, stream_port: u16, encrypted: bool) -> String {
+    let safe_label = sanitize_beacon_host_label(host_label);
     format!(
         "{}{}|{}|{}",
         BEACON_PREFIX,
-        host_label,
+        safe_label,
         stream_port,
         u8::from(encrypted)
     )
@@ -221,8 +271,10 @@ fn beacon_payload_with_mac(
 /// (`|mac=...`) and optional text-only "Now Playing" metadata
 /// (`|np_state=...|np_title=...|np_artist=...`).
 ///
-/// 100% backward-compatible with v1.1.x clients, which only parse the first
-/// three `|`-delimited fields (`hostname|port|enc`) and ignore trailing keys.
+/// Enforces a hard `<= 255` UTF-8 byte cap (truncating `np_artist`, then
+/// `np_title`, cleanly on UTF-8 char boundaries, or omitting `np_*` when base +
+/// MAC leaves insufficient room) so every v1.2 beacon fits inside v1.1.x's
+/// 256-byte UDP receive buffer without `WSAEMSGSIZE` or mid-codepoint splits.
 pub fn beacon_payload_with_metadata(
     host_label: &str,
     stream_port: u16,
@@ -231,10 +283,83 @@ pub fn beacon_payload_with_metadata(
     now_playing: Option<&NowPlayingMetadata>,
 ) -> String {
     let mut payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
-    if let Some(np_fields) = now_playing.and_then(NowPlayingMetadata::to_beacon_fields) {
-        payload.push('|');
-        payload.push_str(&np_fields);
+    let Some(meta) = now_playing else {
+        return payload;
+    };
+    let sanitized = NowPlayingMetadata::sanitized(&meta.title, &meta.artist, meta.is_playing);
+    if sanitized.is_empty() {
+        return payload;
     }
+
+    const TITLE_KEY: &str = "|np_title=";
+    const ARTIST_KEY: &str = "|np_artist=";
+    let state_field = format!("|np_state={}", u8::from(sanitized.is_playing));
+
+    let Some(mut remaining) = MAX_BEACON_PAYLOAD_BYTES.checked_sub(payload.len()) else {
+        return payload;
+    };
+    if remaining <= state_field.len() {
+        return payload;
+    }
+    remaining -= state_field.len();
+
+    let (fit_title, fit_artist) = match (!sanitized.title.is_empty(), !sanitized.artist.is_empty()) {
+        (true, true) => {
+            let full_title_len = TITLE_KEY.len() + sanitized.title.len();
+            if full_title_len <= remaining {
+                let artist_budget = remaining - full_title_len;
+                let artist_slice = if artist_budget > ARTIST_KEY.len() {
+                    truncate_utf8_bytes(&sanitized.artist, artist_budget - ARTIST_KEY.len())
+                } else {
+                    ""
+                };
+                (sanitized.title.as_str(), artist_slice)
+            } else if remaining > TITLE_KEY.len() {
+                (
+                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
+                    "",
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (true, false) => {
+            if remaining > TITLE_KEY.len() {
+                (
+                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
+                    "",
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (false, true) => {
+            if remaining > ARTIST_KEY.len() {
+                (
+                    "",
+                    truncate_utf8_bytes(&sanitized.artist, remaining - ARTIST_KEY.len()),
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (false, false) => ("", ""),
+    };
+
+    if fit_title.is_empty() && fit_artist.is_empty() {
+        return payload;
+    }
+
+    payload.push_str(&state_field);
+    if !fit_title.is_empty() {
+        payload.push_str(TITLE_KEY);
+        payload.push_str(fit_title);
+    }
+    if !fit_artist.is_empty() {
+        payload.push_str(ARTIST_KEY);
+        payload.push_str(fit_artist);
+    }
+    debug_assert!(payload.len() <= MAX_BEACON_PAYLOAD_BYTES);
     payload
 }
 
@@ -455,7 +580,7 @@ impl DiscoveryBeacon {
     ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let run_clone = Arc::clone(&running);
-        let normalized_mac = host_mac.as_deref().and_then(parse_and_validate_mac);
+        let fallback_mac = host_mac.as_deref().and_then(parse_and_validate_mac);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-beacon".into())
@@ -470,21 +595,39 @@ impl DiscoveryBeacon {
                 // per-interface (local_ip, broadcast_addr) pairs and refresh only every 5 s.
                 let mut iface_targets: Vec<(Ipv4Addr, SocketAddr)> = Vec::new();
                 let mut last_iface_scan: Option<Instant> = None;
+                let mut last_np_poll: Option<Instant> = None;
+                let mut last_polled_np: Option<NowPlayingMetadata> = None;
                 let mut last_encrypted: Option<bool> = None;
+                let mut last_mac: Option<String> = None;
                 let mut last_now_playing: Option<NowPlayingMetadata> = None;
                 let mut cached_payload = String::new();
                 while run_clone.load(Ordering::Relaxed) {
+                    if let Some(ref t) = telemetry {
+                        refresh_beacon_now_playing_if_due(
+                            t,
+                            &mut last_np_poll,
+                            &mut last_polled_np,
+                            Instant::now(),
+                            crate::media_metadata::read_current_now_playing,
+                        );
+                    }
                     let enc = encrypted.load(Ordering::Relaxed);
+                    let current_mac =
+                        effective_beacon_mac(telemetry.as_deref(), fallback_mac.as_deref());
                     let current_np = telemetry.as_ref().and_then(|t| t.now_playing());
-                    if last_encrypted != Some(enc) || last_now_playing != current_np {
+                    if last_encrypted != Some(enc)
+                        || last_mac != current_mac
+                        || last_now_playing != current_np
+                    {
                         cached_payload = beacon_payload_with_metadata(
                             &host_label,
                             stream_port,
                             enc,
-                            normalized_mac.as_deref(),
+                            current_mac.as_deref(),
                             current_np.as_ref(),
                         );
                         last_encrypted = Some(enc);
+                        last_mac = current_mac;
                         last_now_playing = current_np;
                     }
                     let payload = cached_payload.as_str();
@@ -548,6 +691,49 @@ impl DiscoveryBeacon {
             .ok();
 
         Self { running, handle }
+    }
+}
+
+/// Resolve the MAC address to advertise on the current beacon broadcast tick.
+/// Re-reads [`HostTelemetry::host_mac_address`] on every tick so runtime
+/// `set_host_mac_address(...)` updates take effect live, falling back to the
+/// startup-detected MAC when `telemetry` has no explicit MAC set.
+fn effective_beacon_mac(
+    telemetry: Option<&HostTelemetry>,
+    fallback_mac: Option<&str>,
+) -> Option<String> {
+    telemetry
+        .and_then(HostTelemetry::host_mac_address)
+        .or_else(|| fallback_mac.map(str::to_string))
+}
+
+/// Poll OS "Now Playing" metadata at most once per [`BEACON_NOW_PLAYING_REFRESH`]
+/// on the background beacon thread and push changes into [`HostTelemetry`].
+///
+/// Only writes to `telemetry` when the polled OS metadata actually transitions
+/// (e.g. `None -> Some`, `Some(A) -> Some(B)`, or `Some(B) -> None`), so an
+/// inactive OS media reader returning `None` never clobbers manually injected
+/// `telemetry.set_now_playing(...)` values.
+fn refresh_beacon_now_playing_if_due<F>(
+    telemetry: &HostTelemetry,
+    last_poll: &mut Option<Instant>,
+    last_polled_np: &mut Option<NowPlayingMetadata>,
+    now: Instant,
+    poll_now_playing: F,
+) where
+    F: FnOnce() -> Option<NowPlayingMetadata>,
+{
+    let due = last_poll
+        .map(|at| now.saturating_duration_since(at) >= BEACON_NOW_PLAYING_REFRESH)
+        .unwrap_or(true);
+    if !due {
+        return;
+    }
+    *last_poll = Some(now);
+    let polled = poll_now_playing();
+    if polled != *last_polled_np {
+        telemetry.set_now_playing(polled.clone());
+        *last_polled_np = polled;
     }
 }
 
@@ -2284,7 +2470,22 @@ pub(crate) fn apply_windows_volume_mirror_step<F>(
     }
 
     *was_mirroring = true;
-    if let Some(volume) = read_os_volume() {
+    let polled = read_os_volume();
+    // Re-check immediately before storing: if mirroring or Virtual Speaker was
+    // disabled while `read_os_volume()` was in flight, preserve unity volume
+    // and never overwrite it with the stale OS reading.
+    if !should_mirror_windows_volume(
+        telemetry.is_volume_mirror_enabled(),
+        telemetry.is_virtual_speaker_active(),
+    ) {
+        telemetry
+            .host_volume
+            .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+        *last_os_volume = None;
+        *was_mirroring = false;
+        return;
+    }
+    if let Some(volume) = polled {
         let clamped = volume.min(UNITY_HOST_VOLUME);
         if *last_os_volume != Some(clamped) {
             telemetry.host_volume.store(clamped, Ordering::Relaxed);
@@ -4251,6 +4452,254 @@ mod tests {
             artist: "\n\r".to_string(),
             is_playing: false,
         }));
+        assert_eq!(telemetry.now_playing(), None);
+    }
+
+    #[test]
+    fn test_bh_he_01_beacon_payload_capped_to_255_utf8_bytes_for_v111_compat() {
+        // Pure-ASCII max-length title + artist + MAC must stay <= 255 bytes.
+        let ascii_meta = NowPlayingMetadata::sanitized(&"A".repeat(80), &"B".repeat(80), true);
+        let ascii_payload = beacon_payload_with_metadata(
+            "Studio-Workstation-Main",
+            65530,
+            true,
+            Some("AA:BB:CC:11:22:33"),
+            Some(&ascii_meta),
+        );
+        assert!(
+            ascii_payload.len() <= 255,
+            "ASCII beacon exceeded 255 bytes: {} bytes",
+            ascii_payload.len()
+        );
+        let mut v111_buf = [0u8; 256];
+        v111_buf[..ascii_payload.len()].copy_from_slice(ascii_payload.as_bytes());
+        let decoded = std::str::from_utf8(&v111_buf[..ascii_payload.len()]).unwrap();
+        let rest = decoded.strip_prefix(BEACON_PREFIX).unwrap();
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-Workstation-Main", 65530, true)));
+        let (_, _, _, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
+        assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
+        assert!(np.is_some());
+
+        // Multi-byte UTF-8 (CJK + 4-byte emoji) must stay <= 255 bytes on clean char boundaries.
+        let cjk_title = "夜に駆ける東京サウンドテスト🎵🎧".repeat(5);
+        let cjk_artist = "アーティスト名🚀✨音楽テスト".repeat(5);
+        let utf8_meta = NowPlayingMetadata::sanitized(&cjk_title, &cjk_artist, true);
+        let utf8_payload = beacon_payload_with_metadata(
+            "Studio-PC",
+            65530,
+            true,
+            Some("D4:5D:64:AA:BB:CC"),
+            Some(&utf8_meta),
+        );
+        assert!(
+            utf8_payload.len() <= 255,
+            "UTF-8 beacon exceeded 255 bytes: {} bytes",
+            utf8_payload.len()
+        );
+        v111_buf[..utf8_payload.len()].copy_from_slice(utf8_payload.as_bytes());
+        let decoded_utf8 = std::str::from_utf8(&v111_buf[..utf8_payload.len()]).unwrap();
+        let rest_utf8 = decoded_utf8.strip_prefix(BEACON_PREFIX).unwrap();
+        assert_eq!(parse_beacon_fields(rest_utf8), Some(("Studio-PC", 65530, true)));
+        let (_, _, _, mac_utf8, np_utf8) = parse_beacon_fields_with_metadata(rest_utf8).unwrap();
+        assert_eq!(mac_utf8, Some("D4:5D:64:AA:BB:CC".to_string()));
+        assert!(np_utf8.is_some());
+
+        // When host_label + MAC leaves insufficient room for np_*, np_* must be omitted cleanly.
+        let huge_label = "H".repeat(220);
+        let tight_payload = beacon_payload_with_metadata(
+            &huge_label,
+            65530,
+            true,
+            Some("D4:5D:64:AA:BB:CC"),
+            Some(&ascii_meta),
+        );
+        assert!(
+            tight_payload.len() <= 255,
+            "Tight beacon exceeded 255 bytes: {} bytes",
+            tight_payload.len()
+        );
+        assert!(
+            !tight_payload.contains("|np_state="),
+            "Should omit np_* cleanly when base + MAC leaves insufficient room"
+        );
+    }
+
+    #[test]
+    fn test_bh_he_06_beacon_payload_sanitizes_host_label_delimiters_and_controls() {
+        let payload = beacon_payload_with_metadata(
+            "  Studio | Main\r\n\0  ",
+            41234,
+            true,
+            Some("AA:BB:CC:11:22:33"),
+            None,
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+        let (host, port, encrypted, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
+        assert_eq!(host, "Studio  Main");
+        assert_eq!(port, 41234);
+        assert!(encrypted);
+        assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
+        assert_eq!(np, None);
+
+        // Delimiter/control-only label falls back to AudioShare-Host.
+        let fallback = beacon_payload("|||\r\n\0", 65530, false);
+        let (fb_host, fb_port, fb_enc) =
+            parse_beacon_fields(fallback.strip_prefix(BEACON_PREFIX).unwrap()).unwrap();
+        assert_eq!(fb_host, "AudioShare-Host");
+        assert_eq!(fb_port, 65530);
+        assert!(!fb_enc);
+    }
+
+    #[test]
+    fn test_bh_he_04_parse_windows_getmac_csv_skips_non_english_disconnected_locales() {
+        let localized = concat!(
+            "\"Physical Address\",\"Transport Name\"\r\n",
+            "\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"12-22-32-42-52-62\",\"Média déconnecté\"\r\n",
+            "\"14-24-34-44-54-64\",\"Medios desconectados\"\r\n",
+            "\"16-26-36-46-56-66\",\"メディアは切断されています\"\r\n",
+            "\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{12345678-1234-1234-1234-1234567890AB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_csv(localized),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        let all_disconnected = concat!(
+            "\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"12-22-32-42-52-62\",\"Média déconnecté\"\r\n",
+        );
+        assert_eq!(parse_windows_getmac_csv(all_disconnected), None);
+    }
+
+    #[test]
+    fn test_bh_he_05_windows_volume_mirror_step_rechecks_after_read_os_volume_toctou() {
+        let telemetry = HostTelemetry::new();
+        telemetry.set_virtual_speaker_active(true);
+        telemetry.set_volume_mirror_enabled(true);
+
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+
+        // Simulate user disabling volume mirroring while read_os_volume() is in flight.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            telemetry.set_volume_mirror_enabled(false);
+            Some(0)
+        });
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME,
+            "Stale OS volume must not clobber restored unity volume after mirroring disable"
+        );
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+
+        // Simulate Virtual Speaker deactivating while read_os_volume() is in flight.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            telemetry.set_virtual_speaker_active(false);
+            Some(12)
+        });
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME,
+            "Stale OS volume must not clobber restored unity volume after Virtual Speaker disable"
+        );
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+    }
+
+    #[test]
+    fn test_bh_he_07_effective_beacon_mac_tracks_live_telemetry_updates() {
+        let telemetry = HostTelemetry::new();
+        let fallback = Some("AA:BB:CC:00:00:01");
+
+        // Before telemetry has a MAC, falls back to startup-detected MAC.
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("AA:BB:CC:00:00:01".to_string())
+        );
+
+        // Runtime update via HostTelemetry::set_host_mac_address takes effect immediately.
+        telemetry.set_host_mac_address(Some("d4-5d-64-11-22-33"));
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("D4:5D:64:11:22:33".to_string())
+        );
+
+        // Subsequent update replaces the previous MAC on the next tick.
+        telemetry.set_host_mac_address(Some("10:20:30:40:50:60"));
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("10:20:30:40:50:60".to_string())
+        );
+
+        // Clearing telemetry MAC falls back cleanly to the startup-detected MAC.
+        telemetry.set_host_mac_address(None);
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("AA:BB:CC:00:00:01".to_string())
+        );
+    }
+
+    #[test]
+    fn test_bh_he_02_beacon_now_playing_refresh_cadence_and_non_clobber() {
+        let telemetry = HostTelemetry::new();
+        let mut last_poll: Option<Instant> = None;
+        let mut last_polled_np: Option<NowPlayingMetadata> = None;
+        let t0 = Instant::now();
+
+        // Manually populated metadata must not be wiped when OS poller returns None.
+        let manual = NowPlayingMetadata::sanitized("Manual Track", "Manual Artist", true);
+        telemetry.set_now_playing(Some(manual.clone()));
+        let mut poll_calls = 0usize;
+        refresh_beacon_now_playing_if_due(&telemetry, &mut last_poll, &mut last_polled_np, t0, || {
+            poll_calls += 1;
+            None
+        });
+        assert_eq!(poll_calls, 1);
+        assert_eq!(telemetry.now_playing(), Some(manual));
+
+        // Within BEACON_NOW_PLAYING_REFRESH (< 2s), poller must not be invoked again.
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + Duration::from_secs(1),
+            || {
+                poll_calls += 1;
+                Some(NowPlayingMetadata::sanitized("Ignored", "Early", true))
+            },
+        );
+        assert_eq!(poll_calls, 1);
+
+        // After >= 2s, live MPRIS2 metadata populates telemetry.
+        let track_a = NowPlayingMetadata::sanitized("Instant Crush", "Daft Punk", true);
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + BEACON_NOW_PLAYING_REFRESH,
+            || {
+                poll_calls += 1;
+                Some(track_a.clone())
+            },
+        );
+        assert_eq!(poll_calls, 2);
+        assert_eq!(telemetry.now_playing(), Some(track_a));
+
+        // When playback stops (Some -> None), telemetry is cleared cleanly.
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + BEACON_NOW_PLAYING_REFRESH * 2,
+            || {
+                poll_calls += 1;
+                None
+            },
+        );
+        assert_eq!(poll_calls, 3);
         assert_eq!(telemetry.now_playing(), None);
     }
 }

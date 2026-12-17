@@ -2656,7 +2656,7 @@ impl HostTelemetry {
     /// so the stream is never left stuck attenuated or muted.
     pub fn set_volume_mirror_enabled(&self, enabled: bool) {
         let was_enabled = self.volume_mirror_enabled.swap(enabled, Ordering::AcqRel);
-        if was_enabled && !enabled {
+        if was_enabled && !enabled && self.is_virtual_speaker_active() {
             self.host_volume
                 .store(discovery_and_os::UNITY_HOST_VOLUME, Ordering::Relaxed);
         }
@@ -11055,6 +11055,33 @@ mod tests {
         assert!(advance_host_state_broadcast((1, 4, true), &mut last, &mut seq, true));
         assert_eq!(last, (1, 4, true));
         assert_eq!(seq, 2);
+    }
+
+    #[test]
+    fn test_bh_he_08_set_volume_mirror_enabled_false_preserves_manual_volume_when_virtual_speaker_inactive() {
+        let telemetry = HostTelemetry::new();
+        assert!(!telemetry.is_virtual_speaker_active());
+        telemetry.host_volume.store(70, Ordering::Relaxed);
+
+        // Toggling volume mirroring on -> off while Virtual Speaker is inactive
+        // must NOT overwrite the user's manual host_volume (70) with 100.
+        telemetry.set_volume_mirror_enabled(true);
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            70,
+            "Disabling volume mirroring while Virtual Speaker is inactive must preserve manual host_volume"
+        );
+
+        // When Virtual Speaker IS active, disabling volume mirroring must still restore unity (100).
+        telemetry.set_virtual_speaker_active(true);
+        telemetry.set_volume_mirror_enabled(true);
+        telemetry.host_volume.store(35, Ordering::Relaxed);
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            discovery_and_os::UNITY_HOST_VOLUME
+        );
     }
 
 }
