@@ -429,6 +429,41 @@ pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Resu
     Ok(sock)
 }
 
+/// Executes a UDP socket rebind against `staged_handoff_target.unwrap_or(*config_server_addr)`.
+///
+/// Commits `config_server_addr`, `effective_server_addr`, `active_server_addr`,
+/// `usb_link`, and `initial_wifi_floor` only after `bind_fn` succeeds so a failed
+/// socket bind never corrupts or bricks an active Wi-Fi session.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_udp_rebind<S, F>(
+    staged_handoff_target: Option<SocketAddr>,
+    config_server_addr: &mut SocketAddr,
+    effective_server_addr: &mut SocketAddr,
+    active_server_addr: &Mutex<SocketAddr>,
+    usb_link: &mut bool,
+    configured_floor: f32,
+    last_pkt_subframe_count: u8,
+    initial_wifi_floor: &mut f32,
+    bind_fn: F,
+) -> std::io::Result<S>
+where
+    F: FnOnce(SocketAddr) -> std::io::Result<S>,
+{
+    let candidate_target = staged_handoff_target.unwrap_or(*config_server_addr);
+    let new_socket = bind_fn(candidate_target)?;
+    if let Some(new_target) = staged_handoff_target {
+        *config_server_addr = new_target;
+        *effective_server_addr = new_target;
+        *active_server_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = new_target;
+        *usb_link = true;
+        let bt_coex_floor = bt_coex_floor_for_link(configured_floor, false);
+        *initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, last_pkt_subframe_count);
+    }
+    Ok(new_socket)
+}
+
 /// Client playhead advance rule on `STATUS_EMPTY`:
 /// - Advance past a genuine packet-loss hole (`latest_rx_seq >= next_play_seq`).
 /// - Always hold at the live edge (`latest_rx_seq < next_play_seq`) so
@@ -4576,12 +4611,14 @@ impl ClientEngine {
         }
     }
 
-    /// Stage a validated USB-C fast-rebind target and trigger an immediate UDP
-    /// socket rebind on the RX loop without touching any lock on the packet hot
-    /// path. Returns `None` if `usb_candidate` is invalid, port `0`, or
-    /// redundant with the current host endpoint.
+    /// Stage a validated direct-UDP USB-C tethering fast-rebind target and
+    /// trigger an immediate UDP socket rebind on the RX loop without touching
+    /// any lock on the packet hot path. Returns `None` if `usb_candidate` is
+    /// invalid, port `0`, a loopback address (`127.0.0.1` / `::1`, which
+    /// requires full `AdbUdpBridge` TCP-to-UDP reconnect rather than direct
+    /// UDP socket rebind), or redundant with the current host endpoint.
     pub fn set_rebind_target(&self, usb_candidate: SocketAddr) -> Option<SocketAddr> {
-        if usb_candidate.port() == 0 {
+        if usb_candidate.port() == 0 || usb_candidate.ip().is_loopback() {
             return None;
         }
         let current = *self
@@ -4900,7 +4937,7 @@ impl ClientEngine {
         let mut last_audio_rx_instant: Option<Instant> = None;
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
-        let mut observed_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
+        let mut observed_rebind_seq: u32 = 0;
         let mut clean_recovery_windows: u16 = 0;
         let mut clean_recovery_trim_until: Option<Instant> = None;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
@@ -4927,7 +4964,7 @@ impl ClientEngine {
         // Wired USB tethering has no 2.4 GHz Wi-Fi/BT single-antenna contention, so
         // bypass the 20 ms BT coexistence floor/ceiling boost while still reporting
         // BT downstream latency for video lip-sync.
-        let usb_link = is_usb_link(config.target_buffer_subframes);
+        let mut usb_link = is_usb_link(config.target_buffer_subframes);
         let configured_floor = configured_wifi_floor(config.target_buffer_subframes);
         let mut initial_wifi_floor = bt_coex_floor_for_link(
             configured_floor,
@@ -5468,40 +5505,48 @@ impl ClientEngine {
                 }
 
                 observed_rebind_seq = current_rebind_seq;
-                let route_error_triggered = consecutive_send_route_errors >= 2;
-                let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
-                let rebind_due = can_rebind
-                    && (forced_rebind_requested
-                        || ((route_error_triggered || silence_blackout_now)
-                            && last_socket_rebind
-                                .map(|t| {
-                                    pass_now.saturating_duration_since(t) >= Duration::from_secs(3)
-                                })
-                                .unwrap_or(true)));
-                if rebind_due {
-                    if forced_rebind_requested {
-                        let staged = pending_rebind_target
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if let Some(new_target) = staged {
-                            if !new_target.ip().is_loopback()
+                let staged_handoff_target = if forced_rebind_requested {
+                    pending_rebind_target
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .filter(|new_target| {
+                            !effective_server_addr.ip().is_loopback()
+                                && !new_target.ip().is_loopback()
                                 && Self::plan_usb_handoff_target(
                                     effective_server_addr.ip(),
                                     new_target.ip(),
                                 )
                                 .is_some()
-                            {
-                                config.server_addr = new_target;
-                                effective_server_addr = new_target;
-                                *active_server_addr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = new_target;
-                            }
-                        }
-                    }
+                        })
+                } else {
+                    None
+                };
+                let route_error_triggered = consecutive_send_route_errors >= 2;
+                let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
+                let rebind_due = staged_handoff_target.is_some()
+                    || (can_rebind
+                        && (forced_rebind_requested
+                            || ((route_error_triggered || silence_blackout_now)
+                                && last_socket_rebind
+                                    .map(|t| {
+                                        pass_now.saturating_duration_since(t)
+                                            >= Duration::from_secs(3)
+                                    })
+                                    .unwrap_or(true))));
+                if rebind_due {
                     last_socket_rebind = Some(pass_now);
-                    match rebind_client_udp_socket(config.server_addr) {
+                    match execute_udp_rebind(
+                        staged_handoff_target,
+                        &mut config.server_addr,
+                        &mut effective_server_addr,
+                        &active_server_addr,
+                        &mut usb_link,
+                        configured_floor,
+                        last_pkt_subframe_count,
+                        &mut initial_wifi_floor,
+                        rebind_client_udp_socket,
+                    ) {
                         Ok(new_socket) => {
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
@@ -11973,6 +12018,195 @@ mod tests {
         assert_eq!(
             ClientEngine::plan_usb_handoff_target("224.0.0.251".parse().unwrap(), adb_v4),
             None
+        );
+    }
+
+    #[test]
+    fn test_bh_pc_01_set_rebind_target_rejects_loopback_consistently() {
+        let initial: SocketAddr = "10.255.255.1:65530".parse().unwrap();
+        let mut client = ClientEngine::connect(ClientConfig {
+            server_addr: initial,
+            target_buffer_subframes: 4.0,
+            preamp_gain_db: 0.0,
+            dolby_effects: false,
+        })
+        .expect("connect");
+
+        let adb_v4: SocketAddr = "127.0.0.1:65530".parse().unwrap();
+        let adb_v6: SocketAddr = "[::1]:65530".parse().unwrap();
+
+        // Planning still recognizes ADB loopback for full AdbUdpBridge reconnects.
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(initial.ip(), adb_v4.ip()),
+            Some(adb_v4.ip())
+        );
+        assert_eq!(
+            ClientEngine::plan_usb_handoff_target(initial.ip(), adb_v6.ip()),
+            Some(adb_v6.ip())
+        );
+
+        // Direct UDP fast-rebind must reject loopback targets consistently.
+        assert_eq!(client.set_rebind_target(adb_v4), None);
+        assert_eq!(client.set_rebind_target(adb_v6), None);
+        assert_eq!(
+            client.telemetry.force_rebind_seq.load(Ordering::Acquire),
+            0,
+            "rejected loopback target must not trigger a spurious socket rebind"
+        );
+        assert_eq!(client.active_server_addr(), initial);
+        client.stop();
+    }
+
+    #[test]
+    fn test_bh_pc_02_set_rebind_target_succeeds_when_target_buffer_le_2_5() {
+        let initial: SocketAddr = "10.255.255.1:65530".parse().unwrap();
+        let usb_tether: SocketAddr = "192.168.42.129:65530".parse().unwrap();
+        let mut client = ClientEngine::connect(ClientConfig {
+            server_addr: initial,
+            target_buffer_subframes: 2.0,
+            preamp_gain_db: 0.0,
+            dolby_effects: false,
+        })
+        .expect("connect");
+
+        // Let the RX loop start up cleanly before staging the USB handoff target.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(client.set_rebind_target(usb_tether), Some(usb_tether));
+
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            if client.active_server_addr() == usb_tether {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let active = client.active_server_addr();
+        client.stop();
+        assert_eq!(
+            active, usb_tether,
+            "set_rebind_target must not be dropped when target_buffer_subframes <= 2.5"
+        );
+    }
+
+    #[test]
+    fn test_bh_pc_03_immediate_set_rebind_target_after_connect_not_swallowed() {
+        let initial: SocketAddr = "10.255.255.1:65530".parse().unwrap();
+        let usb_tether: SocketAddr = "192.168.42.129:65530".parse().unwrap();
+        for iter in 0..8 {
+            let mut client = ClientEngine::connect(ClientConfig {
+                server_addr: initial,
+                target_buffer_subframes: 4.0,
+                preamp_gain_db: 0.0,
+            dolby_effects: false,
+            })
+            .expect("connect");
+
+            // Invoke immediately with zero delay to catch the startup race.
+            assert_eq!(client.set_rebind_target(usb_tether), Some(usb_tether));
+
+            let deadline = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < deadline {
+                if client.active_server_addr() == usb_tether {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let active = client.active_server_addr();
+            client.stop();
+            assert_eq!(
+                active, usb_tether,
+                "immediate set_rebind_target after connect() was swallowed on iteration {iter}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bh_pc_05_failed_rebind_preserves_live_addr_and_success_commits_usb_link() {
+        let wifi_addr: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+        let ipv6_ula: SocketAddr = "[fd12:3456:789a::1]:65530".parse().unwrap();
+        let usb_tether: SocketAddr = "192.168.42.129:65530".parse().unwrap();
+
+        let mut config_addr = wifi_addr;
+        let mut effective_addr = wifi_addr;
+        let active_addr = Mutex::new(wifi_addr);
+        let mut usb_link = false;
+        let configured_floor = 6.0;
+        let last_pkt_subframe_count = 2;
+        let mut initial_wifi_floor = 12.0; // BT coex floor while on Wi-Fi
+
+        // 1. Failed bind must NOT mutate server addresses, usb_link, or floor.
+        let mut attempted_target = None;
+        let err_res: std::io::Result<usize> = execute_udp_rebind(
+            Some(ipv6_ula),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            configured_floor,
+            last_pkt_subframe_count,
+            &mut initial_wifi_floor,
+            |target| {
+                attempted_target = Some(target);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "simulated IPv6 disabled",
+                ))
+            },
+        );
+        assert!(err_res.is_err());
+        assert_eq!(attempted_target, Some(ipv6_ula));
+        assert_eq!(config_addr, wifi_addr);
+        assert_eq!(effective_addr, wifi_addr);
+        assert_eq!(*active_addr.lock().unwrap(), wifi_addr);
+        assert!(!usb_link);
+        assert_eq!(initial_wifi_floor, 12.0);
+
+        // 2. Ordinary rebind (no staged USB target) preserves usb_link=false and BT floor.
+        let roam_res = execute_udp_rebind(
+            None,
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            configured_floor,
+            last_pkt_subframe_count,
+            &mut initial_wifi_floor,
+            |target| {
+                assert_eq!(target, wifi_addr);
+                Ok(7usize)
+            },
+        );
+        assert_eq!(roam_res.unwrap(), 7);
+        assert_eq!(config_addr, wifi_addr);
+        assert_eq!(effective_addr, wifi_addr);
+        assert!(!usb_link);
+        assert_eq!(initial_wifi_floor, 12.0);
+
+        // 3. Successful USB handoff bind commits all endpoints, flips usb_link=true,
+        // and recomputes initial_wifi_floor without BT coexistence penalty.
+        let ok_res = execute_udp_rebind(
+            Some(usb_tether),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            configured_floor,
+            last_pkt_subframe_count,
+            &mut initial_wifi_floor,
+            |target| {
+                assert_eq!(target, usb_tether);
+                Ok(99usize)
+            },
+        );
+        assert_eq!(ok_res.unwrap(), 99);
+        assert_eq!(config_addr, usb_tether);
+        assert_eq!(effective_addr, usb_tether);
+        assert_eq!(*active_addr.lock().unwrap(), usb_tether);
+        assert!(usb_link, "usb_link must become true after USB handoff bind");
+        assert_eq!(
+            initial_wifi_floor,
+            wifi_floor_for_packet(bt_coex_floor_for_link(configured_floor, false), last_pkt_subframe_count),
+            "initial_wifi_floor must drop BT coex boost after USB handoff"
         );
     }
 

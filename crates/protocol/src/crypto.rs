@@ -407,6 +407,8 @@ impl SessionKey {
 
     /// Constant-time verification of a per-session handshake digest derived via
     /// [`Self::derive_handshake_mac`].
+    ///
+    /// Rejects all-zero [`SessionHandshakeSalt`] values (uninitialized salts).
     #[inline]
     pub fn verify_handshake_mac(
         &self,
@@ -414,6 +416,9 @@ impl SessionKey {
         context: &[u8],
         tag: &[u8; HANDSHAKE_MAC_LEN],
     ) -> bool {
+        if salt.is_zero() {
+            return false;
+        }
         let expected = self.derive_handshake_mac(salt, context);
         bool::from(expected.ct_eq(tag))
     }
@@ -968,5 +973,31 @@ mod tests {
         let hs_body = [0x4Bu8; HOST_STATE_BODY_LEN];
         let hs_tag = key_a.sign_host_state(&hs_body, 3);
         assert!(key_b.verify_host_state(&hs_body, 3, &hs_tag));
+    }
+
+    #[test]
+    fn test_bh_pc_h1_verify_handshake_mac_rejects_all_zero_salt() {
+        let key = SessionKey::from_pin("4829");
+        let zero_salt = SessionHandshakeSalt::from_bytes([0u8; HANDSHAKE_SALT_LEN]);
+        assert!(zero_salt.is_zero());
+
+        let ctx = b"audioshare-v3-cap-handshake";
+        let tag_for_zero = key.derive_handshake_mac(&zero_salt, ctx);
+        assert!(
+            !key.verify_handshake_mac(&zero_salt, ctx, &tag_for_zero),
+            "verify_handshake_mac must reject all-zero SessionHandshakeSalt"
+        );
+        assert!(
+            !verify_session_handshake_mac(&key, &zero_salt, ctx, &tag_for_zero),
+            "verify_session_handshake_mac must reject all-zero SessionHandshakeSalt"
+        );
+
+        let mut minimal_nonzero = [0u8; HANDSHAKE_SALT_LEN];
+        minimal_nonzero[HANDSHAKE_SALT_LEN - 1] = 0x01;
+        let nonzero_salt = SessionHandshakeSalt::from_bytes(minimal_nonzero);
+        assert!(!nonzero_salt.is_zero());
+        let tag_nonzero = key.derive_handshake_mac(&nonzero_salt, ctx);
+        assert!(key.verify_handshake_mac(&nonzero_salt, ctx, &tag_nonzero));
+        assert!(verify_session_handshake_mac(&key, &nonzero_salt, ctx, &tag_nonzero));
     }
 }
