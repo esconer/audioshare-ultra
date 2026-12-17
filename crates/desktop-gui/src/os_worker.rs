@@ -71,6 +71,9 @@ pub(crate) enum BgTaskResult {
     SnapshotExport {
         result: Result<std::path::PathBuf, String>,
     },
+    VbCableScan {
+        detected_device: Option<String>,
+    },
 }
 
 impl AudioShareApp {
@@ -158,6 +161,22 @@ impl AudioShareApp {
             || self.app_route_task_in_flight
             || self.phone_mic_task_in_flight
             || self.snapshot_export_in_flight
+            || self.vbcable_scan_in_flight
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn dispatch_vbcable_scan(&mut self, ctx: &egui::Context) {
+        if self.vbcable_scan_in_flight {
+            return;
+        }
+        self.vbcable_scan_in_flight = true;
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let detected_device = audioshare_host_engine::find_vbcable_output_device_name();
+            let _ = tx.send(BgTaskResult::VbCableScan { detected_device });
+            ctx_clone.request_repaint();
+        });
     }
 
     pub(crate) fn dispatch_snapshot_wav_export(
@@ -603,6 +622,14 @@ impl AudioShareApp {
                 self.show_toast(msg);
                 false
             }
+            BgTaskResult::VbCableScan { detected_device } => {
+                self.vbcable_scan_in_flight = false;
+                self.vbcable_detected_device = detected_device;
+                if self.vbcable_detected_device.is_none() {
+                    self.selected_vbcable_output = None;
+                }
+                false
+            }
         }
     }
 
@@ -657,6 +684,8 @@ impl AudioShareApp {
         self.audio_apps_task_in_flight = false;
         self.phone_mic_task_in_flight = false;
         self.snapshot_export_in_flight = false;
+        self.vbcable_scan_in_flight = false;
+        self.tray.shutdown();
 
         if self.lipsync_tracker.needs_shutdown_reset() {
             // Synchronous reset: a detached thread would be killed by process

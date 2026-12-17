@@ -3,7 +3,9 @@
 mod os_worker;
 mod settings;
 mod state;
+mod tray;
 mod ui_widgets;
+mod vbcable;
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -49,7 +51,12 @@ use state::{
     should_show_vbcable_fallback_banner, write_snapshot_wav_to_dir, ActiveModal, GlobalShortcuts,
     VirtualSpeakerToggleAction, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
+use tray::{TrayAction, TrayController, TraySnapshot};
 use ui_widgets as uw;
+#[cfg(target_os = "windows")]
+use vbcable::VBCABLE_DOWNLOAD_URL;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(unused_imports))]
+use vbcable::{classify_vbcable_devices, VbCableOnboardingState, VbCableStatus};
 
 fn main() -> eframe::Result<()> {
     // Write the ring-buffered diagnostics on a fatal panic before panic=abort.
@@ -279,6 +286,12 @@ struct AudioShareApp {
     in_flight_restore_deferred_module: Arc<std::sync::Mutex<Option<String>>>,
     phone_mic_task_in_flight: bool,
     snapshot_export_in_flight: bool,
+    vbcable_scan_in_flight: bool,
+    vbcable_detected_device: Option<String>,
+    selected_vbcable_output: Option<String>,
+    tray: TrayController,
+    window_visible: bool,
+    pre_mute_host_volume: u8,
     /// Set once by `shutdown_resources()` (called from `on_exit` and `Drop`) so
     /// in-flight workers tear down any newly created `PhoneMicReceiver` instead
     /// of leaking threads after the UI exits.
@@ -411,6 +424,12 @@ impl AudioShareApp {
             in_flight_restore_deferred_module: Arc::new(std::sync::Mutex::new(None)),
             phone_mic_task_in_flight: false,
             snapshot_export_in_flight: false,
+            vbcable_scan_in_flight: false,
+            vbcable_detected_device: None,
+            selected_vbcable_output: None,
+            tray: TrayController::noop(),
+            window_visible: true,
+            pre_mute_host_volume: 100,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             windows_firewall_ok: true,
@@ -499,10 +518,15 @@ impl AudioShareApp {
             });
         }
         app.scanner = Some(DiscoveryScanner::start());
+        {
+            let icon = build_studio_window_icon();
+            app.tray = TrayController::new(ctx, icon.rgba, icon.width, icon.height);
+        }
         #[cfg(target_os = "windows")]
         {
-            // Probe PowerShell/netsh off the UI thread so cold launch stays <50 ms.
+            // Probe PowerShell/netsh and VB-Cable off the UI thread so cold launch stays <50 ms.
             app.dispatch_firewall_probe(Some(ctx));
+            app.dispatch_vbcable_scan(ctx);
         }
         if Self::config_file_path().exists() {
             app.load_persistent_config();
@@ -1029,6 +1053,12 @@ impl eframe::App for AudioShareApp {
         // blocks the UI and its toast shows up on the very next frame.
         self.drain_bg_tasks(ctx);
 
+        // Drain native system tray actions and mirror them into the main app state.
+        let tray_actions = self.tray.poll_actions();
+        for action in tray_actions {
+            self.apply_tray_action(action, Some(ctx));
+        }
+
         // Expire the transient toast banner after 2.5 seconds.
         if let Some((_, created)) = &self.toast {
             if created.elapsed() >= Duration::from_millis(2500) {
@@ -1049,7 +1079,12 @@ impl eframe::App for AudioShareApp {
                 || self.phone_mic_receiver.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if self.tray.is_native_active() {
+                self.window_visible = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
         }
 
         // Surface asynchronous Windows per-app process-loopback failures or
@@ -1250,6 +1285,9 @@ impl eframe::App for AudioShareApp {
                 }
             }
         }
+
+        let tray_snapshot = self.current_tray_snapshot();
+        self.tray.sync_snapshot(tray_snapshot);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1473,6 +1511,221 @@ impl AudioShareApp {
             || self.client_engine.is_some()
             || self.phone_mic_receiver.is_some()
             || self.direct_hotspot_active
+    }
+
+    fn toggle_host_mute(&mut self) {
+        if self.host_master_volume == 0 {
+            let restored = self.pre_mute_host_volume.clamp(1, 100);
+            self.host_master_volume = restored;
+            if let Some(ref host) = self.host_engine {
+                host.telemetry
+                    .host_volume
+                    .store(restored, Ordering::Relaxed);
+            }
+            self.save_persistent_config();
+            self.show_toast(format!("Broadcast unmuted ({restored}%)"));
+        } else {
+            self.pre_mute_host_volume = self.host_master_volume;
+            self.host_master_volume = 0;
+            if let Some(ref host) = self.host_engine {
+                host.telemetry.host_volume.store(0, Ordering::Relaxed);
+            }
+            self.save_persistent_config();
+            self.show_toast("Broadcast muted");
+        }
+    }
+
+    fn current_tray_snapshot(&self) -> TraySnapshot {
+        let connected_peers = self
+            .host_engine
+            .as_ref()
+            .map(|h| usize::from(h.telemetry.active_clients_count.load(Ordering::Relaxed)))
+            .unwrap_or(0);
+        TraySnapshot {
+            host_running: self.host_engine.is_some(),
+            muted: self.host_master_volume == 0,
+            virtual_speaker_active: self.enable_virtual_speaker,
+            active_preset: self.stream_preset,
+            connected_peers,
+        }
+    }
+
+    fn apply_tray_action(&mut self, action: TrayAction, ctx: Option<&egui::Context>) {
+        match action {
+            TrayAction::ShowWindow => {
+                self.window_visible = true;
+                if let Some(c) = ctx {
+                    c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    c.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+            TrayAction::HideWindow => {
+                self.window_visible = false;
+                if let Some(c) = ctx {
+                    c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            }
+            TrayAction::ToggleMute => {
+                self.toggle_host_mute();
+            }
+            TrayAction::ToggleVirtualSpeaker => {
+                self.set_virtual_speaker_enabled(!self.enable_virtual_speaker, ctx);
+            }
+            TrayAction::SetPreset(preset) => {
+                self.apply_stream_preset(preset);
+            }
+            TrayAction::Quit => {
+                self.force_quit = true;
+                if let Some(c) = ctx {
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn current_vbcable_status(&self) -> VbCableStatus {
+        let devices: Vec<&str> = self.vbcable_detected_device.as_deref().into_iter().collect();
+        let selected = if self.enable_virtual_speaker {
+            self.selected_vbcable_output
+                .as_deref()
+                .or(self.vbcable_detected_device.as_deref())
+        } else {
+            None
+        };
+        classify_vbcable_devices(&devices, selected)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn select_vbcable_output(&mut self, device_name: String, ctx: Option<&egui::Context>) {
+        self.selected_vbcable_output = Some(device_name.clone());
+        self.set_virtual_speaker_enabled(true, ctx);
+        self.show_toast(format!("Selected VB-Cable output: {device_name}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_vbcable_onboarding_card(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark_mode;
+        let p = uw::Palette::for_mode(dark);
+        let ctx = ui.ctx().clone();
+        let status = self.current_vbcable_status();
+        let pill_label = status.status_pill_label();
+
+        ui.add_space(6.0);
+        match status.state {
+            VbCableOnboardingState::InstalledAndSelected => {
+                ui.horizontal_wrapped(|ui| {
+                    uw::status_pill(ui, &pill_label, p.ok_bg, p.ok_fg);
+                    let scan_lbl = if self.vbcable_scan_in_flight {
+                        "Scanning…"
+                    } else {
+                        "Re-scan Audio Devices"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.vbcable_scan_in_flight,
+                            egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
+                        )
+                        .clicked()
+                    {
+                        self.dispatch_vbcable_scan(&ctx);
+                    }
+                });
+            }
+            VbCableOnboardingState::InstalledNotSelected { device_name } => {
+                uw::studio_card(ui, dark, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        uw::status_pill(
+                            ui,
+                            &pill_label,
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                        if ui
+                            .button(
+                                egui::RichText::new("Select VB-Cable Output")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.ink_primary),
+                            )
+                            .on_hover_text(
+                                "Enable Virtual Speaker routing using the highest-priority VB-Cable endpoint",
+                            )
+                            .clicked()
+                        {
+                            self.select_vbcable_output(device_name, Some(&ctx));
+                        }
+                        let scan_lbl = if self.vbcable_scan_in_flight {
+                            "Scanning…"
+                        } else {
+                            "Re-scan Audio Devices"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.vbcable_scan_in_flight,
+                                egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
+                            )
+                            .clicked()
+                        {
+                            self.dispatch_vbcable_scan(&ctx);
+                        }
+                    });
+                });
+            }
+            VbCableOnboardingState::NotDetected => {
+                uw::studio_card(ui, dark, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        uw::status_pill(ui, &pill_label, p.warn_bg, p.warn_fg);
+                        ui.label(
+                            egui::RichText::new(
+                                "Install free VB-Cable to mute PC speakers automatically or enable Phone Virtual Mic.",
+                            )
+                            .size(11.5)
+                            .color(p.muted_text),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    for step in VbCableStatus::onboarding_steps() {
+                        ui.label(
+                            egui::RichText::new(step)
+                                .size(11.0)
+                                .color(p.ink_primary),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("Open VB-Cable Download Page")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.sig_cyan),
+                            )
+                            .on_hover_text(VBCABLE_DOWNLOAD_URL)
+                            .clicked()
+                        {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(VBCABLE_DOWNLOAD_URL));
+                        }
+                        let scan_lbl = if self.vbcable_scan_in_flight {
+                            "Scanning…"
+                        } else {
+                            "Re-scan Audio Devices"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.vbcable_scan_in_flight,
+                                egui::Button::new(egui::RichText::new(scan_lbl).size(11.5)),
+                            )
+                            .clicked()
+                        {
+                            self.dispatch_vbcable_scan(&ctx);
+                        }
+                    });
+                });
+            }
+        }
     }
 
     fn set_virtual_speaker_enabled(&mut self, enabled: bool, ctx: Option<&egui::Context>) {
@@ -2411,21 +2664,7 @@ impl AudioShareApp {
                     }
                 });
             }
-            if self.enable_virtual_speaker
-                && self
-                    .os_guard
-                    .as_ref()
-                    .map(|g| !g.is_virtual_speaker_available())
-                    .unwrap_or(false)
-            {
-                ui.add_space(4.0);
-                uw::status_pill(
-                    ui,
-                    "Virtual Speaker not found — install VB-Cable (CABLE Input) or mute PC speakers",
-                    p.warn_bg,
-                    p.warn_fg,
-                );
-            }
+            self.render_vbcable_onboarding_card(ui);
         }
 
         // Rejected Handshakes & Legacy v2 mismatch banner
@@ -3944,6 +4183,13 @@ impl AudioShareApp {
                     self.dispatch_open_firewall(&ctx);
                 }
             });
+            ui.add_space(6.0);
+        }
+
+        // Windows VB-Cable status & onboarding helper
+        #[cfg(target_os = "windows")]
+        {
+            self.render_vbcable_onboarding_card(ui);
             ui.add_space(6.0);
         }
 
@@ -6776,5 +7022,79 @@ manual_lipsync_trim_ms=999
             ),
             2
         );
+    }
+
+    #[test]
+    fn test_tray_actions_drive_app_state_transitions() {
+        let mut app = AudioShareApp::test_instance();
+        assert!(app.window_visible);
+        assert_eq!(app.host_master_volume, 100);
+        assert!(!app.enable_virtual_speaker);
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert!(!app.force_quit);
+
+        app.apply_tray_action(TrayAction::HideWindow, None);
+        assert!(!app.window_visible);
+        app.apply_tray_action(TrayAction::ShowWindow, None);
+        assert!(app.window_visible);
+
+        app.host_master_volume = 72;
+        app.apply_tray_action(TrayAction::ToggleMute, None);
+        assert_eq!(app.host_master_volume, 0);
+        assert!(app.current_tray_snapshot().muted);
+        app.apply_tray_action(TrayAction::ToggleMute, None);
+        assert_eq!(app.host_master_volume, 72);
+        assert!(!app.current_tray_snapshot().muted);
+
+        app.apply_tray_action(TrayAction::ToggleVirtualSpeaker, None);
+        assert!(app.enable_virtual_speaker);
+        assert!(app.current_tray_snapshot().virtual_speaker_active);
+
+        app.apply_tray_action(TrayAction::SetPreset(StreamPreset::Gaming), None);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+        assert_eq!(app.current_tray_snapshot().active_preset, StreamPreset::Gaming);
+
+        app.apply_tray_action(TrayAction::Quit, None);
+        assert!(app.force_quit);
+    }
+
+    #[test]
+    fn test_vbcable_onboarding_selection_and_rescan_state_transitions() {
+        let mut app = AudioShareApp::test_instance();
+        assert_eq!(
+            app.current_vbcable_status().state,
+            VbCableOnboardingState::NotDetected
+        );
+
+        // Background scan discovers VB-Cable while Virtual Speaker is OFF
+        app.vbcable_scan_in_flight = true;
+        app.apply_bg_task_result(BgTaskResult::VbCableScan {
+            detected_device: Some("CABLE Input (VB-Audio Virtual Cable)".to_string()),
+        });
+        assert!(!app.vbcable_scan_in_flight);
+        assert_eq!(
+            app.current_vbcable_status().state,
+            VbCableOnboardingState::InstalledNotSelected {
+                device_name: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+            }
+        );
+
+        // 1-click "Select VB-Cable Output" enables Virtual Speaker and marks ready
+        app.select_vbcable_output("CABLE Input (VB-Audio Virtual Cable)".to_string(), None);
+        assert!(app.enable_virtual_speaker);
+        assert_eq!(
+            app.current_vbcable_status().state,
+            VbCableOnboardingState::InstalledAndSelected
+        );
+
+        // Subsequent scan when VB-Cable is uninstalled resets to NotDetected
+        app.apply_bg_task_result(BgTaskResult::VbCableScan {
+            detected_device: None,
+        });
+        assert_eq!(
+            app.current_vbcable_status().state,
+            VbCableOnboardingState::NotDetected
+        );
+        assert_eq!(app.selected_vbcable_output, None);
     }
 }
