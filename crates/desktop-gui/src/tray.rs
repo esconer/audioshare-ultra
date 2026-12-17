@@ -235,15 +235,21 @@ impl NativeTrayHandle {
             .ok()?;
 
         // Wake the egui event loop immediately when a tray menu item or tray icon is clicked.
-        let menu_tx = action_tx.clone();
+        // Wrap mpsc::Sender in Arc<Mutex<_>> because muda/tray-icon require Fn + Send + Sync + 'static
+        // and std::sync::mpsc::Sender is !Sync.
+        let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(action_tx));
+        let menu_tx = std::sync::Arc::clone(&shared_tx);
         let menu_ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if let Some(action) = TrayAction::from_menu_id(event.id.0.as_str()) {
-                let _ = menu_tx.send(action);
+                if let Ok(tx) = menu_tx.lock() {
+                    let _ = tx.send(action);
+                }
                 menu_ctx.request_repaint();
             }
         }));
 
+        let icon_tx = shared_tx;
         let icon_ctx = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let show = matches!(
@@ -258,7 +264,9 @@ impl NativeTrayHandle {
                 }
             );
             if show {
-                let _ = action_tx.send(TrayAction::ShowWindow);
+                if let Ok(tx) = icon_tx.lock() {
+                    let _ = tx.send(TrayAction::ShowWindow);
+                }
                 icon_ctx.request_repaint();
             }
         }));
@@ -524,5 +532,21 @@ mod tests {
             ctrl.sync_snapshot(snap_b),
             "shutdown must clear cached snapshot"
         );
+    }
+
+    #[test]
+    fn test_tray_event_handler_sender_wrapper_is_send_sync_static() {
+        fn assert_handler_bounds<F: Fn(TrayAction) + Send + Sync + 'static>(_: F) {}
+        let (tx, rx) = mpsc::channel::<TrayAction>();
+        let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
+        let handler_tx = std::sync::Arc::clone(&shared_tx);
+        let handler = move |action: TrayAction| {
+            if let Ok(guard) = handler_tx.lock() {
+                let _ = guard.send(action);
+            }
+        };
+        handler(TrayAction::ShowWindow);
+        assert_handler_bounds(handler);
+        assert_eq!(rx.try_recv().ok(), Some(TrayAction::ShowWindow));
     }
 }
