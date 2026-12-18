@@ -1,0 +1,87 @@
+name: CI (Rust + Android Kotlin)
+
+on:
+  pull_request:
+    branches: [main, v1.2-dev, master]
+  push:
+    branches: [v1.2-dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    name: Rust Clippy & Workspace Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Linux Audio & GUI Dependencies
+        run: |
+          APT_OPTS="-o Acquire::Retries=6 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          DEPS="libasound2-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev"
+          install_deps() {
+            for attempt in 1 2 3 4; do
+              if sudo apt-get ${APT_OPTS} install -y --no-install-recommends ${DEPS}; then return 0; fi
+              echo "apt-get install failed (attempt ${attempt}); retrying in 10s"
+              sleep 10
+            done
+            return 1
+          }
+          if sudo apt-get ${APT_OPTS} update && install_deps; then
+            echo "Dependencies installed from default mirror"
+          else
+            echo "Default mirror unhealthy; falling back to kernel.org mirror"
+            sudo rm -rf /var/lib/apt/lists/*
+            for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              [ -f "$src" ] || continue
+              sudo sed -i \
+                -e 's|https\?://[^ ]*archive\.ubuntu\.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu|g' \
+                -e 's|https\?://[^ ]*security\.ubuntu\.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu|g' \
+                "$src"
+            done
+            sudo apt-get ${APT_OPTS} update
+            install_deps
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Unit & Integration Tests
+        run: cargo test --workspace --exclude audioshare-sim-tests
+
+  android-kotlin-check:
+    name: Android Kotlin Compile Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Accept Android SDK Licenses
+        run: |
+          SDKMANAGER=$(find $ANDROID_HOME/cmdline-tools -name sdkmanager -type f | head -n 1)
+          yes | $SDKMANAGER --licenses || true
+          $SDKMANAGER "platforms;android-37.0" "build-tools;36.0.0" || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "9.6.0"
+
+      - name: Compile Android Debug Kotlin
+        working-directory: ./android
+        run: gradle :app:compileDebugKotlin --no-daemon

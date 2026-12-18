@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines, completed `v1.1-dev` milestones through `612f819` + `v1.1.1` hardening + merged `v1.1-exp` Cycles 1–12 (`baba2fa`) + Pre-Merge Stabilization Rounds 1–3 (`93cce9a`), planned `v1.2` and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.2-dev` (`v1.2.0`) milestones through `0c17fa6`, planned `v1.3` architectural prep and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -13,7 +13,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## `v1.1` — `wire v3` Core, Resilient Transport & Flagship Studio UI (**Shipped on `main`**)
 
-**Branch:** `main` (`v1.1.0`, merged from `v1.1-dev` through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
+**Branch:** `main` (`v1.1.0` → `v1.1.1` `9569d9b`, merged from `v1.1-dev` through `93cce9a`: **815 workspace tests** — **795** default + **20** `#[ignore]` — including **23/23** release `ci_quality_gate`, **95/95** release `audioshare-sim-tests` across 12 integration suites + 12 lib tests, **281** default `audioshare-protocol` (+18 benches), **170** `audioshare-host-engine`, **121** `audioshare-client-engine`, **64** `audioshare-desktop-gui`, **45** `audioshare-android-jni`, **21** `audioshare-cli`, and **0** clippy warnings under `-D warnings`; real-world Linux → Android 17 hardware smoke-tested).
 
 ### Wave 0 — Hot-Path DSP, Studio Primitives & `wire v3` Protocol Freeze (`ff237e6`, `8fb93fd`, `7435c9c`, `ed32a01`, `0ad084b`)
 - **[Done] 18 B `WireHeader v3` (`0xA5`):** `u16` RED lengths (up to `660 B` inside `1,380 B` MTU) + native `2.5` / `5.0` / `10.0 ms` Opus CELT (`RestrictedLowDelay`).
@@ -92,30 +92,46 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 *(Planned)*
+## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 (**Implemented on `v1.2-dev` through `0c17fa6`**)
+
+**Branch:** `v1.2-dev` (`v1.2.0`, `versionCode 29`), hardened through a 10-pass bug-hunt, optimization, and verification campaign (`d13b413` → `0c17fa6`).
 
 - **PC ↔ Phone Synergy:**
-  - **SMTC / MPRIS2 Now-Playing Aura + Bidirectional Bridge:** Track/album-art ambient aura in the Listen Halo, lock-screen `MediaStyle` + Android 16/17 Promoted Live Update latency pill, and bidirectional volume/transport sync (`wire.rs` `10/11/12`).
-  - **USB-C Instant-Attach Hot-Handoff:** Auto-run `adb reverse` on plug-in and promote Wi-Fi → USB (`2.5 ms`) without tearing down `AAudio`.
-  - **Desktop Companion Ergonomics (`desktop-gui`):** `tray-icon` mini-mixer popover, 1-click Windows Defender Firewall port check (`65530/65531/65532`), Wi-Fi SSID auto-reconnect + automatic Wake-on-LAN MAC capture on first pairing *(WoL sender already shipped in `v1.1`)*, Multi-PC Quick Switcher, and `1×1` / `4×1` Glance Home Widgets.
+  - **[Done — Text Metadata + Lock-Screen Controls]** **SMTC / MPRIS2 Metadata Beacons & Android `MediaStyle` (`00c1ae8`, `22aee6f`, `26581e6`):** Host SMTC/MPRIS2 text metadata beacons (capped `<= 255 B` for `v1.1.1` compatibility) and Android `MediaStyle` lock-screen transport controls. *Scope note: album-art ambient aura in the Listen Halo and Android 16/17 Promoted Live Update pill remain planned for `v1.3`.*
+  - **[Done]** **USB-C Instant-Attach Fast-Rebind Handoff (`26c23b4`, `9954cbb`, `c48f99a`, `160ce8e`, `c0bb351`):** Android USB-C handoff monitor, probe gate, ProSettings Auto USB-C toggle, and client endpoint planner to promote Wi-Fi → USB (`2.5 ms`) without tearing down `AAudio`.
+  - **[Done — Partial]** **Desktop Companion Ergonomics (`e618ce6`, `fc5d292`, `26581e6`, `99b48b4`):** System tray controller (Windows/macOS-safe), Windows VB-Cable onboarding helper with Phone→PC status detection, automatic Wake-on-LAN MAC advertisement, opt-in Windows volume mirror, and initial `desktop-gui` submodule split (`os_worker`, `settings`, `state`, `tray`, `ui_widgets`, `vbcable`). *Scope note: native Linux tray, 1-click Defender Firewall check, Wi-Fi SSID auto-reconnect, Multi-PC Quick Switcher, and Glance Home Widgets remain planned for `v1.3`.*
 - **Pro Audio & Calibration:**
-  - **Multi-Phone Room Auto-Calibrate:** Wire `GroupSyncEstimator` + `LatencySonar` chirp to auto-align 2–5 surround phones + spoken Channel Check (`Left... Center... Rear`; *1 kHz `Ping Speaker` chime already shipped in `v1.1`*).
-  - **RNNoise PC Mic + Sidetone + PTT:** Pure-Rust `nnnoiseless` (48 kHz / 10 ms) in `PhoneMicReceiver` (`65532`) + `<10 ms` phone-side AAudio sidetone + hardware Push-to-Talk.
-  - **Per-App PC Routing & 30s Replay UI Polish:** Expose `WindowsProcessLoopbackStream` / PipeWire per-app picker in `desktop-gui` and add save/share UX polish around the `v1.1` 30s `AudioSnapshotRing` WAV exporter.
-  - **Android UI Parity Follow-Ups:** Per-route auto-profiles (Wired DAC / BT / Speaker), Disconnect Guard / Exclusive Audio Focus safeguards, Quick Settings Tile live latency sub-label, and optional `Mono` 6th spatial role if needed.
+  - **[Done — Channel Check]** **Zero-Alloc `ChannelCheckGenerator` (`ae29366`):** Per-role channel-check generator for multi-phone room verification *(1 kHz `Ping Speaker` chime shipped in `v1.1`; automated `LatencySonar` chirp alignment remains planned for `v1.3`)*.
+  - **[Done — RNNoise + PTT]** **RNNoise PC Mic & Click-Free PTT (`abc1434`, `26581e6`):** Pure-Rust `nnnoiseless` (48 kHz / 10 ms) denoiser + click-free Push-to-Talk gate in `PhoneMicReceiver` (`65532/UDP`). *Scope note: `<10 ms` phone-side AAudio sidetone remains planned for `v1.3`.*
+  - **[Done]** **Android UX Parity Follow-Ups (`160ce8e`):** Quick Settings Tile live latency subtitle and per-route audio profile memory (Wired DAC / BT / Speaker).
 - **Party Mode 2.0:**
-  - Per-peer gain & `±50 ms` delay trim (`PartyPeerState`), and **QR-to-Browser** zero-install WebAudio listener fallback *(Hold-to-talk DJ Ducking `-12 dB` already shipped in `v1.1`)*.
-- **Core Engine, Protocol & Platform Architecture Hardening:**
-  - **Explicit `aarch64` NEON SIMD Kernels:** Hand-tuned ARM64 NEON kernels for `ClockDriftResampler` (20-tap sinc), WSOLA autocorrelation, and `soft_limit_post_resample` benchmarked on real ARM64 hardware *(x86_64 AVX-512/AVX2 kernels and 1.8×–3.96× portable ARM64 scalar fast paths already shipped in `v1.1`)*.
-  - **Dual-Tier Per-Transport TX Fanout:** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so slow wireless peers never downgrade wired or 5 GHz peers.
-  - **Unified `RxCore` + Group Sync Sim + Real-Device Trace Corpus:** Share a single-source-of-truth `RxCore` state machine across `client-engine` and `sim-tests`, add a Multi-Client Group Sync simulator, and build a real-device `PacketTraceRing` CSV regression corpus.
-  - **Protocol Security & FEC Extensions:** Per-session handshake salt / SPAKE2 PAKE, `WireHeader.flags` bit 7 (`0x80`) capability negotiation (closing `BUG-PROTO-02`), MTU-budget-aware `OpusRedHistory`, and optional Golomb-Rice LPC mode.
-  - **Event-Driven Desktop Audio Backends:** Unified event-driven Linux audio coordinator (`libpulse` / `pipewire-rs` or single `pactl subscribe` dispatcher) and native event-driven Windows `IAudioClient3` system loopback (`IMMNotificationClient`).
-  - **Android Service, Security & Accessibility Hardening:** Consolidate `AudioEngineService` state into `ServiceSessionState` `StateFlow`, enforce minimal per-capability `FOREGROUND_SERVICE_TYPE` bitmasks + Android 15 (API 35) `Service.onTimeout()`, migrate `HostPinStore` to Android Keystore encryption, and add full TalkBack accessibility semantics.
-  - **CLI Ergonomics & Monolith Decomposition:** Migrate `as-ultra` CLI parsing to `clap` with machine-readable `--json` output for `benchmark`/`soak`/`discover`, and decompose large monoliths (`client-engine/src/lib.rs`, `desktop-gui/src/main.rs`, `LiveStageScreen.kt`).
+  - **[Done — Per-Peer Gain & Trim]** **Per-Peer Gain & `±50 ms` Delay Trim (`e35652a`, `3950013`, `c48f99a`, `c0bb351`):** Wired per-peer `gain_db` (with unique ChaCha20-Poly1305 nonces) and `±50 ms` delay trim in `PartyPeerState` and Android Party UI *(Hold-to-talk DJ Ducking `-12 dB` shipped in `v1.1`; QR-to-Browser WebAudio listener remains planned for `v1.3`)*.
+- **Core Engine, Protocol & Platform Hardening:**
+  - **[Done]** **Dual-Tier Per-Transport TX Fanout (`8c20448`, `1e8a56e`):** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers with zero-copy paths and unique per-tier nonces so slow wireless peers never downgrade wired or 5 GHz peers.
+  - **[Done]** **Protocol Security & MTU-Aware FEC (`a372e6c`, `763b72e`, `9954cbb`, `0c17fa6`):** `WIRE_FLAG_CAPABILITY_EXT` (`WireHeader.flags` bit 7 / `0x80`), MTU-aware `OpusRedHistory::fec_slices_for_mtu`, per-session handshake salt + zero-salt MAC rejection, and authenticated `BYE` under PIN encryption.
+  - **[Done]** **Multi-Client Group Sync Sim & Trace Corpus (`93d58ba`, `34e88f0`):** Added Multi-Client Group Sync simulator, `PacketTraceRing` CSV regression corpus, and Audiophile/preset-switch + dynamic BT Group Sync join/leave sims.
+  - **[Done]** **Android API 35/37 Service, Security & Accessibility Hardening (`d13b413`, `c48f99a`, `c0bb351`):** Consolidated `ServiceSessionState` `StateFlow`, Android 15 (API 35) `Service.onTimeout()`, Keystore-backed `HostPinStore` with key recovery, TalkBack accessibility semantics, and Android 17 USB handoff permission hardening.
+  - **[Done]** **PR Rust + Android Kotlin CI Gate (`.github/workflows/ci.yml`):** Automated `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --exclude audioshare-sim-tests`, and `gradle :app:compileDebugKotlin` on PRs and `v1.2-dev`.
+  - **[Done]** **10-Pass Bug-Hunt & Hot-Path Optimization (`f2b3ae2` → `0c17fa6`):** Wired AVX2 `i16_subframe_to_f32` into lossless RX decode, cached SIMD flags, lazily invalidated WSOLA `coarse_cache`, eliminated RT/JNI/UI/sim scratch allocations, and resolved 40+ defects across all 7 crates and Android.
+
+---
+
+## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Planned — Prerequisite for `v2.0`)*
+
+Focused structural cleanup and remaining `v1.2` items to keep the codebase modular before adding `crates/video-engine`:
+
+- [ ] **Monolith Decomposition:** Split remaining large files (`crates/client-engine/src/lib.rs`, remaining `crates/desktop-gui/src/main.rs` views, and `LiveStageScreen.kt`) into cohesive feature modules.
+- [ ] **Unified `RxCore` State Machine:** Share a single-source-of-truth `RxCore` across `crates/client-engine` and `crates/sim-tests` to eliminate parallel RX/jitter-buffer drift.
+- [ ] **`PacketTransport` & Audio/OS HAL Traits:** Extract transport and OS audio backend traits to unlock event-driven Linux (`libpulse`/`pipewire-rs` or single `pactl subscribe`) and Windows (`IAudioClient3` + `IMMNotificationClient`) backends without polling overhead.
+- [ ] **Wire Extension Negotiation (`0x80`):** Build versioned capability/extension negotiation on top of `WIRE_FLAG_CAPABILITY_EXT` (`0x80`) ahead of `v2.0` `ASULVID1` and optional SPAKE2 PAKE / Golomb-Rice LPC extensions.
+- [ ] **Deferred `v1.2` Features & Platform Polish:**
+  - Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`) benchmarked on ARM64 hardware.
+  - Native Linux system tray (AppIndicator / SNI-safe), Windows SMTC album-art ambient aura, 1-click Windows Defender Firewall port check, and Glance Home Widgets.
+  - `as-ultra` CLI migration to `clap` with machine-readable `--json` output for `benchmark` / `soak` / `discover`.
+  - QR-to-Browser zero-install WebAudio Party listener, `<10 ms` phone-side AAudio mic sidetone, and automated `LatencySonar` chirp room calibration.
 - **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
   - **Warm-Standby USB → Wi-Fi Cord-Pull Failover *(over Active-Active Dual-Transmit)*:** Cache the host's LAN Wi-Fi IP during USB playback so a cable yank triggers an immediate handshake fallback (`~50–150 ms` recovery) without waiting for mDNS rediscovery. *Downsides to weigh:* Full `0.0 ms` active-active dual-transmit keeps the phone's Wi-Fi radio pinned in high-power low-latency mode while wired (extra battery/heat) and mixes conflicting `ASULCTR3` loss/jitter feedback between `2.5 ms` USB and `5.0 / 10.0 ms` bundled Wi-Fi; even warm-standby adds socket/state-machine complexity on top of USB-C hot-handoff.
-  - **Windows Virtual Speaker Onboarding vs. Custom Kernel Driver:** Add clearer in-app detection/guidance when toggling Virtual Speaker on Windows without a virtual playback endpoint (e.g., VB-Cable) installed. *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver (SysVAD) requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode, creating significant cost and driver-maintenance risk for an open-source project.
+  - **Custom Windows Kernel Virtual Audio Driver:** Evaluating SysVAD vs. the shipped VB-Cable onboarding helper (`vbcable.rs`). *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode.
 
 ---
 
@@ -142,7 +158,8 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ## Related Documentation
 
-- **[Architecture & Audio Engine](architecture.md)** — `wire v3`, resilience engines, Studio DSP, and security model.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.2.0` (`v1.2-dev`) and `v1.1.1`.
+- **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.
 - **[Documentation Index](README.md)** — Full documentation directory.
