@@ -4,7 +4,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -19,7 +21,7 @@ use audioshare_protocol::{SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 use crate::promote_thread_realtime;
 use crate::HostEngine;
 
