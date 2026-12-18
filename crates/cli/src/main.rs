@@ -437,10 +437,11 @@ fn run_host(args: &[String]) {
     host.telemetry.prefer_opus.store(use_opus, Ordering::Relaxed);
     apply_host_preset_telemetry(&host.telemetry, preset);
     let beacon_encrypted = Arc::new(AtomicBool::new(pin.is_some()));
-    let _beacon = DiscoveryBeacon::start_with_encryption_flag(
+    let _beacon = DiscoveryBeacon::start_with_telemetry(
         DEFAULT_PORT,
         "CLI-AudioShare-Ultra".into(),
         Arc::clone(&beacon_encrypted),
+        Arc::clone(&host.telemetry),
     );
     let _adb = AdbUsbWatcher::start(DEFAULT_PORT);
     println!(
@@ -686,26 +687,11 @@ fn format_fec_recovery_summary(fec_healed: u32, unrecovered_drops: u32) -> Strin
     }
 }
 
-fn run_opus_benchmark_pass(
-    total_subframes: u16,
-    stop: &AtomicBool,
-) -> Result<Option<OpusBenchStats>, String> {
-    let mut encoder = OpusStreamEncoder::new(256)
-        .ok_or_else(|| "Failed to initialize Opus RLD encoder".to_string())?;
-    let mut decoder = OpusStreamDecoder::new()
-        .ok_or_else(|| "Failed to initialize Opus RLD decoder".to_string())?;
-
-    let mut raw_bytes = 0usize;
-    let mut encoded_bytes = 0usize;
-    let mut decoded_frames = 0u32;
-    let mut enc_buf = [0u8; MAX_OPUS_SUBFRAME_BYTES];
-    let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-
-    let start = Instant::now();
+/// Pre-synthesize stereo harmonic test subframes outside the timed benchmark loop
+/// so CPU timing measures pure codec + FEC overhead without `sin`/`cos` synthesis.
+fn synthesize_benchmark_subframes(total_subframes: u16) -> Vec<[i16; SUBFRAME_STEREO_SAMPLES]> {
+    let mut frames = Vec::with_capacity(usize::from(total_subframes));
     for seq in 0..total_subframes {
-        if stop.load(Ordering::Acquire) {
-            return Ok(None);
-        }
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         for i in 0..SUBFRAME_FRAMES {
             let t = ((seq as usize * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
@@ -714,8 +700,38 @@ fn run_opus_benchmark_pass(
             pcm_i16[i * 2] = l;
             pcm_i16[i * 2 + 1] = r;
         }
+        frames.push(pcm_i16);
+    }
+    frames
+}
+
+fn run_opus_benchmark_pass(
+    total_subframes: u16,
+    stop: &AtomicBool,
+) -> Result<Option<OpusBenchStats>, String> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let mut encoder = OpusStreamEncoder::new(256)
+        .ok_or_else(|| "Failed to initialize Opus RLD encoder".to_string())?;
+    let mut decoder = OpusStreamDecoder::new()
+        .ok_or_else(|| "Failed to initialize Opus RLD decoder".to_string())?;
+
+    let prebuilt_subframes = synthesize_benchmark_subframes(total_subframes);
+
+    let mut raw_bytes = 0usize;
+    let mut encoded_bytes = 0usize;
+    let mut decoded_frames = 0u32;
+    let mut enc_buf = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+    let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+    let start = Instant::now();
+    for (seq, pcm_i16) in prebuilt_subframes.iter().enumerate() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let enc_len = encoder
-            .encode_subframe(&pcm_i16, 256, &mut enc_buf)
+            .encode_subframe(pcm_i16, 256, &mut enc_buf)
             .ok_or_else(|| format!("Opus RLD encode failed at subframe {seq}"))?;
         raw_bytes += SUBFRAME_STEREO_SAMPLES * 2;
         encoded_bytes += enc_len;
@@ -733,7 +749,7 @@ fn run_opus_benchmark_pass(
 }
 
 /// Automated Torture Benchmark: Simulates 1,000 subframes (2.5 seconds of 48kHz stereo audio)
-/// over a harsh Wi-Fi link with 12% random & burst packet drops and measures codec speed + recovery rate.
+/// over a harsh Wi-Fi link with 10.7% random & burst packet drops and measures codec speed + recovery rate.
 fn run_wifi_torture_benchmark(args: &[String]) {
     let code = run_wifi_torture_benchmark_with_stop(args, &CLI_STOP);
     if code != 0 {
@@ -758,7 +774,13 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
     println!("  AudioShare Ultra — Hardware & Wi-Fi Torture Benchmark");
     println!("================================================================");
 
+    if stop.load(Ordering::Acquire) {
+        eprintln!("\n[*] Benchmark interrupted.");
+        return 130;
+    }
+
     let total_subframes = 1_000u16;
+    let prebuilt_subframes = synthesize_benchmark_subframes(total_subframes);
     let mut sequencer = ZeroJitterSequencer::new();
 
     let mut total_raw_bytes = 0usize;
@@ -775,27 +797,19 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
     let mut out_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
     let mut next_play_seq: u16 = 0;
 
-    for seq in 0..total_subframes {
+    for (seq_idx, pcm_i16) in prebuilt_subframes.iter().enumerate() {
+        let seq = seq_idx as u16;
         if stop.load(Ordering::Acquire) {
             eprintln!("\n[*] Benchmark interrupted.");
             return 130;
         }
-        // Generate stereo harmonic audio signal
-        let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
-        for i in 0..SUBFRAME_FRAMES {
-            let t = ((seq as usize * SUBFRAME_FRAMES + i) as f32) / 48_000.0;
-            let l = ((t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 24_000.0) as i16;
-            let r = ((t * 880.0 * 2.0 * std::f32::consts::PI).cos() * 24_000.0) as i16;
-            pcm_i16[i * 2] = l;
-            pcm_i16[i * 2 + 1] = r;
-        }
 
         let mut enc_lossless = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-        let enc_len = encode_lossless_subframe(&pcm_i16, &mut enc_lossless);
+        let enc_len = encode_lossless_subframe(pcm_i16, &mut enc_lossless);
         total_raw_bytes += SUBFRAME_STEREO_SAMPLES * 2;
         total_compressed_bytes += enc_len;
 
-        // Simulate a 12% bursty Wi-Fi drop rate (drops 1 or 2 consecutive packets every 15 packets)
+        // Simulate a 10.7% bursty Wi-Fi drop rate (drops 1 or 2 consecutive packets every 15 packets)
         let is_dropped = (seq % 15 == 7) || (seq % 23 == 11);
         if is_dropped {
             simulated_network_drops += 1;
@@ -824,7 +838,7 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
 
         // Update sliding FEC history for next packet
         fec_n2_buf = fec_n1_buf;
-        encode_fec_subframe(&pcm_i16, &mut fec_n1_buf);
+        encode_fec_subframe(pcm_i16, &mut fec_n1_buf);
 
         // Real-time playback: consume frames once they are two subframes behind
         // the newest arrival, giving [N-1]/[N-2] FEC a chance to heal losses.

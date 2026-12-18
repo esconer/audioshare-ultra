@@ -292,12 +292,12 @@ pub(crate) fn format_legacy_v2_mismatch_banner(mismatch_count: u64) -> Option<St
     }
     if mismatch_count == 1 {
         Some(
-            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.2 (wire v3 / 0xA5)."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5). ({mismatch_count} packets blocked)"
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.2 (wire v3 / 0xA5). ({mismatch_count} packets blocked)"
         ))
     }
 }

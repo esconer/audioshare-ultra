@@ -350,15 +350,10 @@ pub(crate) struct TrayController {
 }
 
 impl TrayController {
-    /// Returns `true` when this target/feature combination can consume a native
-    /// tray icon RGBA buffer at startup (skips redundant icon work on Linux
-    /// builds without `linux-tray`).
+    /// Returns `true` when this target can consume a native tray icon RGBA
+    /// buffer at startup (Linux tray is unsupported under `eframe` 0.37).
     pub(crate) const fn needs_native_icon() -> bool {
-        cfg!(any(
-            target_os = "windows",
-            target_os = "macos",
-            feature = "linux-tray"
-        ))
+        cfg!(any(target_os = "windows", target_os = "macos"))
     }
 
     /// Side-effect-free controller for unit tests and headless environments.
@@ -438,8 +433,14 @@ impl TrayController {
         true
     }
 
-    /// Release the native tray icon handle during application shutdown.
+    /// Release the native tray icon handle and clear process-global event
+    /// handlers during application shutdown.
     pub(crate) fn shutdown(&mut self) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
+            tray_icon::TrayIconEvent::set_event_handler(None::<fn(tray_icon::TrayIconEvent)>);
+        }
         #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-tray"))]
         {
             self.native = None;

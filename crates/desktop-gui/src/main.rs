@@ -973,7 +973,7 @@ impl AudioShareApp {
                 StreamPreset::Audiophile
             }
             QualityProfile::LowLatencyCompressed => {
-                if self.gaming_hard_lock || self.usb_low_latency_pacing {
+                if self.gaming_hard_lock {
                     StreamPreset::Gaming
                 } else {
                     StreamPreset::Balanced
@@ -1365,9 +1365,9 @@ impl eframe::App for AudioShareApp {
                     cfg!(target_os = "windows"),
                     cfg!(target_os = "linux"),
                     self.enable_virtual_speaker,
-                    self.phone_mic_receiver.is_some(),
+                    self.phone_mic_receiver.is_some() || self.phone_mic_task_in_flight,
                     self.phone_rx_mode,
-                    self.selected_app_idx.is_some(),
+                    self.selected_app_idx.is_some() || self.app_route_task_in_flight,
                 );
 
                 if client_count > 0 && !virtual_speaker_blocked {
@@ -2012,9 +2012,9 @@ impl AudioShareApp {
             cfg!(target_os = "windows"),
             cfg!(target_os = "linux"),
             self.enable_virtual_speaker,
-            self.phone_mic_receiver.is_some(),
+            self.phone_mic_receiver.is_some() || self.phone_mic_task_in_flight,
             self.phone_rx_mode,
-            self.selected_app_idx.is_some(),
+            self.selected_app_idx.is_some() || self.app_route_task_in_flight,
         )
     }
 
@@ -6223,11 +6223,11 @@ pairing_pin=482910
         let single = format_legacy_v2_mismatch_banner(1).expect("count=1 must show banner");
         assert_eq!(
             single,
-            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.2 (wire v3 / 0xA5)."
         );
         let multi = format_legacy_v2_mismatch_banner(5).expect("count=5 must show banner");
         assert!(multi.contains(
-            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5)."
+            "Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.2 (wire v3 / 0xA5)."
         ));
         assert!(multi.contains("5 packets blocked"));
 
@@ -7825,11 +7825,7 @@ manual_lipsync_trim_ms=999
 
         assert_eq!(
             TrayController::needs_native_icon(),
-            cfg!(any(
-                target_os = "windows",
-                target_os = "macos",
-                feature = "linux-tray"
-            ))
+            cfg!(any(target_os = "windows", target_os = "macos"))
         );
     }
 
@@ -7926,5 +7922,119 @@ manual_lipsync_trim_ms=999
         assert!(parse_manual_server_addr("127.0.0.1:0").is_err());
         assert!(parse_manual_server_addr("[::1]:0").is_err());
         assert!(parse_manual_server_addr("[fe80::1]:0").is_err());
+    }
+
+    #[test]
+    fn test_virtual_speaker_paused_blocks_activation_while_tasks_in_flight() {
+        // Direct predicate check: passing in-flight flags into is_virtual_speaker_paused
+        // must block activation on Windows (Phone Virtual Mic in flight) and Linux (App Route in flight).
+        assert!(is_virtual_speaker_paused(
+            true,
+            false,
+            true,
+            true, // phone_mic_receiver.is_some() || phone_mic_task_in_flight
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            false,
+        ));
+        assert!(is_virtual_speaker_paused(
+            false,
+            true,
+            true,
+            false,
+            PhoneRxRoutingMode::PlayOnPcSpeakers,
+            true, // selected_app_idx.is_some() || app_route_task_in_flight
+        ));
+
+        // App-level helper check on AudioShareApp state machine.
+        let mut app = AudioShareApp::test_instance();
+        app.enable_virtual_speaker = true;
+        app.phone_mic_receiver = None;
+        app.selected_app_idx = None;
+        app.phone_rx_mode = PhoneRxRoutingMode::VirtualMicForCalls;
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!app.virtual_speaker_paused_now());
+            app.app_route_task_in_flight = true;
+            assert!(
+                app.virtual_speaker_paused_now(),
+                "Linux virtual speaker must stay paused while app_route_task_in_flight is true"
+            );
+            app.app_route_task_in_flight = false;
+            assert!(!app.virtual_speaker_paused_now());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(!app.virtual_speaker_paused_now());
+            app.phone_mic_task_in_flight = true;
+            assert!(
+                app.virtual_speaker_paused_now(),
+                "Windows virtual speaker must stay paused while phone_mic_task_in_flight is true"
+            );
+            app.phone_mic_task_in_flight = false;
+            assert!(!app.virtual_speaker_paused_now());
+        }
+    }
+
+    #[test]
+    fn test_low_latency_compressed_with_manual_usb_pacing_does_not_promote_or_clobber() {
+        let mut app = AudioShareApp::test_instance();
+        app.stream_preset = StreamPreset::Balanced;
+        app.gaming_hard_lock = false;
+        app.usb_low_latency_pacing = true;
+
+        // Manual 2.5 ms USB pacing without gaming_hard_lock must NOT promote
+        // LowLatencyCompressed into StreamPreset::Gaming.
+        app.quality_profile = QualityProfile::LowLatencyCompressed;
+        app.sync_stream_preset_from_quality_profile(QualityProfile::LowLatencyCompressed);
+        assert_eq!(
+            app.stream_preset,
+            StreamPreset::Balanced,
+            "manual USB pacing alone must not promote LowLatencyCompressed to Gaming"
+        );
+        assert!(!app.gaming_hard_lock);
+        assert!(
+            app.usb_low_latency_pacing,
+            "manual USB pacing must remain intact"
+        );
+
+        // Switching away to SmartAuto afterwards must also preserve manual USB pacing.
+        app.quality_profile = QualityProfile::SmartAuto;
+        app.sync_stream_preset_from_quality_profile(QualityProfile::SmartAuto);
+        assert_eq!(app.stream_preset, StreamPreset::Balanced);
+        assert!(
+            app.usb_low_latency_pacing,
+            "switching from LowLatencyCompressed to SmartAuto must not clobber manual USB pacing"
+        );
+
+        // With gaming_hard_lock = true, LowLatencyCompressed still classifies as Gaming.
+        app.gaming_hard_lock = true;
+        app.quality_profile = QualityProfile::LowLatencyCompressed;
+        app.sync_stream_preset_from_quality_profile(QualityProfile::LowLatencyCompressed);
+        assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    }
+
+    #[test]
+    fn test_vbcable_scan_refreshes_selected_output_on_device_rename_when_virtual_speaker_enabled() {
+        let mut app = AudioShareApp::test_instance();
+        app.select_vbcable_output("CABLE Input (Old)".to_string(), None);
+        assert!(app.enable_virtual_speaker);
+        assert_eq!(
+            app.selected_vbcable_output.as_deref(),
+            Some("CABLE Input (Old)")
+        );
+
+        // Rescan discovers renamed VB-Cable endpoint while Virtual Speaker is enabled.
+        app.apply_bg_task_result(BgTaskResult::VbCableScan {
+            detected_device: Some("CABLE Input (2- VB-Audio Virtual Cable)".to_string()),
+        });
+        assert_eq!(
+            app.vbcable_detected_device.as_deref(),
+            Some("CABLE Input (2- VB-Audio Virtual Cable)")
+        );
+        assert_eq!(
+            app.selected_vbcable_output.as_deref(),
+            Some("CABLE Input (2- VB-Audio Virtual Cable)")
+        );
     }
 }

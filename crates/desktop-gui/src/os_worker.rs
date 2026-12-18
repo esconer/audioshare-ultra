@@ -361,6 +361,8 @@ impl AudioShareApp {
         } else {
             None
         };
+        let rnnoise = self.phone_rx_rnnoise;
+        let ptt_mode = self.phone_rx_ptt_mode;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         let shutdown = Arc::clone(&self.shutdown_requested);
@@ -409,6 +411,13 @@ impl AudioShareApp {
                 requested_mode,
                 phone_pin.as_deref(),
             );
+            if let Ok(ref rx) = result {
+                // Apply RNNoise and PTT gate immediately on the worker thread
+                // before sending `rx` to the UI thread so audio cannot leak
+                // un-gated or unfiltered during the inter-frame handoff window.
+                rx.set_rnnoise_enabled(rnnoise);
+                rx.set_ptt_mode(ptt_mode);
+            }
             if shutdown.load(Ordering::Acquire) {
                 if let Ok(mut rx) = result {
                     rx.stop();
@@ -632,9 +641,12 @@ impl AudioShareApp {
             }
             BgTaskResult::VbCableScan { detected_device } => {
                 self.vbcable_scan_in_flight = false;
+                let changed = self.vbcable_detected_device != detected_device;
                 self.vbcable_detected_device = detected_device;
                 if self.vbcable_detected_device.is_none() {
                     self.selected_vbcable_output = None;
+                } else if self.enable_virtual_speaker && changed {
+                    self.selected_vbcable_output = self.vbcable_detected_device.clone();
                 }
                 false
             }
