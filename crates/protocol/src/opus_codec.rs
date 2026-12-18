@@ -1112,6 +1112,7 @@ impl OpusStreamDecoder {
                         .unwrap_or(false);
                     if decoded {
                         Self::sanitize_decoded_samples(&mut concealment);
+                        self.record_tail(&concealment);
                         let missed_seq = start_miss_seq.wrapping_add(i as u16);
                         // Each concealment frame advances the stateful CELT
                         // MDCT overlap, so `last_seq` must track the last
@@ -2622,6 +2623,64 @@ mod tests {
         let mut decoded = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         assert!(dec.decode_subframe(&out[..len2_5], &mut decoded));
         assert!(decoded.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn decode_subframe_with_plc_updates_last_tail_on_plc_frames() {
+        let mut enc = OpusStreamEncoder::new(256).expect("create Opus encoder");
+        let mut dec = OpusStreamDecoder::new().expect("create Opus decoder");
+        let mut pkt = [0u8; MAX_OPUS_SUBFRAME_BYTES];
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Prime encoder and decoder with several non-silent frames so CELT PLC
+        // produces non-trivial audio distinct from the pre-gap tail.
+        for idx in 0u16..6 {
+            let pcm = tone_frame(idx as usize);
+            let len = enc.encode_subframe(&pcm, 256, &mut pkt).expect("encode");
+            assert!(dec.decode_subframe_at_seq(10 + idx, &pkt[..len], &mut out));
+        }
+        assert_eq!(dec.last_seq, Some(15));
+        let pre_gap_tail = dec.last_tail.expect("pre-gap last_tail must be populated");
+
+        // Trigger a 2-frame small gap (seq 15 -> 18, emitting PLC for 16 and 17).
+        // Abort via catch_unwind on the final PLC callback so we inspect decoder
+        // state immediately after PLC emission, before target decode overwrites
+        // `last_tail` (matching the state left if target decode fails).
+        let next_pcm = tone_frame(8);
+        let next_len = enc.encode_subframe(&next_pcm, 256, &mut pkt).expect("encode next");
+        let encoded = &pkt[..next_len];
+        let mut emitted: Vec<(u16, [f32; SUBFRAME_STEREO_SAMPLES])> = Vec::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = dec.decode_subframe_with_plc(18, encoded, &mut out, |plc_seq, plc_frame| {
+                emitted.push((plc_seq, *plc_frame));
+                if plc_seq == 17 {
+                    std::panic::panic_any("stop after final PLC frame");
+                }
+            });
+        }));
+
+        assert_eq!(emitted.len(), 2, "expected 2 PLC frames for seq 16 and 17");
+        assert_eq!(dec.last_seq, Some(17));
+        let final_plc = &emitted[1].1;
+        let expected_tail = Some((
+            [
+                final_plc[SUBFRAME_STEREO_SAMPLES - 4],
+                final_plc[SUBFRAME_STEREO_SAMPLES - 3],
+            ],
+            [
+                final_plc[SUBFRAME_STEREO_SAMPLES - 2],
+                final_plc[SUBFRAME_STEREO_SAMPLES - 1],
+            ],
+        ));
+        assert_ne!(
+            expected_tail,
+            Some(pre_gap_tail),
+            "test precondition: final PLC tail must differ from stale pre-gap tail"
+        );
+        assert_eq!(
+            dec.last_tail, expected_tail,
+            "last_tail must match the final emitted PLC concealment frame, not the stale pre-gap frame"
+        );
     }
 
 }

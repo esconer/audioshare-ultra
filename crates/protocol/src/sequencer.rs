@@ -6684,15 +6684,7 @@ impl ZeroJitterSequencer {
                 self.last_pitch_lag = Some(pitch_lag);
                 self.last_pitch_frac = pitch_frac;
                 const KEEP: usize = HISTORY_STEREO_SAMPLES - SUBFRAME_STEREO_SAMPLES;
-                const M2_KEEP: usize = M2_HISTORY_LEN - M2_SUBFRAME_LEN;
-                const M4_KEEP: usize = M4_HISTORY_LEN - M4_SUBFRAME_LEN;
                 let src_off = self.hist_head + SUBFRAME_STEREO_SAMPLES;
-                let m2_src = self.hist_head / 4 + M2_SUBFRAME_LEN;
-                let m4_src = self.hist_head / 8 + M4_SUBFRAME_LEN;
-                self.coarse_cache.m2_mid.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                self.coarse_cache.m2_side.copy_within(m2_src..m2_src + M2_KEEP, 0);
-                self.coarse_cache.m4_mid.copy_within(m4_src..m4_src + M4_KEEP, 0);
-                self.coarse_cache.m4_side.copy_within(m4_src..m4_src + M4_KEEP, 0);
                 #[cfg(target_arch = "x86_64")]
                 if self.has_avx512f {
                     unsafe {
@@ -6711,8 +6703,9 @@ impl ZeroJitterSequencer {
                     self.history_buf.copy_within(src_off..src_off + KEEP, 0);
                     self.history_buf[KEEP..HISTORY_STEREO_SAMPLES].copy_from_slice(&raw_plc);
                 }
-                self.coarse_cache.dirty_mid_mask = ((self.coarse_cache.dirty_mid_mask << 1) | 1) & 0x3F;
-                self.coarse_cache.dirty_side_mask = ((self.coarse_cache.dirty_side_mask << 1) | 1) & 0x3F;
+                // Skip 4x coarse_cache copy_within (3.6 KB); mark all 6 subframes dirty lazily.
+                self.coarse_cache.dirty_mid_mask = 0x3F;
+                self.coarse_cache.dirty_side_mask = 0x3F;
                 self.hist_head = 0;
                 self.last_pop_was_fec = false;
                 self.last_played = [

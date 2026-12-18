@@ -209,10 +209,12 @@ pub struct BauerCrossfeedFilter {
     lp_l: f32,
     lp_r: f32,
     wet_mix: f32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl BauerCrossfeedFilter {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             delay_l: [0.0; 16],
             delay_r: [0.0; 16],
@@ -220,6 +222,9 @@ impl BauerCrossfeedFilter {
             lp_l: 0.0,
             lp_r: 0.0,
             wet_mix: 0.0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -264,10 +269,7 @@ impl BauerCrossfeedFilter {
         if enabled && self.wet_mix >= 1.0 {
             let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 8
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if n_frames >= 8 && self.has_avx2_fma {
                 // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
                 unsafe {
                     self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
@@ -841,10 +843,12 @@ pub struct StudioEqualizer {
     last_bass_tenths: i32,
     last_pres_tenths: i32,
     last_treb_tenths: i32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl StudioEqualizer {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             bass: StereoBiquad::passthrough(),
             presence: StereoBiquad::passthrough(),
@@ -852,6 +856,9 @@ impl StudioEqualizer {
             last_bass_tenths: 0,
             last_pres_tenths: 0,
             last_treb_tenths: 0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -898,10 +905,7 @@ impl StudioEqualizer {
         {
             let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 4
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if n_frames >= 4 && self.has_avx2_fma {
                 // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
                 unsafe {
                     self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
