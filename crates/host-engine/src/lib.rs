@@ -19,7 +19,7 @@ use audioshare_protocol::lpc_lossless::{
     MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES, MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{
-    OpusFrameSize, OpusRedHistory, OpusStreamEncoder, MAX_OPUS_NATIVE_FRAME_BYTES,
+    OpusFrameSize, OpusRedHistory, OpusStreamEncoder,
     MAX_OPUS_SUBFRAME_BYTES, OPUS_FRAME_10MS_STEREO_SAMPLES,
 };
 use audioshare_protocol::wire::{
@@ -729,17 +729,31 @@ fn advance_host_state_broadcast(
     last_broadcast_host_state: &mut (u8, u8, bool),
     host_state_seq: &mut u32,
     has_targets: bool,
+    ever_sent_host_state: bool,
 ) -> bool {
     if current_host_state == *last_broadcast_host_state {
         return false;
     }
     *last_broadcast_host_state = current_host_state;
-    if has_targets {
+    if has_targets || ever_sent_host_state {
         *host_state_seq = host_state_seq.wrapping_add(1).max(1);
-        true
-    } else {
-        false
     }
+    has_targets
+}
+
+/// Clear per-peer `gaming_lock` across every connected client (including muted
+/// peers) and reset `telemetry.client_gaming_lock` when the session leaves
+/// Gaming mode.
+#[inline]
+fn clear_all_peer_gaming_locks(
+    clients: &Mutex<HashMap<SocketAddr, ConnectedClient>>,
+    telemetry: &HostTelemetry,
+) {
+    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
+    for client in map.values_mut() {
+        client.gaming_lock = false;
+    }
+    telemetry.client_gaming_lock.store(false, Ordering::Relaxed);
 }
 
 /// Advance a warm Opus encoder with one live subframe while Smart Auto is in
@@ -1255,7 +1269,7 @@ pub const fn dual_tier_secondary_timestamp_us(
     primary_tx_timestamp_us: u32,
     offset_us: u32,
 ) -> u32 {
-    primary_tx_timestamp_us.wrapping_add(offset_us)
+    primary_tx_timestamp_us.wrapping_sub(offset_us)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2432,6 +2446,27 @@ fn try_lock_recover<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>>
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn reset_governors_on_all_usb_transition(
+    raw_worst: u16,
+    now: Instant,
+    loss_governor: &mut LossGovernor,
+    high_loss_gate: &mut HighLossWindowGate,
+    bt_coex_10ms_gate: &mut BtCoex10msGate,
+    probe_gate: &mut SmartAutoProbeGate,
+    telemetry: &HostTelemetry,
+) {
+    *loss_governor = LossGovernor::new(now);
+    if raw_worst > 0 {
+        loss_governor.update_with_floor(raw_worst, 0, now);
+    }
+    *high_loss_gate = HighLossWindowGate::new();
+    bt_coex_10ms_gate.reset();
+    telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
+    reset_probe_gate(probe_gate, "all_usb");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reconcile_peer_send_outcomes(
     outcomes: &[(SocketAddr, PeerSendOutcome)],
@@ -2443,6 +2478,7 @@ fn reconcile_peer_send_outcomes(
     cached_adaptive_wireless_targets: &mut Vec<SocketAddr>,
     loss_governor: &mut LossGovernor,
     high_loss_gate: &mut HighLossWindowGate,
+    bt_coex_10ms_gate: &mut BtCoex10msGate,
     probe_gate: &mut SmartAutoProbeGate,
     any_peer_has_send_errors: &mut bool,
 ) {
@@ -2457,19 +2493,33 @@ fn reconcile_peer_send_outcomes(
         telemetry
             .active_clients_count
             .store(remaining.min(u8::MAX as usize) as u8, Ordering::Relaxed);
-        HostEngine::sync_targets_and_telemetry(
+        let was_all_usb = *cached_all_usb;
+        let now_evict = Instant::now();
+        let raw_worst = HostEngine::sync_targets_and_telemetry(
             &map,
             telemetry,
             cached_targets,
             cached_all_usb,
             cached_clean_wired_targets,
             cached_adaptive_wireless_targets,
-            None,
+            Some(now_evict),
         );
         if map.is_empty() {
-            *loss_governor = LossGovernor::new(Instant::now());
+            *loss_governor = LossGovernor::new(now_evict);
             *high_loss_gate = HighLossWindowGate::new();
+            bt_coex_10ms_gate.reset();
+            telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
             reset_probe_gate(probe_gate, "no_clients");
+        } else if !was_all_usb && *cached_all_usb {
+            reset_governors_on_all_usb_transition(
+                raw_worst,
+                now_evict,
+                loss_governor,
+                high_loss_gate,
+                bt_coex_10ms_gate,
+                probe_gate,
+                telemetry,
+            );
         } else if *cached_all_usb {
             reset_probe_gate(probe_gate, "all_usb");
         }
@@ -4506,7 +4556,7 @@ impl HostEngine {
                     }
                 });
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_os = "android"))]
         let spawn_loopback = || {
             Self::spawn_loopback_capture(
                 Arc::clone(&ring),
@@ -4558,7 +4608,7 @@ impl HostEngine {
         #[cfg(target_os = "windows")]
         let mut last_watchdog_check = Instant::now();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
         let mut active_stream = if !config.use_test_tone {
             spawn_loopback()
         } else {
@@ -4670,6 +4720,9 @@ impl HostEngine {
         let mut last_profile =
             QualityProfile::from_u8(telemetry.quality_profile.load(Ordering::Relaxed));
         let mut host_state_seq: u32 = 1;
+        let mut ever_sent_host_state = false;
+        let mut prev_targets: Vec<SocketAddr> = Vec::with_capacity(8);
+        let mut newly_active_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut last_broadcast_host_state = (
             telemetry.stream_preset.load(Ordering::Relaxed),
             telemetry.quality_profile.load(Ordering::Relaxed),
@@ -4687,9 +4740,6 @@ impl HostEngine {
         let mut f32_subframes = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
         let mut opus_frame_f32 = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
         let mut i16_subframes = [[0i16; SUBFRAME_STEREO_SAMPLES]; 4];
-        let mut enc_primary = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-        let mut enc_opus = [0u8; MAX_OPUS_NATIVE_FRAME_BYTES];
-        let mut enc_24 = [0u8; MAX_LOSSLESS_PCM24_BYTES];
         let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
         let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
@@ -4711,16 +4761,21 @@ impl HostEngine {
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
             }
+            let prev_host_gaming_lock = last_broadcast_host_state.2;
             let current_host_state = (
                 telemetry.stream_preset.load(Ordering::Relaxed),
                 telemetry.quality_profile.load(Ordering::Relaxed),
                 telemetry.host_gaming_lock.load(Ordering::Relaxed),
             );
+            if prev_host_gaming_lock && !current_host_state.2 {
+                clear_all_peer_gaming_locks(&clients, &telemetry);
+            }
             if advance_host_state_broadcast(
                 current_host_state,
                 &mut last_broadcast_host_state,
                 &mut host_state_seq,
                 !cached_targets.is_empty(),
+                ever_sent_host_state,
             ) {
                 send_host_state_packet(
                     &socket,
@@ -4731,6 +4786,7 @@ impl HostEngine {
                     current_host_state.2,
                     host_state_seq,
                 );
+                ever_sent_host_state = true;
                 host_state_repeat_at = Some(tick_now + Duration::from_millis(120));
                 legacy_gaming_lock_suppress_until =
                     Some(tick_now + LEGACY_GAMING_LOCK_SUPPRESS_WINDOW);
@@ -4746,27 +4802,42 @@ impl HostEngine {
                         last_broadcast_host_state.2,
                         host_state_seq,
                     );
+                    ever_sent_host_state = true;
                 }
             }
 
             let current_clients_version = clients_version.load(Ordering::Acquire);
             if current_clients_version != clients_version_seen {
+                prev_targets.clear();
+                prev_targets.extend_from_slice(&cached_targets);
+                let was_all_usb = cached_all_usb;
+                let now_cv = Instant::now();
                 let map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                Self::sync_targets_and_telemetry(
+                let raw_worst = Self::sync_targets_and_telemetry(
                     &map,
                     &telemetry,
                     &mut cached_targets,
                     &mut cached_all_usb,
                     &mut cached_clean_wired_targets,
                     &mut cached_adaptive_wireless_targets,
-                    None,
+                    Some(now_cv),
                 );
                 if map.is_empty() {
-                    loss_governor = LossGovernor::new(Instant::now());
+                    loss_governor = LossGovernor::new(now_cv);
                     high_loss_gate = HighLossWindowGate::new();
                     bt_coex_10ms_gate.reset();
                     telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                     reset_probe_gate(&mut probe_gate, "no_clients");
+                } else if !was_all_usb && cached_all_usb {
+                    reset_governors_on_all_usb_transition(
+                        raw_worst,
+                        now_cv,
+                        &mut loss_governor,
+                        &mut high_loss_gate,
+                        &mut bt_coex_10ms_gate,
+                        &mut probe_gate,
+                        &telemetry,
+                    );
                 } else if cached_all_usb {
                     reset_probe_gate(&mut probe_gate, "all_usb");
                 }
@@ -4781,6 +4852,24 @@ impl HostEngine {
                     );
                 }
                 drop(map);
+                newly_active_targets.clear();
+                for &addr in &cached_targets {
+                    if !prev_targets.contains(&addr) {
+                        newly_active_targets.push(addr);
+                    }
+                }
+                if !newly_active_targets.is_empty() {
+                    send_host_state_packet(
+                        &socket,
+                        &newly_active_targets,
+                        active_key_cache.as_ref(),
+                        last_broadcast_host_state.0,
+                        last_broadcast_host_state.1,
+                        last_broadcast_host_state.2,
+                        host_state_seq,
+                    );
+                    ever_sent_host_state = true;
+                }
                 clients_version_seen = current_clients_version;
             }
             // Long-lived encrypted sessions rotate the 4-byte nonce salt so a
@@ -4802,7 +4891,7 @@ impl HostEngine {
                 key_version_seen = key_version.fetch_add(1, Ordering::AcqRel);
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(not(any(target_os = "android", target_os = "windows")))]
             if !use_test_tone && active_stream.is_none() {
                 active_stream = spawn_loopback();
             } else if use_test_tone {
@@ -5042,6 +5131,7 @@ impl HostEngine {
                             telemetry.host_gaming_lock.load(Ordering::Relaxed),
                             host_state_seq,
                         );
+                        ever_sent_host_state = true;
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
                             format!(
@@ -5190,8 +5280,24 @@ impl HostEngine {
                                 cmd_now,
                             );
                         if remote_profile_cmd_allowed {
+                            let qp_exiting_gaming = if (1..=5).contains(&fb.requested_mode) {
+                                let qp = QualityProfile::from_u8(fb.requested_mode - 1);
+                                let prev_preset = StreamPreset::from_u8(
+                                    telemetry.stream_preset.load(Ordering::Relaxed),
+                                );
+                                let derived_preset = stream_preset_for_quality_profile(
+                                    qp,
+                                    telemetry.host_gaming_lock.load(Ordering::Relaxed),
+                                );
+                                prev_preset == StreamPreset::Gaming
+                                    && derived_preset != StreamPreset::Gaming
+                            } else {
+                                false
+                            };
                             let peer_gaming_lock_update = if let Some(preset) = preset_update {
                                 Some(preset.enables_gaming_lock())
+                            } else if qp_exiting_gaming {
+                                Some(false)
                             } else if (fb.requested_mode == 40 || fb.requested_mode == 41)
                                 && !newly_joined
                                 && fb.feedback_seq > 2
@@ -5201,7 +5307,11 @@ impl HostEngine {
                                 None
                             };
                             if let Some(gaming_lock) = peer_gaming_lock_update {
-                                if let Some(entry) = map.get_mut(&src_addr) {
+                                if !gaming_lock && (preset_update.is_some() || qp_exiting_gaming) {
+                                    for client in map.values_mut() {
+                                        client.gaming_lock = false;
+                                    }
+                                } else if let Some(entry) = map.get_mut(&src_addr) {
                                     entry.gaming_lock = gaming_lock;
                                 }
                             }
@@ -5303,12 +5413,18 @@ impl HostEngine {
                                 telemetry
                                     .host_gaming_lock
                                     .store(preset.enables_gaming_lock(), Ordering::Relaxed);
+                                if !preset.enables_gaming_lock() {
+                                    telemetry.client_gaming_lock.store(false, Ordering::Relaxed);
+                                }
                                 telemetry.quality_profile.store(
                                     preset.default_quality_profile() as u8,
                                     Ordering::Relaxed,
                                 );
                             } else if (1..=5).contains(&fb.requested_mode) {
                                 let qp = QualityProfile::from_u8(fb.requested_mode - 1);
+                                let prev_preset = StreamPreset::from_u8(
+                                    telemetry.stream_preset.load(Ordering::Relaxed),
+                                );
                                 telemetry
                                     .quality_profile
                                     .store(qp as u8, Ordering::Relaxed);
@@ -5319,6 +5435,12 @@ impl HostEngine {
                                 telemetry
                                     .stream_preset
                                     .store(derived_preset.as_u8(), Ordering::Relaxed);
+                                if prev_preset == StreamPreset::Gaming
+                                    && derived_preset != StreamPreset::Gaming
+                                {
+                                    telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
+                                    telemetry.client_gaming_lock.store(false, Ordering::Relaxed);
+                                }
                             } else if fb.requested_mode == 40
                                 && !newly_joined
                                 && fb.feedback_seq > 2
@@ -5386,6 +5508,7 @@ impl HostEngine {
                             telemetry.host_gaming_lock.load(Ordering::Relaxed),
                             host_state_seq,
                         );
+                        ever_sent_host_state = true;
                     }
                     if newly_joined {
                         audioshare_protocol::diagnostics::info(
@@ -5412,22 +5535,34 @@ impl HostEngine {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        Self::sync_targets_and_telemetry(
+                        let was_all_usb = cached_all_usb;
+                        let now_bye = Instant::now();
+                        let raw_worst = Self::sync_targets_and_telemetry(
                             &map,
                             &telemetry,
                             &mut cached_targets,
                             &mut cached_all_usb,
                             &mut cached_clean_wired_targets,
                             &mut cached_adaptive_wireless_targets,
-                            None,
+                            Some(now_bye),
                         );
                         if map.is_empty() {
-                            loss_governor = LossGovernor::new(Instant::now());
+                            loss_governor = LossGovernor::new(now_bye);
                             high_loss_gate = HighLossWindowGate::new();
                             bt_coex_10ms_gate.reset();
                             telemetry.bt_10ms_gate_active.store(false, Ordering::Relaxed);
                             reset_probe_gate(&mut probe_gate, "no_clients");
                             clean_link_promoter.update(0, 0, false, false, false, tick_now);
+                        } else if !was_all_usb && cached_all_usb {
+                            reset_governors_on_all_usb_transition(
+                                raw_worst,
+                                now_bye,
+                                &mut loss_governor,
+                                &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
+                                &mut probe_gate,
+                                &telemetry,
+                            );
                         } else if cached_all_usb {
                             reset_probe_gate(&mut probe_gate, "all_usb");
                         }
@@ -5468,6 +5603,7 @@ impl HostEngine {
                             ),
                         );
                     }
+                    let was_all_usb = cached_all_usb;
                     let now_sweep = Instant::now();
                     let raw_worst = Self::sync_targets_and_telemetry(
                         &map,
@@ -5488,6 +5624,17 @@ impl HostEngine {
                         reset_probe_gate(&mut probe_gate, "no_clients");
                         0
                     } else {
+                        if !was_all_usb && cached_all_usb {
+                            reset_governors_on_all_usb_transition(
+                                raw_worst,
+                                now_sweep,
+                                &mut loss_governor,
+                                &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
+                                &mut probe_gate,
+                                &telemetry,
+                            );
+                        }
                         // Only include clients with fresh feedback (< 3 s) so a
                         // crashed/disconnecting lossy peer cannot re-arm a 90 s
                         // hold for 9 seconds while waiting for the 10 s expiry.
@@ -5949,18 +6096,24 @@ impl HostEngine {
                 if dynamic_codec_mode == CodecMode::OpusRld {
                     let mut opus_ok = true;
                     if let Some(frame_size) = opus_frame_size_for_subframes(subframes_per_pkt) {
-                        for (sub_idx, sf) in f32_subframes.iter().enumerate().take(subframes_per_pkt)
-                        {
-                            let dst_start = sub_idx * SUBFRAME_STEREO_SAMPLES;
-                            opus_frame_f32[dst_start..dst_start + SUBFRAME_STEREO_SAMPLES]
-                                .copy_from_slice(sf);
-                        }
+                        let opus_in: &[f32] = if subframes_per_pkt == 1 {
+                            &f32_subframes[0][..]
+                        } else {
+                            for (sub_idx, sf) in
+                                f32_subframes.iter().enumerate().take(subframes_per_pkt)
+                            {
+                                let dst_start = sub_idx * SUBFRAME_STEREO_SAMPLES;
+                                opus_frame_f32[dst_start..dst_start + SUBFRAME_STEREO_SAMPLES]
+                                    .copy_from_slice(sf);
+                            }
+                            &opus_frame_f32[..frame_size.stereo_samples()]
+                        };
                         let opus_len = opus_encoder.as_mut().and_then(|encoder| {
                             encoder.encode_frame_f32(
-                                &opus_frame_f32[..frame_size.stereo_samples()],
+                                opus_in,
                                 frame_size,
                                 tx_bitrate_kbps,
-                                &mut enc_opus,
+                                &mut primary_bundle[primary_cursor + 2..],
                             )
                         });
                         match opus_len {
@@ -5968,10 +6121,7 @@ impl HostEngine {
                                 let len_be = (len as u16).to_be_bytes();
                                 primary_bundle[primary_cursor] = len_be[0];
                                 primary_bundle[primary_cursor + 1] = len_be[1];
-                                primary_cursor += 2;
-                                primary_bundle[primary_cursor..primary_cursor + len]
-                                    .copy_from_slice(&enc_opus[..len]);
-                                primary_cursor += len;
+                                primary_cursor += 2 + len;
                                 subframe_ranges[0] = (0, primary_cursor);
                                 opus_entry_count = 1;
                             }
@@ -5991,7 +6141,7 @@ impl HostEngine {
                                     &f32_subframes[sub_idx],
                                     tx_bitrate_kbps,
                                     subframes_per_pkt as u8,
-                                    &mut enc_primary,
+                                    &mut primary_bundle[primary_cursor + 2..],
                                 )
                             });
                             match opus_len {
@@ -5999,10 +6149,7 @@ impl HostEngine {
                                     let len_be = (len as u16).to_be_bytes();
                                     primary_bundle[primary_cursor] = len_be[0];
                                     primary_bundle[primary_cursor + 1] = len_be[1];
-                                    primary_cursor += 2;
-                                    primary_bundle[primary_cursor..primary_cursor + len]
-                                        .copy_from_slice(&enc_primary[..len]);
-                                    primary_cursor += len;
+                                    primary_cursor += 2 + len;
                                     subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                                 }
                                 None => {
@@ -6057,21 +6204,24 @@ impl HostEngine {
                         }
 
                         let entry_start = primary_cursor;
+                        let payload_start = primary_cursor + 2;
                         if dynamic_codec_mode == CodecMode::CompressedLowDelay {
                             encode_fec_subframe(&i16_subframes[sub_idx], &mut packet_fec[sub_idx]);
 
+                            let enc_out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES] =
+                                (&mut primary_bundle
+                                    [payload_start..payload_start + MAX_LOSSLESS_SUBFRAME_BYTES])
+                                    .try_into()
+                                    .unwrap();
                             let enc_len = encode_vbr_subframe(
                                 &i16_subframes[sub_idx],
                                 tx_bitrate_kbps,
-                                &mut enc_primary,
+                                enc_out,
                             );
                             let len_be = (enc_len as u16).to_be_bytes();
                             primary_bundle[primary_cursor] = len_be[0];
                             primary_bundle[primary_cursor + 1] = len_be[1];
-                            primary_cursor += 2;
-                            primary_bundle[primary_cursor..primary_cursor + enc_len]
-                                .copy_from_slice(&enc_primary[..enc_len]);
-                            primary_cursor += enc_len;
+                            primary_cursor = payload_start + enc_len;
                         } else if use_pcm24 {
                             // Keep SmartAuto's warm Opus lookahead primed while
                             // inside the 15 s cooldown window so a sudden Wi-Fi
@@ -6089,17 +6239,19 @@ impl HostEngine {
                             // Encode from the original f32 samples (not the i16
                             // noise-shaper output) so the lower 8 bits carry
                             // genuine 24-bit resolution when available.
+                            let enc_out: &mut [u8; MAX_LOSSLESS_PCM24_BYTES] =
+                                (&mut primary_bundle
+                                    [payload_start..payload_start + MAX_LOSSLESS_PCM24_BYTES])
+                                    .try_into()
+                                    .unwrap();
                             let enc_len = encode_lossless_pcm24_subframe(
                                 &f32_subframes[sub_idx],
-                                &mut enc_24,
+                                enc_out,
                             );
                             let len_be = (enc_len as u16).to_be_bytes();
                             primary_bundle[primary_cursor] = len_be[0];
                             primary_bundle[primary_cursor + 1] = len_be[1];
-                            primary_cursor += 2;
-                            primary_bundle[primary_cursor..primary_cursor + enc_len]
-                                .copy_from_slice(&enc_24[..enc_len]);
-                            primary_cursor += enc_len;
+                            primary_cursor = payload_start + enc_len;
 
                             if use_lpc_red_fec {
                                 let red_len = encode_lossless_side_fec(
@@ -6123,20 +6275,22 @@ impl HostEngine {
                                     tx_bitrate_kbps,
                                 );
                             }
+                            let enc_out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES] =
+                                (&mut primary_bundle
+                                    [payload_start..payload_start + MAX_LOSSLESS_SUBFRAME_BYTES])
+                                    .try_into()
+                                    .unwrap();
                             let enc_len =
-                                encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc_primary);
+                                encode_lossless_subframe(&i16_subframes[sub_idx], enc_out);
                             let len_be = (enc_len as u16).to_be_bytes();
                             primary_bundle[primary_cursor] = len_be[0];
                             primary_bundle[primary_cursor + 1] = len_be[1];
-                            primary_cursor += 2;
-                            primary_bundle[primary_cursor..primary_cursor + enc_len]
-                                .copy_from_slice(&enc_primary[..enc_len]);
-                            primary_cursor += enc_len;
+                            primary_cursor = payload_start + enc_len;
 
                             if use_lpc_red_fec {
                                 let red_len = encode_lossless_side_fec(
                                     &i16_subframes[sub_idx],
-                                    Some(&enc_primary[..enc_len]),
+                                    Some(&primary_bundle[payload_start..payload_start + enc_len]),
                                     LPC_RED_SLOT_BUDGET_BYTES,
                                     &mut packet_lpc_red[sub_idx],
                                 );
@@ -6282,6 +6436,7 @@ impl HostEngine {
                         &mut cached_adaptive_wireless_targets,
                         &mut loss_governor,
                         &mut high_loss_gate,
+                        &mut bt_coex_10ms_gate,
                         &mut probe_gate,
                         &mut any_peer_has_send_errors,
                     );
@@ -6459,6 +6614,7 @@ impl HostEngine {
                             &mut cached_adaptive_wireless_targets,
                             &mut loss_governor,
                             &mut high_loss_gate,
+                            &mut bt_coex_10ms_gate,
                             &mut probe_gate,
                             &mut any_peer_has_send_errors,
                         );
@@ -6569,6 +6725,7 @@ impl HostEngine {
                                 &mut cached_adaptive_wireless_targets,
                                 &mut loss_governor,
                                 &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
                                 &mut probe_gate,
                                 &mut any_peer_has_send_errors,
                             );
@@ -6600,15 +6757,18 @@ impl HostEngine {
                             &mut i16_subframes[sub_idx],
                         );
                         let entry_start = clean_cursor;
+                        let payload_start = clean_cursor + 2;
+                        let enc_out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES] =
+                            (&mut dual_lossless_bundle
+                                [payload_start..payload_start + MAX_LOSSLESS_SUBFRAME_BYTES])
+                                .try_into()
+                                .unwrap();
                         let enc_len =
-                            encode_lossless_subframe(&i16_subframes[sub_idx], &mut enc_primary);
+                            encode_lossless_subframe(&i16_subframes[sub_idx], enc_out);
                         let len_be = (enc_len as u16).to_be_bytes();
                         dual_lossless_bundle[clean_cursor] = len_be[0];
                         dual_lossless_bundle[clean_cursor + 1] = len_be[1];
-                        clean_cursor += 2;
-                        dual_lossless_bundle[clean_cursor..clean_cursor + enc_len]
-                            .copy_from_slice(&enc_primary[..enc_len]);
-                        clean_cursor += enc_len;
+                        clean_cursor = payload_start + enc_len;
                         dual_lossless_ranges[sub_idx] = (entry_start, clean_cursor);
                     }
                     let mut clean_hdr = hdr;
@@ -6643,6 +6803,7 @@ impl HostEngine {
                                 &mut cached_adaptive_wireless_targets,
                                 &mut loss_governor,
                                 &mut high_loss_gate,
+                                &mut bt_coex_10ms_gate,
                                 &mut probe_gate,
                                 &mut any_peer_has_send_errors,
                             );
@@ -6686,6 +6847,7 @@ impl HostEngine {
                                     &mut cached_adaptive_wireless_targets,
                                     &mut loss_governor,
                                     &mut high_loss_gate,
+                                    &mut bt_coex_10ms_gate,
                                     &mut probe_gate,
                                     &mut any_peer_has_send_errors,
                                 );
@@ -10125,6 +10287,7 @@ mod tests {
         let mut cached_adaptive_wireless = vec![dead_wifi];
         let mut loss_governor = LossGovernor::new(Instant::now());
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut any_peer_has_send_errors = false;
 
@@ -10143,6 +10306,7 @@ mod tests {
                 &mut cached_adaptive_wireless,
                 &mut loss_governor,
                 &mut high_loss_gate,
+                &mut bt_coex_10ms_gate,
                 &mut probe_gate,
                 &mut any_peer_has_send_errors,
             );
@@ -10512,6 +10676,7 @@ mod tests {
         let mut cached_clean_wired = Vec::new();
         let mut cached_adaptive_wireless = vec![peer];
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
         let mut any_err = true;
         reconcile_peer_send_outcomes(
             &[(peer, PeerSendOutcome::FatalRouteError)],
@@ -10523,6 +10688,7 @@ mod tests {
             &mut cached_adaptive_wireless,
             &mut gov_disc,
             &mut high_loss_gate,
+            &mut bt_coex_10ms_gate,
             &mut gate_disc,
             &mut any_err,
         );
@@ -11607,17 +11773,35 @@ mod tests {
         let mut last = (0u8, 0u8, false);
         let mut seq = 1u32;
 
-        // No targets: state updates without bumping seq.
-        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, false));
+        // No targets & never sent: state updates without bumping seq.
+        assert!(!advance_host_state_broadcast(
+            (2, 2, false),
+            &mut last,
+            &mut seq,
+            false,
+            false
+        ));
         assert_eq!(last, (2, 2, false));
         assert_eq!(seq, 1);
 
         // Unchanged state with targets: no broadcast, no bump.
-        assert!(!advance_host_state_broadcast((2, 2, false), &mut last, &mut seq, true));
+        assert!(!advance_host_state_broadcast(
+            (2, 2, false),
+            &mut last,
+            &mut seq,
+            true,
+            false
+        ));
         assert_eq!(seq, 1);
 
         // Changed state with active targets: broadcasts and bumps 1 -> 2.
-        assert!(advance_host_state_broadcast((1, 4, true), &mut last, &mut seq, true));
+        assert!(advance_host_state_broadcast(
+            (1, 4, true),
+            &mut last,
+            &mut seq,
+            true,
+            false
+        ));
         assert_eq!(last, (1, 4, true));
         assert_eq!(seq, 2);
     }
@@ -11870,9 +12054,9 @@ mod tests {
         let base_seq: u16 = 42;
         let primary_ts: u32 = 1_000_000;
 
-        // Verify wrap-around safety at u32::MAX as well.
-        assert_eq!(dual_tier_secondary_timestamp_us(primary_ts, 1), 1_000_001);
-        assert_eq!(dual_tier_secondary_timestamp_us(u32::MAX, 1), 0);
+        // Verify wrap-around safety at 0 as well.
+        assert_eq!(dual_tier_secondary_timestamp_us(primary_ts, 1), 999_999);
+        assert_eq!(dual_tier_secondary_timestamp_us(0, 1), u32::MAX);
 
         let plan = plan_dual_tier_fanout(QualityProfile::SmartAuto, CodecMode::OpusRld, 1, 1);
         let DualTierFanoutPlan::DualTier {
@@ -11911,7 +12095,7 @@ mod tests {
 
         assert_eq!(wireless_hdr.sequence, clean_hdr.sequence);
         assert_eq!(
-            clean_hdr.tx_timestamp_us.wrapping_sub(wireless_hdr.tx_timestamp_us),
+            wireless_hdr.tx_timestamp_us.wrapping_sub(clean_hdr.tx_timestamp_us),
             1
         );
 
@@ -12003,7 +12187,7 @@ mod tests {
 
         assert_eq!(dec_usb.header.mode, CodecMode::StudioLosslessLpc);
         assert_eq!(dec_usb.header.sequence, base_seq);
-        assert_eq!(dec_usb.header.tx_timestamp_us, primary_ts + 1);
+        assert_eq!(dec_usb.header.tx_timestamp_us, primary_ts - 1);
         assert_eq!(dec_usb.primary_payload, lossless_payload);
     }
 
@@ -12138,6 +12322,7 @@ mod tests {
         let mut cached_adaptive_wireless = vec![wifi_peer];
         let mut loss_governor = LossGovernor::new(Instant::now());
         let mut high_loss_gate = HighLossWindowGate::new();
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut any_err = true;
 
@@ -12152,6 +12337,7 @@ mod tests {
             &mut cached_adaptive_wireless,
             &mut loss_governor,
             &mut high_loss_gate,
+            &mut bt_coex_10ms_gate,
             &mut probe_gate,
             &mut any_err,
         );
@@ -12624,5 +12810,365 @@ mod tests {
             "peer IP must be present in kicked_clients cooldown map"
         );
         engine.stop();
+    }
+
+    #[test]
+    fn p8_sync_01_mute_preset_change_unmute_and_pin_swap_deliver_asulhst3() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let recv_state = |key: Option<&SessionKey>, min_seq: u32, want_preset: u8| -> Option<HostStatePacket> {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok((n, _)) = peer.recv_from(&mut buf) {
+                    if let Some(st) = HostStatePacket::decode_verified(&buf[..n], key) {
+                        if st.state_seq >= min_seq && st.stream_preset == want_preset {
+                            return Some(st);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Peer joins -> receives initial ASULHST3 (seq == 1, Balanced).
+        peer.send_to(CONTROL_MAGIC_HELLO, dest).unwrap();
+        let initial = recv_state(None, 1, StreamPreset::Balanced.as_u8())
+            .expect("initial HELLO must deliver ASULHST3");
+        let seq1 = initial.state_seq;
+
+        // 2. Mute the only peer -> cached_targets becomes empty.
+        engine.set_client_muted(peer_addr, true);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 3. Host changes preset to Audiophile while all targets are muted.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Audiophile.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::StudioLossless as u8, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 4. Unmute peer -> newly-active target must immediately receive ASULHST3
+        //    with strictly higher state_seq > seq1 and Audiophile preset.
+        engine.set_client_muted(peer_addr, false);
+        let after_unmute = recv_state(None, seq1 + 1, StreamPreset::Audiophile.as_u8())
+            .expect("unmuting after preset change must deliver ASULHST3 with bumped state_seq");
+        let seq2 = after_unmute.state_seq;
+        assert!(seq2 > seq1);
+
+        // 5. PIN swap clears clients -> cached_targets becomes empty again.
+        let pin = "246810";
+        let key = SessionKey::from_pin(pin);
+        engine.set_encryption_pin(Some(pin));
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 6. Host changes preset to Gaming while disconnected after PIN swap.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::LowLatencyCompressed as u8, Ordering::Relaxed);
+        engine
+            .telemetry
+            .host_gaming_lock
+            .store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 7. Peer reconnects with signed feedback under new PIN -> receives ASULHST3
+        //    with state_seq > seq2 and Gaming preset.
+        let fb = ClientFeedbackPacket {
+            feedback_seq: 1,
+            requested_mode: 0,
+            client_volume: 100,
+            ..ClientFeedbackPacket::default()
+        };
+        let mut fb_signed = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+        fb.encode_signed(Some(&key), &mut fb_signed);
+        peer.send_to(&fb_signed, dest).unwrap();
+        let after_pin = recv_state(Some(&key), seq2 + 1, StreamPreset::Gaming.as_u8())
+            .expect("reconnecting after PIN swap + preset change must deliver bumped ASULHST3");
+        assert!(after_pin.state_seq > seq2);
+        assert!(after_pin.gaming_lock);
+
+        engine.stop();
+    }
+
+    #[test]
+    fn p8_sync_02_remote_quality_profile_exiting_gaming_clears_host_gaming_lock() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut seq = 1u32;
+
+        let send_mode = |mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            peer.send_to(&pkt, dest).unwrap();
+        };
+
+        // Join and enter Gaming preset (requested_mode == 43).
+        send_mode(StreamPreset::Gaming.to_requested_mode(), &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
+        assert!(engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+        assert_eq!(
+            StreamPreset::from_u8(engine.telemetry.stream_preset.load(Ordering::Relaxed)),
+            StreamPreset::Gaming
+        );
+
+        // Remote QualityProfile command 2 (StudioLossless) exits Gaming -> Audiophile.
+        send_mode(2, &mut seq);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && engine.telemetry.host_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
+            "exiting Gaming via remote QualityProfile 1..=5 must clear host_gaming_lock"
+        );
+        assert!(
+            !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+            "exiting Gaming via remote QualityProfile 1..=5 must clear client_gaming_lock"
+        );
+        assert_eq!(
+            StreamPreset::from_u8(engine.telemetry.stream_preset.load(Ordering::Relaxed)),
+            StreamPreset::Audiophile
+        );
+        assert!(
+            !engine.clients.lock().unwrap().get(&peer_addr).unwrap().gaming_lock,
+            "per-peer gaming_lock must be cleared"
+        );
+
+        engine.stop();
+    }
+
+    #[test]
+    fn p8_sync_03_switching_off_gaming_clears_all_peer_gaming_locks() {
+        let (mut engine, port) = start_test_host();
+        let dest = SocketAddr::from(([127, 0, 0, 1], port));
+        let peer_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let addr_a = peer_a.local_addr().unwrap();
+        let addr_b = peer_b.local_addr().unwrap();
+
+        let send_mode = |sock: &UdpSocket, mode: u8, seq: &mut u32| {
+            let fb = ClientFeedbackPacket {
+                feedback_seq: *seq,
+                requested_mode: mode,
+                client_volume: 100,
+                ..ClientFeedbackPacket::default()
+            };
+            *seq += 1;
+            let mut pkt = [0u8; audioshare_protocol::wire::CONTROL_FEEDBACK_LEN];
+            fb.encode(&mut pkt);
+            sock.send_to(&pkt, dest).unwrap();
+        };
+
+        let mut seq_a = 1u32;
+        let mut seq_b = 1u32;
+        send_mode(&peer_a, StreamPreset::Gaming.to_requested_mode(), &mut seq_a);
+        send_mode(&peer_b, 0, &mut seq_b);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.active_clients_count.load(Ordering::Relaxed) < 2
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.telemetry.active_clients_count.load(Ordering::Relaxed), 2);
+        // Set gaming_lock = true on both peers directly to verify multi-peer clearing.
+        {
+            let mut map = engine.clients.lock().unwrap();
+            map.get_mut(&addr_a).unwrap().gaming_lock = true;
+            map.get_mut(&addr_b).unwrap().gaming_lock = true;
+        }
+        engine.telemetry.client_gaming_lock.store(true, Ordering::Relaxed);
+        engine.telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+
+        // 1. Host switches off Gaming -> both peers' gaming_lock and client_gaming_lock clear.
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+        engine
+            .telemetry
+            .quality_profile
+            .store(QualityProfile::SmartAuto as u8, Ordering::Relaxed);
+        engine.telemetry.host_gaming_lock.store(false, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.client_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+        {
+            let map = engine.clients.lock().unwrap();
+            assert!(!map.get(&addr_a).unwrap().gaming_lock);
+            assert!(!map.get(&addr_b).unwrap().gaming_lock);
+        }
+
+        // 2. Re-enable Gaming on both peers, then Peer A sends non-gaming StreamPreset (42 = Balanced).
+        {
+            let mut map = engine.clients.lock().unwrap();
+            map.get_mut(&addr_a).unwrap().gaming_lock = true;
+            map.get_mut(&addr_b).unwrap().gaming_lock = true;
+        }
+        engine.telemetry.client_gaming_lock.store(true, Ordering::Relaxed);
+        engine.telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+        engine
+            .telemetry
+            .stream_preset
+            .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(20));
+
+        send_mode(&peer_a, StreamPreset::Balanced.to_requested_mode(), &mut seq_a);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && engine.telemetry.client_gaming_lock.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
+        assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+        {
+            let map = engine.clients.lock().unwrap();
+            assert!(!map.get(&addr_a).unwrap().gaming_lock);
+            assert!(
+                !map.get(&addr_b).unwrap().gaming_lock,
+                "Peer B gaming_lock must also clear when Peer A switches off Gaming"
+            );
+        }
+
+        engine.stop();
+    }
+
+    #[test]
+    fn test_p8_dual01_split_per_subframe_nonce_disjointness() {
+        let base_timestamps = [0u32, 1, 5, 1_000_000, u32::MAX - 500, u32::MAX];
+        for &base_ts in &base_timestamps {
+            let mut secondary_ts = [0u32; 4];
+            for split_idx in 0..4u32 {
+                secondary_ts[split_idx as usize] =
+                    dual_tier_secondary_timestamp_us(base_ts, 1 + split_idx);
+            }
+            // All 4 secondary timestamps must be pairwise distinct.
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert_ne!(secondary_ts[i], secondary_ts[j]);
+                }
+            }
+            // Every secondary timestamp must be strictly disjoint from monotonic
+            // primary timestamps `base_ts.wrapping_add(dt)` for dt in 0..1000.
+            for dt in 0..1000u32 {
+                let primary_ts = base_ts.wrapping_add(dt);
+                for (split_idx, &sec_ts) in secondary_ts.iter().enumerate() {
+                    assert_ne!(
+                        primary_ts, sec_ts,
+                        "nonce collision at base_ts={base_ts}, dt={dt}, split_idx={split_idx}"
+                    );
+                }
+            }
+        }
+        // Explicit wraparound at base_ts == 0.
+        assert_eq!(dual_tier_secondary_timestamp_us(0, 1), u32::MAX);
+        assert_eq!(dual_tier_secondary_timestamp_us(0, 4), u32::MAX - 3);
+    }
+
+    #[test]
+    fn test_p8_dual02_all_usb_transition_resets_loss_and_bt_governors() {
+        let now = Instant::now();
+        let usb_peer: SocketAddr = "127.0.0.1:50501".parse().unwrap();
+        let wifi_peer: SocketAddr = "192.168.1.88:50502".parse().unwrap();
+
+        let mut map = HashMap::new();
+        map.insert(
+            usb_peer,
+            make_test_peer("127.0.0.1:50501", true, false, 0, 0, 300, 0),
+        );
+        let mut wifi = make_test_peer("192.168.1.88:50502", false, false, 150, 150, 15_000, 180);
+        wifi.consecutive_send_errors = ROUTE_ERROR_EVICT_THRESHOLD - 1;
+        map.insert(wifi_peer, wifi);
+
+        let clients = Mutex::new(map);
+        let telemetry = HostTelemetry::new();
+        let mut cached_targets = vec![usb_peer, wifi_peer];
+        let mut cached_all_usb = false;
+        let mut cached_clean_wired = vec![usb_peer];
+        let mut cached_adaptive_wireless = vec![wifi_peer];
+        let mut loss_governor = LossGovernor::new(now);
+        loss_governor.update(150, now);
+        assert_eq!(loss_governor.value, 150);
+
+        let mut high_loss_gate = HighLossWindowGate::new();
+        high_loss_gate.observe(150, 150, now);
+        high_loss_gate.observe(150, 150, now + Duration::from_secs(2));
+        assert!(high_loss_gate.allows_four_subframes());
+
+        let mut bt_coex_10ms_gate = BtCoex10msGate::new();
+        assert!(bt_coex_10ms_gate.update(true, 150, now));
+        telemetry.bt_10ms_gate_active.store(true, Ordering::Relaxed);
+
+        let mut probe_gate = SmartAutoProbeGate::new();
+        let mut any_err = true;
+
+        // Evict the congested Wi-Fi peer -> session transitions !was_all_usb -> cached_all_usb.
+        reconcile_peer_send_outcomes(
+            &[(wifi_peer, PeerSendOutcome::FatalRouteError)],
+            &clients,
+            &telemetry,
+            &mut cached_targets,
+            &mut cached_all_usb,
+            &mut cached_clean_wired,
+            &mut cached_adaptive_wireless,
+            &mut loss_governor,
+            &mut high_loss_gate,
+            &mut bt_coex_10ms_gate,
+            &mut probe_gate,
+            &mut any_err,
+        );
+
+        assert!(cached_all_usb, "remaining peer is USB");
+        assert_eq!(
+            loss_governor.value, 0,
+            "loss_governor must reset and re-seed from remaining USB peer's raw_worst (0)"
+        );
+        assert!(
+            !high_loss_gate.allows_four_subframes(),
+            "high_loss_gate must reset on transition to all-USB"
+        );
+        assert!(
+            !telemetry.bt_10ms_gate_active.load(Ordering::Relaxed),
+            "bt_10ms_gate_active must clear on transition to all-USB"
+        );
     }
 }

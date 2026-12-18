@@ -880,7 +880,7 @@ impl DiscoveryScanner {
                                     hosts.insert(
                                         host_addr,
                                         DiscoveredHost {
-                                            hostname: hostname.to_string(),
+                                            hostname: sanitize_beacon_host_label(hostname),
                                             addr: host_addr,
                                             is_usb,
                                             encrypted,
@@ -1270,6 +1270,7 @@ const MAX_ADB_TCP_SESSIONS: usize = 8;
 /// The socket's 200 ms read timeout still unblocks the worker sooner on
 /// shutdown; this is only a safety net against a stalled peer.
 const ADB_TCP_READ_DEADLINE: Duration = Duration::from_secs(2);
+const ADB_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded outbound ADB audio queue ceiling in 2.5 ms subframes (~35 ms).
 /// When USB stalls briefly, whole oldest UDP datagrams are shed before
@@ -1289,17 +1290,28 @@ impl Drop for AdbSessionSlot {
     }
 }
 
-/// Read a 2-byte big-endian frame length prefix while allowing the connection
-/// to remain idle between frames (`filled == 0`) as long as `alive` and
-/// `running` hold. Once the first byte of a frame arrives (`filled == 1`),
-/// enforces `ADB_TCP_READ_DEADLINE` so a half-open stalled peer still times out.
+/// Read a 2-byte big-endian frame length prefix with a bounded idle deadline
+/// (`ADB_TCP_IDLE_TIMEOUT`) when `filled == 0` so silent/stalled peers cannot
+/// pin an [`AdbSessionSlot`] indefinitely. Once the first byte of a frame
+/// arrives (`filled == 1`), enforces `ADB_TCP_READ_DEADLINE` so a half-open
+/// stalled peer times out promptly.
 fn read_frame_len_interruptible<T: Read>(
     reader: &mut T,
     alive: &AtomicBool,
     running: &AtomicBool,
 ) -> std::io::Result<u16> {
+    read_frame_len_interruptible_with_idle(reader, alive, running, ADB_TCP_IDLE_TIMEOUT)
+}
+
+fn read_frame_len_interruptible_with_idle<T: Read>(
+    reader: &mut T,
+    alive: &AtomicBool,
+    running: &AtomicBool,
+    idle_timeout: Duration,
+) -> std::io::Result<u16> {
     let mut len_buf = [0u8; 2];
     let mut filled = 0usize;
+    let idle_deadline = Instant::now() + idle_timeout;
     let mut partial_deadline: Option<Instant> = None;
     while filled < 2 {
         if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
@@ -1315,6 +1327,11 @@ fn read_frame_len_interruptible<T: Read>(
                     "ADB TCP length prefix read deadline exceeded",
                 ));
             }
+        } else if Instant::now() >= idle_deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ADB TCP idle read deadline exceeded",
+            ));
         }
         match reader.read(&mut len_buf[filled..]) {
             Ok(0) => {
@@ -1956,8 +1973,8 @@ fn validate_windows_softap_credentials(ssid: &str, password: &str) -> Result<(),
 /// process crashes or is killed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_windows_softap_script(ssid: &str, password: &str, parent_pid: u32) -> String {
-    let safe_ssid = ssid.replace('\'', "''");
-    let safe_pass = password.replace('\'', "''");
+    let safe_ssid = escape_powershell_single_quoted(ssid);
+    let safe_pass = escape_powershell_single_quoted(password);
     format!(
         "$ErrorActionPreference = 'Stop';          $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new();          $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive;          $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true;          $legacy = $pub.Advertisement.LegacySettings;          $legacy.IsEnabled = $true;          $legacy.Ssid = '{}';          $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new();          $cred.Password = '{}';          $legacy.Passphrase = $cred;          $pub.Start();          for ($i = 0; $i -lt 40; $i++) {{              $st = $pub.Status.ToString();              if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }}              if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }}              Start-Sleep -Milliseconds 100          }};          if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }};          while (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 5 }}",
         safe_ssid, safe_pass, parent_pid
@@ -2155,9 +2172,22 @@ fn normalize_windows_exe_path(raw: &str) -> String {
 }
 
 /// Escape a string for safe embedding inside a PowerShell single-quoted literal.
+/// PowerShell treats ASCII `'` plus Unicode single-quote delimiters
+/// (`\u{2018}`, `\u{2019}`, `\u{201A}`, `\u{201B}`) as string terminators;
+/// doubling all five prevents quote breakout in embedded literals.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn escape_powershell_single_quoted(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Build the PowerShell probe script that verifies:
@@ -4701,5 +4731,80 @@ mod tests {
         );
         assert_eq!(poll_calls, 3);
         assert_eq!(telemetry.now_playing(), None);
+    }
+
+    #[test]
+    fn test_p8_sec01_powershell_single_quote_escapes_unicode_quotes() {
+        let input = "a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f";
+        let escaped = escape_powershell_single_quoted(input);
+        assert_eq!(
+            escaped,
+            "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f"
+        );
+        let script = build_windows_softap_script("Net\u{2019};calc", "Pass\u{2018}1234", 999);
+        assert!(script.contains("$legacy.Ssid = 'Net\u{2019}\u{2019};calc';"));
+        assert!(script.contains("$cred.Password = 'Pass\u{2018}\u{2018}1234';"));
+    }
+
+    #[test]
+    fn test_p8_sec02_discovery_scanner_sanitizes_rx_beacon_hostname() {
+        let raw_hostname = "Evil\r\nHost\x1b[31m\0Name";
+        let sanitized = sanitize_beacon_host_label(raw_hostname);
+        assert!(!sanitized.chars().any(|c| c.is_control()));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\0'));
+        assert_eq!(sanitized, "EvilHost[31mName");
+
+        // Verify parse_beacon_fields_with_metadata + RX ingest sanitization end-to-end.
+        let crafted = "Bad\r\n\x07Host|48200|1";
+        let (parsed_host, port, encrypted, _mac, _np) =
+            parse_beacon_fields_with_metadata(crafted).expect("crafted beacon should parse");
+        assert_eq!(port, 48200);
+        assert!(encrypted);
+        let stored_hostname = sanitize_beacon_host_label(parsed_host);
+        assert_eq!(stored_hostname, "BadHost");
+    }
+
+    #[test]
+    fn test_p8_sec03_adb_tcp_idle_reader_times_out_and_releases_slot() {
+        struct AlwaysWouldBlock;
+        impl Read for AlwaysWouldBlock {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "idle",
+                ))
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(1));
+        let slot = AdbSessionSlot(Arc::clone(&active));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+        let mut reader = AlwaysWouldBlock;
+        let started = Instant::now();
+        let err = read_frame_len_interruptible_with_idle(
+            &mut reader,
+            &alive,
+            &running,
+            Duration::from_millis(60),
+        )
+        .expect_err("idle reader with filled == 0 must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle timeout should fire promptly"
+        );
+
+        drop(slot);
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            0,
+            "AdbSessionSlot must be released after idle timeout"
+        );
     }
 }
