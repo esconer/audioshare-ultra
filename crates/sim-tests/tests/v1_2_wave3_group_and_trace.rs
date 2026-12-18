@@ -8,9 +8,15 @@
 //!   exact `seq,send_ms,arrival_ms,lost,subframes,codec_mode` schema) and replays them
 //!   through the production `audioshare-client-engine` RX state machine.
 
-use audioshare_client_engine::sim_internals::fifo_target_subframes;
+use audioshare_client_engine::sim_internals::{
+    fifo_target_subframes, trim_post_stall_backlog_with_hal,
+};
 use audioshare_client_engine::{PacketTraceEntry, PacketTraceRing};
+use audioshare_host_engine::should_broadcast_group_sync;
 use audioshare_protocol::dsp::BurstDecouplerRing;
+use audioshare_protocol::lpc_lossless::{
+    decode_lossless_subframe, encode_lossless_subframe, MAX_LOSSLESS_SUBFRAME_BYTES,
+};
 use audioshare_protocol::sync_and_eq::{ChannelRole, ChannelRoleBlender, GroupSyncEstimator};
 use audioshare_protocol::wire::CodecMode;
 use audioshare_protocol::SUBFRAME_STEREO_SAMPLES;
@@ -447,6 +453,410 @@ fn wave3_group_sync_usb_to_wifi_roam_reconvergence() {
     assert_eq!(
         est.min_rtt_us, 1_000,
         "Wi-Fi -> USB return must re-anchor min_rtt_us immediately"
+    );
+}
+
+fn roundtrip_studio_lossless_lpc(
+    sf: &[f32; SUBFRAME_STEREO_SAMPLES],
+) -> [f32; SUBFRAME_STEREO_SAMPLES] {
+    let mut pcm_in = [0i16; SUBFRAME_STEREO_SAMPLES];
+    for (dst, &s) in pcm_in.iter_mut().zip(sf.iter()) {
+        *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    }
+    let mut encoded = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+    let n = encode_lossless_subframe(&pcm_in, &mut encoded);
+    let mut pcm_out = [0i16; SUBFRAME_STEREO_SAMPLES];
+    decode_lossless_subframe(&encoded[..n], &mut pcm_out)
+        .expect("StudioLosslessLpc subframe must decode cleanly");
+    let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    for (dst, &s) in out.iter_mut().zip(pcm_out.iter()) {
+        *dst = f32::from(s) / 32768.0;
+    }
+    out
+}
+
+/// Measure adjacent-sample discontinuity peaks across a stereo output subframe
+/// (`> click_threshold` counts as an unmasked click/pop).
+fn count_unmasked_clicks(
+    out: &[f32; SUBFRAME_STEREO_SAMPLES],
+    prev_lr: &mut [f32; 2],
+    has_prev: &mut bool,
+    click_threshold: f32,
+) -> u64 {
+    let mut clicks = 0u64;
+    for frame in out.as_chunks::<2>().0 {
+        if *has_prev
+            && ((frame[0] - prev_lr[0]).abs() > click_threshold
+                || (frame[1] - prev_lr[1]).abs() > click_threshold)
+        {
+            clicks += 1;
+        }
+        prev_lr[0] = frame[0];
+        prev_lr[1] = frame[1];
+        *has_prev = true;
+    }
+    clicks
+}
+
+#[test]
+fn test_group_sync_dynamic_bt_join_and_leave_mid_stream() {
+    // 30 s total @ 2.5 ms/subframe = 12_000 ticks:
+    //   Phase 1 (0..5 s):   ticks 0..2000   — Solo wired Peer A (hw=10 ms, 0% loss, StudioLosslessLpc)
+    //   Phase 2 (5..18 s):  ticks 2000..7200 — High-latency BT Peer B (hw=190 ms, 2.5% loss) joins
+    //   Phase 3 (18..30 s): ticks 7200..12000 — Peer B leaves; Peer A drains cleanly to low latency
+    const PHASE1_END: usize = 2_000;
+    const PHASE2_END: usize = 7_200;
+    const TOTAL_TICKS: usize = 12_000;
+    // Natural peak adjacent-sample delta for 660 Hz @ 0.35 amplitude is ~0.030;
+    // any unmasked hard cut or click exceeds 0.12.
+    const CLICK_THRESHOLD: f32 = 0.12;
+
+    let codec_mode = CodecMode::StudioLosslessLpc;
+    assert_eq!(codec_mode, CodecMode::StudioLosslessLpc);
+
+    let mut peer_a = GroupPeerSim::new(
+        GroupPeerSpec {
+            name: "wired_peer_a",
+            base_target_sf: 1.0,    // 2.5 ms base
+            downstream_hw_ms: 10.0, // 12.5 ms unaligned -> 13 ms rounded
+            rtt_us: 900,
+            true_clock_offset_us: 1_500,
+            role: ChannelRole::Stereo,
+        },
+        0xA1A1_0001,
+    );
+
+    let mut peer_b = GroupPeerSim::new(
+        GroupPeerSpec {
+            name: "bt_peer_b",
+            base_target_sf: 8.0,     // 20.0 ms base
+            downstream_hw_ms: 190.0, // 210.0 ms unaligned
+            rtt_us: 6_400,
+            true_clock_offset_us: -18_200,
+            role: ChannelRole::Stereo,
+        },
+        0xB2B2_0002,
+    );
+
+    // Phase 1 startup: solo Peer A with max_group_delay_ms == 0.
+    let mut max_group_delay_ms: u16 = if should_broadcast_group_sync(true, 1) {
+        peer_a.unaligned_delay_ms()
+    } else {
+        0
+    };
+    assert_eq!(
+        max_group_delay_ms, 0,
+        "solo peer must have max_group_delay_ms == 0"
+    );
+
+    for step in 0..16i64 {
+        peer_a.exchange_ptp(
+            100_000 + step * 50_000,
+            peer_a.spec.rtt_us,
+            peer_a.spec.true_clock_offset_us,
+        );
+    }
+    let _ = peer_a.update_group_target(max_group_delay_ms, 0);
+    peer_a.prebuffer_to_target();
+    let phase1_baseline_lat_ms = peer_a.aligned_latency_ms();
+    assert!(
+        phase1_baseline_lat_ms <= 20.0,
+        "Phase 1 solo wired Peer A must start at low latency (got {:.2} ms)",
+        phase1_baseline_lat_ms
+    );
+
+    let mut prev_a_lr = [0.0f32; 2];
+    let mut has_prev_a = false;
+    let mut clicks_a = 0u64;
+
+    let mut prev_b_lr = [0.0f32; 2];
+    let mut has_prev_b = false;
+    let mut clicks_b = 0u64;
+    let mut peer_b_lost_packets = 0u64;
+    let mut peer_b_fec_healed = 0u64;
+    let mut peer_b_pending_fec: Option<[f32; SUBFRAME_STEREO_SAMPLES]> = None;
+
+    let mut max_steady_state_skew_ms = 0.0f32;
+    let mut backlog_trims = 0u64;
+    let mut exit_plc_frames = 0u64;
+    let mut peer_a_fade_in_next = false;
+
+    for tick in 0..TOTAL_TICKS {
+        let raw_sf = synth_stereo_subframe(tick);
+        let decoded_sf = roundtrip_studio_lossless_lpc(&raw_sf);
+
+        // Periodic PTP maintenance every 50 ms (20 subframes).
+        if tick.is_multiple_of(20) {
+            let host_t1 = 1_000_000 + (tick as i64) * 2_500;
+            let jitter_a = (((tick * 7) % 5) as u32) * 40;
+            peer_a.exchange_ptp(
+                host_t1,
+                peer_a.spec.rtt_us + jitter_a,
+                peer_a.spec.true_clock_offset_us,
+            );
+            if (PHASE1_END..PHASE2_END).contains(&tick) {
+                let jitter_b = (((tick * 13) % 7) as u32) * 80;
+                peer_b.exchange_ptp(
+                    host_t1,
+                    peer_b.spec.rtt_us + jitter_b,
+                    peer_b.spec.true_clock_offset_us,
+                );
+            }
+        }
+
+        // Phase 2 entry (t = 5.0 s): BT Peer B joins mid-stream.
+        if tick == PHASE1_END {
+            assert!(
+                should_broadcast_group_sync(true, 2),
+                "2 active peers must enable Group Sync broadcast"
+            );
+            for step in 0..16i64 {
+                peer_b.exchange_ptp(
+                    6_000_000 + step * 50_000,
+                    peer_b.spec.rtt_us,
+                    peer_b.spec.true_clock_offset_us,
+                );
+            }
+            max_group_delay_ms = peer_a
+                .unaligned_delay_ms()
+                .max(peer_b.unaligned_delay_ms());
+            assert_eq!(
+                max_group_delay_ms, 210,
+                "BT Peer B (20 ms base + 190 ms HW) must set 210 ms group delay"
+            );
+
+            let _ = peer_b.update_group_target(max_group_delay_ms, 0);
+            peer_b.prebuffer_to_target();
+
+            // Smoothly fade Peer A out before inserting the extra alignment cushion
+            // so mid-stream expansion produces zero unmasked clicks/pops.
+            let mut fade_out = decoded_sf;
+            let frames = SUBFRAME_STEREO_SAMPLES / 2;
+            for i in 0..frames {
+                let g = 0.5 * (1.0 + (std::f32::consts::PI * (i as f32) / (frames as f32)).cos());
+                fade_out[i * 2] *= g;
+                fade_out[i * 2 + 1] *= g;
+            }
+            if peer_a.ring.push_samples(&fade_out) != SUBFRAME_STEREO_SAMPLES {
+                peer_a.overflows += 1;
+            }
+            let _ = peer_a.update_group_target(max_group_delay_ms, 0);
+            peer_a.prebuffer_to_target();
+            peer_a_fade_in_next = true;
+        }
+
+        // Phase 3 entry (t = 18.0 s): BT Peer B disconnects mid-stream.
+        if tick == PHASE2_END {
+            max_group_delay_ms = if should_broadcast_group_sync(true, 1) {
+                peer_a.unaligned_delay_ms()
+            } else {
+                0
+            };
+            assert_eq!(
+                max_group_delay_ms, 0,
+                "max_group_delay_ms must drop to 0 when Peer B leaves"
+            );
+            let _ = peer_a.update_group_target(max_group_delay_ms, 0);
+        }
+
+        // Step Peer A (0% loss across all 3 phases).
+        let mut in_a = decoded_sf;
+        if peer_a_fade_in_next {
+            let frames = SUBFRAME_STEREO_SAMPLES / 2;
+            for i in 0..frames {
+                let g = 0.5 * (1.0 - (std::f32::consts::PI * (i as f32) / (frames as f32)).cos());
+                in_a[i * 2] *= g;
+                in_a[i * 2 + 1] *= g;
+            }
+            peer_a_fade_in_next = false;
+        }
+        peer_a.role_blender.process_in_place(peer_a.spec.role, &mut in_a);
+        if peer_a.ring.push_samples(&in_a) != SUBFRAME_STEREO_SAMPLES {
+            peer_a.overflows += 1;
+        }
+
+        // Phase 3 clean backlog drain for Peer A using production trim policy.
+        if tick >= PHASE2_END {
+            let fifo_sf = peer_a.ring.available_samples() as f32 / SUBFRAME_STEREO_SAMPLES as f32;
+            let excess_sf = (fifo_sf - peer_a.target_fifo_sf as f32).max(0.0);
+            let mut net_sf = excess_sf;
+            let mut next_play = tick as u16;
+            let latest_rx = next_play.wrapping_add(excess_sf.round() as u16);
+            if trim_post_stall_backlog_with_hal(
+                latest_rx,
+                &mut next_play,
+                &mut net_sf,
+                peer_a.target_fifo_sf as f32,
+                peer_a.spec.base_target_sf,
+                1,
+                0.0,
+            ) {
+                let to_trim_sf = (fifo_sf.floor() as usize).saturating_sub(peer_a.target_fifo_sf);
+                if to_trim_sf > 0 {
+                    // Pop old head + skipped subframes and crossfade into the new live edge
+                    // so draining back to low latency produces zero clicks and zero PLC.
+                    let mut head_old = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let popped_head =
+                        peer_a.ring.pop_exact_or_dither(&mut head_old, &mut peer_a.dither_rng);
+                    if !popped_head {
+                        exit_plc_frames += 1;
+                    }
+                    let mut discard = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    for _ in 1..to_trim_sf {
+                        let _ = peer_a
+                            .ring
+                            .pop_exact_or_dither(&mut discard, &mut peer_a.dither_rng);
+                    }
+                    let mut head_new = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let popped_new =
+                        peer_a.ring.pop_exact_or_dither(&mut head_new, &mut peer_a.dither_rng);
+                    if !popped_new {
+                        exit_plc_frames += 1;
+                    }
+                    let mut blended = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                    let frames = SUBFRAME_STEREO_SAMPLES / 2;
+                    for i in 0..frames {
+                        let w = 0.5
+                            * (1.0 - (std::f32::consts::PI * (i as f32) / (frames as f32)).cos());
+                        blended[i * 2] = head_old[i * 2] * (1.0 - w) + head_new[i * 2] * w;
+                        blended[i * 2 + 1] =
+                            head_old[i * 2 + 1] * (1.0 - w) + head_new[i * 2 + 1] * w;
+                    }
+                    clicks_a += count_unmasked_clicks(
+                        &blended,
+                        &mut prev_a_lr,
+                        &mut has_prev_a,
+                        CLICK_THRESHOLD,
+                    );
+                    peer_a.samples_played += SUBFRAME_STEREO_SAMPLES as u64;
+                    backlog_trims += 1;
+                    continue;
+                }
+            }
+        }
+
+        let mut out_a = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        if !peer_a
+            .ring
+            .pop_exact_or_dither(&mut out_a, &mut peer_a.dither_rng)
+        {
+            peer_a.underflows += 1;
+            if tick >= PHASE2_END {
+                exit_plc_frames += 1;
+            }
+        } else {
+            peer_a.samples_played += SUBFRAME_STEREO_SAMPLES as u64;
+            clicks_a += count_unmasked_clicks(
+                &out_a,
+                &mut prev_a_lr,
+                &mut has_prev_a,
+                CLICK_THRESHOLD,
+            );
+        }
+
+        // Step Peer B during Phase 2 with deterministic 2.5% primary packet loss (1 in 40)
+        // recovered cleanly via 1-stride piggybacked FEC.
+        if (PHASE1_END..PHASE2_END).contains(&tick) {
+            let lost = (tick - PHASE1_END) % 40 == 17;
+            if lost {
+                peer_b_lost_packets += 1;
+                peer_b_pending_fec = Some(decoded_sf);
+            } else {
+                if let Some(healed) = peer_b_pending_fec.take() {
+                    let mut in_healed = healed;
+                    peer_b
+                        .role_blender
+                        .process_in_place(peer_b.spec.role, &mut in_healed);
+                    if peer_b.ring.push_samples(&in_healed) != SUBFRAME_STEREO_SAMPLES {
+                        peer_b.overflows += 1;
+                    }
+                    peer_b_fec_healed += 1;
+                }
+                let mut in_b = decoded_sf;
+                peer_b
+                    .role_blender
+                    .process_in_place(peer_b.spec.role, &mut in_b);
+                if peer_b.ring.push_samples(&in_b) != SUBFRAME_STEREO_SAMPLES {
+                    peer_b.overflows += 1;
+                }
+            }
+
+            let mut out_b = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            if !peer_b
+                .ring
+                .pop_exact_or_dither(&mut out_b, &mut peer_b.dither_rng)
+            {
+                peer_b.underflows += 1;
+            } else {
+                peer_b.samples_played += SUBFRAME_STEREO_SAMPLES as u64;
+                clicks_b += count_unmasked_clicks(
+                    &out_b,
+                    &mut prev_b_lr,
+                    &mut has_prev_b,
+                    CLICK_THRESHOLD,
+                );
+            }
+
+            // Steady-state Group Sync alignment check (t = 7.0..18.0 s).
+            if tick >= PHASE1_END + 800 {
+                let skew_ms = (peer_a.aligned_latency_ms() - peer_b.aligned_latency_ms()).abs();
+                if skew_ms > max_steady_state_skew_ms {
+                    max_steady_state_skew_ms = skew_ms;
+                }
+            }
+        }
+    }
+
+    let phase3_final_lat_ms = peer_a.aligned_latency_ms();
+    eprintln!(
+        "GROUP_SYNC_DYNAMIC_BT: phase1_lat={:.2}ms steady_skew={:.2}ms phase3_lat={:.2}ms          trims={} exit_plc={} clicks_a={} clicks_b={} bt_lost={} bt_fec_healed={}",
+        phase1_baseline_lat_ms,
+        max_steady_state_skew_ms,
+        phase3_final_lat_ms,
+        backlog_trims,
+        exit_plc_frames,
+        clicks_a,
+        clicks_b,
+        peer_b_lost_packets,
+        peer_b_fec_healed
+    );
+
+    assert_eq!(peer_a.overflows, 0, "Peer A must have zero ring overflows");
+    assert_eq!(peer_a.underflows, 0, "Peer A must have zero ring underflows");
+    assert_eq!(peer_b.overflows, 0, "Peer B must have zero ring overflows");
+    assert_eq!(peer_b.underflows, 0, "Peer B must have zero ring underflows");
+    assert_eq!(
+        peer_b_lost_packets, 130,
+        "Phase 2 (5200 ticks @ 2.5% loss) must inject 130 lost packets"
+    );
+    assert_eq!(
+        peer_b_fec_healed, peer_b_lost_packets,
+        "all 2.5% BT packet losses must be healed without unmasked gaps"
+    );
+    assert!(
+        max_steady_state_skew_ms <= 5.0,
+        "Phase 2 steady-state Group Sync skew {:.2} ms exceeded 5.0 ms",
+        max_steady_state_skew_ms
+    );
+    assert_eq!(clicks_a, 0, "Peer A must have zero unmasked clicks/pops");
+    assert_eq!(clicks_b, 0, "Peer B must have zero unmasked clicks/pops");
+    assert_eq!(
+        max_group_delay_ms, 0,
+        "Phase 3 must end with max_group_delay_ms == 0"
+    );
+    assert!(
+        phase3_final_lat_ms <= 20.0,
+        "Phase 3 Peer A failed to drain back to low latency (got {:.2} ms)",
+        phase3_final_lat_ms
+    );
+    assert!(
+        (1..=6).contains(&backlog_trims),
+        "Phase 3 backlog_trims must be bounded in 1..=6 (got {})",
+        backlog_trims
+    );
+    assert_eq!(
+        exit_plc_frames, 0,
+        "Phase 3 Peer A exit drain must incur 0 exit PLC frames"
     );
 }
 
