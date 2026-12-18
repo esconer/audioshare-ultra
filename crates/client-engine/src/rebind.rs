@@ -1,0 +1,230 @@
+use super::*;
+
+/// Whether the link uses wired USB tethering (no 2.4 GHz Wi-Fi/BT contention).
+#[inline]
+pub fn is_usb_link(target_buffer_subframes: f32) -> bool {
+    target_buffer_subframes <= 2.5
+}
+
+/// Configured minimum network cushion before the sender's framing is known.
+#[inline]
+pub fn configured_wifi_floor(target_buffer_subframes: f32) -> f32 {
+    if is_usb_link(target_buffer_subframes) {
+        // 15.0 ms USB floor leaves 10.0 ms above the 5.0 ms PLC watermark,
+        // absorbing Linux 11-12 ms PipeWire and Windows 10 ms WASAPI quanta
+        // with zero PLC flickers.
+        6.0
+    } else {
+        target_buffer_subframes.max(6.0)
+    }
+}
+
+/// Route-aware Wi-Fi floor: BT+Wi-Fi lifts the floor to 12.0 sf (30.0 ms, +15 ms
+/// over the 15 ms Wi-Fi baseline) for 2.4 GHz shared-antenna coexistence stalls,
+/// while non-BT Wi-Fi and wired USB keep `configured_floor` unchanged.
+#[inline]
+pub fn bt_coex_floor_for_link(configured_floor: f32, bt_coex_active: bool) -> f32 {
+    if bt_coex_active {
+        configured_floor.max(12.0)
+    } else {
+        configured_floor
+    }
+}
+
+
+/// Floor that covers one sender packet plus one subframe of margin.
+///
+/// Tracking the current framing instead of ratcheting upward lets the client
+/// return to 2.5/5 ms framing after a SmartAuto excursion into 10 ms mode.
+#[inline]
+pub fn wifi_floor_for_packet(configured_floor: f32, subframe_count: u8) -> f32 {
+    configured_floor.max((subframe_count.max(1) as f32) * 2.0 + 1.0)
+}
+
+
+/// Returns `true` when a UDP `send_to` error indicates a broken or roamed
+/// network route (e.g. Wi-Fi roam or sleep/wake leaving an ephemeral socket
+/// bound to a stale interface/source IP).
+pub(super) fn is_udp_route_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::NetworkDown
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        if code == libc::ENETDOWN
+            || code == libc::EHOSTUNREACH
+            || code == libc::ENETUNREACH
+            || code == libc::ECONNREFUSED
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rebinds a non-blocking client UDP socket to an ephemeral wildcard address
+/// matching `server_addr`'s address family (`0.0.0.0:0` or `[::]:0`) with the
+/// same real-time socket options used at startup.
+pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let bind_addr: SocketAddr = if server_addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let sock = UdpSocket::bind(bind_addr)?;
+    let _ = configure_realtime_udp_socket(&sock);
+    sock.set_nonblocking(true)?;
+    let _ = sock.set_read_timeout(Some(Duration::from_micros(1000)));
+    Ok(sock)
+}
+
+/// Executes a UDP socket rebind against `staged_handoff_target.unwrap_or(*config_server_addr)`.
+///
+/// Commits `config_server_addr`, `effective_server_addr`, `active_server_addr`,
+/// `usb_link`, `configured_floor`, `initial_wifi_floor`, and `current_target`
+/// only after `bind_fn` succeeds so a failed socket bind never corrupts or
+/// bricks an active Wi-Fi session.
+#[inline]
+pub(crate) fn is_usb_or_loopback_addr(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback() || audioshare_host_engine::is_usb_subnet_ip(addr.ip())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_udp_rebind<S, F>(
+    departing_socket: Option<&UdpSocket>,
+    staged_handoff_target: Option<SocketAddr>,
+    config_server_addr: &mut SocketAddr,
+    effective_server_addr: &mut SocketAddr,
+    active_server_addr: &Mutex<SocketAddr>,
+    usb_link: &mut bool,
+    configured_floor: &mut f32,
+    last_pkt_subframe_count: u8,
+    initial_wifi_floor: &mut f32,
+    current_target: &mut f32,
+    active_key: Option<&SessionKey>,
+    bye_seq: u32,
+    bind_fn: F,
+) -> std::io::Result<S>
+where
+    F: FnOnce(SocketAddr) -> std::io::Result<S>,
+{
+    let candidate_target = staged_handoff_target.unwrap_or(*config_server_addr);
+    let new_socket = bind_fn(candidate_target)?;
+    // Send a best-effort BYE on the departing socket before committing the
+    // replacement socket/target so the host immediately evicts the old peer
+    // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
+    if let Some(old_sock) = departing_socket {
+        if let Some(key) = active_key {
+            let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+            auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+            auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+            auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
+            let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
+        } else {
+            let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+        }
+    }
+    if let Some(new_target) = staged_handoff_target {
+        *config_server_addr = new_target;
+        *effective_server_addr = new_target;
+        *active_server_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = new_target;
+        let target_is_usb = is_usb_or_loopback_addr(new_target);
+        *usb_link = target_is_usb;
+        if target_is_usb {
+            *configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+            let usb_floor =
+                wifi_floor_for_packet(USB_ADAPTIVE_MIN_SUBFRAMES, last_pkt_subframe_count)
+                    .clamp(USB_ADAPTIVE_MIN_SUBFRAMES, USB_ADAPTIVE_MAX_SUBFRAMES);
+            *initial_wifi_floor = usb_floor;
+            *current_target = current_target.clamp(usb_floor, USB_ADAPTIVE_MAX_SUBFRAMES);
+        } else {
+            let wifi_min = configured_floor.max(6.0);
+            *configured_floor = wifi_min;
+            let wifi_floor = wifi_floor_for_packet(wifi_min, last_pkt_subframe_count);
+            *initial_wifi_floor = wifi_floor;
+            *current_target = current_target.max(wifi_floor);
+        }
+    }
+    Ok(new_socket)
+}
+
+/// Rebuild a freshly signed `ClientFeedbackPacket` immediately after a
+/// successful UDP socket rebind so the new link (especially a Wi-Fi -> USB
+/// handoff where `usb_link` flipped to `true`) advertises the updated
+/// USB-aligned `hardware_delay_ms` and zeroed pre-handoff Wi-Fi loss/jitter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_post_rebind_feedback(
+    mut fb: ClientFeedbackPacket,
+    feedback_seq: &mut u32,
+    usb_link: bool,
+    gaming_lock_now: bool,
+    last_pkt_subframe_count: u8,
+    adaptive_wifi_subframes: f32,
+    last_hal_burst_sf: f32,
+    raw_hw_delay_ms: u16,
+    bt_delay_ms: u16,
+    active_key: Option<&SessionKey>,
+) -> [u8; CONTROL_FEEDBACK_LEN] {
+    *feedback_seq = feedback_seq.wrapping_add(1).max(1);
+    fb.feedback_seq = *feedback_seq;
+    if matches!(fb.requested_mode, 20..=22) {
+        fb.requested_mode = 0;
+    }
+    fb.fec_rate_permille = 0;
+    fb.true_loss_permille = 0;
+    fb.late_drop_permille = 0;
+    fb.jitter_p95_us = 0;
+    fb.owd_gradient_ms_x10 = 0;
+    let base_target_for_fb = (if gaming_lock_now {
+        gaming_base_target_subframes(last_pkt_subframe_count, 0.0)
+    } else {
+        adaptive_wifi_subframes
+    })
+    .max(
+        last_hal_burst_sf
+            + hal_burst_margin_for_mode(last_hal_burst_sf, usb_link, gaming_lock_now),
+    );
+    let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
+    fb.hardware_delay_ms =
+        effective_unaligned_delay_ms(base_fifo_for_fb, raw_hw_delay_ms.max(bt_delay_ms));
+    let mut out = [0u8; CONTROL_FEEDBACK_LEN];
+    fb.encode_signed(active_key, &mut out);
+    out
+}
+
+
+/// Raises the Wi-Fi adaptive decay floor above recurring AP batching clumps
+/// when `OwdTracker`'s 95th-percentile jitter (`jitter_p95_us`) is elevated
+/// (`>= 8 ms`), even though the RFC3550 EWMA (`jitter_estimate_us`) ignores
+/// batched packets. Leaves clean Wi-Fi (`jitter_p95_us < 8 ms`) untouched.
+#[inline]
+pub fn wifi_jitter_p95_floor(base_floor: f32, jitter_p95_us: u16, pkt_subframes: u8) -> f32 {
+    if jitter_p95_us < 8_000 {
+        return base_floor;
+    }
+    let jitter_sf = (jitter_p95_us as f32) / 2500.0;
+    let clump_floor = (jitter_sf * 1.5 + (pkt_subframes.max(1) as f32) + 1.5).min(20.0);
+    base_floor.max(clump_floor)
+}
+
+pub const USB_ADAPTIVE_MIN_SUBFRAMES: f32 = 6.0;
+pub const USB_ADAPTIVE_MAX_SUBFRAMES: f32 = 12.0;
+
+#[inline]
+pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
+    if usb_link {
+        Duration::from_millis(1_500)
+    } else {
+        Duration::from_millis(wifi_ms)
+    }
+}
+

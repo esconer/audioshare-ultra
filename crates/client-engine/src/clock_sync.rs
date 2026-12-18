@@ -1,0 +1,1534 @@
+use super::*;
+
+/// Emergency PLC is allowed only after the output decoupler has less than one
+/// 2.5 ms subframe of real audio left. Keeping a full subframe of margin
+/// (instead of the old two) stops a slightly late packet from triggering
+/// WSOLA while the DAC still has audio it can play.
+pub const PLC_EMERGENCY_WATERMARK_SUBFRAMES: usize = 1;
+
+/// Minimum post-stall fast-forward headroom above `target_buf`, in 2.5 ms
+/// subframes. The old fixed `+16` allowance let one Wi-Fi stall leave up to
+/// 40 ms of permanent playback latency behind; the +6 floor keeps the
+/// historical bound for 1-2 subframe framing.
+pub const MIN_BACKLOG_OVER_TARGET_SUBFRAMES: f32 = 6.0;
+
+/// Post-stall headroom for the sender's current framing.
+///
+/// A 20 ms OS capture callback can hand the host two 10 ms packets at once,
+/// and Wi-Fi can aggregate them into one 8-subframe arrival. With a fixed +6
+/// cap that normal burst was mistaken for a post-stall backlog and
+/// `trim_post_stall_backlog` skipped the playhead by 2 subframes (5 ms). Two
+/// packets plus one subframe of FIFO rounding/scheduling margin keeps the
+/// fast-forward for genuine stalls only.
+#[inline]
+pub fn max_backlog_over_target_subframes(pkt_subframes: u8) -> f32 {
+    let pkt = pkt_subframes.max(1) as f32;
+    (pkt * 2.0 + 2.0).max(MIN_BACKLOG_OVER_TARGET_SUBFRAMES)
+}
+
+
+/// Extra post-drain HAL headroom in subframes above `hal_burst_sf`.
+///
+/// Large bursts (`>= 15 ms` such as 20 ms BT A2DP and 26.7 ms Dolby) drain
+/// 8-10.7 sf per callback, so `+7.0 sf` (`17.5 ms`) keeps the ring safely
+/// above the `5.0 ms` PLC watermark across Linux `8-12 ms` PipeWire quanta
+/// plus USB scheduling jitter. Smaller wired USB bursts keep `+3.0 sf`
+/// (`7.5 ms`) and smaller Wi-Fi bursts keep `+4.0 sf` (`10.0 ms`, aligning a
+/// `5.0 ms` HAL burst cleanly with the `6.0 sf` / `15.0 ms` Wi-Fi floor).
+#[inline]
+pub fn hal_burst_margin_for_link(hal_burst_sf: f32, usb_link: bool) -> f32 {
+    if hal_burst_sf >= 6.0 {
+        7.0
+    } else if usb_link {
+        3.0
+    } else {
+        4.0
+    }
+}
+
+/// Mode-aware HAL headroom in subframes above `hal_burst_sf`.
+///
+/// Strictly inside `StreamPreset::Gaming` (`gaming_lock = true`) on clean wired
+/// USB links with `hal <= 5 ms` (`hal_burst_sf <= 2.0`), tightens headroom to
+/// `2.0 sf` (`5.0 ms`) so `hal_burst_sf + hal_margin_sf = 4.0 sf` (`10.0 ms`)
+/// aligns with `gaming_base_target_subframes(1, 0.0)` and prebuffers at `4.0 sf`
+/// without affecting Balanced or Audiophile/Hi-Fi modes.
+#[inline]
+pub fn hal_burst_margin_for_mode(hal_burst_sf: f32, usb_link: bool, gaming_lock: bool) -> f32 {
+    if gaming_lock && usb_link && hal_burst_sf <= 2.0 {
+        2.0
+    } else {
+        hal_burst_margin_for_link(hal_burst_sf, usb_link)
+    }
+}
+
+/// Fast-attack cushion expansion for single-packet Wi-Fi stalls (signal-bar
+/// drops, 802.11 MCS rate shifts, and AP recovery bursts).
+///
+/// Standard RFC 3550 EWMA (1/16 gain) barely moves on an isolated 35-80 ms
+/// signal drop, leaving the cushion too small when the AP dumps the queued
+/// recovery burst right afterwards (which tripped `trim_post_stall_backlog`
+/// and skipped live audio). Expanding immediately on any >=18 ms stall lets
+/// the recovery burst land cleanly inside the buffer with zero crack.
+/// A stall of `D` ms drains `D` ms of audio from the buffer while the sender
+/// keeps transmitting, so the recovery burst is covered by a TOTAL cushion of
+/// about `D` plus one subframe of margin. The old formula added 1.15x `D` on
+/// top of the floor, which overshot the route's cushion ceiling on a single
+/// Wi-Fi hiccup and then took ~90 s to decay back (170 ms -> 70 ms of audible
+/// lag after every connect or signal dip).
+#[inline]
+pub fn spike_cushion_subframes_with_hal(
+    initial_floor: f32,
+    raw_transit_delta_us: f32,
+    hal_burst_sf: f32,
+    ceiling: f32,
+) -> f32 {
+    if raw_transit_delta_us < 18_000.0 {
+        return initial_floor;
+    }
+    let needed_sf = raw_transit_delta_us.min(100_000.0) / 2500.0 + 1.0 + hal_burst_sf.max(0.0);
+    needed_sf.clamp(initial_floor, ceiling.max(initial_floor))
+}
+
+#[cfg(any(test, feature = "sim-internals"))]
+#[inline]
+pub fn spike_cushion_subframes(initial_floor: f32, raw_transit_delta_us: f32, ceiling: f32) -> f32 {
+    spike_cushion_subframes_with_hal(initial_floor, raw_transit_delta_us, 0.0, ceiling)
+}
+
+/// Maximum playhead-behind distance (in 2.5 ms subframes = 50 ms) treated as a
+/// moderate Wi-Fi jitter-tail late arrival rather than a stale post-roam or
+/// post-blackout burst.
+pub(super) const LATE_DROP_MAX_JITTER_SUBFRAMES: u16 = 20;
+
+/// Bounded per-packet adaptive cushion lift (in 2.5 ms subframes) when a
+/// genuinely missed primary subframe arrives inside the jitter-tail window.
+///
+/// Returns `0.0` on USB links or for stale bursts beyond
+/// [`LATE_DROP_MAX_JITTER_SUBFRAMES`], and clamps Wi-Fi lifts to `[0.5, 1.0]`
+/// subframes (+1.25 ms to +2.5 ms per late packet) so the cushion converges
+/// smoothly above the jitter tail without resetting `ClockAnchor` warmup.
+#[inline]
+pub fn late_drop_cushion_lift_subframes(late_sf: u16, usb_link: bool) -> f32 {
+    if usb_link || late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+        return 0.0;
+    }
+    ((late_sf as f32) * 0.5).clamp(0.5, 1.0)
+}
+
+/// Maximum pending physical cushion expansion budget (in 2.5 ms subframes = 15 ms)
+/// credited from confirmed jitter-tail late arrivals.
+pub(super) const LATE_DROP_MAX_EXPAND_BUDGET_SF: u8 = 6;
+
+/// Zero-allocation 32-slot ring tracking recently concealed (FEC/RED/PLC)
+/// sequence numbers so late-arrival cushion lifts distinguish genuine
+/// jitter-tail misses from late duplicates (Party-mode / dual-path / reorder
+/// storms) and stale post-roam bursts.
+pub struct LateDropCushionTracker {
+    missed_ring: [u32; 32],
+    pending_expand_sf: u8,
+}
+
+impl Default for LateDropCushionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LateDropCushionTracker {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            missed_ring: [u32::MAX; 32],
+            pending_expand_sf: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.missed_ring.fill(u32::MAX);
+        self.pending_expand_sf = 0;
+    }
+
+    #[inline]
+    pub fn record_played_primary(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = u32::MAX;
+    }
+
+    #[inline]
+    pub fn record_played_concealed(&mut self, seq: u16) {
+        self.missed_ring[(seq as usize) & 31] = seq as u32;
+    }
+
+    /// Returns `Some(late_sf)` if `seq` arrived `1..=LATE_DROP_MAX_JITTER_SUBFRAMES`
+    /// behind `next_play_seq` AND was genuinely missed (concealed) at playout.
+    /// Clears the slot so a duplicate copy cannot double-count.
+    #[inline]
+    pub fn consume_missed_late_arrival(&mut self, seq: u16, next_play_seq: u16) -> Option<u16> {
+        let delta = seq.wrapping_sub(next_play_seq) as i16;
+        if delta >= 0 {
+            return None;
+        }
+        let late_sf = delta.unsigned_abs();
+        if late_sf == 0 || late_sf > LATE_DROP_MAX_JITTER_SUBFRAMES {
+            return None;
+        }
+        let slot = &mut self.missed_ring[(seq as usize) & 31];
+        if *slot == seq as u32 {
+            *slot = u32::MAX;
+            Some(late_sf)
+        } else {
+            None
+        }
+    }
+
+    /// Credit physical cushion expansion budget when a packet arrives late
+    /// inside the jitter-tail window on Wi-Fi.
+    #[inline]
+    pub fn credit_expand_from_late_packet(&mut self, max_late_sf: u16, usb_link: bool) {
+        if !usb_link && max_late_sf > 0 && max_late_sf <= LATE_DROP_MAX_JITTER_SUBFRAMES {
+            self.pending_expand_sf = self
+                .pending_expand_sf
+                .saturating_add(1)
+                .min(LATE_DROP_MAX_EXPAND_BUDGET_SF);
+        }
+    }
+
+    /// Consume 1 subframe of physical cushion expansion budget when actual
+    /// `fifo_sf` is still below `adaptive_wifi_subframes`, letting the refill
+    /// loop insert one smooth WSOLA hold frame instead of prematurely popping
+    /// lossy ADPCM FEC.
+    #[inline]
+    pub fn take_expand_step(&mut self, fifo_sf: f32, adaptive_wifi_subframes: f32) -> bool {
+        if self.pending_expand_sf > 0 && fifo_sf + 1.0 < adaptive_wifi_subframes {
+            self.pending_expand_sf -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+
+/// How far the playhead may trail the newest received subframe while the
+/// decoupler still holds real audio. Reordering a single 10 ms packet puts the
+/// playhead 4 subframes behind the newer packet, so a fixed `< 3` legitimate
+/// wait window synthesized PLC while 20+ ms of audio was still queued.
+#[inline]
+pub fn in_flight_wait_subframes(pkt_subframes: u8) -> i16 {
+    ((pkt_subframes.max(1) as i16) * 2).max(3)
+}
+
+/// Effective reordering hold window that scales with the active adaptive
+/// cushion (up to 76 sf = 190 ms) while keeping `in_flight_wait_subframes(pkt)`
+/// as the minimum floor.
+#[inline]
+pub fn in_flight_wait_for_cushion(pkt_subframes: u8, adaptive_wifi_subframes: f32) -> i16 {
+    (adaptive_wifi_subframes.floor() as i16 - 4).clamp(in_flight_wait_subframes(pkt_subframes), 76)
+}
+
+/// Decide whether the refill loop must wait instead of consuming a missing or
+/// lossy-FEC-only slot at `next_play_seq`.
+///
+/// Both at the live edge (`missing_delta < 0`) and inside the reordering/FEC
+/// window (including slots currently backed only by lossy ADPCM FEC; bit-exact
+/// Opus RED slots already satisfy `has_primary_slot`), hold while the decoupler
+/// still holds at least `plc_emergency_watermark` of real audio so a slightly
+/// reordered primary frame can arrive and replace concealment cleanly. Once the
+/// FIFO dips below that watermark, emitting one PLC subframe refills it above
+/// the watermark and paces live-edge concealment at exact 1.0x DAC speed
+/// instead of walking `next_play_seq` ahead at the 1 ms socket-timeout rate.
+#[inline]
+pub fn should_hold_missing_slot(
+    slot_lacks_primary: bool,
+    fifo_samples: usize,
+    plc_emergency_watermark: usize,
+    missing_delta: i16,
+    in_flight_wait: i16,
+) -> bool {
+    slot_lacks_primary && fifo_samples >= plc_emergency_watermark && missing_delta < in_flight_wait
+}
+
+
+/// Client playhead advance rule on `STATUS_EMPTY`:
+/// - Advance past a genuine packet-loss hole (`latest_rx_seq >= next_play_seq`).
+/// - Always hold at the live edge (`latest_rx_seq < next_play_seq`) so
+///   momentarily delayed packets are NEVER discarded as `late_subframes_dropped`
+///   (which previously subtracted 2.5 ms per dip and trapped 20 ms A2DP bursts
+///   in a self-sustaining Ghost Cushion loop).
+#[inline]
+pub fn should_advance_client_playhead(
+    status: u32,
+    latest_rx_seq: u16,
+    next_play_seq: u16,
+) -> bool {
+    status != STATUS_EMPTY || (latest_rx_seq.wrapping_sub(next_play_seq) as i16) >= 0
+}
+
+/// Gaming hard-lock never adds group-sync delay. The target must stay above
+/// the sender's packet size plus the one-subframe PLC watermark, otherwise
+/// every packet arrival starts from behind and the clock loop has to drain.
+/// One measured packet interval (2.5 ms) is already covered by the packet
+/// floor; only jitter above that adds cushion.
+pub(super) const GAMING_MAX_TARGET_SUBFRAMES: f32 = 8.0;
+pub(super) const GAMING_JITTER_MARGIN_GAIN: f32 = 1.4;
+
+#[inline]
+pub fn gaming_base_target_subframes(pkt_subframes: u8, jitter_us: f32) -> f32 {
+    let packet_subframes = pkt_subframes.max(1);
+    let packet_floor = match packet_subframes {
+        1 => 4.0, // 10.0 ms: one in-flight packet + 2 subframes above PLC
+        2 => 6.0, // 15.0 ms: one pkt of margin above the 2-subframe stream
+        n => (n as f32) * 1.5 + 1.0,
+    };
+    let jitter_extra = ((jitter_us.max(0.0) / 2500.0) * GAMING_JITTER_MARGIN_GAIN
+        - GAMING_JITTER_MARGIN_GAIN)
+        .max(0.0);
+    (packet_floor + jitter_extra).min(GAMING_MAX_TARGET_SUBFRAMES)
+}
+
+/// Loss at or below this is treated as a healthy link for cushion decay. FEC
+/// heals count as loss in the feedback window, so requiring exactly zero
+/// pinned a 35 ms cushion forever on a link with even 0.5% background
+/// recovery.
+pub const ADAPTIVE_DECAY_MAX_FEC_PERMILLE: u16 = 15;
+
+/// Shrink the adaptive cushion toward the floor after a healthy feedback
+/// window. Proportional decay removes most of a large burst-induced cushion in
+/// a few seconds; USB links decay faster (`50%`, min `1.0 sf`) back to `6.0 sf`,
+/// 100%-clean Wi-Fi (`0‰`) uses `30%` (min `0.50 sf`), and low-FEC Wi-Fi uses
+/// `22%` (min `0.30 sf`).
+#[inline]
+pub fn decay_adaptive_cushion_for_link(
+    adaptive: f32,
+    floor: f32,
+    fec_permille: u16,
+    usb_link: bool,
+) -> f32 {
+    if adaptive <= floor || fec_permille > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
+        return adaptive;
+    }
+    let step = if usb_link {
+        ((adaptive - floor) * 0.50).max(1.0)
+    } else if fec_permille == 0 {
+        // 100% clean Wi-Fi after hold expiry: recover latency back to baseline faster.
+        ((adaptive - floor) * 0.30).max(0.50)
+    } else {
+        ((adaptive - floor) * 0.22).max(0.30)
+    };
+    (adaptive - step).max(floor)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn decay_adaptive_cushion(adaptive: f32, floor: f32, fec_permille: u16) -> f32 {
+    decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false)
+}
+
+/// Synchronized post-spike cushion decay for live Wi-Fi / USB streams.
+///
+/// Returns `(next_adaptive, consolidate_trim)`:
+/// - On USB links, delegates to [`decay_adaptive_cushion_for_link`].
+/// - On a genuinely clean Wi-Fi link (`fec_permille == 0`, at least 2
+///   consecutive clean 500 ms windows past the stability hold) with large
+///   excess cushion (`adaptive - floor > 6.0` sf), collapses `adaptive` to
+///   `floor` in a single step and signals `consolidate_trim = true` so the
+///   RX loop waits for the decoupler to drain and performs one single
+///   declicked trim instead of 8 fragmented 500 ms skips.
+/// - Otherwise (low-FEC Wi-Fi `1..=15‰`, active/decaying scan shield before
+///   sustained clean confirmation, or small `<= 6.0 sf` excess), caps the
+///   per-window step so the clock resampler drains it smoothly without
+///   tripping `trim_post_stall_backlog_with_hal` mid-song.
+#[inline]
+pub fn decay_adaptive_cushion_synced(
+    adaptive: f32,
+    floor: f32,
+    fec_permille: u16,
+    usb_link: bool,
+    scan_shield_subframes: f32,
+    clean_recovery_windows: u16,
+) -> (f32, bool) {
+    if adaptive <= floor || fec_permille > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
+        return (adaptive, false);
+    }
+    if usb_link {
+        return (
+            decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, true),
+            false,
+        );
+    }
+    let excess = adaptive - floor;
+    if fec_permille == 0 && clean_recovery_windows >= 2 && excess > 6.0 {
+        return (floor, true);
+    }
+    let max_step = if scan_shield_subframes > 0.0 || fec_permille > 0 {
+        SCAN_SHIELD_DECAY_STEP_SUBFRAMES * 2.0
+    } else {
+        0.50
+    };
+    let raw_next = decay_adaptive_cushion_for_link(adaptive, floor, fec_permille, false);
+    let step = (adaptive - raw_next).min(max_step);
+    ((adaptive - step).max(floor), false)
+}
+
+
+/// Computes the cushion hold duration for a `>= 18 ms` arrival spike.
+/// Isolated spikes keep a 3 s Wi-Fi (1.5 s USB) hold for fast clean recovery;
+/// repeat `>= 18 ms` spikes within 10 s extend the hold to 6 s on Wi-Fi (3 s
+/// on USB) so periodic Wi-Fi/BT or USB scheduler stalls do not let the cushion
+/// collapse between stalls.
+#[inline]
+pub fn spike_hold_duration(
+    usb_link: bool,
+    now: Instant,
+    last_spike_instant: &mut Option<Instant>,
+) -> Duration {
+    let is_repeat = last_spike_instant
+        .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_secs(10));
+    *last_spike_instant = Some(now);
+    if usb_link {
+        return Duration::from_millis(if is_repeat { 3_000 } else { 1_500 });
+    }
+    let wifi_ms = if is_repeat { 6_000 } else { 3_000 };
+    adaptive_hold_duration(false, wifi_ms)
+}
+
+/// Returns `true` when the clock-drift controller should pause and reset its
+/// observation window instead of updating `integral_err`:
+/// - `fifo_subframes > wm_subframes + 2.0`: a shrunken cushion is draining.
+/// - `radio_stalled`: Wi-Fi packet arrival is stalled.
+/// - Post-stall AP clump: `net_subframes > pkt + 2.0` AND total buffered depth
+///   `fifo_subframes + net_subframes > wm_subframes + pkt + 2.0` (distinguishing
+///   true post-stall clump overflow from a single delayed/reordered packet where
+///   `fifo_subframes` drained by the same amount that `net_subframes` grew).
+#[inline]
+#[allow(dead_code)]
+pub fn should_pause_clock_loop(
+    fifo_subframes: f32,
+    wm_subframes: f32,
+    net_subframes: f32,
+    pkt_subframes: u8,
+    radio_stalled: bool,
+) -> bool {
+    let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+    let ap_clump = net_subframes > clump_limit
+        && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+    fifo_subframes > wm_subframes + 2.0 || radio_stalled || ap_clump
+}
+
+/// Reports scan-shield as active both during the hold window and while the
+/// shield cushion is still decaying (`scan_shield_subframes > 0.0`).
+#[inline]
+pub(super) fn is_scan_shield_reported_active(
+    scan_shield_until: Option<Instant>,
+    scan_shield_subframes: f32,
+    now: Instant,
+) -> bool {
+    scan_shield_until.is_some_and(|until| now < until) || scan_shield_subframes > 0.0
+}
+
+/// Observation fed to the clock-drift controller.
+///
+/// An AAudio/CPAL callback drains a whole HAL burst (4-20 ms on Bluetooth)
+/// from the decoupler at once, so the instantaneous combined depth spends most
+/// of each callback period at a structural trough. Feeding that trough to the
+/// windowed-min controller makes it compare "post-burst low" against the mean
+/// target and wind the integral negative until the sequencer piles up the same
+/// burst worth of latency. A peak-hold of the raw decoupler level is equally
+/// biased: every whole-subframe refill re-arms the peak between `target + 0.6`
+/// and `target + 1.0`, so the windowed minimum never sees the intended
+/// watermark and the controller runs permanently fast. Regulate the planned
+/// cushion instead: the sequencer backlog plus the decoupler target. Genuine
+/// starvation is signalled by `STATUS_EMPTY`/FEC and grows the adaptive target;
+/// slowing the resampler by a few hundred ppm cannot replace the missing audio.
+#[inline]
+pub fn clock_loop_observation(net_subframes: f32, fifo_subframes: f32) -> f32 {
+    net_subframes.max(0.0) + fifo_subframes.max(0.0)
+}
+
+
+/// Phase-calibrated setpoint tracker for `ClockDriftResampler`.
+///
+/// After prebuffer settles (24 ticks = 60 ms), measures the first clean
+/// 200-tick (500 ms) `obs` mean (clamped below at `base_half`) so lockstep
+/// packet/HAL phase differences do not bias `0 ppm` streams away from unity
+/// and deep post-resync watermarks do not pull the anchor above actual fill.
+/// Afterward, tracks downward cushion decay (`raw_setpoint < prev_raw - 0.1`),
+/// upward queue growth (`mean > anchor + 2.5` up to `wm_sf + max_backlog`),
+/// transient inflated anchors above `raw_setpoint`, and under-anchored expanded
+/// scan-shield cushions (`raw_setpoint > base_setpoint + 16.0`).
+#[derive(Clone, Copy)]
+pub struct ClockAnchorSample {
+    pub obs: f32,
+    pub raw_setpoint: f32,
+    pub base_setpoint: f32,
+    pub wm_sf: f32,
+    pub hal_burst_sf: f32,
+    pub pkt_subframes: u8,
+}
+
+/// Stateful wrapper around [`super::should_pause_clock_loop`] that pauses
+/// on genuine transient AP clumps and radio stalls, but releases the pause
+/// if steady non-stalled excess in `(pkt+2, 2*pkt+5]` persists for
+/// `>= 120` clock ticks (`300 ms`) so the resampler drains it smoothly
+/// instead of deadlocking at `ppm ~= 0`.
+#[derive(Default)]
+pub struct ClockLoopPauseTracker {
+    sustained_ap_clump_ticks: u16,
+}
+
+impl ClockLoopPauseTracker {
+    const STEADY_EXCESS_RELEASE_TICKS: u16 = 120;
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.sustained_ap_clump_ticks = 0;
+    }
+
+    #[inline]
+    pub fn should_pause(
+        &mut self,
+        fifo_subframes: f32,
+        wm_subframes: f32,
+        net_subframes: f32,
+        pkt_subframes: u8,
+        radio_stalled: bool,
+    ) -> bool {
+        if fifo_subframes > wm_subframes + 2.0 || radio_stalled {
+            self.sustained_ap_clump_ticks = 0;
+            return true;
+        }
+        let clump_limit = (pkt_subframes.max(1) as f32) + 2.0;
+        let ap_clump = net_subframes > clump_limit
+            && (fifo_subframes + net_subframes) > wm_subframes + clump_limit;
+        if ap_clump {
+            self.sustained_ap_clump_ticks = self.sustained_ap_clump_ticks.saturating_add(1);
+            self.sustained_ap_clump_ticks < Self::STEADY_EXCESS_RELEASE_TICKS
+        } else {
+            self.sustained_ap_clump_ticks = 0;
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ClockSetpointAnchor {
+    warmup_skip: u8,
+    obs_sum: f64,
+    obs_count: u16,
+    anchored: Option<f32>,
+    prev_raw: Option<f32>,
+    win_obs_sum: f64,
+    win_obs_count: u16,
+}
+
+impl ClockSetpointAnchor {
+    pub fn reset(&mut self) {
+        self.warmup_skip = 0;
+        self.obs_sum = 0.0;
+        self.obs_count = 0;
+        self.anchored = None;
+        self.prev_raw = None;
+        self.win_obs_sum = 0.0;
+        self.win_obs_count = 0;
+    }
+
+    pub fn update(
+        &mut self,
+        sample: ClockAnchorSample,
+        resampler: &mut ClockDriftResampler,
+    ) -> Option<f32> {
+        let max_over = max_backlog_over_target_subframes(sample.pkt_subframes)
+            .max(sample.hal_burst_sf + (sample.pkt_subframes.max(1) as f32) + 1.0);
+        let upper_bound = (sample.wm_sf + max_over).max(1.0);
+        let lower_bound = (sample.base_setpoint - 0.5 * sample.hal_burst_sf - 1.0)
+            .max(1.0)
+            .min(upper_bound);
+        if !sample.obs.is_finite() || !lower_bound.is_finite() || !upper_bound.is_finite() {
+            return self.anchored;
+        }
+        if self.anchored.is_none() {
+            resampler.reset_clock_window();
+            if let Some(prev_raw) = self.prev_raw {
+                if (sample.raw_setpoint - prev_raw).abs() > 1.5 {
+                    self.obs_sum = 0.0;
+                    self.obs_count = 0;
+                }
+            }
+            self.prev_raw = Some(sample.raw_setpoint);
+            if self.warmup_skip < 24 {
+                self.warmup_skip += 1;
+                return None;
+            }
+            self.obs_sum += sample.obs as f64;
+            self.obs_count += 1;
+            if self.obs_count < 200 {
+                return None;
+            }
+            let mean0 = (self.obs_sum / 200.0) as f32;
+            let capped = mean0.clamp(lower_bound, upper_bound);
+            self.anchored = Some(capped);
+            self.prev_raw = Some(sample.raw_setpoint);
+        }
+        let mut anchor = self.anchored?;
+        let prev_raw = self.prev_raw.unwrap_or(sample.raw_setpoint);
+        let inflated_above_raw =
+            anchor > sample.raw_setpoint + (sample.pkt_subframes.max(1) as f32) + 1.0;
+        let below_raw =
+            sample.raw_setpoint > sample.base_setpoint + 16.0 && anchor + 0.5 < sample.raw_setpoint;
+        if sample.raw_setpoint < prev_raw - 0.1 {
+            let delta = prev_raw - sample.raw_setpoint;
+            anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
+            self.win_obs_sum = 0.0;
+            self.win_obs_count = 0;
+        } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
+            self.win_obs_sum += sample.obs as f64;
+            self.win_obs_count += 1;
+            if self.win_obs_count >= 200 {
+                let mean = (self.win_obs_sum / 200.0) as f32;
+                self.win_obs_sum = 0.0;
+                self.win_obs_count = 0;
+                let settled_near_expanded_raw = (below_raw || sample.raw_setpoint > anchor + 1.0)
+                    && mean >= sample.raw_setpoint - 2.5
+                    && mean > anchor + 0.8;
+                if settled_near_expanded_raw
+                    || (mean > anchor + 2.5 && sample.raw_setpoint > anchor + 1.0)
+                {
+                    let target_up =
+                        mean.min(sample.raw_setpoint).clamp(lower_bound, upper_bound);
+                    if target_up > anchor {
+                        anchor = target_up;
+                        resampler.reset_clock_window();
+                    }
+                } else if inflated_above_raw && mean < anchor - 0.6 {
+                    let target_down =
+                        mean.max(sample.raw_setpoint).clamp(lower_bound, upper_bound);
+                    if target_down < anchor {
+                        anchor = target_down;
+                        resampler.reset_clock_window();
+                    }
+                }
+            }
+        } else {
+            self.win_obs_sum = 0.0;
+            self.win_obs_count = 0;
+        }
+        self.anchored = Some(anchor);
+        self.prev_raw = Some(sample.raw_setpoint);
+        Some(anchor)
+    }
+}
+
+/// Accounting for one 500 ms FEC/loss feedback window.
+///
+/// The window is deliberately closed only by the periodic timer. Control
+/// commands used to share the send condition and reset the counters, so a
+/// chip tap 1 ms after a heal reported a 50-100% loss rate and tripped the
+/// host's Smart Auto governor for three seconds.
+#[derive(Default)]
+pub struct LossWindow {
+    primary: u32,
+    fec: u32,
+    plc: u32,
+    late_drops: u32,
+    last_permille: u16,
+    last_true_loss_permille: u16,
+    last_late_drop_permille: u16,
+}
+
+impl LossWindow {
+    #[inline]
+    pub fn record_primary(&mut self) {
+        self.primary += 1;
+    }
+
+    #[inline]
+    pub fn record_fec(&mut self) {
+        self.fec += 1;
+    }
+
+    /// Record an unrecovered PLC-extrapolated frame. Counts toward both the
+    /// legacy combined `fec_rate_permille` and v3 `true_loss_permille`.
+    #[inline]
+    pub fn record_plc(&mut self) {
+        self.fec += 1;
+        self.plc += 1;
+    }
+
+    /// Record late-arrival subframe drops for v3 `late_drop_permille`.
+    #[inline]
+    pub fn record_late_drop(&mut self, count: u32) {
+        self.late_drops = self.late_drops.saturating_add(count);
+    }
+
+    /// Close the window and return the FEC recovery rate in permille.
+    #[inline]
+    pub fn close(&mut self) -> u16 {
+        let primary = u64::from(self.primary);
+        let fec = u64::from(self.fec);
+        let plc = u64::from(self.plc);
+        let late_drops = u64::from(self.late_drops);
+        let total = (primary + fec).max(1);
+        self.last_permille = ((fec * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+        self.last_true_loss_permille =
+            ((plc * 1000) / total).min(1000).min(u64::from(u16::MAX)) as u16;
+        let late_denom = (primary + fec + late_drops).max(1);
+        self.last_late_drop_permille =
+            ((late_drops * 1000) / late_denom).min(1000).min(u64::from(u16::MAX)) as u16;
+        self.primary = 0;
+        self.fec = 0;
+        self.plc = 0;
+        self.late_drops = 0;
+        self.last_permille
+    }
+
+    /// Rate from the most recently closed window. Command-only feedback
+    /// packets reuse this instead of sampling a partial window.
+    #[inline]
+    pub fn last_permille(&self) -> u16 {
+        self.last_permille
+    }
+
+    #[inline]
+    pub fn last_true_loss_permille(&self) -> u16 {
+        self.last_true_loss_permille
+    }
+
+    #[inline]
+    pub fn last_late_drop_permille(&self) -> u16 {
+        self.last_late_drop_permille
+    }
+
+    /// Discard partial and cached counters across HAL stream reopens so
+    /// blocking AAudio/CPAL reopens never report a false loss spike to the host.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.primary = 0;
+        self.fec = 0;
+        self.plc = 0;
+        self.late_drops = 0;
+        self.last_permille = 0;
+        self.last_true_loss_permille = 0;
+        self.last_late_drop_permille = 0;
+    }
+}
+
+/// Wrap-safe One-Way Delay (OWD) & 95th-percentile inter-arrival jitter
+/// tracker across `u32` `±2^31 µs` (~71.58 min) timestamp rollovers.
+///
+/// Uses wrapping unsigned deltas cast to signed `i32` -> `i64` so neither
+/// `rx_us` nor `tx_us` rollover ever produces a wraparound spike.
+pub struct OwdTracker {
+    prev_rx_us: Option<u32>,
+    prev_tx_us: u32,
+    last_tx_timestamp_us: u32,
+    rel_owd_us: i64,
+    window_owd_sum: i64,
+    window_owd_count: u32,
+    window_first_owd_us: Option<i64>,
+    prev_window_mean_owd_us: Option<i64>,
+    jitter_samples: [u16; 64],
+    jitter_write: usize,
+    jitter_count: usize,
+    last_jitter_p95_us: u16,
+    last_owd_gradient_ms_x10: i16,
+}
+
+impl Default for OwdTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OwdTracker {
+    pub const fn new() -> Self {
+        Self {
+            prev_rx_us: None,
+            prev_tx_us: 0,
+            last_tx_timestamp_us: 0,
+            rel_owd_us: 0,
+            window_owd_sum: 0,
+            window_owd_count: 0,
+            window_first_owd_us: None,
+            prev_window_mean_owd_us: None,
+            jitter_samples: [0u16; 64],
+            jitter_write: 0,
+            jitter_count: 0,
+            last_jitter_p95_us: 0,
+            last_owd_gradient_ms_x10: 0,
+        }
+    }
+
+    /// Observe a fresh audio packet arrival.
+    ///
+    /// Returns `Some(raw_transit_delta_us)` when `sample_jitter` is `true`
+    /// and a previous packet reference exists. Always updates the wrap-safe
+    /// cumulative relative OWD (`rel_owd_us`) so A-MPDU clumps telescope
+    /// accurately without leaving permanent OWD bias.
+    #[inline]
+    pub fn observe(
+        &mut self,
+        rx_now_us: u32,
+        tx_now_us: u32,
+        sample_jitter: bool,
+    ) -> Option<u32> {
+        self.last_tx_timestamp_us = tx_now_us;
+        let raw_delta = if let Some(last_r) = self.prev_rx_us {
+            let d_rx = (rx_now_us.wrapping_sub(last_r) as i32) as i64;
+            let d_tx = (tx_now_us.wrapping_sub(self.prev_tx_us) as i32) as i64;
+            let diff = d_rx - d_tx;
+            let clamped_diff = diff.clamp(-500_000, 500_000);
+            self.rel_owd_us = self.rel_owd_us.saturating_add(clamped_diff);
+            if self.window_first_owd_us.is_none() {
+                self.window_first_owd_us = Some(self.rel_owd_us);
+            }
+            self.window_owd_sum = self.window_owd_sum.saturating_add(self.rel_owd_us);
+            self.window_owd_count = self.window_owd_count.saturating_add(1);
+            let delta_abs = diff.unsigned_abs().min(u32::MAX as u64) as u32;
+            if sample_jitter {
+                self.jitter_samples[self.jitter_write] =
+                    delta_abs.min(u16::MAX as u32) as u16;
+                self.jitter_write = (self.jitter_write + 1) & 63;
+                self.jitter_count = (self.jitter_count + 1).min(64);
+                Some(delta_abs)
+            } else {
+                None
+            }
+        } else {
+            self.window_first_owd_us = Some(0);
+            self.window_owd_count = 1;
+            None
+        };
+        self.prev_rx_us = Some(rx_now_us);
+        self.prev_tx_us = tx_now_us;
+        raw_delta
+    }
+
+    /// Close the current 500 ms feedback window, updating `jitter_p95_us`
+    /// and `owd_gradient_ms_x10` without heap allocations.
+    #[inline]
+    pub fn close_window(&mut self) {
+        if self.window_owd_count > 0 {
+            let cur_mean = self.window_owd_sum / (self.window_owd_count as i64);
+            let delta_us = if let Some(prev_mean) = self.prev_window_mean_owd_us {
+                cur_mean - prev_mean
+            } else if let Some(first) = self.window_first_owd_us {
+                cur_mean - first
+            } else {
+                0
+            };
+            self.last_owd_gradient_ms_x10 =
+                (delta_us / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            self.prev_window_mean_owd_us = Some(cur_mean);
+            self.window_owd_sum = 0;
+            self.window_owd_count = 0;
+            self.window_first_owd_us = None;
+        } else {
+            self.last_owd_gradient_ms_x10 = 0;
+        }
+
+        if self.jitter_count > 0 {
+            let n = self.jitter_count;
+            let mut scratch = [0u16; 64];
+            scratch[..n].copy_from_slice(&self.jitter_samples[..n]);
+            let idx = (((n * 95).saturating_sub(1)) / 100).min(n - 1);
+            let (_, &mut p95, _) = scratch[..n].select_nth_unstable(idx);
+            self.last_jitter_p95_us = p95;
+        } else {
+            self.last_jitter_p95_us = 0;
+        }
+    }
+
+    #[inline]
+    pub fn last_jitter_p95_us(&self) -> u16 {
+        self.last_jitter_p95_us
+    }
+
+    #[inline]
+    pub fn last_owd_gradient_ms_x10(&self) -> i16 {
+        self.last_owd_gradient_ms_x10
+    }
+
+    #[inline]
+    pub fn last_tx_timestamp_us(&self) -> u32 {
+        self.last_tx_timestamp_us
+    }
+
+    /// Reset timestamp references and OWD accumulators across DTX, resync,
+    /// or HAL stream reopens so a host restart never causes an OWD spike.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.prev_rx_us = None;
+        self.prev_tx_us = 0;
+        self.rel_owd_us = 0;
+        self.window_owd_sum = 0;
+        self.window_owd_count = 0;
+        self.window_first_owd_us = None;
+        self.prev_window_mean_owd_us = None;
+        self.jitter_write = 0;
+        self.jitter_count = 0;
+        self.last_jitter_p95_us = 0;
+        self.last_owd_gradient_ms_x10 = 0;
+    }
+}
+
+/// Unaligned local pipeline delay in milliseconds (above the 4-subframe / 10 ms
+/// minimum FIFO floor) reported to the host for multi-device acoustic sync.
+///
+/// Including `(base_fifo_subframes - 4) * 2.5 ms` alongside the hardware/BT
+/// downstream delay ensures two peers with different adaptive Wi-Fi cushions
+/// (e.g. 10 ms USB vs 35 ms 2.4 GHz) still converge to the exact same total
+/// acoustic delay (`max_group_delay_ms + 10 ms`). Because `base_fifo_subframes`
+/// is computed *before* group-sync alignment, this value is independent of
+/// `max_group_delay_ms` and cannot oscillate in a feedback loop.
+#[inline]
+pub(super) fn effective_unaligned_delay_ms(base_fifo_subframes: usize, downstream_delay_ms: u16) -> u16 {
+    let excess_fifo_ms = ((base_fifo_subframes.saturating_sub(4) as u32) * 5) / 2;
+    downstream_delay_ms.saturating_add(excess_fifo_ms.min(255) as u16)
+}
+
+/// Platform minimum downstream output stage when hardware timestamping is
+/// unavailable (e.g. Desktop CPAL or shared-mixer Android routes).
+#[inline]
+pub(super) fn fallback_output_delay_ms(hw_delay_ms: u16) -> u16 {
+    #[cfg(not(target_os = "android"))]
+    {
+        hw_delay_ms.max(DESKTOP_OUTPUT_BUFFER_MS.round() as u16)
+    }
+    #[cfg(target_os = "android")]
+    {
+        if hw_delay_ms > 0 {
+            hw_delay_ms
+        } else {
+            10
+        }
+    }
+}
+
+/// Lower the packet framing count only after a sustained run of smaller
+/// packets. `SplitPerSubframe` sends one subframe per datagram when a loud
+/// 24-bit frame exceeds the wire budget, so adopting the split size
+/// immediately collapsed the client's Wi-Fi floor for a single transient.
+#[inline]
+pub fn update_pkt_subframe_count(current: &mut u8, smaller_run: &mut u8, incoming: u8) {
+    if incoming >= *current {
+        *current = incoming;
+        *smaller_run = 0;
+    } else {
+        *smaller_run = smaller_run.saturating_add(1);
+        if *smaller_run >= 8 {
+            *current = incoming;
+            *smaller_run = 0;
+        }
+    }
+}
+
+/// Output decoupler watermark in 2.5 ms subframes (4..=120, up to 300 ms).
+///
+/// The upper bound used to be 12 (30 ms), which silently capped group-sync
+/// alignment: a wired client could never add enough cushion to match a
+/// Bluetooth peer. 120 subframes (300 ms) is the deliberate maximum that
+/// still fits the 65,536-sample decoupler at the two supported output rates:
+/// at 96 kHz `base_ratio` is 0.5, so one subframe is 480 samples and 120
+/// subframes are 57,600 samples, leaving 7,936 samples of headroom.
+#[inline]
+pub fn fifo_target_subframes(target_buf: f32) -> usize {
+    // 120 subframes (300 ms) fits the 65,536-sample decoupler even at 96 kHz
+    // (120 * 480 = 57,600 samples, leaving 7,936 samples of headroom).
+    (target_buf.ceil() as usize).clamp(4, 120)
+}
+
+/// Number of subframes of real audio left after the current decoupler
+/// watermark and one sender packet are consumed, before emergency PLC starts.
+#[cfg(test)]
+#[inline]
+pub(super) fn plc_jitter_margin_subframes(target_fifo: usize, packet_subframes: usize) -> i32 {
+    target_fifo as i32 - PLC_EMERGENCY_WATERMARK_SUBFRAMES as i32 - packet_subframes as i32
+}
+
+/// Fast-forward a post-stall backlog so `sequencer + decoupler` stays within
+/// `target_buf + max_backlog_over_target_subframes(pkt_subframes)` (with a
+/// `3 sf = 7.5 ms` overshoot hysteresis before trimming and a `>= 4 sf = 10 ms`
+/// minimum forward skip so minor jitter bumps are absorbed without micro-skips).
+///
+/// Only the sequencer portion can be shortened (the decoupler is already
+/// feeding the DAC), so `keep` is computed from the space left under the cap.
+/// It is clamped to the current sequencer depth so a decoupler that is already
+/// at the cap can never rewind `next_play_seq` and replay old audio.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn trim_backlog_to_margin(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    margin: f32,
+    trigger_extra: f32,
+    min_keep: f32,
+) -> bool {
+    if *net_subframes + fifo_subframes <= target_buf + margin + trigger_extra {
+        return false;
+    }
+    let max_net = (target_buf + margin - fifo_subframes).max(min_keep).min(*net_subframes);
+    let keep = max_net.floor() as u16;
+    let new_next = latest_rx_seq.wrapping_add(1).wrapping_sub(keep);
+    if (new_next.wrapping_sub(*next_play_seq) as i16) < 4 {
+        return false;
+    }
+    *next_play_seq = new_next;
+    *net_subframes = keep as f32;
+    true
+}
+
+#[inline]
+pub fn trim_post_stall_backlog_with_hal(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+    hal_burst_sf: f32,
+) -> bool {
+    let max_over = max_backlog_over_target_subframes(pkt_subframes)
+        .max(hal_burst_sf + (pkt_subframes.max(1) as f32) + 1.0);
+    trim_backlog_to_margin(
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, max_over, 3.0, 0.0,
+    )
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn trim_post_stall_backlog(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+) -> bool {
+    trim_post_stall_backlog_with_hal(
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, pkt_subframes, 0.0,
+    )
+}
+
+/// Consolidated single-step clean-recovery trim once the decoupler has drained
+/// down to `target_buf + 2.0` after a post-spike cushion collapse.
+#[inline]
+pub fn trim_clean_recovery_backlog_with_hal(
+    latest_rx_seq: u16,
+    next_play_seq: &mut u16,
+    net_subframes: &mut f32,
+    fifo_subframes: f32,
+    target_buf: f32,
+    pkt_subframes: u8,
+) -> bool {
+    let keep_margin = ((pkt_subframes.max(1) as f32) * 0.5).max(1.0);
+    trim_backlog_to_margin(
+        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, keep_margin, 1.5, 1.0,
+    )
+}
+
+/// Arm the consolidated clean-recovery trim window when `target_fifo_subframes`
+/// drops sharply (e.g. Group Sync exit from 76 sf -> 4 sf), preventing a
+/// per-packet `trim_post_stall_backlog` fragmentation storm while the deep FIFO
+/// drains naturally.
+#[inline]
+pub(super) fn arm_clean_recovery_trim_on_target_drop(
+    prev_clock_target_subframes: usize,
+    target_fifo_subframes: usize,
+    now: Instant,
+    clean_recovery_trim_until: &mut Option<Instant>,
+) -> bool {
+    if target_fifo_subframes + 2 > prev_clock_target_subframes {
+        return false;
+    }
+    let drop_sf = prev_clock_target_subframes - target_fifo_subframes;
+    if drop_sf >= 4 {
+        let wait_ms = ((drop_sf as u64 * 5) / 2 + 120).min(450);
+        let deadline = now + Duration::from_millis(wait_ms);
+        *clean_recovery_trim_until = Some(
+            clean_recovery_trim_until.map_or(deadline, |existing| existing.max(deadline)),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Take at most one pending control command for this feedback packet.
+///
+/// Quality/media commands win the current packet, then the compressed bitrate,
+/// then the codec backend, and finally the periodic gaming-lock refresh. Every
+/// command has its own slot, so a startup restore of all of them is delivered
+/// over consecutive loop passes (the feedback send condition stays true while
+/// any slot is non-zero) instead of the later store overwriting the earlier
+/// one. Gaming lock is last because it is refreshed every two seconds and must
+/// never delay a one-shot user action.
+/// Account for a primary entry whose starting sequence `s` is already behind
+/// `next_play_seq`. For a single native multi-subframe Opus frame (`span > 1`,
+/// e.g. 5.0 ms = 2 sf or 10.0 ms = 4 sf), counts and consumes every covered
+/// subframe `k in 0..span` that is behind `next_play_seq` so late-drop metrics
+/// and `LateDropCushionTracker::missed_ring` never undercount or leak slots.
+#[inline]
+pub(super) fn account_late_primary_entry(
+    s: u16,
+    next_play_seq: u16,
+    single_native_opus_span: u16,
+    window: &mut LossWindow,
+    late_drop_tracker: &mut LateDropCushionTracker,
+) -> (u32, u16) {
+    let span = single_native_opus_span.max(1);
+    let mut dropped: u32 = 0;
+    let mut max_late_sf: u16 = 0;
+    for k in 0..span {
+        let sk = s.wrapping_add(k);
+        if (sk.wrapping_sub(next_play_seq) as i16) < 0 {
+            dropped += 1;
+            if let Some(late_sf) = late_drop_tracker.consume_missed_late_arrival(sk, next_play_seq)
+            {
+                max_late_sf = max_late_sf.max(late_sf);
+            }
+        }
+    }
+    if dropped > 0 {
+        window.record_late_drop(dropped);
+    }
+    (dropped, max_late_sf)
+}
+
+
+/// Allow up to 450 ms (180 subframes, safely inside RING_SLOTS = 256) so
+/// 225-394 ms stock-OS Wi-Fi background scans never trigger hard resync storms.
+pub const STREAM_RESYNC_AHEAD_SUBFRAMES: i16 = 180;
+
+/// Radio-freeze threshold (50 ms) that arms the temporary scan-burst shield
+/// on Bluetooth and 10 ms 2.4 GHz streams, plus high-threshold (120 ms) shield
+/// for 2-sf non-BT Wi-Fi so prolonged scan blackouts stop resync cycling.
+pub const SCAN_SHIELD_TRIGGER_EMPTY_TICKS: u16 = 20;
+pub const SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS: u16 = 48;
+pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = 110.0; // 275 ms
+pub const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
+
+#[inline]
+pub fn update_scan_shield(
+    bt_active: bool,
+    pkt_subframes: u8,
+    consecutive_empty_ticks: u16,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    let _ = pkt_subframes;
+    let trigger = if bt_active {
+        consecutive_empty_ticks >= SCAN_SHIELD_TRIGGER_EMPTY_TICKS
+    } else {
+        consecutive_empty_ticks >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+    };
+    if trigger {
+        *shield_until = Some(now + SCAN_SHIELD_HOLD);
+        let needed = (consecutive_empty_ticks as f32 + 12.0).min(SCAN_SHIELD_MAX_SUBFRAMES);
+        *shield_subframes = shield_subframes.max(needed);
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when recovering from a `>= 40 ms` live-edge blackout where
+/// jumping `next_play_seq` to `base_seq` avoids replaying a long PLC gap.
+/// Suppressed while `scan_shield` is active or while `seq_delta` fits within
+/// the active target FIFO depth.
+#[inline]
+pub fn should_jump_live_edge_blackout(
+    consecutive_empty_ticks: u16,
+    latest_rx_delta: i16,
+    seq_delta: i16,
+    target_fifo_subframes: i16,
+    resync_ahead: i16,
+    scan_shield_active: bool,
+) -> bool {
+    consecutive_empty_ticks >= 16
+        && !scan_shield_active
+        && latest_rx_delta < 0
+        && seq_delta > target_fifo_subframes
+        && seq_delta <= resync_ahead
+}
+
+/// Consecutive empty/PLC ticks (200 ms, well past the 60 ms fade-to-silence
+/// window) that classify an outage as a medium Wi-Fi roaming blackout rather
+/// than a brief jitter stall.
+pub const MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS: u16 = 80;
+/// Minimum wall-clock RX packet silence required to classify a blackout as a
+/// genuine isolated AP roam (zero audio packets arriving), distinguishing it
+/// from both sustained extreme Wi-Fi loss (where late/bursty packets keep
+/// trickling in) and periodic off-channel OS Wi-Fi scans (which stall up to
+/// ~250-390 ms and re-arm scan_shield immediately on recovery).
+pub const MEDIUM_BLACKOUT_MIN_RX_SILENCE: Duration = Duration::from_millis(400);
+/// Short post-blackout window so a fresh live-edge clump arriving right after
+/// a stale AP flush burst can still snap cleanly to the live edge.
+pub const MEDIUM_BLACKOUT_RELOCK_WINDOW: Duration = Duration::from_millis(250);
+/// Minimum cooldown after a medium-blackout relock before another relock may
+/// arm, preventing repeated cushion collapses during sustained storms or
+/// periodic OS Wi-Fi scans.
+pub const MEDIUM_BLACKOUT_RELOCK_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Modest post-roam cushion target (subframes) restored when a medium blackout
+/// re-locks to the fresh live edge, clearing 275 ms scan-shield inflation.
+#[inline]
+pub fn medium_blackout_relock_cushion(
+    initial_wifi_floor: f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+) -> f32 {
+    (initial_wifi_floor + 4.0).max(hal_burst_sf + hal_margin_sf)
+}
+
+/// Returns `true` when an empty-tick stall qualifies as a genuine isolated AP
+/// roam blackout (both `>= 200 ms` playhead starvation and `>= 400 ms` total
+/// RX packet silence, not already inside an active storm `scan_shield`, and
+/// outside the post-relock cooldown).
+#[inline]
+pub fn should_arm_medium_blackout_relock(
+    consecutive_empty_ticks: u16,
+    rx_silence: Duration,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
+) -> bool {
+    !pre_blackout_scan_shield_active
+        && !relock_cooldown_active
+        && consecutive_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE
+}
+
+/// Returns `true` when recovering from a genuine isolated medium Wi-Fi roaming
+/// blackout (`>= 200 ms` empty ticks AND `>= 400 ms` total RX silence, with no
+/// pre-existing storm `scan_shield` and outside the post-relock cooldown) and
+/// a fresh arrival clump sits substantially ahead of the post-roam target
+/// cushion. Bypasses the roam-induced `scan_shield` so the playhead re-locks
+/// cleanly to live instead of staying pinned ~290 ms behind.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn should_relock_medium_blackout(
+    pre_batch_empty_ticks: u16,
+    pre_batch_rx_silence: Duration,
+    relock_window_active: bool,
+    pre_blackout_scan_shield_active: bool,
+    relock_cooldown_active: bool,
+    seq_delta_max: i16,
+    relock_target_subframes: i16,
+    resync_ahead: i16,
+) -> bool {
+    if pre_blackout_scan_shield_active || relock_cooldown_active {
+        return false;
+    }
+    let blackout_armed = (pre_batch_empty_ticks >= MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS
+        && pre_batch_rx_silence >= MEDIUM_BLACKOUT_MIN_RX_SILENCE)
+        || relock_window_active;
+    blackout_armed
+        && seq_delta_max > relock_target_subframes.saturating_add(8)
+        && seq_delta_max <= resync_ahead
+}
+
+/// Consecutive `0‰` clean 500 ms feedback windows (3.0 s) required to disarm a
+/// non-BT Wi-Fi `scan_shield` early instead of waiting out the 25 s hold and
+/// 1.0 ms/s decay tail. Bluetooth coexistence keeps its full hold window.
+pub const SCAN_SHIELD_CLEAN_DISARM_WINDOWS: u16 = 6;
+
+/// Disarm a non-BT `scan_shield` cleanly once `clean_windows` consecutive `0‰`
+/// feedback windows have elapsed with zero empty ticks. Returns `true` when an
+/// active or decaying non-BT shield was cleared; always leaves BT coex shielded.
+#[inline]
+pub fn disarm_non_bt_scan_shield_on_clean_windows(
+    bt_active: bool,
+    clean_windows: u16,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> bool {
+    if bt_active || clean_windows < SCAN_SHIELD_CLEAN_DISARM_WINDOWS {
+        return false;
+    }
+    if shield_until.is_some() || *shield_subframes > 0.0 {
+        *shield_until = None;
+        *shield_subframes = 0.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Decay step per 500 ms feedback window once `SCAN_SHIELD_HOLD` expires during
+/// active audio (`0.20 sf / 500 ms = 0.40 sf/s = 1.0 ms/s`). Staying below the
+/// resampler's inaudible `+1100 ppm` excess-cushion drain rate (`0.44 sf/s`)
+/// lets the clock loop drain the extra buffer smoothly without ever tripping
+/// `trim_post_stall_backlog_with_hal` mid-song.
+pub const SCAN_SHIELD_DECAY_STEP_SUBFRAMES: f32 = 0.20;
+
+#[inline]
+pub(super) fn base_wifi_ceiling(bt_active: bool, pkt_subframes: u8) -> f32 {
+    if bt_active {
+        48.0 // 120 ms: BT keeps its generous scan headroom
+    } else if pkt_subframes >= 4 {
+        36.0 // 90 ms: non-BT 10 ms framing
+    } else {
+        28.0 // 70 ms: non-BT 2-subframe Wi-Fi (down from 40 sf / 100 ms)
+    }
+}
+
+/// Gradually ramp down an expired `scan_shield_subframes` ceiling during active
+/// audio so `target_buf` never drops off a cliff and triggers a mid-song hard
+/// skip in `trim_post_stall_backlog_with_hal`.
+#[inline]
+pub fn decay_expired_scan_shield(
+    bt_active: bool,
+    pkt_subframes: u8,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+    step_sf: f32,
+) {
+    if let Some(until) = *shield_until {
+        if now < until {
+            return;
+        }
+        *shield_until = None;
+    }
+    if *shield_subframes <= 0.0 {
+        *shield_subframes = 0.0;
+        return;
+    }
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
+    let next = (*shield_subframes - step_sf.max(0.0)).max(0.0);
+    if next <= base_cap {
+        *shield_subframes = 0.0;
+    } else {
+        *shield_subframes = next;
+    }
+}
+
+#[inline]
+pub fn effective_wifi_ceiling(
+    bt_active: bool,
+    pkt_subframes: u8,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+) -> f32 {
+    let base_cap = base_wifi_ceiling(bt_active, pkt_subframes);
+    if let Some(until) = *shield_until {
+        if now >= until {
+            // Hold expired: disarm the hold timer but retain `shield_subframes`
+            // so `decay_expired_scan_shield` ramps it down smoothly instead of
+            // dropping the ceiling off a cliff during live audio.
+            *shield_until = None;
+        }
+    }
+    if *shield_subframes > base_cap {
+        *shield_subframes
+    } else {
+        if shield_until.is_none() {
+            *shield_subframes = 0.0;
+        }
+        base_cap
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn effective_link_ceiling(
+    usb_link: bool,
+    bt_active: bool,
+    pkt_subframes: u8,
+    now: Instant,
+    shield_until: &mut Option<Instant>,
+    shield_subframes: &mut f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+) -> f32 {
+    if usb_link {
+        *shield_until = None;
+        *shield_subframes = 0.0;
+        return USB_ADAPTIVE_MAX_SUBFRAMES.max(hal_burst_sf + hal_margin_sf + 4.0);
+    }
+    let wifi_cap =
+        effective_wifi_ceiling(bt_active, pkt_subframes, now, shield_until, shield_subframes);
+    // Large output HAL bursts (e.g. 20 ms BT A2DP or 26.7 ms Samsung Dolby)
+    // consume more of the decoupler than a 5 ms HAL (6.0 sf baseline). Preserving
+    // the same net jitter headroom above the HAL floor prevents repeated
+    // BacklogTrim -> underrun -> PLC oscillations on Dolby/20 ms HAL routes.
+    if bt_active {
+        return wifi_cap;
+    }
+    let hal_extra = (hal_burst_sf + hal_margin_sf - 6.0).max(0.0);
+    wifi_cap.max(base_wifi_ceiling(false, pkt_subframes) + hal_extra)
+}
+
+/// A packet this far behind the playhead is outside the 35 ms maximum jitter
+/// buffer. Treat it as a new stream instead of discarding hundreds of
+/// milliseconds of audio after a host restart. 32 subframes = 80 ms.
+pub const STREAM_RESYNC_BEHIND_SUBFRAMES: i16 = -32;
+
+#[inline]
+#[cfg(any(test, feature = "sim-internals"))]
+pub fn needs_stream_resync(seq_delta: i16) -> bool {
+    !(STREAM_RESYNC_BEHIND_SUBFRAMES..=STREAM_RESYNC_AHEAD_SUBFRAMES).contains(&seq_delta)
+}
+
+/// Maximum forward re-sync jump, bounded by the sequencer ring.
+///
+/// A decoupler holding a long group-sync cushion used to push the adaptive
+/// allowance past `RING_SLOTS`, so a resync jumped to a sequence that aliases
+/// an existing slot and stale audio resurfaced. Keep at least four slots of
+/// separation from the ring wrap.
+#[inline]
+pub fn resync_ahead_subframes(fifo_now_subframes: i16) -> i16 {
+    STREAM_RESYNC_AHEAD_SUBFRAMES
+        .max(fifo_now_subframes.saturating_add(16))
+        .min((RING_SLOTS as i16) - 4)
+}
+
+/// Whether an arriving packet with `seq_delta > resync_ahead` is a contiguous
+/// continuation of an AP-flushed recovery clump already being drained in the
+/// current `recv_from` batch.
+///
+/// Letting contiguous clumps (`<= RING_SLOTS - 4` = 252 subframes) finish
+/// draining before `trim_post_stall_backlog_with_hal` runs avoids spurious
+/// mid-batch `seq_delta = 184` stream resyncs while guaranteeing newer
+/// subframes never exceed the `RING_SLOTS` (256) ring capacity.
+#[inline]
+pub fn is_contiguous_clump_continuation(
+    batch_packets: usize,
+    batch_max_end_seq: u16,
+    base_seq: u16,
+    seq_delta: i16,
+) -> bool {
+    batch_packets > 0
+        && (base_seq.wrapping_sub(batch_max_end_seq) as i16) <= 16
+        && seq_delta <= (RING_SLOTS as i16) - 4
+}
+
+/// Emergency PLC watermark for the output decoupler, in samples.
+///
+/// During steady playback (`consecutive_empty_ticks == 0 && !link_jittering`)
+/// the burst floor is capped at two subframes so a large Dolby/BT callback
+/// never trips PLC on every normal drain. Once a stall begins
+/// (`consecutive_empty_ticks >= 1`) or the adaptive Wi-Fi cushion is actively
+/// elevated above its baseline floor (`link_jittering`), the floor lifts to
+/// one full HAL burst so those callbacks receive continuous, smooth PLC
+/// fade-out instead of partial-callback underruns. The result stays below one
+/// subframe of FIFO headroom.
+#[inline]
+pub fn plc_emergency_watermark_samples(
+    base_plc_samples: usize,
+    hal_burst_samples: usize,
+    one_subframe_samples: usize,
+    fifo_watermark: usize,
+    consecutive_empty_ticks: u16,
+    link_jittering: bool,
+) -> usize {
+    let plc_burst_floor = if link_jittering || consecutive_empty_ticks >= 1 {
+        hal_burst_samples
+    } else {
+        hal_burst_samples.min(one_subframe_samples * 2)
+    };
+    base_plc_samples
+        .max(plc_burst_floor)
+        .min(fifo_watermark.saturating_sub(one_subframe_samples).max(2))
+}
+
+#[inline]
+pub fn is_link_jittering(
+    adaptive_wifi_subframes: f32,
+    initial_wifi_floor: f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+) -> bool {
+    adaptive_wifi_subframes > initial_wifi_floor.max(hal_burst_sf + hal_margin_sf) + 1.0
+}
+
+/// Dynamic backward resync threshold, bounded by the sequencer ring.
+///
+/// During an active Wi-Fi background scan or scan-shield window, emergency PLC
+/// can advance `next_play_seq` by 40..120+ subframes before the AP flushes its
+/// queued pre-scan packets. Scaling the backward threshold with the active
+/// Wi-Fi cushion and PLC burst length prevents those delayed retransmits from
+/// triggering a hard backwards stream resync storm while keeping the tight -32
+/// (-80 ms) host-restart detector during normal steady-state streaming.
+#[inline]
+pub fn resync_behind_subframes(adaptive_wifi_subframes: f32, consecutive_empty_ticks: u16) -> i16 {
+    let cushion_allowance = (adaptive_wifi_subframes.ceil() as i16).saturating_add(16);
+    let plc_allowance = (consecutive_empty_ticks as i16).saturating_add(16);
+    STREAM_RESYNC_BEHIND_SUBFRAMES
+        .min(-cushion_allowance)
+        .min(-plc_allowance)
+        .max(-((RING_SLOTS as i16) - 4))
+}
+
+
+/// Reset both the clock-drift controller and the sinc/anti-aliasing filter
+/// state when an audio output stream reopens so stale pre-reopen audio never
+/// leaks into the post-reopen fade-in.
+#[inline]
+pub(super) fn reset_resampler_on_output_reopen(resampler: &mut ClockDriftResampler) {
+    resampler.reset_clock_controller();
+    resampler.reset_filter_state();
+}
+
+/// Compute the clock-anchor floor in subframes while respecting `gaming_lock`
+/// and capping at the active `wm_subframes` so BT coex floors never bias
+/// Gaming mode upward or invert `ClockSetpointAnchor`'s clamp bounds.
+#[inline]
+pub(super) fn clock_anchor_floor_subframes(
+    gaming_lock: bool,
+    base_target: f32,
+    initial_wifi_floor: f32,
+    hal_burst_sf: f32,
+    hal_margin_sf: f32,
+    wm_subframes: f32,
+) -> f32 {
+    (if gaming_lock {
+        base_target
+    } else {
+        initial_wifi_floor.max(hal_burst_sf + hal_margin_sf)
+    })
+    .min(wm_subframes)
+}
+
+/// Returns `true` when an incoming `SilenceHeartbeat` packet is stale/reordered
+/// behind the active audio stream's `latest_rx_seq` (using 16-bit signed wrap
+/// distance) and must be discarded before updating `last_packet_instant`,
+/// `trace_tracker`, or telemetry counters.
+#[inline]
+pub(super) fn is_stale_silence_heartbeat(
+    mode: CodecMode,
+    stream_initialized: bool,
+    server_dtx_silent: bool,
+    base_seq: u16,
+    latest_rx_seq: u16,
+) -> bool {
+    mode == CodecMode::SilenceHeartbeat
+        && stream_initialized
+        && !server_dtx_silent
+        && (base_seq.wrapping_sub(latest_rx_seq) as i16) < 0
+}
+
+/// Clear stale buffered-audio telemetry, late-drop expansion credits, and
+/// packet-trace sequence epoch when an audio output stream reopens.
+#[inline]
+pub(super) fn reset_tracking_on_output_reopen(
+    telemetry: &ClientTelemetry,
+    stream_initialized: bool,
+    late_drop_tracker: &mut LateDropCushionTracker,
+    trace_batch: &mut PacketTraceBatch,
+    packet_trace: &Mutex<PacketTraceRing>,
+    trace_tracker: &mut LivePacketTraceTracker,
+) {
+    telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
+    if stream_initialized {
+        late_drop_tracker.reset();
+        trace_batch.flush(packet_trace);
+        trace_tracker.reset_sequence_epoch();
+    }
+}
+
