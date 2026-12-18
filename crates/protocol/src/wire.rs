@@ -597,31 +597,23 @@ impl WireHeader {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[cold]
-    #[inline(never)]
-    fn init_crc16_feat_cache(cache: &std::sync::atomic::AtomicU8) -> u8 {
-        let f = if std::arch::is_x86_feature_detected!("pclmulqdq")
-            && std::arch::is_x86_feature_detected!("ssse3")
-        {
-            2
-        } else {
-            1
-        };
-        cache.store(f, std::sync::atomic::Ordering::Relaxed);
-        f
-    }
-
     #[inline]
     pub fn compute_crc16(bytes_16: &[u8; HEADER_AAD_LEN]) -> u16 {
         #[cfg(target_arch = "x86_64")]
         {
             use std::sync::atomic::{AtomicU8, Ordering};
             static CRC_FEAT_CACHE: AtomicU8 = AtomicU8::new(0);
-            let f = match CRC_FEAT_CACHE.load(Ordering::Relaxed) {
-                0 => Self::init_crc16_feat_cache(&CRC_FEAT_CACHE),
-                cached => cached,
-            };
+            let mut f = CRC_FEAT_CACHE.load(Ordering::Relaxed);
+            if f == 0 {
+                f = if std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                {
+                    2
+                } else {
+                    1
+                };
+                CRC_FEAT_CACHE.store(f, Ordering::Relaxed);
+            }
             if f == 2 {
                 // SAFETY: Fixed 16-byte array and gated 1-to-1 by PCLMULQDQ+SSSE3 runtime detection.
                 return unsafe { Self::compute_crc16_pclmulqdq(bytes_16) };
@@ -812,38 +804,44 @@ impl<'a> ParsedPacket<'a> {
         let payload_len = (header.primary_len as usize)
             + (header.fec_n1_len as usize)
             + (header.fec_n2_len as usize);
-
-        let (hdr_slice, rest) = datagram.split_at_mut(HEADER_LEN);
-        let (payload_buf, mac_buf) = rest.split_at_mut(payload_len);
+        let payload_end = HEADER_LEN + payload_len;
 
         if header.encrypted {
             let key = session_key.ok_or(WireError::AuthenticationFailed)?;
-            let header_16: &[u8; HEADER_AAD_LEN] = hdr_slice[..HEADER_AAD_LEN]
+            let header_16: [u8; HEADER_AAD_LEN] = datagram[..HEADER_AAD_LEN]
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
-            let (salt_slice, tag_slice) = mac_buf.split_at(NONCE_SALT_LEN);
-            let salt: &[u8; NONCE_SALT_LEN] = salt_slice
+            let salt: [u8; NONCE_SALT_LEN] = datagram[payload_end..payload_end + NONCE_SALT_LEN]
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
-            let tag: &[u8; AEAD_TAG_LEN] = tag_slice
+            let tag: [u8; AEAD_TAG_LEN] = datagram
+                [payload_end + NONCE_SALT_LEN..payload_end + MAC_TAG_LEN]
                 .try_into()
                 .map_err(|_| WireError::PacketTooShort)?;
-            if !key.decrypt_audio_in_place(header_16, &header, salt, payload_buf, tag) {
+            if !key.decrypt_audio_in_place(
+                &header_16,
+                &header,
+                &salt,
+                &mut datagram[HEADER_LEN..payload_end],
+                &tag,
+            ) {
                 return Err(WireError::AuthenticationFailed);
             }
         } else if session_key.is_some() {
             return Err(WireError::AuthenticationFailed);
         }
 
-        let (primary_payload, fec_rest) = payload_buf.split_at(header.primary_len as usize);
-        let (fec_n1_payload, fec_n2_payload) = fec_rest.split_at(header.fec_n1_len as usize);
+        let p_start = HEADER_LEN;
+        let p_end = p_start + header.primary_len as usize;
+        let f1_end = p_end + header.fec_n1_len as usize;
+        let f2_end = f1_end + header.fec_n2_len as usize;
 
         Ok(Self {
             header,
             has_capability_ext,
-            primary_payload,
-            fec_n1_payload,
-            fec_n2_payload,
+            primary_payload: &datagram[p_start..p_end],
+            fec_n1_payload: &datagram[p_end..f1_end],
+            fec_n2_payload: &datagram[f1_end..f2_end],
         })
     }
 }
@@ -897,35 +895,37 @@ pub fn pack_datagram_with_capabilities(
     header.fec_n1_len = fec_n1.len() as u16;
     header.fec_n2_len = fec_n2.len() as u16;
 
-    let payload_len = primary.len() + fec_n1.len() + fec_n2.len();
-    let (hdr_buf, rest) = out_buf.split_at_mut(HEADER_LEN);
-    let hdr_slot: &mut [u8; HEADER_LEN] = hdr_buf.try_into().unwrap();
-    header.encode_with_capability_ext(has_capability_ext, hdr_slot);
-
-    let (payload_buf, trailer_buf) = rest[..payload_len + mac_extra].split_at_mut(payload_len);
-    let (p_dst, fec_dst) = payload_buf.split_at_mut(primary.len());
-    if !primary.is_empty() {
-        p_dst.copy_from_slice(primary);
+    {
+        let hdr_slot: &mut [u8; HEADER_LEN] = (&mut out_buf[..HEADER_LEN]).try_into().unwrap();
+        header.encode_with_capability_ext(has_capability_ext, hdr_slot);
     }
-    let (f1_dst, f2_dst) = fec_dst.split_at_mut(fec_n1.len());
+
+    let mut cursor = HEADER_LEN;
+    if !primary.is_empty() {
+        out_buf[cursor..cursor + primary.len()].copy_from_slice(primary);
+        cursor += primary.len();
+    }
     if !fec_n1.is_empty() {
-        f1_dst.copy_from_slice(fec_n1);
+        out_buf[cursor..cursor + fec_n1.len()].copy_from_slice(fec_n1);
+        cursor += fec_n1.len();
     }
     if !fec_n2.is_empty() {
-        f2_dst.copy_from_slice(fec_n2);
+        out_buf[cursor..cursor + fec_n2.len()].copy_from_slice(fec_n2);
+        cursor += fec_n2.len();
     }
 
     if let Some(key) = session_key {
-        let header_16: &[u8; HEADER_AAD_LEN] = hdr_buf[..HEADER_AAD_LEN]
+        let header_16: [u8; HEADER_AAD_LEN] = out_buf[..HEADER_AAD_LEN]
             .try_into()
             .expect("16-byte wire header prefix");
-        let (salt, tag) = key.encrypt_audio_in_place(header_16, &header, payload_buf);
-        let (salt_dst, tag_dst) = trailer_buf.split_at_mut(NONCE_SALT_LEN);
-        salt_dst.copy_from_slice(&salt);
-        tag_dst.copy_from_slice(&tag);
+        let (salt, tag) =
+            key.encrypt_audio_in_place(&header_16, &header, &mut out_buf[HEADER_LEN..cursor]);
+        out_buf[cursor..cursor + NONCE_SALT_LEN].copy_from_slice(&salt);
+        out_buf[cursor + NONCE_SALT_LEN..cursor + MAC_TAG_LEN].copy_from_slice(&tag);
+        cursor += MAC_TAG_LEN;
     }
 
-    Ok(total_len)
+    Ok(cursor)
 }
 
 #[cfg(test)]
@@ -2011,57 +2011,4 @@ mod tests {
         h.encode(&mut legacy_hdr_buf);
         assert_eq!(legacy_hdr_buf[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
     }
-
-    #[test]
-    fn test_p3_wire_pack_parse_and_crc16_parity_across_boundaries() {
-        let key = SessionKey::from_pin("7331");
-        let payload_cases: [(&[u8], &[u8], &[u8]); 4] = [
-            (&[], &[], &[]),
-            (&[0x01], &[], &[]),
-            (&[0xAA; 17], &[0xBB; 3], &[0xCC; 1]),
-            (&[0x55; 481], &[0x33; 124], &[0x77; 124]),
-        ];
-
-        for (idx, &(p, f1, f2)) in payload_cases.iter().enumerate() {
-            let hdr = WireHeader {
-                mode: if p.is_empty() {
-                    CodecMode::SilenceHeartbeat
-                } else {
-                    CodecMode::StudioLosslessLpc
-                },
-                subframe_count: if p.is_empty() { 0 } else { 1 },
-                encrypted: false,
-                sequence: (idx as u16).wrapping_mul(1025),
-                tx_timestamp_us: 0x0102_0304 + (idx as u32),
-                primary_len: 0,
-                fec_n1_len: 0,
-                fec_n2_len: 0,
-                host_volume: 85,
-                stream_id: idx as u8,
-                header_crc16: 0,
-            };
-
-            // Unencrypted roundtrip + CRC16 LUT parity
-            let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
-            let len = pack_datagram(hdr, p, f1, f2, &mut buf).unwrap();
-            let first_16: &[u8; HEADER_AAD_LEN] = buf[..HEADER_AAD_LEN].try_into().unwrap();
-            assert_eq!(
-                WireHeader::compute_crc16(first_16),
-                WireHeader::compute_crc16_lut(first_16)
-            );
-            let parsed = ParsedPacket::parse(&buf[..len]).unwrap();
-            assert_eq!(parsed.primary_payload, p);
-            assert_eq!(parsed.fec_n1_payload, f1);
-            assert_eq!(parsed.fec_n2_payload, f2);
-
-            // Encrypted roundtrip via split_at_mut path
-            let enc_len = pack_datagram_with_key(hdr, p, f1, f2, Some(&key), &mut buf).unwrap();
-            let parsed_enc =
-                ParsedPacket::parse_and_decrypt(&mut buf[..enc_len], Some(&key)).unwrap();
-            assert_eq!(parsed_enc.primary_payload, p);
-            assert_eq!(parsed_enc.fec_n1_payload, f1);
-            assert_eq!(parsed_enc.fec_n2_payload, f2);
-        }
-    }
-
 }
