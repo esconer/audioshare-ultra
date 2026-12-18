@@ -115,7 +115,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         var isClientConnecting: Boolean
             get() = _sessionStateFlow.value.isClientConnecting
-            private set(value) {
+            internal set(value) {
                 if (_sessionStateFlow.value.isClientConnecting != value) {
                     updateSessionState { it.copy(isClientConnecting = value) }
                 }
@@ -269,6 +269,36 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 .getOrDefault(emptyList())
         }
 
+        fun classifyOutputRoute(
+            deviceTypes: List<Int>,
+            apiLevel: Int,
+            scoActiveLegacy: Boolean
+        ): AudioOutputRoute {
+            if (apiLevel < Build.VERSION_CODES.TIRAMISU && scoActiveLegacy) {
+                return AudioOutputRoute.BLUETOOTH
+            }
+            if (deviceTypes.isEmpty()) return AudioOutputRoute.SPEAKER
+            val hasBt = deviceTypes.any { type ->
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (apiLevel >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                    (apiLevel >= Build.VERSION_CODES.S &&
+                        (type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+                    (apiLevel >= Build.VERSION_CODES.TIRAMISU &&
+                        (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            type == AudioDeviceInfo.TYPE_BLE_BROADCAST))
+            }
+            if (hasBt) return AudioOutputRoute.BLUETOOTH
+            val hasWired = deviceTypes.any { type ->
+                type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    (apiLevel >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            }
+            if (hasWired) return AudioOutputRoute.WIRED
+            return AudioOutputRoute.SPEAKER
+        }
+
         var isMicMutedState: Boolean
             get() = _sessionStateFlow.value.isMicMuted
             private set(value) {
@@ -300,6 +330,36 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         @Volatile
         var activeStreamIsUsb: Boolean = false
             private set
+
+        @Volatile
+        var uiVisible: Boolean = false
+            internal set
+
+        fun shouldKeepScannerActive(
+            hasLocalNetPerm: Boolean,
+            uiVisible: Boolean,
+            isStreaming: Boolean,
+            isUsb: Boolean,
+            mediaStyleEnabled: Boolean
+        ): Boolean {
+            if (!hasLocalNetPerm) return false
+            return uiVisible || (isStreaming && !isUsb && mediaStyleEnabled)
+        }
+
+        fun syncScannerPauseState(context: Context) {
+            val hasLocalNetPerm = MainActivity.hasLocalNetworkPermission(context)
+            val mediaStyleEnabled = context
+                .getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                .getBoolean("media_style_notification", true)
+            val keepActive = shouldKeepScannerActive(
+                hasLocalNetPerm = hasLocalNetPerm,
+                uiVisible = uiVisible,
+                isStreaming = isStreaming,
+                isUsb = activeStreamIsUsb,
+                mediaStyleEnabled = mediaStyleEnabled
+            )
+            runCatching { nativeSetScannerPaused(!keepActive) }
+        }
 
         @Volatile
         var latestLatencyMs: Int = 0
@@ -978,15 +1038,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // Polls native discovery beacon metadata (`mac|state|title|artist`) for the
     // active PC host while streaming so lock-screen MediaStyle reflects live
     // SMTC/MPRIS2 Now Playing changes promptly without blocking the main thread.
+    private val metadataTelemetryBuf = LongArray(TELEMETRY_ARRAY_LEN)
     private val metadataPollRunnable = object : Runnable {
         override fun run() {
             if (serviceDestroyed || !isStreaming) return
             val hostAddr = currentHostAddr
             if (hostAddr.isNotBlank()) {
                 runOnEngine {
-                    runCatching { nativeGetTelemetry() }.getOrNull()?.let { telemetry ->
+                    if (runCatching { nativeFillTelemetry(metadataTelemetryBuf) }.getOrDefault(false)) {
                         val prevLatency = latestLatencyMs
-                        val nextLatency = updateLiveLatencyFromTelemetry(telemetry)
+                        val nextLatency = updateLiveLatencyFromTelemetry(metadataTelemetryBuf)
                         if (nextLatency != prevLatency) {
                             QuickConnectTileService.requestTileUpdate(applicationContext)
                         }
@@ -1068,6 +1129,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isClientConnecting = false
             isStreaming = false
             activeStreamIsUsb = false
+            syncScannerPauseState(this)
             isLocallyMuted = false
             remoteMediaPlaying = true
             resetProtocolMismatchState()
@@ -1199,9 +1261,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     focusAttenuated = false
                 }
                 setupHardwareBluetoothMediaSession()
+                syncScannerPauseState(this)
                 if (foregroundStarted) {
                     startForegroundNotification(currentHostAddr, currentIsUsb)
                 }
+            } else {
+                syncScannerPauseState(this)
             }
             if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
                 stopSelf()
@@ -1497,6 +1562,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
             !MainActivity.hasLocalNetworkPermission(this)
         ) {
+            isClientConnecting = false
             val errMsg = "Local Network permission is required for Wi-Fi streaming."
             if (!isPartyCasting && !projectionActive && !micCaptureActive) {
                 ensureForegroundBeforeStop()
@@ -1632,6 +1698,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isStreaming = started
         if (!started) {
             activeStreamIsUsb = false
+            syncScannerPauseState(this)
             // Stop any previously-running ClientEngine (e.g. if the user tried
             // switching to an invalid host address while Party/Mic was active,
             // `android_start_stream` returned Err before stopping the old client).
@@ -1664,6 +1731,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // controls (Pause PC / Mute / Disconnect) appear even if Party/Mic was
         // already running before the stream connected.
         startForegroundNotification(currentHostAddr, currentIsUsb)
+        syncScannerPauseState(this)
         scheduleSilenceWatchdog()
         scheduleMetadataPoll()
         // Re-apply the active Bluetooth route delay now that the native
@@ -2079,23 +2147,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun detectCurrentOutputRoute(am: AudioManager): AudioOutputRoute {
-        val outputs = getMediaOutputDevices(am)
-        if (outputs.isEmpty()) return AudioOutputRoute.SPEAKER
-        val hasBt = outputs.any { d ->
-            d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
-        }
-        if (hasBt) return AudioOutputRoute.BLUETOOTH
-        val hasWired = outputs.any { d ->
-            d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
-                d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
-        }
-        if (hasWired) return AudioOutputRoute.WIRED
-        return AudioOutputRoute.SPEAKER
+        val deviceTypes = getMediaOutputDevices(am).map { it.type }
+        @Suppress("DEPRECATION")
+        val scoActiveLegacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+            runCatching { am.isBluetoothScoOn }.getOrDefault(false)
+        return classifyOutputRoute(deviceTypes, Build.VERSION.SDK_INT, scoActiveLegacy)
     }
 
     private fun checkAndApplyPerRouteAudioProfile(am: AudioManager) {
@@ -3350,6 +3406,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isClientConnecting = false
         isStreaming = false
         activeStreamIsUsb = false
+        syncScannerPauseState(this)
         sleepDeadlineElapsedMs = 0L
         sleepHandler.removeCallbacks(sleepTickRunnable)
         stopSilenceWatchdog()

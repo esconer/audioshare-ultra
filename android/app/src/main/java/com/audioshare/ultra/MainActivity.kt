@@ -94,29 +94,31 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        AudioEngineService.uiVisible = true
         // On Android 17+ (API 37+), gate LAN UDP beacon discovery behind
         // ACCESS_LOCAL_NETWORK so we never probe the local subnet before consent.
         if (hasLocalNetworkPermission(this)) {
             multicastLock?.let { if (!it.isHeld) it.acquire() }
-            AudioEngineService.nativeSetScannerPaused(false)
-        } else {
-            AudioEngineService.nativeSetScannerPaused(true)
         }
+        AudioEngineService.syncScannerPauseState(this)
     }
 
     override fun onResume() {
         super.onResume()
+        AudioEngineService.uiVisible = true
         // Immediately enable LAN discovery if permission was just granted in-app
         // or via App Settings without requiring an Activity restart.
         if (hasLocalNetworkPermission(this)) {
             multicastLock?.let { if (!it.isHeld) it.acquire() }
-            AudioEngineService.nativeSetScannerPaused(false)
         }
+        AudioEngineService.syncScannerPauseState(this)
     }
 
     override fun onStop() {
-        // Stop the background UDP scanner while the app is in the background.
-        AudioEngineService.nativeSetScannerPaused(true)
+        AudioEngineService.uiVisible = false
+        // Pause the background UDP scanner unless an active Wi-Fi stream with
+        // MediaStyle still needs live Now Playing beacon metadata.
+        AudioEngineService.syncScannerPauseState(this)
         // Release the multicast lock once the UI is no longer visible.
         multicastLock?.let { if (it.isHeld) it.release() }
         super.onStop()
@@ -162,12 +164,15 @@ class MainActivity : ComponentActivity() {
                         putExtra("HOST_ADDR", scannedHost)
                         putExtra("PIN", effectivePin)
                     }
+                    AudioEngineService.isClientConnecting = true
                     runCatching {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             startForegroundService(svcIntent)
                         } else {
                             startService(svcIntent)
                         }
+                    }.onFailure {
+                        AudioEngineService.isClientConnecting = false
                     }
                 }
             }

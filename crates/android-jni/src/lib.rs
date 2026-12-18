@@ -1451,12 +1451,7 @@ impl PhoneMicTransmitter {
         let ring_clone = Arc::clone(&mic_input_ring);
         let party_telem_clone = Arc::clone(&party_telemetry);
         let wake_threshold_clone = Arc::clone(&tx_wake_threshold_samples);
-        let local_ip_cache = Arc::new(LocalIpSnapshotCache::new(
-            list_valid_host_interfaces()
-                .into_iter()
-                .map(|iface| iface.ip)
-                .collect(),
-        ));
+        let local_ip_cache = Arc::new(LocalIpSnapshotCache::new(local_ips));
         let iface_refresh_handle = if !use_hardware_mic {
             let iface_run = Arc::clone(&running);
             let iface_cache = Arc::clone(&local_ip_cache);

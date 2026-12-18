@@ -140,25 +140,21 @@ private fun buildAndroidDiagnosticsReport(context: Context): String? {
 
 private fun detectActiveOutputRoute(context: Context): String {
     val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "Speaker"
-    val outputs = AudioEngineService.getMediaOutputDevices(am)
-    if (outputs.isEmpty()) return "Speaker"
-    val hasBt = outputs.any { d ->
-        d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+    val deviceTypes = AudioEngineService.getMediaOutputDevices(am).map { it.type }
+    @Suppress("DEPRECATION")
+    val scoActiveLegacy = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+        runCatching { am.isBluetoothScoOn }.getOrDefault(false)
+    return when (AudioEngineService.classifyOutputRoute(deviceTypes, Build.VERSION.SDK_INT, scoActiveLegacy)) {
+        AudioOutputRoute.BLUETOOTH -> "Bluetooth"
+        AudioOutputRoute.WIRED -> {
+            val hasUsb = deviceTypes.any { type ->
+                type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET)
+            }
+            if (hasUsb) "USB" else "Wired"
+        }
+        AudioOutputRoute.SPEAKER -> "Speaker"
     }
-    if (hasBt) return "Bluetooth"
-    val hasUsb = outputs.any { d ->
-        d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.type == AudioDeviceInfo.TYPE_USB_HEADSET)
-    }
-    if (hasUsb) return "USB"
-    val hasWired = outputs.any { d ->
-        d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
-    }
-    if (hasWired) return "Wired"
-    return "Speaker"
 }
 
 @Composable
@@ -851,7 +847,7 @@ private fun MainScreenContent(
                     } else {
                         cur.pendingLocalNetworkAction
                     },
-                    awaitingConnectResult = if (needsLocalNetPerm) cur.awaitingConnectResult else !AudioEngineService.isStreaming,
+                    awaitingConnectResult = if (needsLocalNetPerm) cur.awaitingConnectResult else (AudioEngineService.isClientConnecting || !AudioEngineService.isStreaming),
                     connectAttemptId = if (needsLocalNetPerm) cur.connectAttemptId else cur.connectAttemptId + 1
                 )
             }
@@ -901,7 +897,7 @@ private fun MainScreenContent(
                 hasLocalNetworkPerm = MainActivity.hasLocalNetworkPermission(context)
                 if (hasLocalNetworkPerm) localNetworkPermDenied = false
                 val streamingNow = AudioEngineService.isStreaming
-                if (streamingNow && vm.uiState.value.awaitingConnectResult) {
+                if (streamingNow && !AudioEngineService.isClientConnecting && vm.uiState.value.awaitingConnectResult) {
                     vm.update { it.copy(awaitingConnectResult = false) }
                 }
                 val partyNow = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting
@@ -935,18 +931,28 @@ private fun MainScreenContent(
                 val discovered = vm.parseDiscoveredCsv(csv)
                 vm.updateDiscoveredHosts(discovered)
                 if (discovered.isNotEmpty()) {
-                    val discoveredMacs = withContext(Dispatchers.IO) {
-                        discovered.mapNotNull { host ->
-                            if (host.isUsb || host.name.contains("Party", ignoreCase = true)) {
-                                null
-                            } else {
+                    val savedWol = vm.uiState.value.savedWolHosts
+                    val hostsNeedingMac = discovered.filter { host ->
+                        if (host.isUsb || host.name.contains("Party", ignoreCase = true)) {
+                            false
+                        } else {
+                            val cleanIp = AudioEngineService.extractHostAddress(host.addr)
+                            val trimmedName = host.name.trim()
+                            cleanIp.isNotBlank() &&
+                                !AudioEngineService.isLoopbackHost(cleanIp) &&
+                                savedWol.none { it.lastIp == cleanIp && it.name == trimmedName }
+                        }
+                    }
+                    if (hostsNeedingMac.isNotEmpty()) {
+                        val discoveredMacs = withContext(Dispatchers.IO) {
+                            hostsNeedingMac.mapNotNull { host ->
                                 val mac = AudioEngineService.getDiscoveredHostMac(host.addr)
                                 if (mac.isNotEmpty()) Triple(host.name, host.addr, mac) else null
                             }
                         }
-                    }
-                    discoveredMacs.forEach { (name, addr, mac) ->
-                        vm.autoCaptureDiscoveredWolMac(name, addr, mac)
+                        discoveredMacs.forEach { (name, addr, mac) ->
+                            vm.autoCaptureDiscoveredWolMac(name, addr, mac)
+                        }
                     }
                 }
                 val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
