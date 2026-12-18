@@ -45,6 +45,58 @@ fn cpu_feat_flags() -> u8 {
     if f != 0 { f } else { init_cpu_feat_cache() }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn i16_subframe_to_f32_avx2(
+    src: &[i16; SUBFRAME_STEREO_SAMPLES],
+    dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let scale = _mm256_set1_ps(1.0 / 32768.0);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SUBFRAME_STEREO_SAMPLES = 240 = 15 * 16
+        let mut i = 0usize;
+        while i + 16 <= SUBFRAME_STEREO_SAMPLES {
+            let v0 = _mm_loadu_si128(sp.add(i) as *const __m128i);
+            let v1 = _mm_loadu_si128(sp.add(i + 8) as *const __m128i);
+            let f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(v0)), scale);
+            let f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(v1)), scale);
+            _mm256_storeu_ps(dp.add(i), f0);
+            _mm256_storeu_ps(dp.add(i + 8), f1);
+            i += 16;
+        }
+    }
+}
+
+#[inline(always)]
+fn i16_subframe_to_f32_scalar(
+    src: &[i16; SUBFRAME_STEREO_SAMPLES],
+    dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    const SCALE: f32 = 1.0 / 32768.0;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = (s as f32) * SCALE;
+    }
+}
+
+/// Converts a 240-sample stereo `i16` subframe into normalized `f32` (`s / 32768.0`)
+/// with bit-exact IEEE-754 parity across AVX2 and scalar backends.
+#[inline]
+pub fn i16_subframe_to_f32(
+    src: &[i16; SUBFRAME_STEREO_SAMPLES],
+    dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if (cpu_feat_flags() & CPU_FEAT_AVX2) != 0 {
+        // SAFETY: Fixed-size [i16; 240] / [f32; 240] arrays and gated by cached AVX2 detection.
+        unsafe { i16_subframe_to_f32_avx2(src, dst) };
+        return;
+    }
+    i16_subframe_to_f32_scalar(src, dst);
+}
+
 
 /// Maximum encoded size for a 2.5ms lossless subframe (1 byte tag + 480 bytes raw fallback)
 pub const MAX_LOSSLESS_SUBFRAME_BYTES: usize = 481;
@@ -8090,6 +8142,47 @@ mod tests {
         assert_eq!(len_fast_16, len_ref_16);
         assert_eq!(&enc_fast[..len_fast_16], &enc_ref[..len_ref_16]);
         assert_ne!(enc_fast[0], TAG_LPC_PCM24);
+    }
+
+    #[test]
+    fn test_p8_opt_04_i16_subframe_to_f32_exhaustive_bit_exact() {
+        let mut src = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let mut dst_fast = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut dst_scalar = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+
+        let mut val = i16::MIN as i32;
+        while val <= i16::MAX as i32 {
+            let chunk_start = val;
+            for slot in &mut src {
+                *slot = if val <= i16::MAX as i32 {
+                    let s = val as i16;
+                    val += 1;
+                    s
+                } else {
+                    0
+                };
+            }
+            i16_subframe_to_f32(&src, &mut dst_fast);
+            i16_subframe_to_f32_scalar(&src, &mut dst_scalar);
+            for (idx, ((&s, &f), &sc)) in src
+                .iter()
+                .zip(dst_fast.iter())
+                .zip(dst_scalar.iter())
+                .enumerate()
+            {
+                let div_ref = (s as f32) / 32768.0;
+                assert_eq!(
+                    f.to_bits(),
+                    sc.to_bits(),
+                    "fast vs scalar bit mismatch at chunk_start={chunk_start} idx={idx} s={s}"
+                );
+                assert_eq!(
+                    f.to_bits(),
+                    div_ref.to_bits(),
+                    "fast vs div bit mismatch at chunk_start={chunk_start} idx={idx} s={s}"
+                );
+            }
+        }
     }
 
 }

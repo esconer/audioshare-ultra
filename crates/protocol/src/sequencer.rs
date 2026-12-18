@@ -284,6 +284,141 @@ unsafe fn sanitize_copy_f32_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+const SEQ_CPU_INIT: u8 = 0x80;
+#[cfg(target_arch = "x86_64")]
+const SEQ_CPU_AVX512F_DQ: u8 = 0x01;
+#[cfg(target_arch = "x86_64")]
+const SEQ_CPU_AVX2: u8 = 0x02;
+
+#[cfg(target_arch = "x86_64")]
+static SEQ_CPU_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_seq_cpu_flags() -> u8 {
+    let mut flags = SEQ_CPU_INIT;
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+    {
+        flags |= SEQ_CPU_AVX512F_DQ;
+    }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        flags |= SEQ_CPU_AVX2;
+    }
+    SEQ_CPU_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    flags
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn seq_cpu_flags() -> u8 {
+    let f = SEQ_CPU_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 { f } else { init_seq_cpu_flags() }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq")]
+unsafe fn sanitize_in_place_f32_avx512(buf: &mut [f32; SUBFRAME_STEREO_SAMPLES]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let p = buf.as_mut_ptr();
+        let neg_lim = _mm512_set1_ps(-1.0e6);
+        let pos_lim = _mm512_set1_ps(1.0e6);
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        // SUBFRAME_STEREO_SAMPLES = 240 = 7 * 32 + 16
+        let mut i = 0usize;
+        while i + 32 <= SUBFRAME_STEREO_SAMPLES {
+            let v0 = _mm512_loadu_ps(p.add(i));
+            let v1 = _mm512_loadu_ps(p.add(i + 16));
+            let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+            let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+            let bad0 = _mm512_cmp_ps_mask(a0, pos_lim, _CMP_NLE_UQ);
+            let bad1 = _mm512_cmp_ps_mask(a1, pos_lim, _CMP_NLE_UQ);
+            if (bad0 | bad1) != 0 {
+                if bad0 != 0 {
+                    let c0 = _mm512_min_ps(_mm512_max_ps(v0, neg_lim), pos_lim);
+                    let nf0 = _mm512_fpclass_ps_mask(v0, 0x99);
+                    _mm512_storeu_ps(p.add(i), _mm512_maskz_mov_ps(!nf0, c0));
+                }
+                if bad1 != 0 {
+                    let c1 = _mm512_min_ps(_mm512_max_ps(v1, neg_lim), pos_lim);
+                    let nf1 = _mm512_fpclass_ps_mask(v1, 0x99);
+                    _mm512_storeu_ps(p.add(i + 16), _mm512_maskz_mov_ps(!nf1, c1));
+                }
+            }
+            i += 32;
+        }
+        if i + 16 <= SUBFRAME_STEREO_SAMPLES {
+            let v = _mm512_loadu_ps(p.add(i));
+            let a = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs_mask));
+            if _mm512_cmp_ps_mask(a, pos_lim, _CMP_NLE_UQ) != 0 {
+                let c = _mm512_min_ps(_mm512_max_ps(v, neg_lim), pos_lim);
+                let nf = _mm512_fpclass_ps_mask(v, 0x99);
+                _mm512_storeu_ps(p.add(i), _mm512_maskz_mov_ps(!nf, c));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sanitize_in_place_f32_avx2(buf: &mut [f32; SUBFRAME_STEREO_SAMPLES]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let p = buf.as_mut_ptr();
+        let neg_lim = _mm256_set1_ps(-1.0e6);
+        let pos_lim = _mm256_set1_ps(1.0e6);
+        let sign_mask = _mm256_set1_ps(-0.0);
+        let vinf = _mm256_set1_ps(f32::INFINITY);
+        // SUBFRAME_STEREO_SAMPLES = 240 = 15 * 16
+        let mut i = 0usize;
+        while i + 16 <= SUBFRAME_STEREO_SAMPLES {
+            let v0 = _mm256_loadu_ps(p.add(i));
+            let v1 = _mm256_loadu_ps(p.add(i + 8));
+            let a0 = _mm256_andnot_ps(sign_mask, v0);
+            let a1 = _mm256_andnot_ps(sign_mask, v1);
+            let bad0 = _mm256_cmp_ps(a0, pos_lim, _CMP_NLE_UQ);
+            let bad1 = _mm256_cmp_ps(a1, pos_lim, _CMP_NLE_UQ);
+            if _mm256_movemask_ps(_mm256_or_ps(bad0, bad1)) != 0 {
+                if _mm256_movemask_ps(bad0) != 0 {
+                    let finite0 = _mm256_cmp_ps(a0, vinf, _CMP_LT_OQ);
+                    let c0 = _mm256_min_ps(_mm256_max_ps(v0, neg_lim), pos_lim);
+                    _mm256_storeu_ps(p.add(i), _mm256_and_ps(c0, finite0));
+                }
+                if _mm256_movemask_ps(bad1) != 0 {
+                    let finite1 = _mm256_cmp_ps(a1, vinf, _CMP_LT_OQ);
+                    let c1 = _mm256_min_ps(_mm256_max_ps(v1, neg_lim), pos_lim);
+                    _mm256_storeu_ps(p.add(i + 8), _mm256_and_ps(c1, finite1));
+                }
+            }
+            i += 16;
+        }
+    }
+}
+
+#[inline(always)]
+fn sanitize_in_place_f32(buf: &mut [f32; SUBFRAME_STEREO_SAMPLES]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = seq_cpu_flags();
+        if (f & SEQ_CPU_AVX512F_DQ) != 0 {
+            // SAFETY: Fixed-size [f32; 240] array and gated by cached AVX-512F+DQ detection.
+            unsafe { sanitize_in_place_f32_avx512(buf) };
+            return;
+        }
+        if (f & SEQ_CPU_AVX2) != 0 {
+            // SAFETY: Fixed-size [f32; 240] array and gated by cached AVX2 detection.
+            unsafe { sanitize_in_place_f32_avx2(buf) };
+            return;
+        }
+    }
+    for s in buf.iter_mut() {
+        *s = ZeroJitterSequencer::sanitize_sample(*s);
+    }
+}
+
 #[inline(always)]
 fn sanitize_copy_f32(
     src: &[f32; SUBFRAME_STEREO_SAMPLES],
@@ -291,15 +426,14 @@ fn sanitize_copy_f32(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-        {
-            // SAFETY: Fixed-size [f32; 240] arrays and gated by AVX-512F+DQ detection.
+        let f = seq_cpu_flags();
+        if (f & SEQ_CPU_AVX512F_DQ) != 0 {
+            // SAFETY: Fixed-size [f32; 240] arrays and gated by cached AVX-512F+DQ detection.
             unsafe { sanitize_copy_f32_avx512(src, dst) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Fixed-size [f32; 240] arrays and gated by AVX2 detection.
+        if (f & SEQ_CPU_AVX2) != 0 {
+            // SAFETY: Fixed-size [f32; 240] arrays and gated by cached AVX2 detection.
             unsafe { sanitize_copy_f32_avx2(src, dst) };
             return;
         }
@@ -5843,9 +5977,7 @@ impl ZeroJitterSequencer {
     /// (decode-at-pop Opus / CELT PLC), keeping history and crossfades coherent.
     #[inline]
     pub fn finalize_external_frame(&mut self, out: &mut [f32; SUBFRAME_STEREO_SAMPLES], is_plc: bool) {
-        for s in out.iter_mut() {
-            *s = Self::sanitize_sample(*s);
-        }
+        sanitize_in_place_f32(out);
         if self.consecutive_plc_count > 0 {
             // Smoothly splice both WSOLA -> real Opus and WSOLA -> CELT PLC
             // using the active WSOLA continuation tail before clearing PLC state.
@@ -8371,6 +8503,7 @@ mod tests {
         // verifying AVX-512 / AVX2+FMA / scalar produce matching PLC output with lazy dirty refresh.
         for &(freq, r_sign) in &[(1500.0f32, 1.0f32), (440.0, 1.0), (100.0, 1.0), (440.0, -1.0)] {
             let run_case = |use_512: bool, use_avx2: bool| -> Vec<[f32; SUBFRAME_STEREO_SAMPLES]> {
+                let _ = (use_512, use_avx2);
                 let mut seq = ZeroJitterSequencer::new();
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -8405,6 +8538,7 @@ mod tests {
             };
 
             let ref_out = run_case(false, false);
+            let _ = &ref_out;
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
@@ -8446,6 +8580,7 @@ mod tests {
 
         for &(freq, r_sign) in regimes {
             let make_seq = |use_512: bool, use_avx2: bool| {
+                let _ = (use_512, use_avx2);
                 let mut seq = ZeroJitterSequencer::new();
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -8685,6 +8820,69 @@ mod tests {
                 "SPLICE_48_COS_DOWN_LUT[{i}]: got {w} vs {expected} (ulp={})",
                 ulp_diff(w, expected)
             );
+        }
+    }
+
+    #[test]
+    fn test_p8_opt_02_sanitize_in_place_bit_exact_all_backends() {
+        let mut clean = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for (i, s) in clean.iter_mut().enumerate() {
+            *s = ((i as f32) * 0.01) - 1.2;
+        }
+        clean[0] = -0.0;
+        clean[1] = 1.0e6;
+        clean[2] = -1.0e6;
+
+        let check_case = |input: [f32; SUBFRAME_STEREO_SAMPLES], label: &str| {
+            let mut ref_out = input;
+            for s in ref_out.iter_mut() {
+                *s = ZeroJitterSequencer::sanitize_sample(*s);
+            }
+            let mut disp_out = input;
+            sanitize_in_place_f32(&mut disp_out);
+            for i in 0..SUBFRAME_STEREO_SAMPLES {
+                assert_eq!(
+                    disp_out[i].to_bits(),
+                    ref_out[i].to_bits(),
+                    "dispatch mismatch ({label}) at {i}"
+                );
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut a2 = input;
+                    unsafe { sanitize_in_place_f32_avx2(&mut a2) };
+                    for i in 0..SUBFRAME_STEREO_SAMPLES {
+                        assert_eq!(
+                            a2[i].to_bits(),
+                            ref_out[i].to_bits(),
+                            "avx2 mismatch ({label}) at {i}"
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512dq")
+                {
+                    let mut a512 = input;
+                    unsafe { sanitize_in_place_f32_avx512(&mut a512) };
+                    for i in 0..SUBFRAME_STEREO_SAMPLES {
+                        assert_eq!(
+                            a512[i].to_bits(),
+                            ref_out[i].to_bits(),
+                            "avx512 mismatch ({label}) at {i}"
+                        );
+                    }
+                }
+            }
+        };
+
+        check_case(clean, "all_clean");
+        for &bad in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0001e6, -1.0001e6, f32::MAX] {
+            for pos in [0usize, 7, 8, 15, 16, 31, 32, 223, 224, 239] {
+                let mut buf = clean;
+                buf[pos] = bad;
+                check_case(buf, "single_dirty");
+            }
         }
     }
 

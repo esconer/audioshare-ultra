@@ -267,14 +267,16 @@ impl BauerCrossfeedFilter {
 
         // Steady-state fast path: fully wet and enabled (no per-sample ramp/branch).
         if enabled && self.wet_mix >= 1.0 {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 8 && self.has_avx2_fma {
-                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+            {
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 8 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_steady_scalar(stereo);
             return;
@@ -513,10 +515,12 @@ pub struct StereoBiquad {
     wet_mix: f32,
     target_flat: bool,
     slewing: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl StereoBiquad {
-    pub const fn passthrough() -> Self {
+    pub fn passthrough() -> Self {
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -535,6 +539,9 @@ impl StereoBiquad {
             wet_mix: 0.0,
             target_flat: true,
             slewing: false,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -662,17 +669,16 @@ impl StereoBiquad {
 
         // Steady-state fast path: settled coefficients and fully wet (99.9% of audio).
         if !self.slewing && !self.target_flat && self.wet_mix >= 1.0 {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 8
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
             {
-                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 8 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_steady_scalar(stereo);
             return;
@@ -903,14 +909,16 @@ impl StudioEqualizer {
             && !self.treble.target_flat
             && self.treble.wet_mix >= 1.0
         {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 4 && self.has_avx2_fma {
-                // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+            {
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 4 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_3band_scalar(stereo);
             return;
@@ -1259,13 +1267,18 @@ pub struct NightModeCompressor {
     /// Smoothed gain actually applied to the samples. Reductions move quickly
     /// so a transient cannot overshoot; recovery is slow to avoid pumping.
     gain_env: f32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl NightModeCompressor {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             env: 0.0,
             gain_env: 1.0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -1501,31 +1514,30 @@ impl NightModeCompressor {
 
     #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        let n_frames = stereo.len() / 2;
         #[cfg(target_arch = "x86_64")]
-        if n_frames >= 8
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
         {
-            let mut env = self.env;
-            let mut gain_env = self.gain_env;
-            let mut offset = 0usize;
-            while offset < n_frames {
-                let n = (n_frames - offset).min(128);
-                // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated by AVX2+FMA detection.
-                unsafe {
-                    Self::process_chunk_avx2_fma(
-                        &mut stereo[offset * 2..(offset + n) * 2],
-                        n,
-                        &mut env,
-                        &mut gain_env,
-                    );
+            let n_frames = stereo.len() / 2;
+            if n_frames >= 8 && self.has_avx2_fma {
+                let mut env = self.env;
+                let mut gain_env = self.gain_env;
+                let mut offset = 0usize;
+                while offset < n_frames {
+                    let n = (n_frames - offset).min(128);
+                    // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated by AVX2+FMA detection.
+                    unsafe {
+                        Self::process_chunk_avx2_fma(
+                            &mut stereo[offset * 2..(offset + n) * 2],
+                            n,
+                            &mut env,
+                            &mut gain_env,
+                        );
+                    }
+                    offset += n;
                 }
-                offset += n;
+                self.env = env;
+                self.gain_env = gain_env;
+                return;
             }
-            self.env = env;
-            self.gain_env = gain_env;
-            return;
         }
         self.process_in_place_scalar(stereo);
     }
@@ -1718,15 +1730,20 @@ pub struct NoiseShapedQuantizer {
     err_r: f32,
     prev_diff_abs: f32,
     rng: u32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl NoiseShapedQuantizer {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             err_l: 0.0,
             err_r: 0.0,
             prev_diff_abs: 0.0,
             rng: 0x2468_ACE1,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -2098,9 +2115,7 @@ impl NoiseShapedQuantizer {
         dst_i16: &mut [i16; 240],
     ) -> i16 {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if self.has_avx2_fma {
             // SAFETY: Fixed 240-element arrays and gated 1-to-1 by AVX2+FMA detection.
             return unsafe { self.quantize_stereo_subframe_avx2_fma(src_f32, dst_i16) };
         }
@@ -2276,6 +2291,7 @@ pub const PING_CHIME_DURATION_MS: usize = 180;
 pub const PING_CHIME_FRAMES: usize =
     (crate::SAMPLE_RATE as usize * PING_CHIME_DURATION_MS) / 1_000;
 
+#[cfg(target_arch = "x86_64")]
 struct PingChimeTables {
     osc_cos: [f32; 128],
     osc_sin: [f32; 128],
@@ -2291,6 +2307,7 @@ struct PingChimeTables {
     canonical_stereo_f16: Box<[[u16; crate::SUBFRAME_STEREO_SAMPLES]; PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES]>,
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn ping_chime_tables() -> &'static PingChimeTables {
     static TABLES: std::sync::OnceLock<PingChimeTables> = std::sync::OnceLock::new();
@@ -2715,6 +2732,7 @@ pub struct PingChimeGenerator {
     canonical_subframe: u8,
     canonical_neg: bool,
     role: ChannelRole,
+    #[cfg(target_arch = "x86_64")]
     tbl: &'static PingChimeTables,
     #[cfg(target_arch = "x86_64")]
     has_avx512f_dq: bool,
@@ -2726,6 +2744,7 @@ impl PingChimeGenerator {
     pub fn new() -> Self {
         let w_osc = std::f64::consts::TAU * PING_CHIME_FREQ_HZ / (crate::SAMPLE_RATE as f64);
         let w_env = std::f64::consts::TAU / ((PING_CHIME_FRAMES - 1) as f64);
+        #[cfg(target_arch = "x86_64")]
         let tbl = ping_chime_tables();
         Self {
             osc_re: 1.0,
@@ -2740,6 +2759,7 @@ impl PingChimeGenerator {
             canonical_subframe: u8::MAX,
             canonical_neg: false,
             role: ChannelRole::Stereo,
+            #[cfg(target_arch = "x86_64")]
             tbl,
             #[cfg(target_arch = "x86_64")]
             has_avx512f_dq: std::arch::is_x86_feature_detected!("avx512f")

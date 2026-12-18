@@ -73,6 +73,43 @@ fn sinc_table() -> &'static [[f32; SINC_TAPS]; SINC_PHASES + 1] {
     TABLE.get_or_init(|| build_sinc_table(0.96))
 }
 
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_INIT: u8 = 0x80;
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_AVX512F: u8 = 0x01;
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_AVX512F_DQ: u8 = 0x02;
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_AVX2: u8 = 0x04;
+
+#[cfg(target_arch = "x86_64")]
+static DSP_CPU_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_dsp_cpu_flags() -> u8 {
+    let mut flags = DSP_CPU_INIT;
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        flags |= DSP_CPU_AVX512F;
+        if std::arch::is_x86_feature_detected!("avx512dq") {
+            flags |= DSP_CPU_AVX512F_DQ;
+        }
+    }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        flags |= DSP_CPU_AVX2;
+    }
+    DSP_CPU_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    flags
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn dsp_cpu_flags() -> u8 {
+    let f = DSP_CPU_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 { f } else { init_dsp_cpu_flags() }
+}
+
 #[inline(always)]
 fn sanitize_f32_scalar(v: f32) -> f32 {
     if v.is_finite() {
@@ -476,15 +513,14 @@ unsafe fn sanitize_copy_f32_avx2(src: &[f32], dst: &mut [f32]) {
 fn sanitize_copy_f32(src: &[f32], dst: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-        {
-            // SAFETY: Bounds checked (`src.len().min(dst.len())`) and gated by AVX-512F+DQ detection.
+        let f = dsp_cpu_flags();
+        if (f & DSP_CPU_AVX512F_DQ) != 0 {
+            // SAFETY: Bounds checked (`src.len().min(dst.len())`) and gated by cached AVX-512F+DQ detection.
             unsafe { sanitize_copy_f32_avx512(src, dst) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Bounds checked (`src.len().min(dst.len())`) and gated by AVX2 detection.
+        if (f & DSP_CPU_AVX2) != 0 {
+            // SAFETY: Bounds checked (`src.len().min(dst.len())`) and gated by cached AVX2 detection.
             unsafe { sanitize_copy_f32_avx2(src, dst) };
             return;
         }
@@ -532,8 +568,8 @@ unsafe fn sanitize_in_place_f32_avx2(buf: &mut [f32]) {
 fn sanitize_in_place_f32(buf: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Bounds checked (`buf.len()`) and gated by AVX2 detection.
+        if (dsp_cpu_flags() & DSP_CPU_AVX2) != 0 {
+            // SAFETY: Bounds checked (`buf.len()`) and gated by cached AVX2 detection.
             unsafe { sanitize_in_place_f32_avx2(buf) };
             return;
         }
@@ -972,15 +1008,14 @@ impl AaBiquadStage {
 #[target_feature(enable = "avx512f", enable = "avx512dq")]
 unsafe fn sanitize_deinterleave_stereo_avx512(
     in_stereo: &[f32],
-    dst_l: &mut [f32],
-    dst_r: &mut [f32],
+    l_ptr: *mut f32,
+    r_ptr: *mut f32,
+    frames: usize,
 ) {
     unsafe {
         use core::arch::x86_64::*;
-        let frames = (in_stereo.len() / 2).min(dst_l.len()).min(dst_r.len());
+        let frames = (in_stereo.len() / 2).min(frames);
         let s_ptr = in_stereo.as_ptr();
-        let l_ptr = dst_l.as_mut_ptr();
-        let r_ptr = dst_r.as_mut_ptr();
         let neg_lim = _mm512_set1_ps(-1.0e6);
         let pos_lim = _mm512_set1_ps(1.0e6);
         let deint_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
@@ -1013,8 +1048,8 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
     s1: &mut AaBiquadStage,
     s2: &mut AaBiquadStage,
     san_stereo: &[f32],
-    dst_l: &mut [f32],
-    dst_r: &mut [f32],
+    l_ptr: *mut f32,
+    r_ptr: *mut f32,
     frames: usize,
 ) {
     unsafe {
@@ -1023,8 +1058,6 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
             return;
         }
         let in_ptr = san_stereo.as_ptr();
-        let l_ptr = dst_l.as_mut_ptr();
-        let r_ptr = dst_r.as_mut_ptr();
 
         let (y1_0_l, y1_0_r) = s1.process_pair(*in_ptr, *in_ptr.add(1));
         if frames == 1 {
@@ -1113,15 +1146,14 @@ unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [f32]) {
 #[target_feature(enable = "avx2")]
 unsafe fn sanitize_deinterleave_stereo_avx2(
     in_stereo: &[f32],
-    dst_l: &mut [f32],
-    dst_r: &mut [f32],
+    l_ptr: *mut f32,
+    r_ptr: *mut f32,
+    frames: usize,
 ) {
     unsafe {
         use core::arch::x86_64::*;
-        let frames = (in_stereo.len() / 2).min(dst_l.len()).min(dst_r.len());
+        let frames = (in_stereo.len() / 2).min(frames);
         let s_ptr = in_stereo.as_ptr();
-        let l_ptr = dst_l.as_mut_ptr();
-        let r_ptr = dst_r.as_mut_ptr();
         let neg_lim = _mm256_set1_ps(-1.0e6);
         let pos_lim = _mm256_set1_ps(1.0e6);
         let sign_mask = _mm256_set1_ps(-0.0);
@@ -1320,6 +1352,23 @@ impl ClockDriftResampler {
     #[inline]
     fn filter_input_chunk_planar(&mut self, in_stereo: &[f32], dst_l: &mut [f32], dst_r: &mut [f32]) {
         let frames = (in_stereo.len() / 2).min(dst_l.len()).min(dst_r.len());
+        // SAFETY: `dst_l` and `dst_r` are valid, disjoint, writable slices of at least `frames` elements.
+        unsafe {
+            self.filter_input_chunk_planar_raw(in_stereo, dst_l.as_mut_ptr(), dst_r.as_mut_ptr(), frames);
+        }
+    }
+
+    /// SAFETY: `dst_l` and `dst_r` must each be valid for writes of `frames` contiguous `f32` values
+    /// (may point to uninitialized memory; writes every index in `0..frames` without reading).
+    #[inline]
+    unsafe fn filter_input_chunk_planar_raw(
+        &mut self,
+        in_stereo: &[f32],
+        dst_l: *mut f32,
+        dst_r: *mut f32,
+        frames: usize,
+    ) {
+        let frames = (in_stereo.len() / 2).min(frames);
         if frames == 0 {
             return;
         }
@@ -1330,8 +1379,9 @@ impl ClockDriftResampler {
                 unsafe {
                     sanitize_deinterleave_stereo_avx512(
                         &in_stereo[..frames * 2],
-                        &mut dst_l[..frames],
-                        &mut dst_r[..frames],
+                        dst_l,
+                        dst_r,
+                        frames,
                     );
                 }
                 return;
@@ -1340,15 +1390,18 @@ impl ClockDriftResampler {
                 unsafe {
                     sanitize_deinterleave_stereo_avx2(
                         &in_stereo[..frames * 2],
-                        &mut dst_l[..frames],
-                        &mut dst_r[..frames],
+                        dst_l,
+                        dst_r,
+                        frames,
                     );
                 }
                 return;
             }
             for k in 0..frames {
-                dst_l[k] = sanitize_f32_scalar(in_stereo[k * 2]);
-                dst_r[k] = sanitize_f32_scalar(in_stereo[k * 2 + 1]);
+                unsafe {
+                    dst_l.add(k).write(sanitize_f32_scalar(in_stereo[k * 2]));
+                    dst_r.add(k).write(sanitize_f32_scalar(in_stereo[k * 2 + 1]));
+                }
             }
             return;
         }
@@ -1383,8 +1436,8 @@ impl ClockDriftResampler {
                         &mut self.aa_stage1,
                         &mut self.aa_stage2,
                         &san[..n * 2],
-                        &mut dst_l[offset..offset + n],
-                        &mut dst_r[offset..offset + n],
+                        dst_l.add(offset),
+                        dst_r.add(offset),
                         n,
                     );
                 }
@@ -1395,8 +1448,10 @@ impl ClockDriftResampler {
 
         for k in 0..frames {
             let (fl, fr) = self.filter_input_pair(in_stereo[k * 2], in_stereo[k * 2 + 1]);
-            dst_l[k] = fl;
-            dst_r[k] = fr;
+            unsafe {
+                dst_l.add(k).write(fl);
+                dst_r.add(k).write(fr);
+            }
         }
     }
 
@@ -1560,6 +1615,7 @@ impl ClockDriftResampler {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[cold]
     #[inline(never)]
     fn sync_planar_to_unity_hist(&mut self) {
@@ -1661,47 +1717,205 @@ impl ClockDriftResampler {
         shifts
     }
 
+    /// Equivalent to `self.needed_input_frames(out_frames).min(limit)`, with an
+    /// O(1) fast path when `out_frames * ratio >= limit + 2` and early break at
+    /// `shifts >= limit` so large output buffers never waste thousands of loop
+    /// iterations computing shifts that will immediately be clamped.
+    #[inline]
+    pub fn needed_input_frames_capped(&self, out_frames: usize, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let ratio = if self.ratio.is_finite() && self.ratio > 1e-9 {
+            self.ratio
+        } else if self.base_ratio.is_finite() && self.base_ratio > 1e-9 {
+            self.base_ratio
+        } else {
+            1.0
+        };
+        if (out_frames as f64) * ratio >= (limit + 2) as f64 {
+            return limit;
+        }
+        let mut p = if self.phase.is_finite() && self.phase >= 0.0 {
+            self.phase
+        } else {
+            0.0
+        };
+        let mut shifts = 0usize;
+        for _ in 0..out_frames {
+            while p >= 1.0 {
+                shifts += 1;
+                if shifts >= limit {
+                    return limit;
+                }
+                p -= 1.0;
+            }
+            p += ratio;
+        }
+        while p >= 1.0 {
+            shifts += 1;
+            if shifts >= limit {
+                return limit;
+            }
+            p -= 1.0;
+        }
+        shifts
+    }
+
     /// Resamples interleaved stereo input into interleaved stereo output.
     /// Returns number of stereo frames (sample pairs) written to `out_stereo`.
     pub fn process(&mut self, in_stereo: &[f32], out_stereo: &mut [f32]) -> usize {
-        if self.unity_hist_dirty {
-            self.flush_unity_hist_to_planar();
-        }
         self.sanitize_phase_and_ratio();
         let in_frames = in_stereo.len() / 2;
         let max_out_frames = out_stereo.len() / 2;
+
+        // Unity 1:1 fast path: exact 11-frame delay + [-1e6, 1e6] sanitization/clamp,
+        // reusing the fused AVX-512/AVX2 unity kernels without planar deinterleaving.
+        if self.ratio == 1.0
+            && self.phase == 0.0
+            && !self.aa_active
+            && in_frames > 0
+            && max_out_frames > 0
+        {
+            let frames = in_frames.min(max_out_frames);
+            let req_samples = frames * 2;
+            const DELAY: usize = SINC_TAPS - SINC_CENTER; // 11
+            if frames >= SINC_TAPS {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if req_samples >= 48 && self.has_avx512f_dq {
+                        if !self.unity_hist_dirty {
+                            self.sync_planar_to_unity_hist();
+                        }
+                        // SAFETY: `in_stereo` and `out_stereo` cover `req_samples >= 48`,
+                        // gated 1-to-1 by AVX-512F+DQ detection.
+                        unsafe {
+                            unity_contiguous_avx512(
+                                in_stereo.as_ptr(),
+                                out_stereo.as_mut_ptr(),
+                                &mut self.unity_hist,
+                                req_samples,
+                            );
+                        }
+                        return frames;
+                    }
+                    if req_samples >= 48 && self.has_avx2 {
+                        if !self.unity_hist_dirty {
+                            self.sync_planar_to_unity_hist();
+                        }
+                        // SAFETY: `in_stereo` and `out_stereo` cover `req_samples >= 48`,
+                        // gated 1-to-1 by AVX2 detection.
+                        unsafe {
+                            unity_contiguous_avx2(
+                                in_stereo.as_ptr(),
+                                out_stereo.as_mut_ptr(),
+                                &mut self.unity_hist,
+                                req_samples,
+                            );
+                        }
+                        return frames;
+                    }
+                }
+                if self.unity_hist_dirty {
+                    self.flush_unity_hist_to_planar();
+                }
+                let direct_samples = (frames - DELAY) * 2;
+                let dst_start = DELAY * 2;
+                for k in 0..DELAY {
+                    out_stereo[k * 2] = self.hist_l[SINC_CENTER + k];
+                    out_stereo[k * 2 + 1] = self.hist_r[SINC_CENTER + k];
+                }
+                sanitize_copy_f32(
+                    &in_stereo[..direct_samples],
+                    &mut out_stereo[dst_start..dst_start + direct_samples],
+                );
+                const FROM_OUT: usize = SINC_TAPS - DELAY; // 9
+                let out_tail_start = req_samples - FROM_OUT * 2;
+                for k in 0..FROM_OUT {
+                    self.hist_l[k] = out_stereo[out_tail_start + k * 2];
+                    self.hist_r[k] = out_stereo[out_tail_start + k * 2 + 1];
+                }
+                let mut tail_san = [0.0f32; DELAY * 2];
+                sanitize_copy_f32(&in_stereo[direct_samples..req_samples], &mut tail_san);
+                for k in 0..DELAY {
+                    self.hist_l[FROM_OUT + k] = tail_san[k * 2];
+                    self.hist_r[FROM_OUT + k] = tail_san[k * 2 + 1];
+                }
+                return frames;
+            }
+            // Short unity path (1 <= frames < SINC_TAPS).
+            if self.unity_hist_dirty {
+                self.flush_unity_hist_to_planar();
+            }
+            let from_hist = frames.min(DELAY);
+            for k in 0..from_hist {
+                out_stereo[k * 2] = self.hist_l[SINC_CENTER + k];
+                out_stereo[k * 2 + 1] = self.hist_r[SINC_CENTER + k];
+            }
+            let mut in_san = [0.0f32; (SINC_TAPS - 1) * 2];
+            sanitize_copy_f32(&in_stereo[..req_samples], &mut in_san[..req_samples]);
+            if frames > DELAY {
+                let direct_samples = (frames - DELAY) * 2;
+                out_stereo[DELAY * 2..DELAY * 2 + direct_samples]
+                    .copy_from_slice(&in_san[..direct_samples]);
+            }
+            let keep = SINC_TAPS - frames;
+            self.hist_l.copy_within(frames..SINC_TAPS, 0);
+            self.hist_r.copy_within(frames..SINC_TAPS, 0);
+            for k in 0..frames {
+                self.hist_l[keep + k] = in_san[k * 2];
+                self.hist_r[keep + k] = in_san[k * 2 + 1];
+            }
+            return frames;
+        }
+
+        if self.unity_hist_dirty {
+            self.flush_unity_hist_to_planar();
+        }
         let mut in_idx = 0usize;
         let mut out_idx = 0usize;
         let default_table = sinc_table();
 
         if in_frames > 0 && max_out_frames > 0 {
             const CHUNK: usize = 256;
-            let mut buf_l = [0.0f32; SINC_TAPS + CHUNK];
-            let mut buf_r = [0.0f32; SINC_TAPS + CHUNK];
+            let mut buf_l = [core::mem::MaybeUninit::<f32>::uninit(); SINC_TAPS + CHUNK];
+            let mut buf_r = [core::mem::MaybeUninit::<f32>::uninit(); SINC_TAPS + CHUNK];
             while in_idx < in_frames && out_idx < max_out_frames {
                 let rem_in = in_frames - in_idx;
                 let rem_out = max_out_frames - out_idx;
-                let max_shifts = self.needed_input_frames(rem_out);
-                let chunk = rem_in.min(max_shifts).min(CHUNK);
-                buf_l[..SINC_TAPS].copy_from_slice(&self.hist_l);
-                buf_r[..SINC_TAPS].copy_from_slice(&self.hist_r);
-                self.filter_input_chunk_planar(
-                    &in_stereo[in_idx * 2..(in_idx + chunk) * 2],
-                    &mut buf_l[SINC_TAPS..SINC_TAPS + chunk],
-                    &mut buf_r[SINC_TAPS..SINC_TAPS + chunk],
-                );
+                let limit = rem_in.min(CHUNK);
+                let chunk = self.needed_input_frames_capped(rem_out, limit);
+                let bl_ptr = buf_l.as_mut_ptr() as *mut f32;
+                let br_ptr = buf_r.as_mut_ptr() as *mut f32;
+                // SAFETY: `0..SINC_TAPS` are initialized from `self.hist_l`/`self.hist_r` and
+                // `SINC_TAPS..SINC_TAPS + chunk` are initialized by `filter_input_chunk_planar_raw`
+                // before forming initialized `&[f32]` slices of length `SINC_TAPS + chunk`.
+                let (bl, br) = unsafe {
+                    core::ptr::copy_nonoverlapping(self.hist_l.as_ptr(), bl_ptr, SINC_TAPS);
+                    core::ptr::copy_nonoverlapping(self.hist_r.as_ptr(), br_ptr, SINC_TAPS);
+                    self.filter_input_chunk_planar_raw(
+                        &in_stereo[in_idx * 2..(in_idx + chunk) * 2],
+                        bl_ptr.add(SINC_TAPS),
+                        br_ptr.add(SINC_TAPS),
+                        chunk,
+                    );
+                    (
+                        core::slice::from_raw_parts(bl_ptr as *const f32, SINC_TAPS + chunk),
+                        core::slice::from_raw_parts(br_ptr as *const f32, SINC_TAPS + chunk),
+                    )
+                };
                 let table = self.custom_sinc.as_deref().unwrap_or(default_table);
                 let out_slice = &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2];
                 let (consumed, produced) = {
                     #[cfg(target_arch = "x86_64")]
                     {
-                        // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + chunk` valid floats,
+                        // SAFETY: `bl`/`br` have `SINC_TAPS + chunk` valid floats,
                         // `out_slice` has `rem_out * 2` floats, and each tier is gated 1-to-1.
                         if self.has_avx512f_fma {
                             unsafe {
                                 resample_window_avx512_fma(
-                                    buf_l.as_ptr(),
-                                    buf_r.as_ptr(),
+                                    bl.as_ptr(),
+                                    br.as_ptr(),
                                     chunk,
                                     out_slice,
                                     &mut self.phase,
@@ -1712,8 +1926,8 @@ impl ClockDriftResampler {
                         } else if self.has_avx2_fma {
                             unsafe {
                                 resample_window_avx2_fma(
-                                    buf_l.as_ptr(),
-                                    buf_r.as_ptr(),
+                                    bl.as_ptr(),
+                                    br.as_ptr(),
                                     chunk,
                                     out_slice,
                                     &mut self.phase,
@@ -1723,8 +1937,8 @@ impl ClockDriftResampler {
                             }
                         } else {
                             resample_window_scalar(
-                                &buf_l,
-                                &buf_r,
+                                bl,
+                                br,
                                 chunk,
                                 out_slice,
                                 &mut self.phase,
@@ -1736,8 +1950,8 @@ impl ClockDriftResampler {
                     #[cfg(not(target_arch = "x86_64"))]
                     {
                         resample_window_scalar(
-                            &buf_l,
-                            &buf_r,
+                            bl,
+                            br,
                             chunk,
                             out_slice,
                             &mut self.phase,
@@ -1746,8 +1960,8 @@ impl ClockDriftResampler {
                         )
                     }
                 };
-                self.hist_l.copy_from_slice(&buf_l[consumed..consumed + SINC_TAPS]);
-                self.hist_r.copy_from_slice(&buf_r[consumed..consumed + SINC_TAPS]);
+                self.hist_l.copy_from_slice(&bl[consumed..consumed + SINC_TAPS]);
+                self.hist_r.copy_from_slice(&br[consumed..consumed + SINC_TAPS]);
                 in_idx += consumed;
                 out_idx += produced;
                 if consumed == 0 && produced == 0 {
@@ -3443,13 +3657,14 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
 pub fn soft_limit_post_resample(samples: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if samples.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: Bounds checked (`samples.len() >= 16`) and gated 1-to-1 by AVX-512F detection.
+        let f = dsp_cpu_flags();
+        if samples.len() >= 16 && (f & DSP_CPU_AVX512F) != 0 {
+            // SAFETY: Bounds checked (`samples.len() >= 16`) and gated 1-to-1 by cached AVX-512F detection.
             unsafe { soft_limit_post_resample_avx512f(samples) };
             return;
         }
-        if samples.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Bounds checked (`samples.len() >= 8`) and gated 1-to-1 by AVX2 detection.
+        if samples.len() >= 8 && (f & DSP_CPU_AVX2) != 0 {
+            // SAFETY: Bounds checked (`samples.len() >= 8`) and gated 1-to-1 by cached AVX2 detection.
             unsafe { soft_limit_post_resample_avx2(samples) };
             return;
         }
@@ -7836,6 +8051,223 @@ mod tests {
             assert_eq!(rng_fast, rng_ref);
             for (a, b) in out_fast.iter().zip(out_ref.iter()) {
                 assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn test_p8_opt_01_process_bit_exact_parity() {
+        // Reference scalar implementation of ClockDriftResampler::process using
+        // uncapped needed_input_frames + zero-init planar buffers + resample_window_scalar.
+        fn ref_process(r: &mut ClockDriftResampler, in_stereo: &[f32], out_stereo: &mut [f32]) -> usize {
+            if r.unity_hist_dirty {
+                r.flush_unity_hist_to_planar();
+            }
+            r.sanitize_phase_and_ratio();
+            let in_frames = in_stereo.len() / 2;
+            let max_out_frames = out_stereo.len() / 2;
+            let mut in_idx = 0usize;
+            let mut out_idx = 0usize;
+            let default_table = sinc_table();
+            if in_frames > 0 && max_out_frames > 0 {
+                const CHUNK: usize = 256;
+                let mut buf_l = [0.0f32; SINC_TAPS + CHUNK];
+                let mut buf_r = [0.0f32; SINC_TAPS + CHUNK];
+                while in_idx < in_frames && out_idx < max_out_frames {
+                    let rem_in = in_frames - in_idx;
+                    let rem_out = max_out_frames - out_idx;
+                    let max_shifts = r.needed_input_frames(rem_out);
+                    let chunk = rem_in.min(max_shifts).min(CHUNK);
+                    buf_l[..SINC_TAPS].copy_from_slice(&r.hist_l);
+                    buf_r[..SINC_TAPS].copy_from_slice(&r.hist_r);
+                    for k in 0..chunk {
+                        let (fl, fr) = r.filter_input_pair(
+                            in_stereo[(in_idx + k) * 2],
+                            in_stereo[(in_idx + k) * 2 + 1],
+                        );
+                        buf_l[SINC_TAPS + k] = fl;
+                        buf_r[SINC_TAPS + k] = fr;
+                    }
+                    let table = r.custom_sinc.as_deref().unwrap_or(default_table);
+                    let out_slice = &mut out_stereo[out_idx * 2..(out_idx + rem_out) * 2];
+                    let (consumed, produced) = {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if r.has_avx512f_fma {
+                                unsafe {
+                                    resample_window_avx512_fma(
+                                        buf_l.as_ptr(),
+                                        buf_r.as_ptr(),
+                                        chunk,
+                                        out_slice,
+                                        &mut r.phase,
+                                        r.ratio,
+                                        table,
+                                    )
+                                }
+                            } else if r.has_avx2_fma {
+                                unsafe {
+                                    resample_window_avx2_fma(
+                                        buf_l.as_ptr(),
+                                        buf_r.as_ptr(),
+                                        chunk,
+                                        out_slice,
+                                        &mut r.phase,
+                                        r.ratio,
+                                        table,
+                                    )
+                                }
+                            } else {
+                                resample_window_scalar(
+                                    &buf_l,
+                                    &buf_r,
+                                    chunk,
+                                    out_slice,
+                                    &mut r.phase,
+                                    r.ratio,
+                                    table,
+                                )
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            resample_window_scalar(
+                                &buf_l,
+                                &buf_r,
+                                chunk,
+                                out_slice,
+                                &mut r.phase,
+                                r.ratio,
+                                table,
+                            )
+                        }
+                    };
+                    r.hist_l.copy_from_slice(&buf_l[consumed..consumed + SINC_TAPS]);
+                    r.hist_r.copy_from_slice(&buf_r[consumed..consumed + SINC_TAPS]);
+                    in_idx += consumed;
+                    out_idx += produced;
+                    if consumed == 0 && produced == 0 {
+                        break;
+                    }
+                }
+            }
+            out_idx
+        }
+
+        let mut raw_120 = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        for i in 0..crate::SUBFRAME_FRAMES {
+            let t = i as f32 / 48_000.0;
+            raw_120[i * 2] = 0.65 * (std::f32::consts::TAU * 440.0 * t).sin();
+            raw_120[i * 2 + 1] = 0.55 * (std::f32::consts::TAU * 1320.0 * t).cos();
+        }
+
+        let mut dirty_120 = raw_120;
+        dirty_120[0] = f32::NAN;
+        dirty_120[1] = f32::INFINITY;
+        dirty_120[2] = f32::NEG_INFINITY;
+        dirty_120[3] = 2.0e6;
+        dirty_120[4] = -2.0e6;
+        dirty_120[5] = -0.0;
+        dirty_120[238] = f32::NAN;
+        dirty_120[239] = 5.0e6;
+
+        // 1. Unity (1.0), drifting (1.0 +/- 0.002), and NaN/Inf with large output buffer [0.0; 4096].
+        for &ratio in &[1.0f64, 1.002, 0.998] {
+            for (tag, inp) in [("clean", &raw_120), ("dirty", &dirty_120)] {
+                let mut fast = ClockDriftResampler::new();
+                let mut ref_r = ClockDriftResampler::new();
+                fast.ratio = ratio;
+                ref_r.ratio = ratio;
+                for block in 0..4 {
+                    let mut out_fast = [0.0f32; 4096];
+                    let mut out_ref = [0.0f32; 4096];
+                    let n_fast = fast.process(inp, &mut out_fast);
+                    let n_ref = ref_process(&mut ref_r, inp, &mut out_ref);
+                    assert_eq!(n_fast, n_ref, "frame count mismatch ratio={ratio} {tag} block={block}");
+                    for i in 0..n_fast * 2 {
+                        assert_eq!(
+                            out_fast[i].to_bits(),
+                            out_ref[i].to_bits(),
+                            "bit mismatch ratio={ratio} {tag} block={block} sample={i}: {} vs {}",
+                            out_fast[i],
+                            out_ref[i]
+                        );
+                    }
+                    assert_eq!(fast.phase.to_bits(), ref_r.phase.to_bits());
+                }
+            }
+        }
+
+        // 2. Downsampling (48k -> 44.1k, aa_active = true) with large output buffer [0.0; 4096].
+        {
+            let mut fast = ClockDriftResampler::new();
+            let mut ref_r = ClockDriftResampler::new();
+            fast.set_sample_rates(48_000, 44_100);
+            ref_r.set_sample_rates(48_000, 44_100);
+            assert!(fast.aa_active);
+            // Force identical scalar AA path for bit-exact comparison if FMA differs by 1 ULP vs scalar ref_process.
+            #[cfg(target_arch = "x86_64")]
+            {
+                fast.has_fma = false;
+                ref_r.has_fma = false;
+            }
+            for block in 0..4 {
+                let inp = if block == 2 { &dirty_120 } else { &raw_120 };
+                let mut out_fast = [0.0f32; 4096];
+                let mut out_ref = [0.0f32; 4096];
+                let n_fast = fast.process(inp, &mut out_fast);
+                let n_ref = ref_process(&mut ref_r, inp, &mut out_ref);
+                assert_eq!(n_fast, n_ref, "44.1k frame count mismatch block={block}");
+                for i in 0..n_fast * 2 {
+                    assert_eq!(
+                        out_fast[i].to_bits(),
+                        out_ref[i].to_bits(),
+                        "44.1k bit mismatch block={block} sample={i}"
+                    );
+                }
+            }
+        }
+
+        // 3. Short/odd output lengths (1..=32 frames) across unity (both clean & dirty) and drifting.
+        for &ratio in &[1.0f64, 1.002, 0.998] {
+            let mut fast = ClockDriftResampler::new();
+            let mut ref_r = ClockDriftResampler::new();
+            fast.ratio = ratio;
+            ref_r.ratio = ratio;
+            for out_frames in 1..=32usize {
+                let inp = if out_frames % 3 == 0 { &dirty_120 } else { &raw_120 };
+                let mut out_fast = vec![0.0f32; out_frames * 2];
+                let mut out_ref = vec![0.0f32; out_frames * 2];
+                let n_fast = fast.process(inp, &mut out_fast);
+                let n_ref = ref_process(&mut ref_r, inp, &mut out_ref);
+                assert_eq!(n_fast, n_ref, "short len={out_frames} ratio={ratio} count mismatch");
+                for i in 0..n_fast * 2 {
+                    assert_eq!(
+                        out_fast[i].to_bits(),
+                        out_ref[i].to_bits(),
+                        "short len={out_frames} ratio={ratio} sample={i}: {} vs {}",
+                        out_fast[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+
+        // 4. Verify needed_input_frames_capped matches needed_input_frames(n).min(limit).
+        let mut r = ClockDriftResampler::new();
+        for &ratio in &[0.5f64, 0.998, 1.0, 1.002, 48_000.0 / 44_100.0, 2.0] {
+            r.ratio = ratio;
+            for &phase in &[0.0f64, 0.25, 0.75, 0.999999] {
+                r.phase = phase;
+                for &out_f in &[0usize, 1, 2, 15, 120, 256, 2048] {
+                    for &lim in &[0usize, 1, 2, 10, 120, 256] {
+                        assert_eq!(
+                            r.needed_input_frames_capped(out_f, lim),
+                            r.needed_input_frames(out_f).min(lim),
+                            "capped mismatch ratio={ratio} phase={phase} out_f={out_f} lim={lim}"
+                        );
+                    }
+                }
             }
         }
     }
