@@ -281,6 +281,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
     let mut arrival_bins: BTreeMap<u64, Vec<Vec<u8>>> = BTreeMap::new();
     let mut counters = SimCounters {
         post_hal_min_buf_ms: f64::MAX,
+        cushion_headroom_min_ms: f64::MAX,
         ..Default::default()
     };
 
@@ -390,7 +391,8 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
             TraceCodecMode::Lossless16 => {
                 counters.lossless16_pkts += 1;
                 opus_encoder = None;
-                for sf_pcm in i16_subframes.iter().take(sf_count) {
+                for (sub_idx, sf_pcm) in i16_subframes.iter().take(sf_count).enumerate() {
+                    let entry_start = primary_cursor;
                     fec_hist.copy_within(0..3, 1);
                     encode_fec_subframe(sf_pcm, &mut fec_hist[0]);
                     fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
@@ -402,6 +404,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
                     primary_bundle[primary_cursor..primary_cursor + len]
                         .copy_from_slice(&enc[..len]);
                     primary_cursor += len;
+                    subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                 }
                 CodecMode::StudioLosslessLpc
             }
@@ -409,6 +412,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
                 counters.lossless24_pkts += 1;
                 opus_encoder = None;
                 for sub_idx in 0..sf_count {
+                    let entry_start = primary_cursor;
                     fec_hist.copy_within(0..3, 1);
                     encode_fec_subframe(&i16_subframes[sub_idx], &mut fec_hist[0]);
                     fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
@@ -420,12 +424,14 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
                     primary_bundle[primary_cursor..primary_cursor + len]
                         .copy_from_slice(&enc[..len]);
                     primary_cursor += len;
+                    subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                 }
                 CodecMode::StudioLosslessLpc
             }
             TraceCodecMode::RawPcm16 => {
                 opus_encoder = None;
-                for sf_pcm in i16_subframes.iter().take(sf_count) {
+                for (sub_idx, sf_pcm) in i16_subframes.iter().take(sf_count).enumerate() {
+                    let entry_start = primary_cursor;
                     fec_hist.copy_within(0..3, 1);
                     encode_fec_subframe(sf_pcm, &mut fec_hist[0]);
                     fec_hist_len = (fec_hist_len + 1).min(fec_hist.len());
@@ -438,6 +444,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
                             .copy_from_slice(&s.to_le_bytes());
                         primary_cursor += 2;
                     }
+                    subframe_ranges[sub_idx] = (entry_start, primary_cursor);
                 }
                 CodecMode::RawPcm16
             }
@@ -480,35 +487,62 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
             stream_id: 0,
             header_crc16: 0,
         };
-        if let DatagramPlan::Single { n1, n2 } = plan_datagram_with_fec(
+        match plan_datagram_with_fec(
             primary_cursor,
             key.is_some(),
             full_n1.len(),
             full_n2.len(),
         ) {
-            if !rec.lost {
-                let f1 = if n1 { full_n1 } else { &[] };
-                let f2 = if n2 { full_n2 } else { &[] };
-                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
-                let pkt_len = pack_datagram_with_key(
-                    hdr,
-                    &primary_bundle[..primary_cursor],
-                    f1,
-                    f2,
-                    key.as_ref(),
-                    &mut dgram,
-                )
-                .unwrap();
-                let bin = (rec.arrival_ms * 1000.0).round().max(0.0) as u64;
-                arrival_bins
-                    .entry(bin)
-                    .or_default()
-                    .push(dgram[..pkt_len].to_vec());
-            } else {
-                counters.packets_lost += 1;
+            DatagramPlan::Single { n1, n2 } => {
+                if !rec.lost {
+                    let f1 = if n1 { full_n1 } else { &[] };
+                    let f2 = if n2 { full_n2 } else { &[] };
+                    let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                    let pkt_len = pack_datagram_with_key(
+                        hdr,
+                        &primary_bundle[..primary_cursor],
+                        f1,
+                        f2,
+                        key.as_ref(),
+                        &mut dgram,
+                    )
+                    .unwrap();
+                    let bin = (rec.arrival_ms * 1000.0).round().max(0.0) as u64;
+                    arrival_bins
+                        .entry(bin)
+                        .or_default()
+                        .push(dgram[..pkt_len].to_vec());
+                } else {
+                    counters.packets_lost += 1;
+                }
             }
-        } else {
-            counters.packets_lost += u64::from(rec.lost);
+            DatagramPlan::SplitPerSubframe => {
+                counters.mtu_splits += 1;
+                if !rec.lost {
+                    let bin = (rec.arrival_ms * 1000.0).round().max(0.0) as u64;
+                    let entry = arrival_bins.entry(bin).or_default();
+                    for (split_idx, &(start, end)) in
+                        subframe_ranges.iter().enumerate().take(sf_count)
+                    {
+                        let mut split_hdr = hdr;
+                        split_hdr.subframe_count = 1;
+                        split_hdr.sequence = base_seq.wrapping_add(split_idx as u16);
+                        let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                        let pkt_len = pack_datagram_with_key(
+                            split_hdr,
+                            &primary_bundle[start..end],
+                            &[],
+                            &[],
+                            key.as_ref(),
+                            &mut dgram,
+                        )
+                        .unwrap();
+                        entry.push(dgram[..pkt_len].to_vec());
+                    }
+                } else {
+                    counters.packets_lost += 1;
+                }
+            }
         }
 
         if opus_red_active {
@@ -632,6 +666,9 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
     counters.final_locked_ppm = rx.effective_ratio_ppm();
     if counters.post_hal_min_buf_ms == f64::MAX {
         counters.post_hal_min_buf_ms = 0.0;
+    }
+    if counters.cushion_headroom_min_ms == f64::MAX {
+        counters.cushion_headroom_min_ms = 0.0;
     }
     if !target_buf_samples.is_empty() {
         target_buf_samples.sort_by(|a, b| a.total_cmp(b));

@@ -1451,14 +1451,18 @@ impl NetworkChannel {
 
     fn pop_arrivals(&mut self, t_ms: f64, counters: &mut SimCounters) -> Vec<Vec<u8>> {
         let mut arrived: Vec<Vec<u8>> = Vec::new();
-        self.in_flight.retain(|item| {
-            if item.0 <= t_ms + 1e-9 {
-                arrived.push(item.1.clone());
-                false
+        let mut write_idx = 0usize;
+        for read_idx in 0..self.in_flight.len() {
+            if self.in_flight[read_idx].0 <= t_ms + 1e-9 {
+                arrived.push(std::mem::take(&mut self.in_flight[read_idx].1));
             } else {
-                true
+                if write_idx != read_idx {
+                    self.in_flight.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
-        });
+        }
+        self.in_flight.truncate(write_idx);
         let reorder_pct = match self.env.transport {
             TransportMode::WifiModerate | TransportMode::WifiTrackSwitchShortGap => 5.0,
             TransportMode::WifiHarsh
@@ -3232,8 +3236,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
     let expected_total_out_frames = (config.duration_sec * config.out_rate_hz as f64) as usize;
     let mut out_frames: Vec<(f32, f32, f64, Option<f64>)> =
         Vec::with_capacity(expected_total_out_frames + hal_frames);
-    let mut latencies_ms: Vec<f64> =
-        Vec::with_capacity(expected_total_out_frames / hal_frames + 16);
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(expected_total_out_frames + hal_frames);
 
     let end_ms = config.duration_sec * 1000.0;
     let mut t_ms = 0.0f64;

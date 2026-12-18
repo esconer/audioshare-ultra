@@ -1185,16 +1185,12 @@ impl eframe::App for AudioShareApp {
 
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         // Only intercept close-to-minimize while the window is visible; if the
-        // user explicitly right-clicks the minimized taskbar button -> "Close
-        // window", let the app exit cleanly instead of swallowing the close.
+        // window is already hidden in the tray or minimized, let OS/session or
+        // taskbar close requests exit cleanly instead of swallowing the close.
         if ctx.input(|i| i.viewport().close_requested())
-            && !self.force_quit
-            && !is_minimized
-            && self.minimize_on_close
-            && (self.host_engine.is_some()
-                || self.client_engine.is_some()
-                || self.phone_mic_receiver.is_some())
+            && self.should_intercept_close_to_background(is_minimized)
         {
+            self.release_ptt_if_active();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.tray.is_native_active() {
                 self.window_visible = false;
@@ -1213,6 +1209,9 @@ impl eframe::App for AudioShareApp {
         }
 
         let is_hidden_or_minimized = self.is_hidden_or_minimized(is_minimized);
+        if self.should_release_ptt_in_logic(is_hidden_or_minimized, ctx.input(|i| i.focused)) {
+            self.release_ptt_if_active();
+        }
 
         // Event-driven repaint: 0 Hz on the idle Host tab (no GPU/CPU burn),
         // ~16 Hz while streaming for smooth VU/oscilloscope, 1 Hz while the
@@ -1603,8 +1602,23 @@ impl AudioShareApp {
         }
     }
 
+    fn release_ptt_if_active(&mut self) {
+        if self.phone_rx_ptt_active {
+            self.phone_rx_ptt_active = false;
+            if let Some(ref mic) = self.phone_mic_receiver {
+                mic.set_ptt_active(false);
+            }
+        }
+    }
+
+    fn should_release_ptt_in_logic(&self, is_hidden_or_minimized: bool, is_focused: bool) -> bool {
+        self.phone_rx_ptt_active
+            && (self.tab != WorkspaceTab::PhoneToPc || is_hidden_or_minimized || !is_focused)
+    }
+
     fn switch_tab(&mut self, next: WorkspaceTab) {
         if self.tab != next {
+            self.release_ptt_if_active();
             self.flush_pin_if_dirty();
             self.flush_hotspot_config_if_dirty();
             self.show_source_picker = false;
@@ -1613,6 +1627,7 @@ impl AudioShareApp {
     }
 
     fn open_exclusive_modal(&mut self, modal: ActiveModal) {
+        self.release_ptt_if_active();
         self.flush_pin_if_dirty();
         self.flush_hotspot_config_if_dirty();
         self.show_qr_modal = modal == ActiveModal::Qr;
@@ -1686,6 +1701,7 @@ impl AudioShareApp {
                 }
             }
             TrayAction::HideWindow => {
+                self.release_ptt_if_active();
                 self.window_visible = false;
                 if let Some(c) = ctx {
                     c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1713,6 +1729,24 @@ impl AudioShareApp {
 
     fn is_hidden_or_minimized(&self, is_minimized: bool) -> bool {
         is_minimized || !self.window_visible
+    }
+
+    fn should_intercept_close_to_background_for_state(
+        &self,
+        is_minimized: bool,
+        has_active_stream: bool,
+    ) -> bool {
+        !self.force_quit
+            && !self.is_hidden_or_minimized(is_minimized)
+            && self.minimize_on_close
+            && has_active_stream
+    }
+
+    fn should_intercept_close_to_background(&self, is_minimized: bool) -> bool {
+        let has_active_stream = self.host_engine.is_some()
+            || self.client_engine.is_some()
+            || self.phone_mic_receiver.is_some();
+        self.should_intercept_close_to_background_for_state(is_minimized, has_active_stream)
     }
 
     fn current_repaint_interval_ms(&self, is_minimized: bool) -> Option<u64> {
@@ -4034,22 +4068,14 @@ impl AudioShareApp {
                     let enter_connect = ip_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui.small_button("Connect").clicked() || enter_connect {
-                        let raw = self.manual_server_ip.trim();
-                        let parsed = raw.parse::<SocketAddr>().or_else(|_| {
-                            raw.parse::<IpAddr>()
-                                .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
-                        });
-                        match parsed {
+                        match parse_manual_server_addr(&self.manual_server_ip) {
                             Ok(addr) => {
                                 self.usb_buffer_mode = is_usb_subnet_ip(addr.ip());
                                 self.save_persistent_config();
                                 self.connect_client(addr, self.enable_pin_encryption);
                             }
-                            Err(_) => {
-                                self.client_status_msg = format!(
-                                    "Invalid host address '{}' — use IP or IP:PORT (e.g. 192.168.1.5:{})",
-                                    raw, DEFAULT_PORT
-                                );
+                            Err(msg) => {
+                                self.client_status_msg = msg;
                             }
                         }
                     }
@@ -5620,6 +5646,27 @@ impl AudioShareApp {
     }
 }
 
+
+fn parse_manual_server_addr(raw: &str) -> Result<SocketAddr, String> {
+    let raw = raw.trim();
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!(
+                "Invalid host address '{}' — port must be in 1..=65535 (e.g. 192.168.1.5:{})",
+                raw, DEFAULT_PORT
+            ));
+        }
+        return Ok(addr);
+    }
+    raw.parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, DEFAULT_PORT))
+        .map_err(|_| {
+            format!(
+                "Invalid host address '{}' — use IP or IP:PORT (e.g. 192.168.1.5:{})",
+                raw, DEFAULT_PORT
+            )
+        })
+}
 
 #[cfg(test)]
 mod tests {
@@ -7784,5 +7831,100 @@ manual_lipsync_trim_ms=999
                 feature = "linux-tray"
             ))
         );
+    }
+
+    #[test]
+    fn test_close_to_background_not_swallowed_when_hidden_in_tray() {
+        let mut app = AudioShareApp::test_instance();
+        app.minimize_on_close = true;
+        app.window_visible = true;
+        app.force_quit = false;
+
+        // Without any active stream, close is never intercepted.
+        assert!(!app.should_intercept_close_to_background(false));
+
+        // With an active stream and a visible window, close intercepts to background.
+        assert!(app.should_intercept_close_to_background_for_state(false, true));
+        // When minimized, taskbar "Close window" is allowed through.
+        assert!(!app.should_intercept_close_to_background_for_state(true, true));
+
+        // When hidden in the system tray (window_visible == false, is_minimized == false),
+        // OS/session close requests must NOT be swallowed.
+        app.apply_tray_action(TrayAction::HideWindow, None);
+        assert!(!app.window_visible);
+        assert!(!app.should_intercept_close_to_background_for_state(false, true));
+
+        // Restoring the window re-enables close-to-background interception.
+        app.apply_tray_action(TrayAction::ShowWindow, None);
+        assert!(app.should_intercept_close_to_background_for_state(false, true));
+
+        // force_quit and minimize_on_close = false both disable interception.
+        app.force_quit = true;
+        assert!(!app.should_intercept_close_to_background_for_state(false, true));
+        app.force_quit = false;
+        app.minimize_on_close = false;
+        assert!(!app.should_intercept_close_to_background_for_state(false, true));
+    }
+
+    #[test]
+    fn test_ptt_releases_on_tab_switch_modal_tray_hide_and_focus_loss() {
+        let mut app = AudioShareApp::test_instance();
+        app.tab = WorkspaceTab::PhoneToPc;
+        app.phone_rx_ptt_mode = true;
+
+        // Switching tabs clears an active PTT latch.
+        app.phone_rx_ptt_active = true;
+        app.switch_tab(WorkspaceTab::Broadcast);
+        assert!(!app.phone_rx_ptt_active);
+
+        // Opening an exclusive modal clears an active PTT latch.
+        app.tab = WorkspaceTab::PhoneToPc;
+        app.phone_rx_ptt_active = true;
+        app.open_exclusive_modal(ActiveModal::Settings);
+        assert!(!app.phone_rx_ptt_active);
+
+        // Hiding to tray clears an active PTT latch.
+        app.phone_rx_ptt_active = true;
+        app.apply_tray_action(TrayAction::HideWindow, None);
+        assert!(!app.phone_rx_ptt_active);
+
+        // logic() guard: only stays active when on PhoneToPc, visible, and focused.
+        app.apply_tray_action(TrayAction::ShowWindow, None);
+        app.tab = WorkspaceTab::PhoneToPc;
+        app.phone_rx_ptt_active = true;
+        assert!(!app.should_release_ptt_in_logic(false, true));
+        assert!(
+            app.should_release_ptt_in_logic(false, false),
+            "losing window focus (e.g. Alt-Tab) must release PTT"
+        );
+        assert!(
+            app.should_release_ptt_in_logic(true, true),
+            "hiding or minimizing must release PTT"
+        );
+        app.tab = WorkspaceTab::Listen;
+        assert!(
+            app.should_release_ptt_in_logic(false, true),
+            "leaving PhoneToPc tab must release PTT"
+        );
+    }
+
+    #[test]
+    fn test_parse_manual_server_addr_rejects_port_zero() {
+        assert_eq!(
+            parse_manual_server_addr("192.168.1.5"),
+            Ok(SocketAddr::from(([192, 168, 1, 5], DEFAULT_PORT)))
+        );
+        assert_eq!(
+            parse_manual_server_addr("192.168.1.5:5000"),
+            Ok(SocketAddr::from(([192, 168, 1, 5], 5000)))
+        );
+        assert_eq!(
+            parse_manual_server_addr("[::1]:5000"),
+            Ok(SocketAddr::new("::1".parse().unwrap(), 5000))
+        );
+        assert!(parse_manual_server_addr("192.168.1.5:0").is_err());
+        assert!(parse_manual_server_addr("127.0.0.1:0").is_err());
+        assert!(parse_manual_server_addr("[::1]:0").is_err());
+        assert!(parse_manual_server_addr("[fe80::1]:0").is_err());
     }
 }

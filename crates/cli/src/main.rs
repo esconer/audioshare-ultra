@@ -327,7 +327,14 @@ fn client_target(args: &[String]) -> &str {
 /// Parse `IP` or `IP:PORT` without mistaking a bare IPv6 address for an
 /// `address:port` pair. `fe80::1` is an address, `[fe80::1]:5000` is a pair.
 fn parse_client_target(raw: &str) -> Result<SocketAddr, String> {
+    let raw = raw.trim();
     if let Ok(addr) = raw.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!(
+                "Invalid host address '{}' (port must be in 1..=65535)",
+                raw
+            ));
+        }
         return Ok(addr);
     }
     raw.parse::<IpAddr>()
@@ -1397,6 +1404,22 @@ mod tests {
             Ok(SocketAddr::new("::1".parse().unwrap(), DEFAULT_PORT))
         );
         assert!(parse_client_target("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn test_client_target_rejects_port_zero() {
+        assert!(parse_client_target("192.168.1.5:0").is_err());
+        assert!(parse_client_target("127.0.0.1:0").is_err());
+        assert!(parse_client_target("[::1]:0").is_err());
+        assert!(parse_client_target("[fe80::1]:0").is_err());
+
+        let err_v4 = resolve_client_target_for_cli(&args(&["192.168.1.5:0"]))
+            .expect_err("IPv4 :0 must be rejected with CLI usage exit code 2");
+        assert_eq!(err_v4.0, 2);
+
+        let err_v6 = resolve_client_target_for_cli(&args(&["[::1]:0"]))
+            .expect_err("IPv6 [::1]:0 must be rejected with CLI usage exit code 2");
+        assert_eq!(err_v6.0, 2);
     }
 
     #[test]
