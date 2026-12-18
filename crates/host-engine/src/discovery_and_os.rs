@@ -120,6 +120,119 @@ fn parse_windows_getmac_csv(output: &str) -> Option<String> {
     None
 }
 
+/// Split a single RFC-4180 quoted CSV row emitted by Windows `getmac /v /fo csv /nh`.
+#[allow(dead_code)]
+fn parse_windows_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
+#[allow(dead_code)]
+const WINDOWS_EXCLUDED_ADAPTER_TOKENS: &[&str] = &[
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "tap",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "bluetooth",
+    "rndis",
+    "remote ndis",
+    "loopback",
+    "tunnel",
+    "wan miniport",
+];
+
+#[allow(dead_code)]
+fn is_windows_excluded_adapter(conn_lower: &str, adapter_lower: &str) -> bool {
+    WINDOWS_EXCLUDED_ADAPTER_TOKENS
+        .iter()
+        .any(|tok| conn_lower.contains(tok) || adapter_lower.contains(tok))
+}
+
+#[allow(dead_code)]
+fn is_windows_preferred_lan_adapter(conn_lower: &str, adapter_lower: &str) -> bool {
+    const PREFERRED: &[&str] = &[
+        "ethernet",
+        "wi-fi",
+        "wifi",
+        "wlan",
+        "wireless",
+        "802.11",
+        "gbe",
+        "gigabit",
+        "pcie",
+    ];
+    PREFERRED
+        .iter()
+        .any(|tok| conn_lower.contains(tok) || adapter_lower.contains(tok))
+}
+
+/// Parse `getmac /v /fo csv /nh` stdout on Windows (`Connection Name`,
+/// `Network Adapter`, `Physical Address`, `Transport Name`), excluding
+/// virtual/VPN/USB adapters and preferring active physical Ethernet/Wi-Fi
+/// adapters bound to `\Device\Tcpip_`.
+#[allow(dead_code)]
+fn parse_windows_getmac_verbose_csv(output: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = parse_windows_csv_row(trimmed);
+        if fields.len() < 4 {
+            continue;
+        }
+        let conn_lower = fields[0].to_ascii_lowercase();
+        let adapter_lower = fields[1].to_ascii_lowercase();
+        let raw_mac = fields[2].as_str();
+        let transport_lower = fields[3].to_ascii_lowercase();
+        if !transport_lower.starts_with("\\device\\tcpip_")
+            || raw_mac.eq_ignore_ascii_case("n/a")
+        {
+            continue;
+        }
+        if is_windows_excluded_adapter(&conn_lower, &adapter_lower) {
+            continue;
+        }
+        let Some(valid) = parse_and_validate_mac(raw_mac) else {
+            continue;
+        };
+        if is_windows_preferred_lan_adapter(&conn_lower, &adapter_lower) {
+            return Some(valid);
+        }
+        if fallback.is_none() {
+            fallback = Some(valid);
+        }
+    }
+    fallback
+}
+
 /// Detect the host's primary active LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`)
 /// for Wake-on-LAN advertisement.
 ///
@@ -185,7 +298,7 @@ pub fn detect_primary_mac_address() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         let output = silent_command("getmac")
-            .args(["/fo", "csv", "/nh"])
+            .args(["/v", "/fo", "csv", "/nh"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -193,7 +306,7 @@ pub fn detect_primary_mac_address() -> Option<String> {
         if !output.status.success() {
             return None;
         }
-        parse_windows_getmac_csv(&String::from_utf8_lossy(&output.stdout))
+        parse_windows_getmac_verbose_csv(&String::from_utf8_lossy(&output.stdout))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -887,8 +1000,13 @@ impl DiscoveryScanner {
                                             last_seen: Instant::now(),
                                         },
                                     );
-                                    if let Some(valid_mac) = mac {
-                                        macs.insert(host_addr, valid_mac);
+                                    match mac {
+                                        Some(valid_mac) => {
+                                            macs.insert(host_addr, valid_mac);
+                                        }
+                                        None => {
+                                            macs.remove(&host_addr);
+                                        }
                                     }
                                     match now_playing {
                                         Some(meta) => {
@@ -4600,6 +4718,46 @@ mod tests {
             "\"12-22-32-42-52-62\",\"Média déconnecté\"\r\n",
         );
         assert_eq!(parse_windows_getmac_csv(all_disconnected), None);
+    }
+
+    #[test]
+    fn test_stab1_parse_windows_getmac_verbose_csv_excludes_virtual_vpn_usb_and_prefers_physical() {
+        let sample = concat!(
+            "\"vEthernet (WSL)\",\"Hyper-V Virtual Ethernet Adapter\",\"00-15-5D-11-22-33\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"VMware Network Adapter VMnet8\",\"VMware Virtual Ethernet Adapter\",\"00-50-56-AA-BB-CC\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+            "\"VirtualBox Host-Only Network\",\"VirtualBox Host-Only Ethernet Adapter\",\"0A-00-27-11-22-33\",\"\\Device\\Tcpip_{33333333-3333-3333-3333-333333333333}\"\r\n",
+            "\"Tailscale\",\"WireGuard Tunnel\",\"02-00-4C-4F-4F-50\",\"\\Device\\Tcpip_{44444444-4444-4444-4444-444444444444}\"\r\n",
+            "\"OpenVPN\",\"TAP-Windows Adapter V9\",\"00-FF-12-34-56-78\",\"\\Device\\Tcpip_{55555555-5555-5555-5555-555555555555}\"\r\n",
+            "\"ZeroTier One\",\"ZeroTier Virtual Port\",\"12-34-56-78-9A-BC\",\"\\Device\\Tcpip_{66666666-6666-6666-6666-666666666666}\"\r\n",
+            "\"Bluetooth Network Connection\",\"Bluetooth Device (Personal Area Network)\",\"B0-12-34-56-78-90\",\"\\Device\\Tcpip_{77777777-7777-7777-7777-777777777777}\"\r\n",
+            "\"Ethernet 2\",\"Remote NDIS based Internet Sharing Device\",\"A2-BB-CC-DD-EE-FF\",\"\\Device\\Tcpip_{88888888-8888-8888-8888-888888888888}\"\r\n",
+            "\"Loopback\",\"Microsoft KM-TEST Loopback Adapter\",\"02-00-4C-4F-4F-51\",\"\\Device\\Tcpip_{99999999-9999-9999-9999-999999999999}\"\r\n",
+            "\"WAN\",\"WAN Miniport (IP)\",\"02-11-22-33-44-55\",\"\\Device\\Tcpip_{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\"\r\n",
+            "\"Ethernet\",\"Intel(R) Ethernet Connection (7) I219-V\",\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"Wi-Fi\",\"Intel(R) Wi-Fi 6 AX201 160MHz, #2\",\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_verbose_csv(sample),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        // When only virtual/VPN/USB adapters are connected, return None.
+        let only_virtual = concat!(
+            "\"vEthernet (Default Switch)\",\"Hyper-V Virtual Ethernet Adapter\",\"00-15-5D-11-22-33\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"USB Tethering\",\"Remote NDIS Compatible Device\",\"A2-BB-CC-DD-EE-FF\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+            "\"Ethernet\",\"Realtek PCIe GbE Family Controller\",\"10-20-30-40-50-60\",\"Media disconnected\"\r\n",
+        );
+        assert_eq!(parse_windows_getmac_verbose_csv(only_virtual), None);
+
+        // Prefers physical Ethernet/Wi-Fi over an unnamed non-excluded physical adapter.
+        let prefer_lan = concat!(
+            "\"Custom Link\",\"Generic NIC Adapter\",\"10-11-12-13-14-15\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"Ethernet\",\"Realtek PCIe GbE Family Controller\",\"A4-B1-C2-D3-E4-F5\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_verbose_csv(prefer_lan),
+            Some("A4:B1:C2:D3:E4:F5".to_string())
+        );
     }
 
     #[test]

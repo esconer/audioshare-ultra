@@ -3079,21 +3079,36 @@ fn bare_bye_allowed(src_addr: SocketAddr, encrypted: bool) -> bool {
     !encrypted || src_addr.ip().is_loopback()
 }
 
-/// Evict `src_addr` on a `CONTROL_MAGIC_BYE` (`ASULBYE1`) datagram iff bare
-/// `BYE` is permitted for `(src_addr, encrypted)` and `src_addr` is a currently
-/// registered client in `clients`. Unregistered peers are a no-op.
+/// Authorize a `CONTROL_MAGIC_BYE` (`ASULBYE1`) datagram from `src_addr`.
+///
+/// Under PIN encryption, non-loopback peers must send a 28-byte replay-resistant
+/// authenticated BYE `[ASULBYE1 (8B) | bye_seq (4B BE) | tag (16B)]` whose
+/// `bye_seq` is non-zero and strictly newer than the registered client's
+/// `last_feedback_seq` (or any non-zero `bye_seq` when `last_seq == 0`), and
+/// whose HMAC tag verifies under `active_key`. Bare loopback BYE remains
+/// allowed for local ADB bridges; bare non-loopback BYE is rejected.
 fn bye_packet_authorized(
     src_addr: SocketAddr,
     ctrl_buf: &[u8],
     active_key: Option<&SessionKey>,
+    last_feedback_seq: Option<u32>,
 ) -> bool {
     match active_key {
         None => true,
         Some(key) => {
-            if ctrl_buf.len() >= 8 + audioshare_protocol::crypto::AEAD_TAG_LEN {
-                let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] = ctrl_buf[8..8 + audioshare_protocol::crypto::AEAD_TAG_LEN].try_into().unwrap();
-                if key.verify_bye(&tag) {
-                    return true;
+            if let Some(last_seq) = last_feedback_seq {
+                if ctrl_buf.len() >= 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN {
+                    let bye_seq = u32::from_be_bytes(ctrl_buf[8..12].try_into().unwrap());
+                    let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] = ctrl_buf
+                        [12..12 + audioshare_protocol::crypto::AEAD_TAG_LEN]
+                        .try_into()
+                        .unwrap();
+                    if bye_seq != 0
+                        && (last_seq == 0 || (bye_seq.wrapping_sub(last_seq) as i32) > 0)
+                        && key.verify_bye(bye_seq, &tag)
+                    {
+                        return true;
+                    }
                 }
             }
             bare_bye_allowed(src_addr, true)
@@ -4726,6 +4741,7 @@ impl HostEngine {
         // Suppresses connect-time quality/bitrate overrides from legacy APKs
         // joining a session that already has another active receiver.
         let mut join_override_grace: HashMap<IpAddr, Instant> = HashMap::new();
+        let mut client_last_feedback_seq: HashMap<SocketAddr, u32> = HashMap::new();
         // Capture-callback gap instrumentation. Anchors are reset when the
         // capture source changes, so a rebind's fresh heartbeat is never
         // compared against the old stream's epoch.
@@ -4780,6 +4796,7 @@ impl HostEngine {
                 }
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
+                client_last_feedback_seq.clear();
             }
             let prev_host_gaming_lock = last_broadcast_host_state.2;
             let current_host_state = (
@@ -5202,6 +5219,13 @@ impl HostEngine {
                             ) {
                                 continue;
                             }
+                            let seq_slot =
+                                client_last_feedback_seq.entry(src_addr).or_insert(0);
+                            if *seq_slot == 0
+                                || (fb.feedback_seq.wrapping_sub(*seq_slot) as i32) > 0
+                            {
+                                *seq_slot = fb.feedback_seq;
+                            }
                             entry.last_seen = Instant::now();
                             entry.consecutive_send_errors = 0;
                             entry.fec_rate_permille = fb.fec_rate_permille;
@@ -5286,6 +5310,7 @@ impl HostEngine {
                                     consecutive_send_errors: 0,
                                 },
                             );
+                            client_last_feedback_seq.insert(src_addr, fb.feedback_seq);
                         }
 
                         // Gate per-peer `gaming_lock` mutations on the same
@@ -5542,15 +5567,27 @@ impl HostEngine {
                         );
                     }
                 } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
-                    if !bye_packet_authorized(src_addr, &ctrl_buf[..len], active_key_cache.as_ref()) {
+                    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                    let last_feedback_seq = if map.contains_key(&src_addr) {
+                        Some(client_last_feedback_seq.get(&src_addr).copied().unwrap_or(0))
+                    } else {
+                        None
+                    };
+                    if !bye_packet_authorized(
+                        src_addr,
+                        &ctrl_buf[..len],
+                        active_key_cache.as_ref(),
+                        last_feedback_seq,
+                    ) {
+                        drop(map);
                         Self::note_rejected_handshake(
                             &telemetry,
                             "unauthenticated non-loopback BYE while PIN encryption active",
                         );
                         continue;
                     }
-                    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                     if map.remove(&src_addr).is_some() {
+                        client_last_feedback_seq.remove(&src_addr);
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
@@ -5608,6 +5645,7 @@ impl HostEngine {
                 if let Some(mut map) = try_lock_recover(&clients) {
                     let before = map.len();
                     map.retain(|_, client| client.last_seen.elapsed() < Duration::from_secs(10));
+                    client_last_feedback_seq.retain(|addr, _| map.contains_key(addr));
                     if map.len() != before {
                         let expired = before - map.len();
                         let remaining = map.len();
@@ -13190,16 +13228,45 @@ mod tests {
     #[test]
     fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
         let lan_peer: SocketAddr = "192.168.1.42:54321".parse().unwrap();
+        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
         let key = SessionKey::from_pin("4829");
-        // Bare 8-byte BYE from non-loopback peer is still rejected under PIN encryption
-        assert!(!bye_packet_authorized(lan_peer, CONTROL_MAGIC_BYE, Some(&key)));
-        // Valid 24-byte authenticated BYE is authorized
-        let mut auth_bye = [0u8; 8 + audioshare_protocol::crypto::AEAD_TAG_LEN];
-        auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
-        auth_bye[8..].copy_from_slice(&key.sign_bye());
-        assert!(bye_packet_authorized(lan_peer, &auth_bye, Some(&key)));
-        // Tampered tag is rejected
-        auth_bye[8] ^= 0xFF;
-        assert!(!bye_packet_authorized(lan_peer, &auth_bye, Some(&key)));
+
+        let make_auth_bye = |k: &SessionKey, bye_seq: u32| {
+            let mut buf = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+            buf[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+            buf[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+            buf[12..].copy_from_slice(&k.sign_bye(bye_seq));
+            buf
+        };
+
+        // Bare 8-byte BYE from non-loopback peer is still rejected under PIN encryption,
+        // while bare loopback BYE remains allowed for local ADB bridges.
+        assert!(!bye_packet_authorized(lan_peer, CONTROL_MAGIC_BYE, Some(&key), Some(10)));
+        assert!(bye_packet_authorized(loopback_peer, CONTROL_MAGIC_BYE, Some(&key), Some(10)));
+
+        // Fresh 28-byte authenticated BYE (bye_seq > last_feedback_seq) is authorized.
+        let mut fresh_bye = make_auth_bye(&key, 11);
+        assert!(bye_packet_authorized(lan_peer, &fresh_bye, Some(&key), Some(10)));
+
+        // Replayed (bye_seq == last_feedback_seq) and stale (bye_seq < last_feedback_seq) are rejected.
+        let replay_bye = make_auth_bye(&key, 10);
+        assert!(!bye_packet_authorized(lan_peer, &replay_bye, Some(&key), Some(10)));
+        let stale_bye = make_auth_bye(&key, 9);
+        assert!(!bye_packet_authorized(lan_peer, &stale_bye, Some(&key), Some(10)));
+
+        // bye_seq == 0 is always rejected, even when last_seq == 0.
+        let zero_bye = make_auth_bye(&key, 0);
+        assert!(!bye_packet_authorized(lan_peer, &zero_bye, Some(&key), Some(0)));
+
+        // Registered peer with last_seq == 0 accepts any valid non-zero bye_seq.
+        let first_bye = make_auth_bye(&key, 1);
+        assert!(bye_packet_authorized(lan_peer, &first_bye, Some(&key), Some(0)));
+
+        // Unregistered non-loopback peer (last_feedback_seq == None) is rejected.
+        assert!(!bye_packet_authorized(lan_peer, &fresh_bye, Some(&key), None));
+
+        // Tampered tag is rejected.
+        fresh_bye[12] ^= 0xFF;
+        assert!(!bye_packet_authorized(lan_peer, &fresh_bye, Some(&key), Some(10)));
     }
 }

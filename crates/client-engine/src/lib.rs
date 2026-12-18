@@ -436,6 +436,11 @@ pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Resu
 /// `usb_link`, `configured_floor`, `initial_wifi_floor`, and `current_target`
 /// only after `bind_fn` succeeds so a failed socket bind never corrupts or
 /// bricks an active Wi-Fi session.
+#[inline]
+fn is_usb_or_loopback_addr(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback() || audioshare_host_engine::is_usb_subnet_ip(addr.ip())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_udp_rebind<S, F>(
     departing_socket: Option<&UdpSocket>,
@@ -449,6 +454,7 @@ pub(super) fn execute_udp_rebind<S, F>(
     initial_wifi_floor: &mut f32,
     current_target: &mut f32,
     active_key: Option<&SessionKey>,
+    bye_seq: u32,
     bind_fn: F,
 ) -> std::io::Result<S>
 where
@@ -461,9 +467,10 @@ where
     // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
     if let Some(old_sock) = departing_socket {
         if let Some(key) = active_key {
-            let mut auth_bye = [0u8; 8 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+            let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
             auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
-            auth_bye[8..].copy_from_slice(&key.sign_bye());
+            auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+            auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
             let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
         } else {
             let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
@@ -475,13 +482,22 @@ where
         *active_server_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_target;
-        *usb_link = true;
-        *configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
-        let usb_floor =
-            wifi_floor_for_packet(USB_ADAPTIVE_MIN_SUBFRAMES, last_pkt_subframe_count)
-                .clamp(USB_ADAPTIVE_MIN_SUBFRAMES, USB_ADAPTIVE_MAX_SUBFRAMES);
-        *initial_wifi_floor = usb_floor;
-        *current_target = current_target.clamp(usb_floor, USB_ADAPTIVE_MAX_SUBFRAMES);
+        let target_is_usb = is_usb_or_loopback_addr(new_target);
+        *usb_link = target_is_usb;
+        if target_is_usb {
+            *configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+            let usb_floor =
+                wifi_floor_for_packet(USB_ADAPTIVE_MIN_SUBFRAMES, last_pkt_subframe_count)
+                    .clamp(USB_ADAPTIVE_MIN_SUBFRAMES, USB_ADAPTIVE_MAX_SUBFRAMES);
+            *initial_wifi_floor = usb_floor;
+            *current_target = current_target.clamp(usb_floor, USB_ADAPTIVE_MAX_SUBFRAMES);
+        } else {
+            let wifi_min = configured_floor.max(6.0);
+            *configured_floor = wifi_min;
+            let wifi_floor = wifi_floor_for_packet(wifi_min, last_pkt_subframe_count);
+            *initial_wifi_floor = wifi_floor;
+            *current_target = current_target.max(wifi_floor);
+        }
     }
     Ok(new_socket)
 }
@@ -505,6 +521,9 @@ pub(super) fn build_post_rebind_feedback(
 ) -> [u8; CONTROL_FEEDBACK_LEN] {
     *feedback_seq = feedback_seq.wrapping_add(1).max(1);
     fb.feedback_seq = *feedback_seq;
+    if matches!(fb.requested_mode, 20..=22) {
+        fb.requested_mode = 0;
+    }
     fb.fec_rate_permille = 0;
     fb.true_loss_permille = 0;
     fb.late_drop_permille = 0;
@@ -5887,17 +5906,6 @@ impl ClientEngine {
                 let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
-                match socket.send_to(&fb_bytes, config.server_addr) {
-                    Ok(_) => {
-                        consecutive_send_route_errors = 0;
-                    }
-                    Err(ref e) if is_udp_route_error(e) => {
-                        consecutive_send_route_errors =
-                            consecutive_send_route_errors.saturating_add(1);
-                    }
-                    Err(_) => {}
-                }
-
                 observed_rebind_seq = current_rebind_seq;
                 let staged_handoff_target = if forced_rebind_requested {
                     pending_rebind_target
@@ -5928,8 +5936,21 @@ impl ClientEngine {
                                             >= Duration::from_secs(3)
                                     })
                                     .unwrap_or(true))));
-                if rebind_due {
+                if !rebind_due {
+                    match socket.send_to(&fb_bytes, config.server_addr) {
+                        Ok(_) => {
+                            consecutive_send_route_errors = 0;
+                        }
+                        Err(ref e) if is_udp_route_error(e) => {
+                            consecutive_send_route_errors =
+                                consecutive_send_route_errors.saturating_add(1);
+                        }
+                        Err(_) => {}
+                    }
+                } else {
                     last_socket_rebind = Some(pass_now);
+                    feedback_seq = feedback_seq.wrapping_add(1).max(1);
+                    let bye_seq = feedback_seq;
                     match execute_udp_rebind(
                         Some(&socket),
                         staged_handoff_target,
@@ -5942,6 +5963,7 @@ impl ClientEngine {
                         &mut initial_wifi_floor,
                         &mut adaptive_wifi_subframes,
                         active_key.as_ref(),
+                        bye_seq,
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
@@ -5985,6 +6007,18 @@ impl ClientEngine {
                                 "client-rx",
                                 format!("UDP socket rebind failed: {}", e),
                             );
+                            // Fall back and send fb_bytes on the existing socket so
+                            // the active session stays alive when rebind fails.
+                            match socket.send_to(&fb_bytes, config.server_addr) {
+                                Ok(_) => {
+                                    consecutive_send_route_errors = 0;
+                                }
+                                Err(ref se) if is_udp_route_error(se) => {
+                                    consecutive_send_route_errors =
+                                        consecutive_send_route_errors.saturating_add(1);
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
                 }
@@ -12656,6 +12690,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut current_target,
             None,
+            1,
             |target| {
                 attempted_target = Some(target);
                 Err(std::io::Error::new(
@@ -12687,6 +12722,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut current_target,
             None,
+            2,
             |target| {
                 assert_eq!(target, wifi_addr);
                 Ok(7usize)
@@ -12713,6 +12749,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut current_target,
             None,
+            3,
             |target| {
                 assert_eq!(target, usb_tether);
                 Ok(99usize)
@@ -13484,6 +13521,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut current_target,
             None,
+            1,
             |_| Ok(1usize),
         )
         .unwrap();
@@ -13512,6 +13550,7 @@ mod tests {
             &mut initial_wifi_floor_b,
             &mut current_target_b,
             None,
+            2,
             |_| Ok(2usize),
         )
         .unwrap();
@@ -14138,6 +14177,7 @@ mod tests {
         let mut current_target = 6.0f32;
         let key = SessionKey::from_pin("4829");
 
+        let bye_seq = 17u32;
         let _new_sock = execute_udp_rebind(
             Some(&departing_sock),
             Some(new_usb_addr),
@@ -14150,6 +14190,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut current_target,
             Some(&key),
+            bye_seq,
             rebind_client_udp_socket,
         )
         .expect("encrypted USB rebind must succeed");
@@ -14158,13 +14199,126 @@ mod tests {
         let (n, _) = old_wifi_host
             .recv_from(&mut buf)
             .expect("host must receive authenticated BYE");
-        assert_eq!(n, 8 + audioshare_protocol::crypto::AEAD_TAG_LEN);
+        assert_eq!(n, 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN);
         assert_eq!(&buf[..8], CONTROL_MAGIC_BYE);
-        let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] =
-            buf[8..8 + audioshare_protocol::crypto::AEAD_TAG_LEN].try_into().unwrap();
-        assert!(key.verify_bye(&tag), "BYE HMAC tag must verify under PIN key");
+        let rx_seq = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+        assert_eq!(rx_seq, bye_seq);
+        let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] = buf
+            [12..12 + audioshare_protocol::crypto::AEAD_TAG_LEN]
+            .try_into()
+            .unwrap();
+        assert!(
+            key.verify_bye(rx_seq, &tag),
+            "BYE HMAC tag must verify under PIN key and bye_seq"
+        );
+        assert!(
+            !key.verify_bye(rx_seq.wrapping_add(1), &tag),
+            "BYE HMAC tag must reject mismatched bye_seq"
+        );
         let wrong_key = SessionKey::from_pin("9999");
-        assert!(!wrong_key.verify_bye(&tag), "wrong PIN must reject BYE tag");
+        assert!(
+            !wrong_key.verify_bye(rx_seq, &tag),
+            "wrong PIN must reject BYE tag"
+        );
+    }
+
+    #[test]
+    fn test_stab1_build_post_rebind_feedback_clears_one_shot_media_commands() {
+        for one_shot in [20u8, 21, 22] {
+            let mut seq = 5u32;
+            let fb = ClientFeedbackPacket {
+                fec_rate_permille: 120,
+                bluetooth_delay_ms: 0,
+                hardware_delay_ms: 40,
+                client_volume: 100,
+                requested_mode: one_shot,
+                feedback_seq: seq,
+                true_loss_permille: 20,
+                late_drop_permille: 10,
+                jitter_p95_us: 9_000,
+                owd_gradient_ms_x10: 15,
+                echo_tx_timestamp_us: 42,
+                auth_tag: [0u8; 16],
+            };
+            let encoded = build_post_rebind_feedback(
+                fb, &mut seq, true, false, 2, 6.0, 2.0, 10, 0, None,
+            );
+            let decoded = ClientFeedbackPacket::decode_verified(&encoded, None)
+                .expect("post-rebind feedback must decode");
+            assert_eq!(
+                decoded.requested_mode, 0,
+                "one-shot media command {one_shot} must be cleared on post-rebind feedback"
+            );
+            assert_eq!(decoded.feedback_seq, 6);
+        }
+
+        // Non-one-shot mode (e.g. Gaming preset 43) must be preserved.
+        let mut seq = 9u32;
+        let fb_keep = ClientFeedbackPacket {
+            fec_rate_permille: 0,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 20,
+            client_volume: 100,
+            requested_mode: 43,
+            feedback_seq: seq,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            echo_tx_timestamp_us: 0,
+            auth_tag: [0u8; 16],
+        };
+        let encoded_keep = build_post_rebind_feedback(
+            fb_keep, &mut seq, true, true, 1, 6.0, 2.0, 10, 0, None,
+        );
+        let decoded_keep = ClientFeedbackPacket::decode_verified(&encoded_keep, None).unwrap();
+        assert_eq!(decoded_keep.requested_mode, 43);
+    }
+
+    #[test]
+    fn test_stab1_execute_udp_rebind_back_to_wifi_clears_usb_link() {
+        let usb_addr: SocketAddr = "192.168.42.129:65530".parse().unwrap();
+        let wifi_addr: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+
+        let mut config_addr = usb_addr;
+        let mut effective_addr = usb_addr;
+        let active_addr = Mutex::new(usb_addr);
+        let mut usb_link = true;
+        let mut configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+        let mut initial_wifi_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+        let mut current_target = USB_ADAPTIVE_MIN_SUBFRAMES;
+
+        let res = execute_udp_rebind(
+            None,
+            Some(wifi_addr),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut configured_floor,
+            2,
+            &mut initial_wifi_floor,
+            &mut current_target,
+            None,
+            12,
+            |target| {
+                assert_eq!(target, wifi_addr);
+                Ok(42usize)
+            },
+        )
+        .expect("rebind back to Wi-Fi must succeed");
+
+        assert_eq!(res, 42);
+        assert_eq!(config_addr, wifi_addr);
+        assert_eq!(effective_addr, wifi_addr);
+        assert_eq!(*active_addr.lock().unwrap(), wifi_addr);
+        assert!(
+            !usb_link,
+            "rebinding back to a Wi-Fi IP must clear usb_link to false"
+        );
+        assert!(configured_floor >= 6.0);
+        assert!(initial_wifi_floor >= 6.0);
+        assert!(current_target >= initial_wifi_floor);
     }
 
     #[test]
@@ -14232,6 +14386,7 @@ mod tests {
             &mut initial_wifi_floor,
             &mut adaptive_wifi_subframes,
             None,
+            8,
             rebind_client_udp_socket,
         )
         .expect("UDP rebind to USB target must succeed");

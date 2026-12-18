@@ -72,7 +72,7 @@ impl NowPlayingMetadata {
         let mut is_playing = true;
         let mut saw_np_field = false;
 
-        for part in rest.split('|') {
+        for part in rest.split('|').skip(3) {
             if let Some(v) = part.strip_prefix("np_title=") {
                 raw_title = Some(v);
                 saw_np_field = true;
@@ -345,6 +345,30 @@ mod tests {
                 title: "LineBreakTitle".to_string(),
                 artist: "ArtistTabEnd".to_string(),
                 is_playing: false,
+            })
+        );
+    }
+
+    #[test]
+    fn test_stab1_from_beacon_fields_skips_positional_prefix_fields() {
+        // Hostname starting with np_title= must NOT be parsed as Now Playing metadata.
+        assert_eq!(
+            NowPlayingMetadata::from_beacon_fields("np_title=SpoofedTrack|65530|0"),
+            None
+        );
+        assert_eq!(
+            NowPlayingMetadata::from_beacon_fields("np_artist=SpoofedArtist|65530|1|mac=AA:BB:CC:11:22:33"),
+            None
+        );
+        // Real attributes after the 3 positional fields (hostname|port|enc) still parse normally.
+        assert_eq!(
+            NowPlayingMetadata::from_beacon_fields(
+                "np_title=HostNamedWeird|65530|1|np_state=1|np_title=RealSong|np_artist=RealArtist"
+            ),
+            Some(NowPlayingMetadata {
+                title: "RealSong".to_string(),
+                artist: "RealArtist".to_string(),
+                is_playing: true,
             })
         );
     }

@@ -385,23 +385,29 @@ impl SessionKey {
     }
 
     /// Compute a domain-separated 128-bit truncated HMAC-SHA256 tag over a
-    /// `CONTROL_MAGIC_BYE` (`ASULBYE1`) packet so PIN-encrypted non-loopback
-    /// peers can authenticate graceful departure (e.g. Wi-Fi -> USB handoff).
+    /// `CONTROL_MAGIC_BYE` (`ASULBYE1`) packet bound to `bye_seq` so
+    /// PIN-encrypted non-loopback peers can authenticate graceful departure
+    /// (e.g. Wi-Fi -> USB handoff) with replay resistance.
     #[inline]
-    pub fn sign_bye(&self) -> [u8; AEAD_TAG_LEN] {
+    pub fn sign_bye(&self, bye_seq: u32) -> [u8; AEAD_TAG_LEN] {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
         mac.update(b"ASULBYE1-MAC");
         mac.update(b"ASULBYE1");
+        mac.update(&bye_seq.to_be_bytes());
         let digest = mac.finalize().into_bytes();
         let mut out = [0u8; AEAD_TAG_LEN];
         out.copy_from_slice(&digest[..AEAD_TAG_LEN]);
         out
     }
 
-    /// Constant-time 128-bit HMAC-SHA256 verification for authenticated `ASULBYE1`.
+    /// Constant-time 128-bit HMAC-SHA256 verification for authenticated
+    /// `ASULBYE1`, rejecting `bye_seq == 0`.
     #[inline]
-    pub fn verify_bye(&self, tag: &[u8; AEAD_TAG_LEN]) -> bool {
-        let expected = self.sign_bye();
+    pub fn verify_bye(&self, bye_seq: u32, tag: &[u8; AEAD_TAG_LEN]) -> bool {
+        if bye_seq == 0 {
+            return false;
+        }
+        let expected = self.sign_bye(bye_seq);
         bool::from(expected.ct_eq(tag))
     }
 
@@ -1020,5 +1026,27 @@ mod tests {
         let tag_nonzero = key.derive_handshake_mac(&nonzero_salt, ctx);
         assert!(key.verify_handshake_mac(&nonzero_salt, ctx, &tag_nonzero));
         assert!(verify_session_handshake_mac(&key, &nonzero_salt, ctx, &tag_nonzero));
+    }
+
+    #[test]
+    fn test_stab1_sign_and_verify_bye_seq_bound_and_rejects_zero() {
+        let key = SessionKey::from_pin("4829");
+        let wrong_key = SessionKey::from_pin("9999");
+
+        // bye_seq == 0 is always rejected even with a matching tag.
+        let zero_tag = key.sign_bye(0);
+        assert!(!key.verify_bye(0, &zero_tag));
+
+        // Non-zero bye_seq verifies under the matching key and fails under wrong seq / key / tampered tag.
+        let tag_42 = key.sign_bye(42);
+        let tag_43 = key.sign_bye(43);
+        assert_ne!(tag_42, tag_43);
+        assert!(key.verify_bye(42, &tag_42));
+        assert!(!key.verify_bye(43, &tag_42));
+        assert!(!wrong_key.verify_bye(42, &tag_42));
+
+        let mut tampered = tag_42;
+        tampered[0] ^= 0x80;
+        assert!(!key.verify_bye(42, &tampered));
     }
 }
