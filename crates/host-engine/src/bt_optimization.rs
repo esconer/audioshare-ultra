@@ -471,6 +471,40 @@ fn invoke_mpris_method(backend: DbusMprisBackend, bus_name: &str, method: &str) 
     run_dbus_call(backend, bus_name, "/org/mpris/MediaPlayer2", &member, &[], &[]).is_some()
 }
 
+/// Probe MPRIS2 player properties with short-circuiting:
+/// 1. Check `CanControl` first and skip `PlaybackStatus` for uncontrollable players.
+/// 2. Break immediately on the first `CanControl && Playing` player, since
+///    `select_best_mpris_player` always prefers the first `Playing` controllable
+///    player (matching `Iterator::min_by_key` tie-breaking).
+#[cfg(target_os = "linux")]
+fn probe_mpris_candidates(
+    names: Vec<String>,
+    mut query_prop: impl FnMut(&str, &str) -> Option<String>,
+) -> Vec<MprisPlayerCandidate> {
+    let mut candidates = Vec::with_capacity(names.len());
+    for bus_name in names {
+        let can_control = query_prop(&bus_name, "CanControl")
+            .map(|s| parse_mpris_can_control(&s))
+            .unwrap_or(false);
+        if !can_control {
+            continue;
+        }
+        let status = query_prop(&bus_name, "PlaybackStatus")
+            .map(|s| parse_mpris_playback_status(&s))
+            .unwrap_or(MprisPlaybackStatus::Unknown);
+        let is_playing = status == MprisPlaybackStatus::Playing;
+        candidates.push(MprisPlayerCandidate {
+            bus_name,
+            status,
+            can_control,
+        });
+        if is_playing {
+            break;
+        }
+    }
+    candidates
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_mpris_via_backend(backend: DbusMprisBackend, method: &str) -> Result<bool, ()> {
     let Some(list_out) = run_dbus_list_names(backend) else {
@@ -480,20 +514,9 @@ fn dispatch_mpris_via_backend(backend: DbusMprisBackend, method: &str) -> Result
     if names.is_empty() {
         return Ok(false);
     }
-    let mut candidates = Vec::with_capacity(names.len());
-    for bus_name in names {
-        let status = query_mpris_property(backend, &bus_name, "PlaybackStatus")
-            .map(|s| parse_mpris_playback_status(&s))
-            .unwrap_or(MprisPlaybackStatus::Unknown);
-        let can_control = query_mpris_property(backend, &bus_name, "CanControl")
-            .map(|s| parse_mpris_can_control(&s))
-            .unwrap_or(false);
-        candidates.push(MprisPlayerCandidate {
-            bus_name,
-            status,
-            can_control,
-        });
-    }
+    let candidates = probe_mpris_candidates(names, |bus_name, prop| {
+        query_mpris_property(backend, bus_name, prop)
+    });
     let Some(target) = select_best_mpris_player(&candidates) else {
         return Ok(false);
     };
@@ -886,5 +909,44 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
         assert_eq!(tracker.last_applied_ms(), 0);
         assert!(tracker.needs_shutdown_reset());
         assert!(!tracker.should_apply(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_p6_mpris_probe_checks_can_control_first_and_short_circuits_on_playing() {
+        let names = vec![
+            "org.mpris.MediaPlayer2.uncontrollable".to_string(),
+            "org.mpris.MediaPlayer2.paused".to_string(),
+            "org.mpris.MediaPlayer2.playing".to_string(),
+            "org.mpris.MediaPlayer2.never_probed".to_string(),
+        ];
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let candidates = probe_mpris_candidates(names, |bus, prop| {
+            calls.push((bus.to_string(), prop.to_string()));
+            match (bus, prop) {
+                ("org.mpris.MediaPlayer2.uncontrollable", "CanControl") => Some("(<false>,)".into()),
+                ("org.mpris.MediaPlayer2.paused", "CanControl") => Some("(<true>,)".into()),
+                ("org.mpris.MediaPlayer2.paused", "PlaybackStatus") => Some("(<'Paused'>,)".into()),
+                ("org.mpris.MediaPlayer2.playing", "CanControl") => Some("(<true>,)".into()),
+                ("org.mpris.MediaPlayer2.playing", "PlaybackStatus") => Some("(<'Playing'>,)".into()),
+                _ => panic!("unexpected D-Bus probe for ({bus}, {prop})"),
+            }
+        });
+
+        assert_eq!(
+            calls,
+            vec![
+                ("org.mpris.MediaPlayer2.uncontrollable".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.paused".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.paused".into(), "PlaybackStatus".into()),
+                ("org.mpris.MediaPlayer2.playing".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.playing".into(), "PlaybackStatus".into()),
+            ],
+            "must check CanControl first, skip PlaybackStatus on uncontrollable players, and break on first Playing"
+        );
+        assert_eq!(
+            select_best_mpris_player(&candidates),
+            Some("org.mpris.MediaPlayer2.playing")
+        );
     }
 }

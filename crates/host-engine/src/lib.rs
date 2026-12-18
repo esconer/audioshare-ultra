@@ -1297,14 +1297,17 @@ impl PreviewPull {
         out_channels: usize,
         out_rate: u32,
         observed_cb_frames: Option<Arc<AtomicUsize>>,
+        sample_format: cpal::SampleFormat,
     ) -> Self {
         let out_channels = out_channels.max(1);
         let mut resampler = ClockDriftResampler::new();
         resampler.set_output_sample_rate(out_rate);
         // The 48 kHz stereo fast path pops straight into the caller's buffer
         // and never touches the remap/resampler scratch. Skip those ~64 KB of
-        // per-stream allocations entirely.
+        // per-stream allocations entirely. Likewise, `F32` callbacks write
+        // directly into the output slice and never need `f32_scratch`.
         let needs_remap_scratch = !(out_channels == 2 && out_rate == SAMPLE_RATE);
+        let needs_convert_scratch = sample_format != cpal::SampleFormat::F32;
         Self {
             fifo,
             resampler,
@@ -1322,7 +1325,11 @@ impl PreviewPull {
             } else {
                 Vec::new()
             },
-            f32_scratch: vec![0.0; PREVIEW_CONVERT_CHUNK_FRAMES * out_channels],
+            f32_scratch: if needs_convert_scratch {
+                vec![0.0; PREVIEW_CONVERT_CHUNK_FRAMES * out_channels]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1437,6 +1444,9 @@ impl PreviewPull {
         // `take` lets `pull` borrow `self` mutably while we write the scratch
         // slice; the same allocation is put back for the next callback.
         let mut f32_scratch = std::mem::take(&mut self.f32_scratch);
+        if f32_scratch.is_empty() {
+            f32_scratch.resize(PREVIEW_CONVERT_CHUNK_FRAMES * channels, 0.0);
+        }
         let chunk_frames = (f32_scratch.len() / channels).max(1);
         let mut frame = 0usize;
         while frame < frames {
@@ -1472,7 +1482,11 @@ impl PreviewPull {
 
     fn fill_u16(&mut self, out: &mut [u16]) {
         self.fill_converted(out, |sample| {
-            ((sample.clamp(-1.0, 1.0) * 32768.0 + 32768.0).round()).clamp(0.0, 65535.0) as u16
+            if !sample.is_finite() {
+                32768
+            } else {
+                ((sample.clamp(-1.0, 1.0) * 32768.0 + 32768.0).round()).clamp(0.0, 65535.0) as u16
+            }
         });
     }
 
@@ -1483,7 +1497,13 @@ impl PreviewPull {
     }
 
     fn fill_f64(&mut self, out: &mut [f64]) {
-        self.fill_converted(out, |sample| f64::from(sample.clamp(-1.0, 1.0)));
+        self.fill_converted(out, |sample| {
+            if sample.is_finite() {
+                f64::from(sample.clamp(-1.0, 1.0))
+            } else {
+                0.0
+            }
+        });
     }
 }
 
@@ -1672,6 +1692,7 @@ impl ClientPreviewSink {
                     out_channels,
                     out_rate,
                     observed_cb_frames.clone(),
+                    sample_format,
                 )
             };
             let err_flag = Arc::clone(&stream_error);
@@ -3839,6 +3860,9 @@ impl HostEngine {
     }
 
     pub fn kick_client(&self, addr: SocketAddr) {
+        // Hold a 15-second kick cooldown for this peer IP so its periodic
+        // 500 ms feedback heartbeat does not immediately re-admit it unmuted.
+        const KICK_COOLDOWN: Duration = Duration::from_secs(15);
         let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         let removed = map.remove(&addr).is_some();
         self.telemetry
@@ -3846,16 +3870,17 @@ impl HostEngine {
             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
         Self::refresh_client_delay_telemetry(&map, &self.telemetry);
         Self::refresh_gaming_lock_telemetry(&map, &self.telemetry);
-        drop(map);
-        // Hold a 15-second kick cooldown for this peer IP so its periodic
-        // 500 ms feedback heartbeat does not immediately re-admit it unmuted.
-        const KICK_COOLDOWN: Duration = Duration::from_secs(15);
+        // Acquire `kicked_clients` BEFORE dropping `clients` (preserving the
+        // global `clients` -> `kicked_clients` lock order used in FEEDBACK)
+        // so a concurrent FEEDBACK packet cannot re-admit the kicked peer in
+        // the gap between removal and cooldown insertion.
         {
             let mut kicked = self.kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             kicked.retain(|_, until| *until > now);
             kicked.insert(addr.ip(), now + KICK_COOLDOWN);
         }
+        drop(map);
         if removed {
             self.clients_version.fetch_add(1, Ordering::AcqRel);
             audioshare_protocol::diagnostics::info(
@@ -8903,6 +8928,7 @@ mod tests {
             1,
             SAMPLE_RATE,
             Some(Arc::clone(&observed)),
+            cpal::SampleFormat::F32,
         );
         let mut out = [0.0f32; SUBFRAME_FRAMES];
         mono.fill_f32(&mut out);
@@ -8915,7 +8941,13 @@ mod tests {
         }
 
         assert_eq!(fifo.push_samples(&stereo), stereo.len());
-        let mut surround = PreviewPull::new(Arc::clone(&fifo), 4, SAMPLE_RATE, None);
+        let mut surround = PreviewPull::new(
+            Arc::clone(&fifo),
+            4,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::F32,
+        );
         let mut out4 = [0.0f32; SUBFRAME_FRAMES * 4];
         surround.fill_f32(&mut out4);
         for frame in 0..SUBFRAME_FRAMES {
@@ -8938,8 +8970,13 @@ mod tests {
             assert_eq!(fifo.push_samples(&block), block.len());
 
             let observed = Arc::new(AtomicUsize::new(0));
-            let mut pull =
-                PreviewPull::new(Arc::clone(&fifo), 2, out_rate, Some(Arc::clone(&observed)));
+            let mut pull = PreviewPull::new(
+                Arc::clone(&fifo),
+                2,
+                out_rate,
+                Some(Arc::clone(&observed)),
+                cpal::SampleFormat::F32,
+            );
             let mut out = vec![0.0f32; 240 * 2];
             pull.fill_f32(&mut out);
             assert_eq!(
@@ -8959,7 +8996,13 @@ mod tests {
             block[frame * 2 + 1] = 0.25;
         }
 
-        let mut pull = PreviewPull::new(Arc::clone(&fifo), 2, 44_100, None);
+        let mut pull = PreviewPull::new(
+            Arc::clone(&fifo),
+            2,
+            44_100,
+            None,
+            cpal::SampleFormat::F32,
+        );
         // 4410 stereo frames (8820 interleaved samples) per callback.
         let mut out = vec![0.0f32; 4410 * 2];
         let mut consumed_frames = 0usize;
@@ -8995,7 +9038,13 @@ mod tests {
             block[frame * 2 + 1] = 0.35;
         }
 
-        let mut pull = PreviewPull::new(Arc::clone(&fifo), 2, 88_200, None);
+        let mut pull = PreviewPull::new(
+            Arc::clone(&fifo),
+            2,
+            88_200,
+            None,
+            cpal::SampleFormat::F32,
+        );
         // 8820 stereo frames per callback (10 callbacks = 88200 frames = 1.0s)
         let mut out = vec![0.0f32; 8820 * 2];
         let mut consumed_frames = 0usize;
@@ -9357,21 +9406,56 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     fn test_preview_pull_48k_stereo_skips_remap_scratch() {
         let fifo = Arc::new(BurstDecouplerRing::new());
-        let pull = PreviewPull::new(Arc::clone(&fifo), 2, SAMPLE_RATE, None);
+        let pull_f32 = PreviewPull::new(
+            Arc::clone(&fifo),
+            2,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::F32,
+        );
         assert!(
-            pull.stereo_in.is_empty() && pull.stereo_out.is_empty(),
+            pull_f32.stereo_in.is_empty() && pull_f32.stereo_out.is_empty(),
             "48 kHz stereo fast path must not allocate remap scratch"
         );
-        assert!(!pull.f32_scratch.is_empty());
+        assert!(
+            pull_f32.f32_scratch.is_empty(),
+            "F32 output must not allocate unused f32_scratch conversion buffer"
+        );
 
-        // Both non-fast paths still need the buffers.
-        let mono = PreviewPull::new(Arc::clone(&fifo), 1, SAMPLE_RATE, None);
+        let pull_i16 = PreviewPull::new(
+            Arc::clone(&fifo),
+            2,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::I16,
+        );
+        assert!(
+            !pull_i16.f32_scratch.is_empty(),
+            "non-F32 output still needs f32_scratch conversion buffer"
+        );
+
+        // Both non-fast paths still need the remap buffers.
+        let mono = PreviewPull::new(
+            Arc::clone(&fifo),
+            1,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::F32,
+        );
         assert!(!mono.stereo_in.is_empty(), "mono remap needs scratch");
-        let resampled = PreviewPull::new(Arc::clone(&fifo), 2, 44_100, None);
+        assert!(mono.f32_scratch.is_empty());
+        let resampled = PreviewPull::new(
+            Arc::clone(&fifo),
+            2,
+            44_100,
+            None,
+            cpal::SampleFormat::F32,
+        );
         assert!(
             !resampled.stereo_out.is_empty(),
             "resampling needs scratch"
         );
+        assert!(resampled.f32_scratch.is_empty());
     }
 
     /// P0 regression: driving >= 5 consecutive 4-subframe Opus RLD packets
@@ -12406,5 +12490,139 @@ mod tests {
         );
         lossy_usb.insert(a1, c1);
         assert_parity("lossy_usb", &lossy_usb);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn test_p5_host_03_preview_pull_u16_and_f64_sanitize_non_finite() {
+        let samples = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.5,
+            -0.5,
+            2.0,
+            -2.0,
+        ];
+
+        // u16: non-finite maps to mid-scale silence (32768), finite values clamp & scale.
+        let fifo_u16 = Arc::new(BurstDecouplerRing::new());
+        assert_eq!(fifo_u16.push_samples(&samples), samples.len());
+        let mut pull_u16 = PreviewPull::new(
+            Arc::clone(&fifo_u16),
+            2,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::U16,
+        );
+        let mut out_u16 = [0u16; 8];
+        pull_u16.fill_u16(&mut out_u16);
+        assert_eq!(
+            out_u16,
+            [32768, 32768, 32768, 32768, 49152, 16384, 65535, 0],
+            "fill_u16 must map NaN/+Inf/-Inf to mid-scale silence (32768)"
+        );
+
+        // f64: non-finite maps to 0.0, finite values clamp to [-1.0, 1.0].
+        let fifo_f64 = Arc::new(BurstDecouplerRing::new());
+        assert_eq!(fifo_f64.push_samples(&samples), samples.len());
+        let mut pull_f64 = PreviewPull::new(
+            Arc::clone(&fifo_f64),
+            2,
+            SAMPLE_RATE,
+            None,
+            cpal::SampleFormat::F64,
+        );
+        let mut out_f64 = [99.0f64; 8];
+        pull_f64.fill_f64(&mut out_f64);
+        assert_eq!(
+            out_f64,
+            [0.0, 0.0, 0.0, 0.0, 0.5, -0.5, 1.0, -1.0],
+            "fill_f64 must map NaN/+Inf/-Inf to 0.0"
+        );
+    }
+
+    #[test]
+    fn test_p5_host_06_kick_client_holds_clients_lock_until_cooldown_inserted() {
+        let (mut engine, _port) = start_test_host();
+        let peer: SocketAddr = "198.51.100.42:55555".parse().unwrap();
+        {
+            let mut map = engine.clients.lock().unwrap();
+            map.insert(
+                peer,
+                ConnectedClient {
+                    addr: peer,
+                    last_seen: Instant::now(),
+                    is_usb: false,
+                    muted: false,
+                    fec_rate_permille: 0,
+                    true_loss_permille: 0,
+                    late_drop_permille: 0,
+                    jitter_p95_us: 0,
+                    owd_gradient_ms_x10: 0,
+                    bluetooth_delay_ms: 0,
+                    hardware_delay_ms: 0,
+                    client_volume: 100,
+                    gaming_lock: false,
+                    feedback_window: FeedbackReplayWindow::default(),
+                    consecutive_send_errors: 0,
+                },
+            );
+        }
+
+        // Hold `kicked_clients` on this thread while spawning `kick_client` on
+        // a scoped thread. Because `kick_client` must acquire `kicked_clients`
+        // BEFORE releasing `clients` (preserving strict `clients -> kicked_clients`
+        // lock order), `clients.try_lock()` MUST fail with `WouldBlock` once
+        // `kick_client` has entered its critical section — proving no concurrent
+        // FEEDBACK handler can observe `peer` removed without its cooldown set.
+        let kicked_guard = engine.kicked_clients.lock().unwrap();
+        let engine_ref = &engine;
+        std::thread::scope(|s| {
+            let t = s.spawn(move || {
+                engine_ref.kick_client(peer);
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed_clients_held = false;
+            while Instant::now() < deadline {
+                match engine_ref.clients.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        observed_clients_held = true;
+                        break;
+                    }
+                    Ok(map) => {
+                        if !map.contains_key(&peer) {
+                            drop(map);
+                            drop(kicked_guard);
+                            let _ = t.join();
+                            panic!(
+                                "P5-HOST-06 regression: kick_client released `clients` lock before inserting into `kicked_clients`"
+                            );
+                        }
+                        drop(map);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("clients mutex poisoned"),
+                }
+            }
+            drop(kicked_guard);
+            t.join().unwrap();
+            assert!(
+                observed_clients_held,
+                "expected kick_client to hold `clients` while waiting on `kicked_clients`"
+            );
+        });
+
+        assert!(
+            !engine.clients.lock().unwrap().contains_key(&peer),
+            "peer must be removed from clients"
+        );
+        assert!(
+            engine.kicked_clients.lock().unwrap().contains_key(&peer.ip()),
+            "peer IP must be present in kicked_clients cooldown map"
+        );
+        engine.stop();
     }
 }

@@ -164,6 +164,111 @@ impl SinkReopenState {
     }
 }
 
+/// Record a live sink failure (`sink_failed` or `pacat_dead`), arming reopen
+/// backoff and immediately clearing `pull_sink_active` even if the 500 ms
+/// backoff window has not elapsed yet.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+fn on_sink_failure(sink_reopen: &mut SinkReopenState, pull_sink_active: &mut bool) {
+    sink_reopen.mark_failed();
+    *pull_sink_active = false;
+}
+
+/// Reset both the clock-drift controller and the sinc/anti-aliasing filter
+/// state when an audio sink reopens so stale pre-reopen audio never leaks
+/// into the post-reopen stream.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+fn reset_resampler_on_sink_reopen(resampler: &mut ClockDriftResampler) {
+    resampler.reset_clock_controller();
+    resampler.reset_filter_state();
+}
+
+/// Unload PulseAudio/PipeWire virtual-mic modules and restore `@DEFAULT_SOURCE@`
+/// if startup aborts after creating them.
+#[cfg(target_os = "linux")]
+fn cleanup_linux_virtual_mic_setup(
+    prev_src: Option<String>,
+    src_mod: Option<String>,
+    sink_mod: Option<String>,
+) {
+    if let Some(prev) = prev_src {
+        let cur = crate::discovery_and_os::pactl_command()
+            .arg("get-default-source")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
+            let _ = crate::discovery_and_os::pactl_command()
+                .args(["set-default-source", &prev])
+                .output();
+        }
+    }
+    if let Some(id) = src_mod {
+        let _ = crate::discovery_and_os::pactl_command()
+            .args(["unload-module", &id])
+            .output();
+    }
+    if let Some(id) = sink_mod {
+        let _ = crate::discovery_and_os::pactl_command()
+            .args(["unload-module", &id])
+            .output();
+    }
+}
+
+/// RAII guard for Linux virtual-mic PulseAudio/PipeWire setup. Unless
+/// `.disarm()` is called once startup completes, dropping the guard on any
+/// early `?` error unloads the created modules and restores `@DEFAULT_SOURCE@`.
+#[cfg(target_os = "linux")]
+struct LinuxVirtualMicSetupGuard<F: FnOnce(Option<String>, Option<String>, Option<String>)> {
+    prev_default_source: Option<String>,
+    source_module_id: Option<String>,
+    sink_module_id: Option<String>,
+    cleanup: Option<F>,
+}
+
+#[cfg(target_os = "linux")]
+impl<F: FnOnce(Option<String>, Option<String>, Option<String>)> LinuxVirtualMicSetupGuard<F> {
+    fn new(
+        prev_default_source: Option<String>,
+        source_module_id: Option<String>,
+        sink_module_id: Option<String>,
+        cleanup: F,
+    ) -> Self {
+        Self {
+            prev_default_source,
+            source_module_id,
+            sink_module_id,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn disarm(mut self) -> (Option<String>, Option<String>, Option<String>) {
+        self.cleanup = None;
+        (
+            self.sink_module_id.take(),
+            self.source_module_id.take(),
+            self.prev_default_source.take(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<F: FnOnce(Option<String>, Option<String>, Option<String>)> Drop
+    for LinuxVirtualMicSetupGuard<F>
+{
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(
+                self.prev_default_source.take(),
+                self.source_module_id.take(),
+                self.sink_module_id.take(),
+            );
+        }
+    }
+}
+
 /// Phone-mic playhead rule: advance only when the slot contained audio or a
 /// newer packet is already buffered.
 ///
@@ -1535,6 +1640,13 @@ impl PhoneMicReceiver {
             } else {
                 (None, None, None)
             };
+        #[cfg(target_os = "linux")]
+        let linux_setup_guard = LinuxVirtualMicSetupGuard::new(
+            prev_default_source,
+            pactl_mic_source_module_id,
+            pactl_mic_module_id,
+            cleanup_linux_virtual_mic_setup,
+        );
 
         let running = Arc::new(AtomicBool::new(true));
         let mic_packets_received = Arc::new(AtomicU64::new(0));
@@ -1862,6 +1974,7 @@ impl PhoneMicReceiver {
                                     continue;
                                 }
                                 sequencer.reset();
+                                voice_processor.reset_denoiser();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {
                                     slot.clear();
@@ -1898,6 +2011,7 @@ impl PhoneMicReceiver {
                                 dtx_silent = false;
                                 sequencer.reset();
                                 resampler.reset_clock_window();
+                                voice_processor.reset_denoiser();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {
                                     slot.clear();
@@ -2206,7 +2320,7 @@ impl PhoneMicReceiver {
                             .unwrap_or(false);
                         if sink_failed {
                             mic_out = None;
-                            sink_reopen.mark_failed();
+                            on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
                         }
                         #[cfg(target_os = "linux")]
                         {
@@ -2217,7 +2331,7 @@ impl PhoneMicReceiver {
                             if pacat_dead {
                                 linux_output = None;
                                 linux_output_active = false;
-                                sink_reopen.mark_failed();
+                                on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
                             }
                         }
                         // `now` is defined below; use a distinct name.
@@ -2254,6 +2368,9 @@ impl PhoneMicReceiver {
                                     let sink_live = mic_out.is_some() || linux_output_active;
                                     #[cfg(not(target_os = "linux"))]
                                     let sink_live = mic_out.is_some();
+                                    if sink_live {
+                                        reset_resampler_on_sink_reopen(&mut resampler);
+                                    }
                                     // PlayOnPcSpeakers maps transient open failures to Ok(None);
                                     // stay armed with 500 ms backoff until a real sink opens.
                                     sink_reopen.record_attempt(reopen_now, sink_live);
@@ -2424,53 +2541,13 @@ impl PhoneMicReceiver {
             })
             .map_err(|e| format!("Failed to spawn PhoneMicReceiver thread: {}", e))?;
 
-        #[cfg(target_os = "linux")]
-        let cleanup_linux_on_err = |prev_src: Option<String>,
-                                    src_mod: Option<String>,
-                                    sink_mod: Option<String>| {
-            if let Some(prev) = prev_src {
-                let cur = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-source")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &prev])
-                        .output();
-                }
-            }
-            if let Some(id) = src_mod {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["unload-module", &id])
-                    .output();
-            }
-            if let Some(id) = sink_mod {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["unload-module", &id])
-                    .output();
-            }
-        };
-
-        let handle = match await_sink_ready_or_abort(
+        let handle = await_sink_ready_or_abort(
             &sink_ready_rx,
             &running,
             handle,
             Duration::from_secs(4),
             &output_device_name,
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                #[cfg(target_os = "linux")]
-                cleanup_linux_on_err(
-                    prev_default_source,
-                    pactl_mic_source_module_id,
-                    pactl_mic_module_id,
-                );
-                return Err(err);
-            }
-        };
+        )?;
 
         #[cfg(not(target_os = "android"))]
         let adb_usb_watcher = if port == PHONE_MIC_PORT {
@@ -2480,6 +2557,10 @@ impl PhoneMicReceiver {
         };
         #[cfg(target_os = "android")]
         let adb_usb_watcher = None;
+
+        #[cfg(target_os = "linux")]
+        let (pactl_mic_module_id, pactl_mic_source_module_id, prev_default_source) =
+            linux_setup_guard.disarm();
 
         Ok(Self {
             running,
@@ -4137,5 +4218,149 @@ mod tests {
             }
         }
         assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_p5_host_01_sink_failure_immediately_clears_pull_sink_active_during_backoff() {
+        let mut sink_reopen = SinkReopenState::default();
+        let t0 = Instant::now();
+        // Simulate a prior reopen attempt so the 500 ms backoff window is active.
+        sink_reopen.record_attempt(t0, true);
+        let mut pull_sink_active = true;
+
+        let during_backoff = t0 + Duration::from_millis(100);
+        on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
+
+        assert!(
+            !sink_reopen.due(during_backoff),
+            "reopen must still be inside the 500 ms backoff window"
+        );
+        assert!(
+            !pull_sink_active,
+            "pull_sink_active must clear immediately on failure even while backoff suppresses reopen"
+        );
+        assert!(
+            sink_reopen.due(t0 + Duration::from_millis(500)),
+            "reopen must become due once the 500 ms backoff elapses"
+        );
+    }
+
+    #[test]
+    fn test_p5_host_02_resampler_reset_on_sink_reopen_clears_ratio_and_filter_history() {
+        let mut resampler = ClockDriftResampler::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+
+        // Push non-zero signal and drive the clock controller past 2 full 200-tick windows.
+        let loud = [0.75f32; SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..400 {
+            let _ = resampler.process(&loud, &mut out);
+            resampler.update_clock_loop(24.0, 4.0);
+        }
+        assert!(
+            (resampler.ratio - 1.0).abs() > 1e-5,
+            "expected clock controller ratio to drift away from 1.0 before reopen, got {}",
+            resampler.ratio
+        );
+
+        reset_resampler_on_sink_reopen(&mut resampler);
+        assert!(
+            (resampler.ratio - 1.0).abs() < 1e-12,
+            "reopen reset must restore resampler ratio to 1.0, got {}",
+            resampler.ratio
+        );
+
+        // Feeding silence immediately after reopen must emit zero pre-reopen filter energy.
+        let silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let written = resampler.process(&silence, &mut out);
+        assert!(written > 0);
+        let max_energy = out[..written]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert_eq!(
+            max_energy, 0.0,
+            "filter history must emit zero pre-reopen energy after reset, got {max_energy}"
+        );
+    }
+
+    #[test]
+    fn test_p5_host_04_reset_denoiser_clears_pre_reset_audio_tail() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Feed > 1 full RNNoise frame (480 stereo frames = 4 subframes of 120 frames)
+        // of loud speech-like sine audio so internal RNNoise I/O ring buffers and
+        // recurrent state hold non-zero energy.
+        for sf in 0..8 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for f in 0..SUBFRAME_FRAMES {
+                let t = (sf * SUBFRAME_FRAMES + f) as f32 / SAMPLE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.8;
+                frame[f * 2] = s;
+                frame[f * 2 + 1] = s;
+            }
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+        }
+
+        // Reset denoiser (as done on SilenceHeartbeat / stream-rebase).
+        proc.reset_denoiser();
+
+        // Next silent subframes processed with RNNoise enabled must emit zero
+        // leaked pre-reset audio tail.
+        for sf in 0..5 {
+            let mut silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut silence, true, false, false);
+            let peak = silence.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            assert!(
+                peak < 1e-5,
+                "leaked pre-reset RNNoise tail at subframe {sf}: peak={peak}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_p5_host_05_linux_virtual_mic_setup_guard_cleans_up_on_drop_and_skips_when_disarmed() {
+        use std::cell::RefCell;
+
+        let cleaned = RefCell::new(Vec::new());
+        {
+            let _guard = LinuxVirtualMicSetupGuard::new(
+                Some("alsa_input.usb-mic".into()),
+                Some("42".into()),
+                Some("41".into()),
+                |prev, src_mod, sink_mod| {
+                    cleaned.borrow_mut().push((prev, src_mod, sink_mod));
+                },
+            );
+            // Drop without disarming (simulates early `?` on spawn or sink-ready error).
+        }
+        assert_eq!(
+            cleaned.borrow().as_slice(),
+            &[(
+                Some("alsa_input.usb-mic".to_string()),
+                Some("42".to_string()),
+                Some("41".to_string()),
+            )],
+            "dropping armed guard must invoke cleanup with exact module IDs and previous source"
+        );
+
+        let disarmed_cleaned = RefCell::new(false);
+        let (sink_id, src_id, prev_src) = {
+            let guard = LinuxVirtualMicSetupGuard::new(
+                Some("alsa_input.usb-mic".into()),
+                Some("42".into()),
+                Some("41".into()),
+                |_, _, _| {
+                    *disarmed_cleaned.borrow_mut() = true;
+                },
+            );
+            guard.disarm()
+        };
+        assert!(
+            !*disarmed_cleaned.borrow(),
+            "disarmed guard must not run cleanup on drop"
+        );
+        assert_eq!(sink_id.as_deref(), Some("41"));
+        assert_eq!(src_id.as_deref(), Some("42"));
+        assert_eq!(prev_src.as_deref(), Some("alsa_input.usb-mic"));
     }
 }
