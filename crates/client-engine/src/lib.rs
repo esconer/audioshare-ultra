@@ -1075,11 +1075,11 @@ pub(super) mod rx_state {
 
             if self.jitter_count > 0 {
                 let n = self.jitter_count;
-                let mut sorted = [0u16; 64];
-                sorted[..n].copy_from_slice(&self.jitter_samples[..n]);
-                sorted[..n].sort_unstable();
-                let idx = ((n * 95).saturating_sub(1)) / 100;
-                self.last_jitter_p95_us = sorted[idx.min(n - 1)];
+                let mut scratch = [0u16; 64];
+                scratch[..n].copy_from_slice(&self.jitter_samples[..n]);
+                let idx = (((n * 95).saturating_sub(1)) / 100).min(n - 1);
+                let (_, &mut p95, _) = scratch[..n].select_nth_unstable(idx);
+                self.last_jitter_p95_us = p95;
             } else {
                 self.last_jitter_p95_us = 0;
             }
@@ -1250,15 +1250,17 @@ pub(super) fn next_tpdf_lsb(rng: &mut u32) -> f32 {
     x ^= x >> 17;
     x ^= x << 5;
     *rng = x.max(1);
-    let r1 = ((x & 0xFFFF) as f32) * (1.0 / 65535.0) - 0.5;
-    let r2 = (((x >> 16) & 0xFFFF) as f32) * (1.0 / 65535.0) - 0.5;
-    r1 + r2
+    // Sum the two independent 16-bit uniforms in integer domain (0..=131_070,
+    // exact in f32's 24-bit significand) to save an int->float conversion and
+    // three FP ops per sample while preserving the exact [-1.0, +1.0] TPDF.
+    (((x & 0xFFFF) + (x >> 16)) as f32) * (1.0 / 65535.0) - 1.0
 }
 
 #[inline]
 pub(super) fn quantize_f32_to_i16_tpdf(s: f32, rng: &mut u32) -> i16 {
     let scaled = s.clamp(-1.0, 1.0) * 32767.0 + next_tpdf_lsb(rng);
-    scaled.round().clamp(-32768.0, 32767.0) as i16
+    // Rust's float-to-int cast saturates to [i16::MIN, i16::MAX] and maps NaN -> 0.
+    scaled.round() as i16
 }
 
 /// Convert interleaved `f32` samples to `i16` with TPDF dither in a single
@@ -1301,6 +1303,24 @@ pub(super) fn downmix_stereo_to_mono_f32(src: &[f32], dst: &mut [f32]) {
     }
 }
 
+/// Convert mono or interleaved stereo `i16` input frames into mono `f32`
+/// without per-sample channel branching or bounds checks.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(super) fn convert_i16_to_mono_f32(src: &[i16], channels: usize, dst: &mut [f32]) {
+    const INV_I16: f32 = 1.0 / 32768.0;
+    const HALF_INV_I16: f32 = 0.5 / 32768.0;
+    if channels == 2 {
+        for (out, frame) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+            *out = (f32::from(frame[0]) + f32::from(frame[1])) * HALF_INV_I16;
+        }
+    } else {
+        for (out, &s) in dst.iter_mut().zip(src.iter()) {
+            *out = f32::from(s) * INV_I16;
+        }
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[inline]
 pub(super) fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
@@ -1308,7 +1328,8 @@ pub(super) fn quantize_f32_to_u16_tpdf(s: f32, rng: &mut u32) -> u16 {
         return 32768;
     }
     let scaled = s.clamp(-1.0, 1.0) * 32767.0 + 32768.0 + next_tpdf_lsb(rng);
-    scaled.round().clamp(0.0, 65535.0) as u16
+    // Rust's float-to-int cast saturates to [0, u16::MAX].
+    scaled.round() as u16
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1334,14 +1355,27 @@ pub(super) fn apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target:
         *smoothed = 1.0;
         return;
     }
-    for frame in samples.as_chunks_mut::<2>().0 {
-        *smoothed += 0.01 * (target - *smoothed);
-        if (*smoothed - target).abs() <= 1e-5 {
-            *smoothed = target;
+    let mut gain = *smoothed;
+    // Steady-state non-unity volume (the common case whenever PC volume != 100%):
+    // once within the 1e-5 snap threshold, the first frame would snap to `target`
+    // anyway, so multiply in a branchless auto-vectorizable loop.
+    if (gain - target).abs() <= 1e-5 {
+        *smoothed = target;
+        let even_len = samples.len() & !1;
+        for s in &mut samples[..even_len] {
+            *s *= target;
         }
-        frame[0] *= *smoothed;
-        frame[1] *= *smoothed;
+        return;
     }
+    for frame in samples.as_chunks_mut::<2>().0 {
+        gain += 0.01 * (target - gain);
+        if (gain - target).abs() <= 1e-5 {
+            gain = target;
+        }
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+    *smoothed = gain;
 }
 
 /// Unaligned local pipeline delay in milliseconds (above the 4-subframe / 10 ms
@@ -2181,9 +2215,9 @@ pub fn resync_behind_subframes(adaptive_wifi_subframes: f32, consecutive_empty_t
 /// historical framing choice.
 pub fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_SAMPLES]) -> bool {
     if payload.len() == SUBFRAME_STEREO_SAMPLES * 2 {
-        for i in 0..SUBFRAME_STEREO_SAMPLES {
-            let s = i16::from_le_bytes([payload[i * 2], payload[i * 2 + 1]]);
-            out[i] = (s as f32) * (1.0 / 32768.0);
+        const INV_I16_SCALE: f32 = 1.0 / 32768.0;
+        for (dst, &bytes) in out.iter_mut().zip(payload.as_chunks::<2>().0) {
+            *dst = (i16::from_le_bytes(bytes) as f32) * INV_I16_SCALE;
         }
         return true;
     }
@@ -2206,12 +2240,8 @@ pub fn opus_post_plc_rail_blowup(subframe: &[f32]) -> bool {
     let mut clipped_l = 0usize;
     let mut clipped_r = 0usize;
     for pair in subframe.as_chunks::<2>().0 {
-        if pair[0].abs() >= 0.999 {
-            clipped_l += 1;
-        }
-        if pair[1].abs() >= 0.999 {
-            clipped_r += 1;
-        }
+        clipped_l += usize::from(pair[0].abs() >= 0.999);
+        clipped_r += usize::from(pair[1].abs() >= 0.999);
     }
     clipped_l >= 4 || clipped_r >= 4
 }
@@ -3168,10 +3198,39 @@ impl PacketTraceRing {
     pub fn push(&mut self, entry: PacketTraceEntry) {
         let cap = self.entries.len();
         self.entries[self.write_idx] = entry;
-        self.write_idx = (self.write_idx + 1) % cap;
+        let next = self.write_idx + 1;
+        self.write_idx = if next == cap { 0 } else { next };
         if self.len < cap {
             self.len += 1;
         }
+    }
+
+    /// Push a batch of entries using at most two contiguous `copy_from_slice`
+    /// copies to minimize lock hold time during batched trace flushes.
+    #[inline]
+    pub fn push_slice(&mut self, entries: &[PacketTraceEntry]) {
+        let n = entries.len();
+        if n == 0 {
+            return;
+        }
+        let cap = self.entries.len();
+        if n >= cap {
+            self.entries.copy_from_slice(&entries[n - cap..]);
+            self.write_idx = 0;
+            self.len = cap;
+            return;
+        }
+        let first = (cap - self.write_idx).min(n);
+        self.entries[self.write_idx..self.write_idx + first].copy_from_slice(&entries[..first]);
+        if first < n {
+            let second = n - first;
+            self.entries[..second].copy_from_slice(&entries[first..]);
+            self.write_idx = second;
+        } else {
+            let next = self.write_idx + first;
+            self.write_idx = if next == cap { 0 } else { next };
+        }
+        self.len = (self.len + n).min(cap);
     }
 
     #[inline]
@@ -3261,9 +3320,7 @@ impl PacketTraceBatch {
             return;
         }
         if let Ok(mut guard) = ring.try_lock() {
-            for entry in &self.entries[..self.len] {
-                guard.push(*entry);
-            }
+            guard.push_slice(&self.entries[..self.len]);
         }
         self.len = 0;
     }
@@ -4812,20 +4869,31 @@ impl ClientEngine {
         let mut all_ok = true;
         while frame_offset < frames {
             let chunk_frames = (frames - frame_offset).min(max_chunk_frames);
-            if !fifo.pop_exact_or_dither(&mut stereo_scratch[..chunk_frames * 2], dither_rng) {
+            let chunk_samples = chunk_frames * 2;
+            let chunk = &mut stereo_scratch[..chunk_samples];
+            if !fifo.pop_exact_or_dither(chunk, dither_rng) {
                 all_ok = false;
             }
-            for f in 0..chunk_frames {
-                let l = stereo_scratch[f * 2];
-                let r = stereo_scratch[f * 2 + 1];
-                let base = (frame_offset + f) * ch;
-                if ch == 1 {
-                    write_sample(base, (l + r) * 0.5);
-                } else {
-                    write_sample(base, l);
-                    write_sample(base + 1, r);
-                    for extra in 2..ch {
-                        write_sample(base + extra, 0.0);
+            match ch {
+                1 => {
+                    for (idx, pair) in (frame_offset..).zip(chunk.as_chunks::<2>().0.iter()) {
+                        write_sample(idx, (pair[0] + pair[1]) * 0.5);
+                    }
+                }
+                2 => {
+                    for (idx, &s) in (frame_offset * 2..).zip(chunk.iter()) {
+                        write_sample(idx, s);
+                    }
+                }
+                _ => {
+                    let mut base = frame_offset * ch;
+                    for pair in chunk.as_chunks::<2>().0 {
+                        write_sample(base, pair[0]);
+                        write_sample(base + 1, pair[1]);
+                        for extra in 2..ch {
+                            write_sample(base + extra, 0.0);
+                        }
+                        base += ch;
                     }
                 }
             }
@@ -4837,10 +4905,14 @@ impl ClientEngine {
     #[cfg(not(target_os = "android"))]
     pub fn fill_i16_output(fifo: &BurstDecouplerRing, out: &mut [i16], dither_rng: &mut u32) {
         let mut scratch = [0.0f32; 2048];
-        let frames = out.len() / 2;
-        let _ = Self::pull_stereo_to_channels(fifo, 2, frames, &mut scratch, dither_rng, |idx, s| {
-            out[idx] = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        });
+        let samples = (out.len() / 2) * 2;
+        for out_chunk in out[..samples].chunks_mut(scratch.len()) {
+            let src = &mut scratch[..out_chunk.len()];
+            let _ = fifo.pop_exact_or_dither(src, dither_rng);
+            for (dst, &s) in out_chunk.iter_mut().zip(src.iter()) {
+                *dst = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            }
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -4912,10 +4984,27 @@ impl ClientEngine {
                     move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
                         let frames = out.len() / ch;
                         frames_seen.store(frames, Ordering::Relaxed);
-                        if !ClientEngine::pull_stereo_to_channels(
-                            &fifo, ch, frames, &mut scratch, &mut dither_rng,
-                            |idx, s| out[idx] = convert(s, &mut quant_dither_rng),
-                        ) {
+                        let mut local_quant_rng = quant_dither_rng;
+                        let ok = if ch == 2 {
+                            let mut all_ok = true;
+                            for out_chunk in out[..frames * 2].chunks_mut(scratch.len()) {
+                                let src = &mut scratch[..out_chunk.len()];
+                                if !fifo.pop_exact_or_dither(src, &mut dither_rng) {
+                                    all_ok = false;
+                                }
+                                for (dst, &s) in out_chunk.iter_mut().zip(src.iter()) {
+                                    *dst = convert(s, &mut local_quant_rng);
+                                }
+                            }
+                            all_ok
+                        } else {
+                            ClientEngine::pull_stereo_to_channels(
+                                &fifo, ch, frames, &mut scratch, &mut dither_rng,
+                                |idx, s| out[idx] = convert(s, &mut local_quant_rng),
+                            )
+                        };
+                        quant_dither_rng = local_quant_rng;
+                        if !ok {
                             underruns.fetch_add(1, Ordering::Relaxed);
                         }
                     },
@@ -13241,6 +13330,266 @@ mod tests {
         assert_eq!(quantize_f32_to_f64_clamped(2.0, &mut rng), 1.0);
         assert_eq!(quantize_f32_to_f64_clamped(-2.0, &mut rng), -1.0);
     }
+
+    #[test]
+    fn test_p3_owd_tracker_select_nth_matches_full_sort_across_sizes() {
+        for sample_count in [1usize, 2, 3, 19, 20, 63, 64, 90] {
+            let mut tracker = OwdTracker::new();
+            let mut rx = 1_000_000u32;
+            let mut tx = 500_000u32;
+            assert_eq!(tracker.observe(rx, tx, true), None);
+
+            let mut ring = [0u16; 64];
+            let mut write = 0usize;
+            let mut count = 0usize;
+            for i in 0..sample_count {
+                // Pseudo-random jitter pattern with duplicates and spikes.
+                let jitter = ((i * 7919 + 104_729) % 12_000) as u32;
+                rx = rx.wrapping_add(2_500 + jitter);
+                tx = tx.wrapping_add(2_500);
+                let delta = tracker.observe(rx, tx, true).expect("delta");
+                assert_eq!(delta, jitter);
+                ring[write] = delta.min(u16::MAX as u32) as u16;
+                write = (write + 1) & 63;
+                count = (count + 1).min(64);
+            }
+            tracker.close_window();
+
+            let mut expected = ring[..count].to_vec();
+            expected.sort_unstable();
+            let idx = (((count * 95).saturating_sub(1)) / 100).min(count - 1);
+            assert_eq!(
+                tracker.last_jitter_p95_us(),
+                expected[idx],
+                "p95 mismatch for sample_count={sample_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_p3_tpdf_dither_and_quantize_bounds_and_edge_cases() {
+        let mut rng_opt = 0x9E37_79B9u32;
+        let mut rng_ref = 0x9E37_79B9u32;
+        let mut sum = 0.0f64;
+        for _ in 0..10_000 {
+            let d = next_tpdf_lsb(&mut rng_opt);
+            assert!(
+                (-1.0..=1.0).contains(&d),
+                "TPDF dither must stay in [-1.0, +1.0], got {d}"
+            );
+            sum += f64::from(d);
+
+            // Reference two-step uniform sum
+            let mut x = rng_ref;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            rng_ref = x.max(1);
+            assert_eq!(rng_opt, rng_ref);
+            let r1 = ((x & 0xFFFF) as f32) * (1.0 / 65535.0) - 0.5;
+            let r2 = (((x >> 16) & 0xFFFF) as f32) * (1.0 / 65535.0) - 0.5;
+            assert!((d - (r1 + r2)).abs() <= 1e-6);
+        }
+        assert!((sum / 10_000.0).abs() < 0.02, "TPDF mean should be ~0");
+
+        let mut rng = 0x243F_6A88u32;
+        assert_eq!(quantize_f32_to_i16_tpdf(f32::NAN, &mut rng), 0);
+        assert!(quantize_f32_to_i16_tpdf(f32::INFINITY, &mut rng) >= 32766);
+        assert!(quantize_f32_to_i16_tpdf(f32::NEG_INFINITY, &mut rng) <= -32766);
+        assert!(quantize_f32_to_i16_tpdf(2.5, &mut rng) >= 32766);
+        assert!(quantize_f32_to_i16_tpdf(-2.5, &mut rng) <= -32766);
+        assert!(quantize_f32_to_i16_tpdf(0.0, &mut rng).abs() <= 1);
+
+        #[cfg(not(target_os = "android"))]
+        {
+            assert_eq!(quantize_f32_to_u16_tpdf(f32::NAN, &mut rng), 32768);
+            assert_eq!(quantize_f32_to_u16_tpdf(f32::INFINITY, &mut rng), 32768);
+            assert_eq!(quantize_f32_to_u16_tpdf(f32::NEG_INFINITY, &mut rng), 32768);
+            assert!(quantize_f32_to_u16_tpdf(2.5, &mut rng) >= 65534);
+            assert!(quantize_f32_to_u16_tpdf(-2.5, &mut rng) <= 2);
+        }
+    }
+
+    #[test]
+    fn test_p3_apply_host_volume_settled_and_ramping_bit_exact() {
+        fn ref_apply_host_volume(samples: &mut [f32], smoothed: &mut f32, target: f32) {
+            if (target - 1.0).abs() <= 0.005 && (*smoothed - 1.0).abs() <= 0.001 {
+                *smoothed = 1.0;
+                return;
+            }
+            for frame in samples.as_chunks_mut::<2>().0 {
+                *smoothed += 0.01 * (target - *smoothed);
+                if (*smoothed - target).abs() <= 1e-5 {
+                    *smoothed = target;
+                }
+                frame[0] *= *smoothed;
+                frame[1] *= *smoothed;
+            }
+        }
+
+        let cases = [
+            (0.5f32, 0.5f32, 240usize),
+            (0.5 + 9e-6, 0.5, 240),
+            (0.0, 0.0, 240),
+            (1.0, 1.0, 240),
+            (1.0, 0.25, 240),
+            (0.25, 0.75, 241), // odd trailing sample untouched
+            (0.75, 0.75, 241), // settled odd trailing sample untouched
+        ];
+        for (init_s, target, len) in cases {
+            let mut a: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.013).sin()).collect();
+            let mut b = a.clone();
+            let mut sa = init_s;
+            let mut sb = init_s;
+            apply_host_volume(&mut a, &mut sa, target);
+            ref_apply_host_volume(&mut b, &mut sb, target);
+            assert_eq!(sa.to_bits(), sb.to_bits(), "smoothed mismatch for ({init_s}, {target}, {len})");
+            for (i, (&xa, &xb)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(
+                    xa.to_bits(),
+                    xb.to_bits(),
+                    "sample[{i}] mismatch for ({init_s}, {target}, {len})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_p3_decode_raw_pcm16_rail_blowup_and_i16_mic_downmix() {
+        // 1. decode_raw_pcm16_payload bit-exact across extremes
+        let mut raw = [0u8; SUBFRAME_STEREO_SAMPLES * 2];
+        let mut expected = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..SUBFRAME_STEREO_SAMPLES {
+            let s: i16 = match i % 5 {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                2 => 0,
+                3 => -16384,
+                _ => 12345,
+            };
+            raw[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+            expected[i] = (s as f32) * (1.0 / 32768.0);
+        }
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_raw_pcm16_payload(&raw, &mut out));
+        for i in 0..SUBFRAME_STEREO_SAMPLES {
+            assert_eq!(out[i].to_bits(), expected[i].to_bits());
+        }
+
+        // 2. opus_post_plc_rail_blowup threshold checks (3+3 false, 4 on L or R true)
+        let mut sf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 0..3 {
+            sf[i * 2] = 0.999;
+            sf[i * 2 + 1] = -0.999;
+        }
+        assert!(!opus_post_plc_rail_blowup(&sf));
+        sf[6] = 1.0;
+        assert!(opus_post_plc_rail_blowup(&sf));
+        sf[6] = 0.0;
+        sf[7] = -1.0;
+        assert!(opus_post_plc_rail_blowup(&sf));
+
+        // 3. convert_i16_to_mono_f32 (mono & stereo)
+        let stereo_i16 = [32767i16, -32767, 16384, 16384, -32768, -32768];
+        let mut mono_out = [0.0f32; 3];
+        convert_i16_to_mono_f32(&stereo_i16, 2, &mut mono_out);
+        assert_eq!(mono_out[0], 0.0);
+        assert!((mono_out[1] - 0.5).abs() < 1e-6);
+        assert!((mono_out[2] + 1.0).abs() < 1e-6);
+
+        let mono_i16 = [0i16, 16384, -32768];
+        convert_i16_to_mono_f32(&mono_i16, 1, &mut mono_out);
+        assert_eq!(mono_out[0], 0.0);
+        assert!((mono_out[1] - 0.5).abs() < 1e-6);
+        assert!((mono_out[2] + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_p3_packet_trace_ring_push_slice_equivalence() {
+        let make_entry = |seq: u16| PacketTraceEntry {
+            seq,
+            send_ms: f64::from(seq) * 2.5,
+            arrival_ms: f64::from(seq) * 2.5 + 1.0,
+            lost: seq.is_multiple_of(7),
+            subframes: 2,
+            codec_mode: CodecMode::OpusRld,
+        };
+
+        for cap in [1usize, 4, 8, 32] {
+            let mut ring_single = PacketTraceRing::with_capacity(cap);
+            let mut ring_slice = PacketTraceRing::with_capacity(cap);
+            let batches: &[&[u16]] = &[
+                &[],
+                &[1, 2],
+                &[3, 4, 5],
+                &[6, 7, 8, 9, 10, 11],
+                &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
+                &[36],
+            ];
+            for batch in batches {
+                let entries: Vec<PacketTraceEntry> = batch.iter().map(|&s| make_entry(s)).collect();
+                for &e in &entries {
+                    ring_single.push(e);
+                }
+                ring_slice.push_slice(&entries);
+                let a: Vec<PacketTraceEntry> = ring_single.iter().copied().collect();
+                let b: Vec<PacketTraceEntry> = ring_slice.iter().copied().collect();
+                assert_eq!(a, b, "push_slice diverged for cap={cap}, batch_len={}", batch.len());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn test_p3_pull_stereo_to_channels_and_fill_i16_multichunk() {
+        let frames = 1500usize; // > 1024 frames (2048 stereo scratch) to exercise multi-chunk loop
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| (((i % 251) as f32) / 250.0) * 2.0 - 1.0)
+            .collect();
+
+        for ch in [0usize, 1, 2, 4, 6] {
+            let ring = BurstDecouplerRing::new();
+            assert_eq!(ring.push_samples(&input), input.len());
+            let eff_ch = ch.max(1);
+            let mut out = vec![99.0f32; frames * eff_ch];
+            let mut scratch = [0.0f32; 2048];
+            let mut rng = 1u32;
+            let ok = ClientEngine::pull_stereo_to_channels(
+                &ring,
+                ch,
+                frames,
+                &mut scratch,
+                &mut rng,
+                |idx, s| out[idx] = s,
+            );
+            assert!(ok, "multichunk pull should not underrun for ch={ch}");
+            for f in 0..frames {
+                let l = input[f * 2];
+                let r = input[f * 2 + 1];
+                if eff_ch == 1 {
+                    assert_eq!(out[f].to_bits(), ((l + r) * 0.5).to_bits());
+                } else {
+                    assert_eq!(out[f * eff_ch].to_bits(), l.to_bits());
+                    assert_eq!(out[f * eff_ch + 1].to_bits(), r.to_bits());
+                    for extra in 2..eff_ch {
+                        assert_eq!(out[f * eff_ch + extra], 0.0);
+                    }
+                }
+            }
+        }
+
+        // fill_i16_output across >2048 samples and odd trailing slot untouched
+        let ring = BurstDecouplerRing::new();
+        assert_eq!(ring.push_samples(&input), input.len());
+        let mut i16_out = vec![777i16; frames * 2 + 1];
+        let mut rng = 1u32;
+        ClientEngine::fill_i16_output(&ring, &mut i16_out, &mut rng);
+        for (i, &s) in input.iter().enumerate() {
+            let expected = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            assert_eq!(i16_out[i], expected, "fill_i16_output mismatch at {i}");
+        }
+        assert_eq!(i16_out[frames * 2], 777, "odd trailing slot must stay untouched");
+    }
 }
 
 /// Direct Zero-Dependency Android NDK `libaaudio.so` Hardware MMAP Binding
@@ -14051,28 +14400,20 @@ pub mod android_aaudio {
                             audio_data as *const f32,
                             total_frames * channels,
                         );
-                        for (i, dst) in mono_buf.iter_mut().enumerate().take(chunk) {
-                            let base = (offset + i) * channels;
-                            *dst = if channels == 2 {
-                                0.5 * (src[base] + src[base + 1])
-                            } else {
-                                src[base]
-                            };
-                        }
+                        downmix_stereo_to_mono_f32(
+                            &src[offset * channels..(offset + chunk) * channels],
+                            &mut mono_buf[..chunk],
+                        );
                     } else {
                         let src = core::slice::from_raw_parts(
                             audio_data as *const i16,
                             total_frames * channels,
                         );
-                        const INV_I16: f32 = 1.0 / 32768.0;
-                        for (i, dst) in mono_buf.iter_mut().enumerate().take(chunk) {
-                            let base = (offset + i) * channels;
-                            *dst = if channels == 2 {
-                                0.5 * (f32::from(src[base]) + f32::from(src[base + 1])) * INV_I16
-                            } else {
-                                f32::from(src[base]) * INV_I16
-                            };
-                        }
+                        convert_i16_to_mono_f32(
+                            &src[offset * channels..(offset + chunk) * channels],
+                            channels,
+                            &mut mono_buf[..chunk],
+                        );
                     }
                     audioshare_protocol::dsp::push_mono_mic_chunk(
                         &ctx.fifo,
