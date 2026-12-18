@@ -2326,9 +2326,7 @@ pub fn decode_raw_pcm16_payload(payload: &[u8], out: &mut [f32; SUBFRAME_STEREO_
 
     let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
     if decode_lossless_subframe(payload, &mut pcm_i16).is_ok() {
-        for (dst, &s) in out.iter_mut().zip(pcm_i16.iter()) {
-            *dst = (s as f32) * (1.0 / 32768.0);
-        }
+        audioshare_protocol::lpc_lossless::i16_subframe_to_f32(&pcm_i16, out);
         return true;
     }
     false
@@ -6717,9 +6715,10 @@ impl ClientEngine {
                                     true
                                 } else {
                                     if decode_lossless_subframe(payload, &mut pcm_i16).is_ok() {
-                                        for (dst, &s) in pcm_f32.iter_mut().zip(pcm_i16.iter()) {
-                                            *dst = (s as f32) * (1.0 / 32768.0);
-                                        }
+                                        audioshare_protocol::lpc_lossless::i16_subframe_to_f32(
+                                            &pcm_i16,
+                                            &mut pcm_f32,
+                                        );
                                         true
                                     } else {
                                         false
