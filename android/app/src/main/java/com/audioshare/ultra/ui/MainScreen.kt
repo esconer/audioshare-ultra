@@ -1294,10 +1294,36 @@ private fun MainScreenContent(
                         onOpenProSettings = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } },
                         usbHandoffCandidate = usbHandoffCandidate,
                         onTriggerUsbFastHandoff = {
-                            val label = usbHandoffCandidate?.displayLabel ?: "USB-C"
-                            if (vm.triggerUsbFastHandoff(context)) {
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("Switching to $label...")
+                            val candidate = usbHandoffCandidate
+                            val targetAddr = candidate?.toHostAddress(
+                                UsbHandoffMonitor.extractPort(state.hostAddress)
+                            )
+                            if (targetAddr != null &&
+                                !MainActivity.isLoopbackAddress(targetAddr) &&
+                                !AudioEngineService.isLoopbackHost(targetAddr) &&
+                                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                                !MainActivity.hasLocalNetworkPermission(context)
+                            ) {
+                                val cleanPin = state.pinCode.trim().ifEmpty {
+                                    HostPinStore.getPin(prefs, targetAddr).trim()
+                                }
+                                hasLocalNetworkPerm = false
+                                vm.update {
+                                    it.copy(
+                                        pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(
+                                            targetAddr,
+                                            true,
+                                            cleanPin
+                                        )
+                                    )
+                                }
+                                localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                            } else {
+                                val label = candidate?.displayLabel ?: "USB-C"
+                                if (vm.triggerUsbFastHandoff(context)) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Switching to $label...")
+                                    }
                                 }
                             }
                         }

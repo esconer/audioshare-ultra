@@ -1125,7 +1125,7 @@ fn compute_max_peer_delay_ms(
     if listener_ips >= 2 {
         peers
             .values()
-            .map(|p| effective_peer_delay_ms(p.delay_ms, p.delay_trim_ms))
+            .map(|p| effective_peer_delay_ms(p.delay_ms, p.delay_trim_ms.saturating_neg()))
             .max()
             .unwrap_or(0)
     } else {
@@ -1214,9 +1214,29 @@ fn gain_db_to_host_volume(gain_db: f32) -> u8 {
 }
 
 #[inline]
+fn party_peer_stream_id(base_group_delay_ms: u16, peer_delay_trim_ms: i16) -> u8 {
+    let trim = peer_delay_trim_ms.clamp(PARTY_PEER_DELAY_TRIM_MIN_MS, PARTY_PEER_DELAY_TRIM_MAX_MS);
+    if base_group_delay_ms > 0 || trim > 0 {
+        (((base_group_delay_ms as i32 + trim as i32).clamp(0, 510)) / 2) as u8
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn party_peers_all_unity(peers: &HashMap<SocketAddr, PartyPeerState>) -> bool {
+    peers
+        .values()
+        .all(|p| p.gain_db.abs() < PARTY_PEER_GAIN_UNITY_EPSILON && p.delay_trim_ms == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 fn pack_party_peer_datagram(
     base_hdr: WireHeader,
     peer_gain_db: f32,
+    peer_delay_trim_ms: i16,
+    base_group_delay_ms: u16,
     primary: &[u8],
     f1: &[u8],
     f2: &[u8],
@@ -1225,11 +1245,14 @@ fn pack_party_peer_datagram(
 ) -> Result<usize, audioshare_protocol::wire::WireError> {
     let mut peer_hdr = base_hdr;
     let peer_vol = gain_db_to_host_volume(peer_gain_db);
+    let peer_stream_id = party_peer_stream_id(base_group_delay_ms, peer_delay_trim_ms);
     peer_hdr.host_volume = peer_vol;
+    peer_hdr.stream_id = peer_stream_id;
     // Prevent ChaCha20-Poly1305 (key, nonce) reuse across differing host_volume
     // AADs when encrypted Party packets are re-packed per peer. A bijection of
     // (peer_vol + 1) <= 100 us guarantees distinct nonces for every distinct
     // attenuated host_volume vs the unity packet with <0.1 ms timing impact.
+    // (`stream_id` is already part of the AEAD nonce in `crypto.rs`.)
     if session_key.is_some() && peer_vol != base_hdr.host_volume {
         let nonce_offset = u32::from(peer_vol).wrapping_add(1);
         peer_hdr.tx_timestamp_us = peer_hdr.tx_timestamp_us.wrapping_add(nonce_offset);
@@ -1297,6 +1320,7 @@ fn send_single_datagram(
 fn send_datagram_to_peers(
     shared_packet: &[u8],
     base_hdr: WireHeader,
+    base_group_delay_ms: u16,
     primary: &[u8],
     f1: &[u8],
     f2: &[u8],
@@ -1308,12 +1332,9 @@ fn send_datagram_to_peers(
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
 ) {
-    // Fast path: when all peers are at unity gain, broadcast the single shared
-    // datagram with zero extra packing or HMAC work.
-    if peers
-        .values()
-        .all(|p| p.gain_db.abs() < PARTY_PEER_GAIN_UNITY_EPSILON)
-    {
+    // Fast path: when all peers are at unity gain and zero delay trim,
+    // broadcast the single shared datagram with zero extra packing or HMAC work.
+    if party_peers_all_unity(peers) {
         for &target in peers.keys() {
             send_single_datagram(
                 shared_packet,
@@ -1327,11 +1348,12 @@ fn send_datagram_to_peers(
         return;
     }
 
-    // Per-peer gain path: reuse the already-encoded payload and only re-pack
-    // the wire header/HMAC for peers whose effective host_volume differs.
+    // Per-peer trim path: reuse the already-encoded payload and only re-pack
+    // the wire header/HMAC for peers whose effective host_volume or stream_id differs.
     for (&target, state) in peers {
         let peer_vol = gain_db_to_host_volume(state.gain_db);
-        if peer_vol == base_hdr.host_volume {
+        let peer_stream_id = party_peer_stream_id(base_group_delay_ms, state.delay_trim_ms);
+        if peer_vol == base_hdr.host_volume && peer_stream_id == base_hdr.stream_id {
             send_single_datagram(
                 shared_packet,
                 target,
@@ -1343,6 +1365,8 @@ fn send_datagram_to_peers(
         } else if let Ok(peer_len) = pack_party_peer_datagram(
             base_hdr,
             state.gain_db,
+            state.delay_trim_ms,
+            base_group_delay_ms,
             primary,
             f1,
             f2,
@@ -2068,6 +2092,7 @@ impl PhoneMicTransmitter {
                             send_datagram_to_peers(
                                 &dgram[..pkt_len],
                                 hdr,
+                                max_peer_delay_ms,
                                 primary,
                                 f1,
                                 f2,
@@ -2160,6 +2185,7 @@ impl PhoneMicTransmitter {
                                     send_datagram_to_peers(
                                         &dgram[..pkt_len],
                                         hdr,
+                                        max_peer_delay_ms,
                                         &[],
                                         &[],
                                         &[],
@@ -2622,9 +2648,10 @@ fn format_discovered_hosts_csv(
         if local_ips.contains(&h.addr.ip()) {
             continue;
         }
+        let safe_hostname = sanitize_pipe_field(&h.hostname);
         let mode = if h.is_usb { "USB" } else { "WiFi" };
         let enc = u8::from(h.encrypted);
-        let _ = writeln!(&mut out, "{}|{}|{}|{}", h.hostname, h.addr, mode, enc);
+        let _ = writeln!(&mut out, "{}|{}|{}|{}", safe_hostname, h.addr, mode, enc);
     }
     out
 }
@@ -4541,6 +4568,29 @@ mod tests {
         let snap2 = ttl_cache.snapshot_with_ttl(Duration::from_secs(60));
         assert!(Arc::ptr_eq(&snap1, &snap2), "second call within TTL must reuse cached Arc snapshot");
     }
+
+    #[test]
+    fn test_p8_sec02_discovered_hosts_csv_strips_newlines_and_delimiters() {
+        use audioshare_host_engine::discovery_and_os::DiscoveredHost;
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88));
+        let hosts = vec![DiscoveredHost {
+            hostname: "Evil|Host\nFakePC|10.0.0.9:65530|USB|0\r\x00\x1b".to_string(),
+            addr: SocketAddr::new(remote_ip, 65530),
+            is_usb: false,
+            encrypted: true,
+            last_seen: Instant::now(),
+        }];
+        let csv = format_discovered_hosts_csv(&hosts, &[]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 1, "malicious hostname must not inject extra CSV rows: {csv:?}");
+        let fields: Vec<&str> = lines[0].split('|').collect();
+        assert_eq!(fields.len(), 4, "malicious hostname must not inject extra pipe columns: {csv:?}");
+        assert_eq!(fields[0], "EvilHostFakePC10.0.0.9:65530USB0");
+        assert_eq!(fields[1], "192.168.1.88:65530");
+        assert_eq!(fields[2], "WiFi");
+        assert_eq!(fields[3], "1");
+        assert!(!fields[0].chars().any(|c| c.is_control() || c == '|'));
+    }
     #[test]
     fn test_party_peer_trim_clamping_and_nan_sanitization() {
         assert_eq!(sanitize_party_peer_gain_db(0.0), 0.0);
@@ -4634,8 +4684,9 @@ mod tests {
         trims.insert(p2.ip(), PartyPeerTrim { gain_db: 2.0, delay_trim_ms: -30 });
         apply_party_peer_trims(&mut peers, &trims);
 
-        // p1 effective = 145 ms, p2 effective = 90 ms -> group max = 145 ms.
-        assert_eq!(compute_max_peer_delay_ms(2, &peers), 145);
+        // Shared group ceiling T_group = max_j (reported_delay_ms - delay_trim_ms).max(0):
+        // p1: (100 - 45) = 55 ms, p2: (120 - (-30)) = 150 ms -> group ceiling = 150 ms.
+        assert_eq!(compute_max_peer_delay_ms(2, &peers), 150);
         // Single listener still reports 0 ms group sync delay.
         assert_eq!(compute_max_peer_delay_ms(1, &peers), 0);
     }
@@ -4732,6 +4783,8 @@ mod tests {
         let len_unity = pack_party_peer_datagram(
             base_hdr,
             0.0,
+            0,
+            20,
             payload,
             &[],
             &[],
@@ -4742,6 +4795,8 @@ mod tests {
         let len_minus_6 = pack_party_peer_datagram(
             base_hdr,
             -6.0,
+            0,
+            20,
             payload,
             &[],
             &[],
@@ -4752,6 +4807,8 @@ mod tests {
         let len_minus_12 = pack_party_peer_datagram(
             base_hdr,
             -12.0,
+            0,
+            20,
             payload,
             &[],
             &[],
@@ -4782,6 +4839,160 @@ mod tests {
         assert_eq!(p_unity.primary_payload, payload);
         assert_eq!(p_minus_6.primary_payload, payload);
         assert_eq!(p_minus_12.primary_payload, payload);
+    }
+
+    #[test]
+    fn test_p8_group02_party_per_peer_delay_trim_stamps_stream_id() {
+        let now = Instant::now();
+        let payload = b"party-sync-opus-payload";
+        let key = audioshare_protocol::crypto::SessionKey::from_pin("654321");
+
+        // Bind loopback sockets so we also exercise send_datagram_to_peers end-to-end.
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx socket");
+        let rx_a = UdpSocket::bind("127.0.0.1:0").expect("bind rx_a");
+        let rx_b = UdpSocket::bind("127.0.0.1:0").expect("bind rx_b");
+        rx_a.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        rx_b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let addr_a = rx_a.local_addr().unwrap();
+        let addr_b = rx_b.local_addr().unwrap();
+
+        // Case (a): Peer A 10ms + trim +40ms vs Peer B 120ms (trim 0)
+        // T_group = max((10 - 40).max(0), (120 - 0).max(0)) = 120 ms
+        // Peer A stream_id = (120 + 40) / 2 = 80 (160ms), Peer B stream_id = (120 + 0) / 2 = 60 (120ms).
+        let mut peers_a = HashMap::new();
+        peers_a.insert(
+            addr_a,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 10,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 40,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+        peers_a.insert(
+            addr_b,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 120,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 0,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+
+        let t_group_a = compute_max_peer_delay_ms(2, &peers_a);
+        assert_eq!(t_group_a, 120);
+        // Case (c): all_unity fast-path must be bypassed when delay_trim_ms != 0 even at unity gain.
+        assert!(!party_peers_all_unity(&peers_a));
+
+        let base_hdr_a = build_party_header(CodecMode::OpusRld, 2, true, 100, now, t_group_a);
+        assert_eq!(base_hdr_a.stream_id, 60);
+        let mut shared_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut peer_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let shared_len =
+            pack_party_tx_datagram(base_hdr_a, payload, &[], &[], Some(&key), &mut shared_buf)
+                .expect("pack shared a");
+        let mut sock_v6 = None;
+        let mut adb_sender = None;
+        send_datagram_to_peers(
+            &shared_buf[..shared_len],
+            base_hdr_a,
+            t_group_a,
+            payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut peer_buf,
+            &peers_a,
+            &tx_sock,
+            &mut sock_v6,
+            false,
+            &mut adb_sender,
+        );
+
+        let mut recv_a = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut recv_b = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let len_a = rx_a.recv(&mut recv_a).expect("rx_a receive");
+        let len_b = rx_b.recv(&mut recv_b).expect("rx_b receive");
+        let parsed_a =
+            audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(&mut recv_a[..len_a], Some(&key))
+                .expect("rx_a decrypt");
+        let parsed_b =
+            audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(&mut recv_b[..len_b], Some(&key))
+                .expect("rx_b decrypt");
+        assert_eq!(parsed_a.header.stream_id, 80, "Peer A should receive 160ms target (stream_id=80)");
+        assert_eq!(parsed_b.header.stream_id, 60, "Peer B should receive 120ms target (stream_id=60)");
+        assert_eq!(parsed_a.primary_payload, payload);
+        assert_eq!(parsed_b.primary_payload, payload);
+
+        // Case (b): Peer A 10ms (trim 0) vs Peer B 120ms + trim -30ms
+        // T_group = max(10 - 0, 120 - (-30)) = 150 ms
+        // Peer A stream_id = 150 / 2 = 75, Peer B stream_id = (150 - 30) / 2 = 60.
+        let mut peers_b = HashMap::new();
+        peers_b.insert(
+            addr_a,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 10,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 0,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+        peers_b.insert(
+            addr_b,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 120,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: -30,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+        let t_group_b = compute_max_peer_delay_ms(2, &peers_b);
+        assert_eq!(t_group_b, 150);
+        assert!(!party_peers_all_unity(&peers_b));
+
+        let base_hdr_b = build_party_header(CodecMode::OpusRld, 2, true, 101, now, t_group_b);
+        assert_eq!(base_hdr_b.stream_id, 75);
+        let shared_len_b =
+            pack_party_tx_datagram(base_hdr_b, payload, &[], &[], Some(&key), &mut shared_buf)
+                .expect("pack shared b");
+        send_datagram_to_peers(
+            &shared_buf[..shared_len_b],
+            base_hdr_b,
+            t_group_b,
+            payload,
+            &[],
+            &[],
+            Some(&key),
+            &mut peer_buf,
+            &peers_b,
+            &tx_sock,
+            &mut sock_v6,
+            false,
+            &mut adb_sender,
+        );
+
+        let len_a2 = rx_a.recv(&mut recv_a).expect("rx_a receive b");
+        let len_b2 = rx_b.recv(&mut recv_b).expect("rx_b receive b");
+        let parsed_a2 =
+            audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(&mut recv_a[..len_a2], Some(&key))
+                .expect("rx_a decrypt b");
+        let parsed_b2 =
+            audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(&mut recv_b[..len_b2], Some(&key))
+                .expect("rx_b decrypt b");
+        assert_eq!(parsed_a2.header.stream_id, 75, "Peer A should receive 150ms target (stream_id=75)");
+        assert_eq!(parsed_b2.header.stream_id, 60, "Peer B should receive 120ms target (stream_id=60)");
+
+        // Verify all_unity returns true only when both gain_db is unity and delay_trim_ms == 0.
+        peers_b.get_mut(&addr_b).unwrap().delay_trim_ms = 0;
+        assert!(party_peers_all_unity(&peers_b));
     }
 
     #[test]
