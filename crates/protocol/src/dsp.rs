@@ -3461,18 +3461,20 @@ pub fn soft_limit_post_resample(samples: &mut [f32]) {
 #[inline]
 pub fn inject_bluetooth_keepalive_dither(out: &mut [f32], rng_state: &mut u32) {
     const AMPLITUDE_MINUS_90DB: f32 = 0.000_031_62; // 10^(-90/20)
+    let mut state = *rng_state;
     for sample in out.iter_mut() {
         // Xorshift32 PRNG
-        let mut x = *rng_state;
+        let mut x = state;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        *rng_state = x.max(1);
+        state = x.max(1);
 
         let r1 = ((x & 0xFFFF) as f32 / 65535.0) - 0.5;
         let r2 = (((x >> 16) & 0xFFFF) as f32 / 65535.0) - 0.5;
         *sample = (r1 + r2) * AMPLITUDE_MINUS_90DB;
     }
+    *rng_state = state;
 }
 
 /// 5. ITU-R BS.775 Multi-Channel Surround Downmixer (7.1 / 5.1 / Quad / Mono -> 2.0 Stereo)
@@ -4691,18 +4693,30 @@ impl AudioSnapshotRing {
             return;
         }
 
+        #[inline]
+        fn extend_i16_le_bytes(out: &mut Vec<u8>, src: &[i16]) {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `i16` has no padding bits, `u8` has alignment 1, and on little-endian
+                // targets the in-memory layout of `&[i16]` is bit-identical to consecutive `to_le_bytes()`.
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 2) };
+                out.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &s in src {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+
         let samples = self.as_i16_slice();
         if self.filled < samples.len() {
-            for &s in &samples[..self.filled] {
-                out.extend_from_slice(&s.to_le_bytes());
-            }
+            extend_i16_le_bytes(out, &samples[..self.filled]);
         } else {
-            for &s in &samples[self.write_pos..] {
-                out.extend_from_slice(&s.to_le_bytes());
-            }
-            for &s in &samples[..self.write_pos] {
-                out.extend_from_slice(&s.to_le_bytes());
-            }
+            extend_i16_le_bytes(out, &samples[self.write_pos..]);
+            extend_i16_le_bytes(out, &samples[..self.write_pos]);
         }
     }
 }
@@ -7772,4 +7786,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_p3_export_wav_bulk_copy_and_dither_bit_exact_parity() {
+        // Verify export_wav matches byte-by-byte i16::to_le_bytes on empty, partial, and full-scale extremes.
+        let mut ring = AudioSnapshotRing::new();
+        let mut wav = Vec::new();
+        ring.export_wav(&mut wav);
+        assert_eq!(wav.len(), 44);
+
+        let mut subframe = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+        subframe[0] = 1.0;
+        subframe[1] = -1.0;
+        subframe[2] = f32::NAN;
+        subframe[3] = f32::INFINITY;
+        subframe[4] = f32::NEG_INFINITY;
+        for (i, sample) in subframe.iter_mut().enumerate().skip(5) {
+            *sample = ((i as f32) / 120.0) - 1.0;
+        }
+        ring.push_subframe(&subframe);
+        ring.export_wav(&mut wav);
+        assert_eq!(wav.len(), 44 + crate::SUBFRAME_STEREO_SAMPLES * 2);
+
+        let expected_samples = &ring.as_i16_slice()[..ring.len_samples()];
+        let mut ref_bytes = Vec::with_capacity(expected_samples.len() * 2);
+        for &s in expected_samples {
+            ref_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(&wav[44..], ref_bytes.as_slice());
+
+        // Verify inject_bluetooth_keepalive_dither across empty, odd, and subframe lengths.
+        for &len in &[0usize, 1, 7, 16, 240] {
+            let mut rng_fast = 0x1234_5678u32;
+            let mut out_fast = vec![0.0f32; len];
+            inject_bluetooth_keepalive_dither(&mut out_fast, &mut rng_fast);
+
+            let mut rng_ref = 0x1234_5678u32;
+            let mut out_ref = vec![0.0f32; len];
+            for s in &mut out_ref {
+                let mut x = rng_ref;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                rng_ref = x.max(1);
+                let r1 = ((x & 0xFFFF) as f32 / 65535.0) - 0.5;
+                let r2 = (((x >> 16) & 0xFFFF) as f32 / 65535.0) - 0.5;
+                *s = (r1 + r2) * 0.000_031_62;
+            }
+            assert_eq!(rng_fast, rng_ref);
+            for (a, b) in out_fast.iter().zip(out_ref.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
 }

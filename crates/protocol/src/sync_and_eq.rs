@@ -83,48 +83,43 @@ impl ChannelRole {
 
     #[inline]
     pub fn apply_in_place(self, stereo_samples: &mut [f32]) {
-        if self == Self::Stereo {
-            for s in stereo_samples.iter_mut() {
-                *s = sanitize_audio_sample(*s);
+        // Hoisted 4x-unrolled read-only peak scan: zero memory writes on clean
+        // `Stereo` audio, and guarantees every sample (including any trailing
+        // odd element) is sanitized before the branchless role loops below.
+        StereoBiquad::sanitize_slice_hoisted_scalar(stereo_samples);
+        match self {
+            Self::Stereo => {}
+            Self::LeftMono => {
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    frame[1] = frame[0];
+                }
             }
-            return;
-        }
-        for frame in stereo_samples.as_chunks_mut::<2>().0 {
-            let l = sanitize_audio_sample(frame[0]);
-            let r = sanitize_audio_sample(frame[1]);
-            match self {
-                Self::Stereo => {}
-                Self::LeftMono => {
-                    frame[0] = l;
-                    frame[1] = l;
+            Self::RightMono => {
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    frame[0] = frame[1];
                 }
-                Self::RightMono => {
-                    frame[0] = r;
-                    frame[1] = r;
-                }
-                Self::CenterDialogue => {
-                    // -6 dB center law. A coherent center (L == R == 1.0)
-                    // previously became 1.414 on both speakers because the
-                    // 0.7071 constant-power factor doubled the sum. 0.5 keeps
-                    // full-scale center content at full scale.
-                    let mid = (l + r) * 0.5;
+            }
+            Self::CenterDialogue => {
+                // -6 dB center law. A coherent center (L == R == 1.0)
+                // previously became 1.414 on both speakers because the
+                // 0.7071 constant-power factor doubled the sum. 0.5 keeps
+                // full-scale center content at full scale.
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    let mid = (frame[0] + frame[1]) * 0.5;
                     frame[0] = mid;
                     frame[1] = mid;
                 }
-                Self::SurroundAmbient => {
-                    // Also -6 dB: anti-phase input (L = -R = 1.0) produced
-                    // +/-1.414 and clipped. Side extraction remains exactly
-                    // anti-phase between the ears by design; scaling it down
-                    // only fixes the overload.
-                    let side = (l - r) * 0.5;
+            }
+            Self::SurroundAmbient => {
+                // Also -6 dB: anti-phase input (L = -R = 1.0) produced
+                // +/-1.414 and clipped. Side extraction remains exactly
+                // anti-phase between the ears by design; scaling it down
+                // only fixes the overload.
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    let side = (frame[0] - frame[1]) * 0.5;
                     frame[0] = side;
                     frame[1] = -side;
                 }
-            }
-        }
-        if stereo_samples.len() % 2 == 1 {
-            if let Some(last) = stereo_samples.last_mut() {
-                *last = sanitize_audio_sample(*last);
             }
         }
     }
@@ -2143,36 +2138,48 @@ impl MicRumbleAndNoiseGate {
         const R: f32 = 0.98958;
         const GATE_THRESH: f32 = 0.0056; // -45 dBFS noise gate threshold
 
+        let mut hp_x1_l = self.hp_x1_l;
+        let mut hp_y1_l = self.hp_y1_l;
+        let mut hp_x1_r = self.hp_x1_r;
+        let mut hp_y1_r = self.hp_y1_r;
+        let mut gate_env = self.gate_env;
+
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]);
             let in_r = sanitize_audio_sample(frame[1]);
-            let mut hp_l = R * (self.hp_y1_l + in_l - self.hp_x1_l);
-            let mut hp_r = R * (self.hp_y1_r + in_r - self.hp_x1_r);
+            let mut hp_l = R * (hp_y1_l + in_l - hp_x1_l);
+            let mut hp_r = R * (hp_y1_r + in_r - hp_x1_r);
             if hp_l.abs() < 1.0e-15 {
                 hp_l = 0.0;
             }
             if hp_r.abs() < 1.0e-15 {
                 hp_r = 0.0;
             }
-            self.hp_x1_l = in_l;
-            self.hp_y1_l = hp_l;
-            self.hp_x1_r = in_r;
-            self.hp_y1_r = hp_r;
+            hp_x1_l = in_l;
+            hp_y1_l = hp_l;
+            hp_x1_r = in_r;
+            hp_y1_r = hp_r;
 
             let peak = hp_l.abs().max(hp_r.abs());
             // Fast attack opens the gate on speech transients; the much slower
             // release (0.00025 ~= 80 ms at 48 kHz) keeps it open across natural
             // pauses instead of gating each syllable and pumping the noise floor.
-            let coeff = if peak > self.gate_env { 0.25 } else { 0.00025 };
-            self.gate_env += coeff * (peak - self.gate_env);
-            if self.gate_env < 1.0e-15 {
-                self.gate_env = 0.0;
+            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
+            gate_env += coeff * (peak - gate_env);
+            if gate_env < 1.0e-15 {
+                gate_env = 0.0;
             }
 
-            let gate_gain = (self.gate_env / GATE_THRESH).clamp(0.05, 1.0);
+            let gate_gain = (gate_env / GATE_THRESH).clamp(0.05, 1.0);
             frame[0] = hp_l * gate_gain;
             frame[1] = hp_r * gate_gain;
         }
+
+        self.hp_x1_l = hp_x1_l;
+        self.hp_y1_l = hp_y1_l;
+        self.hp_x1_r = hp_x1_r;
+        self.hp_y1_r = hp_y1_r;
+        self.gate_env = gate_env;
     }
 }
 
@@ -5306,4 +5313,90 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_p3_channel_role_and_mic_gate_bit_exact_parity() {
+        let roles = [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ];
+        let base_inputs: &[&[f32]] = &[
+            &[],
+            &[0.5],
+            &[f32::NAN],
+            &[1.0, -1.0, 0.25, -0.75, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0e6, -2.0e6],
+            &[0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8],
+        ];
+
+        for &role in &roles {
+            for &input in base_inputs {
+                let mut fast = input.to_vec();
+                role.apply_in_place(&mut fast);
+
+                // Reference implementation
+                let mut expected = input.to_vec();
+                if role == ChannelRole::Stereo {
+                    for s in &mut expected {
+                        *s = sanitize_audio_sample(*s);
+                    }
+                } else {
+                    for frame in expected.as_chunks_mut::<2>().0 {
+                        let l = sanitize_audio_sample(frame[0]);
+                        let r = sanitize_audio_sample(frame[1]);
+                        match role {
+                            ChannelRole::Stereo => {}
+                            ChannelRole::LeftMono => {
+                                frame[0] = l;
+                                frame[1] = l;
+                            }
+                            ChannelRole::RightMono => {
+                                frame[0] = r;
+                                frame[1] = r;
+                            }
+                            ChannelRole::CenterDialogue => {
+                                let mid = (l + r) * 0.5;
+                                frame[0] = mid;
+                                frame[1] = mid;
+                            }
+                            ChannelRole::SurroundAmbient => {
+                                let side = (l - r) * 0.5;
+                                frame[0] = side;
+                                frame[1] = -side;
+                            }
+                        }
+                    }
+                    if expected.len() % 2 == 1 {
+                        if let Some(last) = expected.last_mut() {
+                            *last = sanitize_audio_sample(*last);
+                        }
+                    }
+                }
+
+                assert_eq!(fast.len(), expected.len());
+                for (i, (a, b)) in fast.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "ChannelRole::{role:?} mismatch at i={i} for len={}: fast={a} expected={b}",
+                        input.len()
+                    );
+                }
+            }
+        }
+
+        // Verify MicRumbleAndNoiseGate handles empty, odd, and NaN/Inf cleanly.
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut empty: [f32; 0] = [];
+        gate.process_in_place(&mut empty);
+
+        let mut samples = [f32::NAN, f32::INFINITY, 0.5, -0.5, 0.25, -0.25, 0.1];
+        gate.process_in_place(&mut samples);
+        for (i, &s) in samples.iter().enumerate() {
+            assert!(s.is_finite(), "MicRumbleAndNoiseGate emitted non-finite at i={i}: {s}");
+        }
+    }
+
 }

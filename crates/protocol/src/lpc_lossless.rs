@@ -2218,41 +2218,105 @@ fn decode_vbr_subframe_to_f32_scalar(
 /// alone. The 24-bit decoder rejects its tag and the client's 16-bit
 /// fallback reconstructs the identical samples, while the packet stays
 /// small enough to avoid needless per-subframe MTU splitting.
+/// Bulk-encode little-endian `i16` samples into `dst` (`dst.len() >= pcm.len() * 2`).
+/// Uses a single `copy_from_slice` on little-endian targets and `chunks_exact_mut(2)` on big-endian.
+#[inline]
+fn encode_raw_pcm16_bytes(pcm: &[i16], dst: &mut [u8]) {
+    let byte_len = pcm.len() * 2;
+    debug_assert!(dst.len() >= byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i16` has no padding bits, `u8` has alignment 1, and on little-endian
+        // targets the in-memory layout of `&[i16]` is bit-identical to consecutive `to_le_bytes()`.
+        let src_bytes = unsafe { core::slice::from_raw_parts(pcm.as_ptr() as *const u8, byte_len) };
+        dst[..byte_len].copy_from_slice(src_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, &sample) in dst[..byte_len].as_chunks_mut::<2>().0.iter_mut().zip(pcm.iter()) {
+            *chunk = sample.to_le_bytes();
+        }
+    }
+}
+
+/// Bulk-decode little-endian `i16` samples from `src` (`src.len() >= dst.len() * 2`).
+/// Uses a single `copy_from_slice` on little-endian targets and `chunks_exact(2)` on big-endian.
+#[inline]
+fn decode_raw_pcm16_bytes(src: &[u8], dst: &mut [i16]) {
+    let byte_len = dst.len() * 2;
+    debug_assert!(src.len() >= byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i16` accepts every bit pattern with no padding, `u8` has alignment 1,
+        // and on little-endian targets copying raw bytes directly into `dst` is bit-identical
+        // to `i16::from_le_bytes` for every element.
+        let dst_bytes =
+            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, byte_len) };
+        dst_bytes.copy_from_slice(&src[..byte_len]);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (sample, chunk) in dst.iter_mut().zip(src[..byte_len].as_chunks::<2>().0) {
+            *sample = i16::from_le_bytes(*chunk);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_raw_pcm16_fallback(
+    pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
+) -> usize {
+    out[0] = TAG_RAW_PCM16;
+    encode_raw_pcm16_bytes(pcm_stereo, &mut out[1..MAX_LOSSLESS_SUBFRAME_BYTES]);
+    MAX_LOSSLESS_SUBFRAME_BYTES
+}
+
 pub fn encode_lossless_pcm24_subframe(
     pcm_f32: &[f32; SUBFRAME_STEREO_SAMPLES],
     out: &mut [u8; MAX_LOSSLESS_PCM24_BYTES],
 ) -> usize {
     let mut upper16 = [0i16; SUBFRAME_STEREO_SAMPLES];
     let mut lower8 = [0u8; SUBFRAME_STEREO_SAMPLES];
+    let mut lsb_or = 0u8;
 
-    for i in 0..SUBFRAME_STEREO_SAMPLES {
+    for ((&sample, hi), lo) in pcm_f32
+        .iter()
+        .zip(upper16.iter_mut())
+        .zip(lower8.iter_mut())
+    {
         // Full-scale +1.0 maps to 8388607 and -1.0 to -8388608, matching the
         // 24-bit two's-complement range. 24-bit integers are exactly
         // representable in f32, so the f32 -> i32 -> f32 round trip is stable.
-        let s24 = (pcm_f32[i].clamp(-1.0, 1.0) * 8_388_608.0)
+        let s24 = (sample.clamp(-1.0, 1.0) * 8_388_608.0)
             .round()
             .clamp(-8_388_608.0, 8_388_607.0) as i32;
-        upper16[i] = (s24 >> 8) as i16;
-        lower8[i] = (s24 & 0xFF) as u8;
+        *hi = (s24 >> 8) as i16;
+        let lsb = (s24 & 0xFF) as u8;
+        *lo = lsb;
+        lsb_or |= lsb;
     }
-
-    let mut enc16 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
-    let len16 = encode_lossless_subframe(&upper16, &mut enc16);
 
     // Native 16-bit sources leave the entire LSB plane at zero. Carrying
     // 240 zero bytes would inflate every subframe and force the host to
     // split an otherwise tiny bundle across datagrams, so emit the inner
-    // 16-bit frame directly. Its own tag makes the client's 24-bit decoder
-    // reject it and fall through to the 16-bit decoder, which reconstructs
-    // `upper16` exactly; with a zero LSB plane that is also the exact
-    // 24-bit value.
-    if lower8.iter().all(|&b| b == 0) {
-        out[..len16].copy_from_slice(&enc16[..len16]);
-        return len16;
+    // 16-bit frame directly into `out[..MAX_LOSSLESS_SUBFRAME_BYTES]` without
+    // an intermediate stack copy.
+    if lsb_or == 0 {
+        let dst16: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES] =
+            (&mut out[..MAX_LOSSLESS_SUBFRAME_BYTES])
+                .try_into()
+                .expect("MAX_LOSSLESS_PCM24_BYTES >= MAX_LOSSLESS_SUBFRAME_BYTES");
+        return encode_lossless_subframe(&upper16, dst16);
     }
 
     out[0] = TAG_LPC_PCM24;
-    out[1..1 + len16].copy_from_slice(&enc16[..len16]);
+    let dst16: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES] =
+        (&mut out[1..1 + MAX_LOSSLESS_SUBFRAME_BYTES])
+            .try_into()
+            .expect("MAX_LOSSLESS_PCM24_BYTES >= 1 + MAX_LOSSLESS_SUBFRAME_BYTES");
+    let len16 = encode_lossless_subframe(&upper16, dst16);
     out[1 + len16..1 + len16 + SUBFRAME_STEREO_SAMPLES].copy_from_slice(&lower8);
     1 + len16 + SUBFRAME_STEREO_SAMPLES
 }
@@ -2271,10 +2335,17 @@ pub fn decode_lossless_pcm24_to_f32(
     if decode_lossless_subframe(&encoded[1..1 + len16], &mut upper16).is_err() {
         return false;
     }
-    let lower8 = &encoded[1 + len16..];
-    for i in 0..SUBFRAME_STEREO_SAMPLES {
-        let s24 = ((upper16[i] as i32) << 8) | (lower8[i] as i32);
-        out_f32[i] = (s24 as f32) * (1.0 / 8_388_608.0);
+    let Ok(lower8) = <&[u8; SUBFRAME_STEREO_SAMPLES]>::try_from(&encoded[1 + len16..]) else {
+        return false;
+    };
+    const INV_SCALE_24: f32 = 1.0 / 8_388_608.0;
+    for ((dst, &hi), &lo) in out_f32
+        .iter_mut()
+        .zip(upper16.iter())
+        .zip(lower8.iter())
+    {
+        let s24 = ((hi as i32) << 8) | (lo as i32);
+        *dst = (s24 as f32) * INV_SCALE_24;
     }
     true
 }
@@ -2782,13 +2853,7 @@ unsafe fn encode_lossless_subframe_avx2(
                         let q2 = _mm_cvtsi128_si64(hi) as u64;
                         let q3 = _mm_extract_epi64(hi, 1) as u64;
                         if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
-                            out[0] = TAG_RAW_PCM16;
-                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                                let le = sample.to_le_bytes();
-                                out[1 + idx * 2] = le[0];
-                                out[1 + idx * 2 + 1] = le[1];
-                            }
-                            return 481;
+                            return write_raw_pcm16_fallback(pcm_stereo, out);
                         }
                         b += 8;
                     }
@@ -2804,13 +2869,7 @@ unsafe fn encode_lossless_subframe_avx2(
                     let q3 = (zigzag_encode(*sp.add(6) - *sp.add(5)) as u64)
                         | ((zigzag_encode(*sp.add(7) - *sp.add(6)) as u64) << 32);
                     if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
-                        out[0] = TAG_RAW_PCM16;
-                        for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                            let le = sample.to_le_bytes();
-                            out[1 + idx * 2] = le[0];
-                            out[1 + idx * 2 + 1] = le[1];
-                        }
-                        return 481;
+                        return write_raw_pcm16_fallback(pcm_stereo, out);
                     }
                     b = 8;
                     while b < SUBFRAME_FRAMES {
@@ -2825,13 +2884,7 @@ unsafe fn encode_lossless_subframe_avx2(
                         let q2 = _mm_cvtsi128_si64(hi) as u64;
                         let q3 = _mm_extract_epi64(hi, 1) as u64;
                         if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
-                            out[0] = TAG_RAW_PCM16;
-                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                                let le = sample.to_le_bytes();
-                                out[1 + idx * 2] = le[0];
-                                out[1 + idx * 2 + 1] = le[1];
-                            }
-                            return 481;
+                            return write_raw_pcm16_fallback(pcm_stereo, out);
                         }
                         b += 8;
                     }
@@ -2853,13 +2906,7 @@ unsafe fn encode_lossless_subframe_avx2(
                     let q3 = (zigzag_encode(x6 - ((x5 << 1) - x4)) as u64)
                         | ((zigzag_encode(x7 - ((x6 << 1) - x5)) as u64) << 32);
                     if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
-                        out[0] = TAG_RAW_PCM16;
-                        for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                            let le = sample.to_le_bytes();
-                            out[1 + idx * 2] = le[0];
-                            out[1 + idx * 2 + 1] = le[1];
-                        }
-                        return 481;
+                        return write_raw_pcm16_fallback(pcm_stereo, out);
                     }
                     b = 8;
                     while b < SUBFRAME_FRAMES {
@@ -2876,13 +2923,7 @@ unsafe fn encode_lossless_subframe_avx2(
                         let q2 = _mm_cvtsi128_si64(hi) as u64;
                         let q3 = _mm_extract_epi64(hi, 1) as u64;
                         if !pack_q4(q0, q1, q2, q3, out, &mut cursor, &mut block_idx) {
-                            out[0] = TAG_RAW_PCM16;
-                            for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                                let le = sample.to_le_bytes();
-                                out[1 + idx * 2] = le[0];
-                                out[1 + idx * 2 + 1] = le[1];
-                            }
-                            return 481;
+                            return write_raw_pcm16_fallback(pcm_stereo, out);
                         }
                         b += 8;
                     }
@@ -3369,20 +3410,6 @@ unsafe fn encode_lossless_subframe_avx512(
             }};
         }
 
-        #[cold]
-        #[inline(never)]
-        fn write_raw_pcm16_fallback(
-            pcm_stereo: &[i16; SUBFRAME_STEREO_SAMPLES],
-            out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES],
-        ) -> usize {
-            out[0] = TAG_RAW_PCM16;
-            for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                let le = sample.to_le_bytes();
-                out[1 + idx * 2] = le[0];
-                out[1 + idx * 2 + 1] = le[1];
-            }
-            481
-        }
         let fallback_raw = |out: &mut [u8; MAX_LOSSLESS_SUBFRAME_BYTES]| -> usize {
             write_raw_pcm16_fallback(pcm_stereo, out)
         };
@@ -3584,13 +3611,7 @@ fn encode_lossless_subframe_scalar(
 
             if bit_width > 16 || cursor + block_bytes >= 480 {
                 // Incompressible noise: fall back to uncompressed raw PCM16 (481 bytes total).
-                out[0] = TAG_RAW_PCM16;
-                for (idx, &sample) in pcm_stereo.iter().enumerate() {
-                    let le = sample.to_le_bytes();
-                    out[1 + idx * 2] = le[0];
-                    out[1 + idx * 2 + 1] = le[1];
-                }
-                return 481;
+                return write_raw_pcm16_fallback(pcm_stereo, out);
             }
 
             let nib = if bit_width == 16 { 15 } else { bit_width };
@@ -4774,12 +4795,10 @@ pub fn decode_lossless_subframe(
     if encoded[0] == TAG_RAW_PCM16 {
         // A raw fallback is always exactly one tag plus 480 PCM bytes.
         // Anything else is corrupt or carries unexpected trailing data.
-        if encoded.len() != 481 {
+        if encoded.len() != MAX_LOSSLESS_SUBFRAME_BYTES {
             return Err("Invalid raw PCM16 subframe length");
         }
-        for i in 0..SUBFRAME_STEREO_SAMPLES {
-            out_pcm[i] = i16::from_le_bytes([encoded[1 + i * 2], encoded[2 + i * 2]]);
-        }
+        decode_raw_pcm16_bytes(&encoded[1..MAX_LOSSLESS_SUBFRAME_BYTES], out_pcm);
         return Ok(());
     }
 
@@ -7929,6 +7948,148 @@ mod tests {
                 assert_eq!(fdec_s[i].to_bits(), fdec_d[i].to_bits(), "FEC decode mismatch i={i}");
             }
         }
+    }
+
+
+    #[test]
+    fn test_p3_raw_pcm16_bulk_encode_decode_bit_exact_parity() {
+        // Test empty, odd, boundary, and full subframe lengths including i16::MIN/MAX extremes.
+        let test_lens = [0usize, 1, 2, 3, 7, 15, 16, 17, 63, 64, 127, 239, 240, 241];
+        let extremes = [i16::MIN, i16::MAX, -1, 0, 1, -32_767, 32_766, 0x1234, -0x5678];
+
+        for &len in &test_lens {
+            let mut pcm = Vec::with_capacity(len);
+            let mut rng = 0x9E37_79B9u32 ^ (len as u32);
+            for i in 0..len {
+                if i < extremes.len() {
+                    pcm.push(extremes[i]);
+                } else {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    pcm.push((rng as u16) as i16);
+                }
+            }
+
+            // Reference byte-by-byte little-endian encoding
+            let mut ref_bytes = vec![0u8; len * 2];
+            for (chunk, &s) in ref_bytes.as_chunks_mut::<2>().0.iter_mut().zip(pcm.iter()) {
+                *chunk = s.to_le_bytes();
+            }
+
+            let mut fast_bytes = vec![0xAAu8; len * 2];
+            encode_raw_pcm16_bytes(&pcm, &mut fast_bytes);
+            assert_eq!(fast_bytes, ref_bytes, "raw pcm16 encode mismatch for len={len}");
+
+            let mut decoded = vec![0x5555i16; len];
+            decode_raw_pcm16_bytes(&fast_bytes, &mut decoded);
+            assert_eq!(decoded, pcm, "raw pcm16 decode mismatch for len={len}");
+        }
+
+        // Full subframe TAG_RAW_PCM16 fallback round-trip + invalid length rejection.
+        let mut full_scale = [0i16; SUBFRAME_STEREO_SAMPLES];
+        for (i, s) in full_scale.iter_mut().enumerate() {
+            *s = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+        }
+        let mut enc = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let enc_len = encode_lossless_subframe(&full_scale, &mut enc);
+        assert_eq!(enc_len, MAX_LOSSLESS_SUBFRAME_BYTES);
+        assert_eq!(enc[0], TAG_RAW_PCM16);
+
+        let mut dec = [0i16; SUBFRAME_STEREO_SAMPLES];
+        decode_lossless_subframe(&enc[..enc_len], &mut dec).unwrap();
+        assert_eq!(dec, full_scale);
+
+        // Verify scalar fallback matches dispatched encoder byte-for-byte.
+        let mut enc_scalar = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+        let scalar_len = encode_lossless_subframe_scalar(&full_scale, &mut enc_scalar);
+        assert_eq!(scalar_len, enc_len);
+        assert_eq!(&enc_scalar[..scalar_len], &enc[..enc_len]);
+
+        // Reject truncated (480) and oversized (482) TAG_RAW_PCM16 payloads.
+        assert!(decode_lossless_subframe(&enc[..480], &mut dec).is_err());
+        let mut over = vec![0u8; 482];
+        over[..481].copy_from_slice(&enc);
+        assert!(decode_lossless_subframe(&over, &mut dec).is_err());
+    }
+
+    #[test]
+    fn test_p3_pcm24_encode_decode_bit_exact_and_non_finite_parity() {
+        // Reference scalar implementation of PCM24 encode/decode.
+        fn ref_encode_pcm24(
+            pcm_f32: &[f32; SUBFRAME_STEREO_SAMPLES],
+            out: &mut [u8; MAX_LOSSLESS_PCM24_BYTES],
+        ) -> usize {
+            let mut upper16 = [0i16; SUBFRAME_STEREO_SAMPLES];
+            let mut lower8 = [0u8; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_STEREO_SAMPLES {
+                let s24 = (pcm_f32[i].clamp(-1.0, 1.0) * 8_388_608.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                upper16[i] = (s24 >> 8) as i16;
+                lower8[i] = (s24 & 0xFF) as u8;
+            }
+            let mut enc16 = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
+            let len16 = encode_lossless_subframe(&upper16, &mut enc16);
+            if lower8.iter().all(|&b| b == 0) {
+                out[..len16].copy_from_slice(&enc16[..len16]);
+                return len16;
+            }
+            out[0] = TAG_LPC_PCM24;
+            out[1..1 + len16].copy_from_slice(&enc16[..len16]);
+            out[1 + len16..1 + len16 + SUBFRAME_STEREO_SAMPLES].copy_from_slice(&lower8);
+            1 + len16 + SUBFRAME_STEREO_SAMPLES
+        }
+
+        // Case 1: Mixed full-scale, NaN, +/-Inf, -0.0, subnormals, out-of-range, and 24-bit LSBs.
+        let mut mixed = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        mixed[0] = f32::NAN;
+        mixed[1] = f32::INFINITY;
+        mixed[2] = f32::NEG_INFINITY;
+        mixed[3] = -0.0;
+        mixed[4] = 1.0;
+        mixed[5] = -1.0;
+        mixed[6] = 2.5;
+        mixed[7] = -2.5;
+        mixed[8] = f32::MIN_POSITIVE;
+        mixed[9] = -f32::MIN_POSITIVE;
+        mixed[10] = 1.0 / 8_388_608.0;
+        mixed[11] = -1.0 / 8_388_608.0;
+        for (i, sample) in mixed.iter_mut().enumerate().skip(12) {
+            let s24 = ((i as i32 * 7919) % 16_777_215) - 8_388_608;
+            *sample = (s24 as f32) * (1.0 / 8_388_608.0);
+        }
+
+        let mut enc_fast = [0xCCu8; MAX_LOSSLESS_PCM24_BYTES];
+        let mut enc_ref = [0xDDu8; MAX_LOSSLESS_PCM24_BYTES];
+        let len_fast = encode_lossless_pcm24_subframe(&mixed, &mut enc_fast);
+        let len_ref = ref_encode_pcm24(&mixed, &mut enc_ref);
+        assert_eq!(len_fast, len_ref);
+        assert_eq!(&enc_fast[..len_fast], &enc_ref[..len_ref]);
+
+        let mut dec = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(decode_lossless_pcm24_to_f32(&enc_fast[..len_fast], &mut dec));
+        assert_eq!(dec[0], 0.0, "NaN must decode to 0.0");
+        assert_eq!(dec[1], 8_388_607.0 / 8_388_608.0, "+Inf must clamp to +FS");
+        assert_eq!(dec[2], -1.0, "-Inf must clamp to -FS");
+        assert_eq!(dec[4], 8_388_607.0 / 8_388_608.0);
+        assert_eq!(dec[5], -1.0);
+        assert_eq!(dec[6], 8_388_607.0 / 8_388_608.0);
+        assert_eq!(dec[7], -1.0);
+        assert_eq!(dec[10], 1.0 / 8_388_608.0);
+        assert_eq!(dec[11], -1.0 / 8_388_608.0);
+
+        // Case 2: Pure NaN/Inf/zero-LSB 16-bit fast path (no TAG_LPC_PCM24 wrapper).
+        let mut only_16 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        only_16[0] = f32::NAN;
+        only_16[1] = f32::NEG_INFINITY; // -8388608 has LSB 0
+        only_16[2] = -1.0;
+        only_16[3] = 32_767.0 / 32_768.0;
+        let len_fast_16 = encode_lossless_pcm24_subframe(&only_16, &mut enc_fast);
+        let len_ref_16 = ref_encode_pcm24(&only_16, &mut enc_ref);
+        assert_eq!(len_fast_16, len_ref_16);
+        assert_eq!(&enc_fast[..len_fast_16], &enc_ref[..len_ref_16]);
+        assert_ne!(enc_fast[0], TAG_LPC_PCM24);
     }
 
 }
