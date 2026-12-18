@@ -1177,7 +1177,7 @@ pub enum DualTierFanoutPlan {
     /// Mixed-transport `SmartAuto` dual-tier fanout:
     /// - Wireless tier receives the primary adaptive compressed datagram at `tx_timestamp_us`.
     /// - Clean wired/USB tier receives a lossless (`StudioLosslessLpc`) datagram at
-    ///   `tx_timestamp_us.wrapping_add(clean_wired_timestamp_offset_us)` so encrypted
+    ///   `tx_timestamp_us.wrapping_sub(clean_wired_timestamp_offset_us)` so encrypted
     ///   sessions never reuse `(key, nonce)` across different ciphertexts for the same `seq`.
     DualTier {
         wireless_codec: CodecMode,
@@ -3082,6 +3082,26 @@ fn bare_bye_allowed(src_addr: SocketAddr, encrypted: bool) -> bool {
 /// Evict `src_addr` on a `CONTROL_MAGIC_BYE` (`ASULBYE1`) datagram iff bare
 /// `BYE` is permitted for `(src_addr, encrypted)` and `src_addr` is a currently
 /// registered client in `clients`. Unregistered peers are a no-op.
+fn bye_packet_authorized(
+    src_addr: SocketAddr,
+    ctrl_buf: &[u8],
+    active_key: Option<&SessionKey>,
+) -> bool {
+    match active_key {
+        None => true,
+        Some(key) => {
+            if ctrl_buf.len() >= 8 + audioshare_protocol::crypto::AEAD_TAG_LEN {
+                let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] = ctrl_buf[8..8 + audioshare_protocol::crypto::AEAD_TAG_LEN].try_into().unwrap();
+                if key.verify_bye(&tag) {
+                    return true;
+                }
+            }
+            bare_bye_allowed(src_addr, true)
+        }
+    }
+}
+
+#[cfg(test)]
 fn evict_registered_client_on_bye(
     map: &mut HashMap<SocketAddr, ConnectedClient>,
     src_addr: SocketAddr,
@@ -5522,8 +5542,7 @@ impl HostEngine {
                         );
                     }
                 } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
-                    let encrypted = active_key_cache.is_some();
-                    if !bare_bye_allowed(src_addr, encrypted) {
+                    if !bye_packet_authorized(src_addr, &ctrl_buf[..len], active_key_cache.as_ref()) {
                         Self::note_rejected_handshake(
                             &telemetry,
                             "unauthenticated non-loopback BYE while PIN encryption active",
@@ -5531,7 +5550,7 @@ impl HostEngine {
                         continue;
                     }
                     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                    if evict_registered_client_on_bye(&mut map, src_addr, encrypted) {
+                    if map.remove(&src_addr).is_some() {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
@@ -7887,7 +7906,6 @@ mod tests {
     /// Kicking a peer must let its next session restart at feedback_seq = 1.
     #[test]
     fn test_kicked_client_reconnects_with_fresh_feedback_seq() {
-        use audioshare_protocol::crypto::AEAD_TAG_LEN;
         use audioshare_protocol::wire::CONTROL_FEEDBACK_LEN;
 
         let (mut engine, port) = start_test_host();
@@ -7915,7 +7933,7 @@ mod tests {
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
-                auth_tag: [0u8; AEAD_TAG_LEN],
+                auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
                 ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
@@ -9483,7 +9501,6 @@ mod tests {
     /// replay window must not trigger any command side effect.
     #[test]
     fn test_host_engine_accepts_out_of_order_feedback_and_rejects_replays() {
-        use audioshare_protocol::crypto::AEAD_TAG_LEN;
         use audioshare_protocol::wire::CONTROL_FEEDBACK_LEN;
 
         let (mut engine, port) = start_test_host();
@@ -9507,7 +9524,7 @@ mod tests {
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
-                auth_tag: [0u8; AEAD_TAG_LEN],
+                auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
                 ..Default::default()
             }
             .encode_signed(Some(key), &mut buf);
@@ -9823,7 +9840,6 @@ mod tests {
 
     #[test]
     fn test_smart_auto_high_loss_stays_opus_rld_when_prefer_opus() {
-        use audioshare_protocol::crypto::AEAD_TAG_LEN;
         use audioshare_protocol::wire::CONTROL_FEEDBACK_LEN;
 
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -9862,7 +9878,7 @@ mod tests {
             requested_mode: 0,
             hardware_delay_ms: 0,
             feedback_seq: 1,
-            auth_tag: [0u8; AEAD_TAG_LEN],
+            auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
             ..Default::default()
         }
         .encode_signed(None, &mut fb_buf);
@@ -10066,7 +10082,6 @@ mod tests {
 
     #[test]
     fn test_joining_second_client_does_not_override_host_profile_during_grace() {
-        use audioshare_protocol::crypto::AEAD_TAG_LEN;
         use audioshare_protocol::wire::CONTROL_FEEDBACK_LEN;
 
         let t = Instant::now();
@@ -10101,7 +10116,7 @@ mod tests {
                 requested_mode: mode,
                 hardware_delay_ms: 0,
                 feedback_seq: seq,
-                auth_tag: [0u8; AEAD_TAG_LEN],
+                auth_tag: [0u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
                 ..Default::default()
             }
             .encode_signed(None, &mut buf);
@@ -13170,5 +13185,21 @@ mod tests {
             !telemetry.bt_10ms_gate_active.load(Ordering::Relaxed),
             "bt_10ms_gate_active must clear on transition to all-USB"
         );
+    }
+
+    #[test]
+    fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
+        let lan_peer: SocketAddr = "192.168.1.42:54321".parse().unwrap();
+        let key = SessionKey::from_pin("4829");
+        // Bare 8-byte BYE from non-loopback peer is still rejected under PIN encryption
+        assert!(!bye_packet_authorized(lan_peer, CONTROL_MAGIC_BYE, Some(&key)));
+        // Valid 24-byte authenticated BYE is authorized
+        let mut auth_bye = [0u8; 8 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+        auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+        auth_bye[8..].copy_from_slice(&key.sign_bye());
+        assert!(bye_packet_authorized(lan_peer, &auth_bye, Some(&key)));
+        // Tampered tag is rejected
+        auth_bye[8] ^= 0xFF;
+        assert!(!bye_packet_authorized(lan_peer, &auth_bye, Some(&key)));
     }
 }

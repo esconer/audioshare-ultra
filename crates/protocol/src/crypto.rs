@@ -384,6 +384,27 @@ impl SessionKey {
         bool::from(expected.ct_eq(tag))
     }
 
+    /// Compute a domain-separated 128-bit truncated HMAC-SHA256 tag over a
+    /// `CONTROL_MAGIC_BYE` (`ASULBYE1`) packet so PIN-encrypted non-loopback
+    /// peers can authenticate graceful departure (e.g. Wi-Fi -> USB handoff).
+    #[inline]
+    pub fn sign_bye(&self) -> [u8; AEAD_TAG_LEN] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
+        mac.update(b"ASULBYE1-MAC");
+        mac.update(b"ASULBYE1");
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; AEAD_TAG_LEN];
+        out.copy_from_slice(&digest[..AEAD_TAG_LEN]);
+        out
+    }
+
+    /// Constant-time 128-bit HMAC-SHA256 verification for authenticated `ASULBYE1`.
+    #[inline]
+    pub fn verify_bye(&self, tag: &[u8; AEAD_TAG_LEN]) -> bool {
+        let expected = self.sign_bye();
+        bool::from(expected.ct_eq(tag))
+    }
+
     /// Derive a domain-separated 128-bit truncated HMAC-SHA256 handshake digest
     /// bound to a per-session [`SessionHandshakeSalt`] and arbitrary handshake
     /// `context` bytes (`ASULHSK3-MAC`). Existing v3 audio/feedback/host-state

@@ -1733,7 +1733,7 @@ impl ClockDriftResampler {
         } else {
             1.0
         };
-        if (out_frames as f64) * ratio >= (limit + 2) as f64 {
+        if (out_frames as f64) * ratio >= limit.saturating_add(2) as f64 {
             return limit;
         }
         let mut p = if self.phase.is_finite() && self.phase >= 0.0 {
@@ -1983,6 +1983,9 @@ impl ClockDriftResampler {
         self.sanitize_phase_and_ratio();
         let max_out_frames = out_stereo.len() / 2;
         let mut out_idx = self.process(in_stereo, out_stereo);
+        if self.phase < 1.0 && out_idx < max_out_frames && self.unity_hist_dirty {
+            self.flush_unity_hist_to_planar();
+        }
         let default_table = sinc_table();
         while self.phase < 1.0 && out_idx < max_out_frames {
             let (l, r) = Self::interpolate_sinc_stereo(self.ratio, self.phase, &self.hist_l, &self.hist_r, self.custom_sinc.as_deref().unwrap_or(default_table));
@@ -8272,4 +8275,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn test_p10_process_pull_unity_flushes_dirty_hist_for_trailing_frame() {
+        let mut r_simd = ClockDriftResampler::new();
+        let mut r_ref = ClockDriftResampler::new();
+        let mut input = vec![0.0f32; 64 * 2];
+        for i in 0..64 {
+            input[i * 2] = ((i as f32) * 0.13).sin() * 0.7;
+            input[i * 2 + 1] = ((i as f32) * 0.21).cos() * 0.6;
+        }
+        let mut out_simd = vec![0.0f32; 65 * 2];
+        let mut out_ref = vec![0.0f32; 65 * 2];
+        let n_simd = r_simd.process_pull(&input, &mut out_simd);
+        let mut ref_written = 0usize;
+        for f in 0..64 {
+            let w = r_ref.process(&input[f * 2..(f + 1) * 2], &mut out_ref[ref_written * 2..]);
+            ref_written += w;
+        }
+        let w_tail = r_ref.process_pull(&[], &mut out_ref[ref_written * 2..]);
+        let n_ref = ref_written + w_tail;
+        assert_eq!(n_simd, 65);
+        assert_eq!(n_simd, n_ref);
+        for i in 0..(n_simd * 2) {
+            assert_eq!(
+                out_simd[i].to_bits(),
+                out_ref[i].to_bits(),
+                "process_pull unity trailing frame mismatch at sample {}: simd={} ref={}",
+                i,
+                out_simd[i],
+                out_ref[i]
+            );
+        }
+        assert_eq!(r_simd.needed_input_frames_capped(120, usize::MAX), r_simd.needed_input_frames(120));
+    }
 }

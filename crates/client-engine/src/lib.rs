@@ -448,6 +448,7 @@ pub(super) fn execute_udp_rebind<S, F>(
     last_pkt_subframe_count: u8,
     initial_wifi_floor: &mut f32,
     current_target: &mut f32,
+    active_key: Option<&SessionKey>,
     bind_fn: F,
 ) -> std::io::Result<S>
 where
@@ -459,7 +460,14 @@ where
     // replacement socket/target so the host immediately evicts the old peer
     // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
     if let Some(old_sock) = departing_socket {
-        let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+        if let Some(key) = active_key {
+            let mut auth_bye = [0u8; 8 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+            auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+            auth_bye[8..].copy_from_slice(&key.sign_bye());
+            let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
+        } else {
+            let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+        }
     }
     if let Some(new_target) = staged_handoff_target {
         *config_server_addr = new_target;
@@ -5933,6 +5941,7 @@ impl ClientEngine {
                         last_pkt_subframe_count,
                         &mut initial_wifi_floor,
                         &mut adaptive_wifi_subframes,
+                        active_key.as_ref(),
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
@@ -12646,6 +12655,7 @@ mod tests {
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
             &mut current_target,
+            None,
             |target| {
                 attempted_target = Some(target);
                 Err(std::io::Error::new(
@@ -12676,6 +12686,7 @@ mod tests {
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
             &mut current_target,
+            None,
             |target| {
                 assert_eq!(target, wifi_addr);
                 Ok(7usize)
@@ -12701,6 +12712,7 @@ mod tests {
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
             &mut current_target,
+            None,
             |target| {
                 assert_eq!(target, usb_tether);
                 Ok(99usize)
@@ -13471,6 +13483,7 @@ mod tests {
             1,
             &mut initial_wifi_floor,
             &mut current_target,
+            None,
             |_| Ok(1usize),
         )
         .unwrap();
@@ -13498,6 +13511,7 @@ mod tests {
             2,
             &mut initial_wifi_floor_b,
             &mut current_target_b,
+            None,
             |_| Ok(2usize),
         )
         .unwrap();
@@ -14106,6 +14120,54 @@ mod tests {
     }
 
     #[test]
+    fn test_p10_usb_rebind_signs_bye_when_pin_encryption_active() {
+        let old_wifi_host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        old_wifi_host
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let old_wifi_addr = old_wifi_host.local_addr().unwrap();
+        let new_usb_addr: SocketAddr = "127.0.0.1:19991".parse().unwrap();
+
+        let departing_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config_addr = old_wifi_addr;
+        let mut effective_addr = old_wifi_addr;
+        let active_addr = Mutex::new(old_wifi_addr);
+        let mut usb_link = false;
+        let mut configured_floor = 4.0f32;
+        let mut initial_wifi_floor = 4.0f32;
+        let mut current_target = 6.0f32;
+        let key = SessionKey::from_pin("4829");
+
+        let _new_sock = execute_udp_rebind(
+            Some(&departing_sock),
+            Some(new_usb_addr),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut configured_floor,
+            1,
+            &mut initial_wifi_floor,
+            &mut current_target,
+            Some(&key),
+            rebind_client_udp_socket,
+        )
+        .expect("encrypted USB rebind must succeed");
+
+        let mut buf = [0u8; 64];
+        let (n, _) = old_wifi_host
+            .recv_from(&mut buf)
+            .expect("host must receive authenticated BYE");
+        assert_eq!(n, 8 + audioshare_protocol::crypto::AEAD_TAG_LEN);
+        assert_eq!(&buf[..8], CONTROL_MAGIC_BYE);
+        let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] =
+            buf[8..8 + audioshare_protocol::crypto::AEAD_TAG_LEN].try_into().unwrap();
+        assert!(key.verify_bye(&tag), "BYE HMAC tag must verify under PIN key");
+        let wrong_key = SessionKey::from_pin("9999");
+        assert!(!wrong_key.verify_bye(&tag), "wrong PIN must reject BYE tag");
+    }
+
+    #[test]
     fn test_p8_group03_usb_rebind_emits_bye_and_rebuilds_usb_feedback() {
         let old_wifi_host = UdpSocket::bind("127.0.0.1:0").expect("bind old wifi host");
         old_wifi_host
@@ -14169,6 +14231,7 @@ mod tests {
             last_pkt_subframe_count,
             &mut initial_wifi_floor,
             &mut adaptive_wifi_subframes,
+            None,
             rebind_client_udp_socket,
         )
         .expect("UDP rebind to USB target must succeed");
