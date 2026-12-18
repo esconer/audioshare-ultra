@@ -41,6 +41,7 @@ use audioshare_protocol::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
+const CONTROL_MAGIC_BYE: &[u8; 8] = b"ASULBYE1";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClientConfig {
@@ -437,6 +438,7 @@ pub(super) fn rebind_client_udp_socket(server_addr: SocketAddr) -> std::io::Resu
 /// bricks an active Wi-Fi session.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_udp_rebind<S, F>(
+    departing_socket: Option<&UdpSocket>,
     staged_handoff_target: Option<SocketAddr>,
     config_server_addr: &mut SocketAddr,
     effective_server_addr: &mut SocketAddr,
@@ -453,6 +455,12 @@ where
 {
     let candidate_target = staged_handoff_target.unwrap_or(*config_server_addr);
     let new_socket = bind_fn(candidate_target)?;
+    // Send a best-effort BYE on the departing socket before committing the
+    // replacement socket/target so the host immediately evicts the old peer
+    // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
+    if let Some(old_sock) = departing_socket {
+        let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+    }
     if let Some(new_target) = staged_handoff_target {
         *config_server_addr = new_target;
         *effective_server_addr = new_target;
@@ -468,6 +476,47 @@ where
         *current_target = current_target.clamp(usb_floor, USB_ADAPTIVE_MAX_SUBFRAMES);
     }
     Ok(new_socket)
+}
+
+/// Rebuild a freshly signed `ClientFeedbackPacket` immediately after a
+/// successful UDP socket rebind so the new link (especially a Wi-Fi -> USB
+/// handoff where `usb_link` flipped to `true`) advertises the updated
+/// USB-aligned `hardware_delay_ms` and zeroed pre-handoff Wi-Fi loss/jitter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_post_rebind_feedback(
+    mut fb: ClientFeedbackPacket,
+    feedback_seq: &mut u32,
+    usb_link: bool,
+    gaming_lock_now: bool,
+    last_pkt_subframe_count: u8,
+    adaptive_wifi_subframes: f32,
+    last_hal_burst_sf: f32,
+    raw_hw_delay_ms: u16,
+    bt_delay_ms: u16,
+    active_key: Option<&SessionKey>,
+) -> [u8; CONTROL_FEEDBACK_LEN] {
+    *feedback_seq = feedback_seq.wrapping_add(1).max(1);
+    fb.feedback_seq = *feedback_seq;
+    fb.fec_rate_permille = 0;
+    fb.true_loss_permille = 0;
+    fb.late_drop_permille = 0;
+    fb.jitter_p95_us = 0;
+    fb.owd_gradient_ms_x10 = 0;
+    let base_target_for_fb = (if gaming_lock_now {
+        gaming_base_target_subframes(last_pkt_subframe_count, 0.0)
+    } else {
+        adaptive_wifi_subframes
+    })
+    .max(
+        last_hal_burst_sf
+            + hal_burst_margin_for_mode(last_hal_burst_sf, usb_link, gaming_lock_now),
+    );
+    let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
+    fb.hardware_delay_ms =
+        effective_unaligned_delay_ms(base_fifo_for_fb, raw_hw_delay_ms.max(bt_delay_ms));
+    let mut out = [0u8; CONTROL_FEEDBACK_LEN];
+    fb.encode_signed(active_key, &mut out);
+    out
 }
 
 /// Client playhead advance rule on `STATUS_EMPTY`:
@@ -1562,6 +1611,33 @@ pub fn trim_clean_recovery_backlog_with_hal(
     )
 }
 
+/// Arm the consolidated clean-recovery trim window when `target_fifo_subframes`
+/// drops sharply (e.g. Group Sync exit from 76 sf -> 4 sf), preventing a
+/// per-packet `trim_post_stall_backlog` fragmentation storm while the deep FIFO
+/// drains naturally.
+#[inline]
+pub(super) fn arm_clean_recovery_trim_on_target_drop(
+    prev_clock_target_subframes: usize,
+    target_fifo_subframes: usize,
+    now: Instant,
+    clean_recovery_trim_until: &mut Option<Instant>,
+) -> bool {
+    if target_fifo_subframes + 2 > prev_clock_target_subframes {
+        return false;
+    }
+    let drop_sf = prev_clock_target_subframes - target_fifo_subframes;
+    if drop_sf >= 4 {
+        let wait_ms = ((drop_sf as u64 * 5) / 2 + 120).min(450);
+        let deadline = now + Duration::from_millis(wait_ms);
+        *clean_recovery_trim_until = Some(
+            clean_recovery_trim_until.map_or(deadline, |existing| existing.max(deadline)),
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Take at most one pending control command for this feedback packet.
 ///
 /// Quality/media commands win the current packet, then the compressed bitrate,
@@ -1843,7 +1919,7 @@ pub(super) fn try_queue_heartbeat_command(
 /// active host state.
 #[inline]
 pub(super) fn should_accept_host_state_seq(last_seq: u32, incoming_seq: u32) -> bool {
-    last_seq == 0 || (incoming_seq.wrapping_sub(last_seq) as i32) > 0
+    incoming_seq != 0 && (last_seq == 0 || (incoming_seq.wrapping_sub(last_seq) as i32) > 0)
 }
 
 /// Clear stale outbound preset/profile commands superseded by an authoritative
@@ -5225,6 +5301,7 @@ impl ClientEngine {
 
         let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut stream_initialized = false;
         let mut prebuffer_ready = false;
@@ -5351,6 +5428,10 @@ impl ClientEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                last_host_state_seq = 0;
+                last_feedback = pass_now
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or(pass_now);
             }
 
             macro_rules! prepare_output_reopen {
@@ -5844,6 +5925,7 @@ impl ClientEngine {
                 if rebind_due {
                     last_socket_rebind = Some(pass_now);
                     match execute_udp_rebind(
+                        Some(&socket),
                         staged_handoff_target,
                         &mut config.server_addr,
                         &mut effective_server_addr,
@@ -5860,6 +5942,18 @@ impl ClientEngine {
                             consecutive_send_route_errors = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
                             last_host_state_seq = 0;
+                            fb_bytes = build_post_rebind_feedback(
+                                fb,
+                                &mut feedback_seq,
+                                usb_link,
+                                gaming_lock_now,
+                                last_pkt_subframe_count,
+                                adaptive_wifi_subframes,
+                                last_hal_burst_sf,
+                                raw_hw_delay_ms,
+                                bt_delay_ms,
+                                active_key.as_ref(),
+                            );
                             if active_key.is_none() {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
@@ -6622,7 +6716,6 @@ impl ClientEngine {
                                 if decode_lossless_pcm24_to_f32(payload, &mut pcm_f32) {
                                     true
                                 } else {
-                                    let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
                                     if decode_lossless_subframe(payload, &mut pcm_i16).is_ok() {
                                         for (dst, &s) in pcm_f32.iter_mut().zip(pcm_i16.iter()) {
                                             *dst = (s as f32) * (1.0 / 32768.0);
@@ -7006,6 +7099,12 @@ impl ClientEngine {
                 // error window while preserving `clock_anchor` so smooth
                 // exponential decay never loses its setpoint mid-step.
                 resampler.reset_clock_window();
+                arm_clean_recovery_trim_on_target_drop(
+                    prev_clock_target_subframes,
+                    target_fifo_subframes,
+                    latest_pass_now,
+                    &mut clean_recovery_trim_until,
+                );
             }
             prev_clock_target_subframes = target_fifo_subframes;
 
@@ -12538,6 +12637,7 @@ mod tests {
         // 1. Failed bind must NOT mutate server addresses, usb_link, floor, or target.
         let mut attempted_target = None;
         let err_res: std::io::Result<usize> = execute_udp_rebind(
+            None,
             Some(ipv6_ula),
             &mut config_addr,
             &mut effective_addr,
@@ -12568,6 +12668,7 @@ mod tests {
         // 2. Ordinary rebind (no staged USB target) preserves usb_link=false and BT floor.
         let roam_res = execute_udp_rebind(
             None,
+            None,
             &mut config_addr,
             &mut effective_addr,
             &active_addr,
@@ -12591,6 +12692,7 @@ mod tests {
         // 3. Successful USB handoff bind commits all endpoints, flips usb_link=true,
         // applies USB floor, and clamps current_target into [6.0, USB_ADAPTIVE_MAX_SUBFRAMES].
         let ok_res = execute_udp_rebind(
+            None,
             Some(usb_tether),
             &mut config_addr,
             &mut effective_addr,
@@ -13360,6 +13462,7 @@ mod tests {
         let mut initial_wifi_floor = 14.0;
         let mut current_target = 18.0;
         let _ = execute_udp_rebind(
+            None,
             Some(usb_addr),
             &mut config_addr,
             &mut effective_addr,
@@ -13386,6 +13489,7 @@ mod tests {
         let mut initial_wifi_floor_b = 10.0;
         let mut current_target_b = 4.0;
         let _ = execute_udp_rebind(
+            None,
             Some(usb_addr),
             &mut config_addr_b,
             &mut effective_addr_b,
@@ -13875,6 +13979,259 @@ mod tests {
         );
         assert_eq!(entries[0].seq, 100);
         assert_eq!(entries[1].seq, 130);
+    }
+
+    #[test]
+    fn test_p8_sec04_should_accept_host_state_seq_rejects_zero() {
+        assert!(!should_accept_host_state_seq(0, 0), "seq=0 must be rejected on initial state");
+        assert!(!should_accept_host_state_seq(1, 0), "seq=0 must be rejected after seq=1");
+        assert!(
+            !should_accept_host_state_seq(u32::MAX, 0),
+            "seq=0 must be rejected even on u32::MAX wraparound"
+        );
+        assert!(should_accept_host_state_seq(0, 1));
+        assert!(should_accept_host_state_seq(u32::MAX, 1));
+    }
+
+    #[test]
+    fn test_p8_group01_group_sync_exit_consolidates_trims_without_live_edge_plc() {
+        let t0 = Instant::now();
+        let prev_target: usize = 76;
+        let new_target: usize = 4;
+        let target_buf: f32 = new_target as f32;
+        let pkt_subframes: u8 = 2;
+        let hal_burst_sf: f32 = 2.0;
+
+        let mut clean_recovery_trim_until: Option<Instant> = None;
+        let armed = arm_clean_recovery_trim_on_target_drop(
+            prev_target,
+            new_target,
+            t0,
+            &mut clean_recovery_trim_until,
+        );
+        assert!(armed, "76 sf -> 4 sf Group Sync exit must arm clean recovery trim");
+        let expected_wait_ms = 300u64; // ((72 * 5) / 2 + 120).min(450)
+        assert_eq!(
+            clean_recovery_trim_until.unwrap().duration_since(t0),
+            Duration::from_millis(expected_wait_ms),
+        );
+
+        // Existing longer deadline must be preserved via max().
+        let longer_deadline = t0 + Duration::from_millis(440);
+        let mut preserved = Some(longer_deadline);
+        assert!(arm_clean_recovery_trim_on_target_drop(
+            prev_target,
+            new_target,
+            t0,
+            &mut preserved,
+        ));
+        assert_eq!(preserved, Some(longer_deadline));
+
+        // Simulate 120 x 2.5 ms ticks (300 ms) of steady packet arrivals while
+        // the 76 sf FIFO drains down to 4 sf and then plays at steady state.
+        let mut fifo_sf: f32 = prev_target as f32;
+        let mut next_play_seq: u16 = 100;
+        let mut latest_rx_seq: u16 = 103; // 4 subframes queued in net
+        let mut backlog_trims: u32 = 0;
+        let mut live_edge_plc: u32 = 0;
+        let mut retained_at_drain: Option<f32> = None;
+
+        for tick in 0..120u64 {
+            let now = t0 + Duration::from_micros(tick * 2500);
+            // 1 subframe arrives per 2.5 ms tick on average.
+            latest_rx_seq = latest_rx_seq.wrapping_add(1);
+            // DAC consumes 1 subframe per 2.5 ms tick from the decoupler FIFO.
+            fifo_sf = (fifo_sf - 1.0).max(0.0);
+
+            let mut net_sf =
+                (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq) as i16).max(0) as f32;
+
+            // Mirror production trim logic (lib.rs:7166-7188).
+            let trimmed_now = if let Some(deadline) = clean_recovery_trim_until {
+                if fifo_sf <= target_buf + 1.0 || now >= deadline {
+                    clean_recovery_trim_until = None;
+                    let trimmed = trim_clean_recovery_backlog_with_hal(
+                        latest_rx_seq,
+                        &mut next_play_seq,
+                        &mut net_sf,
+                        fifo_sf,
+                        target_buf,
+                        pkt_subframes,
+                    );
+                    retained_at_drain = Some(net_sf);
+                    trimmed
+                } else {
+                    false
+                }
+            } else {
+                trim_post_stall_backlog_with_hal(
+                    latest_rx_seq,
+                    &mut next_play_seq,
+                    &mut net_sf,
+                    fifo_sf,
+                    target_buf,
+                    pkt_subframes,
+                    hal_burst_sf,
+                )
+            };
+            if trimmed_now {
+                backlog_trims += 1;
+            }
+
+            // Refill FIFO from sequencer when below target.
+            while fifo_sf < target_buf {
+                let avail_net =
+                    (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq) as i16).max(0);
+                if avail_net > 0 {
+                    next_play_seq = next_play_seq.wrapping_add(1);
+                    fifo_sf += 1.0;
+                } else {
+                    live_edge_plc += 1;
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            backlog_trims <= 2,
+            "expected consolidated Group Sync exit trims (<= 2), got {backlog_trims}"
+        );
+        assert!(
+            retained_at_drain.unwrap_or(0.0) >= 1.0,
+            "must retain >= 1 subframe at drain completion, got {retained_at_drain:?}"
+        );
+        assert_eq!(
+            live_edge_plc, 0,
+            "Group Sync exit must complete with 0 live-edge PLC, got {live_edge_plc}"
+        );
+    }
+
+    #[test]
+    fn test_p8_group03_usb_rebind_emits_bye_and_rebuilds_usb_feedback() {
+        let old_wifi_host = UdpSocket::bind("127.0.0.1:0").expect("bind old wifi host");
+        old_wifi_host
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let old_wifi_addr = old_wifi_host.local_addr().unwrap();
+
+        let new_usb_host = UdpSocket::bind("127.0.0.1:0").expect("bind new usb host");
+        new_usb_host
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let new_usb_addr = new_usb_host.local_addr().unwrap();
+
+        let departing_client_sock =
+            UdpSocket::bind("127.0.0.1:0").expect("bind departing client socket");
+        let departing_client_addr = departing_client_sock.local_addr().unwrap();
+
+        let mut config_addr = old_wifi_addr;
+        let mut effective_addr = old_wifi_addr;
+        let active_addr = Mutex::new(old_wifi_addr);
+        let mut usb_link = false;
+        let mut configured_floor = 12.0;
+        let last_pkt_subframe_count = 2;
+        let mut initial_wifi_floor = 14.0;
+        let mut adaptive_wifi_subframes: f32 = 20.0;
+        let last_hal_burst_sf = 2.0;
+        let raw_hw_delay_ms = 10u16;
+        let bt_delay_ms = 0u16;
+
+        // Pre-handoff Wi-Fi feedback carried elevated loss, jitter, and Wi-Fi delay.
+        let pre_handoff_base_target = adaptive_wifi_subframes
+            .max(last_hal_burst_sf + hal_burst_margin_for_mode(last_hal_burst_sf, false, false));
+        let pre_handoff_hw_delay = effective_unaligned_delay_ms(
+            fifo_target_subframes(pre_handoff_base_target),
+            raw_hw_delay_ms,
+        );
+        let mut feedback_seq = 7u32;
+        let pre_fb = ClientFeedbackPacket {
+            fec_rate_permille: 180,
+            bluetooth_delay_ms: bt_delay_ms,
+            hardware_delay_ms: pre_handoff_hw_delay,
+            client_volume: 100,
+            requested_mode: 0,
+            feedback_seq,
+            true_loss_permille: 45,
+            late_drop_permille: 30,
+            jitter_p95_us: 14_500,
+            owd_gradient_ms_x10: 25,
+            echo_tx_timestamp_us: 123_456,
+            auth_tag: [0u8; 16],
+        };
+
+        let new_socket = execute_udp_rebind(
+            Some(&departing_client_sock),
+            Some(new_usb_addr),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut usb_link,
+            &mut configured_floor,
+            last_pkt_subframe_count,
+            &mut initial_wifi_floor,
+            &mut adaptive_wifi_subframes,
+            rebind_client_udp_socket,
+        )
+        .expect("UDP rebind to USB target must succeed");
+
+        assert!(usb_link, "usb_link must be true after USB rebind");
+        assert_eq!(config_addr, new_usb_addr);
+        assert_eq!(effective_addr, new_usb_addr);
+
+        // 1. Old Wi-Fi host must have received CONTROL_MAGIC_BYE from the departing socket.
+        let mut bye_buf = [0u8; 32];
+        let (bye_len, bye_src) = old_wifi_host
+            .recv_from(&mut bye_buf)
+            .expect("old Wi-Fi host should receive CONTROL_MAGIC_BYE");
+        assert_eq!(bye_src, departing_client_addr);
+        assert_eq!(&bye_buf[..bye_len], CONTROL_MAGIC_BYE);
+
+        // 2. Post-rebind feedback rebuilt with usb_link=true and zeroed Wi-Fi loss/jitter.
+        let post_fb_bytes = build_post_rebind_feedback(
+            pre_fb,
+            &mut feedback_seq,
+            usb_link,
+            false,
+            last_pkt_subframe_count,
+            adaptive_wifi_subframes,
+            last_hal_burst_sf,
+            raw_hw_delay_ms,
+            bt_delay_ms,
+            None,
+        );
+        new_socket
+            .send_to(&post_fb_bytes, config_addr)
+            .expect("send rebuilt feedback on new USB socket");
+
+        let mut fb_rx = [0u8; CONTROL_FEEDBACK_LEN];
+        let (fb_len, fb_src) = new_usb_host
+            .recv_from(&mut fb_rx)
+            .expect("new USB host should receive rebuilt feedback");
+        assert_eq!(fb_len, CONTROL_FEEDBACK_LEN);
+        assert_ne!(fb_src, departing_client_addr);
+
+        let decoded = ClientFeedbackPacket::decode_verified(&fb_rx, None)
+            .expect("valid post-rebind ClientFeedbackPacket");
+        assert_eq!(decoded.feedback_seq, 8);
+        assert_eq!(decoded.fec_rate_permille, 0);
+        assert_eq!(decoded.true_loss_permille, 0);
+        assert_eq!(decoded.late_drop_permille, 0);
+        assert_eq!(decoded.jitter_p95_us, 0);
+        assert_eq!(decoded.owd_gradient_ms_x10, 0);
+
+        let expected_usb_base = adaptive_wifi_subframes
+            .max(last_hal_burst_sf + hal_burst_margin_for_mode(last_hal_burst_sf, true, false));
+        let expected_usb_hw_delay = effective_unaligned_delay_ms(
+            fifo_target_subframes(expected_usb_base),
+            raw_hw_delay_ms,
+        );
+        assert_eq!(decoded.hardware_delay_ms, expected_usb_hw_delay);
+        assert!(
+            decoded.hardware_delay_ms < pre_handoff_hw_delay,
+            "post-rebind USB feedback must advertise lower USB delay ({}) than pre-handoff Wi-Fi ({})",
+            decoded.hardware_delay_ms,
+            pre_handoff_hw_delay
+        );
     }
 }
 
