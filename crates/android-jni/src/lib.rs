@@ -419,7 +419,7 @@ fn db_to_tenths(db: f32, min: f32, max: f32) -> i32 {
 }
 
 const PARTY_PEER_GAIN_MIN_DB: f32 = -24.0;
-const PARTY_PEER_GAIN_MAX_DB: f32 = 6.0;
+const PARTY_PEER_GAIN_MAX_DB: f32 = 0.0;
 const PARTY_PEER_DELAY_TRIM_MIN_MS: i16 = -50;
 const PARTY_PEER_DELAY_TRIM_MAX_MS: i16 = 50;
 const PARTY_PEER_EFFECTIVE_DELAY_MAX_MS: u16 = 2_000;
@@ -489,7 +489,7 @@ struct PartyPeerState {
     last_seen: Instant,
     delay_ms: u16,
     fec_permille: u16,
-    /// User-configured per-peer gain trim in dB (`-24.0..=6.0`, default `0.0`).
+    /// User-configured per-peer attenuation trim in dB (`-24.0..=0.0`, default `0.0`).
     gain_db: f32,
     /// User-configured per-peer delay trim in ms (`-50..=50`, default `0`).
     delay_trim_ms: i16,
@@ -715,7 +715,7 @@ fn build_party_peers_snapshot(
             fec_permille: state.fec_permille,
         })
         .collect();
-    out.sort_by_key(|a| a.ip.to_string());
+    out.sort_by_key(|a| a.ip);
     out
 }
 
@@ -2462,7 +2462,7 @@ pub fn android_set_party_codec_config(profile: u8, bitrate_kbps: u16) {
     });
 }
 
-/// Set per-peer gain (`-24.0..=6.0 dB`) and delay trim (`-50..=50 ms`) for a
+/// Set per-peer attenuation gain (`-24.0..=0.0 dB`) and delay trim (`-50..=50 ms`) for a
 /// Party listener IP. Stored in the thread-safe trim registry so settings survive
 /// brief reconnects and take effect immediately on active Party sessions.
 pub fn android_set_party_peer_trim(peer_ip: &str, gain_db: f32, delay_trim_ms: i32) -> bool {
@@ -3015,7 +3015,7 @@ pub mod android_native {
         );
     }
 
-    /// Per-peer Party gain (`-24..+6 dB`) and delay trim (`-50..+50 ms`).
+    /// Per-peer Party attenuation gain (`-24..0 dB`) and delay trim (`-50..+50 ms`).
     #[no_mangle]
     pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetPartyPeerTrim(
         mut env: JNIEnv,
@@ -4549,11 +4549,13 @@ mod tests {
     #[test]
     fn test_party_peer_trim_clamping_and_nan_sanitization() {
         assert_eq!(sanitize_party_peer_gain_db(0.0), 0.0);
-        assert_eq!(sanitize_party_peer_gain_db(3.5), 3.5);
+        assert_eq!(sanitize_party_peer_gain_db(-6.5), -6.5);
         assert_eq!(sanitize_party_peer_gain_db(-24.0), -24.0);
-        assert_eq!(sanitize_party_peer_gain_db(6.0), 6.0);
+        // Wire host_volume is 0..=100 (attenuation-only): positive boosts clamp to 0.0 dB.
+        assert_eq!(sanitize_party_peer_gain_db(3.5), 0.0);
+        assert_eq!(sanitize_party_peer_gain_db(6.0), 0.0);
         assert_eq!(sanitize_party_peer_gain_db(-99.0), -24.0);
-        assert_eq!(sanitize_party_peer_gain_db(42.0), 6.0);
+        assert_eq!(sanitize_party_peer_gain_db(42.0), 0.0);
         assert_eq!(sanitize_party_peer_gain_db(f32::NAN), 0.0);
         assert_eq!(sanitize_party_peer_gain_db(f32::INFINITY), 0.0);
         assert_eq!(sanitize_party_peer_gain_db(f32::NEG_INFINITY), 0.0);
@@ -4664,7 +4666,7 @@ mod tests {
         let serialized = format_party_peers_snapshot(&snap);
         assert_eq!(
             serialized,
-            "192.168.1.10|150|3.0|25|45
+            "192.168.1.10|150|0.0|25|45
 192.168.1.20|80|-4.5|-15|12
 "
         );
@@ -4686,7 +4688,7 @@ mod tests {
             .get(&ip)
             .copied()
             .expect("trim should be stored");
-        assert_eq!(stored.gain_db, 6.0);
+        assert_eq!(stored.gain_db, 0.0);
         assert_eq!(stored.delay_trim_ms, -50);
     }
 

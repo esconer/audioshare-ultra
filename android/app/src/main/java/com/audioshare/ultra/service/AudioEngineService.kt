@@ -40,7 +40,9 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.R
+import com.audioshare.ultra.ui.AudioOutputRoute
 import com.audioshare.ultra.ui.HostPinStore
+import com.audioshare.ultra.ui.RouteAudioProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -244,6 +246,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     updateSessionState { it.copy(isLocallyMuted = value) }
                 }
             }
+
+        @Volatile
+        var isFocusAttenuatedState: Boolean = false
+            private set
+
+        private val MEDIA_ROUTE_AUDIO_ATTRIBUTES: AudioAttributes by lazy {
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+        }
+
+        fun getMediaOutputDevices(am: AudioManager): List<AudioDeviceInfo> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val routed = runCatching {
+                    am.getAudioDevicesForAttributes(MEDIA_ROUTE_AUDIO_ATTRIBUTES)
+                }.getOrNull()
+                if (!routed.isNullOrEmpty()) return routed
+            }
+            return runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }
+                .getOrDefault(emptyList())
+        }
 
         var isMicMutedState: Boolean
             get() = _sessionStateFlow.value.isMicMuted
@@ -457,7 +481,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         fun nativeGetDiscoveredHosts(): String = nativeGetDiscoveredHostsNullable().orEmpty()
 
         @JvmStatic
-        external fun nativeGetDiscoveredHostMetadata(hostAddr: String): String
+        external fun nativeGetDiscoveredHostMetadata(hostAddr: String): String?
 
         /**
          * Returns the discovered Wake-on-LAN MAC (`AA:BB:CC:DD:EE:FF`) for
@@ -465,7 +489,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
          */
         fun getDiscoveredHostMac(hostAddr: String): String {
             if (hostAddr.isBlank()) return ""
-            val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }.getOrDefault("")
+            val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }.getOrNull().orEmpty()
             if (raw.isEmpty()) return ""
             return raw.substringBefore('|').trim()
         }
@@ -505,12 +529,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         // =========================================================================
 
         const val PARTY_PEER_GAIN_MIN_DB = -24.0f
-        const val PARTY_PEER_GAIN_MAX_DB = 6.0f
+        const val PARTY_PEER_GAIN_MAX_DB = 0.0f
         const val PARTY_PEER_DELAY_TRIM_MIN_MS = -50
         const val PARTY_PEER_DELAY_TRIM_MAX_MS = 50
 
         /**
-         * Updates per-peer gain (`-24..+6 dB`) and sync delay trim (`-50..+50 ms`)
+         * Updates per-peer attenuation gain (`-24..0 dB`) and sync delay trim (`-50..+50 ms`)
          * for an active Party listener IP. Safe against missing native symbols.
          */
         fun setPartyPeerTrim(peerIp: String, gainDb: Float, delayTrimMs: Int): Boolean {
@@ -813,6 +837,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // due to AUDIOFOCUS_LOSS_TRANSIENT / AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK so
     // turning Exclusive Audio Focus OFF mid-call/duck restores liveGainDb cleanly.
     private var focusAttenuated: Boolean = false
+        set(value) {
+            field = value
+            isFocusAttenuatedState = value
+        }
     // Only microphone / internal-audio capture may declare the MICROPHONE
     // foreground-service type. Plain playback must never request it.
     private var micCaptureActive: Boolean = false
@@ -964,7 +992,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                         }
                     }
                     val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }
-                        .getOrDefault("")
+                        .getOrNull()
+                        .orEmpty()
                     if (raw.isNotEmpty()) {
                         val parts = raw.split('|')
                         val stateStr = parts.getOrNull(1).orEmpty()
@@ -2049,54 +2078,47 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    private fun detectCurrentOutputRouteName(am: AudioManager): String {
-        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
-            ?: return "SPEAKER"
+    private fun detectCurrentOutputRoute(am: AudioManager): AudioOutputRoute {
+        val outputs = getMediaOutputDevices(am)
+        if (outputs.isEmpty()) return AudioOutputRoute.SPEAKER
         val hasBt = outputs.any { d ->
             d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     (d.type == AudioDeviceInfo.TYPE_BLE_HEADSET || d.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
         }
-        if (hasBt) return "BLUETOOTH"
+        if (hasBt) return AudioOutputRoute.BLUETOOTH
         val hasWired = outputs.any { d ->
             d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
                 d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
         }
-        if (hasWired) return "WIRED"
-        return "SPEAKER"
+        if (hasWired) return AudioOutputRoute.WIRED
+        return AudioOutputRoute.SPEAKER
     }
 
     private fun checkAndApplyPerRouteAudioProfile(am: AudioManager) {
-        val routeName = detectCurrentOutputRouteName(am)
+        val route = detectCurrentOutputRoute(am)
+        val routeName = route.name
         val previousRoute = lastServiceOutputRouteName
         lastServiceOutputRouteName = routeName
         if (previousRoute == null || previousRoute == routeName) return
         val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean("per_route_profiles_enabled", false)) return
-        val raw = prefs.getString("route_profile_$routeName", null) ?: return
-        val parts = raw.split('|')
-        if (parts.size < 6) return
-        val bassDb = parts[0].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
-        val midDb = parts[1].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
-        val trebleDb = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return
-        val preampDb = parts[3].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 24f) ?: return
-        val crossfeed = parts[4] == "1" || parts[4].equals("true", ignoreCase = true)
-        val nightMode = parts[5] == "1" || parts[5].equals("true", ignoreCase = true)
+        val prof = RouteAudioProfile.loadFromPrefs(prefs, route) ?: return
         prefs.edit()
-            .putFloat("bass_db", bassDb)
-            .putFloat("vocal_db", midDb)
-            .putFloat("treble_db", trebleDb)
-            .putFloat("gain_db", preampDb)
-            .putBoolean("crossfeed", crossfeed)
-            .putBoolean("night_mode", nightMode)
+            .putFloat("bass_db", prof.bassDb)
+            .putFloat("vocal_db", prof.midDb)
+            .putFloat("treble_db", prof.trebleDb)
+            .putFloat("gain_db", prof.preampDb)
+            .putBoolean("crossfeed", prof.crossfeed)
+            .putBoolean("night_mode", prof.nightMode)
             .apply()
         if (isStreaming) {
-            currentGainDb = preampDb
+            currentGainDb = prof.preampDb
             if (!isLocallyMuted && !focusAttenuated) {
-                runCatching { nativeSetGainDb(preampDb) }
+                runCatching { nativeSetGainDb(prof.preampDb) }
             }
             applyDspFromPrefs(gamingLock = liveGamingLockFromTelemetry())
         }

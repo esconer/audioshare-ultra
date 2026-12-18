@@ -24,6 +24,9 @@ data class WolHostEntry(
 object WakeOnLanHelper {
     private const val PREF_KEY = "wol_saved_hosts_v1"
     private const val MAGIC_PACKET_SIZE = 102
+    private val NAME_FORBIDDEN_REGEX = Regex("[|\\p{Cntrl}]+")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val IP_FORBIDDEN_REGEX = Regex("[|\\p{Cntrl}\\s]+")
 
     /** Parses a colon- or hyphen-separated MAC address into 6 raw bytes, or null if invalid. */
     fun parseMacBytes(mac: String): ByteArray? {
@@ -146,13 +149,13 @@ object WakeOnLanHelper {
     }
 
     internal fun sanitizeName(name: String): String =
-        name.replace(Regex("[|\\p{Cntrl}]+"), " ")
-            .replace(Regex("\\s+"), " ")
+        name.replace(NAME_FORBIDDEN_REGEX, " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
             .ifEmpty { "Studio PC" }
 
     internal fun sanitizeIp(lastIp: String): String =
-        lastIp.replace(Regex("[|\\p{Cntrl}\\s]+"), "")
+        lastIp.replace(IP_FORBIDDEN_REGEX, "")
 
     fun saveHost(prefs: SharedPreferences, name: String, mac: String, lastIp: String = ""): List<WolHostEntry> {
         val normMac = normalizeMac(mac) ?: return loadSavedHosts(prefs)

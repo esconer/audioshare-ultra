@@ -96,6 +96,7 @@ class UsbHandoffMonitor(
     private val pollIntervalMs: Long = POLL_INTERVAL_MS
 ) {
     private val appContext = context.applicationContext
+    private val debouncerLock = Any()
     private val debouncer = UsbHandoffDebouncer(debounceMs)
     private var monitorJob: Job? = null
 
@@ -115,33 +116,45 @@ class UsbHandoffMonitor(
         discoveredUsbHostIpProvider: () -> String? = { null },
         shouldProbeAdb: () -> Boolean = { true }
     ) {
-        if (monitorJob?.isActive == true) return
-        monitorJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                val port = portProvider().takeIf { it in 1..65535 } ?: DEFAULT_HOST_PORT
-                val raw = probeRawCandidate(
-                    port = port,
-                    discoveredUsbHostIp = discoveredUsbHostIpProvider(),
-                    shouldProbeAdb = shouldProbeAdb()
-                )
-                val stable = debouncer.update(raw, SystemClock.elapsedRealtime())
-                if (_availableCandidate.value != stable) {
-                    _availableCandidate.value = stable
+        synchronized(debouncerLock) {
+            if (monitorJob?.isActive == true) return
+            monitorJob = scope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    val port = portProvider().takeIf { it in 1..65535 } ?: DEFAULT_HOST_PORT
+                    val raw = probeRawCandidate(
+                        port = port,
+                        discoveredUsbHostIp = discoveredUsbHostIpProvider(),
+                        shouldProbeAdb = shouldProbeAdb()
+                    )
+                    synchronized(debouncerLock) {
+                        if (!isActive || monitorJob != coroutineContext[Job]) return@synchronized
+                        val stable = debouncer.update(raw, SystemClock.elapsedRealtime())
+                        if (_availableCandidate.value != stable) {
+                            _availableCandidate.value = stable
+                        }
+                    }
+                    delay(pollIntervalMs)
                 }
-                delay(pollIntervalMs)
             }
         }
     }
 
     fun stop() {
-        monitorJob?.cancel()
-        monitorJob = null
-        debouncer.reset()
+        val jobToCancel = synchronized(debouncerLock) {
+            val job = monitorJob
+            monitorJob = null
+            debouncer.reset()
+            _availableCandidate.value = null
+            job
+        }
+        jobToCancel?.cancel()
     }
 
     fun clearAvailableCandidate() {
-        debouncer.reset()
-        _availableCandidate.value = null
+        synchronized(debouncerLock) {
+            debouncer.reset()
+            _availableCandidate.value = null
+        }
     }
 
     /**

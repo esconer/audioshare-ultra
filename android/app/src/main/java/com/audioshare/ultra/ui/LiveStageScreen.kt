@@ -133,6 +133,7 @@ import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import com.audioshare.ultra.service.AudioEngineService
 import kotlin.math.sin
 
 private const val HALO_BAR_COUNT = 52
@@ -3123,8 +3124,8 @@ private fun PartyPeerTrimRow(
     }
 
     val effectiveDelayMs = (peer.delayMs + localDelayTrimMs).coerceIn(0, 2000)
-    val gainLabel = if (localGainDb >= 0f) {
-        "+${"%.1f".format(localGainDb)} dB"
+    val gainLabel = if (kotlin.math.abs(localGainDb) < 0.05f) {
+        "0.0 dB"
     } else {
         "${"%.1f".format(localGainDb)} dB"
     }
@@ -3212,7 +3213,7 @@ private fun PartyPeerTrimRow(
             }
         }
 
-        // Compact Gain Trim (-24 dB .. +6 dB)
+        // Compact Gain Trim (-24 dB .. 0 dB, attenuation-only)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -3240,15 +3241,18 @@ private fun PartyPeerTrimRow(
             onValueChange = { raw ->
                 isDraggingGain = true
                 val snapped = (raw * 2f).roundToInt() / 2f
-                localGainDb = snapped.coerceIn(-24f, 6f)
+                localGainDb = snapped.coerceIn(
+                    AudioEngineService.PARTY_PEER_GAIN_MIN_DB,
+                    AudioEngineService.PARTY_PEER_GAIN_MAX_DB
+                )
                 onUpdateTrim(localGainDb, localDelayTrimMs)
             },
             onValueChangeFinished = {
                 isDraggingGain = false
                 onUpdateTrim(localGainDb, localDelayTrimMs)
             },
-            valueRange = -24f..6f,
-            centerZero = true,
+            valueRange = AudioEngineService.PARTY_PEER_GAIN_MIN_DB..AudioEngineService.PARTY_PEER_GAIN_MAX_DB,
+            centerZero = false,
             defaultValue = 0f,
             accentColor = tokens.party,
             glowColor = tokens.party.copy(alpha = 0.25f),

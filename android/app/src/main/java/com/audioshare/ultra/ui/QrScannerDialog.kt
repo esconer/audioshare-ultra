@@ -52,6 +52,8 @@ import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+private val QR_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
+
 /**
  * Fully open-source embedded QR scanner: CameraX + ZXing Core, with no Google
  * Play Services dependency (F-Droid / GPL friendly).
@@ -289,7 +291,7 @@ fun QrScannerDialog(
                                                 val pin = uri.getQueryParameter("pin").orEmpty().trim()
                                                 if (host.isNotBlank() &&
                                                     host.length <= 64 &&
-                                                    host.matches(Regex("^[0-9a-fA-F.:\\[\\]]+$")) &&
+                                                    host.matches(QR_HOST_REGEX) &&
                                                     handled.compareAndSet(false, true)
                                                 ) {
                                                     ContextCompat.getMainExecutor(ctx).execute {

@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
         // String literal + numeric API 37 guard compiles cleanly across SDK 34..37.
         const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
         const val API_LEVEL_ANDROID_17 = 37
+        private val DEEP_LINK_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
 
         fun hasLocalNetworkPermission(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < API_LEVEL_ANDROID_17) return true
@@ -137,7 +138,7 @@ class MainActivity : ComponentActivity() {
                 val scannedHost = uri.getQueryParameter("host")?.trim()
                 if (!scannedHost.isNullOrEmpty() &&
                     scannedHost.length <= 64 &&
-                    scannedHost.matches(Regex("^[0-9a-fA-F.:\\[\\]]+$"))
+                    scannedHost.matches(DEEP_LINK_HOST_REGEX)
                 ) {
                     val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
                     val rawPinParam = uri.getQueryParameter("pin")

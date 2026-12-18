@@ -79,6 +79,36 @@ data class RouteAudioProfile(
                 nightMode = nightMode
             )
         }
+
+        fun legacyRouteKeys(route: AudioOutputRoute): List<String> = when (route) {
+            AudioOutputRoute.BLUETOOTH -> listOf("Bluetooth")
+            AudioOutputRoute.WIRED -> listOf("Wired", "USB")
+            AudioOutputRoute.SPEAKER -> listOf("Speaker")
+        }
+
+        fun loadFromPrefs(
+            prefs: android.content.SharedPreferences,
+            route: AudioOutputRoute
+        ): RouteAudioProfile? {
+            deserialize(prefs.getString("route_profile_${route.name}", null))?.let { return it }
+            for (legacyKey in legacyRouteKeys(route)) {
+                if (prefs.getBoolean("route_prof_${legacyKey}_saved", false)) {
+                    return RouteAudioProfile(
+                        bassDb = prefs.getFloat("route_prof_${legacyKey}_bass", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        midDb = prefs.getFloat("route_prof_${legacyKey}_vocal", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        trebleDb = prefs.getFloat("route_prof_${legacyKey}_treble", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        preampDb = prefs.getFloat("route_prof_${legacyKey}_preamp", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+                        crossfeed = false,
+                        nightMode = false
+                    )
+                }
+            }
+            return null
+        }
     }
 }
 
@@ -501,28 +531,11 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun routeProfilePrefKey(route: AudioOutputRoute): String = "route_profile_${route.name}"
 
-    private fun legacyRouteKeys(route: AudioOutputRoute): List<String> = when (route) {
-        AudioOutputRoute.BLUETOOTH -> listOf("Bluetooth")
-        AudioOutputRoute.WIRED -> listOf("Wired", "USB")
-        AudioOutputRoute.SPEAKER -> listOf("Speaker")
-    }
+    private fun legacyRouteKeys(route: AudioOutputRoute): List<String> =
+        RouteAudioProfile.legacyRouteKeys(route)
 
-    fun loadRouteAudioProfile(route: AudioOutputRoute): RouteAudioProfile? {
-        RouteAudioProfile.deserialize(prefs.getString(routeProfilePrefKey(route), null))?.let { return it }
-        for (legacyKey in legacyRouteKeys(route)) {
-            if (prefs.getBoolean("route_prof_${legacyKey}_saved", false)) {
-                return RouteAudioProfile(
-                    bassDb = prefs.getFloat("route_prof_${legacyKey}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-                    midDb = prefs.getFloat("route_prof_${legacyKey}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-                    trebleDb = prefs.getFloat("route_prof_${legacyKey}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-                    preampDb = prefs.getFloat("route_prof_${legacyKey}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
-                    crossfeed = false,
-                    nightMode = false
-                )
-            }
-        }
-        return null
-    }
+    fun loadRouteAudioProfile(route: AudioOutputRoute): RouteAudioProfile? =
+        RouteAudioProfile.loadFromPrefs(prefs, route)
 
     fun saveRouteAudioProfile(route: AudioOutputRoute, profile: RouteAudioProfile) {
         prefs.edit().putString(routeProfilePrefKey(route), profile.serialize()).apply()

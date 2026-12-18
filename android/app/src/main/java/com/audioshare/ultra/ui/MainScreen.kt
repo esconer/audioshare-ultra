@@ -140,7 +140,8 @@ private fun buildAndroidDiagnosticsReport(context: Context): String? {
 
 private fun detectActiveOutputRoute(context: Context): String {
     val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return "Speaker"
-    val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return "Speaker"
+    val outputs = AudioEngineService.getMediaOutputDevices(am)
+    if (outputs.isEmpty()) return "Speaker"
     val hasBt = outputs.any { d ->
         d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
             (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
@@ -244,7 +245,9 @@ private fun MainScreenContent(
 
     fun applyDspLive(updatePreamp: Boolean = false) {
         val snap = vm.uiState.value
-        if (updatePreamp || !AudioEngineService.isLocallyMutedState) {
+        if ((updatePreamp || !AudioEngineService.isLocallyMutedState) &&
+            !AudioEngineService.isFocusAttenuatedState
+        ) {
             AudioEngineService.nativeSetGainDb(snap.preampGainDb)
         }
         AudioEngineService.nativeConfigureDsp(
@@ -1516,7 +1519,7 @@ private fun MainScreenContent(
                             val snap = vm.uiState.value
                             if (snap.isConnected && snap.sharePhoneMic) {
                                 val saved = djSavedPreamp ?: snap.preampGainDb.also { djSavedPreamp = it }
-                                if (!AudioEngineService.isLocallyMutedState) {
+                                if (!AudioEngineService.isLocallyMutedState && !AudioEngineService.isFocusAttenuatedState) {
                                     AudioEngineService.nativeSetGainDb((saved - 12f).coerceAtLeast(-96f))
                                 }
                                 if (isMicMuted) {
@@ -1534,7 +1537,7 @@ private fun MainScreenContent(
                         onDjDuckEnd = {
                             if (djSavedPreamp != null) {
                                 djSavedPreamp = null
-                                if (!AudioEngineService.isLocallyMutedState) {
+                                if (!AudioEngineService.isLocallyMutedState && !AudioEngineService.isFocusAttenuatedState) {
                                     AudioEngineService.nativeSetGainDb(vm.uiState.value.preampGainDb)
                                 }
                             }
@@ -1929,7 +1932,18 @@ private fun MainScreenContent(
 
     if (showRouteProfileDialog) {
         val outputRoute = state.activeAudioOutputRoute
-        val savedProf = vm.loadRouteAudioProfile(outputRoute)
+        val savedProf = remember(
+            outputRoute,
+            state.perRouteProfilesEnabled,
+            state.preampGainDb,
+            state.bassDb,
+            state.vocalDb,
+            state.trebleDb,
+            state.crossfeed,
+            state.nightMode
+        ) {
+            vm.loadRouteAudioProfile(outputRoute)
+        }
         val isBtRoute = outputRoute == AudioOutputRoute.BLUETOOTH || state.btEarbudsDetected
         AlertDialog(
             onDismissRequest = { showRouteProfileDialog = false },
