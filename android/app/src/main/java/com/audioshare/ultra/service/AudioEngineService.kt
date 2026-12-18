@@ -332,8 +332,15 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             private set
 
         @Volatile
+        var activeHostAddr: String = ""
+            private set
+
+        @Volatile
         var uiVisible: Boolean = false
             internal set
+
+        @Volatile
+        private var activeService: AudioEngineService? = null
 
         fun shouldKeepScannerActive(
             hasLocalNetPerm: Boolean,
@@ -359,6 +366,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 mediaStyleEnabled = mediaStyleEnabled
             )
             runCatching { nativeSetScannerPaused(!keepActive) }
+            activeService?.syncServiceMulticastLock(keepActive)
         }
 
         @Volatile
@@ -780,9 +788,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var highPerfWifiLock: WifiManager.WifiLock? = null
+    private val serviceMulticastLockGuard = Any()
+    private var serviceMulticastLock: WifiManager.MulticastLock? = null
+
+    internal fun syncServiceMulticastLock(keepActive: Boolean) {
+        synchronized(serviceMulticastLockGuard) {
+            if (keepActive && !serviceDestroyed) {
+                val lock = serviceMulticastLock ?: runCatching {
+                    val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    wifiMgr?.createMulticastLock("AudioShareUltra::ServiceDiscoveryMulticastLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }.getOrNull()?.also { serviceMulticastLock = it }
+                runCatching { lock?.let { if (!it.isHeld) it.acquire() } }
+            } else {
+                runCatching { serviceMulticastLock?.let { if (it.isHeld) it.release() } }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        activeService = this
         runCatching {
             val crashPath = java.io.File(filesDir, "audioshare-ultra-crash.log").absolutePath
             nativeInstallCrashHook(crashPath)
@@ -1013,7 +1040,6 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val telemetry = runCatching { nativeGetTelemetry() }.getOrNull()
                 if (telemetry != null) {
                     updateProtocolMismatchFromTelemetry(telemetry)
-                    QuickConnectTileService.requestTileUpdate(this@AudioEngineService)
                 }
                 val silenceSec = telemetry?.getOrElse(6) { 0L } ?: 0L
                 if (silenceSec >= 300L) {
@@ -1046,11 +1072,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (hostAddr.isNotBlank()) {
                 runOnEngine {
                     if (runCatching { nativeFillTelemetry(metadataTelemetryBuf) }.getOrDefault(false)) {
-                        val prevLatency = latestLatencyMs
-                        val nextLatency = updateLiveLatencyFromTelemetry(metadataTelemetryBuf)
-                        if (nextLatency != prevLatency) {
-                            QuickConnectTileService.requestTileUpdate(applicationContext)
-                        }
+                        updateLiveLatencyFromTelemetry(metadataTelemetryBuf)
                     }
                     val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }
                         .getOrNull()
@@ -1129,6 +1151,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             isClientConnecting = false
             isStreaming = false
             activeStreamIsUsb = false
+            activeHostAddr = ""
             syncScannerPauseState(this)
             isLocallyMuted = false
             remoteMediaPlaying = true
@@ -1580,6 +1603,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         currentHostAddr = hostAddr
         currentIsUsb = isUsb
         activeStreamIsUsb = isUsb
+        activeHostAddr = hostAddr
         isLocallyMuted = false
         lostAudioFocus = false
         focusAttenuated = false
@@ -1698,6 +1722,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isStreaming = started
         if (!started) {
             activeStreamIsUsb = false
+            activeHostAddr = ""
             syncScannerPauseState(this)
             // Stop any previously-running ClientEngine (e.g. if the user tried
             // switching to an invalid host address while Party/Mic was active,
@@ -3406,6 +3431,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         isClientConnecting = false
         isStreaming = false
         activeStreamIsUsb = false
+        activeHostAddr = ""
         syncScannerPauseState(this)
         sleepDeadlineElapsedMs = 0L
         sleepHandler.removeCallbacks(sleepTickRunnable)
@@ -3421,6 +3447,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         adpfHandler.removeCallbacks(adpfRefreshRunnable)
         closeAdpfHintSession()
         stopThermalMonitoring()
+        syncServiceMulticastLock(false)
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
@@ -3456,6 +3483,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     override fun onDestroy() {
         serviceDestroyed = true
+        syncServiceMulticastLock(false)
+        if (activeService === this) {
+            activeService = null
+        }
         stopStreamAndService()
         super.onDestroy()
     }

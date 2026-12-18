@@ -5,34 +5,41 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.ui.HostPinStore
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class QuickConnectTileService : TileService() {
 
     companion object {
-        private const val TILE_UPDATE_THROTTLE_MS = 2_000L
-        private val lastTileUpdateElapsedMs = AtomicLong(0L)
+        private data class TileStateKey(
+            val isStreaming: Boolean,
+            val isClientConnecting: Boolean,
+            val isUsb: Boolean,
+            val hostAddr: String
+        )
+
+        private val lastRequestedState = AtomicReference<TileStateKey?>(null)
 
         /**
-         * Requests a Quick Settings tile refresh on API 24+.
-         * Throttled to at most once every ~2s on latency updates; pass
-         * [immediate] = true for connect/disconnect state transitions.
+         * Requests a Quick Settings tile refresh on API 24+ only when discrete
+         * stream state changes (connected/disconnected, connecting, transport
+         * mode, or host address). Live latency is read on-demand in
+         * [onStartListening] when the user opens the Quick Settings shade.
          */
+        @Suppress("UNUSED_PARAMETER")
         fun requestTileUpdate(context: Context, immediate: Boolean = false) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-            val now = SystemClock.elapsedRealtime()
-            if (!immediate) {
-                val prev = lastTileUpdateElapsedMs.get()
-                if (now - prev < TILE_UPDATE_THROTTLE_MS) return
-                if (!lastTileUpdateElapsedMs.compareAndSet(prev, now)) return
-            } else {
-                lastTileUpdateElapsedMs.set(now)
-            }
+            val nextState = TileStateKey(
+                isStreaming = AudioEngineService.isStreaming,
+                isClientConnecting = AudioEngineService.isClientConnecting,
+                isUsb = AudioEngineService.activeStreamIsUsb,
+                hostAddr = AudioEngineService.activeHostAddr
+            )
+            val prevState = lastRequestedState.getAndSet(nextState)
+            if (prevState == nextState) return
             val appCtx = context.applicationContext ?: context
             runCatching {
                 TileService.requestListeningState(

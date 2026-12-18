@@ -78,11 +78,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
-import com.audioshare.ultra.service.QuickConnectTileService
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.Dispatchers
@@ -767,6 +767,23 @@ private fun MainScreenContent(
         }
     }
 
+    // Pause UsbHandoffMonitor polling whenever the UI is not visible (ON_STOP).
+    DisposableEffect(lifecycleOwner, vm) {
+        vm.setUiVisible(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> vm.setUiVisible(true)
+                Lifecycle.Event.ON_STOP -> vm.setUiVisible(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.setUiVisible(false)
+        }
+    }
+
     // Service Broadcast Receiver
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
@@ -1014,9 +1031,6 @@ private fun MainScreenContent(
                     continue
                 }
                 AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
-                if (AudioEngineService.isStreaming) {
-                    QuickConnectTileService.requestTileUpdate(context)
-                }
                 vm.updateTelemetry(telemetryBuf)
                 val authErrs = telemetryBuf.getOrElse(5) { 0L }
                 val afterSnap = vm.uiState.value

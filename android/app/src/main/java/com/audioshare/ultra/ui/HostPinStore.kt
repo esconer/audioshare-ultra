@@ -2,6 +2,7 @@ package com.audioshare.ultra.ui
 
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
@@ -9,6 +10,8 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -44,10 +47,18 @@ internal object HostPinStore {
     @Volatile
     private var legacyHostPinsMigrated: Boolean = false
 
-    private data class DecryptedPin(
-        val value: String,
-        val wasLegacyPlaintext: Boolean
-    )
+    @Volatile
+    private var keystoreUnavailable: Boolean = false
+
+    private sealed interface DecryptResult {
+        data class Success(
+            val value: String,
+            val wasLegacyPlaintext: Boolean
+        ) : DecryptResult
+
+        data object Corrupted : DecryptResult
+        data object TransientError : DecryptResult
+    }
 
     internal fun normalizeHost(host: String): String {
         val raw = host.trim().lowercase()
@@ -119,44 +130,59 @@ internal object HostPinStore {
         return ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
-    private fun encryptForStorage(plaintext: String): String = synchronized(keystoreLock) {
-        try {
-            encryptOnceLocked(plaintext)
-        } catch (e: GeneralSecurityException) {
-            Log.w(TAG, "Keystore encryption failed; regenerating key and retrying once", e)
-            deleteSecretKeyLocked()
+    private fun encryptForStorage(plaintext: String): String {
+        if (keystoreUnavailable) return plaintext
+        return synchronized(keystoreLock) {
+            if (keystoreUnavailable) return@synchronized plaintext
             try {
                 encryptOnceLocked(plaintext)
-            } catch (retryErr: Exception) {
-                Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                Log.w(TAG, "Keystore key permanently invalidated; regenerating key and retrying once", e)
+                deleteSecretKeyLocked()
+                try {
+                    encryptOnceLocked(plaintext)
+                } catch (retryErr: Exception) {
+                    keystoreUnavailable = true
+                    Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+                    plaintext
+                }
+            } catch (e: UnrecoverableKeyException) {
+                Log.w(TAG, "Keystore key unrecoverable; regenerating key and retrying once", e)
+                deleteSecretKeyLocked()
+                try {
+                    encryptOnceLocked(plaintext)
+                } catch (retryErr: Exception) {
+                    keystoreUnavailable = true
+                    Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+                    plaintext
+                }
+            } catch (e: ProviderException) {
+                keystoreUnavailable = true
+                Log.w(TAG, "OEM Keystore provider error; preserving existing key and falling back to plaintext storage", e)
+                plaintext
+            } catch (e: GeneralSecurityException) {
+                keystoreUnavailable = true
+                Log.w(TAG, "Keystore security error; preserving existing key and falling back to plaintext storage", e)
+                plaintext
+            } catch (e: IOException) {
+                keystoreUnavailable = true
+                Log.w(TAG, "Keystore I/O error during encryption; preserving existing key and falling back to plaintext storage", e)
                 plaintext
             }
-        } catch (e: ProviderException) {
-            Log.w(TAG, "OEM Keystore provider error; regenerating key and retrying once", e)
-            deleteSecretKeyLocked()
-            try {
-                encryptOnceLocked(plaintext)
-            } catch (retryErr: Exception) {
-                Log.w(TAG, "OEM Keystore retry failed; falling back to plaintext storage", retryErr)
-                plaintext
-            }
-        } catch (e: IOException) {
-            Log.w(TAG, "Keystore I/O error during encryption; falling back to plaintext storage", e)
-            plaintext
         }
     }
 
-    private fun decryptFromStorage(stored: String): DecryptedPin? {
+    private fun decryptFromStorage(stored: String): DecryptResult {
         if (!stored.startsWith(ENC_PREFIX)) {
-            return DecryptedPin(value = stored, wasLegacyPlaintext = true)
+            return DecryptResult.Success(value = stored, wasLegacyPlaintext = true)
         }
         return synchronized(keystoreLock) {
             try {
                 val encoded = stored.substring(ENC_PREFIX.length)
                 val combined = Base64.decode(encoded, Base64.NO_WRAP)
                 if (combined.size < GCM_IV_LENGTH_BYTES + GCM_TAG_LENGTH_BYTES) {
-                    Log.w(TAG, "Encrypted host PIN payload truncated; clearing unreadable value")
-                    return@synchronized null
+                    Log.w(TAG, "Encrypted host PIN payload truncated; marking corrupted")
+                    return@synchronized DecryptResult.Corrupted
                 }
                 val iv = combined.copyOfRange(0, GCM_IV_LENGTH_BYTES)
                 val ciphertext = combined.copyOfRange(GCM_IV_LENGTH_BYTES, combined.size)
@@ -164,22 +190,25 @@ internal object HostPinStore {
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
                 val plainBytes = cipher.doFinal(ciphertext)
-                DecryptedPin(
+                DecryptResult.Success(
                     value = String(plainBytes, Charsets.UTF_8),
                     wasLegacyPlaintext = false
                 )
-            } catch (e: GeneralSecurityException) {
-                Log.w(TAG, "Keystore decryption failed for stored host PIN", e)
-                null
-            } catch (e: ProviderException) {
-                Log.w(TAG, "OEM Keystore provider error during decryption", e)
-                null
+            } catch (e: AEADBadTagException) {
+                Log.w(TAG, "Ciphertext authentication tag mismatch for stored host PIN; marking corrupted", e)
+                DecryptResult.Corrupted
             } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "Malformed base64 payload in stored host PIN", e)
-                null
+                Log.w(TAG, "Malformed base64/IV payload in stored host PIN; marking corrupted", e)
+                DecryptResult.Corrupted
+            } catch (e: GeneralSecurityException) {
+                Log.w(TAG, "Keystore decryption failed for stored host PIN; preserving stored entry", e)
+                DecryptResult.TransientError
+            } catch (e: ProviderException) {
+                Log.w(TAG, "OEM Keystore provider error during decryption; preserving stored entry", e)
+                DecryptResult.TransientError
             } catch (e: IOException) {
-                Log.w(TAG, "Keystore I/O error during decryption", e)
-                null
+                Log.w(TAG, "Keystore I/O error during decryption; preserving stored entry", e)
+                DecryptResult.TransientError
             }
         }
     }
@@ -241,20 +270,24 @@ internal object HostPinStore {
         if (normHost.isEmpty()) return null
         val key = keyFor(normHost)
         val raw = prefs.getString(key, null) ?: return null
-        val decrypted = decryptFromStorage(raw)
-        if (decrypted == null) {
-            if (raw.startsWith(ENC_PREFIX)) {
-                prefs.edit().remove(key).apply()
+        return when (val decrypted = decryptFromStorage(raw)) {
+            is DecryptResult.Corrupted -> {
+                if (raw.startsWith(ENC_PREFIX)) {
+                    prefs.edit().remove(key).apply()
+                }
+                null
             }
-            return null
-        }
-        if (decrypted.wasLegacyPlaintext) {
-            val encrypted = encryptForStorage(decrypted.value)
-            if (encrypted.startsWith(ENC_PREFIX)) {
-                prefs.edit().putString(key, encrypted).apply()
+            is DecryptResult.TransientError -> null
+            is DecryptResult.Success -> {
+                if (decrypted.wasLegacyPlaintext && !keystoreUnavailable) {
+                    val encrypted = encryptForStorage(decrypted.value)
+                    if (encrypted.startsWith(ENC_PREFIX)) {
+                        prefs.edit().putString(key, encrypted).apply()
+                    }
+                }
+                decrypted.value
             }
         }
-        return decrypted.value
     }
 
     /**

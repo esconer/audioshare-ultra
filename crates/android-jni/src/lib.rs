@@ -1128,6 +1128,18 @@ fn compute_max_peer_delay_ms(
             .map(|p| effective_peer_delay_ms(p.delay_ms, p.delay_trim_ms.saturating_neg()))
             .max()
             .unwrap_or(0)
+    } else if listener_ips == 1 {
+        // When a single peer has a positive delay trim (e.g. a Bluetooth
+        // receiver with delay_ms=145ms and delay_trim_ms=+30ms), anchor
+        // base_group_delay_ms to that peer's own reported delay (capped to
+        // 0..=510 ms) so party_peer_stream_id emits (delay_ms + trim) / 2
+        // instead of trim / 2.
+        peers
+            .values()
+            .filter(|p| p.delay_trim_ms > 0)
+            .map(|p| p.delay_ms.min(510))
+            .max()
+            .unwrap_or(0)
     } else {
         0
     }
@@ -4687,8 +4699,45 @@ mod tests {
         // Shared group ceiling T_group = max_j (reported_delay_ms - delay_trim_ms).max(0):
         // p1: (100 - 45) = 55 ms, p2: (120 - (-30)) = 150 ms -> group ceiling = 150 ms.
         assert_eq!(compute_max_peer_delay_ms(2, &peers), 150);
-        // Single listener still reports 0 ms group sync delay.
+        // Single listener with zero/negative trim reports 0 ms group sync delay.
+        let mut zero_trim_peers = HashMap::new();
+        zero_trim_peers.insert(p2, *peers.get(&p2).unwrap());
+        assert_eq!(compute_max_peer_delay_ms(1, &zero_trim_peers), 0);
+    }
+
+    #[test]
+    fn test_single_bt_peer_positive_delay_trim_includes_peer_delay() {
+        let now = Instant::now();
+        let static_targets: Vec<SocketAddr> = Vec::new();
+        let mut peers = initial_party_peers(&static_targets, now);
+        let bt_peer: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+
+        assert!(update_party_peer_feedback(&mut peers, bt_peer, 145, 0, 1, false, &static_targets, now));
+
+        // Zero or negative trim on a single peer keeps base_group_delay_ms = 0.
         assert_eq!(compute_max_peer_delay_ms(1, &peers), 0);
+        assert_eq!(party_peer_stream_id(0, 0), 0);
+
+        let mut trims = HashMap::new();
+        trims.insert(bt_peer.ip(), PartyPeerTrim { gain_db: 0.0, delay_trim_ms: -20 });
+        apply_party_peer_trims(&mut peers, &trims);
+        assert_eq!(compute_max_peer_delay_ms(1, &peers), 0);
+        assert_eq!(party_peer_stream_id(0, -20), 0);
+
+        // Positive trim (+30 ms) on a single BT peer (145 ms) anchors
+        // base_group_delay_ms = 145 ms -> stream_id = (145 + 30) / 2 = 87 (174 ms).
+        trims.insert(bt_peer.ip(), PartyPeerTrim { gain_db: 0.0, delay_trim_ms: 30 });
+        apply_party_peer_trims(&mut peers, &trims);
+        let base_group_delay_ms = compute_max_peer_delay_ms(1, &peers);
+        assert_eq!(base_group_delay_ms, 145);
+        let stream_id = party_peer_stream_id(base_group_delay_ms, 30);
+        assert_eq!(stream_id, 87);
+        assert_eq!(u16::from(stream_id) * 2, 174);
+
+        // High peer delay is capped to 510 ms before computing stream_id.
+        assert!(update_party_peer_feedback(&mut peers, bt_peer, 600, 0, 2, false, &static_targets, now));
+        assert_eq!(compute_max_peer_delay_ms(1, &peers), 510);
+        assert_eq!(party_peer_stream_id(510, 30), 255);
     }
 
     #[test]

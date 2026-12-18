@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
@@ -106,20 +107,43 @@ class UsbHandoffMonitor(
     private val _autoUsbHandoffEnabled = MutableStateFlow(initialAutoEnabled)
     val autoUsbHandoffEnabled: StateFlow<Boolean> = _autoUsbHandoffEnabled.asStateFlow()
 
+    private val uiVisibleFlow = MutableStateFlow(true)
+
     fun setAutoUsbHandoffEnabled(enabled: Boolean) {
         _autoUsbHandoffEnabled.value = enabled
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        uiVisibleFlow.value = visible
     }
 
     fun start(
         scope: CoroutineScope,
         portProvider: () -> Int = { DEFAULT_HOST_PORT },
         discoveredUsbHostIpProvider: () -> String? = { null },
-        shouldProbeAdb: () -> Boolean = { true }
+        shouldProbeAdb: () -> Boolean = { true },
+        isConnectedProvider: () -> Boolean = { false },
+        isAlreadyOnUsbProvider: () -> Boolean = { false }
     ) {
         synchronized(debouncerLock) {
             if (monitorJob?.isActive == true) return
             monitorJob = scope.launch(Dispatchers.IO) {
                 while (isActive) {
+                    if (!uiVisibleFlow.value) {
+                        uiVisibleFlow.first { it }
+                        if (!isActive) break
+                    }
+                    if (isAlreadyOnUsbProvider()) {
+                        synchronized(debouncerLock) {
+                            if (!isActive || monitorJob != coroutineContext[Job]) return@synchronized
+                            debouncer.reset()
+                            if (_availableCandidate.value != null) {
+                                _availableCandidate.value = null
+                            }
+                        }
+                        delay(IDLE_POLL_INTERVAL_MS)
+                        continue
+                    }
                     val port = portProvider().takeIf { it in 1..65535 } ?: DEFAULT_HOST_PORT
                     val raw = probeRawCandidate(
                         port = port,
@@ -133,7 +157,8 @@ class UsbHandoffMonitor(
                             _availableCandidate.value = stable
                         }
                     }
-                    delay(pollIntervalMs)
+                    val nextDelayMs = if (isConnectedProvider()) pollIntervalMs else IDLE_POLL_INTERVAL_MS
+                    delay(nextDelayMs)
                 }
             }
         }
@@ -176,6 +201,7 @@ class UsbHandoffMonitor(
         const val DEFAULT_HOST_PORT: Int = 65530
         const val DEBOUNCE_MS: Long = 1_500L
         const val POLL_INTERVAL_MS: Long = 1_500L
+        const val IDLE_POLL_INTERVAL_MS: Long = 5_000L
         private const val ADB_PROBE_TIMEOUT_MS: Int = 150
 
         fun isUsbTetherInterfaceName(name: String): Boolean {
@@ -226,10 +252,13 @@ class UsbHandoffMonitor(
         /**
          * Enumerates active OS network interfaces for USB tethering links
          * (`rndis0`, `ncm0`, `usb0`) with an RFC1918 IPv4 address.
+         * Requires a real discovered host beacon (`discoveredUsbHostIp`) on the
+         * USB tethering subnet; never synthesizes a speculative `.1` IP.
          */
         fun detectActiveUsbTethering(
             discoveredUsbHostIp: String? = null
         ): UsbHandoffCandidate.UsbTethering? = runCatching {
+            if (discoveredUsbHostIp.isNullOrBlank()) return@runCatching null
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
@@ -301,9 +330,10 @@ class UsbHandoffMonitor(
         }
 
         /**
-         * Resolves the PC host gateway IP on a USB tethering `/24` subnet.
-         * Prefers a discovered USB host IP on the same `/24` when available;
-         * otherwise falls back to the `.1` gateway (or `.2` if local IP is `.1`).
+         * Resolves the PC host IP on a USB tethering `/24` subnet.
+         * Returns the discovered USB host IP only when a real host beacon was
+         * discovered on the same RFC1918 `/24` subnet; returns `null` otherwise
+         * instead of synthesizing a speculative `.1`/`.2` IP.
          */
         fun deriveUsbTetherGatewayIp(
             localIp: String,
@@ -311,21 +341,18 @@ class UsbHandoffMonitor(
         ): String? {
             val local = parseIpv4Octets(localIp) ?: return null
             if (!isPrivateIpv4(local)) return null
-            if (!discoveredUsbHostIp.isNullOrBlank()) {
-                val bareDiscovered = AudioEngineService.extractHostAddress(discoveredUsbHostIp)
-                val disc = parseIpv4Octets(bareDiscovered)
-                if (disc != null &&
-                    isPrivateIpv4(disc) &&
-                    disc[0] == local[0] &&
-                    disc[1] == local[1] &&
-                    disc[2] == local[2] &&
-                    disc[3] != local[3]
-                ) {
-                    return bareDiscovered
-                }
+            if (discoveredUsbHostIp.isNullOrBlank()) return null
+            val bareDiscovered = AudioEngineService.extractHostAddress(discoveredUsbHostIp)
+            val disc = parseIpv4Octets(bareDiscovered) ?: return null
+            if (isPrivateIpv4(disc) &&
+                disc[0] == local[0] &&
+                disc[1] == local[1] &&
+                disc[2] == local[2] &&
+                disc[3] != local[3]
+            ) {
+                return bareDiscovered
             }
-            val hostOctet = if (local[3] == 1) 2 else 1
-            return "${local[0]}.${local[1]}.${local[2]}.$hostOctet"
+            return null
         }
 
         /**

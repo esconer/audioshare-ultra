@@ -348,9 +348,22 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             },
             shouldProbeAdb = {
                 val snap = _uiState.value
-                !(snap.isConnected && AudioEngineService.isLoopbackHost(snap.hostAddress))
+                !(snap.isConnected &&
+                    (AudioEngineService.activeStreamIsUsb ||
+                        AudioEngineService.isLoopbackHost(snap.hostAddress)))
+            },
+            isConnectedProvider = { _uiState.value.isConnected },
+            isAlreadyOnUsbProvider = {
+                val snap = _uiState.value
+                snap.isConnected &&
+                    (AudioEngineService.activeStreamIsUsb ||
+                        AudioEngineService.isLoopbackHost(snap.hostAddress))
             }
         )
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        usbHandoffMonitor.setUiVisible(visible)
     }
 
     fun setAutoUsbHandoffEnabled(enabled: Boolean) {

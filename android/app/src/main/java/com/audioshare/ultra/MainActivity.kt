@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity() {
         // On Android 17+ (API 37+), gate LAN UDP beacon discovery behind
         // ACCESS_LOCAL_NETWORK so we never probe the local subnet before consent.
         if (hasLocalNetworkPermission(this)) {
-            multicastLock?.let { if (!it.isHeld) it.acquire() }
+            runCatching { multicastLock?.let { if (!it.isHeld) it.acquire() } }
         }
         AudioEngineService.syncScannerPauseState(this)
     }
@@ -109,18 +109,19 @@ class MainActivity : ComponentActivity() {
         // Immediately enable LAN discovery if permission was just granted in-app
         // or via App Settings without requiring an Activity restart.
         if (hasLocalNetworkPermission(this)) {
-            multicastLock?.let { if (!it.isHeld) it.acquire() }
+            runCatching { multicastLock?.let { if (!it.isHeld) it.acquire() } }
         }
         AudioEngineService.syncScannerPauseState(this)
     }
 
     override fun onStop() {
         AudioEngineService.uiVisible = false
-        // Pause the background UDP scanner unless an active Wi-Fi stream with
-        // MediaStyle still needs live Now Playing beacon metadata.
+        // Sync scanner state (and service-owned MulticastLock) BEFORE releasing
+        // the Activity's MulticastLock so background MediaStyle streaming on
+        // Wi-Fi never loses multicast reception.
         AudioEngineService.syncScannerPauseState(this)
-        // Release the multicast lock once the UI is no longer visible.
-        multicastLock?.let { if (it.isHeld) it.release() }
+        // Release the Activity's multicast lock once the UI is no longer visible.
+        runCatching { multicastLock?.let { if (it.isHeld) it.release() } }
         super.onStop()
     }
 
@@ -180,7 +181,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        multicastLock?.let { if (it.isHeld) it.release() }
+        runCatching { multicastLock?.let { if (it.isHeld) it.release() } }
         super.onDestroy()
     }
 }
