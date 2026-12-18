@@ -929,6 +929,7 @@ pub(crate) fn effective_client_loss_permille(
 /// Worst effective loss across unmuted peers with fresh feedback (< 3 s),
 /// preventing a crashed/disconnecting peer from poisoning `LossGovernor`
 /// while awaiting the 10 s client expiry sweep.
+#[cfg(test)]
 pub(crate) fn worst_active_client_loss_permille<'a>(
     clients: impl IntoIterator<Item = &'a ConnectedClient>,
     now: Instant,
@@ -2442,6 +2443,7 @@ fn reconcile_peer_send_outcomes(
             cached_all_usb,
             cached_clean_wired_targets,
             cached_adaptive_wireless_targets,
+            None,
         );
         if map.is_empty() {
             *loss_governor = LossGovernor::new(Instant::now());
@@ -3602,25 +3604,31 @@ impl HostEngine {
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
     ) {
-        let (max_bt, max_downstream) = Self::client_delay_maxima(map);
+        let mut max_bt = 0u16;
+        let mut max_downstream = 0u16;
+        let mut max_true_loss = 0u16;
+        let mut max_late_drop = 0u16;
+        let mut max_jitter_p95 = 0u16;
+        let mut max_owd_grad = i16::MIN;
+        let mut any_unmuted = false;
+        for c in map.values() {
+            if c.muted {
+                continue;
+            }
+            any_unmuted = true;
+            max_bt = max_bt.max(c.bluetooth_delay_ms);
+            max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
+            max_true_loss = max_true_loss.max(c.true_loss_permille);
+            max_late_drop = max_late_drop.max(c.late_drop_permille);
+            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+        }
         telemetry
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
         telemetry
             .max_client_downstream_delay_ms
             .store(max_downstream, Ordering::Relaxed);
-        let mut max_true_loss = 0u16;
-        let mut max_late_drop = 0u16;
-        let mut max_jitter_p95 = 0u16;
-        let mut max_owd_grad = i16::MIN;
-        let mut any_unmuted = false;
-        for c in map.values().filter(|c| !c.muted) {
-            any_unmuted = true;
-            max_true_loss = max_true_loss.max(c.true_loss_permille);
-            max_late_drop = max_late_drop.max(c.late_drop_permille);
-            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
-            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
-        }
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);
@@ -3643,30 +3651,49 @@ impl HostEngine {
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
     ) {
+        let mut any_unmuted = false;
+        let mut any_gaming_lock = false;
+        let mut any_wifi = false;
+        let mut all_usb = true;
+        for c in map.values() {
+            if c.muted {
+                continue;
+            }
+            any_unmuted = true;
+            if c.gaming_lock {
+                any_gaming_lock = true;
+            }
+            if !c.is_usb {
+                any_wifi = true;
+                all_usb = false;
+            }
+        }
         telemetry
             .client_gaming_lock
-            .store(Self::any_client_gaming_lock(map), Ordering::Relaxed);
-        telemetry.any_wifi_client.store(
-            map.values().any(|c| !c.muted && !c.is_usb),
-            Ordering::Relaxed,
-        );
+            .store(any_gaming_lock, Ordering::Relaxed);
+        telemetry.any_wifi_client.store(any_wifi, Ordering::Relaxed);
         // Reuse the same unmuted-client predicate the TX loop caches in
         // `cached_all_usb`: an empty map or any Wi-Fi client disables the
         // low-latency USB fast path.
         telemetry
             .all_clients_usb
-            .store(Self::all_active_targets_are_usb(map), Ordering::Relaxed);
+            .store(any_unmuted && all_usb, Ordering::Relaxed);
     }
 
     /// Pure computation behind [`Self::refresh_gaming_lock_telemetry`].
     /// Muted clients receive no audio, so they cannot request framing.
+    #[cfg(test)]
     fn any_client_gaming_lock(map: &HashMap<SocketAddr, ConnectedClient>) -> bool {
         map.values().any(|c| !c.muted && c.gaming_lock)
     }
 
-    /// True when every unmuted client is on a USB-tethered subnet. Wired USB
-    /// links have ample headroom, so Smart Auto Tier 0 does not need to keep an
-    /// Opus encoder warm for a possible loss spike on those sessions.
+    /// Fused single-pass synchronization of all client-derived telemetry
+    /// atomics, target lists, transport-tier partitions, and (optionally)
+    /// fresh-feedback worst loss while holding the `clients` mutex.
+    ///
+    /// Replaces 9+ separate `HashMap::values()` scans with one pass over
+    /// `map.values()`, preserving identical outputs for every telemetry atomic,
+    /// delay maximum, USB/Wi-Fi flag, target list, and fresh worst-loss value.
     fn sync_targets_and_telemetry(
         map: &HashMap<SocketAddr, ConnectedClient>,
         telemetry: &HostTelemetry,
@@ -3674,19 +3701,100 @@ impl HostEngine {
         cached_all_usb: &mut bool,
         cached_clean_wired_targets: &mut Vec<SocketAddr>,
         cached_adaptive_wireless_targets: &mut Vec<SocketAddr>,
-    ) {
-        Self::refresh_client_delay_telemetry(map, telemetry);
-        Self::refresh_gaming_lock_telemetry(map, telemetry);
+        now_for_loss: Option<Instant>,
+    ) -> u16 {
         cached_targets.clear();
-        cached_targets.extend(map.values().filter(|c| !c.muted).map(|c| c.addr));
-        *cached_all_usb = Self::all_active_targets_are_usb(map);
-        split_peers_by_transport_tier(
-            map.values(),
-            cached_clean_wired_targets,
-            cached_adaptive_wireless_targets,
+        cached_clean_wired_targets.clear();
+        cached_adaptive_wireless_targets.clear();
+
+        let mut any_unmuted = false;
+        let mut all_usb = true;
+        let mut any_wifi = false;
+        let mut any_gaming_lock = false;
+        let mut max_bt = 0u16;
+        let mut max_downstream = 0u16;
+        let mut max_true_loss = 0u16;
+        let mut max_late_drop = 0u16;
+        let mut max_jitter_p95 = 0u16;
+        let mut max_owd_grad = i16::MIN;
+        let mut worst_loss_permille = 0u16;
+
+        for c in map.values() {
+            if c.muted {
+                continue;
+            }
+            any_unmuted = true;
+            cached_targets.push(c.addr);
+
+            if !c.is_usb {
+                all_usb = false;
+                any_wifi = true;
+            }
+            if c.gaming_lock {
+                any_gaming_lock = true;
+            }
+
+            max_bt = max_bt.max(c.bluetooth_delay_ms);
+            max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
+            max_true_loss = max_true_loss.max(c.true_loss_permille);
+            max_late_drop = max_late_drop.max(c.late_drop_permille);
+            max_jitter_p95 = max_jitter_p95.max(c.jitter_p95_us);
+            max_owd_grad = max_owd_grad.max(c.owd_gradient_ms_x10);
+
+            match classify_peer_transport_tier(c) {
+                TxTransportTier::CleanWired => cached_clean_wired_targets.push(c.addr),
+                TxTransportTier::AdaptiveWireless => cached_adaptive_wireless_targets.push(c.addr),
+            }
+
+            if let Some(now) = now_for_loss {
+                if now.saturating_duration_since(c.last_seen) < Duration::from_secs(3) {
+                    let eff = effective_client_loss_permille(
+                        c.fec_rate_permille,
+                        c.true_loss_permille,
+                        c.late_drop_permille,
+                    );
+                    worst_loss_permille = worst_loss_permille.max(eff);
+                }
+            }
+        }
+
+        let effective_all_usb = any_unmuted && all_usb;
+        *cached_all_usb = effective_all_usb;
+
+        telemetry
+            .max_client_bt_delay_ms
+            .store(max_bt, Ordering::Relaxed);
+        telemetry
+            .max_client_downstream_delay_ms
+            .store(max_downstream, Ordering::Relaxed);
+        telemetry
+            .max_client_true_loss_permille
+            .store(max_true_loss, Ordering::Relaxed);
+        telemetry
+            .max_client_late_drop_permille
+            .store(max_late_drop, Ordering::Relaxed);
+        telemetry
+            .max_client_jitter_p95_us
+            .store(max_jitter_p95, Ordering::Relaxed);
+        telemetry.max_client_owd_gradient_ms_x10.store(
+            if any_unmuted { max_owd_grad } else { 0 },
+            Ordering::Relaxed,
         );
+        telemetry
+            .client_gaming_lock
+            .store(any_gaming_lock, Ordering::Relaxed);
+        telemetry.any_wifi_client.store(any_wifi, Ordering::Relaxed);
+        telemetry
+            .all_clients_usb
+            .store(effective_all_usb, Ordering::Relaxed);
+
+        worst_loss_permille
     }
 
+    /// True when every unmuted client is on a USB-tethered subnet. Wired USB
+    /// links have ample headroom, so Smart Auto Tier 0 does not need to keep an
+    /// Opus encoder warm for a possible loss spike on those sessions.
+    #[cfg(test)]
     fn all_active_targets_are_usb(map: &HashMap<SocketAddr, ConnectedClient>) -> bool {
         let mut any = false;
         for client in map.values() {
@@ -3705,19 +3813,17 @@ impl HostEngine {
     ///
     /// Returns `(max_bt, max_downstream)`. Muted clients are excluded from
     /// both because the host no longer sends them audio.
+    #[cfg(test)]
     fn client_delay_maxima(map: &HashMap<SocketAddr, ConnectedClient>) -> (u16, u16) {
-        let max_bt = map
-            .values()
-            .filter(|c| !c.muted)
-            .map(|c| c.bluetooth_delay_ms)
-            .max()
-            .unwrap_or(0);
-        let max_downstream = map
-            .values()
-            .filter(|c| !c.muted)
-            .map(|c| c.bluetooth_delay_ms.max(c.hardware_delay_ms))
-            .max()
-            .unwrap_or(0);
+        let mut max_bt = 0u16;
+        let mut max_downstream = 0u16;
+        for c in map.values() {
+            if c.muted {
+                continue;
+            }
+            max_bt = max_bt.max(c.bluetooth_delay_ms);
+            max_downstream = max_downstream.max(c.bluetooth_delay_ms.max(c.hardware_delay_ms));
+        }
         (max_bt, max_downstream)
     }
 
@@ -4494,22 +4600,19 @@ impl HostEngine {
         let mut cached_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_clean_wired_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_adaptive_wireless_targets: Vec<SocketAddr> = Vec::with_capacity(8);
-        let mut cached_all_usb = {
+        let mut cached_all_usb = false;
+        {
             let map = clients.lock().unwrap_or_else(|e| e.into_inner());
-            for c in map.values() {
-                if !c.muted {
-                    cached_targets.push(c.addr);
-                }
-            }
-            let all_usb = Self::all_active_targets_are_usb(&map);
-            telemetry.all_clients_usb.store(all_usb, Ordering::Relaxed);
-            split_peers_by_transport_tier(
-                map.values(),
+            Self::sync_targets_and_telemetry(
+                &map,
+                &telemetry,
+                &mut cached_targets,
+                &mut cached_all_usb,
                 &mut cached_clean_wired_targets,
                 &mut cached_adaptive_wireless_targets,
+                None,
             );
-            all_usb
-        };
+        }
         // Cache the session key locally. The UI swaps it through
         // `set_session_key`/`set_encryption_pin`, which bump `key_version`; the
         // loop only re-locks the key mutex when the version actually changes.
@@ -4624,20 +4727,14 @@ impl HostEngine {
             let current_clients_version = clients_version.load(Ordering::Acquire);
             if current_clients_version != clients_version_seen {
                 let map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                cached_targets.clear();
-                for c in map.values() {
-                    if !c.muted {
-                        cached_targets.push(c.addr);
-                    }
-                }
-                cached_all_usb = Self::all_active_targets_are_usb(&map);
-                telemetry
-                    .all_clients_usb
-                    .store(cached_all_usb, Ordering::Relaxed);
-                split_peers_by_transport_tier(
-                    map.values(),
+                Self::sync_targets_and_telemetry(
+                    &map,
+                    &telemetry,
+                    &mut cached_targets,
+                    &mut cached_all_usb,
                     &mut cached_clean_wired_targets,
                     &mut cached_adaptive_wireless_targets,
+                    None,
                 );
                 if map.is_empty() {
                     loss_governor = LossGovernor::new(Instant::now());
@@ -4702,14 +4799,6 @@ impl HostEngine {
                 // on the non-RT `as-ultra-output-watch` thread.
                 let generation = output_generation.load(Ordering::Acquire);
                 let device_changed = generation != bound_output_generation;
-                let latest_name = if device_changed {
-                    latest_output_name
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                } else {
-                    bound_output_name.clone()
-                };
                 let target_pid = app_routing::windows_target_capture_pid();
                 let pid_changed = target_pid != bound_target_pid;
                 // `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` is endpoint-independent,
@@ -4758,7 +4847,12 @@ impl HostEngine {
                         spawn_loopback()
                     };
                     if active_stream.is_some() {
-                        bound_output_name = latest_name;
+                        if device_changed {
+                            bound_output_name = latest_output_name
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                        }
                         bound_output_generation = generation;
                         bound_target_pid = effective_pid;
                         capture_heartbeat_ms.store(now_ms, Ordering::Relaxed);
@@ -4887,7 +4981,15 @@ impl HostEngine {
                     telemetry
                         .active_clients_count
                         .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
+                    Self::sync_targets_and_telemetry(
+                        &map,
+                        &telemetry,
+                        &mut cached_targets,
+                        &mut cached_all_usb,
+                        &mut cached_clean_wired_targets,
+                        &mut cached_adaptive_wireless_targets,
+                        None,
+                    );
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -5097,8 +5199,15 @@ impl HostEngine {
                         // clients do not receive audio, so they cannot drive
                         // the governor.
                         let now_fb = Instant::now();
-                        let raw_worst = worst_active_client_loss_permille(map.values(), now_fb);
-                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
+                        let raw_worst = Self::sync_targets_and_telemetry(
+                            &map,
+                            &telemetry,
+                            &mut cached_targets,
+                            &mut cached_all_usb,
+                            &mut cached_clean_wired_targets,
+                            &mut cached_adaptive_wireless_targets,
+                            Some(now_fb),
+                        );
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -5278,7 +5387,15 @@ impl HostEngine {
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
-                        Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
+                        Self::sync_targets_and_telemetry(
+                            &map,
+                            &telemetry,
+                            &mut cached_targets,
+                            &mut cached_all_usb,
+                            &mut cached_clean_wired_targets,
+                            &mut cached_adaptive_wireless_targets,
+                            None,
+                        );
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(Instant::now());
                             high_loss_gate = HighLossWindowGate::new();
@@ -5326,8 +5443,16 @@ impl HostEngine {
                             ),
                         );
                     }
-                    Self::sync_targets_and_telemetry(&map, &telemetry, &mut cached_targets, &mut cached_all_usb, &mut cached_clean_wired_targets, &mut cached_adaptive_wireless_targets);
                     let now_sweep = Instant::now();
+                    let raw_worst = Self::sync_targets_and_telemetry(
+                        &map,
+                        &telemetry,
+                        &mut cached_targets,
+                        &mut cached_all_usb,
+                        &mut cached_clean_wired_targets,
+                        &mut cached_adaptive_wireless_targets,
+                        Some(now_sweep),
+                    );
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
@@ -5341,7 +5466,6 @@ impl HostEngine {
                         // Only include clients with fresh feedback (< 3 s) so a
                         // crashed/disconnecting lossy peer cannot re-arm a 90 s
                         // hold for 9 seconds while waiting for the 10 s expiry.
-                        let raw_worst = worst_active_client_loss_permille(map.values(), now_sweep);
                         let sweep_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -11976,5 +12100,311 @@ mod tests {
             // While held, a second try_lock_recover must return None (WouldBlock).
             assert!(try_lock_recover(&m).is_none());
         }
+    }
+
+    #[test]
+    fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
+        let now = Instant::now();
+        let make_client = |addr_str: &str,
+                           is_usb: bool,
+                           muted: bool,
+                           last_seen: Instant,
+                           fec_rate_permille: u16,
+                           true_loss_permille: u16,
+                           late_drop_permille: u16,
+                           jitter_p95_us: u16,
+                           owd_gradient_ms_x10: i16,
+                           bluetooth_delay_ms: u16,
+                           hardware_delay_ms: u16,
+                           gaming_lock: bool| -> (SocketAddr, ConnectedClient) {
+            let addr: SocketAddr = addr_str.parse().unwrap();
+            (
+                addr,
+                ConnectedClient {
+                    addr,
+                    last_seen,
+                    is_usb,
+                    muted,
+                    fec_rate_permille,
+                    true_loss_permille,
+                    late_drop_permille,
+                    jitter_p95_us,
+                    owd_gradient_ms_x10,
+                    bluetooth_delay_ms,
+                    hardware_delay_ms,
+                    client_volume: 100,
+                    gaming_lock,
+                    feedback_window: FeedbackReplayWindow::default(),
+                    consecutive_send_errors: 0,
+                },
+            )
+        };
+
+        let assert_parity = |label: &str, map: &HashMap<SocketAddr, ConnectedClient>| {
+            let fused_tel = HostTelemetry::default();
+            // Pre-populate stale values to confirm empty/all-muted maps overwrite everything.
+            fused_tel.max_client_bt_delay_ms.store(99, Ordering::Relaxed);
+            fused_tel.max_client_downstream_delay_ms.store(99, Ordering::Relaxed);
+            fused_tel.max_client_true_loss_permille.store(99, Ordering::Relaxed);
+            fused_tel.max_client_late_drop_permille.store(99, Ordering::Relaxed);
+            fused_tel.max_client_jitter_p95_us.store(99, Ordering::Relaxed);
+            fused_tel.max_client_owd_gradient_ms_x10.store(99, Ordering::Relaxed);
+            fused_tel.client_gaming_lock.store(true, Ordering::Relaxed);
+            fused_tel.any_wifi_client.store(true, Ordering::Relaxed);
+            fused_tel.all_clients_usb.store(true, Ordering::Relaxed);
+
+            let mut fused_targets = vec!["127.0.0.9:1".parse().unwrap()];
+            let mut fused_all_usb = true;
+            let mut fused_clean = vec!["127.0.0.9:2".parse().unwrap()];
+            let mut fused_wireless = vec!["127.0.0.9:3".parse().unwrap()];
+
+            let fused_worst = HostEngine::sync_targets_and_telemetry(
+                map,
+                &fused_tel,
+                &mut fused_targets,
+                &mut fused_all_usb,
+                &mut fused_clean,
+                &mut fused_wireless,
+                Some(now),
+            );
+
+            // Reference multi-pass computation.
+            let ref_tel = HostTelemetry::default();
+            HostEngine::refresh_client_delay_telemetry(map, &ref_tel);
+            HostEngine::refresh_gaming_lock_telemetry(map, &ref_tel);
+            let mut ref_targets: Vec<SocketAddr> =
+                map.values().filter(|c| !c.muted).map(|c| c.addr).collect();
+            let ref_all_usb = HostEngine::all_active_targets_are_usb(map);
+            let mut ref_clean = Vec::new();
+            let mut ref_wireless = Vec::new();
+            split_peers_by_transport_tier(map.values(), &mut ref_clean, &mut ref_wireless);
+            let ref_worst = worst_active_client_loss_permille(map.values(), now);
+
+            fused_targets.sort();
+            ref_targets.sort();
+            fused_clean.sort();
+            ref_clean.sort();
+            fused_wireless.sort();
+            ref_wireless.sort();
+
+            assert_eq!(fused_targets, ref_targets, "{label}: cached_targets mismatch");
+            assert_eq!(fused_all_usb, ref_all_usb, "{label}: cached_all_usb mismatch");
+            assert_eq!(fused_clean, ref_clean, "{label}: clean_wired_targets mismatch");
+            assert_eq!(
+                fused_wireless, ref_wireless,
+                "{label}: adaptive_wireless_targets mismatch"
+            );
+            assert_eq!(fused_worst, ref_worst, "{label}: worst_loss_permille mismatch");
+
+            assert_eq!(
+                fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed),
+                ref_tel.max_client_bt_delay_ms.load(Ordering::Relaxed),
+                "{label}: max_client_bt_delay_ms mismatch"
+            );
+            assert_eq!(
+                fused_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed),
+                ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed),
+                "{label}: max_client_downstream_delay_ms mismatch"
+            );
+            assert_eq!(
+                fused_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+                ref_tel.max_client_true_loss_permille.load(Ordering::Relaxed),
+                "{label}: max_client_true_loss_permille mismatch"
+            );
+            assert_eq!(
+                fused_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+                ref_tel.max_client_late_drop_permille.load(Ordering::Relaxed),
+                "{label}: max_client_late_drop_permille mismatch"
+            );
+            assert_eq!(
+                fused_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+                ref_tel.max_client_jitter_p95_us.load(Ordering::Relaxed),
+                "{label}: max_client_jitter_p95_us mismatch"
+            );
+            assert_eq!(
+                fused_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+                ref_tel.max_client_owd_gradient_ms_x10.load(Ordering::Relaxed),
+                "{label}: max_client_owd_gradient_ms_x10 mismatch"
+            );
+            assert_eq!(
+                fused_tel.client_gaming_lock.load(Ordering::Relaxed),
+                ref_tel.client_gaming_lock.load(Ordering::Relaxed),
+                "{label}: client_gaming_lock mismatch"
+            );
+            assert_eq!(
+                fused_tel.any_wifi_client.load(Ordering::Relaxed),
+                ref_tel.any_wifi_client.load(Ordering::Relaxed),
+                "{label}: any_wifi_client mismatch"
+            );
+            assert_eq!(
+                fused_tel.all_clients_usb.load(Ordering::Relaxed),
+                ref_tel.all_clients_usb.load(Ordering::Relaxed),
+                "{label}: all_clients_usb mismatch"
+            );
+
+            // Also confirm `now_for_loss: None` returns 0 and produces identical telemetry.
+            let mut none_targets = Vec::new();
+            let mut none_all_usb = false;
+            let mut none_clean = Vec::new();
+            let mut none_wireless = Vec::new();
+            let none_tel = HostTelemetry::default();
+            let none_worst = HostEngine::sync_targets_and_telemetry(
+                map,
+                &none_tel,
+                &mut none_targets,
+                &mut none_all_usb,
+                &mut none_clean,
+                &mut none_wireless,
+                None,
+            );
+            assert_eq!(none_worst, 0, "{label}: None now_for_loss must return 0");
+            assert_eq!(none_all_usb, ref_all_usb, "{label}: None all_usb mismatch");
+        };
+
+        // 1. Empty map
+        let empty: HashMap<SocketAddr, ConnectedClient> = HashMap::new();
+        assert_parity("empty", &empty);
+
+        // 2. All-muted peers (high delays, Wi-Fi, gaming lock, loss, negative OWD gradient)
+        let mut all_muted = HashMap::new();
+        let (a, c) = make_client(
+            "192.168.1.20:65535",
+            false,
+            true,
+            now,
+            250,
+            180,
+            70,
+            12_000,
+            -40,
+            160,
+            30,
+            true,
+        );
+        all_muted.insert(a, c);
+        assert_parity("all_muted", &all_muted);
+
+        // 3. Single clean USB peer (negative OWD gradient preserved, hardware delay only)
+        let mut single_usb = HashMap::new();
+        let (a, c) = make_client(
+            "127.0.0.1:65535",
+            true,
+            false,
+            now,
+            2,
+            1,
+            1,
+            800,
+            -25,
+            0,
+            18,
+            false,
+        );
+        single_usb.insert(a, c);
+        assert_parity("single_usb", &single_usb);
+
+        // 4. Mixed USB + Wi-Fi + muted peer + BT & hardware delays + gaming lock
+        let mut mixed = HashMap::new();
+        let (a1, c1) = make_client(
+            "127.0.0.1:65535",
+            true,
+            false,
+            now,
+            0,
+            0,
+            0,
+            500,
+            -10,
+            0,
+            15,
+            false,
+        );
+        let (a2, c2) = make_client(
+            "192.168.1.50:65535",
+            false,
+            false,
+            now,
+            35,
+            20,
+            15,
+            6_400,
+            18,
+            145,
+            22,
+            true,
+        );
+        let (a3, c3) = make_client(
+            "192.168.1.51:65535",
+            false,
+            true, // muted peer must not inflate BT/hardware/loss/jitter/OWD
+            now,
+            900,
+            800,
+            100,
+            50_000,
+            500,
+            240,
+            250,
+            false,
+        );
+        mixed.insert(a1, c1);
+        mixed.insert(a2, c2);
+        mixed.insert(a3, c3);
+        assert_parity("mixed_usb_wifi_bt_muted", &mixed);
+
+        // 5. Stale/crashed high-loss peer (>= 3 s old) alongside fresh low-loss peer
+        let mut stale_and_fresh = HashMap::new();
+        let stale_ts = now - Duration::from_secs(5);
+        let (a1, c1) = make_client(
+            "192.168.1.60:65535",
+            false,
+            false,
+            stale_ts,
+            500,
+            400,
+            100,
+            25_000,
+            90,
+            120,
+            10,
+            false,
+        );
+        let (a2, c2) = make_client(
+            "192.168.1.61:65535",
+            false,
+            false,
+            now - Duration::from_millis(100),
+            5,
+            3,
+            2,
+            1_200,
+            -5,
+            0,
+            40,
+            true,
+        );
+        stale_and_fresh.insert(a1, c1);
+        stale_and_fresh.insert(a2, c2);
+        assert_parity("stale_and_fresh", &stale_and_fresh);
+
+        // 6. High-loss USB peer: stays all_clients_usb=true, any_wifi=false,
+        //    but routes to AdaptiveWireless tier.
+        let mut lossy_usb = HashMap::new();
+        let (a1, c1) = make_client(
+            "127.0.0.1:65534",
+            true,
+            false,
+            now,
+            45,
+            30,
+            15,
+            9_000,
+            12,
+            0,
+            12,
+            false,
+        );
+        lossy_usb.insert(a1, c1);
+        assert_parity("lossy_usb", &lossy_usb);
     }
 }
