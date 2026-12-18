@@ -48,13 +48,13 @@ pub fn list_valid_host_interfaces() -> Vec<NetworkInterfaceInfo> {
                 continue;
             }
 
-            let ip_str = ip.to_string();
             // Do NOT hardcode 192.168.137.* as USB: on Windows 10/11 that is
             // Microsoft's Wi-Fi Direct SoftAP / Mobile Hotspot subnet (802.11),
             // so treating it as wired USB disabled Opus RED, pacing, and the
             // BT+Wi-Fi guardrail. Real USB RNDIS/NCM adapters are caught by
             // `is_usb_interface_name` or Android's legacy 192.168.42.* subnet.
-            let is_usb = is_usb_interface_name(&iface.name) || ip_str.starts_with("192.168.42.");
+            let is_usb =
+                is_usb_interface_name(&iface.name) || v4.octets()[..3] == [192, 168, 42];
 
             valid.push(NetworkInterfaceInfo {
                 name: iface.name,

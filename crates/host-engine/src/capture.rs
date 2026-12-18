@@ -1,22 +1,27 @@
 //! Loopback audio capture, preview sink, wakeup signaling, and capture pacing/DSP helpers.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
-use audioshare_protocol::dsp::{downmix_to_stereo, ClockDriftResampler};
-use audioshare_protocol::dsp::BurstDecouplerRing;
+use audioshare_protocol::dsp::{downmix_to_stereo, BurstDecouplerRing, ClockDriftResampler};
 use audioshare_protocol::lpc_lossless::QualityProfile;
 use audioshare_protocol::opus_codec::OpusRedHistory;
 use audioshare_protocol::wire::CodecMode;
-use audioshare_protocol::{SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
+#[cfg(not(target_os = "android"))]
+use audioshare_protocol::SAMPLE_RATE;
+use audioshare_protocol::{SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::{promote_thread_realtime, HostEngine};
+#[cfg(not(target_os = "android"))]
+use crate::promote_thread_realtime;
+use crate::HostEngine;
 
 /// Wait-free producer wakeup from OS audio capture callbacks to `realtime_tx_loop`.
 /// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with an
@@ -854,7 +859,7 @@ pub enum HostCaptureStream {
         handle: Option<std::thread::JoinHandle<()>>,
     },
     #[cfg(target_os = "windows")]
-    WindowsProcess(app_routing::WindowsProcessLoopbackStream),
+    WindowsProcess(crate::app_routing::WindowsProcessLoopbackStream),
     Cpal {
         _stream: cpal::Stream,
         #[cfg(target_os = "windows")]

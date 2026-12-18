@@ -21,6 +21,8 @@ use audioshare_protocol::wire::{
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
 };
+#[cfg(target_os = "windows")]
+use cpal::traits::{DeviceTrait, HostTrait};
 
 pub mod app_routing;
 pub mod bt_optimization;

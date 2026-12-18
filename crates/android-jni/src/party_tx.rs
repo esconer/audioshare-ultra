@@ -636,38 +636,55 @@ pub(crate) fn apply_party_peer_trims(
     }
 }
 
+/// Populate `out` in-place with deduplicated Party peer snapshots without
+/// allocating a `HashMap` or replacing the destination `Vec` on the RT TX thread.
+pub(crate) fn fill_party_peers_snapshot(
+    peers: &HashMap<SocketAddr, PartyPeerState>,
+    out: &mut Vec<PartyPeerSnapshot>,
+) {
+    out.clear();
+    let mut seen_last: [Option<Instant>; MAX_PARTY_PEERS] = [None; MAX_PARTY_PEERS];
+    for (addr, state) in peers {
+        let ip = addr.ip();
+        let gain_db = sanitize_party_peer_gain_db(state.gain_db);
+        let delay_trim_ms = sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32);
+        if let Some(idx) = out.iter().position(|snap| snap.ip == ip) {
+            let existing = &mut out[idx];
+            let prev_seen = seen_last.get(idx).copied().flatten();
+            if state.delay_ms > existing.delay_ms
+                || (state.delay_ms == existing.delay_ms
+                    && prev_seen.is_none_or(|t| state.last_seen > t))
+            {
+                existing.delay_ms = state.delay_ms;
+                existing.fec_permille = state.fec_permille;
+                if let Some(slot) = seen_last.get_mut(idx) {
+                    *slot = Some(state.last_seen);
+                }
+            }
+            existing.gain_db = gain_db;
+            existing.delay_trim_ms = delay_trim_ms;
+        } else {
+            let idx = out.len();
+            if let Some(slot) = seen_last.get_mut(idx) {
+                *slot = Some(state.last_seen);
+            }
+            out.push(PartyPeerSnapshot {
+                ip,
+                delay_ms: state.delay_ms,
+                gain_db,
+                delay_trim_ms,
+                fec_permille: state.fec_permille,
+            });
+        }
+    }
+    out.sort_unstable_by_key(|a| a.ip);
+}
+
 pub(crate) fn build_party_peers_snapshot(
     peers: &HashMap<SocketAddr, PartyPeerState>,
 ) -> Vec<PartyPeerSnapshot> {
-    let mut by_ip: HashMap<IpAddr, PartyPeerState> = HashMap::new();
-    for (addr, state) in peers {
-        by_ip
-            .entry(addr.ip())
-            .and_modify(|existing| {
-                if state.delay_ms > existing.delay_ms
-                    || (state.delay_ms == existing.delay_ms && state.last_seen > existing.last_seen)
-                {
-                    existing.delay_ms = state.delay_ms;
-                    existing.fec_permille = state.fec_permille;
-                    existing.last_seen = state.last_seen;
-                }
-                existing.gain_db = sanitize_party_peer_gain_db(state.gain_db);
-                existing.delay_trim_ms =
-                    sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32);
-            })
-            .or_insert(*state);
-    }
-    let mut out: Vec<PartyPeerSnapshot> = by_ip
-        .into_iter()
-        .map(|(ip, state)| PartyPeerSnapshot {
-            ip,
-            delay_ms: state.delay_ms,
-            gain_db: sanitize_party_peer_gain_db(state.gain_db),
-            delay_trim_ms: sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32),
-            fec_permille: state.fec_permille,
-        })
-        .collect();
-    out.sort_by_key(|a| a.ip);
+    let mut out = Vec::with_capacity(peers.len());
+    fill_party_peers_snapshot(peers, &mut out);
     out
 }
 
@@ -1664,7 +1681,7 @@ impl PhoneMicTransmitter {
                             if let Ok(mut snap_guard) =
                                 party_telem_clone.active_peers_snapshot.try_lock()
                             {
-                                *snap_guard = build_party_peers_snapshot(&peers);
+                                fill_party_peers_snapshot(&peers, &mut snap_guard);
                                 last_snapshot_publish = Instant::now();
                             }
                         }

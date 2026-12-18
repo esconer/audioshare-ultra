@@ -677,26 +677,31 @@ impl AudioShareApp {
 
         // 3. Collapsible Pro Studio Switches Drawer (closed by default)
         uw::studio_card(ui, dark, |ui| {
-            let mut summary: Vec<&str> = Vec::new();
+            let mut summary = [""; 4];
+            let mut summary_len = 0usize;
             if self.enable_smart_dtx {
-                summary.push("DTX");
+                summary[summary_len] = "DTX";
+                summary_len += 1;
             }
             if self.usb_low_latency_pacing {
-                summary.push("USB-LL");
+                summary[summary_len] = "USB-LL";
+                summary_len += 1;
             }
             if self.enable_group_sync {
-                summary.push("Group");
+                summary[summary_len] = "Group";
+                summary_len += 1;
             }
             #[cfg(target_os = "windows")]
             if self.enable_volume_mirror {
-                summary.push("Vol-Mirror");
+                summary[summary_len] = "Vol-Mirror";
+                summary_len += 1;
             }
             uw::drawer_header(
                 ui,
                 dark,
                 &mut self.host_pro_codec_open,
                 "Pro Studio Switches",
-                &summary,
+                &summary[..summary_len],
             );
             if self.host_pro_codec_open {
                 ui.add_space(6.0);

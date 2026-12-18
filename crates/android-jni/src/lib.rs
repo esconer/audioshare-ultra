@@ -536,6 +536,7 @@ pub fn android_export_snapshot_wav() -> Vec<u8> {
 #[cfg(target_os = "android")]
 pub mod android_native {
     use super::*;
+    use audioshare_protocol::SUBFRAME_STEREO_SAMPLES;
     use jni::objects::{JClass, JString};
     use jni::sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jlong, jlongArray, jstring};
     use jni::JNIEnv;

@@ -516,8 +516,12 @@ impl PacketTraceBatch {
         }
         if let Ok(mut guard) = ring.try_lock() {
             guard.push_slice(&self.entries[..self.len]);
+            self.len = 0;
+        } else if self.len == PACKET_TRACE_BATCH_SIZE {
+            // Ring is momentarily contended (e.g. CSV export). Drop the full
+            // batch rather than blocking the RT thread or overflowing `entries`.
+            self.len = 0;
         }
-        self.len = 0;
     }
 }
 

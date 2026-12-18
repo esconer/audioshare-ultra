@@ -2,6 +2,7 @@ use audioshare_host_engine::{
     ConnectedClient, MANUAL_LIPSYNC_TRIM_MAX_MS, MANUAL_LIPSYNC_TRIM_MIN_MS,
 };
 
+use super::state::*;
 use super::vbcable::VbCableOnboardingState;
 use super::*;
 

@@ -1,3 +1,5 @@
+use std::sync::Condvar;
+
 use super::*;
 
 /// Interval between ADB reverse-tunnel reconnect attempts after the TCP stream
@@ -150,6 +152,7 @@ pub(crate) fn write_adb_feedback_frame<W: Write>(
 /// the bridge is dropped.
 pub(crate) struct AdbTcpClientBridge {
     running: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     pub(crate) local_udp_addr: SocketAddr,
     active_tcp: Arc<Mutex<Option<TcpStream>>>,
     wake_udp: Option<UdpSocket>,
@@ -193,8 +196,10 @@ impl AdbTcpClientBridge {
         let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
 
         let running = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let active_tcp = Arc::new(Mutex::new(None));
         let run_supervisor = Arc::clone(&running);
+        let wake_sup = Arc::clone(&wake);
         let active_tcp_sup = Arc::clone(&active_tcp);
         let server_addr_clone = server_addr;
         let supervisor_handle = std::thread::Builder::new()
@@ -206,12 +211,17 @@ impl AdbTcpClientBridge {
                 let mut next_connect = Instant::now();
                 let mut first_connect = true;
 
-                while run_supervisor.load(Ordering::Relaxed) {
+                while run_supervisor.load(Ordering::Acquire) {
                     let tcp_reader = if let Some(stream) = pending_stream.take() {
                         stream
                     } else {
-                        if Instant::now() < next_connect {
-                            std::thread::sleep(Duration::from_millis(20));
+                        let now = Instant::now();
+                        if now < next_connect {
+                            let (lock, cvar) = &*wake_sup;
+                            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if run_supervisor.load(Ordering::Acquire) {
+                                let _ = cvar.wait_timeout(guard, next_connect - now);
+                            }
                             continue;
                         }
                         match TcpStream::connect_timeout(
@@ -262,6 +272,7 @@ impl AdbTcpClientBridge {
                     let session_alive = Arc::new(AtomicBool::new(true));
                     let alive_in = Arc::clone(&session_alive);
                     let run_in = Arc::clone(&run_supervisor);
+                    let wake_in = Arc::clone(&wake_sup);
                     let in_handle = std::thread::Builder::new()
                         .name("as-ultra-adb-cli-in".into())
                         .spawn(move || {
@@ -295,11 +306,15 @@ impl AdbTcpClientBridge {
                                 }
                             }
                             alive_in.store(false, Ordering::Release);
+                            let (lock, cvar) = &*wake_in;
+                            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            cvar.notify_all();
                         })
                         .ok();
 
                     let alive_out = Arc::clone(&session_alive);
                     let run_out = Arc::clone(&run_supervisor);
+                    let wake_out = Arc::clone(&wake_sup);
                     let out_handle = std::thread::Builder::new()
                         .name("as-ultra-adb-cli-out".into())
                         .spawn(move || {
@@ -332,12 +347,20 @@ impl AdbTcpClientBridge {
                             // supervisor can join and reconnect promptly.
                             let _ = tcp_writer.shutdown(std::net::Shutdown::Both);
                             alive_out.store(false, Ordering::Release);
+                            let (lock, cvar) = &*wake_out;
+                            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            cvar.notify_all();
                         })
                         .ok();
 
-                    while session_alive.load(Ordering::Relaxed) && run_supervisor.load(Ordering::Relaxed)
                     {
-                        std::thread::sleep(Duration::from_millis(20));
+                        let (lock, cvar) = &*wake_sup;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while session_alive.load(Ordering::Acquire)
+                            && run_supervisor.load(Ordering::Acquire)
+                        {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     session_alive.store(false, Ordering::Release);
                     if let Some(stream) = active_tcp_sup
@@ -361,6 +384,7 @@ impl AdbTcpClientBridge {
 
         Some(Self {
             running,
+            wake,
             local_udp_addr,
             active_tcp,
             wake_udp,
@@ -372,6 +396,11 @@ impl AdbTcpClientBridge {
 impl Drop for AdbTcpClientBridge {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
+        }
         if let Some(stream) = self
             .active_tcp
             .lock()

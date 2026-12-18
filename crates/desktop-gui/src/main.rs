@@ -37,22 +37,8 @@ use audioshare_protocol::sync_and_eq::ChannelRole;
 use audioshare_protocol::wire::StreamPreset;
 use eframe::egui;
 use os_worker::BgTaskResult;
-#[cfg_attr(not(test), allow(unused_imports))]
 use state::{
-    adaptive_repaint_interval_ms, build_snapshot_wav_filename, default_qr_iface_index,
-    format_idle_footer_repaint_label,
-    effective_client_pin, format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
-    format_client_v3_telemetry, format_host_hardware_delay_banner,
-    format_host_peer_diagnostics_line, format_host_peer_hud_line,
-    format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
-    format_phone_mic_auth_banner, format_ping_chime_status, format_snapshot_export_status,
-    format_windows_bt_lipsync_hint, gate_global_shortcuts, host_codec_display_name,
-    is_loopback_feedback_risk, is_sonar_probe_ready, is_vbcable_missing_or_open_error,
-    is_virtual_speaker_paused, lipsync_offset_to_apply, live_client_session_key_update,
-    plan_virtual_speaker_toggle, refreshed_qr_iface_index, refreshed_qr_iface_index_by_ip,
-    should_apply_lipsync, should_recommend_group_sync, should_show_ap_isolation_hint,
-    should_show_vbcable_fallback_banner, write_snapshot_wav_to_dir, ActiveModal, GlobalShortcuts,
-    VirtualSpeakerToggleAction, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
+    adaptive_repaint_interval_ms, default_qr_iface_index, format_idle_footer_repaint_label, effective_client_pin, format_ping_chime_status, gate_global_shortcuts, host_codec_display_name, is_loopback_feedback_risk, is_virtual_speaker_paused, live_client_session_key_update, plan_virtual_speaker_toggle, refreshed_qr_iface_index_by_ip, ActiveModal, GlobalShortcuts, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
 use tray::{TrayAction, TrayController, TraySnapshot};
 use ui_widgets as uw;

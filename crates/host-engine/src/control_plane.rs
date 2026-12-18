@@ -1457,13 +1457,12 @@ pub(crate) fn pack_and_send(
     else {
         return false;
     };
+    let mut sent_pkts: u64 = 0;
+    let mut send_errs: u64 = 0;
     for &target_addr in targets {
         match socket.send_to(&datagram[..pkt_len], target_addr) {
             Ok(_) => {
-                telemetry.packets_sent.fetch_add(1, Ordering::Relaxed);
-                telemetry
-                    .bytes_sent
-                    .fetch_add(pkt_len as u64, Ordering::Relaxed);
+                sent_pkts += 1;
                 if any_peer_has_send_errors {
                     outcomes.push((target_addr, PeerSendOutcome::Sent));
                 }
@@ -1472,12 +1471,23 @@ pub(crate) fn pack_and_send(
                 // Non-blocking UDP send failures are otherwise silent (the
                 // socket cannot report an ICMP error from `recv_from`). Count
                 // them so a saturating link is visible in diagnostics.
-                telemetry.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                send_errs += 1;
                 if is_fatal_route_error(&err) {
                     outcomes.push((target_addr, PeerSendOutcome::FatalRouteError));
                 }
             }
         }
+    }
+    if sent_pkts > 0 {
+        telemetry.packets_sent.fetch_add(sent_pkts, Ordering::Relaxed);
+        telemetry
+            .bytes_sent
+            .fetch_add(sent_pkts * pkt_len as u64, Ordering::Relaxed);
+    }
+    if send_errs > 0 {
+        telemetry
+            .tx_send_errors
+            .fetch_add(send_errs, Ordering::Relaxed);
     }
     true
 }
