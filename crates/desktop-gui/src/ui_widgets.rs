@@ -999,13 +999,13 @@ impl PpmMeterState {
         }
     }
 
-    pub fn formatted_dbfs(&self, active: bool) -> String {
+    pub fn formatted_dbfs(&self, active: bool) -> Cow<'static, str> {
         if !active {
-            "--.- dBFS".to_string()
+            Cow::Borrowed("--.- dBFS")
         } else if self.current_db > -58.0 {
-            format!("{:>5.1} dBFS", self.current_db)
+            Cow::Owned(format!("{:>5.1} dBFS", self.current_db))
         } else {
-            "  -∞ dBFS".to_string()
+            Cow::Borrowed("  -∞ dBFS")
         }
     }
 
@@ -1559,6 +1559,7 @@ pub fn truncate_schematic_label_cow(label: &str, max_chars: usize) -> Cow<'_, st
 /// Truncates a signal-flow schematic node label to at most `max_chars` Unicode
 /// scalar values, appending `'…'` when truncated so long isolated app names
 /// never collide with adjacent arrows at minimum window width (760px).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn truncate_schematic_label(label: &str, max_chars: usize) -> String {
     truncate_schematic_label_cow(label, max_chars).into_owned()
 }

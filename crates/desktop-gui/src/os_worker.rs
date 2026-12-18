@@ -119,6 +119,7 @@ impl AudioShareApp {
         if self.hotspot_task_in_flight {
             return;
         }
+        self.flush_hotspot_config_if_dirty();
         self.hotspot_task_in_flight = true;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
@@ -683,6 +684,7 @@ impl AudioShareApp {
         if self.shutdown_requested.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.flush_hotspot_config_if_dirty();
         let stop_hotspot = self.direct_hotspot_active || self.hotspot_task_in_flight;
         let (restore_apps, deferred_module) = self.take_shutdown_app_restore_plan();
         self.firewall_task_in_flight = false;

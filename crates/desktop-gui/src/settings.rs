@@ -261,5 +261,6 @@ impl AudioShareApp {
         if self.pairing_pin.trim().is_empty() {
             self.enable_pin_encryption = false;
         }
+        self.hotspot_config_dirty = false;
     }
 }

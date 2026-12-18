@@ -7,10 +7,11 @@ mod tray;
 mod ui_widgets;
 mod vbcable;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
@@ -63,12 +64,13 @@ fn main() -> eframe::Result<()> {
     // Write the ring-buffered diagnostics on a fatal panic before panic=abort.
     let crash_path = AudioShareApp::config_file_path().with_file_name("audioshare-ultra-crash.log");
     audioshare_protocol::diagnostics::install_crash_hook(crash_path);
+    let window_icon = Arc::new(build_studio_window_icon());
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 740.0])
             .with_min_inner_size([760.0, 560.0])
-            .with_icon(build_studio_window_icon())
+            .with_icon(Arc::clone(&window_icon))
             .with_title("AudioShare Ultra — Studio Audio Routing Mesh"),
         ..Default::default()
     };
@@ -86,8 +88,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AudioShare Ultra",
         options,
-        Box::new(|cc| {
-            let app = AudioShareApp::new(&cc.egui_ctx);
+        Box::new(move |cc| {
+            let app = AudioShareApp::new_with_icon(&cc.egui_ctx, Some(&window_icon));
             uw::apply_studio_theme(&cc.egui_ctx, app.dark_mode);
             Ok(Box::new(app))
         }),
@@ -157,6 +159,29 @@ fn build_studio_window_icon() -> egui::IconData {
         rgba,
         width: SIZE as u32,
         height: SIZE as u32,
+    }
+}
+
+/// Resolves tray icon RGBA bytes from an already-rasterized startup `IconData`
+/// when native tray icons are enabled, skipping rasterization/cloning entirely
+/// when `needs_tray_icon` is `false` (e.g. Linux without `linux-tray`).
+fn resolve_tray_icon_bytes<F>(
+    needs_tray_icon: bool,
+    shared_icon: Option<&egui::IconData>,
+    fallback_rasterize: F,
+) -> Option<(Vec<u8>, u32, u32)>
+where
+    F: FnOnce() -> egui::IconData,
+{
+    if !needs_tray_icon {
+        return None;
+    }
+    match shared_icon {
+        Some(icon) => Some((icon.rgba.clone(), icon.width, icon.height)),
+        None => {
+            let icon = fallback_rasterize();
+            Some((icon.rgba, icon.width, icon.height))
+        }
     }
 }
 
@@ -348,6 +373,7 @@ struct AudioShareApp {
     direct_hotspot_active: bool,
     hotspot_ssid: String,
     hotspot_pass: String,
+    hotspot_config_dirty: bool,
     hotspot_status: String,
 
     // Security, Per-App & Bidirectional Mic State
@@ -494,6 +520,7 @@ impl AudioShareApp {
             direct_hotspot_active: false,
             hotspot_ssid: "AudioShare_5G".into(),
             hotspot_pass: "audioshare88".into(),
+            hotspot_config_dirty: false,
             hotspot_status: "Router LAN Mode (Standard)".into(),
             enable_pin_encryption: false,
             beacon_encrypted: Arc::new(AtomicBool::new(false)),
@@ -530,7 +557,7 @@ impl AudioShareApp {
         }
     }
 
-    fn new(ctx: &egui::Context) -> Self {
+    fn new_with_icon(ctx: &egui::Context, shared_icon: Option<&egui::IconData>) -> Self {
         let mut app = Self::blank();
         app.interfaces = list_valid_host_interfaces();
         app.selected_qr_iface_idx = default_qr_iface_index(&app.interfaces);
@@ -545,10 +572,15 @@ impl AudioShareApp {
             });
         }
         app.scanner = Some(DiscoveryScanner::start());
-        {
-            let icon = build_studio_window_icon();
-            app.tray = TrayController::new(ctx, icon.rgba, icon.width, icon.height);
-        }
+        app.tray = if let Some((rgba, width, height)) = resolve_tray_icon_bytes(
+            TrayController::needs_native_icon(),
+            shared_icon,
+            build_studio_window_icon,
+        ) {
+            TrayController::new(ctx, rgba, width, height)
+        } else {
+            TrayController::noop()
+        };
         #[cfg(target_os = "windows")]
         {
             // Probe PowerShell/netsh and VB-Cable off the UI thread so cold launch stays <50 ms.
@@ -1545,9 +1577,36 @@ impl AudioShareApp {
         }
     }
 
+    pub(crate) fn flush_hotspot_config_if_dirty(&mut self) -> bool {
+        if self.hotspot_config_dirty {
+            self.hotspot_config_dirty = false;
+            self.save_persistent_config();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_hotspot_input_events(
+        &mut self,
+        changed: bool,
+        lost_focus: bool,
+        enter_pressed: bool,
+    ) -> bool {
+        if changed {
+            self.hotspot_config_dirty = true;
+        }
+        if self.hotspot_config_dirty && (lost_focus || enter_pressed) {
+            self.flush_hotspot_config_if_dirty()
+        } else {
+            false
+        }
+    }
+
     fn switch_tab(&mut self, next: WorkspaceTab) {
         if self.tab != next {
             self.flush_pin_if_dirty();
+            self.flush_hotspot_config_if_dirty();
             self.show_source_picker = false;
             self.tab = next;
         }
@@ -1555,6 +1614,7 @@ impl AudioShareApp {
 
     fn open_exclusive_modal(&mut self, modal: ActiveModal) {
         self.flush_pin_if_dirty();
+        self.flush_hotspot_config_if_dirty();
         self.show_qr_modal = modal == ActiveModal::Qr;
         self.show_settings_modal = modal == ActiveModal::Settings;
         self.latency_debug = modal == ActiveModal::LatencyHud;
@@ -1562,6 +1622,7 @@ impl AudioShareApp {
     }
 
     fn close_settings_modal(&mut self) {
+        self.hotspot_config_dirty = false;
         if self.pin_dirty {
             self.apply_pin_now();
         } else {
@@ -1976,11 +2037,13 @@ impl AudioShareApp {
 
             ui.add_space(4.0);
 
-            // Latching ON AIR button
-            let on_air_text = if host_live {
-                format!("ON AIR · {DEFAULT_PORT}")
+            // Latching ON AIR button (cached static labels avoid per-frame format!)
+            static ON_AIR_LIVE_LABEL: OnceLock<String> = OnceLock::new();
+            static ON_AIR_IDLE_LABEL: OnceLock<String> = OnceLock::new();
+            let on_air_text: &str = if host_live {
+                ON_AIR_LIVE_LABEL.get_or_init(|| format!("ON AIR · {DEFAULT_PORT}"))
             } else {
-                format!("START TX · {DEFAULT_PORT}")
+                ON_AIR_IDLE_LABEL.get_or_init(|| format!("START TX · {DEFAULT_PORT}"))
             };
             let on_air_fill = if host_live { p.ok_bg } else { p.ctrl_fill };
             let on_air_stroke = if host_live {
@@ -2330,7 +2393,7 @@ impl AudioShareApp {
     fn render_bottom_footer(&mut self, ui: &mut egui::Ui) {
         let p = uw::Palette::for_mode(self.dark_mode);
         let narrow = ui.available_width() < 860.0;
-        let mut streams: Vec<(String, String, egui::Color32)> = Vec::new();
+        let mut streams: Vec<(Option<String>, String, egui::Color32)> = Vec::new();
         let mut host_dtx_sleeping = false;
 
         if let Some(ref host) = self.host_engine {
@@ -2362,21 +2425,21 @@ impl AudioShareApp {
                 kb
             );
             let compact = if narrow {
-                let short_codec = if dtx {
-                    "0.6k".to_string()
+                let short_codec: Cow<'static, str> = if dtx {
+                    Cow::Borrowed("0.6k")
                 } else if mode_id == 4 {
-                    format!("Opus {display_kbps}k")
+                    Cow::Owned(format!("Opus {display_kbps}k"))
                 } else if mode_id == 2 {
-                    format!("VBR {display_kbps}k")
+                    Cow::Owned(format!("VBR {display_kbps}k"))
                 } else {
-                    host_codec_display_name(mode_id, self.quality_profile).to_string()
+                    Cow::Borrowed(host_codec_display_name(mode_id, self.quality_profile))
                 };
-                format!(
+                Some(format!(
                     "TX {peers}p · {short_codec} · {}k · {}pps · {kb}KB",
                     self.live_kbps, self.live_pps
-                )
+                ))
             } else {
-                full.clone()
+                None
             };
             streams.push((compact, full, p.sig_emerald));
         }
@@ -2387,11 +2450,7 @@ impl AudioShareApp {
                 snap.estimated_one_way_ms(),
                 snap.codec_name()
             );
-            let compact = if narrow {
-                format!("RX ~{:.0}ms", snap.estimated_one_way_ms())
-            } else {
-                full.clone()
-            };
+            let compact = narrow.then(|| format!("RX ~{:.0}ms", snap.estimated_one_way_ms()));
             streams.push((compact, full, p.sig_cyan));
         }
         if let Some(ref mic) = self.phone_mic_receiver {
@@ -2400,14 +2459,10 @@ impl AudioShareApp {
                 PhoneRxRoutingMode::VirtualMicForCalls => format!("Phone Mic · {pkts} pkts"),
                 PhoneRxRoutingMode::PlayOnPcSpeakers => format!("Phone → Spk · {pkts} pkts"),
             };
-            let compact = if narrow {
-                match self.phone_rx_mode {
-                    PhoneRxRoutingMode::VirtualMicForCalls => format!("Mic {pkts}p"),
-                    PhoneRxRoutingMode::PlayOnPcSpeakers => format!("Spk {pkts}p"),
-                }
-            } else {
-                full.clone()
-            };
+            let compact = narrow.then(|| match self.phone_rx_mode {
+                PhoneRxRoutingMode::VirtualMicForCalls => format!("Mic {pkts}p"),
+                PhoneRxRoutingMode::PlayOnPcSpeakers => format!("Spk {pkts}p"),
+            });
             streams.push((compact, full, p.sig_violet));
         }
 
@@ -2453,7 +2508,7 @@ impl AudioShareApp {
                         self.current_repaint_interval_ms(false),
                     );
                     ui.label(
-                        egui::RichText::new(idle_label)
+                        egui::RichText::new(idle_label.as_ref())
                             .size(10.5)
                             .monospace()
                             .color(p.ink_meta),
@@ -2468,19 +2523,20 @@ impl AudioShareApp {
                     let avail = (ui.available_width() - sep_reserve).max(60.0);
                     let total_chars = ((avail / 6.3).floor() as usize).max(12);
                     let per_stream_budget = (total_chars / count.max(1)).max(8);
-                    for (idx, (text, full, col)) in streams.iter().enumerate() {
+                    for (idx, (compact, full, col)) in streams.iter().enumerate() {
                         if idx > 0 {
                             ui.label(egui::RichText::new("│").size(10.5).color(p.seam_strong));
                         }
-                        let shown = uw::truncate_schematic_label(text, per_stream_budget);
+                        let text = compact.as_deref().unwrap_or(full.as_str());
+                        let shown = uw::truncate_schematic_label_cow(text, per_stream_budget);
                         let resp = ui.label(
-                            egui::RichText::new(shown)
+                            egui::RichText::new(shown.as_ref())
                                 .size(10.5)
                                 .monospace()
                                 .strong()
                                 .color(*col),
                         );
-                        if narrow || text != full {
+                        if narrow || compact.is_some() || shown.as_ref() != full.as_str() {
                             resp.on_hover_text(full);
                         }
                     }
@@ -2503,29 +2559,32 @@ impl AudioShareApp {
             .unwrap_or_default();
         let peer_count = clients.len();
 
-        let source_label = self
+        let source_label: Cow<'static, str> = self
             .selected_app_idx
             .and_then(|i| self.audio_apps.get(i))
-            .map(|a| format!("App: {}", a.name))
-            .unwrap_or_else(|| "All System Audio".to_string());
+            .map(|a| Cow::Owned(format!("App: {}", a.name)))
+            .unwrap_or(Cow::Borrowed("All System Audio"));
 
-        let codec_label = match self.quality_profile {
-            QualityProfile::SmartAuto => "Smart Auto".to_string(),
-            QualityProfile::StudioLossless => "PCM 16-bit".to_string(),
-            QualityProfile::StudioLossless24Bit => "PCM 24-bit".to_string(),
+        let codec_label: Cow<'static, str> = match self.quality_profile {
+            QualityProfile::SmartAuto => Cow::Borrowed("Smart Auto"),
+            QualityProfile::StudioLossless => Cow::Borrowed("PCM 16-bit"),
+            QualityProfile::StudioLossless24Bit => Cow::Borrowed("PCM 24-bit"),
             QualityProfile::LowLatencyCompressed => {
-                format!("Smooth · {}k", self.target_bitrate_kbps)
+                Cow::Owned(format!("Smooth · {}k", self.target_bitrate_kbps))
             }
             QualityProfile::MaxStability24Ghz => {
                 let eff = self.target_bitrate_kbps.clamp(96, 160);
-                format!("Max Range · {eff}k")
+                Cow::Owned(format!("Max Range · {eff}k"))
             }
         };
 
         // 1. Signal-Flow Micro-Schematic + Source Picker Trigger
         uw::studio_card(ui, dark, |ui| {
             ui.horizontal(|ui| {
-                let src_btn_lbl = format!("Source: {} ▾", source_label);
+                let src_btn_lbl: Cow<'static, str> = match &source_label {
+                    Cow::Borrowed("All System Audio") => Cow::Borrowed("Source: All System Audio ▾"),
+                    other => Cow::Owned(format!("Source: {other} ▾")),
+                };
                 if uw::pill_choice_colored(
                     ui,
                     dark,
@@ -2872,7 +2931,7 @@ impl AudioShareApp {
                             .color(p.ink_meta),
                     );
                     ui.label(
-                        egui::RichText::new(&host_dbfs)
+                        egui::RichText::new(host_dbfs.as_ref())
                             .size(30.0)
                             .strong()
                             .monospace()
@@ -3708,7 +3767,7 @@ impl AudioShareApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(&client_dbfs)
+                        egui::RichText::new(client_dbfs.as_ref())
                             .size(13.0)
                             .strong()
                             .monospace()
@@ -4469,7 +4528,7 @@ impl AudioShareApp {
             let phone_dbfs = self.phone_ppm.formatted_dbfs(phone_live);
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(&phone_dbfs)
+                egui::RichText::new(phone_dbfs.as_ref())
                     .size(22.0)
                     .strong()
                     .monospace()
@@ -4814,9 +4873,13 @@ impl AudioShareApp {
                     [130.0, 24.0],
                     egui::TextEdit::singleline(&mut self.hotspot_pass),
                 );
-                if ssid_resp.changed() || pass_resp.changed() {
-                    self.save_persistent_config();
-                }
+                let changed = ssid_resp.changed() || pass_resp.changed();
+                let lost_focus = ssid_resp.lost_focus() || pass_resp.lost_focus();
+                let enter_pressed = (ssid_resp.has_focus()
+                    || pass_resp.has_focus()
+                    || lost_focus)
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                self.apply_hotspot_input_events(changed, lost_focus, enter_pressed);
             });
             ui.add_space(4.0);
             ui.label(
@@ -7622,5 +7685,104 @@ manual_lipsync_trim_ms=999
 
         // Generic fallback for any other interval.
         assert_eq!(format_idle_footer_repaint_label(Some(500)), "IDLE · 2 Hz");
+    }
+
+    #[test]
+    fn test_hotspot_config_defers_disk_writes_until_commit_or_shutdown() {
+        let mut app = AudioShareApp::test_instance();
+        assert!(!app.hotspot_config_dirty);
+        assert_eq!(app.config_save_count.get(), 0);
+
+        // Keystrokes mark dirty without triggering synchronous disk writes.
+        for ch in "Studio_5G".chars() {
+            app.hotspot_ssid.push(ch);
+            assert!(
+                !app.apply_hotspot_input_events(true, false, false),
+                "typing must defer disk persistence"
+            );
+        }
+        assert!(app.hotspot_config_dirty);
+        assert_eq!(
+            app.config_save_count.get(),
+            0,
+            "zero disk writes allowed during keystrokes"
+        );
+
+        // Focus loss flushes exactly once and clears dirty flag.
+        assert!(app.apply_hotspot_input_events(false, true, false));
+        assert!(!app.hotspot_config_dirty);
+        assert_eq!(app.config_save_count.get(), 1);
+
+        // Subsequent focus loss when clean must not write again.
+        assert!(!app.apply_hotspot_input_events(false, true, false));
+        assert_eq!(app.config_save_count.get(), 1);
+
+        // Editing password + pressing Enter commits once.
+        app.hotspot_pass = "newpass99".into();
+        assert!(!app.apply_hotspot_input_events(true, false, false));
+        assert_eq!(app.config_save_count.get(), 1);
+        assert!(app.apply_hotspot_input_events(false, false, true));
+        assert!(!app.hotspot_config_dirty);
+        assert_eq!(app.config_save_count.get(), 2);
+
+        // Switching tabs while dirty flushes once.
+        app.hotspot_ssid = "Studio_Direct".into();
+        app.apply_hotspot_input_events(true, false, false);
+        app.switch_tab(WorkspaceTab::Listen);
+        assert!(!app.hotspot_config_dirty);
+        assert_eq!(app.config_save_count.get(), 3);
+
+        // Shutdown flushes any remaining dirty hotspot edit once.
+        app.hotspot_pass = "shutdown_pass".into();
+        app.apply_hotspot_input_events(true, false, false);
+        assert_eq!(app.config_save_count.get(), 3);
+        app.shutdown_resources();
+        assert!(!app.hotspot_config_dirty);
+        assert_eq!(app.config_save_count.get(), 4);
+    }
+
+    #[test]
+    fn test_startup_icon_single_pass_sharing_and_linux_skip() {
+        let shared = Arc::new(build_studio_window_icon());
+
+        // When native tray icon is needed and a shared startup icon is provided,
+        // the fallback rasterizer must NOT run and RGBA/dimensions must match exactly.
+        let mut fallback_calls = 0usize;
+        let reused = resolve_tray_icon_bytes(true, Some(&shared), || {
+            fallback_calls += 1;
+            build_studio_window_icon()
+        })
+        .expect("tray icon bytes must be returned when needs_tray_icon is true");
+        assert_eq!(fallback_calls, 0, "must reuse startup icon without re-rasterizing");
+        assert_eq!(reused.0, shared.rgba);
+        assert_eq!(reused.1, shared.width);
+        assert_eq!(reused.2, shared.height);
+
+        // When native tray icon is disabled (e.g. Linux without `linux-tray`),
+        // neither cloning nor fallback rasterization should happen.
+        let skipped = resolve_tray_icon_bytes(false, Some(&shared), || {
+            fallback_calls += 1;
+            build_studio_window_icon()
+        });
+        assert!(skipped.is_none());
+        assert_eq!(fallback_calls, 0);
+
+        // Fallback rasterizer is only invoked when needed and no shared icon was passed.
+        let fallback = resolve_tray_icon_bytes(true, None, || {
+            fallback_calls += 1;
+            build_studio_window_icon()
+        })
+        .expect("fallback must rasterize when no shared icon is supplied");
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(fallback.0, shared.rgba);
+
+        assert_eq!(
+            TrayController::needs_native_icon(),
+            cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                feature = "linux-tray"
+            ))
+        );
     }
 }

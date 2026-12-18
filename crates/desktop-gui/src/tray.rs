@@ -350,6 +350,17 @@ pub(crate) struct TrayController {
 }
 
 impl TrayController {
+    /// Returns `true` when this target/feature combination can consume a native
+    /// tray icon RGBA buffer at startup (skips redundant icon work on Linux
+    /// builds without `linux-tray`).
+    pub(crate) const fn needs_native_icon() -> bool {
+        cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            feature = "linux-tray"
+        ))
+    }
+
     /// Side-effect-free controller for unit tests and headless environments.
     pub(crate) fn noop() -> Self {
         let (action_tx, action_rx) = mpsc::channel();

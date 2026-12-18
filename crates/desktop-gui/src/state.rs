@@ -1,6 +1,7 @@
 //! Pure UI state types, policy guards, banner/diagnostics formatters, and
 //! 30s WAV snapshot file helpers for `audioshare-desktop-gui`.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use audioshare_host_engine::virtual_mic::PhoneRxRoutingMode;
@@ -502,16 +503,16 @@ pub(crate) fn adaptive_repaint_interval_ms(
 }
 
 /// Derive the idle footer repaint indicator directly from `adaptive_repaint_interval_ms()`.
-pub(crate) fn format_idle_footer_repaint_label(interval_ms: Option<u64>) -> String {
+pub(crate) fn format_idle_footer_repaint_label(interval_ms: Option<u64>) -> Cow<'static, str> {
     match interval_ms {
-        None => "IDLE · 0 Hz repaint".to_string(),
-        Some(1000) => "IDLE · 1 Hz scan".to_string(),
-        Some(250) => "IDLE · 4 Hz".to_string(),
+        None => Cow::Borrowed("IDLE · 0 Hz repaint"),
+        Some(1000) => Cow::Borrowed("IDLE · 1 Hz scan"),
+        Some(250) => Cow::Borrowed("IDLE · 4 Hz"),
         Some(ms) if ms > 0 => {
             let hz = (1000.0 / ms as f64).round().max(1.0) as u64;
-            format!("IDLE · {hz} Hz")
+            Cow::Owned(format!("IDLE · {hz} Hz"))
         }
-        Some(_) => "IDLE · 0 Hz repaint".to_string(),
+        Some(_) => Cow::Borrowed("IDLE · 0 Hz repaint"),
     }
 }
 
