@@ -31,7 +31,7 @@ const BEACON_IFACE_REFRESH: Duration = Duration::from_secs(5);
 /// Hard UTF-8 byte ceiling for UDP discovery beacons so every v1.2 beacon fits
 /// cleanly inside v1.1.1's 256-byte `DiscoveryScanner` receive buffer (preventing
 /// Windows `WSAEMSGSIZE` drops and POSIX mid-codepoint UTF-8 truncation).
-const MAX_BEACON_PAYLOAD_BYTES: usize = 255;
+pub(crate) const MAX_BEACON_PAYLOAD_BYTES: usize = 255;
 /// Fallback host label used when a caller supplies an empty or control/delimiter-only label.
 const DEFAULT_BEACON_HOST_LABEL: &str = "AudioShare-Host";
 /// Maximum UTF-8 bytes permitted for `host_label` so `base + |mac=...` always
@@ -471,6 +471,12 @@ pub fn beacon_payload_with_metadata(
     if !fit_artist.is_empty() {
         payload.push_str(ARTIST_KEY);
         payload.push_str(fit_artist);
+    }
+    if let Some(rgb) = meta.aura_rgb {
+        let rgb_field = format!("|np_rgb={}", crate::media_metadata::format_aura_rgb_hex(rgb));
+        if payload.len() + rgb_field.len() <= MAX_BEACON_PAYLOAD_BYTES {
+            payload.push_str(&rgb_field);
+        }
     }
     debug_assert!(payload.len() <= MAX_BEACON_PAYLOAD_BYTES);
     payload
@@ -4606,6 +4612,7 @@ mod tests {
             title: "Song | Name\r\n".to_string(),
             artist: "Artist\x00".to_string(),
             is_playing: true,
+            aura_rgb: None,
         }));
         assert_eq!(
             telemetry.now_playing(),
@@ -4613,6 +4620,7 @@ mod tests {
                 title: "Song  Name".to_string(),
                 artist: "Artist".to_string(),
                 is_playing: true,
+                aura_rgb: None,
             })
         );
 
@@ -4621,6 +4629,7 @@ mod tests {
             title: "|||".to_string(),
             artist: "\n\r".to_string(),
             is_playing: false,
+            aura_rgb: None,
         }));
         assert_eq!(telemetry.now_playing(), None);
     }

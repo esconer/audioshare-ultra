@@ -1,0 +1,727 @@
+//! Pure-std HTTP + RFC 6455 WebSocket audio bridge for zero-install browser
+//! listening ("QR-to-Browser WebAudio Party Listener").
+//!
+//! Zero external crates: includes minimal FIPS 180-4 SHA-1, RFC 4648 Base64,
+//! RFC 6455 server frame encoding/decoding, and an embedded self-contained
+//! HTML5 + WebAudio API player page streaming interleaved little-endian `i16`
+//! stereo PCM at 48 kHz.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HTTP_REQUEST_BYTES: usize = 4096;
+const MAX_CLIENTS: usize = 16;
+/// Bounded per-client frame queue (~250 ms at 2.5 ms/subframe) so slow browsers
+/// drop frames instead of backpressuring the host RT TX thread.
+const CLIENT_QUEUE_CAP: usize = 100;
+
+/// Self-contained HTML5 + WebAudio API player served at `GET /`.
+const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AudioShare Ultra — Live Web Listener</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d1117; color: #e6edf3; }
+  .card { width: min(92vw, 380px); padding: 24px; border-radius: 16px; background: #161b22; border: 1px solid #30363d; box-shadow: 0 12px 32px rgba(0,0,0,.45); }
+  h1 { margin: 0 0 6px; font-size: 1.25rem; }
+  p.sub { margin: 0 0 18px; color: #8b949e; font-size: .9rem; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; background: #2f81f7; color: #fff; }
+  button.active { background: #da3633; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; font-size: .9rem; }
+  input[type=range] { flex: 1; accent-color: #2f81f7; }
+  .status { margin-top: 16px; padding: 10px 12px; border-radius: 8px; background: #0d1117; border: 1px solid #30363d; font-size: .82rem; color: #8b949e; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>AudioShare Ultra</h1>
+  <p class="sub">Zero-install 48 kHz Stereo WebAudio Listener</p>
+  <button id="toggle">Connect</button>
+  <div class="row">
+    <label for="vol">Volume</label>
+    <input id="vol" type="range" min="0" max="100" value="90">
+    <span id="volVal">90%</span>
+  </div>
+  <div class="status" id="status">Status: Idle | Buffer: 0 ms</div>
+</div>
+<script>
+(function () {
+  const toggle = document.getElementById('toggle');
+  const vol = document.getElementById('vol');
+  const volVal = document.getElementById('volVal');
+  const statusEl = document.getElementById('status');
+  let ctx = null, gain = null, ws = null, nextPlayTime = 0, muted = false;
+
+  function setStatus(state, bufMs) {
+    statusEl.textContent = `Status: ${state} | Buffer: ${Math.max(0, Math.round(bufMs))} ms`;
+  }
+
+  vol.addEventListener('input', () => {
+    volVal.textContent = `${vol.value}%`;
+    if (gain && !muted) gain.gain.value = Number(vol.value) / 100;
+  });
+
+  function stop() {
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; gain = null; }
+    nextPlayTime = 0;
+    toggle.textContent = 'Connect';
+    toggle.classList.remove('active');
+    setStatus('Idle', 0);
+  }
+
+  toggle.addEventListener('click', async () => {
+    if (ws) { stop(); return; }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    ctx = new AudioCtx({ sampleRate: 48000 });
+    gain = ctx.createGain();
+    gain.gain.value = Number(vol.value) / 100;
+    gain.connect(ctx.destination);
+    await ctx.resume();
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
+    toggle.textContent = 'Mute / Disconnect';
+    toggle.classList.add('active');
+    setStatus('Connecting...', 0);
+
+    ws.onopen = () => setStatus('Connected (48 kHz PCM16)', 0);
+    ws.onclose = () => { if (ctx) stop(); };
+    ws.onerror = () => setStatus('Connection error', 0);
+    ws.onmessage = (ev) => {
+      if (!ctx || !gain || !(ev.data instanceof ArrayBuffer)) return;
+      const view = new Int16Array(ev.data);
+      const frames = (view.length / 2) | 0;
+      if (frames <= 0) return;
+      const buf = ctx.createBuffer(2, frames, 48000);
+      const L = buf.getChannelData(0);
+      const R = buf.getChannelData(1);
+      for (let i = 0; i < frames; i++) {
+        L[i] = view[i * 2] / 32768;
+        R[i] = view[i * 2 + 1] / 32768;
+      }
+      const now = ctx.currentTime;
+      if (nextPlayTime < now || nextPlayTime - now > 0.25) {
+        nextPlayTime = now + 0.04;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(gain);
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+      setStatus('Playing (48 kHz PCM16)', (nextPlayTime - now) * 1000);
+    };
+  });
+})();
+</script>
+</body>
+</html>
+"#;
+
+/// Pure-Rust FIPS 180-4 SHA-1 implementation (used only for RFC 6455 handshake).
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Pure-Rust RFC 4648 standard Base64 encoder.
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Compute the RFC 6455 `Sec-WebSocket-Accept` header value from a client key.
+pub fn ws_accept_key(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
+    combined.push_str(client_key.trim());
+    combined.push_str(WS_GUID);
+    base64_encode(&sha1_digest(combined.as_bytes()))
+}
+
+/// Encode an unmasked RFC 6455 server frame (`opcode`: `0x2` binary, `0x8` close, `0xA` pong).
+pub fn encode_ws_server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len <= 125 {
+        frame.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Convert interleaved `f32` stereo samples to interleaved little-endian `i16` PCM bytes.
+pub fn f32_stereo_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let i = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&i.to_le_bytes());
+    }
+    out
+}
+
+const MAX_SUBFRAME_PCM16_BYTES: usize = 480;
+
+/// Fixed-size stack buffer for one 2.5 ms stereo 48 kHz `i16` LE subframe.
+/// Avoids heap allocation on the host real-time TX thread.
+#[derive(Clone, Copy)]
+struct Pcm16Frame {
+    len: usize,
+    bytes: [u8; MAX_SUBFRAME_PCM16_BYTES],
+}
+
+impl Pcm16Frame {
+    fn from_f32_stereo(samples: &[f32]) -> Self {
+        let mut bytes = [0u8; MAX_SUBFRAME_PCM16_BYTES];
+        let count = samples.len().min(MAX_SUBFRAME_PCM16_BYTES / 2);
+        for (idx, &s) in samples[..count].iter().enumerate() {
+            let clamped = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let le = ((clamped * 32767.0).round() as i16).to_le_bytes();
+            bytes[idx * 2] = le[0];
+            bytes[idx * 2 + 1] = le[1];
+        }
+        Self {
+            len: count * 2,
+            bytes,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Parse a single masked RFC 6455 client control frame (FIN=1, RSV=0, len <= 125).
+/// Returns `(opcode, unmasked_payload)` or `None` if malformed/incomplete.
+pub fn parse_ws_client_control_frame(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if buf.len() < 6 {
+        return None;
+    }
+    let fin = (buf[0] & 0x80) != 0;
+    let rsv = buf[0] & 0x70;
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let payload_len = (buf[1] & 0x7F) as usize;
+    if !fin || rsv != 0 || !masked || payload_len > 125 {
+        return None;
+    }
+    let total = 2 + 4 + payload_len;
+    if buf.len() < total {
+        return None;
+    }
+    let mask = &buf[2..6];
+    let mut payload = Vec::with_capacity(payload_len);
+    for (i, &b) in buf[6..total].iter().enumerate() {
+        payload.push(b ^ mask[i & 3]);
+    }
+    Some((opcode, payload))
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct RunningWebListener {
+    port: u16,
+    running: Arc<AtomicBool>,
+    accept_handle: Option<JoinHandle<()>>,
+}
+
+impl RunningWebListener {
+    fn stop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        // Poke the listener once so a blocking accept wakes immediately.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+type WsClientList = Arc<Mutex<Vec<(usize, SyncSender<Pcm16Frame>)>>>;
+
+/// Thread-safe hub attached to `HostEngine` for zero-overhead WebAudio fanout.
+///
+/// When no browser clients are connected, `has_clients()` is a single relaxed
+/// atomic load (`false`), avoiding any locking or allocation on the RT TX thread.
+pub struct WebListenerHub {
+    has_clients: Arc<AtomicBool>,
+    client_count: Arc<AtomicUsize>,
+    next_client_id: Arc<AtomicUsize>,
+    active_conn_threads: Arc<AtomicUsize>,
+    clients: WsClientList,
+    server: Mutex<Option<RunningWebListener>>,
+}
+
+impl Default for WebListenerHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebListenerHub {
+    pub fn new() -> Self {
+        Self {
+            has_clients: Arc::new(AtomicBool::new(false)),
+            client_count: Arc::new(AtomicUsize::new(0)),
+            next_client_id: Arc::new(AtomicUsize::new(1)),
+            active_conn_threads: Arc::new(AtomicUsize::new(0)),
+            clients: Arc::new(Mutex::new(Vec::new())),
+            server: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn has_clients(&self) -> bool {
+        self.has_clients.load(Ordering::Relaxed)
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.client_count.load(Ordering::Relaxed)
+    }
+
+    pub fn url(&self, host_ip: &str) -> Option<String> {
+        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        let port = guard.as_ref()?.port;
+        let ip = host_ip.trim();
+        if ip.contains(':') && !ip.starts_with('[') {
+            Some(format!("http://[{}]:{}/", ip, port))
+        } else {
+            Some(format!("http://{}:{}/", ip, port))
+        }
+    }
+
+    pub fn start(&self, port: u16) -> io::Result<u16> {
+        self.stop();
+
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        let local_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let t_running = Arc::clone(&running);
+        let clients = Arc::clone(&self.clients);
+        let client_count = Arc::clone(&self.client_count);
+        let has_clients = Arc::clone(&self.has_clients);
+        let next_client_id = Arc::clone(&self.next_client_id);
+        let active_conns = Arc::clone(&self.active_conn_threads);
+
+        let accept_handle = std::thread::Builder::new()
+            .name("as-ultra-web-listener".into())
+            .spawn(move || {
+                while t_running.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Enforce connection cap BEFORE spawning an OS thread
+                            // so a slow-TCP flood cannot exhaust thread/memory limits.
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CLIENTS {
+                                active_conns.fetch_sub(1, Ordering::Relaxed);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let t_clients = Arc::clone(&clients);
+                            let t_count = Arc::clone(&client_count);
+                            let t_has = Arc::clone(&has_clients);
+                            let t_next_id = Arc::clone(&next_client_id);
+                            let t_run = Arc::clone(&t_running);
+                            let guard = ConnGuard(Arc::clone(&active_conns));
+                            if std::thread::Builder::new()
+                                .name("as-ultra-web-client".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    handle_connection(
+                                        stream, t_run, t_clients, t_count, t_has, t_next_id,
+                                    );
+                                })
+                                .is_err()
+                            {
+                                // ConnGuard drops here and decrements `active_conns`.
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+                clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                client_count.store(0, Ordering::Relaxed);
+                has_clients.store(false, Ordering::Relaxed);
+            })?;
+
+        *self.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningWebListener {
+            port: local_port,
+            running,
+            accept_handle: Some(accept_handle),
+        });
+        Ok(local_port)
+    }
+
+    pub fn stop(&self) {
+        if let Some(mut srv) = self.server.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            srv.stop();
+        }
+        self.clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.client_count.store(0, Ordering::Relaxed);
+        self.has_clients.store(false, Ordering::Relaxed);
+    }
+
+    /// Push a single stereo `f32` subframe to all connected browser listeners.
+    /// Zero heap allocation and strictly non-blocking (`try_lock` + `try_send`)
+    /// so slow or disconnected browsers never stall the host RT TX thread.
+    pub fn push_f32_subframe(&self, subframe: &[f32]) {
+        if !self.has_clients() {
+            return;
+        }
+        let Ok(mut guard) = self.clients.try_lock() else {
+            return;
+        };
+        let frame = Pcm16Frame::from_f32_stereo(subframe);
+        guard.retain(|(_, tx)| match tx.try_send(frame) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
+        let count = guard.len();
+        self.client_count.store(count, Ordering::Relaxed);
+        self.has_clients.store(count > 0, Ordering::Relaxed);
+    }
+}
+
+impl Drop for WebListenerHub {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = vec![0u8; MAX_HTTP_REQUEST_BYTES];
+    let mut used = 0usize;
+    while used < buf.len() {
+        let n = stream.read(&mut buf[used..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        used += n;
+        if buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(buf[..used].to_vec()).ok()
+}
+
+fn extract_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    for line in req.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    running: Arc<AtomicBool>,
+    clients: WsClientList,
+    client_count: Arc<AtomicUsize>,
+    has_clients: Arc<AtomicBool>,
+    next_client_id: Arc<AtomicUsize>,
+) {
+    let Some(req) = read_http_request(&mut stream) else {
+        return;
+    };
+    let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
+    let method = first_line.next().unwrap_or("");
+    let path = first_line.next().unwrap_or("");
+
+    if method != "GET" {
+        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+
+    match path {
+        "/" | "/index.html" => {
+            let body = EMBEDDED_PLAYER_HTML.as_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+        "/ws" => {
+            let is_upgrade = extract_header(&req, "upgrade")
+                .map(|v| v.eq_ignore_ascii_case("websocket"))
+                .unwrap_or(false);
+            let Some(ws_key) = extract_header(&req, "sec-websocket-key") else {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                return;
+            };
+            if !is_upgrade {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::sync_channel::<Pcm16Frame>(CLIENT_QUEUE_CAP);
+            {
+                let mut guard = clients.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_CLIENTS {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    return;
+                }
+                guard.push((client_id, tx));
+                let count = guard.len();
+                client_count.store(count, Ordering::Relaxed);
+                has_clients.store(count > 0, Ordering::Relaxed);
+            }
+
+            let accept = ws_accept_key(ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept
+            );
+            if stream.write_all(resp.as_bytes()).is_ok() {
+                // Non-blocking control reads so audio subframes are flushed immediately
+                // without waiting on a 5 ms read timeout per frame.
+                let _ = stream.set_nonblocking(true);
+                let mut ctrl_buf = [0u8; 256];
+                while running.load(Ordering::Relaxed) {
+                    let mut sent_any = false;
+                    while let Ok(pcm16) = rx.try_recv() {
+                        let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
+                        if stream.write_all(&frame).is_err() {
+                            break;
+                        }
+                        sent_any = true;
+                    }
+
+                    match stream.read(&mut ctrl_buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some((opcode, payload)) =
+                                parse_ws_client_control_frame(&ctrl_buf[..n])
+                            {
+                                if opcode == 0x8 {
+                                    let _ = stream.write_all(&encode_ws_server_frame(0x8, &[]));
+                                    break;
+                                } else if opcode == 0x9 {
+                                    // RFC 6455 §5.5.2: echo Ping application data in Pong.
+                                    let _ =
+                                        stream.write_all(&encode_ws_server_frame(0xA, &payload));
+                                }
+                            }
+                        }
+                        Err(ref e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+
+                    if !sent_any {
+                        match rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(pcm16) => {
+                                let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
+                                if stream.write_all(&frame).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+            }
+
+            let mut guard = clients.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(id, _)| *id != client_id);
+            let count = guard.len();
+            client_count.store(count, Ordering::Relaxed);
+            has_clients.store(count > 0, Ordering::Relaxed);
+        }
+        _ => {
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rfc6455_ws_accept_key_vector() {
+        // Official RFC 6455 Section 1.3 test vector.
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert_eq!(ws_accept_key(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn test_encode_ws_server_frame_lengths() {
+        let small = encode_ws_server_frame(0x2, &[1, 2, 3, 4]);
+        assert_eq!(small[0], 0x82);
+        assert_eq!(small[1], 4);
+        assert_eq!(&small[2..], &[1, 2, 3, 4]);
+
+        let medium_payload = vec![0xAAu8; 480];
+        let med = encode_ws_server_frame(0x2, &medium_payload);
+        assert_eq!(med[0], 0x82);
+        assert_eq!(med[1], 126);
+        assert_eq!(u16::from_be_bytes([med[2], med[3]]), 480);
+        assert_eq!(&med[4..], &medium_payload[..]);
+    }
+
+    #[test]
+    fn test_f32_stereo_to_pcm16_le_clamps_and_sanitizes() {
+        let bytes = f32_stereo_to_pcm16_le(&[0.0, 1.0, -1.0, 2.5, f32::NAN]);
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(i16::from_le_bytes([bytes[0], bytes[1]]), 0);
+        assert_eq!(i16::from_le_bytes([bytes[2], bytes[3]]), 32767);
+        assert_eq!(i16::from_le_bytes([bytes[4], bytes[5]]), -32767);
+        assert_eq!(i16::from_le_bytes([bytes[6], bytes[7]]), 32767);
+        assert_eq!(i16::from_le_bytes([bytes[8], bytes[9]]), 0);
+    }
+
+    #[test]
+    fn test_parse_ws_client_control_frame_unmasks_ping_payload() {
+        let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+        let app = b"ping";
+        let mut frame = vec![0x89u8, 0x80 | app.len() as u8];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in app.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        assert_eq!(
+            parse_ws_client_control_frame(&frame),
+            Some((0x9, b"ping".to_vec()))
+        );
+        // Unmasked client frame must be rejected per RFC 6455.
+        assert_eq!(parse_ws_client_control_frame(&[0x89, 0x00, 0, 0, 0, 0]), None);
+    }
+}

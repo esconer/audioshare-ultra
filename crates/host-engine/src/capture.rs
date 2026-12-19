@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -957,54 +957,30 @@ impl HostEngine {
                         })
                 }
 
-                // The default sink is polled by a dedicated, non-real-time
-                // watcher thread. Never spawn `pactl` from this capture
-                // thread: a 10-100ms subprocess stall would drop audio.
-                let latest_monitor = Arc::new(Mutex::new(
-                    query_default_monitor().unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string()),
-                ));
-                let sink_generation = Arc::new(AtomicU64::new(0));
-                {
-                    let watcher_running = Arc::clone(&capture_running);
-                    let watcher_active = Arc::clone(&capture_active);
-                    let watcher_latest = Arc::clone(&latest_monitor);
-                    let watcher_generation = Arc::clone(&sink_generation);
-                    let _ = std::thread::Builder::new()
-                        .name("as-ultra-sink-watch".into())
-                        .spawn(move || {
-                            let mut last = watcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            while watcher_running.load(Ordering::Relaxed)
-                                && watcher_active.load(Ordering::Relaxed)
-                            {
-                                for _ in 0..40 {
-                                    if !watcher_running.load(Ordering::Relaxed)
-                                        || !watcher_active.load(Ordering::Relaxed)
-                                    {
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(50));
-                                }
-                                if !watcher_running.load(Ordering::Relaxed)
-                                    || !watcher_active.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                if let Some(current) = query_default_monitor() {
-                                    if current != last {
-                                        last = current.clone();
-                                        *watcher_latest.lock().unwrap_or_else(|e| e.into_inner()) = current;
-                                        watcher_generation.fetch_add(1, Ordering::Release);
-                                    }
-                                }
-                            }
-                        });
-                }
+                // Watch default-sink changes via event-driven `pactl subscribe`
+                // on a dedicated, non-real-time thread (joined cleanly when
+                // `_sink_monitor` drops). Never spawn `pactl` from the RT
+                // capture thread: a 10-100ms subprocess stall would drop audio.
+                let initial_monitor =
+                    query_default_monitor().unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
+                let _sink_monitor = crate::hal::LinuxPactlSubscribeMonitor::start(
+                    Arc::clone(&capture_running),
+                    Arc::clone(&capture_active),
+                    initial_monitor,
+                    query_default_monitor,
+                );
+                let latest_monitor = _sink_monitor.endpoint_name_handle();
+                let sink_generation = _sink_monitor.generation_handle();
 
                 while capture_active.load(Ordering::Relaxed)
                     && capture_running.load(Ordering::Relaxed)
                 {
                     let generation = sink_generation.load(Ordering::Acquire);
-                    let current_monitor = latest_monitor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let current_monitor = latest_monitor
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
                     capture_exited.store(false, Ordering::Release);
 
                     // 1. Preferred: PipeWire/PulseAudio `parec` captured at

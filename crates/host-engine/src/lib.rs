@@ -31,11 +31,14 @@ mod capture;
 mod control_plane;
 pub mod discovery_and_os;
 mod dual_tier;
+pub mod hal;
 pub mod media_metadata;
 mod telemetry;
 pub mod virtual_mic;
+pub mod web_listener;
 
 use discovery_and_os::HostVolumeMonitor;
+pub use web_listener::WebListenerHub;
 
 // Re-export public API from decomposed submodules so downstream crates compile unchanged.
 #[cfg(not(target_os = "android"))]
@@ -286,6 +289,7 @@ pub struct HostEngine {
     key_version: Arc<AtomicU64>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     volume_monitor: Option<HostVolumeMonitor>,
+    web_listener: Arc<WebListenerHub>,
 }
 
 impl HostEngine {
@@ -432,6 +436,8 @@ impl HostEngine {
         let clients_version_clone = Arc::clone(&clients_version);
         let key_clone = Arc::clone(&session_key);
         let key_version_clone = Arc::clone(&key_version);
+        let web_listener = Arc::new(WebListenerHub::new());
+        let web_listener_clone = Arc::clone(&web_listener);
 
         let worker_handle = std::thread::Builder::new()
             .name("as-ultra-host-tx".into())
@@ -450,6 +456,7 @@ impl HostEngine {
                     clients_version_clone,
                     key_clone,
                     key_version_clone,
+                    web_listener_clone,
                 );
             })
             .map_err(|e| format!("Failed to spawn real-time TX thread: {}", e))?;
@@ -476,6 +483,7 @@ impl HostEngine {
             key_version,
             worker_handle: Some(worker_handle),
             volume_monitor,
+            web_listener,
         })
     }
 
@@ -880,8 +888,30 @@ impl HostEngine {
         }
     }
 
+    /// Start the zero-install HTTP + RFC 6455 WebSocket WebAudio party listener.
+    /// Pass `0` to bind an ephemeral port. Returns the bound TCP port.
+    pub fn start_web_listener(&self, port: u16) -> std::io::Result<u16> {
+        self.web_listener.start(port)
+    }
+
+    /// Stop the WebAudio party listener and disconnect all browser clients.
+    pub fn stop_web_listener(&self) {
+        self.web_listener.stop();
+    }
+
+    /// Return the browser listener URL (`http://<host_ip>:<port>/`) if active.
+    pub fn web_listener_url(&self, host_ip: &str) -> Option<String> {
+        self.web_listener.url(host_ip)
+    }
+
+    /// Return the number of currently connected browser WebAudio listeners.
+    pub fn web_listener_client_count(&self) -> usize {
+        self.web_listener.client_count()
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.web_listener.stop();
         let had_worker = if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
             true
@@ -918,6 +948,7 @@ impl HostEngine {
         clients_version: Arc<AtomicU64>,
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
+        web_listener: Arc<WebListenerHub>,
     ) {
         #[cfg(target_os = "android")]
         let _ = &capture_heartbeat_ms;
@@ -929,52 +960,9 @@ impl HostEngine {
         #[cfg(not(target_os = "android"))]
         let capture_stream_error = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "windows")]
-        let latest_output_name = Arc::new(Mutex::new(
-            cpal::default_host()
-                .default_output_device()
-                .and_then(|d| d.name().ok()),
-        ));
+        let _output_monitor = crate::hal::WindowsOutputMonitor::start(Arc::clone(&running));
         #[cfg(target_os = "windows")]
-        let output_generation = Arc::new(AtomicU64::new(0));
-        #[cfg(target_os = "windows")]
-        {
-            // Polling `default_output_device().name()` can stall for tens of
-            // milliseconds. Do it on a non-RT watcher (mirror Linux's
-            // `as-ultra-sink-watch`) and let the TX loop read only a generation.
-            let watcher_running = Arc::clone(&running);
-            let watcher_latest = Arc::clone(&latest_output_name);
-            let watcher_generation = Arc::clone(&output_generation);
-            let _ = std::thread::Builder::new()
-                .name("as-ultra-output-watch".into())
-                .spawn(move || {
-                    let mut last = watcher_latest
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    while watcher_running.load(Ordering::Relaxed) {
-                        for _ in 0..10 {
-                            if !watcher_running.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        if !watcher_running.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if let Some(current) = cpal::default_host()
-                            .default_output_device()
-                            .and_then(|d| d.name().ok())
-                        {
-                            if Some(&current) != last.as_ref() {
-                                last = Some(current.clone());
-                                *watcher_latest.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(current);
-                                watcher_generation.fetch_add(1, Ordering::Release);
-                            }
-                        }
-                    }
-                });
-        }
+        use crate::hal::EndpointChangeMonitor as _;
         #[cfg(not(target_os = "android"))]
         let spawn_loopback = || {
             Self::spawn_loopback_capture(
@@ -988,12 +976,9 @@ impl HostEngine {
             .ok()
         };
         #[cfg(target_os = "windows")]
-        let mut bound_output_generation = output_generation.load(Ordering::Acquire);
+        let mut bound_output_generation = _output_monitor.generation();
         #[cfg(target_os = "windows")]
-        let mut bound_output_name = latest_output_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut bound_output_name = _output_monitor.current_endpoint_name();
         #[cfg(target_os = "windows")]
         let mut bound_target_pid: u32 = app_routing::windows_target_capture_pid();
         #[cfg(target_os = "windows")]
@@ -1342,7 +1327,7 @@ impl HostEngine {
                 let now_ms = start_instant.elapsed().as_millis() as u64;
                 // Cheap generation read only: the actual cpal device query runs
                 // on the non-RT `as-ultra-output-watch` thread.
-                let generation = output_generation.load(Ordering::Acquire);
+                let generation = _output_monitor.generation();
                 let device_changed = generation != bound_output_generation;
                 let target_pid = app_routing::windows_target_capture_pid();
                 let pid_changed = target_pid != bound_target_pid;
@@ -1393,10 +1378,7 @@ impl HostEngine {
                     };
                     if active_stream.is_some() {
                         if device_changed {
-                            bound_output_name = latest_output_name
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
+                            bound_output_name = _output_monitor.current_endpoint_name();
                         }
                         bound_output_generation = generation;
                         bound_target_pid = effective_pid;
@@ -2495,6 +2477,13 @@ impl HostEngine {
                     silent_subframes = 0;
                 } else {
                     silent_subframes = silent_subframes.saturating_add(1);
+                }
+
+                // Zero-overhead tap for browser WebAudio party listeners: runs
+                // before the `!has_targets` guard so browser listeners work even
+                // with 0 UDP clients connected. Single relaxed atomic load when off.
+                if web_listener.has_clients() {
+                    web_listener.push_f32_subframe(f32_subframe);
                 }
 
                 seq = seq.wrapping_add(1);

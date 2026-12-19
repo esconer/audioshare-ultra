@@ -17,12 +17,81 @@ pub const MAX_METADATA_FIELD_CHARS: usize = 80;
 #[cfg(target_os = "linux")]
 const DEFAULT_MPRIS_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Sanitized text-only "Now Playing" metadata reported by the host OS.
+/// Sanitized text-only "Now Playing" metadata reported by the host OS,
+/// optionally carrying a compact 24-bit ambient aura RGB color extracted from
+/// album art (zero image transfer over LAN beacons).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlayingMetadata {
     pub title: String,
     pub artist: String,
     pub is_playing: bool,
+    pub aura_rgb: Option<[u8; 3]>,
+}
+
+/// Extract a deterministic dominant ambient aura RGB color from raw RGBA8888
+/// pixels using a saturation-weighted 4-bit/channel quantized histogram.
+///
+/// Skips transparent (`a < 128`), near-black, and near-white pixels so dark
+/// borders and white backgrounds do not wash out the accent color.
+pub fn extract_dominant_aura_rgb(rgba: &[u8]) -> Option<[u8; 3]> {
+    // 12-bit quantized color key (4 bits per channel) -> (weight, sum_r, sum_g, sum_b).
+    let mut bins = [(0u64, 0u64, 0u64, 0u64); 4096];
+    let mut found = false;
+
+    for px in rgba.as_chunks::<4>().0 {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        if a < 128 {
+            continue;
+        }
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        // Skip near-black and near-white pixels.
+        if max_c < 28 || min_c > 235 {
+            continue;
+        }
+        let sat = max_c.saturating_sub(min_c) as u64;
+        // Weight vibrant colors higher while still allowing muted covers to win
+        // if no vivid pixels exist.
+        let weight = 1 + (sat * sat) / 16;
+        let idx = (((r >> 4) as usize) << 8) | (((g >> 4) as usize) << 4) | ((b >> 4) as usize);
+        let entry = &mut bins[idx];
+        entry.0 = entry.0.saturating_add(weight);
+        entry.1 = entry.1.saturating_add((r as u64) * weight);
+        entry.2 = entry.2.saturating_add((g as u64) * weight);
+        entry.3 = entry.3.saturating_add((b as u64) * weight);
+        found = true;
+    }
+
+    if !found {
+        return None;
+    }
+
+    let best = bins.iter().max_by_key(|e| e.0)?;
+    if best.0 == 0 {
+        return None;
+    }
+    Some([
+        (best.1 / best.0).min(255) as u8,
+        (best.2 / best.0).min(255) as u8,
+        (best.3 / best.0).min(255) as u8,
+    ])
+}
+
+/// Format an RGB triplet as 6 uppercase hex digits (`RRGGBB`).
+pub fn format_aura_rgb_hex(rgb: [u8; 3]) -> String {
+    format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Parse a 6-character hex RGB string (`RRGGBB`, case-insensitive).
+pub fn parse_aura_rgb_hex(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim();
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
 }
 
 impl NowPlayingMetadata {
@@ -34,7 +103,14 @@ impl NowPlayingMetadata {
             title: sanitize_metadata_field(title, MAX_METADATA_FIELD_CHARS),
             artist: sanitize_metadata_field(artist, MAX_METADATA_FIELD_CHARS),
             is_playing,
+            aura_rgb: None,
         }
+    }
+
+    /// Builder helper to attach an ambient aura RGB color.
+    pub fn with_aura_rgb(mut self, aura_rgb: Option<[u8; 3]>) -> Self {
+        self.aura_rgb = aura_rgb;
+        self
     }
 
     /// Returns `true` when neither `title` nor `artist` contains displayable text.
@@ -43,7 +119,7 @@ impl NowPlayingMetadata {
     }
 
     /// Encode this metadata into compact `|`-delimited key=value beacon attributes:
-    /// `np_state=<0|1>[|np_title=<title>][|np_artist=<artist>]`.
+    /// `np_state=<0|1>[|np_title=<title>][|np_artist=<artist>][|np_rgb=RRGGBB]`.
     ///
     /// Returns `None` when both `title` and `artist` are empty after sanitization.
     pub fn to_beacon_fields(&self) -> Option<String> {
@@ -61,14 +137,19 @@ impl NowPlayingMetadata {
             out.push_str("|np_artist=");
             out.push_str(&artist);
         }
+        if let Some(rgb) = self.aura_rgb {
+            out.push_str("|np_rgb=");
+            out.push_str(&format_aura_rgb_hex(rgb));
+        }
         Some(out)
     }
 
-    /// Extract optional `np_state`/`np_title`/`np_artist` attributes from the
-    /// `|`-delimited body of a discovery beacon.
+    /// Extract optional `np_state`/`np_title`/`np_artist`/`np_rgb` attributes
+    /// from the `|`-delimited body of a discovery beacon.
     pub fn from_beacon_fields(rest: &str) -> Option<Self> {
         let mut raw_title: Option<&str> = None;
         let mut raw_artist: Option<&str> = None;
+        let mut aura_rgb: Option<[u8; 3]> = None;
         let mut is_playing = true;
         let mut saw_np_field = false;
 
@@ -82,6 +163,9 @@ impl NowPlayingMetadata {
             } else if let Some(v) = part.strip_prefix("np_state=") {
                 is_playing = v == "1";
                 saw_np_field = true;
+            } else if let Some(v) = part.strip_prefix("np_rgb=") {
+                aura_rgb = parse_aura_rgb_hex(v);
+                saw_np_field = true;
             }
         }
 
@@ -93,7 +177,8 @@ impl NowPlayingMetadata {
             raw_title.unwrap_or(""),
             raw_artist.unwrap_or(""),
             is_playing,
-        );
+        )
+        .with_aura_rgb(aura_rgb);
         (!meta.is_empty()).then_some(meta)
     }
 }
@@ -269,6 +354,7 @@ mod tests {
                 title: "Bohemian Rhapsody".to_string(),
                 artist: "Queen".to_string(),
                 is_playing: true,
+                aura_rgb: None,
             })
         );
 
@@ -278,6 +364,7 @@ mod tests {
                 title: "Midnight City  Live".to_string(),
                 artist: "M83".to_string(),
                 is_playing: false,
+                aura_rgb: None,
             })
         );
 
@@ -288,6 +375,7 @@ mod tests {
                 title: "Lo-Fi Beats 🎧".to_string(),
                 artist: String::new(),
                 is_playing: true,
+                aura_rgb: None,
             })
         );
 
@@ -337,6 +425,7 @@ mod tests {
                 title: "My Track".to_string(),
                 artist: "Artist AFeat B".to_string(),
                 is_playing: true,
+                aura_rgb: None,
             })
         );
         assert_eq!(
@@ -345,6 +434,7 @@ mod tests {
                 title: "LineBreakTitle".to_string(),
                 artist: "ArtistTabEnd".to_string(),
                 is_playing: false,
+                aura_rgb: None,
             })
         );
     }
@@ -369,7 +459,44 @@ mod tests {
                 title: "RealSong".to_string(),
                 artist: "RealArtist".to_string(),
                 is_playing: true,
+                aura_rgb: None,
             })
         );
+    }
+
+    #[test]
+    fn test_extract_dominant_aura_rgb_filters_alpha_black_white_and_favors_saturation() {
+        // Only transparent, near-black, and near-white pixels -> None.
+        let empty_px: Vec<u8> = [
+            [255, 0, 0, 0],     // transparent
+            [10, 10, 10, 255],  // near-black
+            [250, 250, 250, 255], // near-white
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(extract_dominant_aura_rgb(&empty_px), None);
+
+        // Two gray pixels + one vivid cyan pixel -> cyan dominates due to saturation weighting.
+        let mixed: Vec<u8> = [
+            [120, 120, 120, 255],
+            [122, 122, 122, 255],
+            [20, 200, 220, 255],
+            [0, 0, 0, 10], // transparent noise
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(extract_dominant_aura_rgb(&mixed), Some([20, 200, 220]));
+    }
+
+    #[test]
+    fn test_now_playing_aura_rgb_wire_roundtrip() {
+        let meta = NowPlayingMetadata::sanitized("Neon Skyline", "Synthwave", true)
+            .with_aura_rgb(Some([0x14, 0xC8, 0xDC]));
+        let wire = meta.to_beacon_fields().expect("metadata fields");
+        assert!(wire.ends_with("|np_rgb=14C8DC"), "wire={wire}");
+        let body = format!("Studio-PC|65530|1|mac=AA:BB:CC:11:22:33|{}", wire);
+        assert_eq!(NowPlayingMetadata::from_beacon_fields(&body), Some(meta));
     }
 }

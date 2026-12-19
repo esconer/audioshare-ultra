@@ -1700,6 +1700,7 @@ fn test_format_discovered_host_metadata_fields_and_sanitization() {
         artist: "Art|ist
 ".to_string(),
         is_playing: false,
+        aura_rgb: None,
     };
     assert_eq!(
         format_discovered_host_metadata(None, Some(&np_paused)),

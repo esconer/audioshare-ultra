@@ -5934,3 +5934,143 @@ fn t01_host_batch_cap_ext_mixed_fleet_and_pack_and_send() {
     assert!(!dec.has_capability_ext);
 }
 
+#[test]
+fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let hub = crate::web_listener::WebListenerHub::new();
+    let port = hub.start(0).expect("bind ephemeral web listener port");
+    assert_eq!(
+        hub.url("127.0.0.1").as_deref(),
+        Some(format!("http://127.0.0.1:{}/", port).as_str())
+    );
+
+    // 1. GET / serves valid HTML5 WebAudio player page.
+    let mut http = TcpStream::connect(("127.0.0.1", port)).expect("connect GET /");
+    http.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut html_resp = String::new();
+    http.read_to_string(&mut html_resp).unwrap();
+    assert!(html_resp.starts_with("HTTP/1.1 200 OK"), "resp={html_resp}");
+    assert!(html_resp.contains("AudioContext"));
+    assert!(html_resp.contains("48000"));
+
+    // 2. GET /ws completes RFC 6455 handshake with valid Sec-WebSocket-Accept.
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let expected_accept = crate::web_listener::ws_accept_key(ws_key);
+    assert_eq!(expected_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).expect("connect GET /ws");
+    ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let upgrade_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        ws_key
+    );
+    ws.write_all(upgrade_req.as_bytes()).unwrap();
+
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = ws.read(&mut byte).expect("read ws handshake");
+        assert!(n > 0, "unexpected EOF in ws handshake");
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8(header_buf).unwrap();
+    assert!(
+        header_str.starts_with("HTTP/1.1 101 Switching Protocols"),
+        "ws_resp={header_str}"
+    );
+    assert!(header_str.contains(&format!("Sec-WebSocket-Accept: {}", expected_accept)));
+
+    // Wait briefly until client is registered.
+    for _ in 0..50 {
+        if hub.has_clients() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(hub.has_clients());
+    assert_eq!(hub.client_count(), 1);
+
+    // 3. Push a stereo f32 subframe and verify binary WS PCM16 frame arrives.
+    let mut subframe = [0.0f32; 240];
+    subframe[0] = 0.5;
+    subframe[1] = -0.5;
+    hub.push_f32_subframe(&subframe);
+
+    let mut frame_hdr = [0u8; 4];
+    ws.read_exact(&mut frame_hdr).expect("read ws frame header");
+    assert_eq!(frame_hdr[0], 0x82, "expected FIN + binary opcode 0x2");
+    assert_eq!(frame_hdr[1], 126, "expected 16-bit extended length for 480 B");
+    let payload_len = u16::from_be_bytes([frame_hdr[2], frame_hdr[3]]) as usize;
+    assert_eq!(payload_len, 480);
+
+    let mut payload = vec![0u8; payload_len];
+    ws.read_exact(&mut payload).expect("read ws pcm16 payload");
+    let l0 = i16::from_le_bytes([payload[0], payload[1]]);
+    let r0 = i16::from_le_bytes([payload[2], payload[3]]);
+    assert!((l0 - 16384).abs() <= 1, "l0={l0}");
+    assert!((r0 + 16384).abs() <= 1, "r0={r0}");
+
+    // Clean close.
+    hub.stop();
+    assert!(!hub.has_clients());
+    assert_eq!(hub.client_count(), 0);
+}
+
+#[test]
+fn test_beacon_payload_aura_rgb_respects_255_byte_cap() {
+    use crate::discovery_and_os::{beacon_payload_with_metadata, MAX_BEACON_PAYLOAD_BYTES};
+    use crate::media_metadata::NowPlayingMetadata;
+
+    let short_meta = NowPlayingMetadata::sanitized("Midnight", "M83", true)
+        .with_aura_rgb(Some([0x14, 0xC8, 0xDC]));
+    let short_beacon = beacon_payload_with_metadata(
+        "Studio-PC",
+        65530,
+        true,
+        Some("AA:BB:CC:11:22:33"),
+        Some(&short_meta),
+    );
+    assert!(short_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES);
+    assert!(short_beacon.contains("|np_rgb=14C8DC"), "beacon={short_beacon}");
+    let body = short_beacon
+        .split_once('|')
+        .map(|(_, rest)| rest)
+        .unwrap_or(&short_beacon);
+    let _ = body;
+    // Strip leading protocol prefix (e.g. "AUDIOSHARE_ULTRA_HOST|") before parsing.
+    let parsed = NowPlayingMetadata::from_beacon_fields(
+        short_beacon
+            .split_once(':')
+            .map(|(_, r)| r)
+            .unwrap_or(&short_beacon),
+    )
+    .expect("parse aura_rgb from beacon");
+    assert_eq!(parsed.aura_rgb, Some([0x14, 0xC8, 0xDC]));
+
+    // Very long metadata must NEVER exceed 255 bytes even with aura_rgb present.
+    let long_meta = NowPlayingMetadata::sanitized(
+        &"A".repeat(80),
+        &"B".repeat(80),
+        true,
+    )
+    .with_aura_rgb(Some([0xFF, 0x80, 0x00]));
+    let long_beacon = beacon_payload_with_metadata(
+        "VeryLongWorkstationHostname",
+        65530,
+        true,
+        Some("AA:BB:CC:DD:EE:FF"),
+        Some(&long_meta),
+    );
+    assert!(
+        long_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES,
+        "len={} exceeded {}",
+        long_beacon.len(),
+        MAX_BEACON_PAYLOAD_BYTES
+    );
+}
+
+
