@@ -157,6 +157,75 @@ where
     Ok(new_socket)
 }
 
+/// Maximum number of retries after a failed UDP bind for a staged USB handoff
+/// target so transient socket errors recover without spinning indefinitely.
+pub(super) const STAGED_HANDOFF_MAX_RETRIES: u8 = 3;
+
+/// Cooldown between retry attempts of a failed staged USB handoff bind so
+/// persistent socket errors never hot-spin the RX loop.
+pub(super) const STAGED_HANDOFF_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StagedHandoffRetry {
+    retries_used: u8,
+    target: SocketAddr,
+    retry_after: Instant,
+}
+
+/// Restores a failed `staged_handoff_target` back into `pending_rebind_target`
+/// (only if no newer target has been staged) under a bounded retry budget and
+/// cooldown. Returns `true` if a retry was scheduled.
+pub(super) fn on_staged_handoff_bind_failed(
+    staged_handoff_target: Option<SocketAddr>,
+    pending_rebind_target: &Mutex<Option<SocketAddr>>,
+    retry_state: &mut Option<StagedHandoffRetry>,
+    now: Instant,
+) -> bool {
+    let Some(target) = staged_handoff_target else {
+        return false;
+    };
+    let prev_retries = match *retry_state {
+        Some(prev) if prev.target == target => prev.retries_used,
+        _ => 0,
+    };
+    if prev_retries >= STAGED_HANDOFF_MAX_RETRIES {
+        *retry_state = None;
+        return false;
+    }
+    let next_retries = prev_retries + 1;
+    *retry_state = Some(StagedHandoffRetry {
+        retries_used: next_retries,
+        target,
+        retry_after: now + STAGED_HANDOFF_RETRY_COOLDOWN,
+    });
+    let mut guard = pending_rebind_target
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(target);
+    }
+    true
+}
+
+/// Clears any pending staged-handoff retry state after a successful rebind.
+#[inline]
+pub(super) fn on_staged_handoff_bind_succeeded(retry_state: &mut Option<StagedHandoffRetry>) {
+    *retry_state = None;
+}
+
+/// Returns `true` when a previously failed staged handoff target is ready to
+/// be retried after its cooldown deadline.
+#[inline]
+pub(super) fn is_staged_handoff_retry_due(
+    retry_state: Option<StagedHandoffRetry>,
+    now: Instant,
+) -> bool {
+    match retry_state {
+        Some(state) => now >= state.retry_after,
+        None => false,
+    }
+}
+
 /// Rebuild a freshly signed `ClientFeedbackPacket` immediately after a
 /// successful UDP socket rebind so the new link (especially a Wi-Fi -> USB
 /// handoff where `usb_link` flipped to `true`) advertises the updated

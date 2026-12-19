@@ -1212,6 +1212,7 @@ impl ClientEngine {
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
+        let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
         let mut clean_recovery_windows: u16 = 0;
         let mut clean_recovery_trim_until: Option<Instant> = None;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
@@ -1595,6 +1596,7 @@ impl ClientEngine {
             // lock on promptly; once streaming, keep the steady 500 ms cadence.
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
             let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
+            let retry_handoff_due = is_staged_handoff_retry_due(staged_handoff_retry, pass_now);
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
             let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
             let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
@@ -1611,6 +1613,7 @@ impl ClientEngine {
             let periodic_due = pass_now.saturating_duration_since(last_feedback) >= feedback_interval;
             if periodic_due
                 || forced_rebind_requested
+                || retry_handoff_due
                 || has_pending_outbound_commands(&telemetry)
             {
                 telemetry.seconds_since_last_packet.store(
@@ -1780,7 +1783,7 @@ impl ClientEngine {
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
                 observed_rebind_seq = current_rebind_seq;
-                let staged_handoff_target = if forced_rebind_requested {
+                let staged_handoff_target = if forced_rebind_requested || retry_handoff_due {
                     pending_rebind_target
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1797,6 +1800,9 @@ impl ClientEngine {
                 } else {
                     None
                 };
+                if retry_handoff_due && staged_handoff_target.is_none() {
+                    staged_handoff_retry = None;
+                }
                 let route_error_triggered = consecutive_send_route_errors >= 2;
                 let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
                 let rebind_due = staged_handoff_target.is_some()
@@ -1840,6 +1846,7 @@ impl ClientEngine {
                         rebind_client_udp_socket,
                     ) {
                         Ok(new_socket) => {
+                            on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
@@ -1866,6 +1873,8 @@ impl ClientEngine {
                                     "rebound UDP socket after {} (dst={})",
                                     if forced_rebind_requested {
                                         "forced network-change rebind"
+                                    } else if retry_handoff_due {
+                                        "staged handoff retry"
                                     } else if route_error_triggered {
                                         "route error"
                                     } else {
@@ -1876,9 +1885,23 @@ impl ClientEngine {
                             );
                         }
                         Err(e) => {
+                            let retry_scheduled = on_staged_handoff_bind_failed(
+                                staged_handoff_target,
+                                &pending_rebind_target,
+                                &mut staged_handoff_retry,
+                                pass_now,
+                            );
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
-                                format!("UDP socket rebind failed: {}", e),
+                                if retry_scheduled {
+                                    format!(
+                                        "UDP socket rebind failed: {} (staged handoff retry scheduled in {}ms)",
+                                        e,
+                                        STAGED_HANDOFF_RETRY_COOLDOWN.as_millis()
+                                    )
+                                } else {
+                                    format!("UDP socket rebind failed: {}", e)
+                                },
                             );
                             // Fall back and send fb_bytes on the existing socket so
                             // the active session stays alive when rebind fails.

@@ -6378,3 +6378,66 @@ fn test_p8_group03_usb_rebind_emits_bye_and_rebuilds_usb_feedback() {
         pre_handoff_hw_delay
     );
 }
+
+#[test]
+fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
+    let target: SocketAddr = "10.0.0.42:59483".parse().unwrap();
+    let newer_target: SocketAddr = "10.0.0.99:59483".parse().unwrap();
+    let pending: Mutex<Option<SocketAddr>> = Mutex::new(None);
+    let mut retry_state: Option<StagedHandoffRetry> = None;
+    let t0 = Instant::now();
+
+    // No staged target => never schedules a retry.
+    assert!(!on_staged_handoff_bind_failed(None, &pending, &mut retry_state, t0));
+    assert!(retry_state.is_none());
+    assert!(!is_staged_handoff_retry_due(retry_state, t0));
+
+    // Transient failures 1..=STAGED_HANDOFF_MAX_RETRIES restore target and respect cooldown.
+    for attempt in 0..STAGED_HANDOFF_MAX_RETRIES {
+        let now = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(attempt);
+        assert!(
+            on_staged_handoff_bind_failed(Some(target), &pending, &mut retry_state, now),
+            "attempt {attempt} should schedule retry"
+        );
+        assert_eq!(*pending.lock().unwrap(), Some(target));
+        assert!(
+            !is_staged_handoff_retry_due(
+                retry_state,
+                now + STAGED_HANDOFF_RETRY_COOLDOWN - Duration::from_millis(1)
+            ),
+            "retry must stay gated before cooldown expires"
+        );
+        assert!(is_staged_handoff_retry_due(
+            retry_state,
+            now + STAGED_HANDOFF_RETRY_COOLDOWN
+        ));
+        // Simulate next attempt consuming pending target before failing again.
+        assert_eq!(pending.lock().unwrap().take(), Some(target));
+    }
+
+    // Retry budget exhausted => stops retrying cleanly instead of spinning.
+    let exhausted_at = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(STAGED_HANDOFF_MAX_RETRIES);
+    assert!(!on_staged_handoff_bind_failed(
+        Some(target),
+        &pending,
+        &mut retry_state,
+        exhausted_at
+    ));
+    assert!(retry_state.is_none());
+    assert_eq!(*pending.lock().unwrap(), None);
+
+    // Must not overwrite a newer target staged concurrently.
+    *pending.lock().unwrap() = Some(newer_target);
+    assert!(on_staged_handoff_bind_failed(
+        Some(target),
+        &pending,
+        &mut retry_state,
+        exhausted_at
+    ));
+    assert_eq!(*pending.lock().unwrap(), Some(newer_target));
+
+    // Success clears retry state.
+    on_staged_handoff_bind_succeeded(&mut retry_state);
+    assert!(retry_state.is_none());
+    assert!(!is_staged_handoff_retry_due(retry_state, exhausted_at + Duration::from_secs(10)));
+}

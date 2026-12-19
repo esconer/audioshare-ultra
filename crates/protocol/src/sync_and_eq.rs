@@ -1991,7 +1991,15 @@ impl NoiseShapedQuantizer {
             }
 
             let fast_flags = _mm256_movemask_ps(_mm256_or_ps(acc_gt_safe, _mm256_or_ps(acc_sil, acc_mono)));
-            if fast_flags != 0 || self.err_l.abs() > 2.0 || self.err_r.abs() > 2.0 {
+            // Negated `<=` intentionally catches NaN so non-finite error state enters the fallback.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if fast_flags != 0 || !(self.err_l.abs() <= 2.0) || !(self.err_r.abs() <= 2.0) {
+                if !self.err_l.is_finite() {
+                    self.err_l = 0.0;
+                }
+                if !self.err_r.is_finite() {
+                    self.err_r = 0.0;
+                }
                 return self.quantize_stereo_subframe_avx2_fma_fallback(
                     src_f32,
                     dst_i16,
@@ -5420,6 +5428,47 @@ mod tests {
         gate.process_in_place(&mut samples);
         for (i, &s) in samples.iter().enumerate() {
             assert!(s.is_finite(), "MicRumbleAndNoiseGate emitted non-finite at i={i}: {s}");
+        }
+    }
+
+    #[test]
+    fn test_bh1_quantize_stereo_subframe_nan_err_sanitized() {
+        let mut src = [0.0f32; 240];
+        for i in 0..120 {
+            src[i * 2] = 0.25;
+            src[i * 2 + 1] = -0.25;
+        }
+        let mut q_ref = NoiseShapedQuantizer::new();
+        let mut ref_out = [0i16; 240];
+        let _ = q_ref.quantize_stereo_subframe(&src, &mut ref_out);
+
+        for (label, err_l, err_r) in [
+            ("nan_l", f32::NAN, 0.0),
+            ("nan_r", 0.0, f32::NAN),
+            ("nan_both", f32::NAN, f32::NAN),
+            ("inf_l", f32::INFINITY, 0.0),
+        ] {
+            let mut q = NoiseShapedQuantizer::new();
+            q.err_l = err_l;
+            q.err_r = err_r;
+            let mut out = [0i16; 240];
+            let peak = q.quantize_stereo_subframe(&src, &mut out);
+            assert!(
+                q.err_l.is_finite() && q.err_r.is_finite(),
+                "{label}: non-finite error state persisted: err_l={}, err_r={}",
+                q.err_l,
+                q.err_r
+            );
+            assert!(
+                peak < 16_000,
+                "{label}: unexpected rail/clamp peak={peak}"
+            );
+            for (i, &s) in out.iter().enumerate() {
+                assert!(
+                    s.saturating_abs() < 16_000,
+                    "{label}: unexpected sample out[{i}]={s}"
+                );
+            }
         }
     }
 
