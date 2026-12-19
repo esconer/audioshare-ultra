@@ -2497,6 +2497,28 @@ pub fn open_os_firewall_ports() -> String {
     open_os_firewall_ports_with_status().0
 }
 
+/// Escapes an argument placed inside double quotes in a Linux XDG Desktop Entry `Exec=` value.
+/// Strips line breaks and NUL bytes to prevent entry/key injection, doubles `%` to prevent field
+/// code expansion, and applies two-level escaping per XDG Desktop Entry Spec 1.5:
+/// Pass 1 (`string` key unescaping, e.g. `g_key_file_get_string`): `\\` -> `\`.
+/// Pass 2 (`Exec=` quoted-arg unescaping): `\\` -> `\`, `\"` -> `"`, `` \` `` -> `` ` ``, `\$` -> `$`.
+#[cfg(any(target_os = "linux", test))]
+fn escape_xdg_desktop_exec_arg(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len());
+    for ch in arg.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => escaped.push_str(r"\\\\"),
+            '"' => escaped.push_str(r#"\\""#),
+            '`' => escaped.push_str(r"\\`"),
+            '$' => escaped.push_str(r"\\$"),
+            '%' => escaped.push_str("%%"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 /// Configures or removes OS Boot Auto-Start (Solves Issue #170 on Linux XDG & Windows Registry)
 pub fn set_os_boot_autostart(enable: bool) -> String {
     let Ok(exe_path) = std::env::current_exe() else {
@@ -2513,7 +2535,7 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
             let _ = std::fs::create_dir_all(&autostart_dir);
             let content = format!(
                 "[Desktop Entry]\nType=Application\nName=AudioShare Ultra\nExec=\"{}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-                exe_str
+                escape_xdg_desktop_exec_arg(&exe_str)
             );
             match std::fs::write(&desktop_file, content) {
                 Ok(_) => "Enabled Linux Boot Auto-Start (~/.config/autostart)".into(),
@@ -4964,5 +4986,99 @@ mod tests {
             0,
             "AdbSessionSlot must be released after idle timeout"
         );
+    }
+
+    #[test]
+    fn test_bh2_escape_xdg_desktop_exec_arg() {
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/usr/bin/audioshare-ultra"),
+            "/usr/bin/audioshare-ultra"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/home/user/My Apps/AudioShare Ultra"),
+            "/home/user/My Apps/AudioShare Ultra"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/app%f/100%/bin%U"),
+            "/opt/app%%f/100%%/bin%%U"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg(r#"/opt/"quoted"\path"#),
+            r#"/opt/\\"quoted\\"\\\\path"#
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/$HOME/`id`/app"),
+            r"/opt/\\$HOME/\\`id\\`/app"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/app\nExec=evil\r\n\0"),
+            "/opt/appExec=evil"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/\"$a`b\"\\c%d\r\n"),
+            r#"/opt/\\"\\$a\\`b\\"\\\\c%%d"#
+        );
+
+        // XDG Desktop Entry Spec 1.5 two-pass unescape oracle.
+        fn xdg_two_pass_unescape_quoted_arg(raw: &str) -> String {
+            // Pass 1: desktop entry `string` value unescaping (g_key_file_get_string rules).
+            let mut pass1 = String::with_capacity(raw.len());
+            let mut chars = raw.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next().expect("dangling backslash in pass 1") {
+                        's' => pass1.push(' '),
+                        'n' => pass1.push('\n'),
+                        't' => pass1.push('\t'),
+                        'r' => pass1.push('\r'),
+                        '\\' => pass1.push('\\'),
+                        other => panic!("invalid Desktop Entry string escape \\{other}"),
+                    }
+                } else {
+                    pass1.push(ch);
+                }
+            }
+            // Pass 2: Exec= double-quoted argument unescaping + field code `%%` -> `%`.
+            let mut pass2 = String::with_capacity(pass1.len());
+            let mut chars = pass1.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next().expect("dangling backslash in pass 2") {
+                        '\\' => pass2.push('\\'),
+                        '"' => pass2.push('"'),
+                        '`' => pass2.push('`'),
+                        '$' => pass2.push('$'),
+                        other => panic!("invalid Exec= quoted-arg escape \\{other}"),
+                    }
+                } else if ch == '%' {
+                    match chars.next().expect("dangling percent in pass 2") {
+                        '%' => pass2.push('%'),
+                        other => panic!("unexpanded Exec= field code %{other}"),
+                    }
+                } else {
+                    assert_ne!(ch, '"', "unescaped quote terminates Exec= argument");
+                    assert_ne!(ch, '`', "unescaped backtick in Exec= argument");
+                    assert_ne!(ch, '$', "unescaped dollar sign in Exec= argument");
+                    pass2.push(ch);
+                }
+            }
+            pass2
+        }
+
+        for sample in [
+            "/usr/bin/audioshare-ultra",
+            "/home/user/My Apps/AudioShare Ultra",
+            "/opt/app%f/100%/bin%U",
+            r#"/opt/"quoted"\path"#,
+            "/opt/$HOME/`id`/app",
+            "/opt/\"$a`b\"\\c%d\r\n",
+        ] {
+            let escaped = escape_xdg_desktop_exec_arg(sample);
+            let expected: String = sample
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            assert_eq!(xdg_two_pass_unescape_quoted_arg(&escaped), expected);
+        }
     }
 }
