@@ -1,4 +1,6 @@
-use crate::crypto::{SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
+use crate::crypto::{
+    SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
+};
 use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
 
@@ -348,6 +350,169 @@ impl HostStatePacket {
             return None;
         }
         Some(packet)
+    }
+}
+
+/// Wire extension capability negotiation magic (`ASULCAP1`).
+pub const CONTROL_MAGIC_CAPABILITY: &[u8; 8] = b"ASULCAP1";
+/// Current `ASULCAP1` capability negotiation protocol version.
+pub const CAPABILITY_PROTOCOL_VERSION: u8 = 1;
+/// Length of the authenticated `ASULCAP1` body prefix before `session_salt` and `auth_tag`.
+pub const CAPABILITY_BODY_LEN: usize = 16;
+/// Total fixed length of an `ASULCAP1` [`CapabilityPacket`] (16 B body + 16 B salt + 16 B tag).
+pub const CAPABILITY_LEN: usize = CAPABILITY_BODY_LEN + HANDSHAKE_SALT_LEN + AEAD_TAG_LEN;
+/// `CapabilityPacket` `role_flags` bit 0: packet originated from the host.
+pub const CAPABILITY_ROLE_HOST: u8 = 0x01;
+/// `CapabilityPacket` `role_flags` bit 1: packet is an acknowledgment reply.
+pub const CAPABILITY_ROLE_ACK: u8 = 0x02;
+const CAPABILITY_ROLE_KNOWN_MASK: u8 = CAPABILITY_ROLE_HOST | CAPABILITY_ROLE_ACK;
+
+/// Capability bit 0: peer supports `ASULCAP1` wire extension negotiation (`0x80`).
+pub const CAP_EXT_NEGOTIATION: u32 = 1 << 0;
+/// Capability bit 1: reserved for future `ASULVID1` video extension.
+pub const CAP_ASULVID1: u32 = 1 << 1;
+/// Capability bit 2: reserved for future SPAKE2 key exchange.
+pub const CAP_SPAKE2: u32 = 1 << 2;
+/// Capability bit 3: reserved for future Golomb-Rice LPC coding.
+pub const CAP_GOLOMB_RICE_LPC: u32 = 1 << 3;
+/// Capability bits advertised by this build.
+pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION;
+
+/// Compute the mutually supported capability bitmask between local and peer.
+#[inline]
+pub const fn negotiate_capabilities(local: u32, peer: u32) -> u32 {
+    local & peer
+}
+
+/// 48-Byte Wire Extension Capability Negotiation Packet (`ASULCAP1`).
+///
+/// Layout:
+/// `[magic: 8B | cap_version: u8 | role_flags: u8 | reserved: u16 (0) | cap_bits: u32 BE | session_salt: 16B | auth_tag: 16B]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityPacket {
+    /// Protocol version (must be non-zero).
+    pub cap_version: u8,
+    /// `true` when sent by the host (`role_flags` bit 0).
+    pub is_host: bool,
+    /// `true` when sent as an acknowledgment reply (`role_flags` bit 1).
+    pub is_ack: bool,
+    /// Bitmask of advertised or negotiated `CAP_*` flags.
+    pub cap_bits: u32,
+    /// Per-message 16-byte handshake salt (must be non-zero when authenticated).
+    pub session_salt: [u8; HANDSHAKE_SALT_LEN],
+    /// 128-bit truncated `ASULHSK3-MAC` tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl CapabilityPacket {
+    /// Construct a new capability packet with zeroed salt and tag.
+    #[inline]
+    pub const fn new(is_host: bool, is_ack: bool, cap_bits: u32) -> Self {
+        Self {
+            cap_version: CAPABILITY_PROTOCOL_VERSION,
+            is_host,
+            is_ack,
+            cap_bits,
+            session_salt: [0u8; HANDSHAKE_SALT_LEN],
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        }
+    }
+
+    #[inline]
+    pub const fn role_flags(&self) -> u8 {
+        (if self.is_host {
+            CAPABILITY_ROLE_HOST
+        } else {
+            0
+        }) | (if self.is_ack { CAPABILITY_ROLE_ACK } else { 0 })
+    }
+
+    /// Serialize this packet into a fixed 48-byte buffer without modifying `session_salt` or `auth_tag`.
+    pub fn encode(&self, out: &mut [u8; CAPABILITY_LEN]) {
+        out[0..8].copy_from_slice(CONTROL_MAGIC_CAPABILITY);
+        out[8] = self.cap_version;
+        out[9] = self.role_flags();
+        out[10] = 0;
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.cap_bits.to_be_bytes());
+        out[16..32].copy_from_slice(&self.session_salt);
+        out[32..48].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Serialize and optionally authenticate this packet using `ASULHSK3-MAC`.
+    ///
+    /// When `session_key` is `Some(k)`, a non-zero `SessionHandshakeSalt` is guaranteed
+    /// (generating a fresh CSPRNG salt if `self.session_salt` is all zeros) and bytes
+    /// `0..16` are authenticated with `k.derive_handshake_mac`. When `None`, `auth_tag`
+    /// is explicitly zeroed.
+    pub fn encode_signed(&self, session_key: Option<&SessionKey>, out: &mut [u8; CAPABILITY_LEN]) {
+        self.encode(out);
+        if let Some(key) = session_key {
+            let salt = if self.session_salt == [0u8; HANDSHAKE_SALT_LEN] {
+                SessionHandshakeSalt::generate()
+            } else {
+                SessionHandshakeSalt::from_bytes(self.session_salt)
+            };
+            out[16..32].copy_from_slice(salt.as_bytes());
+            let tag = key.derive_handshake_mac(&salt, &out[..CAPABILITY_BODY_LEN]);
+            out[32..48].copy_from_slice(&tag);
+        } else {
+            out[32..48].copy_from_slice(&[0u8; AEAD_TAG_LEN]);
+        }
+    }
+
+    /// Decode an `ASULCAP1` frame without cryptographic verification.
+    ///
+    /// Rejects wrong length, unknown magic, `cap_version == 0`, unknown `role_flags`
+    /// bits (`> 0x03`), and non-zero `reserved` bytes.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != CAPABILITY_LEN || &buf[0..8] != CONTROL_MAGIC_CAPABILITY {
+            return None;
+        }
+        let cap_version = buf[8];
+        if cap_version == 0 {
+            return None;
+        }
+        let role_flags = buf[9];
+        if (role_flags & !CAPABILITY_ROLE_KNOWN_MASK) != 0 {
+            return None;
+        }
+        if buf[10] != 0 || buf[11] != 0 {
+            return None;
+        }
+        let cap_bits = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let mut session_salt = [0u8; HANDSHAKE_SALT_LEN];
+        session_salt.copy_from_slice(&buf[16..32]);
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[32..48]);
+        Some(Self {
+            cap_version,
+            is_host: (role_flags & CAPABILITY_ROLE_HOST) != 0,
+            is_ack: (role_flags & CAPABILITY_ROLE_ACK) != 0,
+            cap_bits,
+            session_salt,
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify an `ASULCAP1` frame against `session_key`.
+    ///
+    /// When `session_key` is `Some(k)`, requires a non-zero `session_salt` and a valid
+    /// `ASULHSK3-MAC` tag over bytes `0..16`. When `None`, requires an all-zero `auth_tag`.
+    pub fn decode_verified(buf: &[u8], session_key: Option<&SessionKey>) -> Option<Self> {
+        let pkt = Self::decode(buf)?;
+        if let Some(key) = session_key {
+            let salt = SessionHandshakeSalt::from_bytes(pkt.session_salt);
+            if salt.is_zero() {
+                return None;
+            }
+            if !key.verify_handshake_mac(&salt, &buf[..CAPABILITY_BODY_LEN], &pkt.auth_tag) {
+                return None;
+            }
+        } else if pkt.auth_tag != [0u8; AEAD_TAG_LEN] {
+            return None;
+        }
+        Some(pkt)
     }
 }
 
@@ -2010,5 +2175,133 @@ mod tests {
         };
         h.encode(&mut legacy_hdr_buf);
         assert_eq!(legacy_hdr_buf[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
+    }
+
+    #[test]
+    fn t01_capability_packet_roundtrip_auth_and_malformed_rejection() {
+        assert_eq!(CONTROL_MAGIC_CAPABILITY, b"ASULCAP1");
+        assert_eq!(CAPABILITY_PROTOCOL_VERSION, 1);
+        assert_eq!(CAPABILITY_BODY_LEN, 16);
+        assert_eq!(CAPABILITY_LEN, 48);
+        assert_eq!(CAP_EXT_NEGOTIATION, 1 << 0);
+        assert_eq!(CAP_ASULVID1, 1 << 1);
+        assert_eq!(CAP_SPAKE2, 1 << 2);
+        assert_eq!(CAP_GOLOMB_RICE_LPC, 1 << 3);
+        assert_eq!(LOCAL_SUPPORTED_CAPS, CAP_EXT_NEGOTIATION);
+
+        // Capability negotiation truth table
+        assert_eq!(negotiate_capabilities(0, 0), 0);
+        assert_eq!(negotiate_capabilities(CAP_EXT_NEGOTIATION, 0), 0);
+        assert_eq!(
+            negotiate_capabilities(CAP_EXT_NEGOTIATION, CAP_EXT_NEGOTIATION | CAP_ASULVID1),
+            CAP_EXT_NEGOTIATION
+        );
+        assert_eq!(
+            negotiate_capabilities(
+                CAP_EXT_NEGOTIATION | CAP_SPAKE2,
+                CAP_ASULVID1 | CAP_SPAKE2 | CAP_GOLOMB_RICE_LPC
+            ),
+            CAP_SPAKE2
+        );
+
+        let key = SessionKey::from_pin("8421");
+        let wrong_key = SessionKey::from_pin("0000");
+
+        // Signed roundtrip across all 4 valid role combinations
+        for &(is_host, is_ack) in &[(false, false), (true, false), (false, true), (true, true)] {
+            let pkt = CapabilityPacket::new(
+                is_host,
+                is_ack,
+                CAP_EXT_NEGOTIATION | CAP_ASULVID1 | CAP_GOLOMB_RICE_LPC,
+            );
+            let mut buf = [0u8; CAPABILITY_LEN];
+            pkt.encode_signed(Some(&key), &mut buf);
+            // Auto-generated salt must be non-zero
+            assert_ne!(&buf[16..32], &[0u8; HANDSHAKE_SALT_LEN]);
+            assert_eq!(&buf[10..12], &[0, 0]);
+
+            let decoded = CapabilityPacket::decode_verified(&buf, Some(&key))
+                .expect("valid signed ASULCAP1 must decode");
+            assert_eq!(decoded.cap_version, CAPABILITY_PROTOCOL_VERSION);
+            assert_eq!(decoded.is_host, is_host);
+            assert_eq!(decoded.is_ack, is_ack);
+            assert_eq!(
+                decoded.cap_bits,
+                CAP_EXT_NEGOTIATION | CAP_ASULVID1 | CAP_GOLOMB_RICE_LPC
+            );
+            assert_eq!(decoded.session_salt, buf[16..32]);
+
+            // Wrong key must reject
+            assert!(CapabilityPacket::decode_verified(&buf, Some(&wrong_key)).is_none());
+            // Unencrypted verifier must reject non-zero MAC
+            assert!(CapabilityPacket::decode_verified(&buf, None).is_none());
+        }
+
+        // Single-bit flip in ANY of the 48 bytes must fail verified decode
+        let pkt = CapabilityPacket::new(false, false, LOCAL_SUPPORTED_CAPS);
+        let mut signed = [0u8; CAPABILITY_LEN];
+        pkt.encode_signed(Some(&key), &mut signed);
+        for idx in 0..CAPABILITY_LEN {
+            let mut tampered = signed;
+            tampered[idx] ^= 0x01;
+            assert!(
+                CapabilityPacket::decode_verified(&tampered, Some(&key)).is_none(),
+                "flipping byte {idx} of signed ASULCAP1 must fail verification"
+            );
+        }
+
+        // Zero salt must be rejected even if MAC was computed over zero salt
+        let zero_salt = SessionHandshakeSalt::from_bytes([0u8; HANDSHAKE_SALT_LEN]);
+        let mut zero_salt_buf = signed;
+        zero_salt_buf[16..32].copy_from_slice(&[0u8; HANDSHAKE_SALT_LEN]);
+        let forged_tag = key.derive_handshake_mac(&zero_salt, &zero_salt_buf[..CAPABILITY_BODY_LEN]);
+        zero_salt_buf[32..48].copy_from_slice(&forged_tag);
+        assert!(CapabilityPacket::decode_verified(&zero_salt_buf, Some(&key)).is_none());
+
+        // Unsigned roundtrip requires all-zero auth_tag
+        let mut unsigned = [0u8; CAPABILITY_LEN];
+        pkt.encode_signed(None, &mut unsigned);
+        assert_eq!(&unsigned[32..48], &[0u8; AEAD_TAG_LEN]);
+        let dec_unsigned = CapabilityPacket::decode_verified(&unsigned, None)
+            .expect("unsigned ASULCAP1 must decode when no key is set");
+        assert_eq!(dec_unsigned.cap_bits, LOCAL_SUPPORTED_CAPS);
+        // Keyed receiver must reject unsigned packet
+        assert!(CapabilityPacket::decode_verified(&unsigned, Some(&key)).is_none());
+
+        // Malformed lengths
+        assert!(CapabilityPacket::decode(&unsigned[..CAPABILITY_LEN - 1]).is_none());
+        let mut too_long = [0u8; CAPABILITY_LEN + 1];
+        too_long[..CAPABILITY_LEN].copy_from_slice(&unsigned);
+        assert!(CapabilityPacket::decode(&too_long).is_none());
+
+        // Bad magic
+        let mut bad_magic = unsigned;
+        bad_magic[7] = b'2';
+        assert!(CapabilityPacket::decode(&bad_magic).is_none());
+
+        // cap_version == 0
+        let mut zero_ver = unsigned;
+        zero_ver[8] = 0;
+        assert!(CapabilityPacket::decode(&zero_ver).is_none());
+
+        // Unknown role_flags bits (> 0x03)
+        for bad_role in [0x04u8, 0x08, 0x80, 0xFF] {
+            let mut bad = unsigned;
+            bad[9] = bad_role;
+            assert!(CapabilityPacket::decode(&bad).is_none());
+        }
+
+        // Non-zero reserved bytes
+        let mut bad_res_lo = unsigned;
+        bad_res_lo[10] = 1;
+        assert!(CapabilityPacket::decode(&bad_res_lo).is_none());
+        let mut bad_res_hi = unsigned;
+        bad_res_hi[11] = 1;
+        assert!(CapabilityPacket::decode(&bad_res_hi).is_none());
+
+        // Non-zero auth_tag rejected when session_key is None
+        let mut bad_tag_unsigned = unsigned;
+        bad_tag_unsigned[47] = 1;
+        assert!(CapabilityPacket::decode_verified(&bad_tag_unsigned, None).is_none());
     }
 }

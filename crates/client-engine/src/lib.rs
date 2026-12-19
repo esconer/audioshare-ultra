@@ -30,8 +30,10 @@ use audioshare_protocol::sequencer::{
 };
 pub use audioshare_protocol::StreamPreset;
 use audioshare_protocol::wire::{
-    is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, HostStatePacket, ParsedPacket, WireError,
-    CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC, HOST_STATE_LEN, HOST_STATE_MAGIC,
+    is_legacy_v2_packet, negotiate_capabilities, CapabilityPacket, ClientFeedbackPacket, CodecMode,
+    HostStatePacket, ParsedPacket, WireError, CAPABILITY_LEN, CONTROL_FEEDBACK_LEN,
+    CONTROL_FEEDBACK_MAGIC, CONTROL_MAGIC_CAPABILITY, HOST_STATE_LEN, HOST_STATE_MAGIC,
+    LOCAL_SUPPORTED_CAPS,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -42,6 +44,35 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
 const CONTROL_MAGIC_BYE: &[u8; 8] = b"ASULBYE1";
+
+#[inline]
+pub(crate) fn send_capability_probe(
+    socket: &UdpSocket,
+    dst: SocketAddr,
+    active_key: Option<&SessionKey>,
+) {
+    let probe = CapabilityPacket::new(false, false, LOCAL_SUPPORTED_CAPS);
+    let mut raw = [0u8; CAPABILITY_LEN];
+    probe.encode_signed(active_key, &mut raw);
+    let _ = socket.send_to(&raw, dst);
+}
+
+#[inline]
+pub(crate) fn apply_capability_ack(
+    buf: &[u8],
+    active_key: Option<&SessionKey>,
+    telemetry: &ClientTelemetry,
+) -> Option<u32> {
+    let Some(pkt) = CapabilityPacket::decode_verified(buf, active_key) else {
+        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if !pkt.is_host || !pkt.is_ack {
+        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits))
+}
 
 
 mod adb_bridge;
@@ -629,8 +660,16 @@ impl ClientEngine {
         // packet on its first pass (last_gaming_lock_state = None), so a bare
         // HELLO would be rejected by the host and bump `rejected_handshakes`
         // on every legitimate encrypted connection.
-        if session_key.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            let _ = socket.send_to(CONTROL_MAGIC_HELLO, effective_config.server_addr);
+        {
+            let initial_key_guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
+            if initial_key_guard.is_none() {
+                let _ = socket.send_to(CONTROL_MAGIC_HELLO, effective_config.server_addr);
+            }
+            send_capability_probe(
+                &socket,
+                effective_config.server_addr,
+                initial_key_guard.as_ref(),
+            );
         }
 
         let burst_fifo = Arc::new(BurstDecouplerRing::new());
@@ -1313,6 +1352,7 @@ impl ClientEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut negotiated_caps: u32 = 0;
         let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {
@@ -1327,6 +1367,7 @@ impl ClientEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                negotiated_caps = 0;
                 last_host_state_seq = 0;
                 last_feedback = pass_now
                     .checked_sub(Duration::from_secs(1))
@@ -1826,6 +1867,9 @@ impl ClientEngine {
                         }
                         Err(_) => {}
                     }
+                    if negotiated_caps == 0 {
+                        send_capability_probe(&socket, config.server_addr, active_key.as_ref());
+                    }
                 } else {
                     last_socket_rebind = Some(pass_now);
                     feedback_seq = feedback_seq.wrapping_add(1).max(1);
@@ -1849,6 +1893,7 @@ impl ClientEngine {
                             on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
+                            negotiated_caps = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
                             last_host_state_seq = 0;
                             fb_bytes = build_post_rebind_feedback(
@@ -1867,6 +1912,7 @@ impl ClientEngine {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
                             let _ = socket.send_to(&fb_bytes, config.server_addr);
+                            send_capability_probe(&socket, config.server_addr, active_key.as_ref());
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
@@ -2085,6 +2131,15 @@ impl ClientEngine {
                         None => {
                             telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    continue;
+                }
+                // Handle authenticated Host -> Client capability negotiation ACK (`ASULCAP1`)
+                if len >= 8 && &recv_buf[..8] == CONTROL_MAGIC_CAPABILITY {
+                    if let Some(caps) =
+                        apply_capability_ack(&recv_buf[..len], active_key.as_ref(), &telemetry)
+                    {
+                        negotiated_caps = caps;
                     }
                     continue;
                 }

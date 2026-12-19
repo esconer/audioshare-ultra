@@ -1235,6 +1235,7 @@ fn wave3_dual_tier_tx_fanout_mixed_usb_lossless_and_wifi_opus() {
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     let wifi_peer = ConnectedClient {
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)), 65532),
@@ -1252,6 +1253,7 @@ fn wave3_dual_tier_tx_fanout_mixed_usb_lossless_and_wifi_opus() {
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     let muted_usb_peer = ConnectedClient {
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65533),

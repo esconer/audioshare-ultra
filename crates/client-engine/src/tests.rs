@@ -6464,3 +6464,55 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
     assert!(retry_state.is_none());
     assert!(!is_staged_handoff_retry_due(retry_state, exhausted_at + Duration::from_secs(10)));
 }
+
+#[test]
+fn t01_client_capability_probe_and_ack_auth() {
+    use audioshare_protocol::wire::{
+        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+    };
+
+    let key = SessionKey::from_pin("4321");
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+
+    // Probe emits valid signed 48-byte ASULCAP1 client frame.
+    send_capability_probe(&client, server.local_addr().unwrap(), Some(&key));
+    let mut buf = [0u8; 64];
+    let (n, _) = server.recv_from(&mut buf).unwrap();
+    assert_eq!(n, CAPABILITY_LEN);
+    let probe = CapabilityPacket::decode_verified(&buf[..n], Some(&key))
+        .expect("probe must verify with session key");
+    assert!(!probe.is_host);
+    assert!(!probe.is_ack);
+    assert_eq!(probe.cap_bits, LOCAL_SUPPORTED_CAPS);
+
+    // Valid host ACK is accepted and negotiated.
+    let tel = ClientTelemetry::default();
+    let ack = CapabilityPacket::new(true, true, CAP_EXT_NEGOTIATION | CAP_ASULVID1);
+    let mut ack_buf = [0u8; CAPABILITY_LEN];
+    ack.encode_signed(Some(&key), &mut ack_buf);
+    assert_eq!(
+        apply_capability_ack(&ack_buf, Some(&key), &tel),
+        Some(LOCAL_SUPPORTED_CAPS)
+    );
+    assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 0);
+
+    // Bad MAC increments auth_failures.
+    let mut bad_mac = ack_buf;
+    bad_mac[CAPABILITY_LEN - 1] ^= 0xFF;
+    assert_eq!(apply_capability_ack(&bad_mac, Some(&key), &tel), None);
+    assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 1);
+
+    // Wrong role flags increment auth_failures.
+    for &(is_host, is_ack) in &[(false, false), (true, false), (false, true)] {
+        let wrong = CapabilityPacket::new(is_host, is_ack, CAP_EXT_NEGOTIATION);
+        let mut wrong_buf = [0u8; CAPABILITY_LEN];
+        wrong.encode_signed(Some(&key), &mut wrong_buf);
+        assert_eq!(apply_capability_ack(&wrong_buf, Some(&key), &tel), None);
+    }
+    assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 4);
+}
+

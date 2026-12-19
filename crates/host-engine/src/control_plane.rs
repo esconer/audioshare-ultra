@@ -14,8 +14,9 @@ use audioshare_protocol::lpc_lossless::{
 };
 use audioshare_protocol::opus_codec::{OpusFrameSize, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES};
 use audioshare_protocol::wire::{
-    pack_datagram_with_key, CodecMode, FeedbackReplayWindow, HostStatePacket, StreamPreset,
-    WireHeader, HEADER_LEN, HOST_STATE_LEN, MAC_TAG_LEN,
+    negotiate_capabilities, pack_datagram_with_capabilities, CapabilityPacket, CodecMode,
+    FeedbackReplayWindow, HostStatePacket, StreamPreset, WireHeader, CAPABILITY_LEN,
+    CAP_EXT_NEGOTIATION, HEADER_LEN, HOST_STATE_LEN, LOCAL_SUPPORTED_CAPS, MAC_TAG_LEN,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 
@@ -1434,11 +1435,67 @@ pub(crate) fn reconcile_peer_send_outcomes(
     }
 }
 
+/// True when `targets` is non-empty and every peer in the batch has negotiated
+/// [`CAP_EXT_NEGOTIATION`]. Enforces the `B-02` batch-level `0x80` invariant so
+/// a frame is never encrypted twice with different `0x80` flags.
+#[inline]
+pub(crate) fn batch_has_capability_ext(
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> bool {
+    !targets.is_empty()
+        && targets.iter().all(|addr| {
+            map.get(addr)
+                .is_some_and(|c| (c.negotiated_caps & CAP_EXT_NEGOTIATION) != 0)
+        })
+}
+
+/// Handle an incoming `ASULCAP1` capability probe from an already-admitted peer.
+///
+/// Never admits unknown clients. Returns `Some(negotiated_caps)` when a valid
+/// client probe (`!is_host && !is_ack`) matched an existing `ConnectedClient`,
+/// and writes the negotiated bitmask into `entry.negotiated_caps`.
+pub(crate) fn apply_capability_probe(
+    buf: &[u8],
+    src_addr: SocketAddr,
+    active_key: Option<&SessionKey>,
+    map: &mut HashMap<SocketAddr, ConnectedClient>,
+) -> Result<Option<u32>, &'static str> {
+    let Some(pkt) = CapabilityPacket::decode_verified(buf, active_key) else {
+        return Err("invalid ASULCAP1 packet or MAC");
+    };
+    if pkt.is_host || pkt.is_ack {
+        return Err("unexpected ASULCAP1 role flags");
+    }
+    let Some(entry) = map.get_mut(&src_addr) else {
+        return Ok(None);
+    };
+    let negotiated = negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits);
+    entry.negotiated_caps = negotiated;
+    entry.last_seen = Instant::now();
+    entry.consecutive_send_errors = 0;
+    Ok(Some(negotiated))
+}
+
+#[inline]
+pub(crate) fn send_capability_ack(
+    socket: &UdpSocket,
+    dst: SocketAddr,
+    active_key: Option<&SessionKey>,
+    negotiated_caps: u32,
+) {
+    let ack = CapabilityPacket::new(true, true, negotiated_caps);
+    let mut raw = [0u8; CAPABILITY_LEN];
+    ack.encode_signed(active_key, &mut raw);
+    let _ = socket.send_to(&raw, dst);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_and_send(
     socket: &UdpSocket,
     datagram: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
     header: WireHeader,
+    has_capability_ext: bool,
     primary: &[u8],
     fec_n1: &[u8],
     fec_n2: &[u8],
@@ -1452,9 +1509,15 @@ pub(crate) fn pack_and_send(
     if targets.is_empty() {
         return false;
     }
-    let Ok(pkt_len) =
-        pack_datagram_with_key(header, primary, fec_n1, fec_n2, session_key, datagram)
-    else {
+    let Ok(pkt_len) = pack_datagram_with_capabilities(
+        header,
+        has_capability_ext,
+        primary,
+        fec_n1,
+        fec_n2,
+        session_key,
+        datagram,
+    ) else {
         return false;
     };
     let mut sent_pkts: u64 = 0;
@@ -1523,6 +1586,8 @@ pub struct ConnectedClient {
     /// `ECONNREFUSED`) observed on `send_to`. Reset on any successful send or
     /// incoming client packet; peer is evicted at `ROUTE_ERROR_EVICT_THRESHOLD`.
     pub consecutive_send_errors: u16,
+    /// Mutually negotiated `ASULCAP1` capability bits (`0` for legacy peers).
+    pub negotiated_caps: u32,
 }
 
 

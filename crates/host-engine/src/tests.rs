@@ -190,6 +190,7 @@ fn test_client_delay_maxima_separates_bt_and_hardware() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         },
     );
     map.insert(
@@ -210,6 +211,7 @@ fn test_client_delay_maxima_separates_bt_and_hardware() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         },
     );
     map.insert(
@@ -230,6 +232,7 @@ fn test_client_delay_maxima_separates_bt_and_hardware() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         },
     );
 
@@ -987,6 +990,7 @@ fn test_gaming_lock_requires_an_unmuted_client() {
             gaming_lock,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         }
     }
 
@@ -1259,6 +1263,7 @@ fn test_refresh_gaming_lock_telemetry_tracks_all_clients_usb() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         }
     }
 
@@ -1309,6 +1314,7 @@ fn test_same_ip_reconnect_evicts_stale_port() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         }
     }
 
@@ -2747,6 +2753,7 @@ fn test_route_error_eviction_after_threshold_and_reset_on_success() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         }
     }
 
@@ -3192,6 +3199,7 @@ fn test_smart_auto_probe_gate_resets_on_usb_profile_switch_and_disconnect() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: ROUTE_ERROR_EVICT_THRESHOLD - 1,
+            negotiated_caps: 0,
         },
     );
     let clients = Mutex::new(map);
@@ -3627,6 +3635,7 @@ fn test_worst_active_client_loss_ignores_stale_crashed_peer() {
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     let healthy = make_client(5001, 0, 0, false);
     let stale_crashed = make_client(5002, 4, 250, false);
@@ -3845,6 +3854,7 @@ fn test_control_magic_bye_evicts_registered_wifi_peer_and_ignores_unknown() {
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
 
     let mut map = HashMap::new();
@@ -4383,6 +4393,7 @@ fn make_test_peer(
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     }
 }
 
@@ -4663,6 +4674,7 @@ fn test_dual_tier_encrypted_packets_distinct_nonces_and_clean_decryption() {
         &tx_sock,
         &mut scratch,
         wireless_hdr,
+        false,
         wireless_payload,
         &[],
         &[],
@@ -4676,6 +4688,7 @@ fn test_dual_tier_encrypted_packets_distinct_nonces_and_clean_decryption() {
         &tx_sock,
         &mut scratch,
         clean_hdr,
+        false,
         lossless_payload,
         &[],
         &[],
@@ -4735,6 +4748,7 @@ fn test_host_bug1_classify_peer_transport_tier_includes_late_drop_permille() {
         gaming_lock: false,
         feedback_window: FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     // 5% late-arrival drops must disqualify USB peer from CleanWired lossless tier.
     assert_eq!(
@@ -4817,6 +4831,7 @@ fn test_host_bug2_reconcile_eviction_updates_dual_tier_caches_immediately() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: ROUTE_ERROR_EVICT_THRESHOLD - 1,
+            negotiated_caps: 0,
         },
     );
     map.insert(
@@ -4837,6 +4852,7 @@ fn test_host_bug2_reconcile_eviction_updates_dual_tier_caches_immediately() {
             gaming_lock: false,
             feedback_window: FeedbackReplayWindow::default(),
             consecutive_send_errors: 0,
+            negotiated_caps: 0,
         },
     );
     let clients = Mutex::new(map);
@@ -4931,6 +4947,7 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
                 gaming_lock,
                 feedback_window: FeedbackReplayWindow::default(),
                 consecutive_send_errors: 0,
+                negotiated_caps: 0,
             },
         )
     };
@@ -5278,6 +5295,7 @@ fn test_p5_host_06_kick_client_holds_clients_lock_until_cooldown_inserted() {
                 gaming_lock: false,
                 feedback_window: FeedbackReplayWindow::default(),
                 consecutive_send_errors: 0,
+                negotiated_caps: 0,
             },
         );
     }
@@ -5741,3 +5759,178 @@ fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
     fresh_bye[12] ^= 0xFF;
     assert!(!bye_packet_authorized(lan_peer, &fresh_bye, Some(&key), Some(10)));
 }
+
+#[test]
+fn t01_host_apply_capability_probe_admitted_only_and_auth() {
+    use audioshare_protocol::wire::{
+        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+    };
+
+    let key = SessionKey::from_pin("6123");
+    let admitted: SocketAddr = "192.168.1.25:65530".parse().unwrap();
+    let unknown: SocketAddr = "192.168.1.99:65530".parse().unwrap();
+
+    let mut map = HashMap::new();
+    let probe = CapabilityPacket::new(false, false, CAP_EXT_NEGOTIATION | CAP_ASULVID1);
+    let mut probe_buf = [0u8; CAPABILITY_LEN];
+    probe.encode_signed(Some(&key), &mut probe_buf);
+
+    // Unknown peer must NOT be admitted via ASULCAP1.
+    assert_eq!(
+        apply_capability_probe(&probe_buf, unknown, Some(&key), &mut map),
+        Ok(None)
+    );
+    assert!(map.is_empty());
+
+    // Admit peer via ConnectedClient entry.
+    map.insert(
+        admitted,
+        ConnectedClient {
+            addr: admitted,
+            last_seen: Instant::now(),
+            is_usb: false,
+            muted: false,
+            fec_rate_permille: 0,
+            true_loss_permille: 0,
+            late_drop_permille: 0,
+            jitter_p95_us: 0,
+            owd_gradient_ms_x10: 0,
+            bluetooth_delay_ms: 0,
+            hardware_delay_ms: 0,
+            client_volume: 100,
+            gaming_lock: false,
+            feedback_window: FeedbackReplayWindow::default(),
+            consecutive_send_errors: 0,
+            negotiated_caps: 0,
+        },
+    );
+
+    // Valid signed client probe negotiates intersection with LOCAL_SUPPORTED_CAPS.
+    let negotiated = apply_capability_probe(&probe_buf, admitted, Some(&key), &mut map)
+        .expect("valid probe should succeed")
+        .expect("admitted client should match");
+    assert_eq!(negotiated, LOCAL_SUPPORTED_CAPS);
+    assert_eq!(map.get(&admitted).unwrap().negotiated_caps, LOCAL_SUPPORTED_CAPS);
+
+    // Unsigned probe rejected when PIN is set.
+    let mut unsigned_buf = [0u8; CAPABILITY_LEN];
+    probe.encode_signed(None, &mut unsigned_buf);
+    assert!(apply_capability_probe(&unsigned_buf, admitted, Some(&key), &mut map).is_err());
+
+    // Bad MAC rejected.
+    let mut bad_mac = probe_buf;
+    bad_mac[CAPABILITY_LEN - 1] ^= 0x01;
+    assert!(apply_capability_probe(&bad_mac, admitted, Some(&key), &mut map).is_err());
+
+    // Wrong role flags rejected (host / ack flags must be false on client probe).
+    for &(is_host, is_ack) in &[(true, false), (false, true), (true, true)] {
+        let wrong_role = CapabilityPacket::new(is_host, is_ack, CAP_EXT_NEGOTIATION);
+        let mut wrong_buf = [0u8; CAPABILITY_LEN];
+        wrong_role.encode_signed(Some(&key), &mut wrong_buf);
+        assert!(apply_capability_probe(&wrong_buf, admitted, Some(&key), &mut map).is_err());
+    }
+}
+
+#[test]
+fn t01_host_batch_cap_ext_mixed_fleet_and_pack_and_send() {
+    use audioshare_protocol::wire::{
+        ParsedPacket, CAP_EXT_NEGOTIATION, WIRE_FLAG_CAPABILITY_EXT,
+    };
+
+    let peer_ext: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let peer_legacy: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+    let make_peer = |addr: SocketAddr, negotiated_caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps,
+    };
+
+    let mut map = HashMap::new();
+    map.insert(peer_ext, make_peer(peer_ext, CAP_EXT_NEGOTIATION));
+    map.insert(peer_legacy, make_peer(peer_legacy, 0));
+
+    // Empty batch -> false
+    assert!(!batch_has_capability_ext(&map, &[]));
+    // All-ext batch -> true
+    assert!(batch_has_capability_ext(&map, &[peer_ext]));
+    // All-legacy batch -> false
+    assert!(!batch_has_capability_ext(&map, &[peer_legacy]));
+    // Mixed fleet batch -> false (enforces B-02 single-pack invariant)
+    assert!(!batch_has_capability_ext(&map, &[peer_ext, peer_legacy]));
+
+    // Loopback pack_and_send emits 0x80 matching has_capability_ext once per batch.
+    let key = SessionKey::from_pin("7788");
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let telemetry = HostTelemetry::new();
+    let mut scratch = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut outcomes = Vec::new();
+    let hdr = WireHeader {
+        mode: CodecMode::OpusRld,
+        subframe_count: 1,
+        encrypted: true,
+        sequence: 9,
+        tx_timestamp_us: 1234,
+        primary_len: 0,
+        fec_n1_len: 0,
+        fec_n2_len: 0,
+        host_volume: 100,
+        stream_id: 0,
+        header_crc16: 0,
+    };
+    let payload = [0x42u8; 32];
+    let mut recv = [0u8; MAX_SAFE_UDP_PAYLOAD];
+
+    assert!(pack_and_send(
+        &tx,
+        &mut scratch,
+        hdr,
+        true,
+        &payload,
+        &[],
+        &[],
+        Some(&key),
+        &[rx.local_addr().unwrap()],
+        &telemetry,
+        false,
+        &mut outcomes,
+    ));
+    let (n, _) = rx.recv_from(&mut recv).unwrap();
+    assert_ne!(recv[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
+    let dec = ParsedPacket::parse_and_decrypt(&mut recv[..n], Some(&key)).unwrap();
+    assert!(dec.has_capability_ext);
+
+    assert!(pack_and_send(
+        &tx,
+        &mut scratch,
+        hdr,
+        false,
+        &payload,
+        &[],
+        &[],
+        Some(&key),
+        &[rx.local_addr().unwrap()],
+        &telemetry,
+        false,
+        &mut outcomes,
+    ));
+    let (n, _) = rx.recv_from(&mut recv).unwrap();
+    assert_eq!(recv[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
+    let dec = ParsedPacket::parse_and_decrypt(&mut recv[..n], Some(&key)).unwrap();
+    assert!(!dec.has_capability_ext);
+}
+

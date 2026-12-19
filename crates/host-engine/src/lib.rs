@@ -17,6 +17,7 @@ use audioshare_protocol::opus_codec::{
 use audioshare_protocol::wire::{
     is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode,
     FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
+    CONTROL_MAGIC_CAPABILITY,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -389,6 +390,7 @@ impl HostEngine {
                     gaming_lock: false,
                     feedback_window: FeedbackReplayWindow::default(),
                     consecutive_send_errors: 0,
+                    negotiated_caps: 0,
                 },
             );
         }
@@ -1093,7 +1095,7 @@ impl HostEngine {
         let mut cached_clean_wired_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_adaptive_wireless_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
-        {
+        let (mut cached_all_cap_ext, mut cached_clean_wired_cap_ext, mut cached_adaptive_wireless_cap_ext) = {
             let map = clients.lock().unwrap_or_else(|e| e.into_inner());
             Self::sync_targets_and_telemetry(
                 &map,
@@ -1104,7 +1106,12 @@ impl HostEngine {
                 &mut cached_adaptive_wireless_targets,
                 None,
             );
-        }
+            (
+                batch_has_capability_ext(&map, &cached_targets),
+                batch_has_capability_ext(&map, &cached_clean_wired_targets),
+                batch_has_capability_ext(&map, &cached_adaptive_wireless_targets),
+            )
+        };
         // Cache the session key locally. The UI swaps it through
         // `set_session_key`/`set_encryption_pin`, which bump `key_version`; the
         // loop only re-locks the key mutex when the version actually changes.
@@ -1241,6 +1248,11 @@ impl HostEngine {
                     &mut cached_adaptive_wireless_targets,
                     Some(now_cv),
                 );
+                cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
+                cached_clean_wired_cap_ext =
+                    batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                cached_adaptive_wireless_cap_ext =
+                    batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
                 if map.is_empty() {
                     loss_governor = LossGovernor::new(now_cv);
                     high_loss_gate = HighLossWindowGate::new();
@@ -1507,6 +1519,7 @@ impl HostEngine {
                             gaming_lock: false,
                             feedback_window: FeedbackReplayWindow::default(),
                             consecutive_send_errors: 0,
+                            negotiated_caps: 0,
                         });
                         entry.last_seen = Instant::now();
                         entry.consecutive_send_errors = 0;
@@ -1523,6 +1536,11 @@ impl HostEngine {
                         &mut cached_adaptive_wireless_targets,
                         None,
                     );
+                    cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
+                    cached_clean_wired_cap_ext =
+                        batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                    cached_adaptive_wireless_cap_ext =
+                        batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -1690,6 +1708,7 @@ impl HostEngine {
                                     gaming_lock: false,
                                     feedback_window: accepted_window,
                                     consecutive_send_errors: 0,
+                                    negotiated_caps: 0,
                                 },
                             );
                             client_last_feedback_seq.insert(src_addr, fb.feedback_seq);
@@ -1770,6 +1789,11 @@ impl HostEngine {
                             &mut cached_adaptive_wireless_targets,
                             Some(now_fb),
                         );
+                        cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
+                        cached_clean_wired_cap_ext =
+                            batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                        cached_adaptive_wireless_cap_ext =
+                            batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -1948,6 +1972,46 @@ impl HostEngine {
                             ),
                         );
                     }
+                } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_CAPABILITY {
+                    // Honor the kick cooldown so a recently kicked IP cannot
+                    // probe capabilities or refresh its entry.
+                    {
+                        let kicked = kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
+                        if kicked
+                            .get(&src_addr.ip())
+                            .map(|until| *until > Instant::now())
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                    }
+                    let active_key = active_key_cache.as_ref();
+                    let negotiated = {
+                        let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                        match apply_capability_probe(&ctrl_buf[..len], src_addr, active_key, &mut map)
+                        {
+                            Ok(Some(caps)) => {
+                                cached_all_cap_ext =
+                                    batch_has_capability_ext(&map, &cached_targets);
+                                cached_clean_wired_cap_ext =
+                                    batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                                cached_adaptive_wireless_cap_ext = batch_has_capability_ext(
+                                    &map,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                Some(caps)
+                            }
+                            Ok(None) => None,
+                            Err(reason) => {
+                                drop(map);
+                                Self::note_rejected_handshake(&telemetry, reason);
+                                continue;
+                            }
+                        }
+                    };
+                    if let Some(caps) = negotiated {
+                        send_capability_ack(&socket, src_addr, active_key, caps);
+                    }
                 } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
                     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                     let last_feedback_seq = if map.contains_key(&src_addr) {
@@ -1984,6 +2048,11 @@ impl HostEngine {
                             &mut cached_adaptive_wireless_targets,
                             Some(now_bye),
                         );
+                        cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
+                        cached_clean_wired_cap_ext =
+                            batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                        cached_adaptive_wireless_cap_ext =
+                            batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(now_bye);
                             high_loss_gate = HighLossWindowGate::new();
@@ -2053,6 +2122,11 @@ impl HostEngine {
                         &mut cached_adaptive_wireless_targets,
                         Some(now_sweep),
                     );
+                    cached_all_cap_ext = batch_has_capability_ext(&map, &cached_targets);
+                    cached_clean_wired_cap_ext =
+                        batch_has_capability_ext(&map, &cached_clean_wired_targets);
+                    cached_adaptive_wireless_cap_ext =
+                        batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
@@ -2856,6 +2930,7 @@ impl HostEngine {
                         &socket,
                         &mut datagram,
                         hdr,
+                        cached_all_cap_ext,
                         &[],
                         &[],
                         &[],
@@ -3020,10 +3095,10 @@ impl HostEngine {
                     );
                     last_logged_dual_tier = dual_tier_active;
                 }
-                let primary_targets: &[SocketAddr] = if dual_tier_active {
-                    &cached_adaptive_wireless_targets
+                let (primary_targets, primary_cap_ext): (&[SocketAddr], bool) = if dual_tier_active {
+                    (&cached_adaptive_wireless_targets, cached_adaptive_wireless_cap_ext)
                 } else {
-                    &cached_targets
+                    (&cached_targets, cached_all_cap_ext)
                 };
 
                 match plan {
@@ -3034,6 +3109,7 @@ impl HostEngine {
                             &socket,
                             &mut datagram,
                             hdr,
+                            primary_cap_ext,
                             &primary_bundle[..primary_cursor],
                             f1_slice,
                             f2_slice,
@@ -3133,11 +3209,15 @@ impl HostEngine {
                             };
                             let f1_slice = if n1 { cand_n1 } else { &[] };
                             let f2_slice = if n2 { cand_n2 } else { &[] };
-                            let split_targets: &[SocketAddr] = if dual_tier_active {
-                                &cached_adaptive_wireless_targets
-                            } else {
-                                &cached_targets
-                            };
+                            let (split_targets, split_cap_ext): (&[SocketAddr], bool) =
+                                if dual_tier_active {
+                                    (
+                                        &cached_adaptive_wireless_targets,
+                                        cached_adaptive_wireless_cap_ext,
+                                    )
+                                } else {
+                                    (&cached_targets, cached_all_cap_ext)
+                                };
                             if split_targets.is_empty() {
                                 break;
                             }
@@ -3145,6 +3225,7 @@ impl HostEngine {
                                 &socket,
                                 &mut datagram,
                                 split_hdr,
+                                split_cap_ext,
                                 &primary_bundle[start..end],
                                 f1_slice,
                                 f2_slice,
@@ -3223,6 +3304,7 @@ impl HostEngine {
                                 &socket,
                                 &mut datagram,
                                 clean_hdr,
+                                cached_clean_wired_cap_ext,
                                 &dual_lossless_bundle[..clean_cursor],
                                 &[],
                                 &[],
@@ -3267,6 +3349,7 @@ impl HostEngine {
                                     &socket,
                                     &mut datagram,
                                     split_hdr,
+                                    cached_clean_wired_cap_ext,
                                     &dual_lossless_bundle[start..end],
                                     &[],
                                     &[],

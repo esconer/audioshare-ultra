@@ -797,6 +797,7 @@ fn test_format_host_peer_diagnostics_line_uses_eff_delay_label() {
         gaming_lock: true,
         feedback_window: audioshare_protocol::wire::FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     let line = format_host_peer_diagnostics_line(&peer);
     assert!(
@@ -1288,6 +1289,7 @@ fn test_format_host_peer_hud_line_uses_eff_label() {
         owd_gradient_ms_x10: 0,
         feedback_window: audioshare_protocol::wire::FeedbackReplayWindow::default(),
         consecutive_send_errors: 0,
+        negotiated_caps: 0,
     };
     let line = format_host_peer_hud_line(&client);
     assert!(line.contains("[USB]"));
