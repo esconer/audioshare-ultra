@@ -30,6 +30,7 @@ use audioshare_protocol::opus_codec::{
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
+use audioshare_protocol::sync_and_eq::{LatencySonar, SonarCalibrationSession};
 use audioshare_protocol::wire::{
     pack_datagram_with_key, CodecMode, ParsedPacket, StreamPreset, WireHeader,
 };
@@ -104,6 +105,8 @@ enum Commands {
     Soak(SoakArgs),
     /// Discover AudioShare Ultra hosts advertising on the local network
     Discover(DiscoverArgs),
+    /// Run deterministic acoustic LatencySonar chirp calibration self-test
+    Sonar(SonarArgs),
 }
 
 #[derive(Debug, clap::Args, Clone, PartialEq, Eq)]
@@ -140,6 +143,9 @@ struct HostArgs {
     /// Show the live component latency breakdown (alias: --debug)
     #[arg(long = "latency-debug", alias = "debug")]
     latency_debug: bool,
+    /// Start the zero-install browser WebAudio party listener on the given TCP port (0 = ephemeral)
+    #[arg(long = "web-listener", value_name = "PORT")]
+    web_listener: Option<u16>,
 }
 
 #[derive(Debug, clap::Args, Clone, PartialEq, Eq)]
@@ -207,6 +213,22 @@ struct DiscoverArgs {
     /// Discovery scan timeout in milliseconds (>= 100, default 2000)
     #[arg(long = "timeout-ms", default_value_t = 2000, value_parser = parse_discover_timeout_ms)]
     timeout_ms: u64,
+    /// Emit machine-readable JSON output on stdout
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args, Clone, Copy, PartialEq)]
+struct SonarArgs {
+    /// Simulated acoustic delay in milliseconds (0.0..=200.0, default 25.0)
+    #[arg(long = "delay-ms", default_value_t = 25.0, value_parser = parse_sonar_delay_ms)]
+    delay_ms: f32,
+    /// Number of calibration chirp pings (1..=32, default 5)
+    #[arg(long = "pings", default_value_t = 5, value_parser = parse_sonar_pings)]
+    pings: usize,
+    /// Additive noise amplitude in [0.0, 0.5] (default 0.01)
+    #[arg(long = "noise", default_value_t = 0.01, value_parser = parse_sonar_noise)]
+    noise: f32,
     /// Emit machine-readable JSON output on stdout
     #[arg(long = "json")]
     json: bool,
@@ -287,6 +309,19 @@ struct DiscoverJsonOutput {
     hosts: Vec<DiscoveredHostJson>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SonarJsonOutput {
+    status: &'static str,
+    target_delay_ms: f32,
+    pings_requested: usize,
+    pings_accepted: usize,
+    noise_amp: f32,
+    calibrated_lag_ms: Option<f32>,
+    error_ms: Option<f32>,
+    delay_trim_ms: Option<i32>,
+    ping_estimates_ms: Vec<f32>,
+}
+
 fn parse_pin_value(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("--") || trimmed == "-h" {
@@ -328,6 +363,39 @@ fn parse_discover_timeout_ms(raw: &str) -> Result<u64, String> {
     Ok(ms)
 }
 
+fn parse_sonar_delay_ms(raw: &str) -> Result<f32, String> {
+    let ms = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid value for --delay-ms: '{}'", raw))?;
+    if !ms.is_finite() || !(0.0..=200.0).contains(&ms) {
+        return Err(format!("--delay-ms must be between 0.0 and 200.0, got {}", raw));
+    }
+    Ok(ms)
+}
+
+fn parse_sonar_pings(raw: &str) -> Result<usize, String> {
+    let pings = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid value for --pings: '{}'", raw))?;
+    if !(1..=32).contains(&pings) {
+        return Err(format!("--pings must be between 1 and 32, got {}", pings));
+    }
+    Ok(pings)
+}
+
+fn parse_sonar_noise(raw: &str) -> Result<f32, String> {
+    let amp = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid value for --noise: '{}'", raw))?;
+    if !amp.is_finite() || !(0.0..=0.5).contains(&amp) {
+        return Err(format!("--noise must be between 0.0 and 0.5, got {}", raw));
+    }
+    Ok(amp)
+}
+
 fn latency_debug_from_flag_or_env(flag: bool) -> bool {
     flag || std::env::var("AUDIOSHARE_LATENCY_DEBUG")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -340,7 +408,7 @@ fn main() {
     if raw_args.len() >= 2
         && matches!(
             raw_args[1].as_str(),
-            "host" | "client" | "benchmark" | "soak" | "discover"
+            "host" | "client" | "benchmark" | "soak" | "discover" | "sonar"
         )
         && has_help_flag(&raw_args[2..])
     {
@@ -376,6 +444,12 @@ fn main() {
         }
         Some(Commands::Discover(args)) => {
             let code = execute_discover_cmd(args, &CLI_STOP);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Sonar(args)) => {
+            let code = execute_sonar_cmd(args);
             if code != 0 {
                 std::process::exit(code);
             }
@@ -713,6 +787,23 @@ fn run_host_cmd(args: &HostArgs) {
         Arc::clone(&host.telemetry),
     );
     let _adb = AdbUsbWatcher::start(DEFAULT_PORT);
+    if let Some(port) = args.web_listener {
+        match host.start_web_listener(port) {
+            Ok(bound_port) => {
+                let display_ip = interfaces
+                    .first()
+                    .map(|i| i.ip.to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                let url = host
+                    .web_listener_url(&display_ip)
+                    .unwrap_or_else(|| format!("http://{display_ip}:{bound_port}/"));
+                println!("[+] WebAudio Browser Listener: {url} (port {bound_port})");
+            }
+            Err(e) => {
+                eprintln!("[!] Warning: failed to start --web-listener on port {port}: {e}");
+            }
+        }
+    }
     println!(
         "\n[+] Preset: {} | Pacing: {:.1} ms ({} subframe/pkt) | QoS: 802.11e WMM AC_VI (0xA0) | Smart DTX: ON",
         preset.label(),
@@ -1727,6 +1818,102 @@ fn execute_discover_cmd(args: DiscoverArgs, stop: &AtomicBool) -> i32 {
     0
 }
 
+fn run_sonar_core(args: SonarArgs) -> (i32, SonarJsonOutput) {
+    const SAMPLE_RATE: u32 = 48_000;
+    const MIN_CONFIDENCE: f32 = 0.35;
+
+    let mut chirp_stereo = [0.0f32; 240];
+    LatencySonar::inject_chirp(&mut chirp_stereo);
+
+    let delay_samples = (args.delay_ms * SAMPLE_RATE as f32 / 1000.0).round() as usize;
+    let total_len = (((args.delay_ms + 50.0) * SAMPLE_RATE as f32 / 1000.0).ceil() as usize)
+        .max(12_000)
+        .max(delay_samples + 240);
+
+    let mut session = SonarCalibrationSession::new(MIN_CONFIDENCE);
+    let mut ping_estimates_ms = Vec::with_capacity(args.pings);
+    let mut buf = vec![0.0f32; total_len];
+
+    for ping in 0..args.pings {
+        let mut rng = 0xA513_0001u32.wrapping_add((ping as u32).wrapping_mul(0x9E37_79B9));
+        for s in &mut buf {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let noise_unit = (rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            *s = noise_unit * args.noise;
+        }
+        for i in 0..120 {
+            let idx = delay_samples + i;
+            if idx < total_len {
+                buf[idx] += chirp_stereo[i * 2];
+            }
+        }
+        if let Some(est) = LatencySonar::estimate_chirp_lag_mono(&buf, SAMPLE_RATE, MIN_CONFIDENCE)
+        {
+            if session.record_estimate(est) {
+                ping_estimates_ms.push(est.lag_ms);
+            }
+        }
+    }
+
+    let calibrated_lag_ms = session.calibrated_lag_ms();
+    let error_ms = calibrated_lag_ms.map(|c| (c - args.delay_ms).abs());
+    let delay_trim_ms = session.recommended_delay_trim_ms(0.0);
+    let pings_accepted = session.sample_count();
+    let passed = pings_accepted > 0 && error_ms.map(|e| e < 0.5).unwrap_or(false);
+
+    let out = SonarJsonOutput {
+        status: if passed { "pass" } else { "fail" },
+        target_delay_ms: args.delay_ms,
+        pings_requested: args.pings,
+        pings_accepted,
+        noise_amp: args.noise,
+        calibrated_lag_ms,
+        error_ms,
+        delay_trim_ms,
+        ping_estimates_ms,
+    };
+    (if passed { 0 } else { 1 }, out)
+}
+
+fn execute_sonar_cmd(args: SonarArgs) -> i32 {
+    let (code, out) = run_sonar_core(args);
+    if args.json {
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("Failed to serialize sonar JSON: {}", e);
+                return 1;
+            }
+        }
+        return code;
+    }
+
+    match (out.calibrated_lag_ms, out.error_ms, out.delay_trim_ms) {
+        (Some(cal), Some(err), Some(trim)) => {
+            println!(
+                "[SONAR {}] target={:.2} ms | calibrated={:.2} ms | error={:.3} ms | trim={:+} ms | pings={}/{} | noise={:.4}",
+                out.status.to_uppercase(),
+                out.target_delay_ms,
+                cal,
+                err,
+                trim,
+                out.pings_accepted,
+                out.pings_requested,
+                out.noise_amp
+            );
+        }
+        _ => {
+            eprintln!(
+                "[SONAR FAIL] target={:.2} ms | pings={}/{} | noise={:.4} — insufficient chirp lock",
+                out.target_delay_ms, out.pings_accepted, out.pings_requested, out.noise_amp
+            );
+        }
+    }
+    code
+}
+
 fn soak_sla_failure(r: &SoakReport) -> Option<String> {
     if r.played_real == 0 || r.dac_underruns != 0 || r.resync_stops != 0 {
         Some(format!(
@@ -2423,5 +2610,116 @@ mod tests {
         assert_eq!(host["is_usb"], false);
         assert_eq!(host["encrypted"], true);
         assert_eq!(host["mac"], "AA:BB:CC:DD:EE:FF");
+    }
+
+    #[test]
+    fn test_clap_host_web_listener_flag() {
+        let default_host = match Cli::try_parse_from(["as-ultra", "host"])
+            .expect("default host parse")
+            .command
+        {
+            Some(Commands::Host(h)) => h,
+            other => panic!("expected Host, got {other:?}"),
+        };
+        assert_eq!(default_host.web_listener, None);
+
+        let web_host = match Cli::try_parse_from(["as-ultra", "host", "--web-listener", "8088"])
+            .expect("host --web-listener 8088 parse")
+            .command
+        {
+            Some(Commands::Host(h)) => h,
+            other => panic!("expected Host, got {other:?}"),
+        };
+        assert_eq!(web_host.web_listener, Some(8088));
+
+        let ephemeral_host =
+            match Cli::try_parse_from(["as-ultra", "host", "--web-listener=0"])
+                .expect("host --web-listener=0 parse")
+                .command
+            {
+                Some(Commands::Host(h)) => h,
+                other => panic!("expected Host, got {other:?}"),
+            };
+        assert_eq!(ephemeral_host.web_listener, Some(0));
+
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--web-listener", "99999"]).is_err());
+    }
+
+    #[test]
+    fn test_clap_sonar_args_and_validation() {
+        let default_sonar = match Cli::try_parse_from(["as-ultra", "sonar"])
+            .expect("default sonar parse")
+            .command
+        {
+            Some(Commands::Sonar(s)) => s,
+            other => panic!("expected Sonar, got {other:?}"),
+        };
+        assert_eq!(default_sonar.delay_ms, 25.0);
+        assert_eq!(default_sonar.pings, 5);
+        assert!((default_sonar.noise - 0.01).abs() < 1e-6);
+        assert!(!default_sonar.json);
+
+        let custom_sonar = match Cli::try_parse_from([
+            "as-ultra",
+            "sonar",
+            "--delay-ms",
+            "23.5",
+            "--pings",
+            "5",
+            "--noise",
+            "0.005",
+            "--json",
+        ])
+        .expect("custom sonar parse")
+        .command
+        {
+            Some(Commands::Sonar(s)) => s,
+            other => panic!("expected Sonar, got {other:?}"),
+        };
+        assert!((custom_sonar.delay_ms - 23.5).abs() < 1e-6);
+        assert_eq!(custom_sonar.pings, 5);
+        assert!((custom_sonar.noise - 0.005).abs() < 1e-6);
+        assert!(custom_sonar.json);
+
+        assert!(Cli::try_parse_from(["as-ultra", "sonar", "--pings", "0"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "sonar", "--pings", "33"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "sonar", "--delay-ms", "-1.0"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "sonar", "--noise", "1.0"]).is_err());
+    }
+
+    #[test]
+    fn test_sonar_core_recovers_delay_and_json_schema() {
+        let args = SonarArgs {
+            delay_ms: 23.5,
+            pings: 5,
+            noise: 0.01,
+            json: true,
+        };
+        let (code, out) = run_sonar_core(args);
+        assert_eq!(code, 0);
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&out).unwrap()).unwrap();
+        for key in [
+            "status",
+            "target_delay_ms",
+            "pings_requested",
+            "pings_accepted",
+            "noise_amp",
+            "calibrated_lag_ms",
+            "error_ms",
+            "delay_trim_ms",
+            "ping_estimates_ms",
+        ] {
+            assert!(v.get(key).is_some(), "missing sonar JSON key: {key}");
+        }
+        assert_eq!(v["status"], "pass");
+        assert_eq!(v["pings_requested"], 5);
+        assert_eq!(v["pings_accepted"], 5);
+        let err_ms = v["error_ms"].as_f64().expect("error_ms number");
+        assert!(
+            err_ms < 0.5,
+            "expected sonar delay recovery error < 0.5 ms, got {err_ms}"
+        );
+        assert_eq!(v["delay_trim_ms"], 24);
     }
 }

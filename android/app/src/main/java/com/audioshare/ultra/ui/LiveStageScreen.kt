@@ -224,7 +224,13 @@ fun LiveStageScreen(
     onOpenEqSheet: () -> Unit,
     onOpenTelemetrySheet: () -> Unit,
     onOpenProSheet: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sidetoneEnabled: Boolean = false,
+    sidetoneGainPct: Int = 50,
+    headsetConnected: Boolean = false,
+    onToggleSidetone: (Boolean) -> Unit = {},
+    onSidetoneGainChange: (Int) -> Unit = {},
+    auraRgb: Int? = null
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -393,7 +399,8 @@ fun LiveStageScreen(
                                         onOpenSpatial = onOpenSpatialSheet,
                                         onClearLocalMute = onClearLocalMute,
                                         onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                        onOpenManualPin = onOpenManualPin
+                                        onOpenManualPin = onOpenManualPin,
+                                        auraRgb = auraRgb
                                     )
                                 }
                                 Column(
@@ -445,7 +452,8 @@ fun LiveStageScreen(
                                 onOpenSpatial = onOpenSpatialSheet,
                                 onClearLocalMute = onClearLocalMute,
                                 onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                onOpenManualPin = onOpenManualPin
+                                onOpenManualPin = onOpenManualPin,
+                                auraRgb = auraRgb
                             )
                             StreamFeelCard(
                                 streamPreset = streamPreset,
@@ -501,7 +509,12 @@ fun LiveStageScreen(
                                     onSetMicMuted = onSetMicMuted,
                                     onDjDuckStart = onDjDuckStart,
                                     onDjDuckEnd = onDjDuckEnd,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f),
+                                    sidetoneEnabled = sidetoneEnabled,
+                                    sidetoneGainPct = sidetoneGainPct,
+                                    headsetConnected = headsetConnected,
+                                    onSetSidetoneEnabled = onToggleSidetone,
+                                    onSetSidetoneGainPct = onSidetoneGainChange
                                 )
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     PartyBroadcastCard(
@@ -541,7 +554,12 @@ fun LiveStageScreen(
                                 onToggleMicMute = onToggleMicMute,
                                 onSetMicMuted = onSetMicMuted,
                                 onDjDuckStart = onDjDuckStart,
-                                onDjDuckEnd = onDjDuckEnd
+                                onDjDuckEnd = onDjDuckEnd,
+                                sidetoneEnabled = sidetoneEnabled,
+                                sidetoneGainPct = sidetoneGainPct,
+                                headsetConnected = headsetConnected,
+                                onSetSidetoneEnabled = onToggleSidetone,
+                                onSetSidetoneGainPct = onSidetoneGainChange
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
