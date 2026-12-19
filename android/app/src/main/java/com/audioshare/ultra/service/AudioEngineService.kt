@@ -282,9 +282,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
             }
 
-        @Volatile
-        var protocolMismatchCount: Long = 0L
-            private set
+        private val protocolMismatchCountAtomic = java.util.concurrent.atomic.AtomicLong(0L)
+        val protocolMismatchCount: Long
+            get() = protocolMismatchCountAtomic.get()
 
         @Volatile
         var activeStreamIsUsb: Boolean = false
@@ -345,7 +345,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             updateLiveLatencyFromTelemetry(raw)
             val mismatch = raw.size > 27 && raw[27] != 0L
             if (mismatch) {
-                protocolMismatchCount += 1L
+                protocolMismatchCountAtomic.incrementAndGet()
             }
             if (hasLegacyV2Mismatch != mismatch) {
                 hasLegacyV2Mismatch = mismatch
@@ -353,7 +353,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
 
         fun resetProtocolMismatchState() {
-            protocolMismatchCount = 0L
+            protocolMismatchCountAtomic.set(0L)
             hasLegacyV2Mismatch = false
             latestLatencyMs = 0
         }
@@ -772,6 +772,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             field = value
             isMicMutedState = value
         }
+    @Volatile
     internal var serviceDestroyed: Boolean = false
     internal var serviceStopped: Boolean = false
     internal var savedPartyMusicVolume: Int = -1

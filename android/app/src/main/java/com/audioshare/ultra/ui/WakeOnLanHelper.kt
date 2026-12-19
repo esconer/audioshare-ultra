@@ -27,11 +27,15 @@ object WakeOnLanHelper {
     private val NAME_FORBIDDEN_REGEX = Regex("[|\\p{Cntrl}]+")
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val IP_FORBIDDEN_REGEX = Regex("[|\\p{Cntrl}\\s]+")
+    private val MAC_REGEX = Regex(
+        "^(?:[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{12})$"
+    )
 
-    /** Parses a colon- or hyphen-separated MAC address into 6 raw bytes, or null if invalid. */
+    /** Parses a colon- or hyphen-separated MAC address (or 12 raw hex digits) into 6 bytes, or null if invalid. */
     fun parseMacBytes(mac: String): ByteArray? {
-        val hexOnly = mac.trim().replace(":", "").replace("-", "")
-        if (hexOnly.length != 12) return null
+        val trimmed = mac.trim()
+        if (!MAC_REGEX.matches(trimmed)) return null
+        val hexOnly = trimmed.replace(":", "").replace("-", "")
         val out = ByteArray(6)
         for (i in 0 until 6) {
             val pair = hexOnly.substring(i * 2, i * 2 + 2)

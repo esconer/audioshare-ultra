@@ -69,6 +69,7 @@ fun QrScannerDialog(
     val lifecycleOwner = LocalLifecycleOwner.current
     val handled = remember { AtomicBoolean(false) }
     val disposed = remember { AtomicBoolean(false) }
+    val unrecognizedHintPosted = remember { AtomicBoolean(false) }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var boundPreview by remember { mutableStateOf<Preview?>(null) }
@@ -301,8 +302,10 @@ fun QrScannerDialog(
                                                     }
                                                 }
                                             } else {
-                                                ContextCompat.getMainExecutor(ctx).execute {
-                                                    if (!disposed.get()) unrecognizedHint = true
+                                                if (!unrecognizedHintPosted.getAndSet(true)) {
+                                                    ContextCompat.getMainExecutor(ctx).execute {
+                                                        if (!disposed.get()) unrecognizedHint = true
+                                                    }
                                                 }
                                             }
                                         } catch (_: Exception) {
