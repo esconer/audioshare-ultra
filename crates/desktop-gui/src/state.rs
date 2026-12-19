@@ -691,3 +691,63 @@ pub(crate) fn format_snapshot_export_status(result: &Result<std::path::PathBuf, 
 pub(crate) fn should_recommend_group_sync(client_count: usize, enable_group_sync: bool) -> bool {
     client_count >= 2 && !enable_group_sync
 }
+
+/// Format the LAN/localhost HTTP URL for the zero-install WebAudio Party Listener.
+/// Properly wraps bare IPv6 addresses in brackets and trims whitespace.
+pub(crate) fn format_web_listener_url(host_ip: &str, port: u16) -> String {
+    let ip = host_ip.trim();
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("http://[{ip}]:{port}/")
+    } else {
+        format!("http://{ip}:{port}/")
+    }
+}
+
+/// Human-readable active browser listener pill label.
+pub(crate) fn format_web_listener_client_count(count: usize) -> String {
+    if count == 1 {
+        "1 browser".to_string()
+    } else {
+        format!("{count} browsers")
+    }
+}
+
+/// Live state for the OS firewall port check (`UDP 65530-65532`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirewallCheckStatus {
+    Checking,
+    Ok,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    Blocked,
+}
+
+/// Format the live firewall status pill text.
+pub(crate) fn format_firewall_status_pill(status: FirewallCheckStatus) -> &'static str {
+    match status {
+        FirewallCheckStatus::Checking => "Checking…",
+        FirewallCheckStatus::Ok => "Firewall OK (UDP 65530–65532)",
+        FirewallCheckStatus::Blocked => "Needs Setup / Blocked",
+    }
+}
+
+/// Softly blend an optional SMTC dominant album-art RGB color onto `base`.
+/// Falls back cleanly to `base` when `aura_rgb` is `None`.
+pub(crate) fn blend_aura_tint(
+    base: eframe::egui::Color32,
+    aura_rgb: Option<[u8; 3]>,
+    strength: f32,
+) -> eframe::egui::Color32 {
+    let Some([ar, ag, ab]) = aura_rgb else {
+        return base;
+    };
+    let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
+    let t = strength.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let lerp = |b: u8, a: u8| -> u8 {
+        (f32::from(b) * inv + f32::from(a) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    eframe::egui::Color32::from_rgba_unmultiplied(lerp(br, ar), lerp(bg, ag), lerp(bb, ab), ba)
+}
+

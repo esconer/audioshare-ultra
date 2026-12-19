@@ -83,7 +83,6 @@ impl AudioShareApp {
     // applied in `logic()` (see `drain_bg_tasks`).
     // ---------------------------------------------------------------------
 
-    #[cfg(target_os = "windows")]
     pub(crate) fn dispatch_firewall_probe(&mut self, ctx: Option<&egui::Context>) {
         if self.firewall_probe_in_flight {
             return;
@@ -92,7 +91,10 @@ impl AudioShareApp {
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.cloned();
         std::thread::spawn(move || {
+            #[cfg(target_os = "windows")]
             let firewall_ok = is_windows_firewall_configured();
+            #[cfg(not(target_os = "windows"))]
+            let firewall_ok = true;
             let _ = tx.send(BgTaskResult::FirewallProbe { firewall_ok });
             if let Some(c) = ctx_clone {
                 c.request_repaint();

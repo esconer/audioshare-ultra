@@ -154,6 +154,68 @@ impl TraySnapshot {
 pub(crate) const LINUX_TRAY_GTK_UNSUPPORTED_ERR: &str =
     "Linux tray-icon requires an initialized GTK main loop; falling back to headless windowed mode";
 
+/// Detected Linux desktop tray capability (without ever initializing GTK3).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxTrayCapability {
+    /// Headless/CI environment with no display server or D-Bus session bus.
+    HeadlessNoSession,
+    /// Display server present, but no D-Bus session bus for StatusNotifierItem.
+    DisplayNoDbusBus,
+    /// D-Bus session bus detected, but `eframe` 0.37 does not run a GTK3 main loop.
+    SessionBusNoGtkMainLoop,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+impl LinuxTrayCapability {
+    /// Whether a native GTK-backed `tray-icon` can safely initialize on the
+    /// current thread. Always `false` under `eframe` 0.37 to stay panic-free.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn supports_gtk_tray(self) -> bool {
+        false
+    }
+
+    /// Short human-readable diagnostic describing the fallback reason.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::HeadlessNoSession => "headless environment (no display/D-Bus session)",
+            Self::DisplayNoDbusBus => "D-Bus session bus unavailable for StatusNotifierItem",
+            Self::SessionBusNoGtkMainLoop => LINUX_TRAY_GTK_UNSUPPORTED_ERR,
+        }
+    }
+}
+
+/// Pure environment-based Linux tray capability probe for deterministic tests.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn detect_linux_tray_capability_from_env(
+    dbus_session_bus: Option<&str>,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+) -> LinuxTrayCapability {
+    let has_non_empty = |v: Option<&str>| v.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_dbus = has_non_empty(dbus_session_bus);
+    let has_display = has_non_empty(display) || has_non_empty(wayland_display);
+
+    if has_dbus {
+        LinuxTrayCapability::SessionBusNoGtkMainLoop
+    } else if has_display {
+        LinuxTrayCapability::DisplayNoDbusBus
+    } else {
+        LinuxTrayCapability::HeadlessNoSession
+    }
+}
+
+/// Inspect the current process environment for Linux D-Bus / display session
+/// availability without touching GTK3 or spawning threads.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn detect_linux_tray_capability() -> LinuxTrayCapability {
+    let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    detect_linux_tray_capability_from_env(dbus.as_deref(), display.as_deref(), wayland.as_deref())
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-tray"))]
 #[cfg_attr(all(target_os = "linux", feature = "linux-tray"), allow(dead_code))]
 struct NativeTrayHandle {
@@ -387,7 +449,11 @@ impl TrayController {
         )
         .ok();
         #[cfg(not(any(target_os = "windows", target_os = "macos", feature = "linux-tray")))]
-        let _ = (ctx, icon_rgba, icon_width, icon_height);
+        {
+            #[cfg(target_os = "linux")]
+            let _cap = detect_linux_tray_capability();
+            let _ = (ctx, icon_rgba, icon_width, icon_height);
+        }
 
         Self {
             action_rx,

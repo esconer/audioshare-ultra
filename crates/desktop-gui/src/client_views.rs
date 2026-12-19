@@ -12,7 +12,7 @@ use audioshare_protocol::sync_and_eq::ChannelRole;
 use eframe::egui;
 
 use super::state::{
-    format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
+    blend_aura_tint, format_client_auth_or_idle_banner, format_client_hardware_delay_banner,
     format_client_v3_telemetry, format_host_peer_diagnostics_line, format_host_peer_hud_line,
     host_codec_display_name, should_show_ap_isolation_hint, WorkspaceTab,
 };
@@ -27,6 +27,18 @@ impl AudioShareApp {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
         let client_live = self.client_engine.is_some();
+        let active_aura_rgb: Option<[u8; 3]> = self.scanner.as_ref().and_then(|s| {
+            let target_addr = self.client_connected_addr.or_else(|| {
+                s.discovered_hosts().first().map(|h| h.addr)
+            })?;
+            s.discovered_host_now_playing(target_addr)?.aura_rgb
+        });
+        let header_title_color = blend_aura_tint(p.ink_primary, active_aura_rgb, 0.28);
+        let header_status_color = if client_live {
+            blend_aura_tint(p.ok_fg, active_aura_rgb, 0.35)
+        } else {
+            blend_aura_tint(p.muted_text, active_aura_rgb, 0.20)
+        };
 
         // 1. Header Strip: Connection status, Disconnect / Reconnect, PPM Meter & Client Tools
         uw::studio_card(ui, dark, |ui| {
@@ -35,8 +47,17 @@ impl AudioShareApp {
                     egui::RichText::new("Listen Receiver & Studio DSP")
                         .size(14.0)
                         .strong()
-                        .color(p.ink_primary),
+                        .color(header_title_color),
                 );
+                if let Some([r, g, b]) = active_aura_rgb {
+                    let swatch = egui::Color32::from_rgb(r, g, b);
+                    uw::status_pill(
+                        ui,
+                        "Aura",
+                        uw::with_alpha(swatch, 38),
+                        blend_aura_tint(p.ink_primary, active_aura_rgb, 0.45),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if client_live {
                         let disc_btn = egui::Button::new(
@@ -73,7 +94,7 @@ impl AudioShareApp {
             ui.label(
                 egui::RichText::new(&self.client_status_msg)
                     .size(11.5)
-                    .color(if client_live { p.ok_fg } else { p.muted_text }),
+                    .color(header_status_color),
             );
 
             // Real Client Auth/Idle (>= 3s) & Hardware Delay Banners

@@ -7,7 +7,7 @@ use audioshare_host_engine::DEFAULT_PORT;
 use audioshare_protocol::sync_and_eq::build_qr_connect_uri;
 use eframe::egui;
 
-use super::state::ActiveModal;
+use super::state::{format_firewall_status_pill, ActiveModal, FirewallCheckStatus};
 #[cfg(target_os = "windows")]
 use super::state::WorkspaceTab;
 use super::ui_widgets as uw;
@@ -367,17 +367,42 @@ impl AudioShareApp {
 
             ui.add_space(8.0);
             ui.separator();
-            let fw_lbl = if self.firewall_task_in_flight {
-                "Configuring Firewall…"
-            } else {
-                "Configure OS Firewall (UDP 65530–65532)"
+            ui.add_space(4.0);
+            let fw_status = self.firewall_check_status();
+            let fw_status_text = format_firewall_status_pill(fw_status);
+            let (fw_bg, fw_fg) = match fw_status {
+                FirewallCheckStatus::Ok => (p.ok_bg, p.ok_fg),
+                FirewallCheckStatus::Blocked => (p.warn_bg, p.warn_fg),
+                FirewallCheckStatus::Checking => (p.ctrl_fill, p.muted_text),
             };
-            if ui
-                .add_enabled(!self.firewall_task_in_flight, egui::Button::new(fw_lbl))
-                .clicked()
-            {
-                self.dispatch_open_firewall(&ctx);
-            }
+            ui.horizontal_wrapped(|ui| {
+                uw::status_pill(ui, fw_status_text, fw_bg, fw_fg);
+                let probe_lbl = if self.firewall_probe_in_flight {
+                    "Checking…"
+                } else {
+                    "Check Firewall"
+                };
+                if ui
+                    .add_enabled(
+                        !self.firewall_probe_in_flight && !self.firewall_task_in_flight,
+                        egui::Button::new(probe_lbl).small(),
+                    )
+                    .clicked()
+                {
+                    self.dispatch_firewall_probe(Some(&ctx));
+                }
+                let fw_lbl = if self.firewall_task_in_flight {
+                    "Configuring Firewall…"
+                } else {
+                    "Configure OS Firewall (UDP 65530–65532)"
+                };
+                if ui
+                    .add_enabled(!self.firewall_task_in_flight, egui::Button::new(fw_lbl))
+                    .clicked()
+                {
+                    self.dispatch_open_firewall(&ctx);
+                }
+            });
         });
     }
 

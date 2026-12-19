@@ -266,6 +266,11 @@ struct AudioShareApp {
     /// QR PNG re-encoding/upload cache, keyed by the connection URI. Without
     /// this the modal re-encodes a QR at every repaint (~16 Hz while streaming).
     qr_cache: uw::QrTextureCache,
+    /// Separate QR texture cache for the Browser Party Listener so both QR
+    /// cards can stay visible on the Broadcast tab without thrashing.
+    web_qr_cache: uw::QrTextureCache,
+    /// Active TCP port for the zero-install WebAudio Party Listener, if running.
+    web_listener_port: Option<u16>,
     show_settings_modal: bool,
     show_quit_confirm_modal: bool,
     show_source_picker: bool,
@@ -428,6 +433,8 @@ impl AudioShareApp {
             selected_qr_iface_idx: 0,
             show_qr_modal: false,
             qr_cache: uw::QrTextureCache::default(),
+            web_qr_cache: uw::QrTextureCache::default(),
+            web_listener_port: None,
             show_settings_modal: false,
             show_quit_confirm_modal: false,
             show_source_picker: false,
@@ -615,9 +622,29 @@ impl AudioShareApp {
         );
     }
 
+    pub(crate) fn firewall_check_status(&self) -> state::FirewallCheckStatus {
+        if self.firewall_probe_in_flight || self.firewall_task_in_flight {
+            state::FirewallCheckStatus::Checking
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                if self.windows_firewall_ok {
+                    state::FirewallCheckStatus::Ok
+                } else {
+                    state::FirewallCheckStatus::Blocked
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                state::FirewallCheckStatus::Ok
+            }
+        }
+    }
+
     fn toggle_host(&mut self, ctx: Option<&egui::Context>) {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
+            self.web_listener_port = None;
             if self.lipsync_tracker.should_apply(0) {
                 apply_automatic_video_lipsync_offset_ms(0);
             }

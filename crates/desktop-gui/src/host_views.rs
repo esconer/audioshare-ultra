@@ -19,8 +19,9 @@ use super::state::{format_windows_bt_lipsync_hint, should_show_vbcable_fallback_
 use super::state::{
     format_client_v3_telemetry, format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
-    format_phone_mic_auth_banner, is_sonar_probe_ready, should_recommend_group_sync,
-    should_show_ap_isolation_hint, ActiveModal, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
+    format_phone_mic_auth_banner, format_web_listener_client_count, format_web_listener_url,
+    is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint, ActiveModal,
+    WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
 use super::ui_widgets as uw;
 use super::AudioShareApp;
@@ -1158,6 +1159,152 @@ impl AudioShareApp {
                     );
                 }
             });
+        }
+
+        ui.add_space(8.0);
+        self.render_web_listener_card(ui);
+    }
+
+    fn render_web_listener_card(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark_mode;
+        let p = uw::Palette::for_mode(dark);
+        let host_live = self.host_engine.is_some();
+        let active_port = self.web_listener_port;
+        let web_clients = self
+            .host_engine
+            .as_ref()
+            .map(|h| h.web_listener_client_count())
+            .unwrap_or(0);
+        let primary_ip = self
+            .interfaces
+            .get(self.selected_qr_iface_idx)
+            .or_else(|| self.interfaces.first())
+            .map(|i| i.ip.to_string());
+
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+        let mut copied_url: Option<String> = None;
+
+        uw::studio_card(ui, dark, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Browser Party Listener (QR / Zero-Install)")
+                        .size(13.0)
+                        .strong()
+                        .color(p.ink_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let count_label = format_web_listener_client_count(web_clients);
+                    let (bg, fg) = if active_port.is_some() && web_clients > 0 {
+                        (p.ok_bg, p.ok_fg)
+                    } else if active_port.is_some() {
+                        (uw::with_alpha(p.sig_cyan, 30), p.sig_cyan)
+                    } else {
+                        (p.ctrl_fill, p.muted_text)
+                    };
+                    uw::status_pill(ui, &count_label, bg, fg);
+                });
+            });
+            ui.add_space(6.0);
+
+            if !host_live {
+                ui.label(
+                    egui::RichText::new("Start Broadcast to share audio directly to any browser.")
+                        .size(11.5)
+                        .color(p.muted_text),
+                );
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                if active_port.is_some() {
+                    if ui.small_button("Stop Web Listener").clicked() {
+                        stop_clicked = true;
+                    }
+                } else if ui.small_button("Start Web Listener").clicked() {
+                    start_clicked = true;
+                }
+            });
+
+            if let Some(port) = active_port {
+                let url = primary_ip
+                    .as_deref()
+                    .and_then(|ip| {
+                        self.host_engine
+                            .as_ref()
+                            .and_then(|h| h.web_listener_url(ip))
+                    })
+                    .or_else(|| primary_ip.as_deref().map(|ip| format_web_listener_url(ip, port)));
+
+                if let Some(url) = url {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        uw::draw_qr_code(ui, &url, &mut self.web_qr_cache, 128.0);
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Scan with any phone camera — no app needed")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.ink_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(&url)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(p.sig_cyan),
+                            );
+                            ui.add_space(4.0);
+                            if ui.small_button("Copy URL").clicked() {
+                                ui.ctx().copy_text(url.clone());
+                                copied_url = Some(url);
+                            }
+                        });
+                    });
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Listening on port {port} (no LAN IP found)."))
+                            .size(11.5)
+                            .color(p.warn_fg),
+                    );
+                }
+            } else {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Streams 48 kHz stereo PCM over local HTTP + WebSocket.")
+                        .size(11.0)
+                        .color(p.muted_text),
+                );
+            }
+        });
+
+        if start_clicked {
+            let res = self
+                .host_engine
+                .as_ref()
+                .map(|h| h.start_web_listener(0));
+            match res {
+                Some(Ok(port)) => {
+                    self.web_listener_port = Some(port);
+                    self.show_toast(format!("Browser Party Listener started on port {port}"));
+                }
+                Some(Err(err)) => {
+                    self.web_listener_port = None;
+                    self.show_toast(format!("Web Listener failed to start: {err}"));
+                }
+                None => {}
+            }
+        } else if stop_clicked {
+            if let Some(ref host) = self.host_engine {
+                host.stop_web_listener();
+            }
+            self.web_listener_port = None;
+            self.show_toast("Browser Party Listener stopped");
+        }
+        if let Some(url) = copied_url {
+            self.show_toast(format!("Copied {url}"));
         }
     }
 

@@ -2373,3 +2373,115 @@ fn test_vbcable_scan_refreshes_selected_output_on_device_rename_when_virtual_spe
         Some("CABLE Input (2- VB-Audio Virtual Cable)")
     );
 }
+
+#[test]
+fn test_format_firewall_status_pill_and_app_state() {
+    use crate::state::{format_firewall_status_pill, FirewallCheckStatus};
+
+    assert_eq!(
+        format_firewall_status_pill(FirewallCheckStatus::Checking),
+        "Checking…"
+    );
+    assert_eq!(
+        format_firewall_status_pill(FirewallCheckStatus::Ok),
+        "Firewall OK (UDP 65530–65532)"
+    );
+    assert_eq!(
+        format_firewall_status_pill(FirewallCheckStatus::Blocked),
+        "Needs Setup / Blocked"
+    );
+
+    let mut app = AudioShareApp::test_instance();
+    app.firewall_probe_in_flight = true;
+    assert_eq!(app.firewall_check_status(), FirewallCheckStatus::Checking);
+    app.firewall_probe_in_flight = false;
+    assert_eq!(app.firewall_check_status(), FirewallCheckStatus::Ok);
+}
+
+#[test]
+fn test_format_web_listener_url_and_client_count() {
+    use crate::state::{format_web_listener_client_count, format_web_listener_url};
+
+    assert_eq!(
+        format_web_listener_url("192.168.1.42", 8080),
+        "http://192.168.1.42:8080/"
+    );
+    assert_eq!(
+        format_web_listener_url("  10.0.0.5 ", 54321),
+        "http://10.0.0.5:54321/"
+    );
+    assert_eq!(
+        format_web_listener_url("::1", 8080),
+        "http://[::1]:8080/"
+    );
+    assert_eq!(
+        format_web_listener_url("[fe80::1]", 9000),
+        "http://[fe80::1]:9000/"
+    );
+
+    assert_eq!(format_web_listener_client_count(0), "0 browsers");
+    assert_eq!(format_web_listener_client_count(1), "1 browser");
+    assert_eq!(format_web_listener_client_count(4), "4 browsers");
+}
+
+#[test]
+fn test_blend_aura_tint_fallback_and_clamping() {
+    use crate::state::blend_aura_tint;
+    let base = egui::Color32::from_rgba_unmultiplied(100, 100, 100, 220);
+
+    // None falls back cleanly to exact base color.
+    assert_eq!(blend_aura_tint(base, None, 0.5), base);
+    // Strength 0 keeps base; strength 1 matches target RGB while preserving alpha.
+    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), 0.0), base);
+    assert_eq!(
+        blend_aura_tint(base, Some([200, 0, 50]), 1.0),
+        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
+    );
+    // Out-of-range strengths are clamped safely.
+    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), -2.0), base);
+    assert_eq!(
+        blend_aura_tint(base, Some([200, 0, 50]), 5.0),
+        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
+    );
+    // 50% blend check.
+    assert_eq!(
+        blend_aura_tint(base, Some([200, 0, 100]), 0.5),
+        egui::Color32::from_rgba_unmultiplied(150, 50, 100, 220)
+    );
+}
+
+#[test]
+fn test_linux_tray_capability_detection_and_safe_fallback() {
+    use crate::tray::{
+        detect_linux_tray_capability_from_env, LinuxTrayCapability, TrayAction, TrayController,
+        TraySnapshot,
+    };
+
+    let headless = detect_linux_tray_capability_from_env(None, None, None);
+    assert_eq!(headless, LinuxTrayCapability::HeadlessNoSession);
+    assert!(!headless.supports_gtk_tray());
+    assert!(headless.reason().contains("headless"));
+
+    let display_only = detect_linux_tray_capability_from_env(Some("   "), Some(":0"), None);
+    assert_eq!(display_only, LinuxTrayCapability::DisplayNoDbusBus);
+    assert!(!display_only.supports_gtk_tray());
+    assert!(display_only.reason().contains("D-Bus"));
+
+    let with_dbus = detect_linux_tray_capability_from_env(
+        Some("unix:path=/run/user/1000/bus"),
+        None,
+        Some("wayland-0"),
+    );
+    assert_eq!(with_dbus, LinuxTrayCapability::SessionBusNoGtkMainLoop);
+    assert!(!with_dbus.supports_gtk_tray());
+    assert!(with_dbus.reason().contains("GTK main loop"));
+
+    let mut ctrl = TrayController::noop();
+    assert!(!ctrl.is_native_active());
+    let snap = TraySnapshot::default();
+    assert!(ctrl.sync_snapshot(snap));
+    assert!(!ctrl.sync_snapshot(snap));
+    ctrl.inject_action_for_test(TrayAction::ToggleMute);
+    assert_eq!(ctrl.poll_actions(), vec![TrayAction::ToggleMute]);
+}
+
