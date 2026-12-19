@@ -365,7 +365,6 @@ impl BauerCrossfeedFilter {
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn process_steady_avx2_fma(&mut self, stereo: &mut [f32]) {
         unsafe {
-            use core::arch::x86_64::*;
             const ANTI_DENORMAL: f32 = 1.0e-25;
             const ALPHA_700HZ: f32 = 0.0875;
             const ONE_MINUS_ALPHA: f32 = 1.0 - ALPHA_700HZ;
@@ -374,39 +373,42 @@ impl BauerCrossfeedFilter {
 
             sanitize_audio_slice_avx2(stereo, ANTI_DENORMAL);
 
-            let v_alpha = _mm_set1_ps(ALPHA_700HZ);
-            let v_oma = _mm_set1_ps(ONE_MINUS_ALPHA);
-            let v_cross = _mm_set1_ps(CROSS_GAIN);
-
-            let mut v_lp = _mm_set_ps(0.0, 0.0, self.lp_r, self.lp_l);
-            let mut idx = self.idx;
             let n_frames = stereo.len() / 2;
             let ptr = stereo.as_mut_ptr();
             let dl_ptr = self.delay_l.as_mut_ptr();
             let dr_ptr = self.delay_r.as_mut_ptr();
 
+            let mut lp_l = self.lp_l;
+            let mut lp_r = self.lp_r;
+            let mut idx = self.idx;
+
             for k in 0..n_frames {
                 let fp = ptr.add(k * 2);
-                let v_in = _mm_castpd_ps(_mm_load_sd(fp as *const f64));
-                // lp = alpha * in + (1 - alpha) * lp
-                v_lp = _mm_fmadd_ps(v_alpha, v_in, _mm_mul_ps(v_oma, v_lp));
+                let in_l = *fp;
+                let in_r = *fp.add(1);
 
-                let lp_l = _mm_cvtss_f32(v_lp);
-                let lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
+                let cross_from_l = *dl_ptr.add(delayed_idx);
+                let cross_from_r = *dr_ptr.add(delayed_idx);
+
+                // Single-FMA loop-carried recurrence: (alpha * in) is loop-independent,
+                // halving critical-path latency vs (oma * lp) + (alpha * in) via mul+fma.
+                let a_in_l = in_l * ALPHA_700HZ;
+                let a_in_r = in_r * ALPHA_700HZ;
+                lp_l = ONE_MINUS_ALPHA.mul_add(lp_l, a_in_l);
+                lp_r = ONE_MINUS_ALPHA.mul_add(lp_r, a_in_r);
+
                 *dl_ptr.add(idx) = lp_l;
                 *dr_ptr.add(idx) = lp_r;
 
-                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
-                // cross_swapped = [delay_r[delayed], delay_l[delayed], 0, 0]
-                let v_cross_in = _mm_set_ps(0.0, 0.0, *dl_ptr.add(delayed_idx), *dr_ptr.add(delayed_idx));
                 // in * 0.78 + ((in - lp) + cross_swapped) * 0.22 == in + (cross_swapped - lp) * 0.22
-                let v_out = _mm_fmadd_ps(_mm_sub_ps(v_cross_in, v_lp), v_cross, v_in);
-                _mm_store_sd(fp as *mut f64, _mm_castps_pd(v_out));
+                *fp = (cross_from_r - lp_l).mul_add(CROSS_GAIN, in_l);
+                *fp.add(1) = (cross_from_l - lp_r).mul_add(CROSS_GAIN, in_r);
 
                 idx = (idx + 1) & 15;
             }
-            self.lp_l = _mm_cvtss_f32(v_lp);
-            self.lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+            self.lp_l = lp_l;
+            self.lp_r = lp_r;
             self.idx = idx;
         }
     }
@@ -1657,17 +1659,33 @@ impl LatencySonar {
 }
 
     #[inline]
-    fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    fn has_avx2_fma() -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
+            std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: Bounds checked (`a.len().min(b.len())`) and gated by AVX2+FMA detection.
-                return unsafe { Self::dot_product_f32_avx2_fma(a, b) };
-            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn dot_product_f32_with_flag(a: &[f32], b: &[f32], use_avx2_fma: bool) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_fma {
+            // SAFETY: Bounds checked (`a.len().min(b.len())`) and caller verified AVX2+FMA.
+            return unsafe { Self::dot_product_f32_avx2_fma(a, b) };
+        }
+        let _ = use_avx2_fma;
         Self::dot_product_f32_scalar(a, b)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+        Self::dot_product_f32_with_flag(a, b, Self::has_avx2_fma())
     }
 
     /// Detects the returning high-frequency sonar chirp in a captured microphone/loopback subframe
@@ -1701,6 +1719,7 @@ impl LatencySonar {
         let tmpl = Self::chirp_template();
         let shift_energies = Self::chirp_shift_energies();
         let threshold_sq = 0.75f32 * 0.75f32 * sig_energy;
+        let use_avx2_fma = Self::has_avx2_fma();
 
         for shift in -80i32..=80i32 {
             let tmpl_e = shift_energies[(shift + 80) as usize];
@@ -1710,15 +1729,456 @@ impl LatencySonar {
             let m_start = shift.max(0) as usize;
             let t_start = (-shift).max(0) as usize;
             let overlap = 120 - shift.unsigned_abs() as usize;
-            let dot = Self::dot_product_f32(
+            let dot = Self::dot_product_f32_with_flag(
                 &mono[m_start..m_start + overlap],
                 &tmpl[t_start..t_start + overlap],
+                use_avx2_fma,
             );
             if dot * dot >= threshold_sq * tmpl_e {
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    fn normalized_corr_at(
+        window: &[f32; 120],
+        tmpl: &[f32; 120],
+        tmpl_energy: f32,
+        use_avx2_fma: bool,
+    ) -> f32 {
+        let mut sum = 0.0f32;
+        let mut energy = 0.0f32;
+        for &s in window {
+            sum += s;
+            energy += s * s;
+        }
+        let variance = energy - (sum * sum) * (1.0 / 120.0);
+        // Reject silence / pure DC (handles attenuated 0.05x room returns cleanly).
+        if variance <= 1e-7 || !variance.is_finite() {
+            return 0.0;
+        }
+        let dot = Self::dot_product_f32_with_flag(window, tmpl, use_avx2_fma);
+        let denom = (variance * tmpl_energy).sqrt();
+        if denom <= 1e-9 || !denom.is_finite() {
+            return 0.0;
+        }
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn finalize_lag_estimate(
+        best_lag: usize,
+        corrs: (f32, f32, f32),
+        noise_sum_sq: f32,
+        noise_count: usize,
+        max_lag: usize,
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        let (prev_corr, best_corr, next_corr) = corrs;
+        let min_conf = min_confidence.clamp(0.0, 1.0);
+        if best_corr < min_conf || !best_corr.is_finite() {
+            return None;
+        }
+
+        let snr_ratio = if noise_count > 0 {
+            let noise_rms = (noise_sum_sq / noise_count as f32).sqrt().max(1e-4);
+            best_corr / noise_rms
+        } else {
+            best_corr / 1e-4
+        };
+        if noise_count > 0 && snr_ratio < 2.0 {
+            return None;
+        }
+
+        let offset = if best_lag > 0 && best_lag < max_lag {
+            let denom = prev_corr - 2.0 * best_corr + next_corr;
+            if denom.abs() > 1e-6 && denom.is_finite() {
+                (0.5 * (prev_corr - next_corr) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let refined_lag = (best_lag as f32 + offset).max(0.0);
+        let lag_ms = refined_lag * 1000.0 / sample_rate_hz as f32;
+
+        Some(SonarLagEstimate {
+            lag_samples: best_lag,
+            lag_ms,
+            confidence: best_corr,
+            snr_ratio,
+        })
+    }
+
+    /// Zero-allocation matched-filter lag estimator over a mono capture buffer.
+    ///
+    /// Uses normalized cross-correlation (variance-normalized to reject silence and DC),
+    /// parabolic sub-sample refinement, and an excluded-neighborhood noise-floor SNR check.
+    pub fn estimate_chirp_lag_mono(
+        mono: &[f32],
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        const WIN: usize = 120;
+        if sample_rate_hz == 0 || mono.len() < WIN || !min_confidence.is_finite() {
+            return None;
+        }
+        let tmpl = Self::chirp_template();
+        let tmpl_energy = Self::chirp_shift_energies()[80];
+        if tmpl_energy <= 1e-6 {
+            return None;
+        }
+        let use_avx2_fma = Self::has_avx2_fma();
+        let max_lag = mono.len() - WIN;
+
+        let mut win_sum = 0.0f32;
+        let mut win_e = 0.0f32;
+        for &s in &mono[..WIN] {
+            win_sum += s;
+            win_e += s * s;
+        }
+
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0f32;
+        let corr_at = |lag: usize, sum: f32, energy: f32| -> f32 {
+            let variance = energy - (sum * sum) * (1.0 / WIN as f32);
+            if variance <= 1e-7 || !variance.is_finite() {
+                return 0.0;
+            }
+            let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+            let denom = (variance * tmpl_energy).sqrt();
+            if denom <= 1e-9 || !denom.is_finite() {
+                return 0.0;
+            }
+            (dot / denom).clamp(-1.0, 1.0)
+        };
+
+        for lag in 0..=max_lag {
+            if lag > 0 {
+                let leaving = mono[lag - 1];
+                let entering = mono[lag + WIN - 1];
+                if lag & 255 == 0 {
+                    win_sum = 0.0;
+                    win_e = 0.0;
+                    for &s in &mono[lag..lag + WIN] {
+                        win_sum += s;
+                        win_e += s * s;
+                    }
+                } else {
+                    win_sum += entering - leaving;
+                    win_e += entering * entering - leaving * leaving;
+                }
+            }
+            let corr = corr_at(lag, win_sum, win_e);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+
+        let min_conf = min_confidence.clamp(0.0, 1.0);
+        if best_corr < min_conf {
+            return None;
+        }
+
+        // Compute neighbor correlations for parabolic sub-sample refinement.
+        let neighbor_corr = |lag: usize| -> f32 {
+            let mut s = 0.0f32;
+            let mut e = 0.0f32;
+            for &x in &mono[lag..lag + WIN] {
+                s += x;
+                e += x * x;
+            }
+            let variance = e - (s * s) * (1.0 / WIN as f32);
+            if variance <= 1e-7 || !variance.is_finite() {
+                return 0.0;
+            }
+            let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+            let denom = (variance * tmpl_energy).sqrt();
+            if denom <= 1e-9 || !denom.is_finite() {
+                0.0
+            } else {
+                (dot / denom).clamp(-1.0, 1.0)
+            }
+        };
+        let prev_corr = if best_lag > 0 {
+            neighbor_corr(best_lag - 1)
+        } else {
+            best_corr
+        };
+        let next_corr = if best_lag < max_lag {
+            neighbor_corr(best_lag + 1)
+        } else {
+            best_corr
+        };
+
+        // Pass 2 (zero-alloc): excluded-neighborhood noise floor outside |lag - best_lag| <= 120.
+        let mut noise_sum_sq = 0.0f32;
+        let mut noise_count = 0usize;
+        win_sum = 0.0;
+        win_e = 0.0;
+        for &s in &mono[..WIN] {
+            win_sum += s;
+            win_e += s * s;
+        }
+        for lag in 0..=max_lag {
+            if lag > 0 {
+                let leaving = mono[lag - 1];
+                let entering = mono[lag + WIN - 1];
+                if lag & 255 == 0 {
+                    win_sum = 0.0;
+                    win_e = 0.0;
+                    for &s in &mono[lag..lag + WIN] {
+                        win_sum += s;
+                        win_e += s * s;
+                    }
+                } else {
+                    win_sum += entering - leaving;
+                    win_e += entering * entering - leaving * leaving;
+                }
+            }
+            if lag.abs_diff(best_lag) <= WIN {
+                continue;
+            }
+            let variance = win_e - (win_sum * win_sum) * (1.0 / WIN as f32);
+            let c = if variance <= 1e-7 || !variance.is_finite() {
+                0.0
+            } else {
+                let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+                let denom = (variance * tmpl_energy).sqrt();
+                if denom <= 1e-9 || !denom.is_finite() {
+                    0.0
+                } else {
+                    (dot / denom).clamp(-1.0, 1.0)
+                }
+            };
+            noise_sum_sq += c * c;
+            noise_count += 1;
+        }
+
+        Self::finalize_lag_estimate(
+            best_lag,
+            (prev_corr, best_corr, next_corr),
+            noise_sum_sq,
+            noise_count,
+            max_lag,
+            sample_rate_hz,
+            min_confidence,
+        )
+    }
+
+    /// Zero-allocation matched-filter lag estimator over an interleaved stereo buffer.
+    pub fn estimate_chirp_lag_stereo(
+        stereo_interleaved: &[f32],
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        const WIN: usize = 120;
+        let frames = stereo_interleaved.len() / 2;
+        if sample_rate_hz == 0 || frames < WIN || !min_confidence.is_finite() {
+            return None;
+        }
+        let tmpl = Self::chirp_template();
+        let tmpl_energy = Self::chirp_shift_energies()[80];
+        if tmpl_energy <= 1e-6 {
+            return None;
+        }
+        let use_avx2_fma = Self::has_avx2_fma();
+        let max_lag = frames - WIN;
+        let mut window = [0.0f32; WIN];
+
+        let fill_window = |start_frame: usize, dst: &mut [f32; WIN]| {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let base = (start_frame + i) * 2;
+                *slot = (stereo_interleaved[base] + stereo_interleaved[base + 1]) * 0.5;
+            }
+        };
+
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0f32;
+        for lag in 0..=max_lag {
+            fill_window(lag, &mut window);
+            let corr = Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+
+        if best_corr < min_confidence.clamp(0.0, 1.0) {
+            return None;
+        }
+
+        let prev_corr = if best_lag > 0 {
+            fill_window(best_lag - 1, &mut window);
+            Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma)
+        } else {
+            best_corr
+        };
+        let next_corr = if best_lag < max_lag {
+            fill_window(best_lag + 1, &mut window);
+            Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma)
+        } else {
+            best_corr
+        };
+
+        let mut noise_sum_sq = 0.0f32;
+        let mut noise_count = 0usize;
+        for lag in 0..=max_lag {
+            if lag.abs_diff(best_lag) <= WIN {
+                continue;
+            }
+            fill_window(lag, &mut window);
+            let c = Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma);
+            noise_sum_sq += c * c;
+            noise_count += 1;
+        }
+
+        Self::finalize_lag_estimate(
+            best_lag,
+            (prev_corr, best_corr, next_corr),
+            noise_sum_sq,
+            noise_count,
+            max_lag,
+            sample_rate_hz,
+            min_confidence,
+        )
+    }
+}
+
+/// Result of an automated [`LatencySonar`] matched-filter lag measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SonarLagEstimate {
+    /// Integer lag offset of the best chirp correlation peak in samples.
+    pub lag_samples: usize,
+    /// Sub-sample refined acoustic lag in milliseconds.
+    pub lag_ms: f32,
+    /// Normalized correlation peak in `[0.0, 1.0]`.
+    pub confidence: f32,
+    /// Peak-to-noise-floor RMS ratio excluding the mainlobe neighborhood.
+    pub snr_ratio: f32,
+}
+
+/// Zero-allocation multi-ping acoustic sonar calibration session using MAD/median
+/// outlier rejection.
+#[derive(Debug, Clone)]
+pub struct SonarCalibrationSession {
+    min_confidence: f32,
+    samples: [f32; 32],
+    count: usize,
+}
+
+impl SonarCalibrationSession {
+    pub fn new(min_confidence: f32) -> Self {
+        Self {
+            min_confidence: if min_confidence.is_finite() {
+                min_confidence.clamp(0.0, 1.0)
+            } else {
+                0.35
+            },
+            samples: [0.0; 32],
+            count: 0,
+        }
+    }
+
+    /// Records a single sonar lag estimate if it meets confidence, SNR, and finiteness checks.
+    pub fn record_estimate(&mut self, est: SonarLagEstimate) -> bool {
+        if !est.lag_ms.is_finite()
+            || !est.confidence.is_finite()
+            || !est.snr_ratio.is_finite()
+            || est.confidence < self.min_confidence
+            || est.snr_ratio < 2.0
+        {
+            return false;
+        }
+        if self.count < self.samples.len() {
+            self.samples[self.count] = est.lag_ms;
+            self.count += 1;
+        } else {
+            self.samples.rotate_left(1);
+            self.samples[self.samples.len() - 1] = est.lag_ms;
+        }
+        true
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    #[inline]
+    fn median_of(slice: &mut [f32]) -> Option<f32> {
+        let len = slice.len();
+        if len == 0 {
+            return None;
+        }
+        slice.sort_unstable_by(|a, b| a.total_cmp(b));
+        let mid = len / 2;
+        if len % 2 == 1 {
+            Some(slice[mid])
+        } else {
+            Some((slice[mid - 1] + slice[mid]) * 0.5)
+        }
+    }
+
+    /// Returns the MAD-filtered median acoustic lag in milliseconds, if any valid pings exist.
+    pub fn calibrated_lag_ms(&self) -> Option<f32> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut work = [0.0f32; 32];
+        work[..self.count].copy_from_slice(&self.samples[..self.count]);
+        let med = Self::median_of(&mut work[..self.count])?;
+        if self.count < 3 {
+            return Some(med);
+        }
+
+        let mut devs = [0.0f32; 32];
+        for i in 0..self.count {
+            devs[i] = (self.samples[i] - med).abs();
+        }
+        let mad = Self::median_of(&mut devs[..self.count]).unwrap_or(0.0) * 1.4826;
+        let max_dev = (mad * 3.0).max(1.0);
+
+        let mut inliers = [0.0f32; 32];
+        let mut inlier_count = 0usize;
+        for &s in &self.samples[..self.count] {
+            if (s - med).abs() <= max_dev {
+                inliers[inlier_count] = s;
+                inlier_count += 1;
+            }
+        }
+        if inlier_count == 0 {
+            Some(med)
+        } else {
+            Self::median_of(&mut inliers[..inlier_count])
+        }
+    }
+
+    /// Returns the recommended integer delay trim in milliseconds relative to `baseline_ms`,
+    /// clamped to `[-50, 50]` (matching Party Mode / Room 2D trim range).
+    pub fn recommended_delay_trim_ms(&self, baseline_ms: f32) -> Option<i32> {
+        let cal = self.calibrated_lag_ms()?;
+        let base = if baseline_ms.is_finite() {
+            baseline_ms
+        } else {
+            0.0
+        };
+        Some(((cal - base).round() as i32).clamp(-50, 50))
+    }
+}
+
+impl Default for SonarCalibrationSession {
+    fn default() -> Self {
+        Self::new(0.35)
     }
 }
 

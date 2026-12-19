@@ -8,8 +8,11 @@ pub mod lpc_lossless;
 pub mod opus_codec;
 pub mod sequencer;
 pub mod sync_and_eq;
+pub mod transport;
 pub mod wire;
 
+pub use sync_and_eq::{SonarCalibrationSession, SonarLagEstimate};
+pub use transport::{MockPacketTransport, PacketTransport};
 pub use wire::{
     negotiate_capabilities, CapabilityPacket, HostStatePacket, StreamPreset, CAPABILITY_BODY_LEN,
     CAPABILITY_LEN, CAPABILITY_PROTOCOL_VERSION, CAPABILITY_ROLE_ACK, CAPABILITY_ROLE_HOST,
