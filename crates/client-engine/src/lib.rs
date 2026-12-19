@@ -1887,6 +1887,7 @@ impl ClientEngine {
                         Err(e) => {
                             let retry_scheduled = on_staged_handoff_bind_failed(
                                 staged_handoff_target,
+                                observed_rebind_seq,
                                 &pending_rebind_target,
                                 &mut staged_handoff_retry,
                                 pass_now,

@@ -6388,7 +6388,7 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
     let t0 = Instant::now();
 
     // No staged target => never schedules a retry.
-    assert!(!on_staged_handoff_bind_failed(None, &pending, &mut retry_state, t0));
+    assert!(!on_staged_handoff_bind_failed(None, 1, &pending, &mut retry_state, t0));
     assert!(retry_state.is_none());
     assert!(!is_staged_handoff_retry_due(retry_state, t0));
 
@@ -6396,7 +6396,7 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
     for attempt in 0..STAGED_HANDOFF_MAX_RETRIES {
         let now = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(attempt);
         assert!(
-            on_staged_handoff_bind_failed(Some(target), &pending, &mut retry_state, now),
+            on_staged_handoff_bind_failed(Some(target), 1, &pending, &mut retry_state, now),
             "attempt {attempt} should schedule retry"
         );
         assert_eq!(*pending.lock().unwrap(), Some(target));
@@ -6415,10 +6415,32 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
         assert_eq!(pending.lock().unwrap().take(), Some(target));
     }
 
-    // Retry budget exhausted => stops retrying cleanly instead of spinning.
-    let exhausted_at = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(STAGED_HANDOFF_MAX_RETRIES);
+    // Fresh rebind_seq for the SAME target resets the retry budget cleanly.
+    let fresh_at = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(STAGED_HANDOFF_MAX_RETRIES);
+    assert!(on_staged_handoff_bind_failed(
+        Some(target),
+        2,
+        &pending,
+        &mut retry_state,
+        fresh_at
+    ));
+    assert_eq!(pending.lock().unwrap().take(), Some(target));
+    for attempt in 1..STAGED_HANDOFF_MAX_RETRIES {
+        assert!(on_staged_handoff_bind_failed(
+            Some(target),
+            2,
+            &pending,
+            &mut retry_state,
+            fresh_at + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(attempt)
+        ));
+        assert_eq!(pending.lock().unwrap().take(), Some(target));
+    }
+
+    // Retry budget exhausted for seq 2 => stops retrying cleanly instead of spinning.
+    let exhausted_at = fresh_at + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(STAGED_HANDOFF_MAX_RETRIES);
     assert!(!on_staged_handoff_bind_failed(
         Some(target),
+        2,
         &pending,
         &mut retry_state,
         exhausted_at
@@ -6430,6 +6452,7 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
     *pending.lock().unwrap() = Some(newer_target);
     assert!(on_staged_handoff_bind_failed(
         Some(target),
+        3,
         &pending,
         &mut retry_state,
         exhausted_at

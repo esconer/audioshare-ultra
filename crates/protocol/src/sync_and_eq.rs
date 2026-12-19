@@ -1779,8 +1779,8 @@ impl NoiseShapedQuantizer {
             &clean_buf
         };
 
-        let mut err_l = self.err_l;
-        let mut err_r = self.err_r;
+        let mut err_l = if self.err_l.is_finite() { self.err_l } else { 0.0 };
+        let mut err_r = if self.err_r.is_finite() { self.err_r } else { 0.0 };
         let mut prev_diff_abs = self.prev_diff_abs;
         let mut rng = self.rng;
         let mut max_abs: i16 = 0;
@@ -5429,6 +5429,19 @@ mod tests {
         for (i, &s) in samples.iter().enumerate() {
             assert!(s.is_finite(), "MicRumbleAndNoiseGate emitted non-finite at i={i}: {s}");
         }
+    }
+
+    #[test]
+    fn test_bh1_quantize_stereo_subframe_scalar_nonfinite_err_sanitized() {
+        let mut nsq = NoiseShapedQuantizer::new();
+        nsq.err_l = f32::NAN;
+        nsq.err_r = f32::INFINITY;
+        let src = [0.25f32; 240];
+        let mut dst = [0i16; 240];
+        let peak = nsq.quantize_stereo_subframe_scalar(&src, &mut dst);
+        assert!(peak > 0, "scalar quantizer should produce non-zero output");
+        assert!(nsq.err_l.is_finite(), "scalar err_l must be finite after NaN input");
+        assert!(nsq.err_r.is_finite(), "scalar err_r must be finite after Inf input");
     }
 
     #[test]

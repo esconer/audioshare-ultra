@@ -168,6 +168,7 @@ pub(super) const STAGED_HANDOFF_RETRY_COOLDOWN: Duration = Duration::from_millis
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StagedHandoffRetry {
     retries_used: u8,
+    rebind_seq: u32,
     target: SocketAddr,
     retry_after: Instant,
 }
@@ -177,6 +178,7 @@ pub(super) struct StagedHandoffRetry {
 /// cooldown. Returns `true` if a retry was scheduled.
 pub(super) fn on_staged_handoff_bind_failed(
     staged_handoff_target: Option<SocketAddr>,
+    rebind_seq: u32,
     pending_rebind_target: &Mutex<Option<SocketAddr>>,
     retry_state: &mut Option<StagedHandoffRetry>,
     now: Instant,
@@ -185,7 +187,7 @@ pub(super) fn on_staged_handoff_bind_failed(
         return false;
     };
     let prev_retries = match *retry_state {
-        Some(prev) if prev.target == target => prev.retries_used,
+        Some(prev) if prev.target == target && prev.rebind_seq == rebind_seq => prev.retries_used,
         _ => 0,
     };
     if prev_retries >= STAGED_HANDOFF_MAX_RETRIES {
@@ -195,6 +197,7 @@ pub(super) fn on_staged_handoff_bind_failed(
     let next_retries = prev_retries + 1;
     *retry_state = Some(StagedHandoffRetry {
         retries_used: next_retries,
+        rebind_seq,
         target,
         retry_after: now + STAGED_HANDOFF_RETRY_COOLDOWN,
     });
