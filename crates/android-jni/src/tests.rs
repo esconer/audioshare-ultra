@@ -1875,3 +1875,109 @@ fn test_party_opus_red_mtu_drops_both_when_even_p1_overflows() {
         assert!(parsed.fec_n2_payload.is_empty());
     }
 }
+
+#[test]
+fn sidetone_ring_caps_under_10ms_and_drops_oldest() {
+    use crate::sidetone::{SidetoneRing, SIDETONE_MAX_FRAMES, SIDETONE_MAX_SAMPLES};
+    assert_eq!(SIDETONE_MAX_FRAMES, 480);
+    assert_eq!(SIDETONE_MAX_SAMPLES, 960);
+
+    let mut ring = SidetoneRing::new();
+    let total = SIDETONE_MAX_SAMPLES + 100;
+    let src: Vec<f32> = (0..total).map(|i| i as f32).collect();
+    ring.push_drop_oldest(&src);
+
+    assert_eq!(ring.len(), SIDETONE_MAX_SAMPLES);
+    let mut out = vec![0.0f32; SIDETONE_MAX_SAMPLES];
+    let read = ring.pop_into(&mut out);
+    assert_eq!(read, SIDETONE_MAX_SAMPLES);
+    assert_eq!(out[0], 100.0);
+    assert_eq!(out[SIDETONE_MAX_SAMPLES - 1], (total - 1) as f32);
+    assert!(ring.is_empty());
+}
+
+#[test]
+fn sidetone_feedback_lockout_and_mute_zero_immediately() {
+    use crate::sidetone::{SidetoneConfig, SidetoneProcessor};
+    let cfg = SidetoneConfig::new();
+    // Default must be OFF and loudspeaker-locked.
+    assert!(!cfg.is_active());
+
+    let mut proc = SidetoneProcessor::new();
+    let input = [0.5f32; 128];
+    let mut out = [1.0f32; 128];
+
+    // Enabled without headset -> locked out to silence.
+    cfg.update(true, 100, false);
+    assert!(!cfg.is_active());
+    proc.process_frame(&input, &mut out, &cfg, false);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(proc.buffered_samples(), 0);
+
+    // Headset connected -> active audio flows.
+    cfg.update(true, 100, true);
+    assert!(cfg.is_active());
+    proc.process_frame(&input, &mut out, &cfg, false);
+    assert!(out.iter().any(|&s| s > 0.0));
+    assert!(proc.buffered_samples() > 0);
+
+    // Muted -> immediate silence and ring flushed.
+    proc.process_frame(&input, &mut out, &cfg, true);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(proc.buffered_samples(), 0);
+    assert_eq!(proc.smoothed_gain(), 0.0);
+}
+
+#[test]
+fn sidetone_gain_scaling_smoothing_soft_clip_and_nan_sanitization() {
+    use crate::sidetone::{
+        sanitize_and_soft_clip, SidetoneConfig, SidetoneProcessor, SIDETONE_SOFT_CLIP_LIMIT,
+    };
+
+    assert_eq!(sanitize_and_soft_clip(f32::NAN), 0.0);
+    assert_eq!(sanitize_and_soft_clip(f32::INFINITY), 0.0);
+    assert_eq!(sanitize_and_soft_clip(f32::NEG_INFINITY), 0.0);
+    assert!(sanitize_and_soft_clip(100.0) <= SIDETONE_SOFT_CLIP_LIMIT);
+    assert!(sanitize_and_soft_clip(-100.0) >= -SIDETONE_SOFT_CLIP_LIMIT);
+
+    let cfg = SidetoneConfig::new();
+    cfg.update(true, 50, true);
+    let mut proc = SidetoneProcessor::new();
+
+    // Feed NaN/Inf and extreme peaks; output must stay finite and bounded.
+    let mut dirty = [0.5f32; 256];
+    dirty[0] = f32::NAN;
+    dirty[1] = f32::INFINITY;
+    dirty[2] = f32::NEG_INFINITY;
+    dirty[3] = 50.0;
+    dirty[4] = -50.0;
+    let mut out = [0.0f32; 256];
+    proc.process_frame(&dirty, &mut out, &cfg, false);
+    for &s in &out {
+        assert!(s.is_finite());
+        assert!(s.abs() <= SIDETONE_SOFT_CLIP_LIMIT);
+    }
+    assert_eq!(out[0], 0.0);
+    assert_eq!(out[1], 0.0);
+    assert_eq!(out[2], 0.0);
+    // Zipper-free gain smoothing starts smoothly from 0 and approaches 0.5.
+    assert!(proc.smoothed_gain() > 0.0 && proc.smoothed_gain() <= 0.5);
+}
+
+#[test]
+fn android_set_mic_sidetone_config_clamps_gain() {
+    use crate::sidetone::{android_set_mic_sidetone_config, GLOBAL_SIDETONE_CONFIG};
+    use std::sync::atomic::Ordering;
+
+    android_set_mic_sidetone_config(true, 250, true);
+    assert!(GLOBAL_SIDETONE_CONFIG.enabled.load(Ordering::Relaxed));
+    assert!(GLOBAL_SIDETONE_CONFIG
+        .headset_connected
+        .load(Ordering::Relaxed));
+    assert_eq!(GLOBAL_SIDETONE_CONFIG.gain_pct.load(Ordering::Relaxed), 100);
+
+    // Restore safe defaults for other tests.
+    android_set_mic_sidetone_config(false, 50, false);
+    assert!(!GLOBAL_SIDETONE_CONFIG.is_active());
+}
+

@@ -309,7 +309,8 @@ internal fun HeroAudioHaloCard(
     onOpenSpatial: () -> Unit,
     onClearLocalMute: () -> Unit,
     onSwitchToUsbDirect: () -> Unit,
-    onOpenManualPin: () -> Unit
+    onOpenManualPin: () -> Unit,
+    auraRgb: Int? = null
 ) {
     val tokens = LocalStudioTokens.current
     val slice by remember(telemetryFlow) {
@@ -353,6 +354,7 @@ internal fun HeroAudioHaloCard(
         !isConnected -> tokens.textMuted
         isLocallyMuted -> tokens.warn
         slice.authRejected -> tokens.danger
+        auraRgb != null -> Color(auraRgb or (0xFF shl 24))
         else -> tokens.accent
     }
     val useSecondaryHaloColor = isConnected && !isLocallyMuted && !slice.authRejected

@@ -74,6 +74,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -262,7 +263,12 @@ internal fun WirelessMicCard(
     onSetMicMuted: (Boolean) -> Unit,
     onDjDuckStart: () -> Unit,
     onDjDuckEnd: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sidetoneEnabled: Boolean = false,
+    sidetoneGainPct: Int = 50,
+    headsetConnected: Boolean = false,
+    onSetSidetoneEnabled: (Boolean) -> Unit = {},
+    onSetSidetoneGainPct: (Int) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -538,6 +544,76 @@ internal fun WirelessMicCard(
                             color = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = tokens.borderHair)
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Mic Sidetone (<10 ms)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.textPrimary
+                        )
+                        Text(
+                            text = if (headsetConnected) {
+                                "Headset detected · feedback guard ready"
+                            } else {
+                                "Connect wired/USB/BT headset to prevent feedback"
+                            },
+                            fontSize = 10.sp,
+                            color = if (headsetConnected) tokens.textMuted else tokens.warn
+                        )
+                    }
+                    StudioToggleSwitch(
+                        checked = sidetoneEnabled && headsetConnected,
+                        enabled = sharePhoneMic && headsetConnected,
+                        onCheckedChange = onSetSidetoneEnabled,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (!headsetConnected) {
+                                "Mic sidetone disabled, headset required to prevent feedback"
+                            } else if (sidetoneEnabled) {
+                                "Disable microphone sidetone"
+                            } else {
+                                "Enable microphone sidetone"
+                            }
+                        }
+                    )
+                }
+                if (sidetoneEnabled && headsetConnected) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Level",
+                            fontSize = 10.sp,
+                            color = tokens.textSecondary
+                        )
+                        Slider(
+                            value = sidetoneGainPct.coerceIn(0, 100).toFloat(),
+                            onValueChange = { onSetSidetoneGainPct(it.roundToInt().coerceIn(0, 100)) },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${sidetoneGainPct.coerceIn(0, 100)}%",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = tokens.textPrimary
                         )
                     }
                 }

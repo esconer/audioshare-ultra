@@ -94,6 +94,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val ACTION_STOP_PHONE_MIC = "ACTION_STOP_PHONE_MIC"
         const val ACTION_TOGGLE_MIC_MUTE = "ACTION_TOGGLE_MIC_MUTE"
         const val ACTION_SET_MIC_MUTE = "ACTION_SET_MIC_MUTE"
+        const val ACTION_SET_SIDETONE_CONFIG = "ACTION_SET_SIDETONE_CONFIG"
+        const val EXTRA_SIDETONE_ENABLED = "SIDETONE_ENABLED"
+        const val EXTRA_SIDETONE_GAIN_PCT = "SIDETONE_GAIN_PCT"
         const val ACTION_APPLY_SAFEGUARDS = "ACTION_APPLY_SAFEGUARDS"
         const val ACTION_PHONE_MIC_STATE = "ACTION_PHONE_MIC_STATE"
         const val EXTRA_PHONE_MIC_ACTIVE = "PHONE_MIC_ACTIVE"
@@ -485,6 +488,44 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @JvmStatic
         external fun nativeStopPhoneMic()
+
+        @JvmStatic
+        external fun nativeSetMicSidetoneConfig(
+            enabled: Boolean,
+            gainPct: Int,
+            headsetConnected: Boolean
+        )
+
+        /**
+         * Returns true when a wired, USB, or Bluetooth headset/headphone
+         * output is connected. Sidetone is strictly locked out when false so
+         * live mic audio can never feed back through the phone loudspeaker.
+         */
+        fun hasHeadsetOutput(am: AudioManager): Boolean {
+            val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
+                .getOrNull() ?: return false
+            val apiLevel = Build.VERSION.SDK_INT
+            return devices.any { dev ->
+                when (dev.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+                    AudioDeviceInfo.TYPE_USB_HEADSET -> apiLevel >= Build.VERSION_CODES.O
+                    AudioDeviceInfo.TYPE_HEARING_AID -> apiLevel >= Build.VERSION_CODES.P
+                    AudioDeviceInfo.TYPE_BLE_HEADSET -> apiLevel >= Build.VERSION_CODES.S
+                    else -> false
+                }
+            }
+        }
+
+        fun syncSidetoneConfig(context: Context, enabled: Boolean, gainPct: Int): Boolean {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val headsetConnected = am != null && hasHeadsetOutput(am)
+            val clampedGain = gainPct.coerceIn(0, 100)
+            runCatching { nativeSetMicSidetoneConfig(enabled, clampedGain, headsetConnected) }
+            return headsetConnected
+        }
 
         @JvmStatic
         external fun nativeSetPartyCastMuted(muted: Boolean)
@@ -1078,6 +1119,27 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             return START_STICKY
         }
+        if (intent?.action == ACTION_SET_SIDETONE_CONFIG) {
+            val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            val enabled = intent.getBooleanExtra(
+                EXTRA_SIDETONE_ENABLED,
+                prefs.getBoolean("sidetone_enabled", false)
+            )
+            val gainPct = intent.getIntExtra(
+                EXTRA_SIDETONE_GAIN_PCT,
+                prefs.getInt("sidetone_gain_pct", 50)
+            ).coerceIn(0, 100)
+            prefs.edit()
+                .putBoolean("sidetone_enabled", enabled)
+                .putInt("sidetone_gain_pct", gainPct)
+                .apply()
+            syncSidetoneConfig(this, enabled, gainPct)
+            if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive && !micCaptureActive) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            return START_STICKY
+        }
         if (intent?.action == ACTION_APPLY_SAFEGUARDS) {
             if (isStreaming) {
                 val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
@@ -1215,6 +1277,12 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val started = runCatching { nativeStartPhoneMic(target, true, pin) }.getOrDefault(false)
                 if (started) {
                     runCatching { nativeSetPartyCastMuted(false) }
+                    val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                    syncSidetoneConfig(
+                        this,
+                        prefs.getBoolean("sidetone_enabled", false),
+                        prefs.getInt("sidetone_gain_pct", 50)
+                    )
                 }
                 mainHandler.post {
                     if (serviceDestroyed || gen != micGen.get()) return@post

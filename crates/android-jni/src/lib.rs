@@ -1,5 +1,6 @@
 mod discovery_bridge;
 mod party_tx;
+pub mod sidetone;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,11 @@ pub use discovery_bridge::{
 pub use party_tx::{
     parse_target_endpoints, PartyCodecProfile, PartyHostTelemetry, PartyPeerSnapshot,
     PhoneMicTransmitter,
+};
+pub use sidetone::{
+    android_set_mic_sidetone_config, sanitize_and_soft_clip, SidetoneConfig, SidetoneProcessor,
+    SidetoneRing, GLOBAL_SIDETONE_CONFIG, SIDETONE_MAX_FRAMES, SIDETONE_MAX_SAMPLES,
+    SIDETONE_SOFT_CLIP_LIMIT,
 };
 
 use party_tx::{
@@ -885,6 +891,18 @@ pub mod android_native {
         _class: JClass,
     ) {
         android_stop_phone_mic();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetMicSidetoneConfig(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: jboolean,
+        gain_pct: jint,
+        headset_connected: jboolean,
+    ) {
+        let clamped_gain = gain_pct.clamp(0, 100) as u8;
+        android_set_mic_sidetone_config(enabled != 0, clamped_gain, headset_connected != 0);
     }
 
     /// Return the kernel TIDs of the native real-time threads that are

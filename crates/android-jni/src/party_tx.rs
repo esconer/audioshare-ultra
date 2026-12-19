@@ -1581,6 +1581,8 @@ impl PhoneMicTransmitter {
                 let mut peer_dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
                 let mut fec_pair_1 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
+                let mut sidetone_proc = crate::sidetone::SidetoneProcessor::new();
+                let mut sidetone_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 let mut peers = initial_peers;
                 let mut listener_ips = unique_peer_ip_count(&peers);
                 // Per-peer authenticated feedback history lives in
@@ -1823,6 +1825,14 @@ impl PhoneMicTransmitter {
                             ring_clone.pop_exact_or_dither(frame, &mut dither_rng);
                             if muted {
                                 frame.fill(0.0);
+                            }
+                            if use_hardware_mic {
+                                sidetone_proc.process_frame(
+                                    frame,
+                                    &mut sidetone_buf,
+                                    &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
+                                    muted,
+                                );
                             }
                             let mut sf_peak = 0.0f32;
                             for &s in frame.iter() {

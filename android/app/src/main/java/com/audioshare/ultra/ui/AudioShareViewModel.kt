@@ -263,6 +263,9 @@ data class AudioShareUiState(
     val pinCode: String = "",
     val isConnected: Boolean = false,
     val sharePhoneMic: Boolean = false,
+    val sidetoneEnabled: Boolean = false,
+    val sidetoneGainPct: Int = 50,
+    val headsetConnected: Boolean = false,
     val castPhoneInternalAudio: Boolean = false,
     val sleepRemainingMins: Int = 0,
     val preampGainDb: Float = 0f,
@@ -466,6 +469,13 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             pinCode = HostPinStore.getPin(prefs, savedHost),
             isConnected = AudioEngineService.isStreaming,
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
+            sidetoneEnabled = prefs.getBoolean("sidetone_enabled", false),
+            sidetoneGainPct = prefs.getInt("sidetone_gain_pct", 50).coerceIn(0, 100),
+            headsetConnected = run {
+                val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
+                    as? android.media.AudioManager
+                am != null && AudioEngineService.hasHeadsetOutput(am)
+            },
             castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting,
             sleepRemainingMins = AudioEngineService.sleepRemainingMinutes,
             preampGainDb = prefs.getFloat("gain_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
@@ -524,6 +534,31 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun setMediaStyleNotification(enabled: Boolean) {
         prefs.edit().putBoolean("media_style_notification", enabled).apply()
         _uiState.update { it.copy(mediaStyleNotification = enabled) }
+    }
+
+    fun refreshHeadsetConnected(): Boolean {
+        val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager
+        val connected = am != null && AudioEngineService.hasHeadsetOutput(am)
+        if (_uiState.value.headsetConnected != connected) {
+            _uiState.update { it.copy(headsetConnected = connected) }
+        }
+        return connected
+    }
+
+    fun setSidetoneEnabled(enabled: Boolean) {
+        val gainPct = _uiState.value.sidetoneGainPct.coerceIn(0, 100)
+        prefs.edit().putBoolean("sidetone_enabled", enabled).apply()
+        val headset = AudioEngineService.syncSidetoneConfig(getApplication(), enabled, gainPct)
+        _uiState.update { it.copy(sidetoneEnabled = enabled, headsetConnected = headset) }
+    }
+
+    fun setSidetoneGainPct(gainPct: Int) {
+        val clamped = gainPct.coerceIn(0, 100)
+        val enabled = _uiState.value.sidetoneEnabled
+        prefs.edit().putInt("sidetone_gain_pct", clamped).apply()
+        val headset = AudioEngineService.syncSidetoneConfig(getApplication(), enabled, clamped)
+        _uiState.update { it.copy(sidetoneGainPct = clamped, headsetConnected = headset) }
     }
 
     fun setPerRouteProfilesEnabled(enabled: Boolean) {
