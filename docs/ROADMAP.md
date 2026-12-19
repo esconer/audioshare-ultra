@@ -116,18 +116,18 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Planned — Prerequisite for `v2.0`)*
+## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(In Progress on `v1.3-refactor` — Prerequisite for `v2.0`)*
 
 Focused structural cleanup and remaining `v1.2` items to keep the codebase modular before adding `crates/video-engine`:
 
-- [ ] **Monolith Decomposition:** Split remaining large files (`crates/client-engine/src/lib.rs`, remaining `crates/desktop-gui/src/main.rs` views, and `LiveStageScreen.kt`) into cohesive feature modules.
-- [ ] **Unified `RxCore` State Machine:** Share a single-source-of-truth `RxCore` across `crates/client-engine` and `crates/sim-tests` to eliminate parallel RX/jitter-buffer drift.
+- [x] **Monolith Decomposition (`cff54b6`):** Split all 6 monoliths (4 Rust crates: `client-engine`, `host-engine`, `desktop-gui`, `android-jni` + 2 Android Kotlin files: `AudioEngineService.kt`, `LiveStageScreen.kt`) into cohesive feature modules, extracted inline Rust tests to `tests.rs`, and hardened across 3 bug-hunt passes.
+- [x] **Wire Extension Negotiation (`0x80`, `7bb5e72`):** Added fixed 48 B `ASULCAP1` `CapabilityPacket` (`CAPABILITY_PROTOCOL_VERSION = 1`, `ASULHSK3-MAC` auth with non-zero `SessionHandshakeSalt`), host admitted-only/kick-cooldown negotiation with batch-level `0x80` gating (preventing mixed-fleet nonce reuse), and dual-site/keepalive-retry client negotiation with legacy `v1.1`/`v1.2` fallback.
+- [x] **Unified `RxCore` State Machine (`dd96bdd`):** Extracted shared zero-allocation `RxCore` + `RxCoreConfig` (`production` / `simulation` presets) into `crates/client-engine/src/rx_core.rs`, consumed by both `crates/client-engine/src/lib.rs` and `crates/sim-tests/src/engine_sim.rs` with 0 `ci_quality_gate` regressions.
+- [x] **`as-ultra` CLI `clap` + `--json` (`7be0d89`):** Migrated `crates/cli` to `clap` 4 derive with full flag/exit-code parity, added `discover` subcommand (`UDP 65531`), and added machine-readable `--json` output for `benchmark`, `soak`, and `discover`.
 - [ ] **`PacketTransport` & Audio/OS HAL Traits:** Extract transport and OS audio backend traits to unlock event-driven Linux (`libpulse`/`pipewire-rs` or single `pactl subscribe`) and Windows (`IAudioClient3` + `IMMNotificationClient`) backends without polling overhead.
-- [ ] **Wire Extension Negotiation (`0x80`):** Build versioned capability/extension negotiation on top of `WIRE_FLAG_CAPABILITY_EXT` (`0x80`) ahead of `v2.0` `ASULVID1` and optional SPAKE2 PAKE / Golomb-Rice LPC extensions.
 - [ ] **Deferred `v1.2` Features & Platform Polish:**
   - Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`) benchmarked on ARM64 hardware.
   - Native Linux system tray (AppIndicator / SNI-safe), Windows SMTC album-art ambient aura, 1-click Windows Defender Firewall port check, and Glance Home Widgets.
-  - `as-ultra` CLI migration to `clap` with machine-readable `--json` output for `benchmark` / `soak` / `discover`.
   - QR-to-Browser zero-install WebAudio Party listener, `<10 ms` phone-side AAudio mic sidetone, and automated `LatencySonar` chirp room calibration.
 - **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
   - **Warm-Standby USB → Wi-Fi Cord-Pull Failover *(over Active-Active Dual-Transmit)*:** Cache the host's LAN Wi-Fi IP during USB playback so a cable yank triggers an immediate handshake fallback (`~50–150 ms` recovery) without waiting for mDNS rediscovery. *Downsides to weigh:* Full `0.0 ms` active-active dual-transmit keeps the phone's Wi-Fi radio pinned in high-power low-latency mode while wired (extra battery/heat) and mixes conflicting `ASULCTR3` loss/jitter feedback between `2.5 ms` USB and `5.0 / 10.0 ms` bundled Wi-Fi; even warm-standby adds socket/state-machine complexity on top of USB-C hot-handoff.
