@@ -63,7 +63,7 @@ private val QR_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
 fun QrScannerDialog(
     onDismiss: () -> Unit,
     onScanned: (host: String, pin: String) -> Unit,
-    onEnterManually: () -> Unit = onDismiss
+    onEnterManually: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current

@@ -12,11 +12,12 @@ import android.os.Build
 import android.util.Log
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.ui.HostPinStore
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 
 internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
         broadcastPartyCastState(false)
-        if (isStreaming || isClientConnecting) return Service.START_STICKY
+        if (isStreaming || isClientConnecting || micCaptureActive) return Service.START_STICKY
         ensureForegroundBeforeStop()
         stopStreamAndService()
         return Service.START_NOT_STICKY
@@ -34,7 +35,7 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
     }
     if (resultCode != Activity.RESULT_OK || resultData == null) {
         broadcastPartyCastState(false)
-        if (isStreaming || isClientConnecting) return Service.START_STICKY
+        if (isStreaming || isClientConnecting || micCaptureActive) return Service.START_STICKY
         ensureForegroundBeforeStop()
         stopStreamAndService()
         return Service.START_NOT_STICKY
@@ -396,4 +397,5 @@ internal fun AudioEngineService.broadcastStreamState(active: Boolean, error: Str
     // The tile only refreshes while it is listening, so nudge it immediately
     // whenever the stream state changes (including the async connect result).
     QuickConnectTileService.requestTileUpdate(this, immediate = true)
+    QuickConnectWidgetProvider.requestWidgetUpdate(this)
 }

@@ -1380,9 +1380,9 @@ pub(crate) fn reconcile_peer_send_outcomes(
     bt_coex_10ms_gate: &mut BtCoex10msGate,
     probe_gate: &mut SmartAutoProbeGate,
     any_peer_has_send_errors: &mut bool,
-) {
+) -> Option<(bool, bool, bool)> {
     if outcomes.is_empty() {
-        return;
+        return None;
     }
     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
     let (evicted, any_nonzero) = apply_peer_send_outcomes(&mut map, outcomes);
@@ -1422,6 +1422,11 @@ pub(crate) fn reconcile_peer_send_outcomes(
         } else if *cached_all_usb {
             reset_probe_gate(probe_gate, "all_usb");
         }
+        let cap_exts = (
+            batch_has_capability_ext(&map, cached_targets),
+            batch_has_capability_ext(&map, cached_clean_wired_targets),
+            batch_has_capability_ext(&map, cached_adaptive_wireless_targets),
+        );
         drop(map);
         for addr in evicted {
             audioshare_protocol::diagnostics::info(
@@ -1432,7 +1437,9 @@ pub(crate) fn reconcile_peer_send_outcomes(
                 ),
             );
         }
+        return Some(cap_exts);
     }
+    None
 }
 
 /// True when `targets` is non-empty and every peer in the batch has negotiated
@@ -1676,7 +1683,7 @@ pub(crate) fn bye_packet_authorized(
         None => true,
         Some(key) => {
             if let Some(last_seq) = last_feedback_seq {
-                if ctrl_buf.len() >= 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN {
+                if ctrl_buf.len() == 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN {
                     let bye_seq = u32::from_be_bytes(ctrl_buf[8..12].try_into().unwrap());
                     let tag: [u8; audioshare_protocol::crypto::AEAD_TAG_LEN] = ctrl_buf
                         [12..12 + audioshare_protocol::crypto::AEAD_TAG_LEN]

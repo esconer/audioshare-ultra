@@ -159,8 +159,10 @@ impl LinuxPactlSubscribeMonitor {
                     }
                 };
 
-                let backoff = Duration::from_millis(500);
+                let initial_backoff = Duration::from_millis(500);
+                let max_backoff = Duration::from_millis(5000);
                 let poll_fallback = Duration::from_millis(2000);
+                let mut current_backoff = initial_backoff;
 
                 while keep_going() {
                     let spawn_res = crate::discovery_and_os::pactl_command()
@@ -184,6 +186,7 @@ impl LinuxPactlSubscribeMonitor {
                                 }
                                 *guard = Some(child);
                             }
+                            let mut received_any_line = false;
                             if let Some(pipe) = stdout {
                                 let mut reader = BufReader::new(pipe);
                                 let mut line = String::new();
@@ -192,6 +195,7 @@ impl LinuxPactlSubscribeMonitor {
                                     match reader.read_line(&mut line) {
                                         Ok(0) | Err(_) => break,
                                         Ok(_) => {
+                                            received_any_line = true;
                                             if !keep_going() {
                                                 break;
                                             }
@@ -211,7 +215,12 @@ impl LinuxPactlSubscribeMonitor {
                             if !keep_going() {
                                 break;
                             }
-                            sleep_interruptible(backoff);
+                            if received_any_line {
+                                current_backoff = initial_backoff;
+                            }
+                            sleep_interruptible(current_backoff);
+                            current_backoff =
+                                current_backoff.saturating_mul(2).min(max_backoff);
                             if keep_going() {
                                 refresh(&mut last, &mut query_fn);
                             }

@@ -1269,6 +1269,7 @@ impl OpusStreamDecoder {
             .unwrap_or(false);
         if ok {
             Self::sanitize_decoded_samples(&mut out_f32[..samples]);
+            self.record_tail(&out_f32[..samples]);
         }
         ok
     }

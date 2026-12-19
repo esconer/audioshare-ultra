@@ -70,6 +70,7 @@ pub(crate) struct TraySnapshot {
     pub(crate) host_running: bool,
     pub(crate) muted: bool,
     pub(crate) virtual_speaker_active: bool,
+    pub(crate) virtual_speaker_paused: bool,
     pub(crate) active_preset: StreamPreset,
     pub(crate) connected_peers: usize,
 }
@@ -80,6 +81,7 @@ impl Default for TraySnapshot {
             host_running: false,
             muted: false,
             virtual_speaker_active: false,
+            virtual_speaker_paused: false,
             active_preset: StreamPreset::Balanced,
             connected_peers: 0,
         }
@@ -132,11 +134,18 @@ impl TraySnapshot {
 
     /// Dynamic label for the Virtual Speaker toggle menu item.
     pub(crate) fn virtual_speaker_menu_label(&self) -> &'static str {
-        if self.virtual_speaker_active {
+        if self.virtual_speaker_active && self.virtual_speaker_paused {
+            "Virtual Speaker: PAUSED"
+        } else if self.virtual_speaker_active {
             "Virtual Speaker: ON (Mute PC)"
         } else {
             "Virtual Speaker: OFF"
         }
+    }
+
+    /// Checked state for the Virtual Speaker toggle menu item (unchecked while paused).
+    pub(crate) fn virtual_speaker_checked(&self) -> bool {
+        self.virtual_speaker_active && !self.virtual_speaker_paused
     }
 
     /// Formatted label for a stream preset menu item.
@@ -264,7 +273,7 @@ impl NativeTrayHandle {
             MENU_ID_TOGGLE_VIRTUAL_SPEAKER,
             initial.virtual_speaker_menu_label(),
             true,
-            initial.virtual_speaker_active,
+            initial.virtual_speaker_checked(),
             None,
         );
         let preset_balanced_item = CheckMenuItem::with_id(
@@ -372,7 +381,7 @@ impl NativeTrayHandle {
         self.virtual_speaker_item
             .set_text(snapshot.virtual_speaker_menu_label());
         self.virtual_speaker_item
-            .set_checked(snapshot.virtual_speaker_active);
+            .set_checked(snapshot.virtual_speaker_checked());
 
         self.preset_balanced_item
             .set_text(TraySnapshot::preset_menu_label(
@@ -570,6 +579,7 @@ mod tests {
             host_running: true,
             muted: true,
             virtual_speaker_active: true,
+            virtual_speaker_paused: false,
             active_preset: StreamPreset::Gaming,
             connected_peers: 1,
         };
@@ -578,6 +588,17 @@ mod tests {
         assert_eq!(
             live_one.virtual_speaker_menu_label(),
             "Virtual Speaker: ON (Mute PC)"
+        );
+        assert!(live_one.virtual_speaker_checked());
+
+        let paused = TraySnapshot {
+            virtual_speaker_paused: true,
+            ..live_one
+        };
+        assert_eq!(paused.virtual_speaker_menu_label(), "Virtual Speaker: PAUSED");
+        assert!(
+            !paused.virtual_speaker_checked(),
+            "paused virtual speaker must not appear checked in native tray menu"
         );
         assert_eq!(
             live_one.tooltip(),

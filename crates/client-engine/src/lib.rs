@@ -702,6 +702,7 @@ impl ClientEngine {
             .as_ref()
             .map(AdbTcpClientBridge::link_lost_handle)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let adb_bridge_stop = adb_bridge.as_ref().map(AdbTcpClientBridge::stop_handle);
 
         let rx_handle = std::thread::Builder::new()
             .name("as-ultra-client-rx".into())
@@ -740,6 +741,7 @@ impl ClientEngine {
                     pending_rebind_target_clone,
                     wifi_fallback_addr_clone,
                     usb_link_lost,
+                    adb_bridge_stop,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -1241,6 +1243,7 @@ impl ClientEngine {
         pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
         wifi_fallback_addr: Arc<Mutex<Option<SocketAddr>>>,
         usb_link_lost: Arc<AtomicBool>,
+        adb_bridge_stop: Option<adb_bridge::AdbBridgeStopHandle>,
     ) {
         let start_instant = Instant::now();
         let mut rx = RxCore::with_burst_fifo(
@@ -1551,7 +1554,7 @@ impl ClientEngine {
                     aaudio_opened_at = opened_now;
                     last_xrun_tune_poll = opened_now;
                     if let Some(guard) = aaudio_guard.as_ref() {
-                        resampler.set_output_sample_rate(guard.sample_rate());
+                        rx.resampler.set_output_sample_rate(guard.sample_rate());
                     }
                     finish_output_reopen!();
                     // The previous route's measurement is no longer valid.
@@ -1630,9 +1633,17 @@ impl ClientEngine {
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
             let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
             let retry_handoff_due = is_staged_handoff_retry_due(staged_handoff_retry, pass_now);
-            let adb_link_lost_now = usb_link_lost.swap(false, Ordering::AcqRel);
+            let has_wifi_fallback = wifi_fallback_addr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            let adb_link_lost_now = if has_wifi_fallback {
+                usb_link_lost.swap(false, Ordering::AcqRel)
+            } else {
+                false
+            };
             let usb_route_error_failover =
-                rx.usb_link && consecutive_send_route_errors >= 1;
+                has_wifi_fallback && rx.usb_link && consecutive_send_route_errors >= 1;
             let usb_failover_triggered = (adb_link_lost_now || usb_route_error_failover)
                 && (rx.usb_link || effective_server_addr.ip().is_loopback());
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
@@ -1786,11 +1797,16 @@ impl ClientEngine {
                                     .is_some()
                             }
                         })
-                } else if usb_failover_triggered {
-                    cached_wifi_fallback.and_then(plan_usb_to_wifi_failover_target)
                 } else {
                     None
-                };
+                }
+                .or_else(|| {
+                    if usb_failover_triggered {
+                        cached_wifi_fallback.and_then(plan_usb_to_wifi_failover_target)
+                    } else {
+                        None
+                    }
+                });
                 if retry_handoff_due && staged_handoff_target.is_none() {
                     staged_handoff_retry = None;
                 }
@@ -1841,6 +1857,25 @@ impl ClientEngine {
                     ) {
                         Ok(new_socket) => {
                             on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
+                            if staged_handoff_target.is_some() && !rx.usb_link {
+                                if let Some(ref stop) = adb_bridge_stop {
+                                    stop.stop();
+                                }
+                                let bt_active_now = telemetry
+                                    .downstream_bt_delay_ms
+                                    .load(Ordering::Relaxed)
+                                    > 0;
+                                if bt_active_now {
+                                    let bt_floor = bt_coex_floor_for_link(rx.configured_floor, true);
+                                    let wifi_floor = wifi_floor_for_packet(
+                                        bt_floor,
+                                        rx.last_pkt_subframe_count,
+                                    );
+                                    rx.initial_wifi_floor = wifi_floor;
+                                    rx.adaptive_wifi_subframes =
+                                        rx.adaptive_wifi_subframes.max(wifi_floor);
+                                }
+                            }
                             socket = new_socket;
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
@@ -1871,6 +1906,8 @@ impl ClientEngine {
                                         "forced network-change rebind"
                                     } else if retry_handoff_due {
                                         "staged handoff retry"
+                                    } else if usb_failover_triggered {
+                                        "USB cord-pull failover"
                                     } else if route_error_triggered {
                                         "route error"
                                     } else {

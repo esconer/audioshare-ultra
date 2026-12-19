@@ -253,15 +253,56 @@ pub fn read_linux_mpris_metadata(timeout: Duration) -> Option<NowPlayingMetadata
         .spawn()
         .ok()?;
 
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    const MAX_MPRIS_STDOUT_BYTES: usize = 16 * 1024;
+    let mut stdout = child.stdout.take()?;
+    unsafe {
+        let fd = stdout.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
     let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let mut drain = |stdout: &mut std::process::ChildStdout, buf: &mut Vec<u8>| {
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_MPRIS_STDOUT_BYTES {
+                        let keep = n.min(MAX_MPRIS_STDOUT_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    };
     loop {
+        drain(&mut stdout, &mut buf);
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child.wait_with_output().ok()?;
+                drain(&mut stdout, &mut buf);
                 if !status.success() {
                     return None;
                 }
-                let text = String::from_utf8_lossy(&output.stdout);
+                let text = String::from_utf8_lossy(&buf);
                 return text.lines().find_map(parse_mpris_tab_line);
             }
             Ok(None) => {

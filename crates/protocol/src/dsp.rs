@@ -1691,14 +1691,14 @@ impl ClockDriftResampler {
     #[inline]
     pub fn needed_input_frames(&self, out_frames: usize) -> usize {
         let ratio = if self.ratio.is_finite() && self.ratio > 1e-9 {
-            self.ratio
+            self.ratio.min(64.0)
         } else if self.base_ratio.is_finite() && self.base_ratio > 1e-9 {
-            self.base_ratio
+            self.base_ratio.min(64.0)
         } else {
             1.0
         };
         let mut p = if self.phase.is_finite() && self.phase >= 0.0 {
-            self.phase
+            self.phase.min(64.0)
         } else {
             0.0
         };
@@ -1727,9 +1727,9 @@ impl ClockDriftResampler {
             return 0;
         }
         let ratio = if self.ratio.is_finite() && self.ratio > 1e-9 {
-            self.ratio
+            self.ratio.min(64.0)
         } else if self.base_ratio.is_finite() && self.base_ratio > 1e-9 {
-            self.base_ratio
+            self.base_ratio.min(64.0)
         } else {
             1.0
         };
@@ -1737,7 +1737,7 @@ impl ClockDriftResampler {
             return limit;
         }
         let mut p = if self.phase.is_finite() && self.phase >= 0.0 {
-            self.phase
+            self.phase.min(64.0)
         } else {
             0.0
         };
@@ -8308,5 +8308,20 @@ mod tests {
             );
         }
         assert_eq!(r_simd.needed_input_frames_capped(120, usize::MAX), r_simd.needed_input_frames(120));
+    }
+
+    #[test]
+    fn needed_input_frames_terminates_for_extreme_mutated_ratio_or_phase() {
+        let mut r = ClockDriftResampler::new();
+        r.ratio = 1e18;
+        r.phase = 1e18;
+        let n = r.needed_input_frames(120);
+        assert!(n > 0 && n <= 64 * 121 + 64);
+        let c = r.needed_input_frames_capped(120, 500);
+        assert_eq!(c, 500);
+        r.ratio = 1.0;
+        r.phase = 1e18;
+        let c2 = r.needed_input_frames_capped(120, usize::MAX);
+        assert_eq!(c2, r.needed_input_frames(120));
     }
 }

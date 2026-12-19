@@ -881,8 +881,8 @@ impl Drop for HostCaptureStream {
             handle,
         } = self
         {
-            stream_active.store(false, Ordering::Release);
-            if uses_nonblocking_poll.load(Ordering::Acquire) {
+            stream_active.store(false, Ordering::SeqCst);
+            if uses_nonblocking_poll.load(Ordering::SeqCst) {
                 // The capture loop rechecks the stop flag every 50 ms poll
                 // timeout, so this join is bounded. The loop kills/waits its
                 // own child before returning.
@@ -972,7 +972,8 @@ impl HostEngine {
                 let latest_monitor = _sink_monitor.endpoint_name_handle();
                 let sink_generation = _sink_monitor.generation_handle();
 
-                while capture_active.load(Ordering::Relaxed)
+                let mut consecutive_empty_exits: u32 = 0;
+                while capture_active.load(Ordering::SeqCst)
                     && capture_running.load(Ordering::Relaxed)
                 {
                     let generation = sink_generation.load(Ordering::Acquire);
@@ -1003,7 +1004,7 @@ impl HostEngine {
 
                     match child {
                         Ok(mut child) => {
-                            capture_nonblocking.store(true, Ordering::Release);
+                            capture_nonblocking.store(true, Ordering::SeqCst);
                             capture_pid.store(child.id(), Ordering::Relaxed);
                             let spawned_at = Instant::now();
                             let hb_before = capture_heartbeat.load(Ordering::Relaxed);
@@ -1031,24 +1032,34 @@ impl HostEngine {
                             // samples (e.g. broken pipewire-pulse shim), try
                             // the in-process libpulse-simple fallback instead
                             // of tight-loop respawning `parec` 20x/sec.
+                            if capture_heartbeat.load(Ordering::Relaxed) != hb_before
+                                || sink_generation.load(Ordering::Acquire) != generation
+                            {
+                                consecutive_empty_exits = 0;
+                            }
                             if spawned_at.elapsed() < Duration::from_millis(200)
                                 && capture_heartbeat.load(Ordering::Relaxed) == hb_before
-                                && capture_active.load(Ordering::Relaxed)
+                                && capture_active.load(Ordering::SeqCst)
                                 && capture_running.load(Ordering::Relaxed)
                                 && sink_generation.load(Ordering::Acquire) == generation
                             {
-                                capture_nonblocking.store(false, Ordering::Release);
-                                let _ = Self::try_inprocess_pulse_simple_capture(
-                                    &current_monitor,
-                                    &capture_ring,
-                                    &capture_wakeup,
-                                    &capture_heartbeat,
-                                    &capture_running,
-                                    &capture_active,
-                                    start_epoch,
-                                    &sink_generation,
-                                    generation,
-                                );
+                                consecutive_empty_exits = consecutive_empty_exits.saturating_add(1);
+                                capture_nonblocking.store(false, Ordering::SeqCst);
+                                if capture_active.load(Ordering::SeqCst)
+                                    && capture_running.load(Ordering::Relaxed)
+                                {
+                                    let _ = Self::try_inprocess_pulse_simple_capture(
+                                        &current_monitor,
+                                        &capture_ring,
+                                        &capture_wakeup,
+                                        &capture_heartbeat,
+                                        &capture_running,
+                                        &capture_active,
+                                        start_epoch,
+                                        &sink_generation,
+                                        generation,
+                                    );
+                                }
                             }
                         }
                         Err(_) => {
@@ -1057,8 +1068,10 @@ impl HostEngine {
                             //    not be spawned at all. `pa_simple_read` is
                             //    blocking on a silent sink, so mark the thread
                             //    non-joinable on Drop to prevent stop() deadlock.
-                            capture_nonblocking.store(false, Ordering::Release);
-                            if Self::try_inprocess_pulse_simple_capture(
+                            capture_nonblocking.store(false, Ordering::SeqCst);
+                            if capture_active.load(Ordering::SeqCst)
+                                && capture_running.load(Ordering::Relaxed)
+                                && Self::try_inprocess_pulse_simple_capture(
                                 &current_monitor,
                                 &capture_ring,
                                 &capture_wakeup,
@@ -1076,11 +1089,13 @@ impl HostEngine {
                         }
                     }
 
-                    if capture_active.load(Ordering::Relaxed)
+                    if capture_active.load(Ordering::SeqCst)
                         && capture_running.load(Ordering::Relaxed)
                         && sink_generation.load(Ordering::Acquire) == generation
                     {
-                        std::thread::sleep(Duration::from_millis(50));
+                        let backoff_ms =
+                            (50u64 << consecutive_empty_exits.saturating_sub(1).min(6)).min(2_000);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
                     }
                 }
 
@@ -1200,7 +1215,7 @@ impl HostEngine {
             }
 
             let mut f32_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-            while stream_active.load(Ordering::Relaxed) && running.load(Ordering::Relaxed) {
+            while stream_active.load(Ordering::SeqCst) && running.load(Ordering::Relaxed) {
                 if pa_read(
                     handle,
                     f32_buf.as_mut_ptr() as *mut u8,

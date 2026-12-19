@@ -26,6 +26,7 @@ import androidx.annotation.RequiresApi
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.ui.AudioOutputRoute
 import com.audioshare.ultra.ui.HostPinStore
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1246,6 +1247,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 micIsUsb = false
                 val errMsg = "Unable to start microphone foreground service (Android background or permission restriction)"
                 if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
+                    if (previousCaster != null) {
+                        runOnEngine { previousCaster.stopCasting() }
+                    }
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     broadcastPhoneMicState(false, errMsg)
@@ -1494,6 +1498,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         focusAttenuated = false
         resetProtocolMismatchState()
         isClientConnecting = true
+        QuickConnectWidgetProvider.requestWidgetUpdate(this)
         QuickConnectTileService.requestTileUpdate(this, immediate = true)
 
         setupHardwareBluetoothMediaSession()

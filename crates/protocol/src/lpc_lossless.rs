@@ -4822,9 +4822,9 @@ fn decode_lossless_adaptive_scalar(
     for i in 0..SUBFRAME_FRAMES {
         let mid = mid_buf[i];
         let side = side_buf[i];
-        let r = mid - (side >> 1);
-        let l = r + side;
-        range_or |= ((l + 32_768) | (r + 32_768)) as u32;
+        let r = mid.wrapping_sub(side >> 1);
+        let l = r.wrapping_add(side);
+        range_or |= (l.wrapping_add(32_768) | r.wrapping_add(32_768)) as u32;
         out_pcm[i * 2] = l as i16;
         out_pcm[i * 2 + 1] = r as i16;
     }
@@ -4934,10 +4934,10 @@ pub fn decode_lossless_subframe(
     for i in 0..SUBFRAME_FRAMES {
         let mid = mid_buf[i];
         let side = side_buf[i];
-        let r = mid - (side >> 1);
-        let l = r + side;
+        let r = mid.wrapping_sub(side >> 1);
+        let l = r.wrapping_add(side);
 
-        range_or |= ((l + 32_768) | (r + 32_768)) as u32;
+        range_or |= (l.wrapping_add(32_768) | r.wrapping_add(32_768)) as u32;
         out_pcm[i * 2] = l as i16;
         out_pcm[i * 2 + 1] = r as i16;
     }
@@ -8185,4 +8185,25 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn decode_lossless_adaptive_scalar_extreme_residuals_return_err_without_overflow() {
+        // Order-2 mid & side with bit_width=16 blocks of 0xFF (max magnitude residuals)
+        // previously overflowed non-wrapping `mid - (side >> 1)` / `r + side` in debug builds.
+        let mut encoded = Vec::with_capacity(17 + 30 * 17);
+        encoded.push(TAG_LPC_ADAPTIVE);
+        encoded.push(0b0000_1010); // m_ord = 2, s_ord = 2
+        // 15 bytes of block headers? Wait: adaptive header is 2 bytes + 15-byte mid/side bitwidths?
+        // Let's build a valid TAG_LPC_PACKED frame (order 2) with 16-bit max-magnitude blocks
+        // to exercise decode_lossless_subframe's scalar mid/side path directly.
+        encoded.clear();
+        encoded.push(TAG_LPC_PACKED);
+        for _ in 0..30 {
+            encoded.push(16u8);
+            encoded.extend_from_slice(&[0xFFu8; 16]);
+        }
+        let mut out = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let res = decode_lossless_subframe(&encoded, &mut out);
+        assert_eq!(res, Err("Corrupt LPC residual out of i16 range"));
+    }
 }

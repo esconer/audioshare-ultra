@@ -1488,9 +1488,17 @@ fn read_exact_interruptible<T: Read>(
     reader: &mut T,
     buf: &mut [u8],
     deadline: Instant,
+    alive: &AtomicBool,
+    running: &AtomicBool,
 ) -> std::io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "ADB TCP bridge stopped",
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1926,6 +1934,8 @@ fn spawn_host_adb_tcp_session(
                     &mut tcp_reader,
                     &mut pkt[..len],
                     Instant::now() + ADB_TCP_READ_DEADLINE,
+                    &alive_in,
+                    &run_in,
                 )
                 .is_err()
                 {
@@ -2645,6 +2655,12 @@ pub(crate) fn apply_windows_volume_mirror_step<F>(
         return;
     }
 
+    if telemetry
+        .volume_mirror_resync_needed
+        .swap(false, Ordering::AcqRel)
+    {
+        *last_os_volume = None;
+    }
     *was_mirroring = true;
     let polled = read_os_volume();
     // Re-check immediately before storing: if mirroring or Virtual Speaker was
@@ -2834,9 +2850,7 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
                                 if !running.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if line.contains("Event 'change' on sink")
-                                    || line.contains("server")
-                                {
+                                if crate::hal::classify_pactl_subscribe_event(&line) {
                                     sync_volume();
                                 }
                             }
@@ -3085,7 +3099,7 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                     ((*(*ep_vol).lp_vtbl).release)(ep_vol);
                     if ok_mute && muted != 0 {
                         Some(0u8)
-                    } else if ok_vol {
+                    } else if ok_vol && scalar.is_finite() {
                         Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
                     } else {
                         None
@@ -5089,5 +5103,33 @@ mod tests {
                 .collect();
             assert_eq!(xdg_two_pass_unescape_quoted_arg(&escaped), expected);
         }
+    }
+
+    #[test]
+    fn test_windows_volume_mirror_rapid_toggle_resyncs_os_volume() {
+        let telemetry = HostTelemetry::new();
+        telemetry.set_volume_mirror_enabled(true);
+        telemetry.set_virtual_speaker_active(true);
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(35)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+
+        // Rapid disable + re-enable within the 500 ms sleep resets host_volume to unity.
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME
+        );
+        telemetry.set_volume_mirror_enabled(true);
+
+        // Next poll sees the same OS volume (35) and must re-apply it instead of staying stuck at 100.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(35)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
     }
 }

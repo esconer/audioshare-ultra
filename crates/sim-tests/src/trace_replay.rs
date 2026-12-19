@@ -639,7 +639,7 @@ pub fn replay_trace(records: &[TracePacketRecord], config: &ReplayConfig) -> Rep
 
         if (t_ms - next_clock_sample_ms).abs() < 1e-9 {
             next_clock_sample_ms += 2.5;
-            step_rx_clock_sample(&mut rx, hal_burst_sf_fixed, hal_margin_sf_fixed);
+            step_rx_clock_sample(&mut rx, now, hal_burst_sf_fixed, hal_margin_sf_fixed);
         }
 
         if (t_ms - next_feedback_ms).abs() < 1e-9 {

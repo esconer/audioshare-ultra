@@ -1693,7 +1693,8 @@ impl LatencySonar {
     pub fn detect_chirp_return(stereo_subframe: &[f32; 240]) -> bool {
         let mut mono = [0.0f32; 120];
         for (i, slot) in mono.iter_mut().enumerate() {
-            *slot = (stereo_subframe[i * 2] + stereo_subframe[i * 2 + 1]) * 0.5;
+            let s = (stereo_subframe[i * 2] + stereo_subframe[i * 2 + 1]) * 0.5;
+            *slot = if s.is_finite() { s } else { 0.0 };
         }
         let mut zero_crossings = 0u32;
         let mut prev = mono[0];
@@ -1709,7 +1710,11 @@ impl LatencySonar {
             }
             prev = cur;
         }
-        if max_peak <= 0.12 || !(12..=48).contains(&zero_crossings) || sig_energy <= 1e-6 {
+        if max_peak <= 0.12
+            || !(12..=48).contains(&zero_crossings)
+            || sig_energy <= 1e-6
+            || !sig_energy.is_finite()
+        {
             return false;
         }
 
@@ -1748,13 +1753,14 @@ impl LatencySonar {
         tmpl_energy: f32,
         use_avx2_fma: bool,
     ) -> f32 {
-        let mut sum = 0.0f32;
-        let mut energy = 0.0f32;
+        let mut sum = 0.0f64;
+        let mut energy = 0.0f64;
         for &s in window {
-            sum += s;
-            energy += s * s;
+            let x = s as f64;
+            sum += x;
+            energy += x * x;
         }
-        let variance = energy - (sum * sum) * (1.0 / 120.0);
+        let variance = (energy - (sum * sum) * (1.0 / 120.0)) as f32;
         // Reject silence / pure DC (handles attenuated 0.05x room returns cleanly).
         if variance <= 1e-7 || !variance.is_finite() {
             return 0.0;
@@ -1836,21 +1842,36 @@ impl LatencySonar {
         let use_avx2_fma = Self::has_avx2_fma();
         let max_lag = mono.len() - WIN;
 
-        let mut win_sum = 0.0f32;
-        let mut win_e = 0.0f32;
-        for &s in &mono[..WIN] {
+        let mut win_sum = 0.0f64;
+        let clean = |x: f32| {
+            if x.is_finite() {
+                x.clamp(-1.0e6, 1.0e6)
+            } else {
+                0.0
+            }
+        };
+        let dot_sanitized = |slice: &[f32]| -> f32 {
+            let mut buf = [0.0f32; WIN];
+            for (dst, &raw) in buf.iter_mut().zip(slice.iter()) {
+                *dst = clean(raw);
+            }
+            Self::dot_product_f32_with_flag(&buf, tmpl, use_avx2_fma)
+        };
+        let mut win_e = 0.0f64;
+        for &raw in &mono[..WIN] {
+            let s = clean(raw) as f64;
             win_sum += s;
             win_e += s * s;
         }
 
         let mut best_lag = 0usize;
         let mut best_corr = 0.0f32;
-        let corr_at = |lag: usize, sum: f32, energy: f32| -> f32 {
-            let variance = energy - (sum * sum) * (1.0 / WIN as f32);
+        let corr_at = |lag: usize, sum: f64, energy: f64| -> f32 {
+            let variance = (energy - (sum * sum) * (1.0 / WIN as f64)) as f32;
             if variance <= 1e-7 || !variance.is_finite() {
                 return 0.0;
             }
-            let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+            let dot = dot_sanitized(&mono[lag..lag + WIN]);
             let denom = (variance * tmpl_energy).sqrt();
             if denom <= 1e-9 || !denom.is_finite() {
                 return 0.0;
@@ -1860,12 +1881,17 @@ impl LatencySonar {
 
         for lag in 0..=max_lag {
             if lag > 0 {
-                let leaving = mono[lag - 1];
-                let entering = mono[lag + WIN - 1];
-                if lag & 255 == 0 {
+                let leaving = clean(mono[lag - 1]) as f64;
+                let entering = clean(mono[lag + WIN - 1]) as f64;
+                if lag & 255 == 0
+                    || leaving.abs() > 16.0
+                    || !win_e.is_finite()
+                    || !win_sum.is_finite()
+                {
                     win_sum = 0.0;
                     win_e = 0.0;
-                    for &s in &mono[lag..lag + WIN] {
+                    for &raw in &mono[lag..lag + WIN] {
+                        let s = clean(raw) as f64;
                         win_sum += s;
                         win_e += s * s;
                     }
@@ -1888,17 +1914,18 @@ impl LatencySonar {
 
         // Compute neighbor correlations for parabolic sub-sample refinement.
         let neighbor_corr = |lag: usize| -> f32 {
-            let mut s = 0.0f32;
-            let mut e = 0.0f32;
-            for &x in &mono[lag..lag + WIN] {
+            let mut s = 0.0f64;
+            let mut e = 0.0f64;
+            for &raw in &mono[lag..lag + WIN] {
+                let x = clean(raw) as f64;
                 s += x;
                 e += x * x;
             }
-            let variance = e - (s * s) * (1.0 / WIN as f32);
+            let variance = (e - (s * s) * (1.0 / WIN as f64)) as f32;
             if variance <= 1e-7 || !variance.is_finite() {
                 return 0.0;
             }
-            let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+            let dot = dot_sanitized(&mono[lag..lag + WIN]);
             let denom = (variance * tmpl_energy).sqrt();
             if denom <= 1e-9 || !denom.is_finite() {
                 0.0
@@ -1922,18 +1949,24 @@ impl LatencySonar {
         let mut noise_count = 0usize;
         win_sum = 0.0;
         win_e = 0.0;
-        for &s in &mono[..WIN] {
+        for &raw in &mono[..WIN] {
+            let s = clean(raw) as f64;
             win_sum += s;
             win_e += s * s;
         }
         for lag in 0..=max_lag {
             if lag > 0 {
-                let leaving = mono[lag - 1];
-                let entering = mono[lag + WIN - 1];
-                if lag & 255 == 0 {
+                let leaving = clean(mono[lag - 1]) as f64;
+                let entering = clean(mono[lag + WIN - 1]) as f64;
+                if lag & 255 == 0
+                    || leaving.abs() > 16.0
+                    || !win_e.is_finite()
+                    || !win_sum.is_finite()
+                {
                     win_sum = 0.0;
                     win_e = 0.0;
-                    for &s in &mono[lag..lag + WIN] {
+                    for &raw in &mono[lag..lag + WIN] {
+                        let s = clean(raw) as f64;
                         win_sum += s;
                         win_e += s * s;
                     }
@@ -1945,11 +1978,11 @@ impl LatencySonar {
             if lag.abs_diff(best_lag) <= WIN {
                 continue;
             }
-            let variance = win_e - (win_sum * win_sum) * (1.0 / WIN as f32);
+            let variance = (win_e - (win_sum * win_sum) * (1.0 / WIN as f64)) as f32;
             let c = if variance <= 1e-7 || !variance.is_finite() {
                 0.0
             } else {
-                let dot = Self::dot_product_f32_with_flag(&mono[lag..lag + WIN], tmpl, use_avx2_fma);
+                let dot = dot_sanitized(&mono[lag..lag + WIN]);
                 let denom = (variance * tmpl_energy).sqrt();
                 if denom <= 1e-9 || !denom.is_finite() {
                     0.0
@@ -1992,10 +2025,17 @@ impl LatencySonar {
         let max_lag = frames - WIN;
         let mut window = [0.0f32; WIN];
 
+        let clean = |x: f32| {
+            if x.is_finite() {
+                x.clamp(-1.0e6, 1.0e6)
+            } else {
+                0.0
+            }
+        };
         let fill_window = |start_frame: usize, dst: &mut [f32; WIN]| {
             for (i, slot) in dst.iter_mut().enumerate() {
                 let base = (start_frame + i) * 2;
-                *slot = (stereo_interleaved[base] + stereo_interleaved[base + 1]) * 0.5;
+                *slot = (clean(stereo_interleaved[base]) + clean(stereo_interleaved[base + 1])) * 0.5;
             }
         };
 
@@ -5945,4 +5985,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_estimate_chirp_lag_mono_recovers_after_prior_nan() {
+        let mut mono = vec![0.0f32; 600];
+        let tmpl = LatencySonar::chirp_template();
+        let true_lag = 200usize;
+        mono[true_lag..true_lag + tmpl.len()].copy_from_slice(tmpl);
+        // Inject a single NaN well before `true_lag` (and before lag 256 resync).
+        mono[50] = f32::NAN;
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.7)
+            .expect("chirp after an earlier NaN must still be detected");
+        assert_eq!(est.lag_samples, true_lag);
+        assert!(est.confidence > 0.9, "expected high confidence, got {}", est.confidence);
+    }
+
+
+    #[test]
+    fn estimate_chirp_lag_mono_sanitizes_nan_in_noise_and_neighbor_windows() {
+        let tmpl = LatencySonar::chirp_template();
+        // Place a chirp at lag 0 plus repeating template copies in the excluded
+        // noise region so the clean noise floor has finite, substantial RMS.
+        let mut mono = vec![0.0f32; 600];
+        for i in 0..120 {
+            mono[i] = tmpl[i] * 0.5;
+        }
+        for i in 240..600 {
+            mono[i] = tmpl[(i - 240) % 120] * 0.4;
+        }
+        let clean_res = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("clean chirp should be detected");
+        // Inject a single NaN into a noise window: previously this poisoned
+        // noise_sum_sq to NaN -> noise_rms = 1e-4 -> bogus SNR ~10_000.
+        mono[300] = f32::NAN;
+        let nan_res = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("chirp with isolated NaN in noise window should still be detected cleanly");
+        assert!(
+            nan_res.snr_ratio.is_finite() && nan_res.snr_ratio < 50.0,
+            "single NaN in noise window must not collapse noise_rms to 1e-4 (got snr={})",
+            nan_res.snr_ratio
+        );
+        assert!(
+            (nan_res.snr_ratio - clean_res.snr_ratio).abs() < 2.0,
+            "isolated NaN should not drastically distort SNR (clean={}, nan={})",
+            clean_res.snr_ratio,
+            nan_res.snr_ratio
+        );
+    }
+
+    #[test]
+    fn detect_chirp_return_rejects_infinity_in_non_chirp_frame() {
+        let mut stereo = [0.0f32; 240];
+        stereo[0] = f32::INFINITY;
+        stereo[1] = f32::INFINITY;
+        // Alternating +/-0.2 produces >12 zero crossings without any chirp.
+        for i in 1..120 {
+            let v = if (i / 3) % 2 == 0 { 0.2 } else { -0.2 };
+            stereo[i * 2] = v;
+            stereo[i * 2 + 1] = v;
+        }
+        assert!(
+            !LatencySonar::detect_chirp_return(&stereo),
+            "+Inf sample must not cause false-positive chirp detection"
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_mono_survives_finite_f32_max_spike() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut mono = vec![0.0f32; 400];
+        // Finite extreme right before the chirp previously overflowed `s * s` to +Inf
+        // and poisoned the sliding energy accumulator until the next 256-sample resync.
+        mono[5] = f32::MAX;
+        let expected_lag = 140usize;
+        for i in 0..120 {
+            mono[expected_lag + i] = chirp_stereo[i * 2];
+        }
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("clean chirp after f32::MAX spike must still be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_mono_no_blind_spot_immediately_after_spike_exits_window() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut mono = vec![0.0f32; 300];
+        // Spike at index 0 exits the 120-sample window at lag == 1; chirp at lag == 2
+        // previously fell into the f32 catastrophic-cancellation blind spot until lag 256.
+        mono[0] = f32::MAX;
+        let expected_lag = 2usize;
+        for i in 0..120 {
+            mono[expected_lag + i] = chirp_stereo[i * 2];
+        }
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("chirp immediately after spike exit must be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_stereo_survives_f32_max_spike() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut stereo = vec![0.0f32; 800];
+        // Both channels at f32::MAX previously overflowed (L + R) * 0.5 to +Inf.
+        stereo[0] = f32::MAX;
+        stereo[1] = f32::MAX;
+        let expected_lag = 140usize;
+        stereo[expected_lag * 2..expected_lag * 2 + 240].copy_from_slice(&chirp_stereo);
+        let est = LatencySonar::estimate_chirp_lag_stereo(&stereo, 48_000, 0.5)
+            .expect("clean stereo chirp after f32::MAX spike must still be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
 }

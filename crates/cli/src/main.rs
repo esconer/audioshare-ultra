@@ -210,7 +210,7 @@ struct SoakArgs {
 
 #[derive(Debug, clap::Args, Clone, Copy, PartialEq, Eq)]
 struct DiscoverArgs {
-    /// Discovery scan timeout in milliseconds (>= 100, default 2000)
+    /// Discovery scan timeout in milliseconds (100..=300000, default 2000)
     #[arg(long = "timeout-ms", default_value_t = 2000, value_parser = parse_discover_timeout_ms)]
     timeout_ms: u64,
     /// Emit machine-readable JSON output on stdout
@@ -357,8 +357,11 @@ fn parse_discover_timeout_ms(raw: &str) -> Result<u64, String> {
         .trim()
         .parse::<u64>()
         .map_err(|_| format!("Invalid value for --timeout-ms: '{}'", raw))?;
-    if ms < 100 {
-        return Err(format!("--timeout-ms must be >= 100, got {}", ms));
+    if !(100..=300_000).contains(&ms) {
+        return Err(format!(
+            "--timeout-ms must be between 100 and 300000, got {}",
+            ms
+        ));
     }
     Ok(ms)
 }
@@ -412,7 +415,7 @@ fn main() {
         )
         && has_help_flag(&raw_args[2..])
     {
-        print_usage();
+        print_subcommand_usage(&raw_args[1]);
         return;
     }
     let cli = match Cli::try_parse_from(&raw_args) {
@@ -461,6 +464,17 @@ fn print_usage() {
     let mut cmd = Cli::command();
     let _ = cmd.print_help();
     println!();
+}
+
+fn print_subcommand_usage(subcmd: &str) {
+    let mut cmd = Cli::command();
+    if let Some(sub) = cmd.find_subcommand_mut(subcmd) {
+        let _ = sub.print_help();
+        println!();
+    } else {
+        let _ = cmd.print_help();
+        println!();
+    }
 }
 
 #[cfg(test)]
@@ -2721,5 +2735,21 @@ mod tests {
             "expected sonar delay recovery error < 0.5 ms, got {err_ms}"
         );
         assert_eq!(v["delay_trim_ms"], 24);
+    }
+
+    #[test]
+    fn discover_timeout_rejects_extreme_values() {
+        assert!(parse_discover_timeout_ms("100").is_ok());
+        assert!(parse_discover_timeout_ms("300000").is_ok());
+        assert!(parse_discover_timeout_ms("300001").is_err());
+        assert!(parse_discover_timeout_ms("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn subcommand_help_resolves_specific_subcommand_flags() {
+        let mut cmd = Cli::command();
+        let sub = cmd.find_subcommand_mut("host").expect("host subcommand");
+        let help = sub.render_help().to_string();
+        assert!(help.contains("--pin"), "host --help must show host-specific flags");
     }
 }

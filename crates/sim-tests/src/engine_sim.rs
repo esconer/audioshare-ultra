@@ -2165,7 +2165,9 @@ pub(crate) fn refill_rx_fifo(
             STATUS_PRIMARY_LOSSLESS | STATUS_HEALED_BY_FEC => {
                 if is_fec {
                     counters.fec_healed_frames += 1;
-                    counters.red_healed_count += 1;
+                    if status == STATUS_PRIMARY_LOSSLESS {
+                        counters.red_healed_count += 1;
+                    }
                 } else {
                     counters.primary_frames += 1;
                 }
@@ -2248,6 +2250,7 @@ pub(crate) fn refill_rx_fifo(
 
 pub(crate) fn step_rx_clock_sample(
     rx: &mut ClientRxState,
+    now: Instant,
     hal_burst_sf_fixed: f32,
     hal_margin_sf_fixed: f32,
 ) {
@@ -2261,7 +2264,6 @@ pub(crate) fn step_rx_clock_sample(
             .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
     };
     let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
-    let now = Instant::now();
     let _ = rx.core.step_clock_sample(
         gaming_lock,
         cur_target,
@@ -3155,7 +3157,7 @@ pub fn run_sim(config: &SimConfig) -> SimOutcome {
         // 4. Clock drift controller sample
         if (t_ms - next_clock_sample_ms).abs() < 1e-9 {
             next_clock_sample_ms += 2.5;
-            step_rx_clock_sample(&mut rx, hal_burst_sf_fixed, hal_margin_sf_fixed);
+            step_rx_clock_sample(&mut rx, now, hal_burst_sf_fixed, hal_margin_sf_fixed);
         }
 
         // 5. Periodic 500 ms loss window & cushion decay (enqueued onto delayed uplink)

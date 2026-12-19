@@ -150,6 +150,40 @@ pub(crate) fn write_adb_feedback_frame<W: Write>(
 /// UDP (no ADB tunnel) falls through immediately. From then on a supervisor
 /// thread owns the TCP stream and reconnects every 400 ms on EOF/error until
 /// the bridge is dropped.
+/// Cloneable handle that stops an active [`AdbTcpClientBridge`] supervisor
+/// (e.g. after USB -> Wi-Fi cord-pull failover so the bridge stops polling
+/// loopback and cannot reconnect to a stale UDP port on USB replug).
+#[derive(Clone)]
+pub(crate) struct AdbBridgeStopHandle {
+    running: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
+    active_tcp: Arc<Mutex<Option<TcpStream>>>,
+}
+
+impl AdbBridgeStopHandle {
+    pub(crate) fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
+        }
+        if let Some(stream) = self
+            .active_tcp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+}
+
 pub(crate) struct AdbTcpClientBridge {
     running: Arc<AtomicBool>,
     link_lost: Arc<AtomicBool>,
@@ -165,6 +199,15 @@ impl AdbTcpClientBridge {
     /// tunnel drops with EOF/error (before the 400 ms reconnect sleep).
     pub(crate) fn link_lost_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.link_lost)
+    }
+
+    /// Returns a handle that stops the bridge supervisor immediately.
+    pub(crate) fn stop_handle(&self) -> AdbBridgeStopHandle {
+        AdbBridgeStopHandle {
+            running: Arc::clone(&self.running),
+            wake: Arc::clone(&self.wake),
+            active_tcp: Arc::clone(&self.active_tcp),
+        }
     }
 
     /// Returns whether the supervisor has observed a link loss since the last
@@ -436,5 +479,36 @@ impl Drop for AdbTcpClientBridge {
         if let Some(h) = self.supervisor_handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn test_adb_bridge_stop_handle_halts_supervisor() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+        let port = listener.local_addr().unwrap().port();
+        let accept_thread = std::thread::spawn(move || listener.accept().ok());
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        let client_port = client_udp.local_addr().unwrap().port();
+        let bridge = AdbTcpClientBridge::try_connect(
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            client_port,
+        )
+        .expect("bridge should connect to loopback listener");
+        let _server_conn = accept_thread.join().unwrap();
+
+        let stop = bridge.stop_handle();
+        assert!(stop.is_running(), "bridge should be running initially");
+        stop.stop();
+        assert!(
+            !stop.is_running(),
+            "stop_handle().stop() must clear running flag for failover cleanup"
+        );
+        drop(bridge);
     }
 }

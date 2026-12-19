@@ -127,7 +127,7 @@ impl AudioShareApp {
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -135,14 +135,18 @@ impl AudioShareApp {
                 .mode(0o600)
                 .open(&tmp)
             {
-                if f.write_all(content.as_bytes()).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
+                if f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .is_err()
+                    || f.write_all(content.as_bytes()).is_err()
+                    || std::fs::rename(&tmp, &path).is_err()
+                {
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
         }
         #[cfg(not(unix))]
-        if std::fs::write(&tmp, content).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if std::fs::write(&tmp, content).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 

@@ -338,6 +338,7 @@ impl HostEngine {
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),
             volume_mirror_enabled: AtomicBool::new(false),
+            volume_mirror_resync_needed: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
             now_playing: Mutex::new(None),
@@ -1301,10 +1302,16 @@ impl HostEngine {
                     active_key_cache = Some(key.clone());
                 }
                 drop(guard);
-                // Leave `key_version_seen` at the pre-bump value so the next
-                // tick re-reads the mutex (a concurrent UI key swap wins). The
-                // redundant reload is harmless and keeps the cache coherent.
-                key_version_seen = key_version.fetch_add(1, Ordering::AcqRel);
+                // Advance `key_version_seen` past our own salt-rotation bump
+                // when no concurrent UI key swap intervened, so the next tick
+                // does not needlessly clear `client_last_feedback_seq` and
+                // reopen `ASULBYE1` replay. If a concurrent UI key swap bumped
+                // `key_version` first, `prev != key_version_seen` so the next
+                // tick still reloads the new key material and resets seqs.
+                let prev_version = key_version.fetch_add(1, Ordering::AcqRel);
+                if prev_version == key_version_seen {
+                    key_version_seen = prev_version.wrapping_add(1);
+                }
             }
 
             #[cfg(not(any(target_os = "android", target_os = "windows")))]
@@ -1455,8 +1462,11 @@ impl HostEngine {
                         );
                         continue;
                     }
-                    // Reject recently kicked IPs during their cooldown window
-                    // so clicking Kick doesn't immediately re-admit the peer.
+                    // Acquire `clients` BEFORE `kicked_clients` (matching
+                    // `kick_client` lock order) so an unencrypted HELLO cannot
+                    // slip in between `kick_client` removing the peer and
+                    // inserting its cooldown entry.
+                    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                     {
                         let kicked = kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
                         if kicked
@@ -1467,7 +1477,6 @@ impl HostEngine {
                             continue;
                         }
                     }
-                    let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
                     Self::evict_same_ip_stale_ports(&mut map, src_addr);
                     if !Self::can_admit_client(&map, src_addr) {
                         // At capacity: drop the new join rather than evicting
@@ -1630,22 +1639,10 @@ impl HostEngine {
                             // every 150 ms); accepting `seq <= 8` prevents one
                             // lost UDP handshake packet on Wi-Fi from locking out
                             // a valid reconnect behind the 15 s kick cooldown.
-                            {
-                                let mut kicked =
-                                    kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
-                                if fb.feedback_seq <= 8 {
-                                    kicked.remove(&src_addr.ip());
-                                } else if kicked
-                                    .get(&src_addr.ip())
-                                    .map(|until| *until > Instant::now())
-                                    .unwrap_or(false)
-                                {
-                                    continue;
-                                }
-                            }
-                            // Validate feedback_seq BEFORE evicting any stale
-                            // port from the same IP so a malformed/zero-seq
-                            // packet cannot evict a live client.
+                            // Validate feedback_seq BEFORE touching
+                            // `kicked_clients` or evicting any stale port so an
+                            // invalid/zero-seq packet under PIN encryption
+                            // cannot clear the kick cooldown or evict a client.
                             let mut accepted_window = FeedbackReplayWindow::default();
                             if !accepted_window.check_and_accept(
                                 active_key.is_some(),
@@ -1653,11 +1650,27 @@ impl HostEngine {
                             ) {
                                 continue;
                             }
+                            if fb.feedback_seq > 8 {
+                                let kicked =
+                                    kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
+                                if kicked
+                                    .get(&src_addr.ip())
+                                    .map(|until| *until > Instant::now())
+                                    .unwrap_or(false)
+                                {
+                                    continue;
+                                }
+                            }
                             Self::evict_same_ip_stale_ports(&mut map, src_addr);
                             if !Self::can_admit_client(&map, src_addr) {
                                 // At capacity: feedback from an unknown peer must not
-                                // grow the map or execute any remote commands.
+                                // grow the map, clear kick cooldowns, or execute remote commands.
                                 continue;
+                            }
+                            if fb.feedback_seq <= 8 {
+                                let mut kicked =
+                                    kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
+                                kicked.remove(&src_addr.ip());
                             }
                             let is_usb = is_usb_subnet_ip(src_addr.ip());
                             let had_other_active =
@@ -2483,7 +2496,10 @@ impl HostEngine {
                 // before the `!has_targets` guard so browser listeners work even
                 // with 0 UDP clients connected. Single relaxed atomic load when off.
                 if web_listener.has_clients() {
-                    web_listener.push_f32_subframe(f32_subframe);
+                    web_listener.push_f32_subframe_with_volume(
+                        f32_subframe,
+                        telemetry.host_volume.load(Ordering::Relaxed),
+                    );
                 }
 
                 seq = seq.wrapping_add(1);
@@ -2929,7 +2945,7 @@ impl HostEngine {
                         any_peer_has_send_errors,
                         &mut send_outcomes,
                     );
-                    reconcile_peer_send_outcomes(
+                    if let Some((all_ce, cw_ce, aw_ce)) = reconcile_peer_send_outcomes(
                         &send_outcomes,
                         &clients,
                         &telemetry,
@@ -2942,7 +2958,11 @@ impl HostEngine {
                         &mut bt_coex_10ms_gate,
                         &mut probe_gate,
                         &mut any_peer_has_send_errors,
-                    );
+                    ) {
+                        cached_all_cap_ext = all_ce;
+                        cached_clean_wired_cap_ext = cw_ce;
+                        cached_adaptive_wireless_cap_ext = aw_ce;
+                    }
                 }
                 telemetry
                     .dual_tier_fanout_active
@@ -3108,7 +3128,7 @@ impl HostEngine {
                             any_peer_has_send_errors,
                             &mut send_outcomes,
                         );
-                        reconcile_peer_send_outcomes(
+                        if let Some((all_ce, cw_ce, aw_ce)) = reconcile_peer_send_outcomes(
                             &send_outcomes,
                             &clients,
                             &telemetry,
@@ -3121,7 +3141,11 @@ impl HostEngine {
                             &mut bt_coex_10ms_gate,
                             &mut probe_gate,
                             &mut any_peer_has_send_errors,
-                        );
+                        ) {
+                            cached_all_cap_ext = all_ce;
+                            cached_clean_wired_cap_ext = cw_ce;
+                            cached_adaptive_wireless_cap_ext = aw_ce;
+                        }
                     }
                     DatagramPlan::SplitPerSubframe => {
                         // Two incompressible 24-bit or 16-bit subframes can exceed
@@ -3224,7 +3248,7 @@ impl HostEngine {
                                 any_peer_has_send_errors,
                                 &mut send_outcomes,
                             );
-                            reconcile_peer_send_outcomes(
+                            if let Some((all_ce, cw_ce, aw_ce)) = reconcile_peer_send_outcomes(
                                 &send_outcomes,
                                 &clients,
                                 &telemetry,
@@ -3237,7 +3261,11 @@ impl HostEngine {
                                 &mut bt_coex_10ms_gate,
                                 &mut probe_gate,
                                 &mut any_peer_has_send_errors,
-                            );
+                            ) {
+                                cached_all_cap_ext = all_ce;
+                                cached_clean_wired_cap_ext = cw_ce;
+                                cached_adaptive_wireless_cap_ext = aw_ce;
+                            }
                             let active_split_empty = if dual_tier_active {
                                 cached_adaptive_wireless_targets.is_empty()
                             } else {
@@ -3303,7 +3331,7 @@ impl HostEngine {
                                 any_peer_has_send_errors,
                                 &mut send_outcomes,
                             );
-                            reconcile_peer_send_outcomes(
+                            if let Some((all_ce, cw_ce, aw_ce)) = reconcile_peer_send_outcomes(
                                 &send_outcomes,
                                 &clients,
                                 &telemetry,
@@ -3316,7 +3344,11 @@ impl HostEngine {
                                 &mut bt_coex_10ms_gate,
                                 &mut probe_gate,
                                 &mut any_peer_has_send_errors,
-                            );
+                            ) {
+                                cached_all_cap_ext = all_ce;
+                                cached_clean_wired_cap_ext = cw_ce;
+                                cached_adaptive_wireless_cap_ext = aw_ce;
+                            }
                         }
                         DatagramPlan::SplitPerSubframe => {
                             for (split_idx, &(start, end)) in dual_lossless_ranges
@@ -3348,7 +3380,7 @@ impl HostEngine {
                                     any_peer_has_send_errors,
                                     &mut send_outcomes,
                                 );
-                                reconcile_peer_send_outcomes(
+                                if let Some((all_ce, cw_ce, aw_ce)) = reconcile_peer_send_outcomes(
                                     &send_outcomes,
                                     &clients,
                                     &telemetry,
@@ -3361,7 +3393,11 @@ impl HostEngine {
                                     &mut bt_coex_10ms_gate,
                                     &mut probe_gate,
                                     &mut any_peer_has_send_errors,
-                                );
+                                ) {
+                                    cached_all_cap_ext = all_ce;
+                                    cached_clean_wired_cap_ext = cw_ce;
+                                    cached_adaptive_wireless_cap_ext = aw_ce;
+                                }
                                 if cached_clean_wired_targets.is_empty() {
                                     break;
                                 }

@@ -614,6 +614,43 @@ impl FeedbackReplayWindow {
         // Older than the window.
         false
     }
+
+    /// Returns `true` when `self` has a strictly higher replay watermark than `other`.
+    /// Any active window (`bitmap != 0`) is ahead of an empty default window (`bitmap == 0`).
+    #[inline]
+    pub fn is_ahead_of(&self, other: &Self) -> bool {
+        if self.bitmap == 0 {
+            return false;
+        }
+        if other.bitmap == 0 {
+            return true;
+        }
+        (self.max_seq.wrapping_sub(other.max_seq) as i32) > 0
+    }
+
+    /// Merges another replay window into `self`, keeping the highest watermark
+    /// and unioning seen bitmaps across overlapping sequence windows.
+    #[inline]
+    pub fn merge_watermark(&mut self, other: Self) {
+        if other.bitmap == 0 {
+            return;
+        }
+        if self.bitmap == 0 {
+            *self = other;
+            return;
+        }
+        if other.is_ahead_of(self) {
+            let delta = other.max_seq.wrapping_sub(self.max_seq);
+            let shifted_self = if delta < 64 { self.bitmap << delta } else { 0 };
+            self.max_seq = other.max_seq;
+            self.bitmap = other.bitmap | shifted_self;
+        } else {
+            let delta = self.max_seq.wrapping_sub(other.max_seq);
+            if delta < 64 {
+                self.bitmap |= other.bitmap << delta;
+            }
+        }
+    }
 }
 
 /// 18-Byte Wire Header v3 (big-endian network serialization, 16 B AAD + 2 B CRC-16)
@@ -2303,5 +2340,31 @@ mod tests {
         let mut bad_tag_unsigned = unsigned;
         bad_tag_unsigned[47] = 1;
         assert!(CapabilityPacket::decode_verified(&bad_tag_unsigned, None).is_none());
+    }
+
+    #[test]
+    fn feedback_replay_window_merge_watermark_preserves_overlapping_bits() {
+        // Ahead window {20} merged with behind window {18, 15} in both directions
+        // must preserve all three seen sequence numbers.
+        let mut ahead = FeedbackReplayWindow::default();
+        assert!(ahead.check_and_accept(true, 20));
+
+        let mut behind = FeedbackReplayWindow::default();
+        assert!(behind.check_and_accept(true, 18));
+        assert!(behind.check_and_accept(true, 15));
+
+        let mut a_into_b = behind;
+        a_into_b.merge_watermark(ahead);
+        assert!(!a_into_b.check_and_accept(true, 20), "seq 20 must be rejected after merge");
+        assert!(!a_into_b.check_and_accept(true, 18), "seq 18 must be preserved after merge");
+        assert!(!a_into_b.check_and_accept(true, 15), "seq 15 must be preserved after merge");
+        assert!(a_into_b.check_and_accept(true, 19), "unseen seq 19 must still be accepted");
+
+        let mut b_into_a = ahead;
+        b_into_a.merge_watermark(behind);
+        assert!(!b_into_a.check_and_accept(true, 20), "seq 20 must be rejected after reverse merge");
+        assert!(!b_into_a.check_and_accept(true, 18), "seq 18 must be preserved after reverse merge");
+        assert!(!b_into_a.check_and_accept(true, 15), "seq 15 must be preserved after reverse merge");
+        assert!(b_into_a.check_and_accept(true, 19), "unseen seq 19 must still be accepted");
     }
 }

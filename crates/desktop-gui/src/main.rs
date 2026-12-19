@@ -1696,6 +1696,7 @@ impl AudioShareApp {
             host_running: self.host_engine.is_some(),
             muted: self.host_master_volume == 0,
             virtual_speaker_active: self.enable_virtual_speaker,
+            virtual_speaker_paused: self.virtual_speaker_paused_now(),
             active_preset: self.stream_preset,
             connected_peers,
         }
@@ -1846,7 +1847,7 @@ impl AudioShareApp {
         let action = plan_virtual_speaker_toggle(
             cfg!(target_os = "linux"),
             self.enable_virtual_speaker,
-            self.selected_app_idx.is_some(),
+            self.selected_app_idx.is_some() || self.app_route_task_in_flight,
             self.host_engine.is_some(),
         );
         if action.restore_linux_apps {

@@ -1937,6 +1937,16 @@ impl PhoneMicReceiver {
                                 }
                             };
                         {
+                            let base_seq = parsed.header.sequence;
+                            if parsed.header.mode == CodecMode::SilenceHeartbeat
+                                && initialized
+                                && !dtx_silent
+                                && (base_seq.wrapping_sub(latest_seq) as i16) < 0
+                            {
+                                // Ignore stale/reordered DTX heartbeats from before
+                                // already-received audio before mutating sender/delay/arrival state.
+                                continue;
+                            }
                             last_sender_addr = Some(src_addr);
                             max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
                             // PC speakers phase-align with the slowest peer phone;
@@ -1950,7 +1960,6 @@ impl PhoneMicReceiver {
                             let target_depth = target_subframes.ceil() as i16;
                             pkts_clone.fetch_add(1, Ordering::Relaxed);
                             last_packet_arrival = Instant::now();
-                            let base_seq = parsed.header.sequence;
                             if !initialized {
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
@@ -1964,15 +1973,6 @@ impl PhoneMicReceiver {
                             // the next real packet starts a fresh cushion
                             // instead of replaying stale concealment.
                             if parsed.header.mode == CodecMode::SilenceHeartbeat {
-                                // Ignore stale/reordered DTX heartbeats from before
-                                // already-received audio so a late heartbeat never
-                                // wipes active playback (mirrors ClientEngine).
-                                if initialized
-                                    && !dtx_silent
-                                    && (base_seq.wrapping_sub(latest_seq) as i16) < 0
-                                {
-                                    continue;
-                                }
                                 sequencer.reset();
                                 voice_processor.reset_denoiser();
                                 opus_decoder = None;
@@ -1985,6 +1985,7 @@ impl PhoneMicReceiver {
                                 latest_seq = base_seq;
                                 prebuffer_ready = false;
                                 dtx_silent = true;
+                                feedback_window.reset(last_packet_arrival);
                                 continue;
                             }
 
@@ -2019,6 +2020,7 @@ impl PhoneMicReceiver {
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
                                 prebuffer_ready = false;
+                                feedback_window.reset(last_packet_arrival);
                             }
 
                             // Opus carries its own lookahead/PLC state; an
@@ -2095,7 +2097,9 @@ impl PhoneMicReceiver {
                                     // continuation slots so playhead advance,
                                     // buffer depth, and RED healing stay aligned.
                                     let span = opus_tagged_subframe_span(payload);
-                                    if (s.wrapping_sub(next_seq) as i16) >= 0
+                                    let delta = s.wrapping_sub(next_seq) as i16;
+                                    if delta >= 0
+                                        && i32::from(delta) + i32::from(span) <= RING_SLOTS as i32
                                         && payload.len() <= MAX_OPUS_NATIVE_FRAME_BYTES
                                     {
                                         let head_idx = (s as usize) & (RING_SLOTS - 1);
@@ -2167,7 +2171,7 @@ impl PhoneMicReceiver {
                             // jitter margin) if a burst pushed the backlog far
                             // past it, then start playback once that cushion is
                             // actually buffered.
-                            let buf_depth = buffered_subframes(latest_seq, next_seq);
+                            let mut buf_depth = buffered_subframes(latest_seq, next_seq);
                             // Only the base cushion is held in the sequencer;
                             // the BT group-sync extra is padded into the FIFO
                             // after prebuffer so the seq_delta resync window is
@@ -2187,6 +2191,7 @@ impl PhoneMicReceiver {
                                     s = s.wrapping_add(1);
                                 }
                                 next_seq = new_next_seq;
+                                buf_depth = base_depth;
                                 sequencer.arm_declick();
                             }
                             let target_jumped = target_depth >= last_target_depth + 4;

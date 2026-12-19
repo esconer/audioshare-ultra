@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_REQUEST_BYTES: usize = 4096;
@@ -59,7 +59,7 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
   const vol = document.getElementById('vol');
   const volVal = document.getElementById('volVal');
   const statusEl = document.getElementById('status');
-  let ctx = null, gain = null, ws = null, nextPlayTime = 0, muted = false;
+  let ctx = null, gain = null, ws = null, nextPlayTime = 0;
 
   function setStatus(state, bufMs) {
     statusEl.textContent = `Status: ${state} | Buffer: ${Math.max(0, Math.round(bufMs))} ms`;
@@ -67,33 +67,53 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
 
   vol.addEventListener('input', () => {
     volVal.textContent = `${vol.value}%`;
-    if (gain && !muted) gain.gain.value = Number(vol.value) / 100;
+    if (gain) gain.gain.value = Number(vol.value) / 100;
   });
 
   function stop() {
     if (ws) { try { ws.close(); } catch (_) {} ws = null; }
     if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; gain = null; }
+    connecting = false;
+    toggle.disabled = false;
     nextPlayTime = 0;
     toggle.textContent = 'Connect';
     toggle.classList.remove('active');
     setStatus('Idle', 0);
   }
 
+  let connecting = false;
   toggle.addEventListener('click', async () => {
-    if (ws) { stop(); return; }
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    ctx = new AudioCtx({ sampleRate: 48000 });
-    gain = ctx.createGain();
-    gain.gain.value = Number(vol.value) / 100;
-    gain.connect(ctx.destination);
-    await ctx.resume();
+    if (ws || connecting) { stop(); return; }
+    connecting = true;
+    toggle.disabled = true;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const localCtx = new AudioCtx({ sampleRate: 48000 });
+      const localGain = localCtx.createGain();
+      localGain.gain.value = Number(vol.value) / 100;
+      localGain.connect(localCtx.destination);
+      ctx = localCtx;
+      gain = localGain;
+      await localCtx.resume();
+      if (!connecting || ctx !== localCtx) {
+        try { localCtx.close(); } catch (_) {}
+        return;
+      }
 
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
-    ws.binaryType = 'arraybuffer';
-    toggle.textContent = 'Mute / Disconnect';
-    toggle.classList.add('active');
-    setStatus('Connecting...', 0);
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.binaryType = 'arraybuffer';
+      toggle.textContent = 'Disconnect';
+      toggle.classList.add('active');
+      setStatus('Connecting...', 0);
+    } catch (_) {
+      stop();
+      setStatus('Connection error', 0);
+      return;
+    } finally {
+      connecting = false;
+      toggle.disabled = false;
+    }
 
     ws.onopen = () => setStatus('Connected (48 kHz PCM16)', 0);
     ws.onclose = () => { if (ctx) stop(); };
@@ -271,12 +291,28 @@ struct Pcm16Frame {
 }
 
 impl Pcm16Frame {
+    #[cfg(test)]
     fn from_f32_stereo(samples: &[f32]) -> Self {
+        Self::from_f32_stereo_scaled(samples, 100)
+    }
+
+    fn from_f32_stereo_scaled(samples: &[f32], volume_pct: u8) -> Self {
         let mut bytes = [0u8; MAX_SUBFRAME_PCM16_BYTES];
         let count = samples.len().min(MAX_SUBFRAME_PCM16_BYTES / 2);
+        if volume_pct == 0 {
+            return Self {
+                len: count * 2,
+                bytes,
+            };
+        }
+        let gain = if volume_pct >= 100 {
+            1.0f32
+        } else {
+            (volume_pct as f32) / 100.0
+        };
         for (idx, &s) in samples[..count].iter().enumerate() {
             let clamped = if s.is_finite() {
-                s.clamp(-1.0, 1.0)
+                (s * gain).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
@@ -298,9 +334,19 @@ impl Pcm16Frame {
 
 /// Parse a single masked RFC 6455 client control frame (FIN=1, RSV=0, len <= 125).
 /// Returns `(opcode, unmasked_payload)` or `None` if malformed/incomplete.
-pub fn parse_ws_client_control_frame(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
-    if buf.len() < 6 {
-        return None;
+enum WsCtrlParse {
+    Incomplete,
+    Invalid,
+    Frame {
+        opcode: u8,
+        payload: Vec<u8>,
+        consumed: usize,
+    },
+}
+
+fn parse_ws_client_control_frame_incremental(buf: &[u8]) -> WsCtrlParse {
+    if buf.len() < 2 {
+        return WsCtrlParse::Incomplete;
     }
     let fin = (buf[0] & 0x80) != 0;
     let rsv = buf[0] & 0x70;
@@ -308,18 +354,33 @@ pub fn parse_ws_client_control_frame(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
     let masked = (buf[1] & 0x80) != 0;
     let payload_len = (buf[1] & 0x7F) as usize;
     if !fin || rsv != 0 || !masked || payload_len > 125 {
-        return None;
+        return WsCtrlParse::Invalid;
     }
     let total = 2 + 4 + payload_len;
     if buf.len() < total {
-        return None;
+        return WsCtrlParse::Incomplete;
     }
     let mask = &buf[2..6];
     let mut payload = Vec::with_capacity(payload_len);
     for (i, &b) in buf[6..total].iter().enumerate() {
         payload.push(b ^ mask[i & 3]);
     }
-    Some((opcode, payload))
+    WsCtrlParse::Frame {
+        opcode,
+        payload,
+        consumed: total,
+    }
+}
+
+/// Parse a single masked RFC 6455 client control frame (FIN=1, RSV=0, len <= 125).
+/// Returns `(opcode, unmasked_payload)` or `None` if malformed/incomplete.
+pub fn parse_ws_client_control_frame(buf: &[u8]) -> Option<(u8, Vec<u8>)> {
+    match parse_ws_client_control_frame_incremental(buf) {
+        WsCtrlParse::Frame {
+            opcode, payload, ..
+        } => Some((opcode, payload)),
+        _ => None,
+    }
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -492,13 +553,19 @@ impl WebListenerHub {
     /// Zero heap allocation and strictly non-blocking (`try_lock` + `try_send`)
     /// so slow or disconnected browsers never stall the host RT TX thread.
     pub fn push_f32_subframe(&self, subframe: &[f32]) {
+        self.push_f32_subframe_with_volume(subframe, 100);
+    }
+
+    /// Push a single stereo `f32` subframe scaled by the host master volume
+    /// (`0..=100`, where `0` mutes browser listeners to digital silence).
+    pub fn push_f32_subframe_with_volume(&self, subframe: &[f32], host_volume: u8) {
         if !self.has_clients() {
             return;
         }
         let Ok(mut guard) = self.clients.try_lock() else {
             return;
         };
-        let frame = Pcm16Frame::from_f32_stereo(subframe);
+        let frame = Pcm16Frame::from_f32_stereo_scaled(subframe, host_volume);
         guard.retain(|(_, tx)| match tx.try_send(frame) {
             Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
             Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -516,23 +583,62 @@ impl Drop for WebListenerHub {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    const TOTAL_HEADER_DEADLINE: Duration = Duration::from_secs(2);
+    let deadline = Instant::now() + TOTAL_HEADER_DEADLINE;
     let mut buf = vec![0u8; MAX_HTTP_REQUEST_BYTES];
     let mut used = 0usize;
+    let mut header_end = None;
     while used < buf.len() {
-        let n = stream.read(&mut buf[used..]).ok()?;
-        if n == 0 {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
             return None;
         }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let n = match stream.read(&mut buf[used..]) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         used += n;
-        if buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = buf[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
             break;
         }
     }
-    String::from_utf8(buf[..used].to_vec()).ok()
+    let end = header_end?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+fn write_ws_frame(stream: &mut TcpStream, frame: &[u8], running: &AtomicBool) -> bool {
+    const WRITE_DEADLINE: Duration = Duration::from_millis(50);
+    let deadline = Instant::now() + WRITE_DEADLINE;
+    let mut written = 0usize;
+    while written < frame.len() {
+        if !running.load(Ordering::Relaxed) {
+            return false;
+        }
+        match stream.write(&frame[written..]) {
+            Ok(0) => return false,
+            Ok(n) => written += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !running.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn extract_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
     for line in req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case(name) {
                 return Some(v.trim());
@@ -553,6 +659,9 @@ fn handle_connection(
     let Some(req) = read_http_request(&mut stream) else {
         return;
     };
+    if !running.load(Ordering::Acquire) {
+        return;
+    }
     let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
     let method = first_line.next().unwrap_or("");
     let path = first_line.next().unwrap_or("");
@@ -609,51 +718,90 @@ fn handle_connection(
                 // Non-blocking control reads so audio subframes are flushed immediately
                 // without waiting on a 5 ms read timeout per frame.
                 let _ = stream.set_nonblocking(true);
-                let mut ctrl_buf = [0u8; 256];
-                while running.load(Ordering::Relaxed) {
+                let mut ctrl_buf = [0u8; 512];
+                let mut ctrl_len = 0usize;
+                'ws: while running.load(Ordering::Relaxed) {
                     let mut sent_any = false;
-                    while let Ok(pcm16) = rx.try_recv() {
-                        let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
-                        if stream.write_all(&frame).is_err() {
+                    // Bound per-iteration audio drain so sustained audio never
+                    // starves incoming WebSocket Ping/Close control frames.
+                    for _ in 0..16 {
+                        let Ok(pcm16) = rx.try_recv() else {
                             break;
+                        };
+                        let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
+                        if !write_ws_frame(&mut stream, &frame, &running) {
+                            break 'ws;
                         }
                         sent_any = true;
                     }
 
-                    match stream.read(&mut ctrl_buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if let Some((opcode, payload)) =
-                                parse_ws_client_control_frame(&ctrl_buf[..n])
-                            {
-                                if opcode == 0x8 {
-                                    let _ = stream.write_all(&encode_ws_server_frame(0x8, &[]));
-                                    break;
-                                } else if opcode == 0x9 {
-                                    // RFC 6455 §5.5.2: echo Ping application data in Pong.
-                                    let _ =
-                                        stream.write_all(&encode_ws_server_frame(0xA, &payload));
+                    if ctrl_len < ctrl_buf.len() {
+                        match stream.read(&mut ctrl_buf[ctrl_len..]) {
+                            Ok(0) => break 'ws,
+                            Ok(n) => {
+                                ctrl_len += n;
+                                let mut offset = 0usize;
+                                while offset < ctrl_len {
+                                    match parse_ws_client_control_frame_incremental(
+                                        &ctrl_buf[offset..ctrl_len],
+                                    ) {
+                                        WsCtrlParse::Frame {
+                                            opcode,
+                                            payload,
+                                            consumed,
+                                        } => {
+                                            offset += consumed;
+                                            if opcode == 0x8 {
+                                                let close = encode_ws_server_frame(0x8, &[]);
+                                                let _ =
+                                                    write_ws_frame(&mut stream, &close, &running);
+                                                break 'ws;
+                                            } else if opcode == 0x9 {
+                                                // RFC 6455 §5.5.2: echo Ping application data in Pong.
+                                                let pong = encode_ws_server_frame(0xA, &payload);
+                                                if !write_ws_frame(&mut stream, &pong, &running) {
+                                                    break 'ws;
+                                                }
+                                            }
+                                        }
+                                        WsCtrlParse::Incomplete => break,
+                                        WsCtrlParse::Invalid => {
+                                            // RFC 6455 §7.4.1: protocol error (1002) closes the connection
+                                            // so subsequent stream bytes cannot desynchronize frame parsing.
+                                            let close = encode_ws_server_frame(0x8, &[0x03, 0xEA]);
+                                            let _ = write_ws_frame(&mut stream, &close, &running);
+                                            break 'ws;
+                                        }
+                                    }
+                                }
+                                if offset > 0 {
+                                    ctrl_buf.copy_within(offset..ctrl_len, 0);
+                                    ctrl_len -= offset;
                                 }
                             }
+                            Err(ref e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break 'ws,
                         }
-                        Err(ref e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
+                    } else {
+                        ctrl_len = 0;
                     }
 
                     if !sent_any {
                         match rx.recv_timeout(Duration::from_millis(10)) {
                             Ok(pcm16) => {
                                 let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
-                                if stream.write_all(&frame).is_err() {
-                                    break;
+                                if !write_ws_frame(&mut stream, &frame, &running) {
+                                    break 'ws;
                                 }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break 'ws,
                         }
                     }
                 }
@@ -723,5 +871,106 @@ mod tests {
         );
         // Unmasked client frame must be rejected per RFC 6455.
         assert_eq!(parse_ws_client_control_frame(&[0x89, 0x00, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn test_pcm16_frame_respects_host_mute_and_volume_scaling() {
+        let input = [0.5f32, -0.5, 1.0, -1.0];
+        let muted = Pcm16Frame::from_f32_stereo_scaled(&input, 0);
+        assert_eq!(muted.as_bytes(), &[0u8; 8]);
+
+        let half = Pcm16Frame::from_f32_stereo_scaled(&input, 50);
+        let half_s0 = i16::from_le_bytes([half.as_bytes()[0], half.as_bytes()[1]]);
+        let half_s2 = i16::from_le_bytes([half.as_bytes()[4], half.as_bytes()[5]]);
+        assert!((half_s0 - 8192).abs() <= 1, "expected ~8192 at 50% vol, got {half_s0}");
+        assert!((half_s2 - 16384).abs() <= 1, "expected ~16384 at 50% vol, got {half_s2}");
+
+        let unity = Pcm16Frame::from_f32_stereo(&input);
+        let full = Pcm16Frame::from_f32_stereo_scaled(&input, 100);
+        assert_eq!(unity.as_bytes(), full.as_bytes());
+    }
+
+    #[test]
+    fn test_read_http_request_rejects_oversized_unterminated_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Oversized payload with no CRLF-CRLF terminator must be rejected.
+        let writer = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let junk = vec![b'A'; MAX_HTTP_REQUEST_BYTES + 64];
+            let _ = s.write_all(&junk);
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        assert!(read_http_request(&mut server_stream).is_none());
+        let _ = writer.join();
+
+        // Properly terminated HTTP request succeeds.
+        let writer2 = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        });
+        let (mut server_stream2, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut server_stream2).expect("valid HTTP header");
+        assert!(req.starts_with("GET / HTTP/1.1"));
+        let _ = writer2.join();
+    }
+
+    #[test]
+    fn test_write_ws_frame_respects_running_flag_and_writes_complete_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mut buf = [0u8; 6];
+            s.read_exact(&mut buf).unwrap();
+            buf
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let running = AtomicBool::new(true);
+        let frame = encode_ws_server_frame(0x2, &[1, 2, 3, 4]);
+        assert!(write_ws_frame(&mut server_stream, &frame, &running));
+        assert_eq!(client.join().unwrap(), frame.as_slice());
+
+        running.store(false, Ordering::Release);
+        assert!(!write_ws_frame(&mut server_stream, &frame, &running));
+    }
+
+    #[test]
+    fn extract_header_stops_at_header_terminator() {
+        let req = "GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\nUpgrade: websocket\r\nSec-WebSocket-Key: spoofed\r\n";
+        assert_eq!(extract_header(req, "host"), Some("localhost"));
+        assert_eq!(extract_header(req, "upgrade"), None);
+        assert_eq!(extract_header(req, "sec-websocket-key"), None);
+    }
+
+    #[test]
+    fn incremental_ws_control_parser_handles_split_and_coalesced_frames() {
+        // Masked Ping ("hi") + Masked Close (empty)
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        let mut combined = vec![0x89, 0x82, mask[0], mask[1], mask[2], mask[3], b'h' ^ mask[0], b'i' ^ mask[1]];
+        combined.extend_from_slice(&[0x88, 0x80, 0x01, 0x02, 0x03, 0x04]);
+
+        // Split mid-frame -> Incomplete
+        assert!(matches!(
+            parse_ws_client_control_frame_incremental(&combined[..4]),
+            WsCtrlParse::Incomplete
+        ));
+        // Coalesced -> first frame Ping, then Close
+        match parse_ws_client_control_frame_incremental(&combined) {
+            WsCtrlParse::Frame { opcode, payload, consumed } => {
+                assert_eq!(opcode, 0x9);
+                assert_eq!(payload, b"hi");
+                match parse_ws_client_control_frame_incremental(&combined[consumed..]) {
+                    WsCtrlParse::Frame { opcode: op2, payload: p2, consumed: c2 } => {
+                        assert_eq!(op2, 0x8);
+                        assert!(p2.is_empty());
+                        assert_eq!(consumed + c2, combined.len());
+                    }
+                    _ => panic!("expected coalesced close frame"),
+                }
+            }
+            _ => panic!("expected ping frame"),
+        }
     }
 }

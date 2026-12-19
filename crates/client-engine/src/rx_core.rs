@@ -132,7 +132,7 @@ impl RxCoreConfig {
         Self {
             target_buffer_subframes,
             usb_link,
-            bt_active,
+            bt_active: !usb_link && bt_active,
             initial_jitter_estimate_us: 0.0,
             non_bt_short_pkt_spike_shield_us: 50_000.0,
             backwards_resync_min_silence: Duration::from_millis(20),
@@ -763,7 +763,13 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (bool, f32) {
-        let bt_coex_floor = bt_coex_floor_for_link(self.configured_floor, bt_active);
+        let link_base_floor = if self.usb_link {
+            USB_ADAPTIVE_MIN_SUBFRAMES
+        } else {
+            self.configured_floor
+        };
+        let bt_now = !self.usb_link && bt_active;
+        let bt_coex_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
         self.initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, self.last_pkt_subframe_count);
         let ceiling = self
             .link_ceiling(bt_active, now, hal_burst_sf, hal_margin_sf)
@@ -1604,7 +1610,13 @@ impl RxCore {
                 self.clean_recovery_windows = 0;
             }
             let base_floor = if self.config.reset_fifo_on_dtx {
-                let bt_floor = bt_coex_floor_for_link(self.configured_floor, bt_active);
+                let link_base_floor = if self.usb_link {
+                    USB_ADAPTIVE_MIN_SUBFRAMES
+                } else {
+                    self.configured_floor
+                };
+                let bt_now = !self.usb_link && bt_active;
+                let bt_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
                 wifi_floor_for_packet(bt_floor, self.last_pkt_subframe_count)
             } else {
                 self.initial_wifi_floor
@@ -1729,7 +1741,16 @@ impl RxCore {
     /// Copy the exact `Slot` decoding helper limit for Opus RED unpacking.
     #[inline]
     pub fn store_opus_primary(&mut self, seq: u16, payload: &[u8], subframe_count: u8, single_native_span: bool) {
-        if (seq.wrapping_sub(self.next_play_seq) as i16) < 0 {
+        let delta = seq.wrapping_sub(self.next_play_seq) as i16;
+        let span = if single_native_span {
+            subframe_count.max(1) as u16
+        } else {
+            1
+        };
+        if delta < 0
+            || i32::from(delta) + i32::from(span) > RING_SLOTS as i32
+            || payload.len() > self.config.max_opus_slot_bytes()
+        {
             return;
         }
         let ring_idx = (seq as usize) & (RING_SLOTS - 1);
@@ -1743,7 +1764,6 @@ impl RxCore {
             self.sequencer.clear_slot(seq);
         }
         let end_seq = if single_native_span {
-            let span = subframe_count as u16;
             for k in 1..span {
                 let sk = seq.wrapping_add(k);
                 let kidx = (sk as usize) & (RING_SLOTS - 1);
@@ -1789,5 +1809,31 @@ impl RxCore {
     #[inline]
     pub fn is_valid_opus_payload(&self, payload: &[u8]) -> bool {
         payload.first() == Some(&TAG_OPUS_RLD) && payload.len() <= self.config.max_opus_slot_bytes()
+    }
+}
+
+#[cfg(test)]
+mod store_opus_primary_guard_tests {
+    use super::*;
+
+    #[test]
+    fn store_opus_primary_rejects_oversized_payload_and_ring_wrap() {
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, Instant::now());
+        rx.next_play_seq = 100;
+        rx.latest_rx_seq = 100;
+
+        // Oversized payload must be ignored without panicking.
+        let huge = vec![0xAA; rx.config.max_opus_slot_bytes() + 16];
+        rx.store_opus_primary(101, &huge, 1, false);
+        assert_ne!(rx.opus_ring[101 & (RING_SLOTS - 1)].seq, Some(101));
+
+        // Span wrapping past RING_SLOTS onto playhead slot 100 must be rejected.
+        rx.store_opus_primary(100, &[TAG_OPUS_RLD, 1, 2], 1, false);
+        rx.store_opus_primary(100 + (RING_SLOTS as u16) - 2, &[TAG_OPUS_RLD, 9, 9], 4, true);
+        assert_eq!(rx.opus_ring[100 & (RING_SLOTS - 1)].seq, Some(100));
+
+        // Zero subframe_count with single_native_span=true must not underflow.
+        rx.store_opus_primary(102, &[TAG_OPUS_RLD, 3, 4], 0, true);
+        assert_eq!(rx.opus_ring[102 & (RING_SLOTS - 1)].seq, Some(102));
     }
 }

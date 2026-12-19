@@ -173,7 +173,8 @@ where
         let target_is_usb = is_usb_or_loopback_addr(new_target);
         *usb_link = target_is_usb;
         if target_is_usb {
-            *configured_floor = USB_ADAPTIVE_MIN_SUBFRAMES;
+            // Preserve `*configured_floor` (the user's Wi-Fi floor) so a subsequent
+            // USB -> Wi-Fi failover restores it; USB mode always enforces USB_ADAPTIVE_MIN_SUBFRAMES.
             let usb_floor =
                 wifi_floor_for_packet(USB_ADAPTIVE_MIN_SUBFRAMES, last_pkt_subframe_count)
                     .clamp(USB_ADAPTIVE_MIN_SUBFRAMES, USB_ADAPTIVE_MAX_SUBFRAMES);

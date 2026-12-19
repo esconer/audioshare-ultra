@@ -744,15 +744,18 @@ pub(crate) fn register_party_peer(
     static_targets: &[SocketAddr],
     now: Instant,
 ) {
-    let feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    let (delay_ms, fec_permille, feedback_replay) = peers
+        .get(&src)
+        .map(|p| (p.delay_ms, p.fec_permille, p.feedback_replay))
+        .unwrap_or_default();
     let trim = existing_peer_trim(peers, src);
     upsert_party_peer(
         peers,
         src,
         PartyPeerState {
             last_seen: now,
-            delay_ms: 0,
-            fec_permille: 0,
+            delay_ms,
+            fec_permille,
             gain_db: trim.gain_db,
             delay_trim_ms: trim.delay_trim_ms,
             feedback_replay,
@@ -774,7 +777,32 @@ pub(crate) fn update_party_peer_feedback(
     static_targets: &[SocketAddr],
     now: Instant,
 ) -> bool {
-    let mut feedback_replay = peers.get(&src).map(|p| p.feedback_replay).unwrap_or_default();
+    // When an authenticated peer migrates to a new ephemeral port on the same
+    // IP with a continuing sequence (`feedback_seq > 8`), inherit its existing
+    // replay window so a replayed old feedback packet on a spoofed port cannot
+    // evict the active peer, while fresh reconnects (`feedback_seq <= 8`) still
+    // start clean.
+    let mut feedback_replay = if let Some(existing) = peers.get(&src) {
+        existing.feedback_replay
+    } else if authenticated && feedback_seq > 8 {
+        // Deterministically check EVERY existing entry on `src.ip()` (both
+        // static targets and any active dynamic port): if any entry rejects
+        // `feedback_seq` as a replay, reject immediately; otherwise seed the
+        // new window from the entry that had the highest replay watermark.
+        let mut best_window = FeedbackReplayWindow::default();
+        for (addr, peer) in peers.iter() {
+            if addr.ip() == src.ip() {
+                let mut probe = peer.feedback_replay;
+                if !probe.check_and_accept(true, feedback_seq) {
+                    return false;
+                }
+                best_window.merge_watermark(peer.feedback_replay);
+            }
+        }
+        best_window
+    } else {
+        FeedbackReplayWindow::default()
+    };
     if !feedback_replay.check_and_accept(authenticated, feedback_seq) {
         return false;
     }
@@ -1409,6 +1437,7 @@ impl PhoneMicTransmitter {
         let running = Arc::new(AtomicBool::new(true));
         let mic_input_ring = Arc::new(BurstDecouplerRing::new());
         let mut initial_peers = initial_party_peers(&static_targets, Instant::now());
+        let initial_trim_gen = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
         if let Ok(trims) = party_peer_trims_store().lock() {
             apply_party_peer_trims(&mut initial_peers, &trims);
         }
@@ -1590,7 +1619,7 @@ impl PhoneMicTransmitter {
                 // cannot reset the anti-replay watermark.
                 let (mut local_ips, mut local_ips_gen) = tx_ip_cache.current_snapshot();
                 let mut last_sweep = Instant::now();
-                let mut last_trim_gen = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+                let mut last_trim_gen = initial_trim_gen;
                 let mut last_snapshot_publish = Instant::now();
                 let mut last_salt_rotation = Instant::now();
                 let mut silent_subframes: u32 = 0;
@@ -2246,5 +2275,177 @@ impl PhoneMicTransmitter {
 impl Drop for PhoneMicTransmitter {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod party_peer_bug_hunter_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn register_party_peer_preserves_delay_and_fec_for_existing_peer() {
+        let mut peers = HashMap::new();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 45000);
+        let now = Instant::now();
+        assert!(update_party_peer_feedback(&mut peers, src, 140, 25, 1, false, &[], now));
+        register_party_peer(&mut peers, src, &[], now + Duration::from_millis(50));
+        let st = peers.get(&src).expect("peer present");
+        assert_eq!(st.delay_ms, 140);
+        assert_eq!(st.fec_permille, 25);
+    }
+
+    #[test]
+    fn authenticated_spoofed_port_replay_cannot_evict_active_peer() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51));
+        let active = SocketAddr::new(ip, 45001);
+        let spoofed = SocketAddr::new(ip, 45999);
+        let now = Instant::now();
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 10, true, &[], now));
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 20, true, &[], now));
+        // Replaying old seq=10 from a different port must be rejected and keep `active`.
+        assert!(!update_party_peer_feedback(&mut peers, spoofed, 0, 0, 10, true, &[], now));
+        assert!(peers.contains_key(&active));
+        assert!(!peers.contains_key(&spoofed));
+        // Legitimate port migration with newer seq=21 succeeds.
+        assert!(update_party_peer_feedback(&mut peers, spoofed, 125, 12, 21, true, &[], now));
+        assert!(peers.contains_key(&spoofed));
+    }
+
+    #[test]
+    fn port_migration_preserves_replay_window_when_static_target_shares_ip() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let static_target = SocketAddr::new(ip, 65530);
+        let dynamic_old = SocketAddr::new(ip, 45010);
+        let dynamic_new = SocketAddr::new(ip, 45020);
+        let now = Instant::now();
+        // Seed a static target entry on the same IP with an empty default replay window.
+        peers.insert(
+            static_target,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 0,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 0,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+        // Active dynamic peer advances replay watermark through seq 10..20.
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            dynamic_old,
+            100,
+            0,
+            10,
+            true,
+            &[static_target],
+            now,
+        ));
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            dynamic_old,
+            100,
+            0,
+            15,
+            true,
+            &[static_target],
+            now,
+        ));
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            dynamic_old,
+            100,
+            0,
+            20,
+            true,
+            &[static_target],
+            now,
+        ));
+        // Peer migrates to `dynamic_new` with seq=21; must inherit the active window (not static's empty window).
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            dynamic_new,
+            100,
+            0,
+            21,
+            true,
+            &[static_target],
+            now,
+        ));
+        // Replaying previously seen seq=15 on `dynamic_new` must be rejected.
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            dynamic_new,
+            100,
+            0,
+            15,
+            true,
+            &[static_target],
+            now,
+        ));
+    }
+
+    #[test]
+    fn port_migration_merges_replay_bitmaps_on_equal_max_seq_tie() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88));
+        let static_target = SocketAddr::new(ip, 65530);
+        let dynamic_old = SocketAddr::new(ip, 45011);
+        let dynamic_new = SocketAddr::new(ip, 45022);
+        let now = Instant::now();
+
+        let mut static_win = FeedbackReplayWindow::default();
+        assert!(static_win.check_and_accept(true, 20));
+        peers.insert(
+            static_target,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 0,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 0,
+                feedback_replay: static_win,
+            },
+        );
+
+        let mut dyn_win = FeedbackReplayWindow::default();
+        assert!(dyn_win.check_and_accept(true, 15));
+        assert!(dyn_win.check_and_accept(true, 20));
+        peers.insert(
+            dynamic_old,
+            PartyPeerState {
+                last_seen: now,
+                delay_ms: 100,
+                fec_permille: 0,
+                gain_db: 0.0,
+                delay_trim_ms: 0,
+                feedback_replay: dyn_win,
+            },
+        );
+
+        // Migrate to dynamic_new with seq=21; bitmap from dynamic_old (seq=15) must survive the max_seq=20 tie.
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            dynamic_new,
+            100,
+            0,
+            21,
+            true,
+            &[static_target],
+            now,
+        ));
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            dynamic_new,
+            100,
+            0,
+            15,
+            true,
+            &[static_target],
+            now,
+        ));
     }
 }

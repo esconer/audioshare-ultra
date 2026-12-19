@@ -5738,6 +5738,11 @@ fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
     let mut fresh_bye = make_auth_bye(&key, 11);
     assert!(bye_packet_authorized(lan_peer, &fresh_bye, Some(&key), Some(10)));
 
+    // Trailing unauthenticated bytes on an otherwise valid BYE must be rejected.
+    let mut padded_bye = fresh_bye.to_vec();
+    padded_bye.push(0xAA);
+    assert!(!bye_packet_authorized(lan_peer, &padded_bye, Some(&key), Some(10)));
+
     // Replayed (bye_seq == last_feedback_seq) and stale (bye_seq < last_feedback_seq) are rejected.
     let replay_bye = make_auth_bye(&key, 10);
     assert!(!bye_packet_authorized(lan_peer, &replay_bye, Some(&key), Some(10)));

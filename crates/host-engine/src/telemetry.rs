@@ -249,6 +249,9 @@ pub struct HostTelemetry {
     /// mirrored into [`Self::host_volume`] when Virtual Speaker is active.
     /// Defaults to `false`.
     pub volume_mirror_enabled: AtomicBool,
+    /// Set when mirroring or Virtual Speaker transitions off so the next
+    /// Windows volume poll forces a resync even if re-enabled within the 500 ms sleep.
+    pub(crate) volume_mirror_resync_needed: AtomicBool,
     /// Whether Virtual Speaker routing is currently active on this host.
     /// Used alongside [`Self::volume_mirror_enabled`] to gate Windows OS
     /// volume mirroring.
@@ -338,6 +341,7 @@ impl Default for HostTelemetry {
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),
             volume_mirror_enabled: AtomicBool::new(false),
+            volume_mirror_resync_needed: AtomicBool::new(false),
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(None),
             now_playing: Mutex::new(None),
@@ -382,16 +386,18 @@ impl HostTelemetry {
     /// to unity (`100` / `1.0` / `0 dB`) when mirroring was previously enabled
     /// so the stream is never left stuck attenuated or muted.
     pub fn set_volume_mirror_enabled(&self, enabled: bool) {
-        let was_enabled = self.volume_mirror_enabled.swap(enabled, Ordering::AcqRel);
+        let was_enabled = self.volume_mirror_enabled.swap(enabled, Ordering::SeqCst);
         if was_enabled && !enabled && self.is_virtual_speaker_active() {
             self.host_volume
                 .store(discovery_and_os::UNITY_HOST_VOLUME, Ordering::Relaxed);
+            self.volume_mirror_resync_needed
+                .store(true, Ordering::Release);
         }
     }
 
     /// Returns whether opt-in Windows OS master volume mirroring is enabled.
     pub fn is_volume_mirror_enabled(&self) -> bool {
-        self.volume_mirror_enabled.load(Ordering::Acquire)
+        self.volume_mirror_enabled.load(Ordering::SeqCst)
     }
 
     /// Record whether Virtual Speaker routing is currently active on this host.
@@ -399,16 +405,18 @@ impl HostTelemetry {
     /// Deactivating Virtual Speaker while volume mirroring is opted in
     /// immediately restores [`Self::host_volume`] to unity (`100` / `0 dB`).
     pub fn set_virtual_speaker_active(&self, active: bool) {
-        let was_active = self.virtual_speaker_active.swap(active, Ordering::AcqRel);
+        let was_active = self.virtual_speaker_active.swap(active, Ordering::SeqCst);
         if was_active && !active && self.is_volume_mirror_enabled() {
             self.host_volume
                 .store(discovery_and_os::UNITY_HOST_VOLUME, Ordering::Relaxed);
+            self.volume_mirror_resync_needed
+                .store(true, Ordering::Release);
         }
     }
 
     /// Returns whether Virtual Speaker routing is currently marked active.
     pub fn is_virtual_speaker_active(&self) -> bool {
-        self.virtual_speaker_active.load(Ordering::Acquire)
+        self.virtual_speaker_active.load(Ordering::SeqCst)
     }
 
     /// Return the detected primary LAN MAC address (`AA:BB:CC:DD:EE:FF`) for

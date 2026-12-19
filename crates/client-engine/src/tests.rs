@@ -5455,9 +5455,31 @@ fn test_p2_client_bug03_usb_handoff_applies_usb_floor_and_clamps_target() {
     )
     .unwrap();
     assert!(usb_link);
-    assert_eq!(configured_floor, USB_ADAPTIVE_MIN_SUBFRAMES);
+    assert_eq!(configured_floor, 14.0, "user Wi-Fi configured_floor must be preserved across USB handoff");
     assert_eq!(initial_wifi_floor, USB_ADAPTIVE_MIN_SUBFRAMES);
     assert_eq!(current_target, USB_ADAPTIVE_MAX_SUBFRAMES);
+
+    // Round-trip USB -> Wi-Fi failover must restore the preserved 14.0 sf user floor.
+    let _ = execute_udp_rebind(
+        None,
+        Some(wifi_addr),
+        &mut config_addr,
+        &mut effective_addr,
+        &active_addr,
+        &mut usb_link,
+        &mut configured_floor,
+        1,
+        &mut initial_wifi_floor,
+        &mut current_target,
+        None,
+        3,
+        |_| Ok(3usize),
+    )
+    .unwrap();
+    assert!(!usb_link);
+    assert_eq!(configured_floor, 14.0);
+    assert_eq!(initial_wifi_floor, 14.0);
+    assert_eq!(current_target, 14.0);
 
     // Case B: Low target (4.0 sf) clamps up to USB_ADAPTIVE_MIN_SUBFRAMES (6.0 sf).
     let mut config_addr_b = wifi_addr;
@@ -5484,7 +5506,7 @@ fn test_p2_client_bug03_usb_handoff_applies_usb_floor_and_clamps_target() {
     )
     .unwrap();
     assert!(usb_link_b);
-    assert_eq!(configured_floor_b, USB_ADAPTIVE_MIN_SUBFRAMES);
+    assert_eq!(configured_floor_b, 10.0, "user Wi-Fi configured_floor must be preserved across USB handoff");
     assert_eq!(initial_wifi_floor_b, USB_ADAPTIVE_MIN_SUBFRAMES);
     assert_eq!(current_target_b, USB_ADAPTIVE_MIN_SUBFRAMES);
 }

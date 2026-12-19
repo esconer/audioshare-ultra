@@ -36,7 +36,32 @@ pub(crate) fn take_created_sink_module_id() -> Option<String> {
 /// deactivating Virtual Speaker never clobbers `@DEFAULT_SOURCE@` while
 /// per-app isolation owns `AudioShare_Ultra.monitor`.
 #[cfg(target_os = "linux")]
+static LINUX_ROUTE_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+struct LinuxRouteInFlightGuard;
+
+#[cfg(target_os = "linux")]
+impl LinuxRouteInFlightGuard {
+    fn enter() -> Self {
+        LINUX_ROUTE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRouteInFlightGuard {
+    fn drop(&mut self) {
+        LINUX_ROUTE_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn has_isolated_linux_apps() -> bool {
+    if LINUX_ROUTE_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        return true;
+    }
     !ROUTED_SINK_INPUTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1090,6 +1115,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         // Return any previously isolated apps back to the physical sink before
         // isolating the newly selected app so switching App A -> App B never
         // leaves App A muted on the null sink.
+        let _in_flight_guard = LinuxRouteInFlightGuard::enter();
         let prev_routed: Vec<u32> =
             take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         for id in prev_routed {
@@ -1214,7 +1240,7 @@ fn restore_all_apps_to_default_sink_locked() -> String {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        if !to_restore.is_empty() || current_source == "AudioShare_Ultra.monitor" {
+        if current_source == "AudioShare_Ultra.monitor" {
             if let Some(prev) =
                 prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
             {

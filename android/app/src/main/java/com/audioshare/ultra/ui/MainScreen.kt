@@ -239,9 +239,9 @@ private fun MainScreenContent(
         } else true
     }
 
-    fun applyDspLive(updatePreamp: Boolean = false) {
+    fun applyDspLive() {
         val snap = vm.uiState.value
-        if ((updatePreamp || !AudioEngineService.isLocallyMutedState) &&
+        if (!AudioEngineService.isLocallyMutedState &&
             !AudioEngineService.isFocusAttenuatedState
         ) {
             AudioEngineService.nativeSetGainDb(snap.preampGainDb)
@@ -268,7 +268,7 @@ private fun MainScreenContent(
         if (persistRouteProfile && snap.perRouteProfilesEnabled) {
             vm.saveCurrentDspToActiveRoute()
         }
-        applyDspLive(updatePreamp = updatePreamp)
+        applyDspLive()
         if (updatePreamp && snap.isConnected && AudioEngineService.isLocallyMutedState) {
             sendServiceAction(
                 context,
@@ -510,28 +510,35 @@ private fun MainScreenContent(
             val cleanPin = snap.pinCode.trim()
             HostPinStore.savePin(prefs, snap.hostAddress, cleanPin)
             scope.launch {
-                val targetUids = withContext(Dispatchers.IO) {
-                    resolveSelectedUids(context, snap.partyCapturePackages)
-                }
-                val svcIntent = Intent(context, AudioEngineService::class.java).apply {
-                    action = AudioEngineService.ACTION_START_PARTY_CAST
-                    putExtra("PROJECTION_RESULT_CODE", result.resultCode)
-                    putExtra("PROJECTION_DATA", resultData)
-                    putExtra("TARGET_HOSTS", if (snap.forwardPartyToPc) snap.hostAddress else "")
-                    putExtra("PIN", cleanPin)
-                    putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
-                }
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(svcIntent)
-                    } else {
-                        context.startService(svcIntent)
+                val appCtx = context.applicationContext
+                val startErr: Exception? = withContext(kotlinx.coroutines.NonCancellable) {
+                    val targetUids = withContext(Dispatchers.IO) {
+                        resolveSelectedUids(appCtx, snap.partyCapturePackages)
                     }
-                    vm.update { it.copy(castPhoneInternalAudio = true) }
-                } catch (err: Exception) {
-                    vm.update { it.copy(castPhoneInternalAudio = false) }
+                    val svcIntent = Intent(appCtx, AudioEngineService::class.java).apply {
+                        action = AudioEngineService.ACTION_START_PARTY_CAST
+                        putExtra("PROJECTION_RESULT_CODE", result.resultCode)
+                        putExtra("PROJECTION_DATA", resultData)
+                        putExtra("TARGET_HOSTS", if (snap.forwardPartyToPc) snap.hostAddress else "")
+                        putExtra("PIN", cleanPin)
+                        putExtra(AudioEngineService.EXTRA_TARGET_UIDS, targetUids)
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            appCtx.startForegroundService(svcIntent)
+                        } else {
+                            appCtx.startService(svcIntent)
+                        }
+                        vm.update { it.copy(castPhoneInternalAudio = true) }
+                        null
+                    } catch (err: Exception) {
+                        vm.update { it.copy(castPhoneInternalAudio = false) }
+                        err
+                    }
+                }
+                if (startErr != null) {
                     snackbarHostState.showSnackbar(
-                        "Unable to start Party Mode: ${err.message ?: err.javaClass.simpleName}"
+                        "Unable to start Party Mode: ${startErr.message ?: startErr.javaClass.simpleName}"
                     )
                 }
             }
@@ -1518,7 +1525,7 @@ private fun MainScreenContent(
                         },
                         onPreampChanged = { v ->
                             vm.update { it.copy(preampGainDb = v) }
-                            applyDspLive(updatePreamp = true)
+                            applyDspLive()
                         },
                         onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
                         onSelectStreamPreset = { preset -> selectStreamPreset(preset) },
@@ -1698,7 +1705,7 @@ private fun MainScreenContent(
             dolbyEffects = state.dolbyEffects,
             onPreampChanged = { v ->
                 vm.update { it.copy(preampGainDb = v) }
-                applyDspLive(updatePreamp = true)
+                applyDspLive()
             },
             onPreampFinished = { syncAndSaveDsp(updatePreamp = true) },
             onBassChanged = { v ->

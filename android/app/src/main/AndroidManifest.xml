@@ -78,7 +78,6 @@
             android:label="AudioShare Quick Connect">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.audioshare.ultra.widget.ACTION_TOGGLE_CONNECT" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
