@@ -19,9 +19,11 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
-  # 1. Build Linux x86_64 GUI & CLI (.tar.gz, .deb, .rpm, .AppImage, standalone CLI)
+  # 1. Build Linux x86_64 GUI & CLI (.tar.gz bundle, .deb, .rpm, GUI .AppImage, standalone CLI)
   build-linux:
     runs-on: ubuntu-24.04
     steps:
@@ -66,7 +68,7 @@ jobs:
       - name: Run Workspace Tests (release gate, locked)
         run: cargo test --workspace --release --locked
 
-      - name: Build Linux Release Binaries (.tar.gz, .deb, .rpm, .AppImage + standalone CLI)
+      - name: Build Linux Release Binaries (bundle .tar.gz, .deb, .rpm, GUI .AppImage + standalone CLI)
         run: |
           set -euo pipefail
           cargo build --release --locked -p audioshare-desktop-gui -p audioshare-cli
@@ -77,13 +79,13 @@ jobs:
           PKG_VER="${VER//-/\~}"
           ICON_SRC="assets/icons/app-icon-studio-bridge.svg"
 
-          # 1. Tarball (.tar.gz) + Direct standalone CLI binary
+          # 1. Portable bundle (.tar.gz containing GUI + CLI) + direct standalone CLI binary
           mkdir -p dist-linux
           cp target/release/audioshare-gui dist-linux/
           cp target/release/as-ultra dist-linux/
-          tar -czvf audioshare-ultra-linux-x86_64.tar.gz -C dist-linux .
-          cp target/release/as-ultra as-ultra-linux-x86_64
-          chmod +x as-ultra-linux-x86_64
+          tar -czvf audioshare-ultra-linux-x86_64-bundle.tar.gz -C dist-linux .
+          cp target/release/as-ultra audioshare-ultra-cli-linux-x86_64
+          chmod +x audioshare-ultra-cli-linux-x86_64
 
           # 2. Debian package (.deb) — installs GUI + CLI + desktop entry + icon
           PKG="dist-deb/audioshare-ultra_${PKG_VER}_amd64"
@@ -98,7 +100,7 @@ jobs:
           Architecture: amd64
           Depends: libasound2t64 | libasound2, pulseaudio-utils | pipewire-pulse
           Maintainer: AudioShare Ultra Contributors
-          Description: Low-latency wireless and USB studio audio router
+          Description: Low-latency wireless and USB studio audio router (GUI + CLI)
           EOF
           cat > "$PKG/usr/share/applications/audioshare-ultra.desktop" <<EOF
           [Desktop Entry]
@@ -122,7 +124,7 @@ jobs:
           Name:           audioshare-ultra
           Version:        ${PKG_VER}
           Release:        1
-          Summary:        Low-latency wireless and USB studio audio router
+          Summary:        Low-latency wireless and USB studio audio router (GUI + CLI)
           License:        GPL-3.0-only
           URL:            https://github.com/esconer/audioshare-ultra
           Requires:       alsa-lib
@@ -158,7 +160,7 @@ jobs:
           rpmbuild --define "_topdir $RPM_TOP" --target x86_64 -bb "$RPM_TOP/SPECS/audioshare-ultra.spec"
           cp "$RPM_TOP/RPMS/x86_64/audioshare-ultra-${PKG_VER}-1.x86_64.rpm" .
 
-          # 4. AppImage (.AppImage) — bundles GUI + CLI with smart AppRun dispatch
+          # 4. GUI AppImage (.AppImage) — launches GUI by default, dispatches CLI subcommands to as-ultra
           APPDIR="dist-appimage/AudioShareUltra.AppDir"
           mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
           cp target/release/audioshare-gui target/release/as-ultra "$APPDIR/usr/bin/"
@@ -194,20 +196,20 @@ jobs:
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
           ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
-            "$APPDIR" "audioshare-ultra-${VER}-x86_64.AppImage"
-          chmod +x "audioshare-ultra-${VER}-x86_64.AppImage"
+            "$APPDIR" "audioshare-ultra-gui-${VER}-x86_64.AppImage"
+          chmod +x "audioshare-ultra-gui-${VER}-x86_64.AppImage"
 
       - uses: actions/upload-artifact@v6
         with:
           name: audioshare-ultra-linux-x86_64
           path: |
-            audioshare-ultra-linux-x86_64.tar.gz
+            audioshare-ultra-linux-x86_64-bundle.tar.gz
             audioshare-ultra_*.deb
             audioshare-ultra-*.rpm
-            audioshare-ultra-*-x86_64.AppImage
-            as-ultra-linux-x86_64
+            audioshare-ultra-gui-*-x86_64.AppImage
+            audioshare-ultra-cli-linux-x86_64
 
-  # 2. Build Windows x86_64 GUI & CLI (.zip + direct GUI .exe + direct CLI .exe)
+  # 2. Build Windows x86_64 GUI & CLI (.zip bundle + direct GUI .exe + direct CLI .exe)
   build-windows:
     runs-on: windows-latest
     steps:
@@ -220,23 +222,48 @@ jobs:
       - name: Windows Workspace Tests (locked)
         run: cargo test --workspace --locked
 
-      - name: Build Windows Release Binaries (.zip + direct .exe GUI & CLI)
+      - name: Build & Optionally Authenticode-Sign Windows Release Binaries
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
           cargo build --release --locked -p audioshare-desktop-gui -p audioshare-cli
-          mkdir dist-win
-          cp target/release/audioshare-gui.exe dist-win/
-          cp target/release/as-ultra.exe dist-win/
-          Compress-Archive -Path dist-win/* -DestinationPath audioshare-ultra-windows-x86_64.zip
-          cp target/release/audioshare-gui.exe audioshare-ultra-windows-x86_64.exe
-          cp target/release/as-ultra.exe as-ultra-windows-x86_64.exe
+
+          $guiBin = "target/release/audioshare-gui.exe"
+          $cliBin = "target/release/as-ultra.exe"
+
+          # Optional Authenticode signing when a PFX code-signing certificate secret is configured
+          if ($env:WINDOWS_CERT_BASE64) {
+            $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse |
+              Where-Object { $_.FullName -match "\\x64\\" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+            foreach ($bin in @($guiBin, $cliBin)) {
+              & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+            }
+            Remove-Item -Force $certPath
+          }
+
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item $guiBin dist-win/audioshare-gui.exe
+          Copy-Item $cliBin dist-win/as-ultra.exe
+          Compress-Archive -Path dist-win/* -DestinationPath audioshare-ultra-windows-x86_64-bundle.zip -Force
+          Copy-Item $guiBin audioshare-ultra-gui-windows-x86_64.exe
+          Copy-Item $cliBin audioshare-ultra-cli-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v6
         with:
           name: audioshare-ultra-windows-x86_64
           path: |
-            audioshare-ultra-windows-x86_64.zip
-            audioshare-ultra-windows-x86_64.exe
-            as-ultra-windows-x86_64.exe
+            audioshare-ultra-windows-x86_64-bundle.zip
+            audioshare-ultra-gui-windows-x86_64.exe
+            audioshare-ultra-cli-windows-x86_64.exe
 
   # 3. Build Signed Android APK (Rust NDK AAudio + Jetpack Compose)
   build-android:
@@ -306,7 +333,7 @@ jobs:
           name: audioshare-ultra-android-apk
           path: audioshare-ultra-android.apk
 
-  # 4. Publish GitHub Release (Runs on tags, pushes to main, and manual workflow dispatch)
+  # 4. Sign All Release Assets (Sigstore Cosign + Build Provenance + Optional GPG/RPM) & Publish
   publish-release:
     needs: [build-linux, build-windows, build-android]
     if: always() && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-android.result == 'success' && inputs.skip_publish != true
@@ -321,11 +348,56 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Resolve release tag and checksum artifacts
+      - name: Install Cosign for Keyless Signing of All Assets
+        uses: sigstore/cosign-installer@v3
+
+      - name: Optional GPG & Native RPM Header Signing (if GPG_PRIVATE_KEY is configured)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "GPG_PRIVATE_KEY not configured; skipping optional GPG/.asc + rpmsign step (Cosign + SLSA attestations still sign all assets)."
+            exit 0
+          fi
+
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg rpm
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+          if [ -z "${KEY_ID}" ]; then
+            echo "ERROR: Failed to resolve imported GPG key ID" >&2
+            exit 1
+          fi
+
+          # Native RPM package signature when .rpm exists
+          for rpm_file in release-assets/*.rpm; do
+            [ -f "$rpm_file" ] || continue
+            rpmsign --define "_gpg_name ${KEY_ID}" \
+              --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file /dev/stdin -u %{_gpg_name} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+              --addsign "$rpm_file" <<< "${GPG_PASSPHRASE}"
+          done
+
+          # Export public key + detached armored signatures (.asc) for every release asset
+          gpg --armor --export "${KEY_ID}" > release-assets/RELEASE-SIGNING-KEY.asc
+          for asset in release-assets/*; do
+            [ -f "$asset" ] || continue
+            case "$asset" in
+              *.asc|*.sigstore.json|*/SHA256SUMS.txt) continue ;;
+            esac
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --armor --detach-sign --local-user "${KEY_ID}" \
+              --output "${asset}.asc" "$asset"
+          done
+
+      - name: Resolve release tag, generate SHA256SUMS.txt, and Sign All Assets with Cosign
         id: release_meta
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          set -euo pipefail
           TAG="${INPUT_TAG}"
           if [ -z "$TAG" ]; then
             if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
@@ -337,9 +409,47 @@ jobs:
           fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Publishing release for tag: ${TAG}"
+
           cd release-assets
-          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+          # Checksum all primary release binaries/packages (excluding signature sidecars)
+          find . -maxdepth 1 -type f \
+            ! -name 'SHA256SUMS.txt' \
+            ! -name 'SHA256SUMS.txt.*' \
+            ! -name '*.sigstore.json' \
+            ! -name '*.asc' \
+            -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          # Optional GPG signature on SHA256SUMS.txt itself
+          if [ -n "${GPG_PRIVATE_KEY}" ]; then
+            KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --armor --detach-sign --local-user "${KEY_ID}" \
+              --output SHA256SUMS.txt.asc SHA256SUMS.txt
+          fi
+
+          # Keyless Sigstore Cosign signature bundle (.sigstore.json) for EVERY asset + SHA256SUMS.txt
+          for asset in *; do
+            [ -f "$asset" ] || continue
+            case "$asset" in
+              *.sigstore.json|*.asc) continue ;;
+            esac
+            cosign sign-blob --yes --bundle "${asset}.sigstore.json" "$asset"
+          done
+
+      - name: Generate GitHub SLSA Build Provenance Attestations for All Release Assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.AppImage
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.apk
+            release-assets/audioshare-ultra-cli-linux-x86_64
+            release-assets/SHA256SUMS.txt
 
       - name: Create pre-release / release
         uses: softprops/action-gh-release@v2
