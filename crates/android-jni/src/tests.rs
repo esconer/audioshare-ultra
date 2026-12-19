@@ -1337,6 +1337,71 @@ fn test_party_peers_snapshot_serialization_empty_and_multi_peer() {
     );
 }
 
+#[test]
+fn test_fill_party_peers_snapshot_deterministic_dedup_and_overflow() {
+    let base = Instant::now();
+    let older = base;
+    let newer = base + Duration::from_millis(50);
+
+    let mut peers: HashMap<SocketAddr, PartyPeerState> = HashMap::new();
+    // Insert 18 unique IPs (> MAX_PARTY_PEERS = 16) plus duplicate ports on both
+    // an early IP and an overflow IP to verify deterministic winner selection.
+    for i in 1..=18u8 {
+        let addr: SocketAddr = format!("10.0.0.{}:65530", i).parse().unwrap();
+        peers.insert(
+            addr,
+            PartyPeerState {
+                last_seen: older,
+                delay_ms: 40,
+                fec_permille: 10,
+                gain_db: -6.0,
+                delay_trim_ms: -10,
+                feedback_replay: FeedbackReplayWindow::default(),
+            },
+        );
+    }
+    // Duplicate port on IP #1 with higher delay_ms wins all fields
+    peers.insert(
+        "10.0.0.1:65531".parse().unwrap(),
+        PartyPeerState {
+            last_seen: older,
+            delay_ms: 90,
+            fec_permille: 25,
+            gain_db: -2.0,
+            delay_trim_ms: 15,
+            feedback_replay: FeedbackReplayWindow::default(),
+        },
+    );
+    // Duplicate port on IP #18 (overflow idx >= 16) with equal delay_ms but newer last_seen wins
+    peers.insert(
+        "10.0.0.18:65531".parse().unwrap(),
+        PartyPeerState {
+            last_seen: newer,
+            delay_ms: 40,
+            fec_permille: 77,
+            gain_db: -1.5,
+            delay_trim_ms: 20,
+            feedback_replay: FeedbackReplayWindow::default(),
+        },
+    );
+
+    let mut out = Vec::new();
+    fill_party_peers_snapshot(&peers, &mut out);
+    assert_eq!(out.len(), 18);
+
+    let ip1 = out.iter().find(|s| s.ip == "10.0.0.1".parse::<IpAddr>().unwrap()).unwrap();
+    assert_eq!(ip1.delay_ms, 90);
+    assert_eq!(ip1.fec_permille, 25);
+    assert!((ip1.gain_db - (-2.0)).abs() < 1e-6);
+    assert_eq!(ip1.delay_trim_ms, 15);
+
+    let ip18 = out.iter().find(|s| s.ip == "10.0.0.18".parse::<IpAddr>().unwrap()).unwrap();
+    assert_eq!(ip18.delay_ms, 40);
+    assert_eq!(ip18.fec_permille, 77);
+    assert!((ip18.gain_db - (-1.5)).abs() < 1e-6);
+    assert_eq!(ip18.delay_trim_ms, 20);
+}
+
 static PARTY_TRIM_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]

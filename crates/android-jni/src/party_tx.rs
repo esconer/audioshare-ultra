@@ -644,29 +644,38 @@ pub(crate) fn fill_party_peers_snapshot(
 ) {
     out.clear();
     let mut seen_last: [Option<Instant>; MAX_PARTY_PEERS] = [None; MAX_PARTY_PEERS];
+    let mut overflow_seen: Vec<Instant> = Vec::new();
     for (addr, state) in peers {
         let ip = addr.ip();
         let gain_db = sanitize_party_peer_gain_db(state.gain_db);
         let delay_trim_ms = sanitize_party_peer_delay_trim_ms(state.delay_trim_ms as i32);
         if let Some(idx) = out.iter().position(|snap| snap.ip == ip) {
             let existing = &mut out[idx];
-            let prev_seen = seen_last.get(idx).copied().flatten();
+            let prev_seen = if idx < MAX_PARTY_PEERS {
+                seen_last[idx]
+            } else {
+                overflow_seen.get(idx - MAX_PARTY_PEERS).copied()
+            };
             if state.delay_ms > existing.delay_ms
                 || (state.delay_ms == existing.delay_ms
                     && prev_seen.is_none_or(|t| state.last_seen > t))
             {
                 existing.delay_ms = state.delay_ms;
                 existing.fec_permille = state.fec_permille;
-                if let Some(slot) = seen_last.get_mut(idx) {
-                    *slot = Some(state.last_seen);
+                existing.gain_db = gain_db;
+                existing.delay_trim_ms = delay_trim_ms;
+                if idx < MAX_PARTY_PEERS {
+                    seen_last[idx] = Some(state.last_seen);
+                } else if let Some(slot) = overflow_seen.get_mut(idx - MAX_PARTY_PEERS) {
+                    *slot = state.last_seen;
                 }
             }
-            existing.gain_db = gain_db;
-            existing.delay_trim_ms = delay_trim_ms;
         } else {
             let idx = out.len();
-            if let Some(slot) = seen_last.get_mut(idx) {
-                *slot = Some(state.last_seen);
+            if idx < MAX_PARTY_PEERS {
+                seen_last[idx] = Some(state.last_seen);
+            } else {
+                overflow_seen.push(state.last_seen);
             }
             out.push(PartyPeerSnapshot {
                 ip,

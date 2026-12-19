@@ -1,7 +1,6 @@
 package com.audioshare.ultra.service
 
 import com.audioshare.ultra.service.AudioEngineService.Companion.*
-import android.app.Service
 
 import android.app.*
 import android.content.Context
