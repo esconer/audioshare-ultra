@@ -8,8 +8,11 @@ use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, LipsyncSessionTracker,
 };
 use audioshare_host_engine::discovery_and_os::{
-    AdbUsbWatcher, DiscoveryBeacon, VirtualSpeakerAndRadioGuard,
+    AdbUsbWatcher, DiscoveredHost, DiscoveryBeacon, DiscoveryScanner,
+    VirtualSpeakerAndRadioGuard, DISCOVERY_PORT,
 };
+use clap::{ArgAction, CommandFactory, Parser, Subcommand};
+use serde::Serialize;
 use audioshare_host_engine::{
     is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostEngine, HostTelemetry,
     DEFAULT_PORT,
@@ -78,54 +81,321 @@ fn install_shutdown_handler() {
     }
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "as-ultra",
+    about = "AudioShare Ultra — Hard Real-Time Lossless Audio Engine",
+    long_about = None
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the AudioShare Ultra audio host
+    Host(HostArgs),
+    /// Connect to an AudioShare Ultra host
+    Client(ClientArgs),
+    /// Run Wi-Fi Loss & Latency Benchmark
+    Benchmark(BenchmarkArgs),
+    /// Run deterministic end-to-end clock-drift and packet-loss soak test
+    Soak(SoakArgs),
+    /// Discover AudioShare Ultra hosts advertising on the local network
+    Discover(DiscoverArgs),
+}
+
+#[derive(Debug, clap::Args, Clone, PartialEq, Eq)]
+struct HostArgs {
+    /// Emit a built-in test tone instead of live system audio capture
+    #[arg(long)]
+    test_tone: bool,
+    /// Optimize host framing for wired USB ADB or USB Tethering (1 sf / 2.5 ms)
+    #[arg(long)]
+    usb: bool,
+    /// Use the zero-lookahead pure-Rust VBR fallback instead of Opus RLD
+    #[arg(long)]
+    vbr: bool,
+    /// Route system audio through the virtual speaker
+    #[arg(long)]
+    virtual_speaker: bool,
+    /// Encrypt the session with the given pairing PIN
+    #[arg(
+        long = "pin",
+        value_name = "PIN",
+        action = ArgAction::Append,
+        value_parser = parse_pin_value
+    )]
+    pins: Vec<String>,
+    /// Select streaming preset: balanced (default), gaming, or audiophile
+    #[arg(
+        long = "preset",
+        value_name = "MODE",
+        default_value = "balanced",
+        overrides_with = "preset",
+        value_parser = parse_stream_preset
+    )]
+    preset: StreamPreset,
+    /// Show the live component latency breakdown (alias: --debug)
+    #[arg(long = "latency-debug", alias = "debug")]
+    latency_debug: bool,
+}
+
+#[derive(Debug, clap::Args, Clone, PartialEq, Eq)]
+struct ClientArgs {
+    /// Host address (IP or IP:PORT; defaults to 127.0.0.1:65530)
+    #[arg(
+        value_name = "target",
+        default_value = "127.0.0.1:65530",
+        value_parser = parse_client_target
+    )]
+    target: SocketAddr,
+    /// Encrypt the session with the given pairing PIN
+    #[arg(
+        long = "pin",
+        value_name = "PIN",
+        action = ArgAction::Append,
+        value_parser = parse_pin_value
+    )]
+    pins: Vec<String>,
+    /// Select streaming preset: balanced (default), gaming, or audiophile
+    #[arg(
+        long = "preset",
+        value_name = "MODE",
+        default_value = "balanced",
+        overrides_with = "preset",
+        value_parser = parse_stream_preset
+    )]
+    preset: StreamPreset,
+    /// Show the live component latency breakdown (alias: --debug)
+    #[arg(long = "latency-debug", alias = "debug")]
+    latency_debug: bool,
+}
+
+#[derive(Debug, clap::Args, Clone, Copy, PartialEq, Eq)]
+struct BenchmarkArgs {
+    /// Also benchmark Opus RLD codec
+    #[arg(long = "opus")]
+    include_opus: bool,
+    /// Emit machine-readable JSON output on stdout
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args, Clone, Copy, PartialEq, Eq)]
+struct SoakArgs {
+    /// Duration in seconds (>= 1, default 60)
+    #[arg(long, default_value_t = 60, value_parser = parse_soak_seconds)]
+    seconds: u32,
+    /// Simulated clock drift in ppm (default -200)
+    #[arg(long = "drift-ppm", default_value_t = -200, allow_hyphen_values = true)]
+    drift_ppm: i32,
+    /// Simulated packet loss % (0..=100, default 3)
+    #[arg(long = "loss-pct", default_value_t = 3, value_parser = parse_soak_loss_pct)]
+    loss_pct: u32,
+    /// Use Opus RLD codec instead of LPC+FEC
+    #[arg(long = "opus")]
+    use_opus: bool,
+    /// Emit machine-readable JSON output on stdout
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args, Clone, Copy, PartialEq, Eq)]
+struct DiscoverArgs {
+    /// Discovery scan timeout in milliseconds (>= 100, default 2000)
+    #[arg(long = "timeout-ms", default_value_t = 2000, value_parser = parse_discover_timeout_ms)]
+    timeout_ms: u64,
+    /// Emit machine-readable JSON output on stdout
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OpusBenchmarkJson {
+    subframes: u16,
+    cpu_time_us: f64,
+    cpu_us_per_frame: f64,
+    lookahead_ms: f64,
+    raw_bytes: usize,
+    encoded_bytes: usize,
+    size_reduction_pct: f64,
+    decoded_frames: u32,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BenchmarkJsonOutput {
+    status: &'static str,
+    subframes: u16,
+    audio_ms: f64,
+    cpu_time_us: f64,
+    cpu_us_per_frame: f64,
+    lookahead_ms: f64,
+    raw_bytes: usize,
+    compressed_bytes: usize,
+    size_reduction_pct: f64,
+    simulated_drops: u32,
+    lossless_played: u32,
+    fec_healed: u32,
+    unrecovered_drops: u32,
+    recovery_summary: String,
+    opus: Option<OpusBenchmarkJson>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SoakJsonOutput {
+    status: &'static str,
+    seconds: u32,
+    drift_ppm: i32,
+    loss_pct: u32,
+    codec: &'static str,
+    played_real: u64,
+    plc_frames: u64,
+    resync_stops: u64,
+    dac_underruns: u64,
+    locked_ppm: i32,
+    failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DiscoveredHostJson {
+    hostname: String,
+    addr: String,
+    is_usb: bool,
+    encrypted: bool,
+    mac: Option<String>,
+}
+
+impl DiscoveredHostJson {
+    fn from_host(host: &DiscoveredHost, mac: Option<String>) -> Self {
+        Self {
+            hostname: host.hostname.clone(),
+            addr: host.addr.to_string(),
+            is_usb: host.is_usb,
+            encrypted: host.encrypted,
+            mac,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DiscoverJsonOutput {
+    port: u16,
+    timeout_ms: u64,
+    hosts: Vec<DiscoveredHostJson>,
+}
+
+fn parse_pin_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") || trimmed == "-h" {
+        return Err("`--pin` requires a non-empty PIN value.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_soak_seconds(raw: &str) -> Result<u32, String> {
+    let secs = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid value for --seconds: '{}'", raw))?;
+    if secs == 0 {
+        return Err("--seconds must be >= 1".to_string());
+    }
+    Ok(secs)
+}
+
+fn parse_soak_loss_pct(raw: &str) -> Result<u32, String> {
+    let pct = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid value for --loss-pct: '{}'", raw))?;
+    if pct > 100 {
+        return Err(format!("--loss-pct must be between 0 and 100, got {}", pct));
+    }
+    Ok(pct)
+}
+
+fn parse_discover_timeout_ms(raw: &str) -> Result<u64, String> {
+    let ms = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid value for --timeout-ms: '{}'", raw))?;
+    if ms < 100 {
+        return Err(format!("--timeout-ms must be >= 100, got {}", ms));
+    }
+    Ok(ms)
+}
+
+fn latency_debug_from_flag_or_env(flag: bool) -> bool {
+    flag || std::env::var("AUDIOSHARE_LATENCY_DEBUG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn main() {
     install_shutdown_handler();
-    let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() >= 2
+        && matches!(
+            raw_args[1].as_str(),
+            "host" | "client" | "benchmark" | "soak" | "discover"
+        )
+        && has_help_flag(&raw_args[2..])
+    {
+        print_usage();
+        return;
+    }
+    let cli = match Cli::try_parse_from(&raw_args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = err.print();
+            std::process::exit(code);
+        }
+    };
 
-    match cmd {
-        "host" => run_host(&args[2..]),
-        "client" => run_client(&args[2..]),
-        "benchmark" => run_wifi_torture_benchmark(&args[2..]),
-        "soak" => run_soak_cli(&args[2..]),
-        "help" | "--help" | "-h" => print_usage(),
-        other => {
-            eprintln!("Unknown command: {}", other);
+    match cli.command {
+        None => {
             print_usage();
-            std::process::exit(2);
+        }
+        Some(Commands::Host(args)) => run_host_cmd(&args),
+        Some(Commands::Client(args)) => run_client_cmd(&args),
+        Some(Commands::Benchmark(args)) => {
+            let code = execute_benchmark_cmd(args, &CLI_STOP);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Soak(args)) => {
+            let code = execute_soak_cmd(args, &CLI_STOP);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Commands::Discover(args)) => {
+            let code = execute_discover_cmd(args, &CLI_STOP);
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
     }
 }
 
 fn print_usage() {
-    println!("================================================================");
-    println!("  AudioShare Ultra — Hard Real-Time Lossless Audio Engine");
-    println!("================================================================");
-    println!("Usage:");
-    println!("  as-ultra host [--test-tone] [--usb] [--virtual-speaker] [--pin <PIN>] [--preset <balanced|gaming|audiophile>] [--vbr] [--latency-debug]");
-    println!("  as-ultra client <host-ip[:port]> [--pin <PIN>] [--preset <balanced|gaming|audiophile>] [--latency-debug]");
-    println!("  as-ultra benchmark [--opus]           Run Wi-Fi Loss & Latency Benchmark");
-    println!("  as-ultra soak [--seconds N] [--drift-ppm D] [--loss-pct P] [--opus]");
+    let mut cmd = Cli::command();
+    let _ = cmd.print_help();
     println!();
-    println!("  --preset <MODE>   Select streaming preset: balanced (default), gaming, or audiophile.");
-    println!("  --usb             Optimize host framing for wired USB ADB or USB Tethering (1 sf / 2.5 ms).");
-    println!("  --opus            In `benchmark`/`soak`, also use or benchmark Opus RLD.");
-    println!("  --latency-debug   Show the live component latency breakdown (alias: --debug).");
-    println!("                    Also enabled by AUDIOSHARE_LATENCY_DEBUG=1.");
-    println!("  --vbr             Use the zero-lookahead pure-Rust VBR fallback instead");
-    println!("                    of the default bundled Opus RLD compressed codec.");
-    println!("  --pin <PIN>       Encrypt the session with the given pairing PIN.");
-    println!("  --virtual-speaker Route system audio through the virtual speaker.");
-    println!("  --seconds <N>     In `soak`, duration in seconds (>= 1, default 60).");
-    println!("  --drift-ppm <D>   In `soak`, simulated clock drift in ppm (default -200).");
-    println!("  --loss-pct <P>    In `soak`, simulated packet loss % (0..=100, default 3).");
 }
 
+#[cfg(test)]
 fn has_latency_debug_flag(args: &[String]) -> bool {
     args.iter()
         .any(|a| a == "--latency-debug" || a == "--debug")
 }
 
+#[cfg(test)]
 fn latency_debug_enabled(args: &[String]) -> bool {
     has_latency_debug_flag(args)
         || std::env::var("AUDIOSHARE_LATENCY_DEBUG")
@@ -137,6 +407,7 @@ fn latency_debug_enabled(args: &[String]) -> bool {
 /// or attached via `=` (e.g. `--pin=4829` -> "4829").
 /// Trims whitespace and rejects empty or flag-like (`--...`) values so a
 /// missing PIN such as `--pin --test-tone` cannot become a bogus secret.
+#[cfg(test)]
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let eq_prefix = format!("{flag}=");
     let mut found: Option<&'a str> = None;
@@ -164,6 +435,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 /// True if any `--pin` or `--pin=` occurrence on the command line lacks a valid
 /// non-empty value (prevents a silent security downgrade to unencrypted).
+#[cfg(test)]
 fn has_missing_pin_value(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
@@ -201,6 +473,7 @@ fn parse_stream_preset(raw: &str) -> Result<StreamPreset, String> {
 
 /// Extract and validate `--preset <MODE>` or `--preset=<MODE>` across all
 /// occurrences in `args`, defaulting to [`StreamPreset::Balanced`].
+#[cfg(test)]
 fn extract_preset_arg(args: &[String]) -> Result<StreamPreset, String> {
     let mut preset = StreamPreset::Balanced;
     let mut i = 0;
@@ -225,6 +498,7 @@ fn extract_preset_arg(args: &[String]) -> Result<StreamPreset, String> {
 
 /// Strictly validate `host` CLI arguments so misspelled flags (e.g. `--pni 4829`)
 /// never silently downgrade a session to unencrypted.
+#[cfg(test)]
 fn validate_session_args(
     args: &[String],
     pin_err: &str,
@@ -256,6 +530,7 @@ fn validate_session_args(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_host_args(args: &[String]) -> Result<(), String> {
     validate_session_args(
         args,
@@ -267,6 +542,7 @@ fn validate_host_args(args: &[String]) -> Result<(), String> {
 
 /// Strictly validate `client` CLI arguments so misspelled flags or stray
 /// positional tokens never silently downgrade a session to unencrypted.
+#[cfg(test)]
 fn validate_client_args(args: &[String]) -> Result<(), String> {
     validate_session_args(
         args,
@@ -304,6 +580,7 @@ fn has_help_flag(args: &[String]) -> bool {
     false
 }
 
+#[cfg(test)]
 fn client_target(args: &[String]) -> &str {
     // Skip values consumed by `--pin <PIN>` / `--preset <MODE>` so they are
     // never mistaken for the host address (e.g. `client --preset gaming 192.168.1.5`).
@@ -344,6 +621,7 @@ fn parse_client_target(raw: &str) -> Result<SocketAddr, String> {
 
 /// Validate and resolve the `client` target address, returning CLI usage exit
 /// code `2` on invalid host addresses.
+#[cfg(test)]
 fn resolve_client_target_for_cli(args: &[String]) -> Result<SocketAddr, (i32, String)> {
     validate_client_args(args).map_err(|e| (2, e))?;
     parse_client_target(client_target(args)).map_err(|e| (2, e))
@@ -363,24 +641,15 @@ fn apply_host_preset_telemetry(telemetry: &HostTelemetry, preset: StreamPreset) 
         .store(preset.enables_gaming_lock(), Ordering::Relaxed);
 }
 
-fn run_host(args: &[String]) {
-    if has_help_flag(args) {
-        print_usage();
-        return;
-    }
-    if let Err(e) = validate_host_args(args) {
-        eprintln!("Error: {}", e);
-        print_usage();
-        std::process::exit(2);
-    }
-    let use_test_tone = args.iter().any(|a| a == "--test-tone");
-    let usb_mode = args.iter().any(|a| a == "--usb");
+fn run_host_cmd(args: &HostArgs) {
+    let use_test_tone = args.test_tone;
+    let usb_mode = args.usb;
     // Opus RLD is the default; `--vbr` opts out to the pure-Rust VBR fallback.
-    let use_opus = !args.iter().any(|a| a == "--vbr");
-    let virtual_speaker = args.iter().any(|a| a == "--virtual-speaker");
-    let pin = flag_value(args, "--pin");
-    let preset = extract_preset_arg(args).unwrap_or(StreamPreset::Balanced);
-    let latency_debug = latency_debug_enabled(args);
+    let use_opus = !args.vbr;
+    let virtual_speaker = args.virtual_speaker;
+    let pin = args.pins.last().map(|s| s.as_str());
+    let preset = args.preset;
+    let latency_debug = latency_debug_from_flag_or_env(args.latency_debug);
 
     println!("================================================================");
     println!("  AudioShare Ultra Host — Starting Real-Time Engine");
@@ -544,28 +813,11 @@ fn run_host(args: &[String]) {
     drop(os_guard);
 }
 
-fn run_client(args: &[String]) {
-    if has_help_flag(args) {
-        print_usage();
-        return;
-    }
-    if let Err(e) = validate_client_args(args) {
-        eprintln!("Error: {}", e);
-        print_usage();
-        std::process::exit(2);
-    }
-    let latency_debug = latency_debug_enabled(args);
-    let pin = flag_value(args, "--pin");
-    let preset = extract_preset_arg(args).unwrap_or(StreamPreset::Balanced);
-    // Allow `client --latency-debug 192.168.1.5` as well as the address first.
-    let server_addr = match resolve_client_target_for_cli(args) {
-        Ok(addr) => addr,
-        Err((code, msg)) => {
-            eprintln!("Error: {}", msg);
-            print_usage();
-            std::process::exit(code);
-        }
-    };
+fn run_client_cmd(args: &ClientArgs) {
+    let latency_debug = latency_debug_from_flag_or_env(args.latency_debug);
+    let pin = args.pins.last().map(|s| s.as_str());
+    let preset = args.preset;
+    let server_addr = args.target;
 
     // Loopback + legacy and randomized Android USB-tethering subnets.
     let is_usb_or_local = is_usb_subnet_ip(server_addr.ip());
@@ -650,22 +902,19 @@ fn run_client(args: &[String]) {
     println!("\n[*] Shutting down client cleanly...");
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BenchmarkArgs {
-    include_opus: bool,
-}
-
+#[cfg(test)]
 fn parse_benchmark_args(args: &[String]) -> Result<BenchmarkArgs, String> {
-    let mut include_opus = false;
-    for arg in args {
-        match arg.as_str() {
-            "--opus" => include_opus = true,
-            other => {
-                return Err(format!("Unknown or unexpected benchmark argument: '{}'", other));
-            }
-        }
+    let mut argv = Vec::with_capacity(args.len() + 2);
+    argv.push("as-ultra".to_string());
+    argv.push("benchmark".to_string());
+    argv.extend_from_slice(args);
+    match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Some(Commands::Benchmark(parsed)),
+        }) => Ok(parsed),
+        Ok(_) => Err("Expected benchmark subcommand".to_string()),
+        Err(e) => Err(e.to_string()),
     }
-    Ok(BenchmarkArgs { include_opus })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -750,33 +999,118 @@ fn run_opus_benchmark_pass(
 
 /// Automated Torture Benchmark: Simulates 1,000 subframes (2.5 seconds of 48kHz stereo audio)
 /// over a harsh Wi-Fi link with 10.7% random & burst packet drops and measures codec speed + recovery rate.
-fn run_wifi_torture_benchmark(args: &[String]) {
-    let code = run_wifi_torture_benchmark_with_stop(args, &CLI_STOP);
-    if code != 0 {
-        std::process::exit(code);
-    }
+struct BenchmarkRunOutcome {
+    exit_code: i32,
+    elapsed: Duration,
+    opus_elapsed: Option<Duration>,
+    output: BenchmarkJsonOutput,
 }
 
-fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
-    if has_help_flag(args) {
-        print_usage();
-        return 0;
+fn execute_benchmark_cmd(bench_args: BenchmarkArgs, stop: &AtomicBool) -> i32 {
+    if !bench_args.json {
+        println!("================================================================");
+        println!("  AudioShare Ultra — Hardware & Wi-Fi Torture Benchmark");
+        println!("================================================================");
     }
-    let bench_args = match parse_benchmark_args(args) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            print_usage();
-            return 2;
+
+    let outcome = match run_benchmark_core(bench_args, stop) {
+        Ok(res) => res,
+        Err((err_code, msg)) => {
+            eprintln!("{}", msg);
+            return err_code;
         }
     };
-    println!("================================================================");
-    println!("  AudioShare Ultra — Hardware & Wi-Fi Torture Benchmark");
-    println!("================================================================");
+    let (code, elapsed, opus_elapsed, out) = (
+        outcome.exit_code,
+        outcome.elapsed,
+        outcome.opus_elapsed,
+        outcome.output,
+    );
 
+    if bench_args.json {
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("Failed to serialize benchmark JSON: {}", e);
+                return 1;
+            }
+        }
+        return code;
+    }
+
+    println!("  • Total Audio Processed     : 2,500 ms (1,000 x 2.5ms subframes)");
+    println!(
+        "  • Total CPU Time (Enc+Dec)  : {:.2?} ({:.2?} per 2.5ms frame!)",
+        elapsed,
+        elapsed / out.subframes as u32
+    );
+    println!("  • Codec Lookahead Delay     : 0.00 ms (Causal 2nd-Order LPC)");
+    println!(
+        "  • Lossless Size Reduction   : {:.1}% smaller than Raw PCM16 ({} KB -> {} KB)",
+        out.size_reduction_pct,
+        out.raw_bytes / 1024,
+        out.compressed_bytes / 1024
+    );
+    println!(
+        "  • Simulated Wi-Fi Drops     : {} dropped packets",
+        out.simulated_drops
+    );
+    println!(
+        "  • Lossless Frames Played    : {} frames (bit-exact)",
+        out.lossless_played
+    );
+    println!(
+        "  • Healed by [N-1]/[N-2] FEC : {} frames ({})",
+        out.fec_healed, out.recovery_summary
+    );
+    println!(
+        "  • Audible Dropouts/Clicks   : {} dropouts",
+        out.unrecovered_drops
+    );
+    if let Some(ref opus) = out.opus {
+        println!("----------------------------------------------------------------");
+        println!("  Opus RLD Codec Benchmark (256 kbps, 2.5 ms CELT Restricted-Low-Delay)");
+        println!(
+            "  • Opus CPU Time (Enc+Dec)   : {:.2?} ({:.1} µs per 2.5ms frame)",
+            opus_elapsed.unwrap_or_default(),
+            opus.cpu_us_per_frame
+        );
+        println!("  • Opus Codec Lookahead      : 2.50 ms (CELT RLD)");
+        println!(
+            "  • Opus Size Reduction       : {:.1}% smaller than Raw PCM16 ({} KB -> {} KB)",
+            opus.size_reduction_pct,
+            opus.raw_bytes / 1024,
+            opus.encoded_bytes / 1024
+        );
+        println!(
+            "  • Opus Decoded Frames       : {}/{}",
+            opus.decoded_frames, opus.subframes
+        );
+        if !opus.passed {
+            eprintln!(
+                "Benchmark failed: Opus decoded only {}/{} frames",
+                opus.decoded_frames, opus.subframes
+            );
+        }
+    }
+    println!("================================================================");
+    if out.unrecovered_drops != 0 {
+        eprintln!(
+            "  [FAIL] Zero audible dropouts SLA violated: {} unrecovered dropouts.",
+            out.unrecovered_drops
+        );
+    } else if code == 0 {
+        println!("  [PASS] All Hard Real-Time & Zero-Jitter SLAs Verified!");
+    }
+    code
+}
+
+fn run_benchmark_core(
+    bench_args: BenchmarkArgs,
+    stop: &AtomicBool,
+) -> Result<BenchmarkRunOutcome, (i32, String)> {
     if stop.load(Ordering::Acquire) {
-        eprintln!("\n[*] Benchmark interrupted.");
-        return 130;
+        return Err((130, "\n[*] Benchmark interrupted.".to_string()));
     }
 
     let total_subframes = 1_000u16;
@@ -800,8 +1134,7 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
     for (seq_idx, pcm_i16) in prebuilt_subframes.iter().enumerate() {
         let seq = seq_idx as u16;
         if stop.load(Ordering::Acquire) {
-            eprintln!("\n[*] Benchmark interrupted.");
-            return 130;
+            return Err((130, "\n[*] Benchmark interrupted.".to_string()));
         }
 
         let mut enc_lossless = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
@@ -863,90 +1196,86 @@ fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i
     }
 
     let elapsed = start_time.elapsed();
+    let cpu_time_us = elapsed.as_secs_f64() * 1_000_000.0;
+    let cpu_us_per_frame = cpu_time_us / f64::from(total_subframes);
     let ratio = 100.0 * (1.0 - (total_compressed_bytes as f64) / (total_raw_bytes as f64));
-
-    println!("  • Total Audio Processed     : 2,500 ms (1,000 x 2.5ms subframes)");
-    println!(
-        "  • Total CPU Time (Enc+Dec)  : {:.2?} ({:.2?} per 2.5ms frame!)",
-        elapsed,
-        elapsed / total_subframes as u32
-    );
-    println!("  • Codec Lookahead Delay     : 0.00 ms (Causal 2nd-Order LPC)");
-    println!(
-        "  • Lossless Size Reduction   : {:.1}% smaller than Raw PCM16 ({} KB -> {} KB)",
-        ratio,
-        total_raw_bytes / 1024,
-        total_compressed_bytes / 1024
-    );
-    println!(
-        "  • Simulated Wi-Fi Drops     : {} dropped packets",
-        simulated_network_drops
-    );
-    println!(
-        "  • Lossless Frames Played    : {} frames (bit-exact)",
-        lossless_played
-    );
     let recovery_summary = format_fec_recovery_summary(fec_healed, unrecovered_drops);
-    println!(
-        "  • Healed by [N-1]/[N-2] FEC : {} frames ({})",
-        fec_healed, recovery_summary
-    );
-    println!(
-        "  • Audible Dropouts/Clicks   : {} dropouts",
-        unrecovered_drops
-    );
+
+    let mut opus_elapsed = None;
+    let mut opus_json = None;
+    let mut opus_ok = true;
     if bench_args.include_opus {
-        println!("----------------------------------------------------------------");
-        println!("  Opus RLD Codec Benchmark (256 kbps, 2.5 ms CELT Restricted-Low-Delay)");
         match run_opus_benchmark_pass(total_subframes, stop) {
             Ok(None) => {
-                eprintln!("\n[*] Benchmark interrupted.");
-                return 130;
+                return Err((130, "\n[*] Benchmark interrupted.".to_string()));
             }
             Ok(Some(stats)) => {
                 let opus_ratio =
                     100.0 * (1.0 - (stats.encoded_bytes as f64) / (stats.raw_bytes as f64));
-                let us_per_frame =
-                    stats.elapsed.as_secs_f64() * 1_000_000.0 / f64::from(stats.subframes.max(1));
-                println!(
-                    "  • Opus CPU Time (Enc+Dec)   : {:.2?} ({:.1} µs per 2.5ms frame)",
-                    stats.elapsed, us_per_frame
-                );
-                println!("  • Opus Codec Lookahead      : 2.50 ms (CELT RLD)");
-                println!(
-                    "  • Opus Size Reduction       : {:.1}% smaller than Raw PCM16 ({} KB -> {} KB)",
-                    opus_ratio,
-                    stats.raw_bytes / 1024,
-                    stats.encoded_bytes / 1024
-                );
-                println!(
-                    "  • Opus Decoded Frames       : {}/{}",
-                    stats.decoded_frames, stats.subframes
-                );
-                if stats.decoded_frames != u32::from(stats.subframes) {
-                    eprintln!(
-                        "Benchmark failed: Opus decoded only {}/{} frames",
-                        stats.decoded_frames, stats.subframes
-                    );
-                    return 1;
-                }
+                let opus_cpu_us = stats.elapsed.as_secs_f64() * 1_000_000.0;
+                let us_per_frame = opus_cpu_us / f64::from(stats.subframes.max(1));
+                let passed = stats.decoded_frames == u32::from(stats.subframes);
+                opus_ok = passed;
+                opus_elapsed = Some(stats.elapsed);
+                opus_json = Some(OpusBenchmarkJson {
+                    subframes: stats.subframes,
+                    cpu_time_us: opus_cpu_us,
+                    cpu_us_per_frame: us_per_frame,
+                    lookahead_ms: 2.5,
+                    raw_bytes: stats.raw_bytes,
+                    encoded_bytes: stats.encoded_bytes,
+                    size_reduction_pct: opus_ratio,
+                    decoded_frames: stats.decoded_frames,
+                    passed,
+                });
             }
             Err(e) => {
-                eprintln!("Opus benchmark failed: {}", e);
-                return 1;
+                return Err((1, format!("Opus benchmark failed: {}", e)));
             }
         }
     }
-    println!("================================================================");
-    if unrecovered_drops != 0 {
-        eprintln!(
-            "  [FAIL] Zero audible dropouts SLA violated: {} unrecovered dropouts.",
-            unrecovered_drops
-        );
-        return 1;
+
+    let passed = unrecovered_drops == 0 && opus_ok;
+    let out = BenchmarkJsonOutput {
+        status: if passed { "pass" } else { "fail" },
+        subframes: total_subframes,
+        audio_ms: f64::from(total_subframes) * f64::from(SUBFRAME_MS),
+        cpu_time_us,
+        cpu_us_per_frame,
+        lookahead_ms: 0.0,
+        raw_bytes: total_raw_bytes,
+        compressed_bytes: total_compressed_bytes,
+        size_reduction_pct: ratio,
+        simulated_drops: simulated_network_drops,
+        lossless_played,
+        fec_healed,
+        unrecovered_drops,
+        recovery_summary,
+        opus: opus_json,
+    };
+    Ok(BenchmarkRunOutcome {
+        exit_code: if passed { 0 } else { 1 },
+        elapsed,
+        opus_elapsed,
+        output: out,
+    })
+}
+
+#[cfg(test)]
+fn run_wifi_torture_benchmark_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
+    if has_help_flag(args) {
+        print_usage();
+        return 0;
     }
-    println!("  [PASS] All Hard Real-Time & Zero-Jitter SLAs Verified!");
-    0
+    let bench_args = match parse_benchmark_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            print_usage();
+            return 2;
+        }
+    };
+    execute_benchmark_cmd(bench_args, stop)
 }
 
 struct SoakReport {
@@ -1222,99 +1551,102 @@ fn execute_network_soak_with_stop(
     report
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SoakArgs {
-    seconds: u32,
-    drift_ppm: i32,
-    loss_pct: u32,
-    use_opus: bool,
-}
-
+#[cfg(test)]
 fn parse_soak_args(args: &[String]) -> Result<SoakArgs, String> {
-    let mut parsed = SoakArgs {
-        seconds: 60,
-        drift_ppm: -200,
-        loss_pct: 3,
-        use_opus: false,
-    };
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--opus" {
-            parsed.use_opus = true;
-        } else if let Some(v) = a.strip_prefix("--seconds=") {
-            let secs = v
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
-            if secs == 0 {
-                return Err("--seconds must be >= 1".to_string());
+    let mut argv = Vec::with_capacity(args.len() + 2);
+    argv.push("as-ultra".to_string());
+    argv.push("soak".to_string());
+    argv.extend_from_slice(args);
+    match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Some(Commands::Soak(parsed)),
+        }) => Ok(parsed),
+        Ok(_) => Err("Expected soak subcommand".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+fn parse_discover_args(args: &[String]) -> Result<DiscoverArgs, String> {
+    let mut argv = Vec::with_capacity(args.len() + 2);
+    argv.push("as-ultra".to_string());
+    argv.push("discover".to_string());
+    argv.extend_from_slice(args);
+    match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Some(Commands::Discover(parsed)),
+        }) => Ok(parsed),
+        Ok(_) => Err("Expected discover subcommand".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn execute_soak_cmd(soak: SoakArgs, stop: &AtomicBool) -> i32 {
+    let (code, json_out) = run_soak_core(soak, stop);
+    if code == 130 {
+        eprintln!("\n[*] Soak test interrupted.");
+        return 130;
+    }
+    if let Some(out) = json_out {
+        if soak.json {
+            match serde_json::to_string_pretty(&out) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("Failed to serialize soak JSON: {}", e);
+                    return 1;
+                }
             }
-            parsed.seconds = secs;
-        } else if a == "--seconds" {
-            let v = args
-                .get(i + 1)
-                .ok_or_else(|| "Missing value for --seconds".to_string())?;
-            let secs = v
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid value for --seconds: '{}'", v))?;
-            if secs == 0 {
-                return Err("--seconds must be >= 1".to_string());
-            }
-            parsed.seconds = secs;
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--drift-ppm=") {
-            parsed.drift_ppm = v
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| format!("Invalid value for --drift-ppm: '{}'", v))?;
-        } else if a == "--drift-ppm" {
-            let v = args
-                .get(i + 1)
-                .ok_or_else(|| "Missing value for --drift-ppm".to_string())?;
-            parsed.drift_ppm = v
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| format!("Invalid value for --drift-ppm: '{}'", v))?;
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--loss-pct=") {
-            let pct = v
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid value for --loss-pct: '{}'", v))?;
-            if pct > 100 {
-                return Err(format!("--loss-pct must be between 0 and 100, got {}", pct));
-            }
-            parsed.loss_pct = pct;
-        } else if a == "--loss-pct" {
-            let v = args
-                .get(i + 1)
-                .ok_or_else(|| "Missing value for --loss-pct".to_string())?;
-            let pct = v
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid value for --loss-pct: '{}'", v))?;
-            if pct > 100 {
-                return Err(format!("--loss-pct must be between 0 and 100, got {}", pct));
-            }
-            parsed.loss_pct = pct;
-            i += 1;
         } else {
-            return Err(format!("Unknown or unexpected soak argument: '{}'", a));
+            println!(
+                "[SOAK {}s | drift {:+}ppm | loss {}% | {}] played={} | PLC={} | resync_stops={} | dac_underruns={} | locked={:+}ppm",
+                out.seconds,
+                out.drift_ppm,
+                out.loss_pct,
+                out.codec,
+                out.played_real,
+                out.plc_frames,
+                out.resync_stops,
+                out.dac_underruns,
+                out.locked_ppm
+            );
+            if let Some(ref reason) = out.failure_reason {
+                eprintln!("[FAIL] Soak SLA violated: {}", reason);
+            }
         }
-        i += 1;
     }
-    Ok(parsed)
+    code
 }
 
-fn run_soak_cli(args: &[String]) {
-    let code = run_soak_cli_with_stop(args, &CLI_STOP);
-    if code != 0 {
-        std::process::exit(code);
+fn run_soak_core(soak: SoakArgs, stop: &AtomicBool) -> (i32, Option<SoakJsonOutput>) {
+    let r = execute_network_soak_with_stop(
+        soak.seconds,
+        soak.drift_ppm,
+        soak.loss_pct,
+        soak.use_opus,
+        stop,
+    );
+    if stop.load(Ordering::Acquire) {
+        return (130, None);
     }
+    let failure_reason = soak_sla_failure(&r);
+    let passed = failure_reason.is_none();
+    let out = SoakJsonOutput {
+        status: if passed { "pass" } else { "fail" },
+        seconds: soak.seconds,
+        drift_ppm: soak.drift_ppm,
+        loss_pct: soak.loss_pct,
+        codec: if soak.use_opus { "Opus" } else { "LPC+FEC" },
+        played_real: r.played_real,
+        plc_frames: r.plc_frames,
+        resync_stops: r.resync_stops,
+        dac_underruns: r.dac_underruns,
+        locked_ppm: r.locked_ppm,
+        failure_reason,
+    };
+    (if passed { 0 } else { 1 }, Some(out))
 }
 
+#[cfg(test)]
 fn run_soak_cli_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
     if has_help_flag(args) {
         print_usage();
@@ -1328,25 +1660,69 @@ fn run_soak_cli_with_stop(args: &[String], stop: &AtomicBool) -> i32 {
             return 2;
         }
     };
-    let r = execute_network_soak_with_stop(
-        soak.seconds,
-        soak.drift_ppm,
-        soak.loss_pct,
-        soak.use_opus,
-        stop,
-    );
+    execute_soak_cmd(soak, stop)
+}
+
+fn execute_discover_cmd(args: DiscoverArgs, stop: &AtomicBool) -> i32 {
     if stop.load(Ordering::Acquire) {
-        eprintln!("\n[*] Soak test interrupted.");
+        eprintln!("\n[*] Discovery interrupted.");
         return 130;
     }
-    println!(
-        "[SOAK {}s | drift {:+}ppm | loss {}% | {}] played={} | PLC={} | resync_stops={} | dac_underruns={} | locked={:+}ppm",
-        soak.seconds, soak.drift_ppm, soak.loss_pct, if soak.use_opus { "Opus" } else { "LPC+FEC" },
-        r.played_real, r.plc_frames, r.resync_stops, r.dac_underruns, r.locked_ppm
-    );
-    if let Some(reason) = soak_sla_failure(&r) {
-        eprintln!("[FAIL] Soak SLA violated: {}", reason);
-        return 1;
+    let scanner = DiscoveryScanner::start();
+    let deadline = Instant::now() + Duration::from_millis(args.timeout_ms);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            drop(scanner);
+            eprintln!("\n[*] Discovery interrupted.");
+            return 130;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    let hosts: Vec<DiscoveredHostJson> = scanner
+        .discovered_hosts()
+        .into_iter()
+        .map(|h| {
+            let mac = scanner.discovered_host_mac(h.addr);
+            DiscoveredHostJson::from_host(&h, mac)
+        })
+        .collect();
+    drop(scanner);
+
+    let out = DiscoverJsonOutput {
+        port: DISCOVERY_PORT,
+        timeout_ms: args.timeout_ms,
+        hosts,
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("Failed to serialize discover JSON: {}", e);
+                return 1;
+            }
+        }
+    } else if out.hosts.is_empty() {
+        println!(
+            "No AudioShare Ultra hosts discovered on UDP port {} ({} ms).",
+            out.port, out.timeout_ms
+        );
+    } else {
+        println!(
+            "Discovered {} AudioShare Ultra host(s) on UDP port {} ({} ms):",
+            out.hosts.len(),
+            out.port,
+            out.timeout_ms
+        );
+        for h in &out.hosts {
+            let link = if h.is_usb { "USB" } else { "LAN" };
+            let enc = if h.encrypted { "PIN" } else { "OPEN" };
+            let mac = h.mac.as_deref().unwrap_or("-");
+            println!(
+                "  • {} ({}) [{} | {} | MAC: {}]",
+                h.hostname, h.addr, link, enc, mac
+            );
+        }
     }
     0
 }
@@ -1522,6 +1898,7 @@ mod tests {
                 drift_ppm: -200,
                 loss_pct: 3,
                 use_opus: false,
+                json: false,
             })
         );
         assert_eq!(
@@ -1538,6 +1915,7 @@ mod tests {
                 drift_ppm: -150,
                 loss_pct: 5,
                 use_opus: true,
+                json: false,
             })
         );
         assert!(parse_soak_args(&args(&["--unknown"])).is_err());
@@ -1640,12 +2018,16 @@ mod tests {
         assert_eq!(
             parse_benchmark_args(&args(&[])),
             Ok(BenchmarkArgs {
-                include_opus: false
+                include_opus: false,
+                json: false,
             })
         );
         assert_eq!(
             parse_benchmark_args(&args(&["--opus"])),
-            Ok(BenchmarkArgs { include_opus: true })
+            Ok(BenchmarkArgs {
+                include_opus: true,
+                json: false,
+            })
         );
         assert!(has_help_flag(&args(&["--help"])));
         assert!(has_help_flag(&args(&["-h"])));
@@ -1776,5 +2158,270 @@ mod tests {
         assert_eq!(err.0, 2, "invalid client target must map to CLI usage exit code 2");
         assert!(err.1.contains("not-an-ip"));
         assert!(resolve_client_target_for_cli(&args(&["192.168.1.5"])).is_ok());
+    }
+
+    #[test]
+    fn test_clap_no_subcommand_and_unknown_command_exit_codes() {
+        let cli = Cli::try_parse_from(["as-ultra"]).expect("no subcommand parses as None");
+        assert!(cli.command.is_none());
+
+        let err = Cli::try_parse_from(["as-ultra", "bogus"])
+            .expect_err("unknown subcommand must fail");
+        assert_eq!(err.exit_code(), 2);
+
+        let help_err = Cli::try_parse_from(["as-ultra", "--help"])
+            .expect_err("--help exits via clap DisplayHelp");
+        assert_eq!(help_err.exit_code(), 0);
+    }
+
+    #[test]
+    fn test_clap_host_and_client_parity() {
+        let host = match Cli::try_parse_from([
+            "as-ultra",
+            "host",
+            "--test-tone",
+            "--usb",
+            "--vbr",
+            "--virtual-speaker",
+            "--pin",
+            "1111",
+            "--pin=2222",
+            "--preset",
+            "Audiophile",
+            "--debug",
+        ])
+        .expect("host parse")
+        .command
+        {
+            Some(Commands::Host(h)) => h,
+            other => panic!("expected Host, got {other:?}"),
+        };
+        assert!(host.test_tone);
+        assert!(host.usb);
+        assert!(host.vbr);
+        assert!(host.virtual_speaker);
+        assert_eq!(host.pins.last().map(|s| s.as_str()), Some("2222"));
+        assert_eq!(host.preset, StreamPreset::Audiophile);
+        assert!(host.latency_debug);
+
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pin", ""]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pin", "--usb"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pin=", "--pin", "4829"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pni", "4829"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "host", "extra"]).is_err());
+
+        let client = match Cli::try_parse_from([
+            "as-ultra",
+            "client",
+            "--preset",
+            "gaming",
+            "fe80::1",
+            "--pin",
+            "4829",
+            "--debug",
+        ])
+        .expect("client parse")
+        .command
+        {
+            Some(Commands::Client(c)) => c,
+            other => panic!("expected Client, got {other:?}"),
+        };
+        assert_eq!(
+            client.target,
+            SocketAddr::new("fe80::1".parse().unwrap(), DEFAULT_PORT)
+        );
+        assert_eq!(client.pins.last().map(|s| s.as_str()), Some("4829"));
+        assert_eq!(client.preset, StreamPreset::Gaming);
+        assert!(client.latency_debug);
+
+        let default_client = match Cli::try_parse_from(["as-ultra", "client"])
+            .expect("default client")
+            .command
+        {
+            Some(Commands::Client(c)) => c,
+            other => panic!("expected Client, got {other:?}"),
+        };
+        assert_eq!(
+            default_client.target,
+            SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))
+        );
+        assert!(Cli::try_parse_from(["as-ultra", "client", "127.0.0.1:0"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "client", "192.168.1.5", "extra"]).is_err());
+    }
+
+    #[test]
+    fn test_clap_soak_negative_drift_and_discover_validation() {
+        let soak = parse_soak_args(&args(&["--drift-ppm", "-350", "--json"]))
+            .expect("soak negative drift without =");
+        assert_eq!(soak.drift_ppm, -350);
+        assert!(soak.json);
+        assert_eq!(soak.seconds, 60);
+        assert_eq!(soak.loss_pct, 3);
+
+        let disc_default = parse_discover_args(&args(&[])).expect("discover defaults");
+        assert_eq!(
+            disc_default,
+            DiscoverArgs {
+                timeout_ms: 2000,
+                json: false,
+            }
+        );
+        let disc_custom = parse_discover_args(&args(&["--timeout-ms", "250", "--json"]))
+            .expect("discover custom");
+        assert_eq!(
+            disc_custom,
+            DiscoverArgs {
+                timeout_ms: 250,
+                json: true,
+            }
+        );
+        assert!(parse_discover_args(&args(&["--timeout-ms", "99"])).is_err());
+        assert!(parse_discover_args(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn test_benchmark_json_schema_without_and_with_opus() {
+        let stop = AtomicBool::new(false);
+        let outcome = run_benchmark_core(
+            BenchmarkArgs {
+                include_opus: false,
+                json: true,
+            },
+            &stop,
+        )
+        .expect("benchmark core");
+        assert_eq!(outcome.exit_code, 0);
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&outcome.output).unwrap()).unwrap();
+        for key in [
+            "status",
+            "subframes",
+            "audio_ms",
+            "cpu_time_us",
+            "cpu_us_per_frame",
+            "lookahead_ms",
+            "raw_bytes",
+            "compressed_bytes",
+            "size_reduction_pct",
+            "simulated_drops",
+            "lossless_played",
+            "fec_healed",
+            "unrecovered_drops",
+            "recovery_summary",
+            "opus",
+        ] {
+            assert!(v.get(key).is_some(), "missing benchmark JSON key: {key}");
+        }
+        assert_eq!(v["status"], "pass");
+        assert!(v["opus"].is_null());
+
+        let outcome_opus = run_benchmark_core(
+            BenchmarkArgs {
+                include_opus: true,
+                json: true,
+            },
+            &stop,
+        )
+        .expect("benchmark core opus");
+        assert_eq!(outcome_opus.exit_code, 0);
+        let vo: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&outcome_opus.output).unwrap())
+                .unwrap();
+        assert_eq!(vo["status"], "pass");
+        let opus_obj = vo["opus"].as_object().expect("opus object present");
+        for key in [
+            "subframes",
+            "cpu_time_us",
+            "cpu_us_per_frame",
+            "lookahead_ms",
+            "raw_bytes",
+            "encoded_bytes",
+            "size_reduction_pct",
+            "decoded_frames",
+            "passed",
+        ] {
+            assert!(opus_obj.contains_key(key), "missing opus JSON key: {key}");
+        }
+        assert_eq!(vo["opus"]["passed"], true);
+    }
+
+    #[test]
+    fn test_soak_and_discover_json_schemas() {
+        let stop = AtomicBool::new(false);
+        let (pass_code, pass_out) = run_soak_core(
+            SoakArgs {
+                seconds: 2,
+                drift_ppm: -200,
+                loss_pct: 0,
+                use_opus: false,
+                json: true,
+            },
+            &stop,
+        );
+        assert_eq!(pass_code, 0);
+        let vp: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&pass_out.unwrap()).unwrap())
+                .unwrap();
+        for key in [
+            "status",
+            "seconds",
+            "drift_ppm",
+            "loss_pct",
+            "codec",
+            "played_real",
+            "plc_frames",
+            "resync_stops",
+            "dac_underruns",
+            "locked_ppm",
+            "failure_reason",
+        ] {
+            assert!(vp.get(key).is_some(), "missing soak JSON key: {key}");
+        }
+        assert_eq!(vp["status"], "pass");
+        assert_eq!(vp["codec"], "LPC+FEC");
+        assert!(vp["failure_reason"].is_null());
+
+        let (fail_code, fail_out) = run_soak_core(
+            SoakArgs {
+                seconds: 2,
+                drift_ppm: -200,
+                loss_pct: 100,
+                use_opus: true,
+                json: true,
+            },
+            &stop,
+        );
+        assert_eq!(fail_code, 1);
+        let vf: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&fail_out.unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(vf["status"], "fail");
+        assert_eq!(vf["codec"], "Opus");
+        assert!(vf["failure_reason"].is_string());
+
+        let disc = DiscoverJsonOutput {
+            port: DISCOVERY_PORT,
+            timeout_ms: 500,
+            hosts: vec![DiscoveredHostJson::from_host(
+                &DiscoveredHost {
+                    hostname: "studio-pc".to_string(),
+                    addr: SocketAddr::from(([192, 168, 1, 10], DEFAULT_PORT)),
+                    is_usb: false,
+                    encrypted: true,
+                    last_seen: Instant::now(),
+                },
+                Some("AA:BB:CC:DD:EE:FF".to_string()),
+            )],
+        };
+        let vd: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&disc).unwrap()).unwrap();
+        assert_eq!(vd["port"], DISCOVERY_PORT);
+        assert_eq!(vd["timeout_ms"], 500);
+        let host = &vd["hosts"][0];
+        assert_eq!(host["hostname"], "studio-pc");
+        assert_eq!(host["addr"], format!("192.168.1.10:{DEFAULT_PORT}"));
+        assert_eq!(host["is_usb"], false);
+        assert_eq!(host["encrypted"], true);
+        assert_eq!(host["mac"], "AA:BB:CC:DD:EE:FF");
     }
 }
