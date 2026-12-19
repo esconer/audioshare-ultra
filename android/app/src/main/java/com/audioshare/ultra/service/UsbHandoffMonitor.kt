@@ -107,6 +107,10 @@ class UsbHandoffMonitor(
     private val _autoUsbHandoffEnabled = MutableStateFlow(initialAutoEnabled)
     val autoUsbHandoffEnabled: StateFlow<Boolean> = _autoUsbHandoffEnabled.asStateFlow()
 
+    @Volatile
+    var lastWifiHostAddr: String = ""
+        private set
+
     private val uiVisibleFlow = MutableStateFlow(true)
 
     fun setAutoUsbHandoffEnabled(enabled: Boolean) {
@@ -115,6 +119,17 @@ class UsbHandoffMonitor(
 
     fun setUiVisible(visible: Boolean) {
         uiVisibleFlow.value = visible
+    }
+
+    fun recordWifiHostAddr(hostAddr: String) {
+        val trimmed = hostAddr.trim()
+        if (trimmed.isNotEmpty() && !AudioEngineService.isLoopbackHost(trimmed)) {
+            lastWifiHostAddr = trimmed
+        }
+    }
+
+    fun clearLastWifiHostAddr() {
+        lastWifiHostAddr = ""
     }
 
     fun start(
@@ -434,6 +449,38 @@ class UsbHandoffMonitor(
         ): UsbHandoffCandidate? {
             if (!autoEnabled || !isConnected) return null
             return planWifiToUsbHandoff(currentHostAddress, candidate)
+        }
+
+        /**
+         * Pure warm-standby USB -> Wi-Fi cord-pull failover helper.
+         * Returns [lastWifiHostAddress] when currently on USB/loopback and the
+         * cached Wi-Fi host is a valid non-loopback LAN address; returns `null`
+         * otherwise so failover never loops back onto a dead ADB tunnel.
+         */
+        fun planUsbToWifiFailover(
+            currentHostAddress: String,
+            lastWifiHostAddress: String?
+        ): String? {
+            if (!isAlreadyOnUsb(currentHostAddress)) return null
+            val fallback = lastWifiHostAddress?.trim().orEmpty()
+            if (fallback.isEmpty()) return null
+            if (AudioEngineService.isLoopbackHost(fallback)) return null
+            val ip = AudioEngineService.extractHostAddress(fallback)
+            val octets = parseIpv4Octets(ip)
+            if (octets != null) {
+                val a = octets[0]
+                val b = octets[1]
+                val c = octets[2]
+                val d = octets[3]
+                if (a == 0 && b == 0 && c == 0 && d == 0) return null
+                if (a == 255 && b == 255 && c == 255 && d == 255) return null
+                if (a in 224..239) return null
+                if (a == 169 && b == 254) return null
+                if (a == 127) return null
+            } else if (ip.equals("::", ignoreCase = true) || ip.equals("::1", ignoreCase = true)) {
+                return null
+            }
+            return fallback
         }
     }
 }

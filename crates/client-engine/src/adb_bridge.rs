@@ -152,6 +152,7 @@ pub(crate) fn write_adb_feedback_frame<W: Write>(
 /// the bridge is dropped.
 pub(crate) struct AdbTcpClientBridge {
     running: Arc<AtomicBool>,
+    link_lost: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     pub(crate) local_udp_addr: SocketAddr,
     active_tcp: Arc<Mutex<Option<TcpStream>>>,
@@ -160,6 +161,19 @@ pub(crate) struct AdbTcpClientBridge {
 }
 
 impl AdbTcpClientBridge {
+    /// Returns a shared flag set to `true` immediately when the active ADB TCP
+    /// tunnel drops with EOF/error (before the 400 ms reconnect sleep).
+    pub(crate) fn link_lost_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.link_lost)
+    }
+
+    /// Returns whether the supervisor has observed a link loss since the last
+    /// successful TCP session connect.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_link_lost(&self) -> bool {
+        self.link_lost.load(Ordering::Acquire)
+    }
+
     pub(crate) fn try_connect(server_addr: SocketAddr, client_udp_port: u16) -> Option<Self> {
         if !server_addr.ip().is_loopback() {
             return None;
@@ -196,9 +210,11 @@ impl AdbTcpClientBridge {
         let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
 
         let running = Arc::new(AtomicBool::new(true));
+        let link_lost = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let active_tcp = Arc::new(Mutex::new(None));
         let run_supervisor = Arc::clone(&running);
+        let link_lost_sup = Arc::clone(&link_lost);
         let wake_sup = Arc::clone(&wake);
         let active_tcp_sup = Arc::clone(&active_tcp);
         let server_addr_clone = server_addr;
@@ -245,6 +261,7 @@ impl AdbTcpClientBridge {
                         let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
                     }
                     first_connect = false;
+                    link_lost_sup.store(false, Ordering::Release);
                     let _ = tcp_reader.set_nodelay(true);
                     let _ = socket2::SockRef::from(&tcp_reader).set_send_buffer_size(32_768);
                     let _ = tcp_reader.set_read_timeout(Some(Duration::from_millis(200)));
@@ -363,6 +380,9 @@ impl AdbTcpClientBridge {
                         }
                     }
                     session_alive.store(false, Ordering::Release);
+                    if run_supervisor.load(Ordering::Acquire) {
+                        link_lost_sup.store(true, Ordering::Release);
+                    }
                     if let Some(stream) = active_tcp_sup
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -384,6 +404,7 @@ impl AdbTcpClientBridge {
 
         Some(Self {
             running,
+            link_lost,
             wake,
             local_udp_addr,
             active_tcp,

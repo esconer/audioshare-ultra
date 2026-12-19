@@ -96,6 +96,36 @@ pub(crate) fn is_usb_or_loopback_addr(addr: SocketAddr) -> bool {
     addr.ip().is_loopback() || audioshare_host_engine::is_usb_subnet_ip(addr.ip())
 }
 
+/// Validates a warm-standby LAN Wi-Fi fallback target for USB -> Wi-Fi
+/// cord-pull failover.
+///
+/// Rejects port `0`, loopback (`127.0.0.1` / `::1`), unspecified, multicast,
+/// broadcast, and link-local addresses so failover never loops back onto a dead
+/// ADB reverse tunnel.
+#[inline]
+pub fn plan_usb_to_wifi_failover_target(wifi_fallback: SocketAddr) -> Option<SocketAddr> {
+    if wifi_fallback.port() == 0 {
+        return None;
+    }
+    let ip = wifi_fallback.ip();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_broadcast() || v4.is_link_local() {
+                return None;
+            }
+        }
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return None;
+            }
+        }
+    }
+    Some(wifi_fallback)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_udp_rebind<S, F>(
     departing_socket: Option<&UdpSocket>,
@@ -120,15 +150,18 @@ where
     // Send a best-effort BYE on the departing socket before committing the
     // replacement socket/target so the host immediately evicts the old peer
     // instead of keeping a ghost Wi-Fi client alive across a USB handoff.
+    // Skip BYE only when departing from a USB ADB loopback bridge (dead tunnel).
     if let Some(old_sock) = departing_socket {
-        if let Some(key) = active_key {
-            let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
-            auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
-            auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
-            auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
-            let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
-        } else {
-            let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+        if !(*usb_link && effective_server_addr.ip().is_loopback()) {
+            if let Some(key) = active_key {
+                let mut auth_bye = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+                auth_bye[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+                auth_bye[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+                auth_bye[12..].copy_from_slice(&key.sign_bye(bye_seq));
+                let _ = old_sock.send_to(&auth_bye, *effective_server_addr);
+            } else {
+                let _ = old_sock.send_to(CONTROL_MAGIC_BYE, *effective_server_addr);
+            }
         }
     }
     if let Some(new_target) = staged_handoff_target {

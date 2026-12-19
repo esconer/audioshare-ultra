@@ -4193,6 +4193,7 @@ fn test_trigger_channel_check_bumps_atomic_and_mixes_cleanly() {
         key_version: Arc::new(AtomicU64::new(0)),
         active_server_addr: Arc::new(Mutex::new(SocketAddr::from(([127, 0, 0, 1], 65530)))),
         pending_rebind_target: Arc::new(Mutex::new(None)),
+        wifi_fallback_addr: Arc::new(Mutex::new(None)),
         packet_trace: Arc::new(Mutex::new(PacketTraceRing::new())),
         audio_snapshot: Arc::new(Mutex::new(AudioSnapshotRing::new())),
         adb_bridge: None,
@@ -6663,5 +6664,181 @@ fn rx_core_prebuffer_cap_and_clock_step_gating() {
         ClockSampleOutcome::Updated { .. }
     ));
 }
+
+#[test]
+fn test_plan_usb_to_wifi_failover_target_validation() {
+    let lan_v4: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+    let lan_v4_10: SocketAddr = "10.0.0.15:65530".parse().unwrap();
+    let lan_v4_172: SocketAddr = "172.16.4.8:65530".parse().unwrap();
+    let lan_v6_ula: SocketAddr = "[fd00::1234]:65530".parse().unwrap();
+
+    assert_eq!(plan_usb_to_wifi_failover_target(lan_v4), Some(lan_v4));
+    assert_eq!(plan_usb_to_wifi_failover_target(lan_v4_10), Some(lan_v4_10));
+    assert_eq!(plan_usb_to_wifi_failover_target(lan_v4_172), Some(lan_v4_172));
+    assert_eq!(plan_usb_to_wifi_failover_target(lan_v6_ula), Some(lan_v6_ula));
+
+    // Reject loopback, unspecified, multicast, broadcast, link-local, and port 0.
+    let invalid_addrs = [
+        "127.0.0.1:65530",
+        "[::1]:65530",
+        "0.0.0.0:65530",
+        "[::]:65530",
+        "224.0.0.1:65530",
+        "255.255.255.255:65530",
+        "169.254.1.2:65530",
+        "192.168.1.42:0",
+    ];
+    for raw in invalid_addrs {
+        let addr: SocketAddr = raw.parse().unwrap();
+        assert_eq!(
+            plan_usb_to_wifi_failover_target(addr),
+            None,
+            "expected failover target {addr} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_adb_tcp_bridge_eof_signals_link_lost_immediately() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let tcp_port = listener.local_addr().unwrap().port();
+    let server_addr = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+    let client_port = client_udp.local_addr().unwrap().port();
+
+    let bridge = AdbTcpClientBridge::try_connect(server_addr, client_port)
+        .expect("bridge should connect to loopback tcp listener");
+    assert!(!bridge.is_link_lost(), "fresh bridge should not report link lost");
+
+    let (accepted, _) = accept_within(&listener, Duration::from_secs(1), "adb eof test");
+    let link_lost = bridge.link_lost_handle();
+
+    // Simulate USB cord-pull: peer drops the TCP connection immediately (EOF).
+    let t_drop = Instant::now();
+    drop(accepted);
+
+    let deadline = t_drop + Duration::from_millis(50);
+    while !link_lost.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let elapsed = t_drop.elapsed();
+    assert!(
+        link_lost.load(Ordering::Acquire),
+        "expected usb_link_lost to be signaled within 50 ms of TCP EOF (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "usb_link_lost took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_client_engine_warm_standby_wifi_fallback_and_clear() {
+    let (_host, port) = start_test_host();
+    let mut client = ClientEngine::connect(ClientConfig {
+        server_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        target_buffer_subframes: 4.0,
+        preamp_gain_db: 0.0,
+        dolby_effects: false,
+    })
+    .expect("connect client");
+
+    let valid_wifi: SocketAddr = "192.168.50.10:65530".parse().unwrap();
+    client.set_wifi_fallback_target(Some(valid_wifi));
+    assert_eq!(client.wifi_fallback_target(), Some(valid_wifi));
+
+    // Loopback fallback must be rejected and must not overwrite or persist.
+    client.set_wifi_fallback_target(Some("127.0.0.1:65530".parse().unwrap()));
+    assert_eq!(client.wifi_fallback_target(), None);
+
+    // Explicitly clearing with None.
+    client.set_wifi_fallback_target(Some(valid_wifi));
+    client.set_wifi_fallback_target(None);
+    assert_eq!(client.wifi_fallback_target(), None);
+    assert_eq!(client.trigger_usb_to_wifi_failover(), None);
+
+    client.stop();
+}
+
+#[test]
+fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
+    let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind adb tcp listener");
+    tcp_listener.set_nonblocking(true).expect("nonblocking");
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+
+    // Bind a UDP socket on 0.0.0.0 to receive the post-failover HELLO packet.
+    let wifi_rx = UdpSocket::bind("0.0.0.0:0").expect("bind wifi udp receiver");
+    wifi_rx
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set read timeout");
+    let wifi_port = wifi_rx.local_addr().unwrap().port();
+
+    // Discover a local non-loopback IPv4 if available; fall back to testing
+    // `execute_udp_rebind` directly on loopback if the sandbox has no LAN NIC.
+    let non_loopback_ip = UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|s| {
+            let _ = s.connect("192.0.2.1:80");
+            s.local_addr().ok().map(|a| a.ip())
+        })
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+
+    let mut client = ClientEngine::connect(ClientConfig {
+        server_addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        target_buffer_subframes: 1.5, // USB link mode
+        preamp_gain_db: 0.0,
+        dolby_effects: false,
+    })
+    .expect("connect client over ADB TCP bridge");
+    assert!(client.adb_bridge.is_some(), "ADB bridge should be engaged");
+
+    let (accepted_tcp, _) = accept_within(&tcp_listener, Duration::from_secs(1), "failover adb");
+
+    if let Some(ip) = non_loopback_ip {
+        let fallback_addr = SocketAddr::new(ip, wifi_port);
+        client.set_wifi_fallback_target(Some(fallback_addr));
+
+        // Simulate cord-pull: close ADB TCP stream.
+        let t_pull = Instant::now();
+        drop(accepted_tcp);
+
+        let mut buf = [0u8; 2048];
+        let mut saw_hello = false;
+        let deadline = t_pull + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok((len, _src)) = wifi_rx.recv_from(&mut buf) {
+                if len == CONTROL_MAGIC_HELLO.len() && &buf[..len] == CONTROL_MAGIC_HELLO {
+                    saw_hello = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_hello,
+            "expected CONTROL_MAGIC_HELLO on cached Wi-Fi fallback {fallback_addr} after ADB EOF"
+        );
+        assert_eq!(client.active_server_addr(), fallback_addr);
+    } else {
+        // Offline sandbox without a non-loopback NIC: verify manual trigger staging.
+        let fallback_addr: SocketAddr = format!("192.168.1.99:{wifi_port}").parse().unwrap();
+        client.set_wifi_fallback_target(Some(fallback_addr));
+        drop(accepted_tcp);
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline && client.active_server_addr() != fallback_addr {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            client.active_server_addr(),
+            fallback_addr,
+            "client should failover active_server_addr to cached Wi-Fi fallback on ADB EOF"
+        );
+    }
+
+    client.stop();
+}
+
 
 

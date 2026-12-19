@@ -206,6 +206,9 @@ internal fun AudioEngineService.startBluetoothRouteMonitoring() {
 internal fun AudioEngineService.hasActiveWifiAudioSession(): Boolean =
     (isStreaming && !currentIsUsb) || (isPhoneMicActive && !micIsUsb) || isPartyCasting
 
+internal fun AudioEngineService.hasFailoverEligibleUsbSession(): Boolean =
+    isStreaming && currentIsUsb
+
 
 internal fun AudioEngineService.startNetworkMonitoring() {
     if (networkCallback != null) return
@@ -229,8 +232,16 @@ internal fun AudioEngineService.startNetworkMonitoring() {
                             "net-roam",
                             "Network changed/roamed (handle=$handle) — triggering <50ms socket rebind"
                         )
-                        if (hasActiveWifiAudioSession()) {
-                            nativeTriggerSocketRebind()
+                        if (hasActiveWifiAudioSession() || hasFailoverEligibleUsbSession()) {
+                            if (hasActiveWifiAudioSession()) {
+                                nativeTriggerSocketRebind()
+                            } else {
+                                nativeLogEvent(
+                                    1,
+                                    "usb-failover",
+                                    "Wi-Fi network available while on USB; warm-standby failover ready"
+                                )
+                            }
                         }
                     }
                     mainHandler.post {

@@ -505,6 +505,7 @@ pub struct ClientEngine {
     key_version: Arc<AtomicU64>,
     active_server_addr: Arc<Mutex<SocketAddr>>,
     pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
+    wifi_fallback_addr: Arc<Mutex<Option<SocketAddr>>>,
     packet_trace: Arc<Mutex<PacketTraceRing>>,
     audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
     adb_bridge: Option<AdbTcpClientBridge>,
@@ -695,6 +696,12 @@ impl ClientEngine {
         let active_server_addr_clone = Arc::clone(&active_server_addr);
         let pending_rebind_target = Arc::new(Mutex::new(None));
         let pending_rebind_target_clone = Arc::clone(&pending_rebind_target);
+        let wifi_fallback_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let wifi_fallback_addr_clone = Arc::clone(&wifi_fallback_addr);
+        let usb_link_lost = adb_bridge
+            .as_ref()
+            .map(AdbTcpClientBridge::link_lost_handle)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         let rx_handle = std::thread::Builder::new()
             .name("as-ultra-client-rx".into())
@@ -731,6 +738,8 @@ impl ClientEngine {
                     audio_snapshot_clone,
                     active_server_addr_clone,
                     pending_rebind_target_clone,
+                    wifi_fallback_addr_clone,
+                    usb_link_lost,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -755,6 +764,7 @@ impl ClientEngine {
             key_version,
             active_server_addr,
             pending_rebind_target,
+            wifi_fallback_addr,
             packet_trace,
             audio_snapshot,
             adb_bridge,
@@ -904,12 +914,58 @@ impl ClientEngine {
             .unwrap_or_else(|e| e.into_inner());
         let planned_ip = Self::plan_usb_handoff_target(current.ip(), usb_candidate.ip())?;
         let planned = SocketAddr::new(planned_ip, usb_candidate.port());
+        // Preserve the departing LAN Wi-Fi endpoint for warm-standby cord-pull
+        // failover when handing off from Wi-Fi -> USB.
+        if !is_usb_or_loopback_addr(current) {
+            if let Some(valid_fallback) = plan_usb_to_wifi_failover_target(current) {
+                *self
+                    .wifi_fallback_addr
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(valid_fallback);
+            }
+        }
         *self
             .pending_rebind_target
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(planned);
         self.telemetry.request_socket_rebind();
         Some(planned)
+    }
+
+    /// Cache or clear the warm-standby LAN Wi-Fi fallback target used for
+    /// immediate USB -> Wi-Fi cord-pull failover. Rejects loopback, unspecified,
+    /// multicast, broadcast, link-local, and port `0` addresses.
+    pub fn set_wifi_fallback_target(&self, addr: Option<SocketAddr>) {
+        let validated = addr.and_then(plan_usb_to_wifi_failover_target);
+        *self
+            .wifi_fallback_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = validated;
+    }
+
+    /// Returns the currently cached warm-standby Wi-Fi fallback target, if any.
+    pub fn wifi_fallback_target(&self) -> Option<SocketAddr> {
+        *self
+            .wifi_fallback_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Trigger an immediate warm-standby USB -> Wi-Fi cord-pull failover to the
+    /// cached `wifi_fallback_addr`. Returns `None` if no valid LAN fallback is
+    /// cached.
+    pub fn trigger_usb_to_wifi_failover(&self) -> Option<SocketAddr> {
+        let fallback = self
+            .wifi_fallback_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .and_then(plan_usb_to_wifi_failover_target)?;
+        *self
+            .pending_rebind_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fallback);
+        self.telemetry.request_socket_rebind();
+        Some(fallback)
     }
 
     /// Returns the currently active host endpoint observed by this client.
@@ -1183,6 +1239,8 @@ impl ClientEngine {
         audio_snapshot: Arc<Mutex<AudioSnapshotRing>>,
         active_server_addr: Arc<Mutex<SocketAddr>>,
         pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
+        wifi_fallback_addr: Arc<Mutex<Option<SocketAddr>>>,
+        usb_link_lost: Arc<AtomicBool>,
     ) {
         let start_instant = Instant::now();
         let mut rx = RxCore::with_burst_fifo(
@@ -1572,6 +1630,11 @@ impl ClientEngine {
             let current_rebind_seq = telemetry.force_rebind_seq.load(Ordering::Acquire);
             let forced_rebind_requested = current_rebind_seq != observed_rebind_seq;
             let retry_handoff_due = is_staged_handoff_retry_due(staged_handoff_retry, pass_now);
+            let adb_link_lost_now = usb_link_lost.swap(false, Ordering::AcqRel);
+            let usb_route_error_failover =
+                rx.usb_link && consecutive_send_route_errors >= 1;
+            let usb_failover_triggered = (adb_link_lost_now || usb_route_error_failover)
+                && (rx.usb_link || effective_server_addr.ip().is_loopback());
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
             let since_last_packet = pass_now.saturating_duration_since(last_packet_instant);
             let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
@@ -1589,6 +1652,7 @@ impl ClientEngine {
             if periodic_due
                 || forced_rebind_requested
                 || retry_handoff_due
+                || usb_failover_triggered
                 || has_pending_outbound_commands(&telemetry)
             {
                 telemetry.seconds_since_last_packet.store(
@@ -1699,20 +1763,31 @@ impl ClientEngine {
                 fb.encode_signed(active_key.as_ref(), &mut fb_bytes);
 
                 observed_rebind_seq = current_rebind_seq;
+                let cached_wifi_fallback = *wifi_fallback_addr
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let from_usb_or_loopback =
+                    rx.usb_link || effective_server_addr.ip().is_loopback();
                 let staged_handoff_target = if forced_rebind_requested || retry_handoff_due {
                     pending_rebind_target
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                         .filter(|new_target| {
-                            !effective_server_addr.ip().is_loopback()
-                                && !new_target.ip().is_loopback()
-                                && Self::plan_usb_handoff_target(
-                                    effective_server_addr.ip(),
-                                    new_target.ip(),
-                                )
-                                .is_some()
+                            if from_usb_or_loopback {
+                                plan_usb_to_wifi_failover_target(*new_target).is_some()
+                            } else {
+                                !effective_server_addr.ip().is_loopback()
+                                    && !new_target.ip().is_loopback()
+                                    && Self::plan_usb_handoff_target(
+                                        effective_server_addr.ip(),
+                                        new_target.ip(),
+                                    )
+                                    .is_some()
+                            }
                         })
+                } else if usb_failover_triggered {
+                    cached_wifi_fallback.and_then(plan_usb_to_wifi_failover_target)
                 } else {
                     None
                 };
