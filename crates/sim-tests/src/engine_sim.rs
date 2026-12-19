@@ -6,27 +6,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use audioshare_client_engine::sim_internals::{
-    adaptive_hold_duration, bt_coex_floor_for_link, clear_skipped_playhead_slots, OwdTracker,
-    clock_loop_observation, configured_wifi_floor, decay_adaptive_cushion_synced, wifi_jitter_p95_floor,
-    decay_expired_scan_shield,
-    decode_compressed_payload, decode_raw_pcm16_payload, detect_playhead_codec_switch,
-    disarm_non_bt_scan_shield_on_clean_windows,
-    effective_link_ceiling, fifo_target_subframes, gaming_base_target_subframes,
-    hal_burst_margin_for_mode,
-    heal_packet_fec_with_modes, in_flight_wait_for_cushion, is_contiguous_clump_continuation,
-    is_link_jittering, is_usb_link, needs_stream_resync, plc_emergency_watermark_samples,
-    opus_post_plc_rail_blowup, primary_is_opus, reset_on_plc_burst_resync,
-    resync_ahead_subframes, resync_behind_subframes,
-    medium_blackout_relock_cushion, should_advance_client_playhead,
-    should_arm_medium_blackout_relock, should_hold_missing_slot, should_jump_live_edge_blackout,
-    should_relock_medium_blackout, spike_cushion_subframes_with_hal,
-    spike_hold_duration, trim_clean_recovery_backlog_with_hal, trim_post_stall_backlog_with_hal,
-    late_drop_cushion_lift_subframes, update_pkt_subframe_count, update_scan_shield,
-    wifi_floor_for_packet, ClientTelemetry, ClockLoopPauseTracker, LateDropCushionTracker,
-    ClockAnchorSample, ClockSetpointAnchor, LossWindow, OpusRingSlot, OpusStreamDecoder,
-    ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
-    MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
-    SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+    configured_wifi_floor, decode_compressed_payload, decode_raw_pcm16_payload,
+    fifo_target_subframes, gaming_base_target_subframes, hal_burst_margin_for_mode,
+    heal_packet_fec_with_modes, is_usb_link, primary_is_opus, reset_on_plc_burst_resync,
+    resync_ahead_subframes, BatchJumpOutcome, ClientTelemetry, PopDecodeOutcome, ResyncDecision,
+    RxCore, RxCoreConfig,
 };
 use audioshare_host_engine::sim_internals::{
     datagram_fits, dtx_heartbeat_due, encode_fec_subframe, encode_lossless_pcm24_subframe,
@@ -35,14 +19,10 @@ use audioshare_host_engine::sim_internals::{
     split_packet_fec, update_smart_auto_governor, warm_opus_lookahead, BtCoex10msGate, CleanLinkPromoter, CodecMode, DatagramPlan, HighLossWindowGate,
     LossGovernor, NoiseShapedQuantizer, OpusRedHistory, OpusStreamEncoder, QualityProfile,
     SmartAutoProbeGate, ADPCM_FEC_BYTES, MAX_LOSSLESS_PCM24_BYTES, MAX_LOSSLESS_SUBFRAME_BYTES,
-    MAX_OPUS_SUBFRAME_BYTES, OPUS_WARM_IDLE_COOLDOWN,
-    SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES,
-    TAG_OPUS_RED, TAG_OPUS_RLD,
+    OPUS_WARM_IDLE_COOLDOWN, SMART_AUTO_OPUS_FLOOR_KBPS, SMART_DTX_SILENT_SUBFRAMES, TAG_OPUS_RED,
 };
 use audioshare_protocol::crypto::SessionKey;
-use audioshare_protocol::dsp::{
-    soft_limit_post_resample, BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter,
-};
+use audioshare_protocol::dsp::{BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter};
 use audioshare_protocol::opus_codec::{unpack_opus_red_blob, OPUS_LOOKAHEAD_MS};
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
@@ -1692,54 +1672,31 @@ fn apply_fade_in_subframe(frame: &mut [f32; SUBFRAME_STEREO_SAMPLES], frames: us
 }
 
 pub(crate) struct ClientRxState {
+    pub(crate) core: RxCore,
     telemetry: ClientTelemetry,
-    sequencer: ZeroJitterSequencer,
-    opus_ring: Vec<OpusRingSlot>,
-    slot_codec_mode: [Option<(u16, CodecMode)>; RING_SLOTS],
-    last_played_codec_mode: Option<CodecMode>,
-    opus_decoder: Option<OpusStreamDecoder>,
-    resampler: ClockDriftResampler,
     shadow_phase: f64,
-    burst_fifo: BurstDecouplerRing,
     fifo_ts: VecDeque<Option<f64>>,
     limiter: TruePeakLimiter,
-    adaptive_wifi_subframes: f32,
-    initial_wifi_floor: f32,
-    last_pkt_subframe_count: u8,
-    smaller_pkt_run: u8,
-    jitter_estimate_us: f32,
     rx_ts_offset_us: u32,
-    scan_shield_until: Option<Instant>,
-    scan_shield_subframes: f32,
-    scan_shield_clean_windows: u16,
-    medium_blackout_relock_until: Option<Instant>,
-    medium_blackout_relock_cooldown_until: Option<Instant>,
-    pre_blackout_scan_shield_active: bool,
-    cushion_hold_until: Instant,
-    last_spike_instant: Option<Instant>,
-    prev_clock_target_subframes: usize,
     last_rx_packet_ms: Option<f64>,
-    last_audio_rx_instant: Option<Instant>,
-    clock_anchor: ClockSetpointAnchor,
-    clock_pause_tracker: ClockLoopPauseTracker,
     gaming_mode_hard_lock: bool,
-    clean_recovery_windows: u16,
-    clean_recovery_trim_until: Option<Instant>,
-    backwards_resync_candidate: Option<(u16, u16)>,
-    stream_initialized: bool,
-    prebuffer_ready: bool,
-    server_dtx_silent: bool,
     ring_underruns: u32,
-    last_observed_ring_underruns: u32,
-    next_play_seq: u16,
-    latest_rx_seq: u16,
-    consecutive_empty_ticks: u16,
-    last_plc_emit_ms: Option<f64>,
-    consecutive_fec_heals: u16,
-    loss_window: LossWindow,
-    late_drop_tracker: LateDropCushionTracker,
-    owd_tracker: OwdTracker,
     dither_rng: u32,
+}
+
+impl std::ops::Deref for ClientRxState {
+    type Target = RxCore;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for ClientRxState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 impl ClientRxState {
@@ -1749,106 +1706,27 @@ impl ClientRxState {
         bt_active: bool,
         t0: Instant,
     ) -> Self {
-        let mut resampler = ClockDriftResampler::new();
-        resampler.set_sample_rates(SAMPLE_RATE, out_rate_hz);
-        let configured_floor = configured_wifi_floor(target_buffer_subframes);
-        let floor = bt_coex_floor_for_link(configured_floor, bt_active);
+        let cfg = RxCoreConfig::simulation(target_buffer_subframes, bt_active);
         Self {
+            core: RxCore::new(cfg, out_rate_hz, t0),
             telemetry: ClientTelemetry::default(),
-            sequencer: ZeroJitterSequencer::new(),
-            opus_ring: vec![OpusRingSlot::default(); RING_SLOTS],
-            slot_codec_mode: [None; RING_SLOTS],
-            last_played_codec_mode: None,
-            opus_decoder: None,
-            resampler,
             shadow_phase: 0.0,
-            burst_fifo: BurstDecouplerRing::new(),
             fifo_ts: VecDeque::with_capacity(65_536),
             limiter: TruePeakLimiter::new(0.0),
-            adaptive_wifi_subframes: floor,
-            initial_wifi_floor: floor,
-            last_pkt_subframe_count: 1,
-            smaller_pkt_run: 0,
-            jitter_estimate_us: 0.0,
             rx_ts_offset_us: 0,
-            scan_shield_until: None,
-            scan_shield_subframes: 0.0,
-            scan_shield_clean_windows: 0,
-            medium_blackout_relock_until: None,
-            medium_blackout_relock_cooldown_until: None,
-            pre_blackout_scan_shield_active: false,
-            cushion_hold_until: t0,
-            last_spike_instant: None,
-            prev_clock_target_subframes: fifo_target_subframes(floor),
             last_rx_packet_ms: None,
-            last_audio_rx_instant: None,
-            clock_anchor: ClockSetpointAnchor::default(),
-            clock_pause_tracker: ClockLoopPauseTracker::default(),
             gaming_mode_hard_lock: false,
-            clean_recovery_windows: 0,
-            clean_recovery_trim_until: None,
-            backwards_resync_candidate: None,
-            stream_initialized: false,
-            prebuffer_ready: false,
-            server_dtx_silent: false,
             ring_underruns: 0,
-            last_observed_ring_underruns: 0,
-            next_play_seq: 0,
-            latest_rx_seq: 0,
-            consecutive_empty_ticks: 0,
-            last_plc_emit_ms: None,
-            consecutive_fec_heals: 0,
-            loss_window: LossWindow::default(),
-            late_drop_tracker: LateDropCushionTracker::new(),
-            owd_tracker: OwdTracker::new(),
             dither_rng: 1,
         }
     }
 
     pub(crate) fn samples_to_subframes(&self, samples: usize) -> f32 {
-        self.resampler.samples_to_subframes(samples)
+        self.core.resampler.samples_to_subframes(samples)
     }
 
     pub(crate) fn effective_ratio_ppm(&self) -> i32 {
-        ((self.resampler.ratio / self.resampler.base_ratio - 1.0) * 1.0e6).round() as i32
-    }
-}
-
-impl ClientRxState {
-    fn reset_stream_pipeline(&mut self) {
-        self.prebuffer_ready = false;
-        self.sequencer.reset();
-        self.opus_decoder = None;
-        for slot in self.opus_ring.iter_mut() {
-            slot.seq = None;
-            slot.from_red = false;
-        }
-        self.slot_codec_mode.fill(None);
-        self.burst_fifo.clear_when_quiescent();
-        self.fifo_ts.clear();
-        self.resampler.reset_clock_controller();
-        self.clock_anchor.reset();
-        self.shadow_phase = 0.0;
-    }
-
-    fn link_ceiling(
-        &mut self,
-        usb_link: bool,
-        bt_active: bool,
-        now: Instant,
-        hal_burst_sf: f32,
-        hal_margin_sf: f32,
-    ) -> f32 {
-        effective_link_ceiling(
-            usb_link,
-            bt_active,
-            self.last_pkt_subframe_count,
-            now,
-            &mut self.scan_shield_until,
-            &mut self.scan_shield_subframes,
-            hal_burst_sf,
-            hal_margin_sf,
-        )
+        self.core.effective_ratio_ppm()
     }
 }
 
@@ -1869,39 +1747,6 @@ pub(crate) struct BatchSummary {
     max_end_seq: u16,
     latest_seq: u16,
     raw_arrival_spike_us: f32,
-}
-
-fn try_arm_scan_shield(
-    bt_active: bool,
-    empty_ticks: u16,
-    t_ms: f64,
-    now: Instant,
-    rx: &mut ClientRxState,
-    events: &mut Vec<SimEvent>,
-) -> bool {
-    let was_unarmed = rx.scan_shield_until.is_none_or(|u| now >= u);
-    let prev_sf = rx.scan_shield_subframes;
-    let armed = update_scan_shield(
-        bt_active,
-        rx.last_pkt_subframe_count,
-        empty_ticks,
-        now,
-        &mut rx.scan_shield_until,
-        &mut rx.scan_shield_subframes,
-    );
-    if armed {
-        rx.scan_shield_clean_windows = 0;
-    }
-    if armed && (was_unarmed || rx.scan_shield_subframes > prev_sf + 0.5) {
-        events.push(SimEvent {
-            time_ms: t_ms,
-            seq: rx.next_play_seq,
-            kind: SimEventKind::ScanShieldArmed {
-                shield_subframes: rx.scan_shield_subframes,
-            },
-        });
-    }
-    armed
 }
 
 fn decode_non_opus_primary(
@@ -1965,29 +1810,12 @@ pub(crate) fn ingest_arrived_packets(
         let is_dtx_hb = parsed.header.mode == CodecMode::SilenceHeartbeat
             || parsed.header.subframe_count == 0;
         if is_dtx_hb {
-            if rx.stream_initialized
-                && !rx.server_dtx_silent
-                && (parsed.header.sequence.wrapping_sub(rx.latest_rx_seq) as i16) < 0
-            {
+            if !rx.core.enter_dtx_silence(parsed.header.sequence) {
                 continue;
             }
             summary.was_dtx = true;
-            if !rx.server_dtx_silent {
-                rx.server_dtx_silent = true;
-                rx.stream_initialized = false;
-                rx.reset_stream_pipeline();
-                rx.consecutive_empty_ticks = 0;
-                rx.scan_shield_until = None;
-                rx.scan_shield_subframes = 0.0;
-                rx.scan_shield_clean_windows = 0;
-                rx.last_spike_instant = None;
-                rx.medium_blackout_relock_until = None;
-                rx.medium_blackout_relock_cooldown_until = None;
-                rx.pre_blackout_scan_shield_active = false;
-                rx.last_audio_rx_instant = None;
-                rx.last_plc_emit_ms = None;
-                rx.owd_tracker.reset();
-            }
+            rx.fifo_ts.clear();
+            rx.shadow_phase = 0.0;
             rx.last_rx_packet_ms = Some(t_ms);
             continue;
         }
@@ -1996,101 +1824,56 @@ pub(crate) fn ingest_arrived_packets(
         let base_seq = parsed.header.sequence;
         let end_seq = base_seq.wrapping_add((parsed.header.subframe_count as u16).saturating_sub(1));
 
-        let mut just_woke_dtx = false;
-        if rx.server_dtx_silent {
-            rx.server_dtx_silent = false;
-            rx.stream_initialized = false;
-            rx.reset_stream_pipeline();
-            just_woke_dtx = true;
-            events.push(SimEvent {
-                time_ms: t_ms,
-                seq: base_seq,
-                kind: SimEventKind::DtxWake,
-            });
-        }
-
-        if !rx.stream_initialized {
-            rx.next_play_seq = base_seq;
-            rx.latest_rx_seq = base_seq;
-            rx.stream_initialized = true;
-            rx.consecutive_empty_ticks = 0;
-            rx.last_plc_emit_ms = None;
-            rx.backwards_resync_candidate = None;
-            if !just_woke_dtx {
-                events.push(SimEvent {
-                    time_ms: t_ms,
-                    seq: base_seq,
-                    kind: SimEventKind::StreamResync { seq_delta: 0 },
-                });
+        let was_dtx_before = rx.core.server_dtx_silent;
+        let was_init_before = rx.core.stream_initialized;
+        match rx.core.evaluate_packet_resync(
+            base_seq,
+            parsed.header.subframe_count,
+            summary.packets,
+            summary.max_end_seq,
+            now,
+        ) {
+            ResyncDecision::DropLate => {
+                counters.late_dropped_subframes += parsed.header.subframe_count as u64;
+                continue;
             }
-        } else {
-            let seq_delta = base_seq.wrapping_sub(rx.next_play_seq) as i16;
-            let fifo_now_sf = rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples()) as i16;
-            let ahead = resync_ahead_subframes(fifo_now_sf);
-            let behind = resync_behind_subframes(rx.adaptive_wifi_subframes, rx.consecutive_empty_ticks);
-            let backwards_out_of_window = !just_woke_dtx && seq_delta < behind;
-            let mut trigger_backwards_resync = false;
-            if backwards_out_of_window {
-                if rx.consecutive_empty_ticks >= 40 {
-                    trigger_backwards_resync = true;
-                } else {
-                    let next_streak = match rx.backwards_resync_candidate {
-                        Some((prev_b, count))
-                            if (base_seq.wrapping_sub(prev_b) as i16) > 0
-                                && (base_seq.wrapping_sub(prev_b) as i16) <= 16 =>
-                        {
-                            count.saturating_add(1)
-                        }
-                        _ => 1,
-                    };
-                    rx.backwards_resync_candidate = Some((base_seq, next_streak));
-                    let since_live_rx = rx
-                        .last_audio_rx_instant
-                        .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
-                    if next_streak >= 2 && since_live_rx >= Duration::from_millis(20) {
-                        trigger_backwards_resync = true;
-                    } else {
-                        let dropped = parsed.header.subframe_count as u32;
-                        rx.loss_window.record_late_drop(dropped);
-                        counters.late_dropped_subframes += dropped as u64;
-                        continue;
-                    }
-                }
-            } else {
-                rx.backwards_resync_candidate = None;
-            }
-            let same_wave = is_contiguous_clump_continuation(
-                summary.packets,
-                summary.max_end_seq,
-                base_seq,
+            ResyncDecision::Resynced {
+                was_dtx,
                 seq_delta,
-            );
-            let need_resync = (needs_stream_resync(seq_delta) && seq_delta > ahead && !same_wave)
-                || trigger_backwards_resync;
-
-            if need_resync {
-                counters.resync_stops += 1;
-                if seq_delta > ahead {
-                    counters.resync_seq_ahead += 1;
+                ..
+            } => {
+                if was_dtx {
+                    rx.fifo_ts.clear();
+                    rx.shadow_phase = 0.0;
+                    events.push(SimEvent {
+                        time_ms: t_ms,
+                        seq: base_seq,
+                        kind: SimEventKind::DtxWake,
+                    });
+                } else {
+                    counters.resync_stops += 1;
+                    let fifo_now_sf = rx.core.fifo_subframes() as i16;
+                    if seq_delta > resync_ahead_subframes(fifo_now_sf) {
+                        counters.resync_seq_ahead += 1;
+                    }
+                    events.push(SimEvent {
+                        time_ms: t_ms,
+                        seq: base_seq,
+                        kind: SimEventKind::StreamResync { seq_delta },
+                    });
+                    summary.packets = 0;
+                    rx.fifo_ts.clear();
+                    rx.shadow_phase = 0.0;
                 }
-                events.push(SimEvent {
-                    time_ms: t_ms,
-                    seq: base_seq,
-                    kind: SimEventKind::StreamResync { seq_delta },
-                });
-                summary.packets = 0;
-                rx.reset_stream_pipeline();
-                rx.last_played_codec_mode = None;
-                rx.next_play_seq = base_seq;
-                rx.latest_rx_seq = base_seq;
-                rx.consecutive_empty_ticks = 0;
-                rx.medium_blackout_relock_until = None;
-                rx.pre_blackout_scan_shield_active = false;
-                rx.last_audio_rx_instant = None;
-                rx.last_plc_emit_ms = None;
-                rx.backwards_resync_candidate = None;
-                rx.owd_tracker.reset();
-                rx.late_drop_tracker.reset();
+            }
+            ResyncDecision::Continue => {
+                if !was_init_before && !was_dtx_before {
+                    events.push(SimEvent {
+                        time_ms: t_ms,
+                        seq: base_seq,
+                        kind: SimEventKind::StreamResync { seq_delta: 0 },
+                    });
+                }
             }
         }
 
@@ -2117,12 +1900,7 @@ pub(crate) fn ingest_arrived_packets(
                     && !rx.opus_ring[base_idx].from_red)
         };
 
-
-        update_pkt_subframe_count(
-            &mut rx.last_pkt_subframe_count,
-            &mut rx.smaller_pkt_run,
-            parsed.header.subframe_count,
-        );
+        rx.core.observe_pkt_subframe_count(parsed.header.subframe_count);
 
         let rx_now_us = ((t_ms * 1000.0) as u32).wrapping_add(rx.rx_ts_offset_us);
         let tx_now_us = parsed.header.tx_timestamp_us;
@@ -2130,16 +1908,17 @@ pub(crate) fn ingest_arrived_packets(
         rx.last_audio_rx_instant = Some(now);
         if !pkt_is_duplicate {
             audio_packets_drained = audio_packets_drained.saturating_add(1);
-            if let Some(raw_delta) = rx.owd_tracker.observe(
+            let raw_spike = rx.core.observe_packet_timing(
                 rx_now_us,
                 tx_now_us,
                 audio_packets_drained == 1,
-            ) {
-                summary.raw_arrival_spike_us =
-                    summary.raw_arrival_spike_us.max(raw_delta.min(150_000) as f32);
-                let transit_delta = raw_delta.min(50_000) as f32;
-                rx.jitter_estimate_us +=
-                    (transit_delta - rx.jitter_estimate_us) * (1.0 / 16.0);
+                bt_active,
+                hal_burst_sf,
+                now,
+                false,
+            );
+            if raw_spike > 0.0 {
+                summary.raw_arrival_spike_us = summary.raw_arrival_spike_us.max(raw_spike);
             }
         }
 
@@ -2147,11 +1926,11 @@ pub(crate) fn ingest_arrived_packets(
         if !opus_primary {
             heal_packet_fec_with_modes(
                 base_seq,
-                rx.next_play_seq,
+                rx.core.next_play_seq,
                 parsed.fec_n1_payload,
                 parsed.fec_n2_payload,
-                &rx.sequencer,
-                Some(&mut rx.slot_codec_mode),
+                &rx.core.sequencer,
+                Some(&mut rx.core.slot_codec_mode),
             );
         }
 
@@ -2168,16 +1947,18 @@ pub(crate) fn ingest_arrived_packets(
                 break;
             }
             let s = base_seq.wrapping_add(sub_idx);
-            let delta_play = s.wrapping_sub(rx.next_play_seq) as i16;
+            let delta_play = s.wrapping_sub(rx.core.next_play_seq) as i16;
             if delta_play < 0 {
-                rx.loss_window.record_late_drop(1);
+                rx.core.loss_window.record_late_drop(1);
                 counters.late_dropped_subframes += 1;
                 let late_ms = (-delta_play) as f64 * 2.5;
                 if late_ms > counters.late_arrival_max_ms {
                     counters.late_arrival_max_ms = late_ms;
                 }
-                if let Some(late_sf) =
-                    rx.late_drop_tracker.consume_missed_late_arrival(s, rx.next_play_seq)
+                if let Some(late_sf) = rx
+                    .core
+                    .late_drop_tracker
+                    .consume_missed_late_arrival(s, rx.core.next_play_seq)
                 {
                     pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
                 }
@@ -2189,20 +1970,9 @@ pub(crate) fn ingest_arrived_packets(
                 continue;
             }
             let payload = &prim[cursor..cursor + sub_len];
-            if payload.first() == Some(&TAG_OPUS_RLD) && sub_len <= MAX_OPUS_SUBFRAME_BYTES {
-                let ring_idx = (s as usize) & (RING_SLOTS - 1);
-                let slot = &mut rx.opus_ring[ring_idx];
-                if slot.seq != Some(s) || slot.from_red {
-                    slot.data[..sub_len].copy_from_slice(payload);
-                    slot.len = sub_len as u16;
-                    slot.seq = Some(s);
-                    slot.from_red = false;
-                    rx.slot_codec_mode[ring_idx] = Some((s, CodecMode::OpusRld));
-                    rx.sequencer.clear_slot(s);
-                }
-                if (s.wrapping_sub(rx.latest_rx_seq) as i16) > 0 {
-                    rx.latest_rx_seq = s;
-                }
+            if rx.core.is_valid_opus_payload(payload) {
+                rx.core
+                    .store_opus_primary(s, payload, parsed.header.subframe_count, false);
                 cursor += sub_len;
                 continue;
             }
@@ -2226,39 +1996,14 @@ pub(crate) fn ingest_arrived_packets(
             cursor += sub_len;
         }
 
-        let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
-        if late_lift > 0.0 {
-            rx.late_drop_tracker
-                .credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
-            let late_ceiling = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
-            .max(rx.initial_wifi_floor);
-            rx.adaptive_wifi_subframes =
-                (rx.adaptive_wifi_subframes + late_lift).min(late_ceiling);
-            rx.cushion_hold_until = rx
-                .cushion_hold_until
-                .max(now + adaptive_hold_duration(usb_link, 4_000));
-        }
+        rx.core
+            .apply_late_drop_lift(pkt_max_late_sf, bt_active, hal_burst_sf, hal_margin_sf, now);
 
         if parsed.header.mode == CodecMode::OpusRld {
             for red_blob in [parsed.fec_n1_payload, parsed.fec_n2_payload] {
                 if red_blob.first() == Some(&TAG_OPUS_RED) {
                     let _ = unpack_opus_red_blob(red_blob, |red_seq, red_payload| {
-                        let delta = red_seq.wrapping_sub(rx.next_play_seq) as i16;
-                        if delta >= 0
-                            && delta < RING_SLOTS as i16
-                            && !rx.sequencer.has_primary(red_seq)
-                            && red_payload.len() <= MAX_OPUS_SUBFRAME_BYTES
-                        {
-                            let ring_idx = (red_seq as usize) & (RING_SLOTS - 1);
-                            let slot = &mut rx.opus_ring[ring_idx];
-                            if slot.seq != Some(red_seq) {
-                                slot.data[..red_payload.len()].copy_from_slice(red_payload);
-                                slot.len = red_payload.len() as u16;
-                                slot.seq = Some(red_seq);
-                                slot.from_red = true;
-                                rx.slot_codec_mode[ring_idx] = Some((red_seq, CodecMode::OpusRld));
-                            }
-                        }
+                        rx.core.store_opus_red(red_seq, red_payload);
                     });
                 }
             }
@@ -2266,155 +2011,58 @@ pub(crate) fn ingest_arrived_packets(
     }
 
     if summary.packets > 0 && !summary.was_dtx {
-        let bt_coex_floor = bt_coex_floor_for_link(configured_floor, bt_active);
-        rx.initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, rx.last_pkt_subframe_count);
-        let ceiling = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
-        .max(rx.initial_wifi_floor);
-        let proactive_floor = ((rx.jitter_estimate_us / 2500.0) * 2.6)
-            .clamp(rx.initial_wifi_floor, ceiling);
-        let spike_floor = if summary.raw_arrival_spike_us >= 18_000.0 {
-            spike_cushion_subframes_with_hal(
-                rx.initial_wifi_floor.max(hal_burst_sf + hal_margin_sf),
-                summary.raw_arrival_spike_us,
-                hal_burst_sf,
-                ceiling,
-            )
-        } else {
-            rx.initial_wifi_floor
-        };
-        let spike_triggers_shield = !usb_link && summary.raw_arrival_spike_us >= 50_000.0;
-        if spike_triggers_shield {
-            let empty_equiv = ((summary.raw_arrival_spike_us / 2500.0).ceil() as u16).max(20);
-            if try_arm_scan_shield(bt_active, empty_equiv, t_ms, now, rx, events) {
-                rx.adaptive_wifi_subframes =
-                    rx.adaptive_wifi_subframes.max(rx.scan_shield_subframes);
-            }
+        let (shield_armed, shield_sf) = rx.core.apply_batch_arrival_spike(
+            summary.raw_arrival_spike_us,
+            bt_active,
+            hal_burst_sf,
+            hal_margin_sf,
+            now,
+        );
+        if shield_armed {
+            events.push(SimEvent {
+                time_ms: t_ms,
+                seq: rx.next_play_seq,
+                kind: SimEventKind::ScanShieldArmed {
+                    shield_subframes: shield_sf,
+                },
+            });
         }
-        if summary.raw_arrival_spike_us >= 18_000.0 {
-            let hold_dur = spike_hold_duration(usb_link, now, &mut rx.last_spike_instant);
-            rx.cushion_hold_until = rx.cushion_hold_until.max(now + hold_dur);
-        }
-        rx.adaptive_wifi_subframes = rx
-            .adaptive_wifi_subframes
-            .max(proactive_floor)
-            .max(spike_floor)
-            .min(ceiling.max(rx.scan_shield_subframes));
-
         let pre_empty = rx.consecutive_empty_ticks;
-        let relock_window_active = rx.medium_blackout_relock_until.is_some_and(|u| now < u);
-        if pre_empty >= 16 || relock_window_active {
-            let scan_shield_active = rx.scan_shield_until.is_some_and(|u| now < u);
-            let cur_target_fifo_sf = fifo_target_subframes(
-                rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf),
-            ) as i16;
-            let relock_cushion = medium_blackout_relock_cushion(
-                rx.initial_wifi_floor,
-                hal_burst_sf,
-                hal_margin_sf,
-            );
-            let relock_target_sf = fifo_target_subframes(relock_cushion) as i16;
-            let fifo_now_sf = rx
-                .resampler
-                .samples_to_subframes(rx.burst_fifo.available_samples())
-                as i16;
-            let ahead = resync_ahead_subframes(fifo_now_sf);
-            let d_min = summary.min_seq.wrapping_sub(rx.next_play_seq) as i16;
-            let d_max = summary.max_end_seq.wrapping_sub(rx.next_play_seq) as i16;
-            let pre_batch_rx_silence = pre_batch_audio_rx_instant
-                .map_or(Duration::ZERO, |rx_at| now.saturating_duration_since(rx_at));
-            let relock_cooldown_active = rx
-                .medium_blackout_relock_cooldown_until
-                .is_some_and(|u| now < u);
-            let medium_relock = should_relock_medium_blackout(
-                pre_empty,
-                pre_batch_rx_silence,
-                relock_window_active,
-                rx.pre_blackout_scan_shield_active,
-                relock_cooldown_active,
-                d_max,
-                relock_target_sf,
-                ahead,
-            );
-            let standard_jump = !medium_relock
-                && should_jump_live_edge_blackout(
-                    pre_empty,
-                    pre_batch_latest.wrapping_sub(rx.next_play_seq) as i16,
-                    d_min.max(d_max),
-                    cur_target_fifo_sf,
-                    ahead,
-                    scan_shield_active,
-                );
-            if medium_relock || standard_jump {
-                if medium_relock {
-                    rx.scan_shield_until = None;
-                    rx.scan_shield_subframes = 0.0;
-                    rx.adaptive_wifi_subframes = relock_cushion;
-                    rx.late_drop_tracker.reset();
-                    rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 2_000);
-                    rx.medium_blackout_relock_until = None;
-                    rx.medium_blackout_relock_cooldown_until =
-                        Some(now + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
-                    rx.pre_blackout_scan_shield_active = false;
-                } else if !usb_link {
-                    let stall_span = pre_empty.max(d_max.max(0) as u16);
-                    if try_arm_scan_shield(bt_active, stall_span, t_ms, now, rx, events) {
-                        let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf);
-                        rx.adaptive_wifi_subframes = rx
-                            .adaptive_wifi_subframes
-                            .max(rx.scan_shield_subframes)
-                            .min(ceil);
-                    }
-                }
-                let eff_target = fifo_target_subframes(
-                    rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf),
-                ) as u16;
-                let win_start = summary.max_end_seq.wrapping_sub(eff_target);
-                let mut target = if (win_start.wrapping_sub(summary.min_seq) as i16) > 0 {
-                    win_start
-                } else {
-                    summary.min_seq
-                };
-                let mut probe = target;
-                loop {
-                    let idx = (probe as usize) & (RING_SLOTS - 1);
-                    let has_slot =
-                        !rx.sequencer.is_slot_missing(probe) || rx.opus_ring[idx].seq == Some(probe);
-                    if has_slot || probe == summary.max_end_seq {
-                        target = probe;
-                        break;
-                    }
-                    probe = probe.wrapping_add(1);
-                }
-                let skipped = target.wrapping_sub(rx.next_play_seq) as i16;
-                if skipped > 0 {
-                    counters.live_jumps += 1;
-                    events.push(SimEvent {
-                        time_ms: t_ms,
-                        seq: rx.next_play_seq,
-                        kind: SimEventKind::LiveJump {
-                            skipped_subframes: skipped,
-                        },
-                    });
-                    clear_skipped_playhead_slots(
-                        rx.next_play_seq,
-                        target,
-                        &rx.sequencer,
-                        &mut rx.opus_ring,
-                        &mut rx.slot_codec_mode,
-                        &mut rx.opus_decoder,
-                    );
-                    rx.next_play_seq = target;
-                    rx.sequencer.arm_declick();
-                    rx.consecutive_empty_ticks = 0;
-                    rx.medium_blackout_relock_until = None;
-                    rx.pre_blackout_scan_shield_active = false;
-                    rx.late_drop_tracker.reset();
-                    rx.last_plc_emit_ms = None;
-                    rx.resampler.reset_clock_window();
-                }
+        if let BatchJumpOutcome::Jumped {
+            skipped_subframes,
+            shield_armed,
+            shield_subframes,
+            ..
+        } = rx.core.evaluate_batch_jump(
+            pre_empty,
+            pre_batch_latest,
+            pre_batch_audio_rx_instant,
+            summary.min_seq,
+            summary.max_end_seq,
+            bt_active,
+            hal_burst_sf,
+            hal_margin_sf,
+            now,
+        ) {
+            if shield_armed {
+                events.push(SimEvent {
+                    time_ms: t_ms,
+                    seq: rx.next_play_seq,
+                    kind: SimEventKind::ScanShieldArmed {
+                        shield_subframes,
+                    },
+                });
             }
+            counters.live_jumps += 1;
+            events.push(SimEvent {
+                time_ms: t_ms,
+                seq: rx.next_play_seq.wrapping_sub(skipped_subframes as u16),
+                kind: SimEventKind::LiveJump { skipped_subframes },
+            });
         }
     }
+    let _ = configured_floor;
+    let _ = usb_link;
     summary
 }
 
@@ -2422,7 +2070,7 @@ pub(crate) fn ingest_arrived_packets(
 pub(crate) fn refill_rx_fifo(
     t_ms: f64,
     now: Instant,
-    usb_link: bool,
+    _usb_link: bool,
     bt_active: bool,
     hal_burst_samples: usize,
     subframe_cap_ts: &[f64],
@@ -2431,436 +2079,148 @@ pub(crate) fn refill_rx_fifo(
     counters: &mut SimCounters,
     events: &mut Vec<SimEvent>,
 ) {
-    let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
+    let hal_burst_sf = rx.core.resampler.samples_to_subframes(hal_burst_samples);
     let hal_margin_sf =
-        hal_burst_margin_for_mode(hal_burst_sf, usb_link, rx.gaming_mode_hard_lock);
-    let cur_underruns = rx.ring_underruns;
-    let unready = !rx.stream_initialized || !rx.prebuffer_ready || rx.server_dtx_silent;
-    let underrun_delta = if unready {
-        0
-    } else {
-        cur_underruns.wrapping_sub(rx.last_observed_ring_underruns)
-    };
-    rx.last_observed_ring_underruns = cur_underruns;
-    if underrun_delta > 0 {
-        let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
-        .max(rx.initial_wifi_floor);
-        let growth_base = rx.adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
-        rx.adaptive_wifi_subframes = (growth_base + 2.0).min(ceil);
-        rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
-    }
-
-    let relock_cap_active = rx.medium_blackout_relock_until.is_some_and(|u| now < u);
-    let effective_adaptive = if relock_cap_active {
-        rx.adaptive_wifi_subframes.min(medium_blackout_relock_cushion(
-            rx.initial_wifi_floor,
-            hal_burst_sf,
-            hal_margin_sf,
-        ))
-    } else {
-        rx.adaptive_wifi_subframes
-    };
-    let base_target = if rx.gaming_mode_hard_lock {
-        gaming_base_target_subframes(rx.last_pkt_subframe_count, rx.jitter_estimate_us)
-            .max(hal_burst_sf + hal_margin_sf)
-    } else {
-        effective_adaptive.max(hal_burst_sf + hal_margin_sf)
-    };
-    let base_fifo_subframes = fifo_target_subframes(base_target);
-    if base_fifo_subframes + 2 <= rx.prev_clock_target_subframes {
-        rx.resampler.reset_clock_window();
-    }
-    rx.prev_clock_target_subframes = base_fifo_subframes;
-
-    if rx.stream_initialized && !rx.server_dtx_silent && !rx.prebuffer_ready {
-        let net_now =
-            (rx.latest_rx_seq.wrapping_add(1).wrapping_sub(rx.next_play_seq) as i16).max(0) as f32;
-        let fifo_now = rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples());
-        let base_floor_sf =
-            fifo_target_subframes(rx.initial_wifi_floor.max(hal_burst_sf + hal_margin_sf));
-        let prebuf_gate = (base_floor_sf.min(12)) as f32;
-        if net_now + fifo_now >= prebuf_gate {
-            rx.prebuffer_ready = true;
-            rx.last_observed_ring_underruns = rx.ring_underruns;
-            rx.sequencer.arm_fade_in();
-        }
-    }
-
-    let one_subframe_samples = rx.resampler.subframes_to_samples(1);
-    let fifo_capacity = rx
-        .burst_fifo
-        .capacity_samples()
-        .saturating_sub(one_subframe_samples.saturating_add(16).max(2));
-    let fifo_watermark = rx
-        .resampler
-        .subframes_to_samples(base_fifo_subframes)
-        .max(hal_burst_samples + one_subframe_samples * (hal_margin_sf as usize))
-        .min(fifo_capacity);
-    let link_jittering = is_link_jittering(
-        rx.adaptive_wifi_subframes,
-        rx.initial_wifi_floor,
+        hal_burst_margin_for_mode(hal_burst_sf, rx.core.usb_link, rx.gaming_mode_hard_lock);
+    rx.core.observe_ring_underruns(
+        rx.ring_underruns,
+        bt_active,
         hal_burst_sf,
         hal_margin_sf,
+        now,
     );
-    let plc_emergency_watermark = plc_emergency_watermark_samples(
-        rx.resampler
-            .subframes_to_samples(PLC_EMERGENCY_WATERMARK_SUBFRAMES),
+
+    let (base_target, base_fifo_subframes) = rx
+        .core
+        .compute_base_target(rx.gaming_mode_hard_lock, hal_burst_sf, hal_margin_sf, now);
+    let plan = rx.core.finalize_target_plan(
         hal_burst_samples,
-        one_subframe_samples,
-        fifo_watermark,
-        rx.consecutive_empty_ticks,
-        link_jittering,
+        hal_burst_sf,
+        hal_margin_sf,
+        base_target,
+        base_fifo_subframes,
+        base_target,
+        base_fifo_subframes,
+        now,
+        false,
+    );
+    let _ = rx.core.maybe_become_prebuffer_ready(
+        hal_burst_sf,
+        hal_margin_sf,
+        base_fifo_subframes,
+        rx.ring_underruns,
     );
     counters.final_target_buffer_ms = (base_fifo_subframes as f64) * 2.5;
 
-    if rx.stream_initialized && rx.prebuffer_ready {
-        let fifo_sf = rx
-            .resampler
-            .samples_to_subframes(rx.burst_fifo.available_samples());
-        let mut net_sf =
-            (rx.latest_rx_seq.wrapping_add(1).wrapping_sub(rx.next_play_seq) as i16).max(0) as f32;
-        let old_play = rx.next_play_seq;
-        let effective_trim_target =
-            base_target.max(rx.resampler.samples_to_subframes(fifo_watermark));
-        let trimmed_now = if let Some(deadline) = rx.clean_recovery_trim_until {
-            if fifo_sf <= effective_trim_target + 1.0 || now >= deadline {
-                rx.clean_recovery_trim_until = None;
-                trim_clean_recovery_backlog_with_hal(
-                    rx.latest_rx_seq,
-                    &mut rx.next_play_seq,
-                    &mut net_sf,
-                    fifo_sf,
-                    effective_trim_target,
-                    rx.last_pkt_subframe_count,
-                )
-            } else {
-                false
-            }
-        } else {
-            trim_post_stall_backlog_with_hal(
-                rx.latest_rx_seq,
-                &mut rx.next_play_seq,
-                &mut net_sf,
-                fifo_sf,
-                effective_trim_target,
-                rx.last_pkt_subframe_count,
-                hal_burst_sf,
-            )
-        };
-        if trimmed_now {
-            counters.backlog_trims += 1;
-            rx.resampler.reset_clock_window();
-            let skipped = rx.next_play_seq.wrapping_sub(old_play) as i16;
-            events.push(SimEvent {
-                time_ms: t_ms,
-                seq: old_play,
-                kind: SimEventKind::BacklogTrim {
-                    skipped_subframes: skipped,
-                    fifo_sf,
-                },
-            });
-            clear_skipped_playhead_slots(
-                old_play,
-                rx.next_play_seq,
-                &rx.sequencer,
-                &mut rx.opus_ring,
-                &mut rx.slot_codec_mode,
-                &mut rx.opus_decoder,
-            );
-            rx.sequencer.arm_declick();
-        }
+    if let Some(trim) = rx.core.try_trim_backlog(&plan, now, true) {
+        counters.backlog_trims += 1;
+        events.push(SimEvent {
+            time_ms: t_ms,
+            seq: trim.old_play_seq,
+            kind: SimEventKind::BacklogTrim {
+                skipped_subframes: trim.skipped_subframes,
+                fifo_sf: trim.fifo_sf,
+            },
+        });
     }
 
-    let mut resampled_out = [0.0f32; 4096];
-    while rx.stream_initialized
-        && rx.prebuffer_ready
-        && rx.burst_fifo.available_samples() < fifo_watermark
+    let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    while rx.core.stream_initialized
+        && rx.core.prebuffer_ready
+        && rx.core.burst_fifo.available_samples() < plan.fifo_watermark
         && rx
+            .core
             .burst_fifo
             .capacity_samples()
-            .saturating_sub(rx.burst_fifo.available_samples())
-            >= one_subframe_samples + 32
+            .saturating_sub(rx.core.burst_fifo.available_samples())
+            >= plan.one_subframe_samples + 32
     {
-        let missing_delta = rx.latest_rx_seq.wrapping_sub(rx.next_play_seq) as i16;
-        let in_flight_wait =
-            in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes);
-        let opus_slot_idx = (rx.next_play_seq as usize) & (RING_SLOTS - 1);
-        let has_opus_slot = rx.opus_ring[opus_slot_idx].seq == Some(rx.next_play_seq);
-        let hold_opus_red = has_opus_slot
-            && rx.opus_ring[opus_slot_idx].from_red
-            && rx.owd_tracker.last_owd_gradient_ms_x10() <= 20;
-        let has_primary_slot =
-            rx.sequencer.has_primary(rx.next_play_seq) || (has_opus_slot && !hold_opus_red);
-        let slot_missing = rx.sequencer.is_slot_missing(rx.next_play_seq) && !has_opus_slot;
-        let live_edge_miss = slot_missing && missing_delta < 0;
         let plc_pace_ok = rx
-            .last_plc_emit_ms
-            .map(|prev| t_ms - prev >= 2.5 - 1e-6)
+            .core
+            .last_plc_emit
+            .map(|prev| now.saturating_duration_since(prev) >= Duration::from_micros(2_500))
             .unwrap_or(true);
-        if !plc_pace_ok && live_edge_miss {
+        let outcome = rx.core.pop_and_decode_subframe(
+            &plan,
+            bt_active,
+            plc_pace_ok,
+            now,
+            &mut raw_subframe,
+        );
+        let PopDecodeOutcome::Popped {
+            popped_seq,
+            status,
+            was_live_edge,
+            is_fec,
+            shield_armed,
+            shield_subframes,
+            consecutive_empty_ticks,
+            plc_burst_resynced,
+        } = outcome
+        else {
             break;
-        }
-        if should_hold_missing_slot(
-            !has_primary_slot,
-            rx.burst_fifo.available_samples(),
-            plc_emergency_watermark,
-            missing_delta,
-            in_flight_wait,
-        ) {
-            break;
-        }
-
-        let popped_seq = rx.next_play_seq;
-        let play_slot_mode = if has_opus_slot {
-            Some(CodecMode::OpusRld)
-        } else if !slot_missing {
-            match rx.slot_codec_mode[opus_slot_idx] {
-                Some((seq_tag, mode)) if seq_tag == rx.next_play_seq => Some(mode),
-                _ => rx.last_played_codec_mode,
-            }
-        } else {
-            None
-        };
-        if detect_playhead_codec_switch(&mut rx.last_played_codec_mode, play_slot_mode) {
-            rx.sequencer.arm_declick();
-        }
-
-        let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        let mut played_from_red = false;
-        let status = if has_opus_slot {
-            let slot = &mut rx.opus_ring[opus_slot_idx];
-            let len = slot.len as usize;
-            let from_red = slot.from_red;
-            slot.seq = None;
-            if rx.opus_decoder.is_none() {
-                rx.opus_decoder = OpusStreamDecoder::new();
-            }
-            let mut decoded_ok = rx
-                .opus_decoder
-                .as_mut()
-                .map(|d| {
-                    d.decode_subframe_at_seq(rx.next_play_seq, &slot.data[..len], &mut raw_subframe)
-                })
-                .unwrap_or(false);
-            if decoded_ok
-                && rx.consecutive_empty_ticks > 0
-                && opus_post_plc_rail_blowup(&raw_subframe)
-            {
-                if let Some(d) = rx.opus_decoder.as_mut() {
-                    let _ = d.reset();
-                    decoded_ok = d.decode_subframe_at_seq(
-                        rx.next_play_seq,
-                        &slot.data[..len],
-                        &mut raw_subframe,
-                    );
-                    if decoded_ok && opus_post_plc_rail_blowup(&raw_subframe) {
-                        let _ = d.reset();
-                        decoded_ok = false;
-                    }
-                    if decoded_ok {
-                        rx.sequencer.arm_declick();
-                    }
-                }
-            }
-            if decoded_ok {
-                played_from_red = from_red;
-                rx.sequencer.finalize_external_frame(&mut raw_subframe, false);
-                STATUS_PRIMARY_LOSSLESS
-            } else {
-                rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe)
-            }
-        } else if rx.sequencer.is_slot_missing(rx.next_play_seq)
-            && rx.last_played_codec_mode == Some(CodecMode::OpusRld)
-            && rx.opus_decoder.is_some()
-            && should_advance_client_playhead(STATUS_EMPTY, rx.latest_rx_seq, rx.next_play_seq)
-        {
-            if rx
-                .opus_decoder
-                .as_mut()
-                .map(|d| d.decode_plc(rx.next_play_seq, &mut raw_subframe))
-                .unwrap_or(false)
-            {
-                rx.sequencer.finalize_external_frame(&mut raw_subframe, true);
-                STATUS_EMPTY
-            } else {
-                rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe)
-            }
-        } else {
-            let fifo_sf_now =
-                rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples());
-            let plc_probe_seq = rx.next_play_seq.wrapping_add(128);
-            let expand_hold = !usb_link
-                && !has_primary_slot
-                && !slot_missing
-                && plc_pace_ok
-                && missing_delta < in_flight_wait
-                && rx.sequencer.is_slot_missing(plc_probe_seq)
-                && rx
-                    .late_drop_tracker
-                    .take_expand_step(fifo_sf_now, rx.adaptive_wifi_subframes);
-            if expand_hold {
-                rx.sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
-                rx.opus_decoder = None;
-                u32::MAX
-            } else {
-                let st = rx.sequencer.pop_next(rx.next_play_seq, &mut raw_subframe);
-                if st != STATUS_EMPTY {
-                    rx.opus_decoder = None;
-                }
-                st
-            }
         };
 
-        let mut was_live_edge = false;
         match status {
             STATUS_PRIMARY_LOSSLESS | STATUS_HEALED_BY_FEC => {
-                let played_seq = rx.next_play_seq;
-                if rx.consecutive_empty_ticks > 0 {
-                    rx.resampler.reset_clock_window();
-                }
-                rx.next_play_seq = rx.next_play_seq.wrapping_add(1);
-                rx.consecutive_empty_ticks = 0;
-                rx.pre_blackout_scan_shield_active = false;
-                rx.last_plc_emit_ms = None;
-                let healed = status == STATUS_HEALED_BY_FEC || played_from_red;
-                if healed {
-                    rx.late_drop_tracker.record_played_concealed(played_seq);
-                } else {
-                    rx.late_drop_tracker.record_played_primary(played_seq);
-                }
-                if healed {
-                    rx.loss_window.record_fec();
-                    rx.consecutive_fec_heals = rx.consecutive_fec_heals.saturating_add(1);
-                    let elev = rx.loss_window.last_permille() > ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
-                    let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
-                    .max(rx.initial_wifi_floor);
-                    if rx.consecutive_fec_heals >= 2 || elev {
-                        rx.adaptive_wifi_subframes =
-                            (rx.adaptive_wifi_subframes + 0.45).min(ceil);
-                        rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
-                    } else {
-                        rx.adaptive_wifi_subframes =
-                            (rx.adaptive_wifi_subframes + 0.15).min(ceil);
-                    }
+                if is_fec {
                     counters.fec_healed_frames += 1;
                     counters.red_healed_count += 1;
                 } else {
-                    rx.consecutive_fec_heals = 0;
-                    rx.loss_window.record_primary();
                     counters.primary_frames += 1;
                 }
             }
             STATUS_EMPTY => {
-                if should_advance_client_playhead(STATUS_EMPTY, rx.latest_rx_seq, rx.next_play_seq)
-                {
-                    rx.late_drop_tracker.record_played_concealed(rx.next_play_seq);
-                    rx.next_play_seq = rx.next_play_seq.wrapping_add(1);
-                } else {
-                    was_live_edge = true;
-                }
-                rx.consecutive_empty_ticks = rx.consecutive_empty_ticks.saturating_add(1);
                 counters.max_consecutive_plc =
-                    counters.max_consecutive_plc.max(rx.consecutive_empty_ticks);
-                rx.last_plc_emit_ms = if was_live_edge { Some(t_ms) } else { None };
-                rx.loss_window.record_plc();
-                rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 4_000);
-                if rx.consecutive_empty_ticks == 1 {
-                    rx.pre_blackout_scan_shield_active =
-                        rx.scan_shield_until.is_some_and(|u| now < u);
+                    counters.max_consecutive_plc.max(consecutive_empty_ticks);
+                if shield_armed {
+                    events.push(SimEvent {
+                        time_ms: t_ms,
+                        seq: rx.core.next_play_seq,
+                        kind: SimEventKind::ScanShieldArmed { shield_subframes },
+                    });
                 }
-                let rx_silence = rx
-                    .last_audio_rx_instant
-                    .map_or(Duration::ZERO, |rx_at| now.saturating_duration_since(rx_at));
-                let relock_cooldown_active = rx
-                    .medium_blackout_relock_cooldown_until
-                    .is_some_and(|u| now < u);
-                if should_arm_medium_blackout_relock(
-                    rx.consecutive_empty_ticks,
-                    rx_silence,
-                    rx.pre_blackout_scan_shield_active,
-                    relock_cooldown_active,
-                ) {
-                    rx.medium_blackout_relock_until = Some(now + MEDIUM_BLACKOUT_RELOCK_WINDOW);
-                }
-                let shield_armed = if usb_link {
-                    false
-                } else {
-                    try_arm_scan_shield(
-                        bt_active,
-                        rx.consecutive_empty_ticks,
-                        t_ms,
-                        now,
-                        rx,
-                        events,
-                    )
-                };
-                let ceil = rx.link_ceiling(usb_link, bt_active, now, hal_burst_sf, hal_margin_sf)
-                .max(rx.initial_wifi_floor);
-                rx.adaptive_wifi_subframes = if shield_armed {
-                    rx.adaptive_wifi_subframes
-                        .max(rx.scan_shield_subframes)
-                        .min(ceil)
-                } else {
-                    let step = if rx.consecutive_empty_ticks >= 4 {
-                        1.0
-                    } else {
-                        0.45
-                    };
-                    (rx.adaptive_wifi_subframes + step).min(ceil)
-                };
                 counters.plc_frames += 1;
                 if was_live_edge {
                     counters.plc_live_frames += 1;
                 } else {
                     counters.plc_gap_frames += 1;
                 }
-
-                if rx.consecutive_empty_ticks >= 400 {
-                    let empty_ticks = rx.consecutive_empty_ticks;
+                if plc_burst_resynced {
                     counters.resync_stops += 1;
                     counters.resync_plc_400 += 1;
                     events.push(SimEvent {
                         time_ms: t_ms,
-                        seq: rx.next_play_seq,
+                        seq: rx.core.next_play_seq,
                         kind: SimEventKind::PlcBurstResync {
-                            consecutive_plc: empty_ticks,
+                            consecutive_plc: consecutive_empty_ticks,
                         },
                     });
                     reset_on_plc_burst_resync(
                         &rx.telemetry,
-                        &mut rx.sequencer,
-                        &rx.burst_fifo,
-                        &mut rx.resampler,
-                        &mut rx.clock_anchor,
-                        &mut rx.opus_decoder,
-                        &mut rx.opus_ring,
-                        &mut rx.slot_codec_mode,
+                        &mut rx.core.sequencer,
+                        &rx.core.burst_fifo,
+                        &mut rx.core.resampler,
+                        &mut rx.core.clock_anchor,
+                        &mut rx.core.opus_decoder,
+                        &mut rx.core.opus_ring,
+                        &mut rx.core.slot_codec_mode,
                     );
-                    rx.stream_initialized = false;
-                    rx.prebuffer_ready = false;
-                    rx.consecutive_empty_ticks = 0;
-                    rx.medium_blackout_relock_until = None;
-                    rx.pre_blackout_scan_shield_active = false;
-                    rx.last_audio_rx_instant = None;
-                    rx.last_plc_emit_ms = None;
-                    rx.last_played_codec_mode = None;
+                    rx.core.complete_plc_burst_resync();
                     rx.fifo_ts.clear();
                     rx.shadow_phase = 0.0;
                     break;
                 }
-            }
-            u32::MAX => {
-                rx.last_plc_emit_ms = Some(t_ms);
             }
             _ => {}
         }
 
         rx.limiter.process_in_place(&mut raw_subframe);
         let resamp_in_frames = SUBFRAME_FRAMES;
-        let out_frames_n = rx.resampler.process(&raw_subframe, &mut resampled_out);
+        let phase_start = rx.shadow_phase;
+        let ratio_f = rx.core.resampler.ratio / rx.core.resampler.base_ratio;
+        let (out_frames_n, pushed_samples) = rx.core.resample_and_push(&raw_subframe);
         if out_frames_n > 0 {
-            soft_limit_post_resample(&mut resampled_out[..out_frames_n * 2]);
-            let ratio_f = rx.resampler.ratio / rx.resampler.base_ratio;
             let base_ts_opt = if status == STATUS_EMPTY {
                 None
             } else {
@@ -2869,9 +2229,7 @@ pub(crate) fn refill_rx_fifo(
                         - subframe_lookahead_ms[popped_seq as usize],
                 )
             };
-            let phase_start = rx.shadow_phase;
             let step = (resamp_in_frames as f64) * ratio_f / (out_frames_n as f64);
-            let pushed_samples = rx.burst_fifo.push_samples(&resampled_out[..out_frames_n * 2]);
             let pushed_frames = pushed_samples / 2;
             for f in 0..pushed_frames {
                 let in_pos = phase_start + (f as f64) * step;
@@ -2893,142 +2251,37 @@ pub(crate) fn step_rx_clock_sample(
     hal_burst_sf_fixed: f32,
     hal_margin_sf_fixed: f32,
 ) {
-    if rx.stream_initialized && rx.prebuffer_ready && !rx.server_dtx_silent {
-        let net_subframes =
-            (rx.latest_rx_seq.wrapping_add(1).wrapping_sub(rx.next_play_seq) as i16).max(0) as f32;
-        let fifo_subframes =
-            rx.resampler.samples_to_subframes(rx.burst_fifo.available_samples());
-        let cur_base = rx
-            .initial_wifi_floor
-            .max(hal_burst_sf_fixed + hal_margin_sf_fixed);
-        let cur_target = if rx.gaming_mode_hard_lock {
-            gaming_base_target_subframes(rx.last_pkt_subframe_count, rx.jitter_estimate_us)
-                .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
-        } else {
-            rx.adaptive_wifi_subframes
-                .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
-        };
-        let bundle_mean_sf = (rx.last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
-        let base_wm_sf = fifo_target_subframes(cur_base) as f32;
-        let base_setpoint = (base_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
-        let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
-        if rx.clean_recovery_trim_until.is_some()
-            || rx.clock_pause_tracker.should_pause(
-                fifo_subframes,
-                cur_wm_sf,
-                net_subframes,
-                rx.last_pkt_subframe_count,
-                rx.consecutive_empty_ticks > 0,
-            )
-        {
-            rx.resampler.reset_clock_window();
-            return;
-        }
-        let raw_setpoint = (cur_wm_sf - 0.5 * hal_burst_sf_fixed + bundle_mean_sf).max(1.0);
-        let obs = clock_loop_observation(net_subframes, fifo_subframes);
-        rx.resampler.set_low_jitter_fast_acq(
-            rx.jitter_estimate_us < 2000.0
-                && rx.owd_tracker.last_jitter_p95_us() < 4_000
-                && rx.consecutive_empty_ticks == 0,
-        );
-        if let Some(target_sp) = rx.clock_anchor.update(
-            ClockAnchorSample {
-                obs,
-                raw_setpoint,
-                base_setpoint,
-                wm_sf: cur_wm_sf,
-                hal_burst_sf: hal_burst_sf_fixed,
-                pkt_subframes: rx.last_pkt_subframe_count,
-            },
-            &mut rx.resampler,
-        ) {
-            rx.resampler.update_clock_loop(obs, target_sp);
-        }
-    }
+    let gaming_lock = rx.gaming_mode_hard_lock;
+    let cur_target = if gaming_lock {
+        gaming_base_target_subframes(rx.core.last_pkt_subframe_count, rx.core.jitter_estimate_us)
+            .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
+    } else {
+        rx.core
+            .adaptive_wifi_subframes
+            .max(hal_burst_sf_fixed + hal_margin_sf_fixed)
+    };
+    let cur_wm_sf = fifo_target_subframes(cur_target) as f32;
+    let now = Instant::now();
+    let _ = rx.core.step_clock_sample(
+        gaming_lock,
+        cur_target,
+        hal_burst_sf_fixed,
+        hal_margin_sf_fixed,
+        cur_wm_sf,
+        now,
+    );
 }
 
 pub(crate) fn step_rx_feedback_window(
     rx: &mut ClientRxState,
     now: Instant,
-    usb_link: bool,
+    _usb_link: bool,
     bt_active: bool,
-    configured_floor: f32,
+    _configured_floor: f32,
 ) -> u16 {
-    let raw = rx.loss_window.close();
-    rx.owd_tracker.close_window();
-    if rx.server_dtx_silent {
-        rx.scan_shield_until = None;
-        rx.scan_shield_subframes = 0.0;
-        rx.scan_shield_clean_windows = 0;
-    } else if !usb_link && rx.prebuffer_ready {
-        if now >= rx.cushion_hold_until && raw == 0 && rx.consecutive_empty_ticks == 0 {
-            rx.scan_shield_clean_windows = rx.scan_shield_clean_windows.saturating_add(1);
-        } else {
-            rx.scan_shield_clean_windows = 0;
-        }
-        if disarm_non_bt_scan_shield_on_clean_windows(
-            bt_active,
-            rx.scan_shield_clean_windows,
-            &mut rx.scan_shield_until,
-            &mut rx.scan_shield_subframes,
-        ) {
-            rx.scan_shield_clean_windows = 0;
-            rx.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
-        }
-        decay_expired_scan_shield(
-            bt_active,
-            rx.last_pkt_subframe_count,
-            now,
-            &mut rx.scan_shield_until,
-            &mut rx.scan_shield_subframes,
-            SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
-        );
-    } else {
-        rx.scan_shield_clean_windows = 0;
-    }
-    if raw > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
-        rx.cushion_hold_until = now + adaptive_hold_duration(usb_link, 6_000);
-        rx.clean_recovery_windows = 0;
-    } else if !rx.server_dtx_silent && rx.prebuffer_ready && now >= rx.cushion_hold_until {
-        if raw == 0 && rx.consecutive_empty_ticks == 0 {
-            rx.clean_recovery_windows = rx.clean_recovery_windows.saturating_add(1);
-        } else {
-            rx.clean_recovery_windows = 0;
-        }
-        let bt_floor = bt_coex_floor_for_link(configured_floor, bt_active);
-        let base_floor = wifi_floor_for_packet(bt_floor, rx.last_pkt_subframe_count);
-        let floor = if usb_link {
-            base_floor
-        } else {
-            wifi_jitter_p95_floor(
-                base_floor,
-                rx.owd_tracker.last_jitter_p95_us(),
-                rx.last_pkt_subframe_count,
-            )
-        };
-        let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
-            rx.adaptive_wifi_subframes,
-            floor,
-            raw,
-            usb_link,
-            rx.scan_shield_subframes,
-            rx.clean_recovery_windows,
-        );
-        rx.adaptive_wifi_subframes = next_adaptive;
-        if consolidate_trim {
-            rx.clean_recovery_trim_until = Some(now + Duration::from_millis(400));
-            rx.resampler.reset_clock_window();
-            if !usb_link && !bt_active && rx.scan_shield_subframes > next_adaptive {
-                rx.scan_shield_until = None;
-                rx.scan_shield_subframes = 0.0;
-                rx.scan_shield_clean_windows = 0;
-            }
-        }
-    } else {
-        rx.clean_recovery_windows = 0;
-    }
-    raw
+    rx.core.close_feedback_window(now, bt_active).fec_permille
 }
+
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_rx_hal_output(
@@ -3053,6 +2306,7 @@ pub(crate) fn step_rx_hal_output(
         rx.ring_underruns += 1;
         let partial_frames = avail_samples / 2;
         let _ = rx
+            .core
             .burst_fifo
             .pop_exact_or_dither(hal_out, &mut rx.dither_rng);
         for f in 0..partial_frames {
@@ -3068,8 +2322,9 @@ pub(crate) fn step_rx_hal_output(
             out_frames.push((hal_out[f * 2], hal_out[f * 2 + 1], out_t, None));
         }
     } else {
-        let ok = rx.prebuffer_ready
+        let ok = rx.core.prebuffer_ready
             && rx
+                .core
                 .burst_fifo
                 .pop_exact_or_dither(hal_out, &mut rx.dither_rng);
         if !ok {

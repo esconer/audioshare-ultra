@@ -6516,3 +6516,152 @@ fn t01_client_capability_probe_and_ack_auth() {
     assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 4);
 }
 
+#[test]
+fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
+    let prod = RxCoreConfig::production(4.0, false);
+    let sim = RxCoreConfig::simulation(4.0, false);
+
+    assert_eq!(prod.initial_jitter_estimate_us, 2500.0);
+    assert_eq!(sim.initial_jitter_estimate_us, 0.0);
+
+    assert_eq!(prod.non_bt_short_pkt_spike_shield_us, 140_000.0);
+    assert_eq!(sim.non_bt_short_pkt_spike_shield_us, 50_000.0);
+
+    assert_eq!(prod.backwards_resync_min_silence, Duration::ZERO);
+    assert_eq!(sim.backwards_resync_min_silence, Duration::from_millis(20));
+
+    assert_eq!(prod.prebuffer_base_floor_cap_subframes, None);
+    assert_eq!(sim.prebuffer_base_floor_cap_subframes, Some(12));
+
+    assert!(prod.snap_trim_to_packet_boundary);
+    assert!(!sim.snap_trim_to_packet_boundary);
+
+    assert!(prod.clock_anchor_uses_floor_helper);
+    assert!(!sim.clock_anchor_uses_floor_helper);
+
+    assert!(prod.owd_skip_reordered_behind_head);
+    assert!(!sim.owd_skip_reordered_behind_head);
+
+    assert!(prod.clock_pause_uses_radio_stall);
+    assert!(!sim.clock_pause_uses_radio_stall);
+
+    assert!(!prod.reset_fifo_on_dtx);
+    assert!(sim.reset_fifo_on_dtx);
+
+    assert!(!prod.ignore_stale_dtx_heartbeat);
+    assert!(sim.ignore_stale_dtx_heartbeat);
+
+    assert!(prod.enable_native_opus_span);
+    assert!(!sim.enable_native_opus_span);
+}
+
+#[test]
+fn rx_core_dtx_enter_stale_filter_and_wake_resync() {
+    let t0 = Instant::now();
+
+    let mut prod_rx = RxCore::new(RxCoreConfig::production(4.0, false), SAMPLE_RATE, t0);
+    assert_eq!(
+        prod_rx.evaluate_packet_resync(100, 1, 0, 0, t0),
+        ResyncDecision::Continue
+    );
+    prod_rx.latest_rx_seq = 120;
+    prod_rx.prebuffer_ready = true;
+    // Production accepts DTX heartbeat and clears prebuffer_ready while preserving cushion.
+    prod_rx.adaptive_wifi_subframes = 14.0;
+    assert!(prod_rx.enter_dtx_silence(110));
+    assert!(prod_rx.server_dtx_silent);
+    assert!(!prod_rx.prebuffer_ready);
+    assert_eq!(prod_rx.next_play_seq, 110);
+    assert_eq!(prod_rx.adaptive_wifi_subframes, 14.0);
+    assert!(matches!(
+        prod_rx.evaluate_packet_resync(200, 1, 0, 0, t0 + Duration::from_millis(50)),
+        ResyncDecision::Resynced { was_dtx: true, .. }
+    ));
+
+    let mut sim_rx = RxCore::new(RxCoreConfig::simulation(4.0, false), SAMPLE_RATE, t0);
+    assert_eq!(
+        sim_rx.evaluate_packet_resync(100, 1, 0, 0, t0),
+        ResyncDecision::Continue
+    );
+    sim_rx.latest_rx_seq = 120;
+    // Simulation ignores stale DTX heartbeat behind latest_rx_seq.
+    assert!(!sim_rx.enter_dtx_silence(110));
+    assert!(!sim_rx.server_dtx_silent);
+    // Current or newer sequence is accepted.
+    assert!(sim_rx.enter_dtx_silence(121));
+    assert!(sim_rx.server_dtx_silent);
+    assert!(!sim_rx.stream_initialized);
+}
+
+#[test]
+fn rx_core_backwards_resync_silence_gate() {
+    let t0 = Instant::now();
+    // Both presets require 2 consecutive forward-advancing packets from the new epoch.
+    // Simulation additionally requires >= 20ms since last_audio_rx_instant.
+    let mut prod_rx = RxCore::new(RxCoreConfig::production(4.0, false), SAMPLE_RATE, t0);
+    prod_rx.evaluate_packet_resync(1000, 1, 0, 0, t0);
+    prod_rx.last_audio_rx_instant = Some(t0);
+    assert_eq!(
+        prod_rx.evaluate_packet_resync(10, 1, 0, 0, t0 + Duration::from_millis(5)),
+        ResyncDecision::DropLate
+    );
+    assert!(matches!(
+        prod_rx.evaluate_packet_resync(11, 1, 0, 0, t0 + Duration::from_millis(5)),
+        ResyncDecision::Resynced { was_dtx: false, .. }
+    ));
+
+    let mut sim_rx = RxCore::new(RxCoreConfig::simulation(4.0, false), SAMPLE_RATE, t0);
+    sim_rx.evaluate_packet_resync(1000, 1, 0, 0, t0);
+    sim_rx.last_audio_rx_instant = Some(t0);
+    assert_eq!(
+        sim_rx.evaluate_packet_resync(10, 1, 0, 0, t0 + Duration::from_millis(5)),
+        ResyncDecision::DropLate
+    );
+    assert_eq!(
+        sim_rx.evaluate_packet_resync(11, 1, 0, 0, t0 + Duration::from_millis(10)),
+        ResyncDecision::DropLate
+    );
+    assert!(matches!(
+        sim_rx.evaluate_packet_resync(12, 1, 0, 0, t0 + Duration::from_millis(25)),
+        ResyncDecision::Resynced { was_dtx: false, .. }
+    ));
+}
+
+#[test]
+fn rx_core_prebuffer_cap_and_clock_step_gating() {
+    let t0 = Instant::now();
+    let mut sim_rx = RxCore::new(RxCoreConfig::simulation(4.0, false), SAMPLE_RATE, t0);
+    sim_rx.stream_initialized = true;
+    sim_rx.next_play_seq = 0;
+    sim_rx.latest_rx_seq = 12; // net_subframes() == 13
+    sim_rx.initial_wifi_floor = 20.0;
+    // Sim caps the prebuffer gate at 12 subframes even if floor/target is higher.
+    assert!(sim_rx.maybe_become_prebuffer_ready(2.0, 5.0, 20, 0));
+    assert!(sim_rx.prebuffer_ready);
+
+    // Clock step skips when not prebuffer_ready.
+    let mut prod_rx = RxCore::new(RxCoreConfig::production(4.0, false), SAMPLE_RATE, t0);
+    prod_rx.stream_initialized = true;
+    assert_eq!(
+        prod_rx.step_clock_sample(false, 4.0, 2.0, 5.0, 8.0, t0),
+        ClockSampleOutcome::Skipped
+    );
+    // Clock step pauses during clean recovery trim.
+    prod_rx.prebuffer_ready = true;
+    prod_rx.clean_recovery_trim_until = Some(t0 + Duration::from_millis(400));
+    assert_eq!(
+        prod_rx.step_clock_sample(false, 4.0, 2.0, 5.0, 8.0, t0),
+        ClockSampleOutcome::Paused
+    );
+    // Clock step updates when steady.
+    prod_rx.clean_recovery_trim_until = None;
+    prod_rx.last_audio_rx_instant = Some(t0);
+    prod_rx.next_play_seq = 0;
+    prod_rx.latest_rx_seq = 8;
+    assert!(matches!(
+        prod_rx.step_clock_sample(false, 4.0, 2.0, 5.0, 8.0, t0),
+        ClockSampleOutcome::Updated { .. }
+    ));
+}
+
+

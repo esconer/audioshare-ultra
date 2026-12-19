@@ -79,6 +79,7 @@ mod adb_bridge;
 mod clock_sync;
 mod codec_dsp;
 mod rebind;
+mod rx_core;
 mod telemetry;
 
 /// Direct Zero-Dependency Android NDK `libaaudio.so` Hardware MMAP Binding
@@ -92,6 +93,10 @@ use adb_bridge::*;
 use clock_sync::*;
 use codec_dsp::*;
 use rebind::*;
+pub use rx_core::{
+    BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome, PopDecodeOutcome, ResyncDecision,
+    RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome, RX_RESAMPLED_OUT_SAMPLES,
+};
 use telemetry::*;
 
 pub use clock_sync::LateDropCushionTracker;
@@ -141,6 +146,10 @@ pub mod sim_internals {
     pub use super::rebind::{
         adaptive_hold_duration, bt_coex_floor_for_link, configured_wifi_floor, is_usb_link, wifi_floor_for_packet,
         wifi_jitter_p95_floor, USB_ADAPTIVE_MAX_SUBFRAMES, USB_ADAPTIVE_MIN_SUBFRAMES,
+    };
+    pub use super::rx_core::{
+        BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome, PopDecodeOutcome,
+        ResyncDecision, RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome, RX_RESAMPLED_OUT_SAMPLES,
     };
     pub use super::telemetry::ClientTelemetry;
 }
@@ -1175,8 +1184,16 @@ impl ClientEngine {
         active_server_addr: Arc<Mutex<SocketAddr>>,
         pending_rebind_target: Arc<Mutex<Option<SocketAddr>>>,
     ) {
-        let mut sequencer = ZeroJitterSequencer::new();
-        let mut resampler = ClockDriftResampler::new();
+        let start_instant = Instant::now();
+        let mut rx = RxCore::with_burst_fifo(
+            RxCoreConfig::production(
+                config.target_buffer_subframes,
+                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0,
+            ),
+            SAMPLE_RATE,
+            Arc::clone(&burst_fifo),
+            start_instant,
+        );
         let mut limiter = TruePeakLimiter::new(config.preamp_gain_db);
         let mut last_gain_db_tenths: i32 = i32::MIN;
         let mut studio_eq = audioshare_protocol::sync_and_eq::StudioEqualizer::new();
@@ -1187,33 +1204,12 @@ impl ClientEngine {
         let mut crossfeed = audioshare_protocol::sync_and_eq::BauerCrossfeedFilter::new();
         let mut night_compressor = audioshare_protocol::sync_and_eq::NightModeCompressor::new();
         let group_sync = audioshare_protocol::sync_and_eq::GroupSyncEstimator::new();
-        // Hold the grown Wi-Fi jitter cushion for 6 s after a single-event
-        // spike or isolated PLC, and 8 s after elevated loss, burst FEC heals,
-        // or a ring underrun, so Wi-Fi never oscillates back into crackles
-        // seconds after recovering while latency still decays promptly.
-        let mut cushion_hold_until = Instant::now();
-        let mut last_spike_instant: Option<Instant> = None;
-        // Created lazily on the first Opus packet. Dropped on DTX/resync and
-        // whenever the host switches back to VBR.
-        let mut opus_decoder: Option<OpusStreamDecoder> = None;
-        // Raw Opus payloads are buffered here and decoded at playhead pop
-        // time, so a single reordered Wi-Fi packet (<15 ms before playback)
-        // is decoded in strict stream order instead of being permanently
-        // discarded by the stateful CELT decoder.
-        let mut opus_ring = vec![OpusPacketSlot::default(); RING_SLOTS];
-        let mut opus_tail = OpusDecodedTail::new();
-        // Per-slot codec mode recorded at RX time and consumed at playhead pop
-        // time so codec-switch declick fires on the EXACT transition frame
-        // (not 15-40 ms early at UDP arrival time).
-        let mut slot_codec_mode: Vec<Option<(u16, CodecMode)>> = vec![None; RING_SLOTS];
         let trace_epoch = Instant::now();
         let mut trace_tracker = LivePacketTraceTracker::default();
         let mut trace_batch = PacketTraceBatch::default();
         let mut snapshot_batch = AudioSnapshotBatch::new();
         let mut trace_was_enabled = telemetry.packet_trace_enabled.load(Ordering::Relaxed);
         let mut last_audio_codec_mode: Option<CodecMode> = None;
-        let mut last_played_codec_mode: Option<CodecMode> = None;
-        let mut last_observed_ring_underruns: u32 = 0;
         macro_rules! current_ring_underruns {
             () => {{
                 #[cfg(target_os = "android")]
@@ -1232,28 +1228,19 @@ impl ClientEngine {
                 }
             }};
         }
-        let mut backwards_resync_candidate: Option<(u16, u8)> = None;
-        let mut consecutive_fec_heals: u32 = 0;
         let mut last_pushed_sample: [f32; 2] = [0.0, 0.0];
 
         let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
-        let mut stream_initialized = false;
-        let mut prebuffer_ready = false;
-        let mut next_play_seq: u16 = 0;
-        let mut latest_rx_seq: u16 = 0;
 
         let mut last_feedback = Instant::now();
         let mut last_packet_instant = Instant::now();
-        let mut last_audio_rx_instant: Option<Instant> = None;
         let mut consecutive_send_route_errors: u32 = 0;
         let mut last_socket_rebind: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
-        let mut clean_recovery_windows: u16 = 0;
-        let mut clean_recovery_trim_until: Option<Instant> = None;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
         let mut last_host_state_seq: u32 = 0;
         let mut host_state_rev: u16 = 0;
@@ -1273,56 +1260,18 @@ impl ClientEngine {
         let mut last_aaudio_open_attempt: Option<Instant> = None;
         #[cfg(target_os = "android")]
         let mut aaudio_xrun_base: u32 = 0;
-        let mut window = LossWindow::default();
-        // Auto-adaptive jitter cushion: 3.0 (7.5ms) on 5GHz, auto-expands up to 14.0 (35.0ms) on 2.4GHz!
-        // Wired USB tethering has no 2.4 GHz Wi-Fi/BT single-antenna contention, so
-        // bypass the 20 ms BT coexistence floor/ceiling boost while still reporting
-        // BT downstream latency for video lip-sync.
-        let mut usb_link = is_usb_link(config.target_buffer_subframes);
-        let mut configured_floor = configured_wifi_floor(config.target_buffer_subframes);
-        let mut initial_wifi_floor = bt_coex_floor_for_link(
-            configured_floor,
-            !usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0,
-        );
-        let mut adaptive_wifi_subframes = initial_wifi_floor;
-        let mut late_drop_tracker = LateDropCushionTracker::new();
-        let mut last_pkt_subframe_count: u8 = 1;
-        let mut smaller_pkt_run: u8 = 0;
-        // The refill loop targets this watermark. Keeping the last value lets
-        // the socket poll below decide whether the decoupler needs audio
-        // before the new target is recomputed for this pass.
         let mut last_fifo_watermark =
-            resampler.subframes_to_samples(fifo_target_subframes(initial_wifi_floor));
+            rx.resampler.subframes_to_samples(fifo_target_subframes(rx.initial_wifi_floor));
         let mut last_plc_watermark =
-            resampler.subframes_to_samples(PLC_EMERGENCY_WATERMARK_SUBFRAMES);
-        let mut consecutive_empty_ticks: u16 = 0;
-        // Zero-config scan-burst absorption: armed only on Bluetooth or 10 ms
-        // (4-subframe) 2.4 GHz streams, cleared on DTX or after the hold expires.
-        let mut scan_shield_until: Option<Instant> = None;
-        let mut scan_shield_subframes: f32 = 0.0;
-        let mut scan_shield_clean_windows: u16 = 0;
-        let mut medium_blackout_relock_until: Option<Instant> = None;
-        let mut medium_blackout_relock_cooldown_until: Option<Instant> = None;
-        let mut pre_blackout_scan_shield_active = false;
+            rx.resampler.subframes_to_samples(PLC_EMERGENCY_WATERMARK_SUBFRAMES);
         let mut smoothed_host_vol: f32 = 1.0;
-        let mut last_aligned_target_subframes: usize = fifo_target_subframes(initial_wifi_floor);
-        let mut prev_clock_target_subframes: usize = last_aligned_target_subframes;
-        let mut clock_anchor = ClockSetpointAnchor::default();
-        let mut clock_pause_tracker = ClockLoopPauseTracker::default();
+        let mut last_aligned_target_subframes: usize = fifo_target_subframes(rx.initial_wifi_floor);
         let mut last_hal_burst_samples: usize = 480;
         let mut last_hal_burst_sf: f32 = 2.0;
-        // Wrap-safe OWD & RFC 3550 Inter-Arrival Jitter Estimator state (microseconds)
-        let mut owd_tracker = OwdTracker::new();
-        let mut jitter_estimate_us: f32 = 2500.0;
         let mut last_clock_sample = Instant::now();
         // Strictly monotonic feedback sequence: bound into the AEAD nonce so a
         // captured authenticated feedback packet cannot be replayed.
         let mut feedback_seq: u32 = 0;
-        // Output at the device's native rate can be 44.1 kHz (A2DP) or more
-        // than 48 kHz (USB DAC). Size for up to ~384 kHz so the resampler can
-        // never truncate the tail of a subframe.
-        let mut resampled_out = vec![0.0f32; 4096];
-        let start_instant = Instant::now();
         // Keep the RX socket permanently non-blocking. Toggling O_NONBLOCK
         // per packet required an fcntl pair on every pass and, more importantly,
         // made the first `recv_from` of a pass block for up to 1 ms before the
@@ -1338,7 +1287,6 @@ impl ClientEngine {
         // the playhead in DAC time, so emitting more than one per 2.5 ms slot
         // makes the playhead race ahead of the network at CPU/socket speed.
         // `None` means no concealment is pending (real/FEC audio or resync).
-        let mut last_plc_emit: Option<Instant> = None;
 
         // Cache the AEAD key outside the loop. `key_version` is the only
         // hot-path read; the mutex is touched solely when a key actually
@@ -1376,37 +1324,23 @@ impl ClientEngine {
 
             macro_rules! prepare_output_reopen {
                 () => {{
-                    burst_fifo.clear_when_quiescent();
-                    prebuffer_ready = false;
+                    rx.prepare_output_reopen();
                     telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                    last_plc_emit = None;
-                    sequencer.arm_fade_in();
-                    last_observed_ring_underruns = 0;
                 }};
             }
             macro_rules! finish_output_reopen {
                 () => {{
-                    reset_resampler_on_output_reopen(&mut resampler);
-                    clock_anchor.reset();
-                    window.reset();
-                    owd_tracker.reset();
+                    reset_resampler_on_output_reopen(&mut rx.resampler);
+                    let was_initialized = rx.stream_initialized;
                     reset_tracking_on_output_reopen(
                         &telemetry,
-                        stream_initialized,
-                        &mut late_drop_tracker,
+                        was_initialized,
+                        &mut rx.late_drop_tracker,
                         &mut trace_batch,
                         &packet_trace,
                         &mut trace_tracker,
                     );
-                    if stream_initialized {
-                        stream_initialized = false;
-                        sequencer.reset();
-                        opus_decoder = None;
-                        opus_tail.clear();
-                        consecutive_empty_ticks = 0;
-                        backwards_resync_candidate = None;
-                        last_played_codec_mode = None;
-                        clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
+                    if rx.finish_output_reopen() {
                         for _ in 0..512 {
                             if socket.recv_from(&mut recv_buf).is_err() {
                                 break;
@@ -1432,7 +1366,7 @@ impl ClientEngine {
                     if let Ok((stream, rate, err, observed_frames, ring_underruns)) =
                         Self::spawn_desktop_output_sink(Arc::clone(&burst_fifo))
                     {
-                        resampler.set_output_sample_rate(rate);
+                        rx.resampler.set_output_sample_rate(rate);
                         *desktop_stream =
                             Some((stream, rate, err, observed_frames, ring_underruns));
                     }
@@ -1667,100 +1601,37 @@ impl ClientEngine {
                 // report a single heal as 50-100% loss and trip Smart Auto
                 // for three seconds); command packets reuse the last closed
                 // window's rate instead.
-                let fec_permille = if periodic_due {
-                    let closed = window.close();
-                    owd_tracker.close_window();
-
-                    // Decay the Wi-Fi cushion only after the stability hold
-                    // expires and the link is healthy enough that FEC is
-                    // keeping up. Holding for 8 s after elevated loss removes
-                    // periodic sawtooth underrun crackles on fluctuating Wi-Fi.
+                let (
+                    fec_permille,
+                    true_loss_permille,
+                    late_drop_permille,
+                    jitter_p95_us,
+                    owd_gradient_ms_x10,
+                    echo_tx_timestamp_us,
+                ) = if periodic_due {
                     let now_fb = pass_now;
-                    let dtx_silent = telemetry.server_dtx_silent.load(Ordering::Relaxed);
-                    let dtx_or_unready = !prebuffer_ready || dtx_silent;
-                    if dtx_silent {
-                        scan_shield_until = None;
-                        scan_shield_subframes = 0.0;
-                        scan_shield_clean_windows = 0;
-                    } else if !usb_link && prebuffer_ready {
-                        let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        if now_fb >= cushion_hold_until
-                            && closed == 0
-                            && consecutive_empty_ticks == 0
-                        {
-                            scan_shield_clean_windows = scan_shield_clean_windows.saturating_add(1);
-                        } else {
-                            scan_shield_clean_windows = 0;
-                        }
-                        if disarm_non_bt_scan_shield_on_clean_windows(
-                            bt_fb,
-                            scan_shield_clean_windows,
-                            &mut scan_shield_until,
-                            &mut scan_shield_subframes,
-                        ) {
-                            scan_shield_clean_windows = 0;
-                            clean_recovery_trim_until =
-                                Some(now_fb + Duration::from_millis(400));
-                        }
-                        decay_expired_scan_shield(
-                            bt_fb,
-                            last_pkt_subframe_count,
-                            now_fb,
-                            &mut scan_shield_until,
-                            &mut scan_shield_subframes,
-                            SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
-                        );
-                    } else {
-                        scan_shield_clean_windows = 0;
-                    }
-                    if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
-                        cushion_hold_until = now_fb + adaptive_hold_duration(usb_link, 6_000);
-                        clean_recovery_windows = 0;
-                    } else if !dtx_or_unready && now_fb >= cushion_hold_until {
-                        if closed == 0 && consecutive_empty_ticks == 0 {
-                            clean_recovery_windows = clean_recovery_windows.saturating_add(1);
-                        } else {
-                            clean_recovery_windows = 0;
-                        }
-                        let decay_floor = if usb_link {
-                            initial_wifi_floor
-                        } else {
-                            wifi_jitter_p95_floor(
-                                initial_wifi_floor,
-                                owd_tracker.last_jitter_p95_us(),
-                                last_pkt_subframe_count,
-                            )
-                        };
-                        let (next_adaptive, consolidate_trim) = decay_adaptive_cushion_synced(
-                            adaptive_wifi_subframes,
-                            decay_floor,
-                            closed,
-                            usb_link,
-                            scan_shield_subframes,
-                            clean_recovery_windows,
-                        );
-                        adaptive_wifi_subframes = next_adaptive;
-                        if consolidate_trim {
-                            clean_recovery_trim_until =
-                                Some(now_fb + Duration::from_millis(400));
-                            resampler.reset_clock_window();
-                            let bt_fb =
-                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                            if !usb_link && !bt_fb && scan_shield_subframes > next_adaptive {
-                                scan_shield_until = None;
-                                scan_shield_subframes = 0.0;
-                                scan_shield_clean_windows = 0;
-                            }
-                        }
-                    } else {
-                        clean_recovery_windows = 0;
-                    }
+                    let bt_fb = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                    let out = rx.close_feedback_window(now_fb, bt_fb);
                     trace_batch.flush(&packet_trace);
                     snapshot_batch.flush(&audio_snapshot);
                     last_feedback = now_fb;
-                    closed
+                    (
+                        out.fec_permille,
+                        out.true_loss_permille,
+                        out.late_drop_permille,
+                        out.jitter_p95_us,
+                        out.owd_gradient_ms_x10,
+                        out.echo_tx_timestamp_us,
+                    )
                 } else {
-                    window.last_permille()
+                    (
+                        rx.loss_window.last_permille(),
+                        rx.loss_window.last_true_loss_permille(),
+                        rx.loss_window.last_late_drop_permille(),
+                        rx.owd_tracker.last_jitter_p95_us(),
+                        rx.owd_tracker.last_owd_gradient_ms_x10(),
+                        rx.owd_tracker.last_tx_timestamp_us(),
+                    )
                 };
 
                 // Transport/quality commands take the current packet; a
@@ -1788,16 +1659,20 @@ impl ClientEngine {
                 // host echo a stale buffer depth back to the only client and
                 // causes `target_buf` to inflate/collapse every 500ms.
                 let bt_delay_ms = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed);
-                let raw_hw_delay_ms =
-                    fallback_output_delay_ms(telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed));
+                let raw_hw_delay_ms = fallback_output_delay_ms(
+                    telemetry.downstream_hw_delay_ms.load(Ordering::Relaxed),
+                );
                 let base_target_for_fb = (if gaming_lock_now {
-                    gaming_base_target_subframes(last_pkt_subframe_count, jitter_estimate_us)
+                    gaming_base_target_subframes(
+                        rx.last_pkt_subframe_count,
+                        rx.jitter_estimate_us,
+                    )
                 } else {
-                    adaptive_wifi_subframes
+                    rx.adaptive_wifi_subframes
                 })
                 .max(
                     last_hal_burst_sf
-                        + hal_burst_margin_for_mode(last_hal_burst_sf, usb_link, gaming_lock_now),
+                        + hal_burst_margin_for_mode(last_hal_burst_sf, rx.usb_link, gaming_lock_now),
                 );
                 let base_fifo_for_fb = fifo_target_subframes(base_target_for_fb);
                 let effective_hw_delay_ms = effective_unaligned_delay_ms(
@@ -1813,11 +1688,11 @@ impl ClientEngine {
                     client_volume: client_vol,
                     requested_mode: media_cmd,
                     feedback_seq,
-                    true_loss_permille: window.last_true_loss_permille(),
-                    late_drop_permille: window.last_late_drop_permille(),
-                    jitter_p95_us: owd_tracker.last_jitter_p95_us(),
-                    owd_gradient_ms_x10: owd_tracker.last_owd_gradient_ms_x10(),
-                    echo_tx_timestamp_us: owd_tracker.last_tx_timestamp_us(),
+                    true_loss_permille,
+                    late_drop_permille,
+                    jitter_p95_us,
+                    owd_gradient_ms_x10,
+                    echo_tx_timestamp_us,
                     auth_tag: [0u8; 16],
                 };
                 let mut fb_bytes = [0u8; CONTROL_FEEDBACK_LEN];
@@ -1845,7 +1720,7 @@ impl ClientEngine {
                     staged_handoff_retry = None;
                 }
                 let route_error_triggered = consecutive_send_route_errors >= 2;
-                let can_rebind = !usb_link && !effective_server_addr.ip().is_loopback();
+                let can_rebind = !rx.usb_link && !effective_server_addr.ip().is_loopback();
                 let rebind_due = staged_handoff_target.is_some()
                     || (can_rebind
                         && (forced_rebind_requested
@@ -1880,11 +1755,11 @@ impl ClientEngine {
                         &mut config.server_addr,
                         &mut effective_server_addr,
                         &active_server_addr,
-                        &mut usb_link,
-                        &mut configured_floor,
-                        last_pkt_subframe_count,
-                        &mut initial_wifi_floor,
-                        &mut adaptive_wifi_subframes,
+                        &mut rx.usb_link,
+                        &mut rx.configured_floor,
+                        rx.last_pkt_subframe_count,
+                        &mut rx.initial_wifi_floor,
+                        &mut rx.adaptive_wifi_subframes,
                         active_key.as_ref(),
                         bye_seq,
                         rebind_client_udp_socket,
@@ -1899,10 +1774,10 @@ impl ClientEngine {
                             fb_bytes = build_post_rebind_feedback(
                                 fb,
                                 &mut feedback_seq,
-                                usb_link,
+                                rx.usb_link,
                                 gaming_lock_now,
-                                last_pkt_subframe_count,
-                                adaptive_wifi_subframes,
+                                rx.last_pkt_subframe_count,
+                                rx.adaptive_wifi_subframes,
                                 last_hal_burst_sf,
                                 raw_hw_delay_ms,
                                 bt_delay_ms,
@@ -1973,29 +1848,30 @@ impl ClientEngine {
             // refill loop runs before the next network poll.
             let fifo_avail_now = burst_fifo.available_samples();
             let fifo_free_now = burst_fifo.capacity_samples().saturating_sub(fifo_avail_now);
-            let min_refill_free_now = resampler.subframes_to_samples(1) + 32;
-            let next_idx_now = (next_play_seq as usize) & (RING_SLOTS - 1);
-            let has_opus_tail_now = opus_tail.has_seq(next_play_seq);
-            let has_opus_ring_now = opus_ring[next_idx_now].seq == Some(next_play_seq);
+            let min_refill_free_now = rx.resampler.subframes_to_samples(1) + 32;
+            let next_idx_now = (rx.next_play_seq as usize) & (RING_SLOTS - 1);
+            let has_opus_tail_now = rx.opus_tail.has_seq(rx.next_play_seq);
+            let has_opus_ring_now = rx.opus_ring[next_idx_now].seq == Some(rx.next_play_seq);
             let opus_ready_now = has_opus_tail_now || has_opus_ring_now;
             let hold_opus_red_now = should_hold_opus_red_slot(
                 has_opus_tail_now,
                 has_opus_ring_now,
-                opus_ring[next_idx_now].from_red,
-                owd_tracker.last_owd_gradient_ms_x10(),
+                rx.opus_ring[next_idx_now].from_red,
+                rx.owd_tracker.last_owd_gradient_ms_x10(),
             );
             let has_primary_now =
-                sequencer.has_primary(next_play_seq) || (opus_ready_now && !hold_opus_red_now);
+                rx.sequencer.has_primary(rx.next_play_seq) || (opus_ready_now && !hold_opus_red_now);
             // Drive the non-blocking poll from the EXACT same predicate the
             // refill loop uses to decide whether it can make progress. If the
             // loop will immediately `break` (slot lacks a primary with real
             // audio still queued), blocking is correct and spinning is not.
-            let slot_missing_now = sequencer.is_slot_missing(next_play_seq) && !opus_ready_now;
-            let missing_delta_now = latest_rx_seq.wrapping_sub(next_play_seq) as i16;
+            let slot_missing_now = rx.sequencer.is_slot_missing(rx.next_play_seq) && !opus_ready_now;
+            let missing_delta_now = rx.latest_rx_seq.wrapping_sub(rx.next_play_seq) as i16;
             let in_flight_wait_now =
-                in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
+                in_flight_wait_for_cushion(rx.last_pkt_subframe_count, rx.adaptive_wifi_subframes);
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
-            let plc_pace_ok = last_plc_emit
+            let plc_pace_ok = rx
+                .last_plc_emit
                 .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_micros(2_500))
                 .unwrap_or(true);
             let can_refill_now = !should_hold_missing_slot(
@@ -2005,8 +1881,8 @@ impl ClientEngine {
                 missing_delta_now,
                 in_flight_wait_now,
             ) && (!live_edge_miss_now || plc_pace_ok);
-            let refill_poll = stream_initialized
-                && prebuffer_ready
+            let refill_poll = rx.stream_initialized
+                && rx.prebuffer_ready
                 && fifo_avail_now < last_fifo_watermark
                 && fifo_free_now >= min_refill_free_now
                 && can_refill_now;
@@ -2033,7 +1909,7 @@ impl ClientEngine {
                     && fifo_avail_now < last_fifo_watermark
                     && fifo_free_now >= min_refill_free_now;
                 let poll_timeout_ms: i32 = if !diag_tone_needs_refill
-                    && (!stream_initialized
+                    && (!rx.stream_initialized
                         || telemetry.server_dtx_silent.load(Ordering::Relaxed))
                 {
                     10
@@ -2051,21 +1927,18 @@ impl ClientEngine {
             // Recomputed via `effective_wifi_ceiling` so FEC/RED heals and ring
             // underruns never clamp a grown cushion down to a stale lower cap.
             let bt_pass =
-                !usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-            let adaptive_ceiling = effective_link_ceiling(
-                usb_link,
-                bt_pass,
-                last_pkt_subframe_count,
-                after_poll_now,
-                &mut scan_shield_until,
-                &mut scan_shield_subframes,
-                last_hal_burst_sf,
-                hal_burst_margin_for_link(last_hal_burst_sf, usb_link),
-            )
-            .max(initial_wifi_floor);
+                !rx.usb_link && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+            let adaptive_ceiling = rx
+                .link_ceiling(
+                    bt_pass,
+                    after_poll_now,
+                    last_hal_burst_sf,
+                    hal_burst_margin_for_link(last_hal_burst_sf, rx.usb_link),
+                )
+                .max(rx.initial_wifi_floor);
             // Immediately shed excess cushion when BT disconnects or the 25 s
             // Scan-Burst Shield expires, rather than lingering above the new cap.
-            adaptive_wifi_subframes = adaptive_wifi_subframes.min(adaptive_ceiling);
+            rx.adaptive_wifi_subframes = rx.adaptive_wifi_subframes.min(adaptive_ceiling);
 
             let mut packets_drained = 0u8;
             let mut raw_rx_drained = 0u16;
@@ -2075,9 +1948,9 @@ impl ClientEngine {
             // against the sender's 5 ms timestamp gap and invent ~5 ms of
             // "jitter" on a perfectly paced link.
             let mut audio_packets_drained = 0u8;
-            let pre_batch_empty_ticks = consecutive_empty_ticks;
-            let pre_batch_latest_rx_seq = latest_rx_seq;
-            let pre_batch_audio_rx_instant = last_audio_rx_instant;
+            let pre_batch_empty_ticks = rx.consecutive_empty_ticks;
+            let pre_batch_latest_rx_seq = rx.latest_rx_seq;
+            let pre_batch_audio_rx_instant = rx.last_audio_rx_instant;
             let mut batch_packets = 0usize;
             let mut batch_was_dtx = false;
             let mut batch_min_seq: u16 = 0;
@@ -2155,10 +2028,10 @@ impl ClientEngine {
                         let base_seq = parsed.header.sequence;
                         if is_stale_silence_heartbeat(
                             parsed.header.mode,
-                            stream_initialized,
+                            rx.stream_initialized,
                             telemetry.server_dtx_silent.load(Ordering::Relaxed),
                             base_seq,
-                            latest_rx_seq,
+                            rx.latest_rx_seq,
                         ) {
                             continue;
                         }
@@ -2201,11 +2074,7 @@ impl ClientEngine {
                             Ordering::Relaxed,
                         );
                         if parsed.header.mode != CodecMode::SilenceHeartbeat {
-                            update_pkt_subframe_count(
-                                &mut last_pkt_subframe_count,
-                                &mut smaller_pkt_run,
-                                parsed.header.subframe_count.max(1),
-                            );
+                            rx.observe_pkt_subframe_count(parsed.header.subframe_count.max(1));
                         }
                         telemetry
                             .codec_mode
@@ -2219,50 +2088,19 @@ impl ClientEngine {
                         // behind the 16-bit wrap point.
                         if parsed.header.mode == CodecMode::SilenceHeartbeat {
                             telemetry.server_dtx_silent.store(true, Ordering::Relaxed);
-                            last_audio_rx_instant = None;
                             batch_was_dtx = true;
                             batch_packets = 0;
                             telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
                             telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
                             telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
-                            // DTX means the burst is over: drop any expanded
-                            // scan shield, while keeping the learned Wi-Fi
-                            // cushion across pauses so resuming audio never
-                            // starves on the first jitter bump.
-                            scan_shield_until = None;
-                            scan_shield_subframes = 0.0;
-                            last_spike_instant = None;
-                            medium_blackout_relock_until = None;
-                            medium_blackout_relock_cooldown_until = None;
-                            pre_blackout_scan_shield_active = false;
-                            prebuffer_ready = false;
                             telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                            last_observed_ring_underruns = current_ring_underruns!();
-                            next_play_seq = base_seq;
-                            latest_rx_seq = base_seq;
-                            owd_tracker.reset();
-                            // DTX means the host stopped sending audio. Drop
-                            // any buffered slots and PLC history from before
-                            // the silence so a later stream restart cannot
-                            // replay stale payloads.
-                            sequencer.reset();
-                            opus_decoder = None;
-                            opus_tail.clear();
-                            last_plc_emit = None;
-                            consecutive_empty_ticks = 0;
-                            backwards_resync_candidate = None;
-                            consecutive_fec_heals = 0;
-                            late_drop_tracker.reset();
-                            last_played_codec_mode = None;
-                            clock_anchor.reset();
+                            rx.last_observed_ring_underruns = current_ring_underruns!();
+                            let _ = rx.enter_dtx_silence(base_seq);
                             trace_batch.flush(&packet_trace);
                             snapshot_batch.flush(&audio_snapshot);
                             trace_tracker.reset_sequence_epoch();
-                            clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                             continue;
                         }
-
-                        last_audio_rx_instant = Some(last_packet_instant);
 
                         // Log codec mode transitions when the first packet of a
                         // new mode arrives. The actual declick splice is armed
@@ -2282,134 +2120,64 @@ impl ClientEngine {
                         }
                         last_audio_codec_mode = Some(parsed.header.mode);
 
-                        if !stream_initialized {
-                            next_play_seq = base_seq;
-                            latest_rx_seq = base_seq;
-                            stream_initialized = true;
-                        }
-
                         // Evaluate stream resync BEFORE feeding the RFC 3550
                         // jitter/spike estimator so a host restart or DTX wake
                         // never feeds a bogus 150 ms timestamp jump into
-                        // `spike_cushion_subframes` (which previously slammed
-                        // `adaptive_wifi_subframes` to its ceiling and held it
-                        // through the stability window right before the resync
-                        // path cleared `prev_rx_us`).
-                        let seq_delta = base_seq.wrapping_sub(next_play_seq) as i16;
-                        let fifo_now_subframes =
-                            resampler.samples_to_subframes(burst_fifo.available_samples()) as i16;
-                        let resync_ahead = resync_ahead_subframes(fifo_now_subframes);
-                        let resync_behind = resync_behind_subframes(
-                            adaptive_wifi_subframes,
-                            consecutive_empty_ticks,
-                        );
-                        let was_dtx = telemetry.server_dtx_silent.swap(false, Ordering::Relaxed);
-                        if was_dtx {
-                            batch_was_dtx = true;
-                        }
-                        let backwards_out_of_window = !was_dtx && seq_delta < resync_behind;
-                        let mut trigger_backwards_resync = false;
-                        if backwards_out_of_window {
-                            if consecutive_empty_ticks >= 40 {
-                                // Stream has genuinely stalled for >=100 ms: a
-                                // restarted host at a lower base_seq is valid.
-                                trigger_backwards_resync = true;
-                            } else {
-                                // Guard against a single delayed (>80 ms) or
-                                // replayed encrypted UDP packet blowing away
-                                // the live jitter buffer: require 2 consecutive
-                                // forward-advancing packets from the new epoch.
-                                let next_streak = match backwards_resync_candidate {
-                                    Some((prev_b, count))
-                                        if (base_seq.wrapping_sub(prev_b) as i16) > 0
-                                            && (base_seq.wrapping_sub(prev_b) as i16) <= 16 =>
-                                    {
-                                        count.saturating_add(1)
-                                    }
-                                    _ => 1,
-                                };
-                                backwards_resync_candidate = Some((base_seq, next_streak));
-                                if next_streak >= 2 {
-                                    trigger_backwards_resync = true;
-                                } else {
-                                    let dropped = parsed.header.subframe_count as u32;
-                                    window.record_late_drop(dropped);
-                                    telemetry
-                                        .late_subframes_dropped
-                                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            backwards_resync_candidate = None;
-                        }
-                        let is_contiguous_clump = is_contiguous_clump_continuation(
+                        // `spike_cushion_subframes`.
+                        let resync_decision = rx.evaluate_packet_resync(
+                            base_seq,
+                            parsed.header.subframe_count,
                             batch_packets,
                             batch_max_end_seq,
-                            base_seq,
-                            seq_delta,
+                            pkt_now,
                         );
-                        if was_dtx
-                            || (seq_delta > resync_ahead && !is_contiguous_clump)
-                            || trigger_backwards_resync
-                        {
-                            if !was_dtx {
-                                // A DTX wake-up legitimately re-anchors the
-                                // playhead; only count/log genuine stream
-                                // restarts and sequence-tracker losses.
-                                telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
-                                last_host_state_seq = 0;
-                                audioshare_protocol::diagnostics::warn(
-                                    "client-rx",
-                                    format!(
-                                        "stream resync: seq_delta={} base_seq={} next_play_seq={} fifo_subframes={}",
-                                        seq_delta, base_seq, next_play_seq, fifo_now_subframes
-                                    ),
-                                );
+                        match resync_decision {
+                            ResyncDecision::DropLate => {
+                                let dropped = parsed.header.subframe_count as u32;
+                                telemetry
+                                    .late_subframes_dropped
+                                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                                continue;
                             }
-                            batch_packets = 0;
-                            sequencer.reset();
-                            if !was_dtx || burst_fifo.available_samples() > 0 {
-                                burst_fifo.request_clear();
+                            ResyncDecision::Resynced {
+                                was_dtx,
+                                seq_delta,
+                                fifo_now_subframes,
+                            } => {
+                                telemetry.server_dtx_silent.store(false, Ordering::Relaxed);
+                                if was_dtx {
+                                    batch_was_dtx = true;
+                                } else {
+                                    telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
+                                    last_host_state_seq = 0;
+                                    audioshare_protocol::diagnostics::warn(
+                                        "client-rx",
+                                        format!(
+                                            "stream resync: seq_delta={} base_seq={} next_play_seq={} fifo_subframes={}",
+                                            seq_delta, base_seq, rx.next_play_seq, fifo_now_subframes
+                                        ),
+                                    );
+                                }
+                                batch_packets = 0;
+                                telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+                                trace_batch.flush(&packet_trace);
+                                snapshot_batch.flush(&audio_snapshot);
+                                trace_tracker.reset_sequence_epoch();
                             }
-                            next_play_seq = base_seq;
-                            latest_rx_seq = base_seq;
-                            prebuffer_ready = false;
-                            telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                            last_plc_emit = None;
-                            consecutive_empty_ticks = 0;
-                            medium_blackout_relock_until = None;
-                            pre_blackout_scan_shield_active = false;
-                            backwards_resync_candidate = None;
-                            consecutive_fec_heals = 0;
-                            owd_tracker.reset();
-                            late_drop_tracker.reset();
-                            last_audio_rx_instant = None;
-                            opus_decoder = None;
-                            opus_tail.clear();
-                            last_played_codec_mode = None;
-                            if was_dtx {
-                                resampler.reset_clock_window();
-                                resampler.reset_filter_state();
-                            } else {
-                                resampler.reset_clock_controller();
-                                resampler.reset_filter_state();
+                            ResyncDecision::Continue => {
+                                if telemetry.server_dtx_silent.swap(false, Ordering::Relaxed) {
+                                    batch_was_dtx = true;
+                                }
                             }
-                            clock_anchor.reset();
-                            trace_batch.flush(&packet_trace);
-                            snapshot_batch.flush(&audio_snapshot);
-                            trace_tracker.reset_sequence_epoch();
-                            clear_opus_ring_and_modes(&mut opus_ring, &mut slot_codec_mode);
                         }
+                        rx.last_audio_rx_instant = Some(last_packet_instant);
 
                         // Check whether this packet is a duplicate or already
                         // behind the playhead BEFORE feeding RFC 3550 jitter &
-                        // `spike_cushion_subframes`. Otherwise dual-path
-                        // (USB+Wi-Fi) or Party (unicast+broadcast) duplicates
-                        // invent fake transit spikes and inflate latency.
+                        // `spike_cushion_subframes`.
                         let pkt_end_seq = base_seq
                             .wrapping_add((parsed.header.subframe_count as u16).saturating_sub(1));
-                        let pkt_is_late = (pkt_end_seq.wrapping_sub(next_play_seq) as i16) < 0;
+                        let pkt_is_late = (pkt_end_seq.wrapping_sub(rx.next_play_seq) as i16) < 0;
                         if !pkt_is_late {
                             if batch_packets == 0 {
                                 batch_min_seq = base_seq;
@@ -2426,120 +2194,36 @@ impl ClientEngine {
                         }
                         let pkt_is_duplicate = !pkt_is_late && {
                             let base_idx = (base_seq as usize) & (RING_SLOTS - 1);
-                            sequencer.has_primary(base_seq)
-                                || (opus_ring[base_idx].seq == Some(base_seq)
-                                    && !opus_ring[base_idx].from_red)
+                            rx.sequencer.has_primary(base_seq)
+                                || (rx.opus_ring[base_idx].seq == Some(base_seq)
+                                    && !rx.opus_ring[base_idx].from_red)
                         };
                         let pkt_is_reordered_behind_head =
-                            (base_seq.wrapping_sub(latest_rx_seq) as i16) < 0;
+                            (base_seq.wrapping_sub(rx.latest_rx_seq) as i16) < 0;
 
                         if !pkt_is_late && !pkt_is_duplicate && !pkt_is_reordered_behind_head {
-                            // RFC 3550 Inter-Arrival Jitter calculation using sender `tx_timestamp_us`.
-                            // Sample only the first fresh audio packet per drain: packets
-                            // already queued in the socket would otherwise report a
-                            // near-zero receive gap against a full sender interval.
                             audio_packets_drained = audio_packets_drained.saturating_add(1);
                             let rx_now_us = pkt_now
                                 .saturating_duration_since(start_instant)
                                 .as_micros() as u32;
-                            let tx_now_us = parsed.header.tx_timestamp_us;
-                            let mut raw_spike_us = 0.0f32;
-                            if let Some(raw_delta) = owd_tracker.observe(
+                            let bt_now = !rx.usb_link
+                                && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                            let _ = rx.observe_packet_timing(
                                 rx_now_us,
-                                tx_now_us,
+                                parsed.header.tx_timestamp_us,
                                 audio_packets_drained == 1,
-                            ) {
-                                raw_spike_us = raw_delta.min(150_000) as f32;
-                                let transit_delta = raw_delta.min(50_000) as f32;
-                                jitter_estimate_us +=
-                                    (transit_delta - jitter_estimate_us) * (1.0 / 16.0);
-                            }
+                                bt_now,
+                                last_hal_burst_sf,
+                                pkt_now,
+                                true,
+                            );
                             telemetry
                                 .network_jitter_us
-                                .store(jitter_estimate_us.max(0.0) as u32, Ordering::Relaxed);
-                            let bt_now = !usb_link
-                                && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                            let link_base_floor = if usb_link {
-                                USB_ADAPTIVE_MIN_SUBFRAMES
-                            } else {
-                                configured_floor
-                            };
-                            let bt_coex_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
-                            initial_wifi_floor =
-                                wifi_floor_for_packet(bt_coex_floor, last_pkt_subframe_count);
-                            // Proactively cushion buffer to >= 2.6x measured network jitter
-                            // AND react immediately to single-packet >=12 ms Wi-Fi bar-drop
-                            // stalls so the arriving recovery burst lands inside the cushion
-                            // instead of triggering a post-stall audio skip.
-                            let now_rx = pkt_now;
-                            let hal_margin_now =
-                                hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
-                            let hal_floor_now = last_hal_burst_sf + hal_margin_now;
-                            let wifi_ceiling = effective_link_ceiling(
-                                usb_link,
-                                bt_now,
-                                last_pkt_subframe_count,
-                                now_rx,
-                                &mut scan_shield_until,
-                                &mut scan_shield_subframes,
-                                last_hal_burst_sf,
-                                hal_margin_now,
-                            )
-                            .max(initial_wifi_floor);
-                            let proactive_floor = ((jitter_estimate_us / 2500.0) * 2.6)
-                                .clamp(initial_wifi_floor, wifi_ceiling);
-                            let spike_floor = if raw_spike_us >= 18_000.0 {
-                                spike_cushion_subframes_with_hal(
-                                    initial_wifi_floor.max(hal_floor_now),
-                                    raw_spike_us,
-                                    last_hal_burst_sf,
-                                    wifi_ceiling,
-                                )
-                            } else {
-                                initial_wifi_floor
-                            };
-                            let spike_triggers_shield = !usb_link
-                                && if bt_now || last_pkt_subframe_count >= 4 {
-                                    raw_spike_us >= 50_000.0
-                                } else {
-                                    raw_spike_us >= 140_000.0
-                                };
-                            if spike_triggers_shield {
-                                let shield_armed = update_scan_shield(
-                                    bt_now,
-                                    last_pkt_subframe_count,
-                                    ((raw_spike_us / 2500.0).ceil() as u16).max(20),
-                                    now_rx,
-                                    &mut scan_shield_until,
-                                    &mut scan_shield_subframes,
-                                );
-                                if shield_armed {
-                                    adaptive_wifi_subframes =
-                                        adaptive_wifi_subframes.max(scan_shield_subframes);
-                                }
-                            }
-                            if raw_spike_us >= 18_000.0 {
-                                let hold_dur =
-                                    spike_hold_duration(usb_link, now_rx, &mut last_spike_instant);
-                                cushion_hold_until = cushion_hold_until.max(now_rx + hold_dur);
-                            }
-                            adaptive_wifi_subframes = adaptive_wifi_subframes
-                                .max(proactive_floor)
-                                .max(spike_floor);
+                                .store(rx.jitter_estimate_us.max(0.0) as u32, Ordering::Relaxed);
                         }
 
-                        // Lazy FEC Decoding: only decode the backup frames that
-                        // cover slots that are ACTUALLY missing and still
-                        // ahead of the DAC playhead (saves 99.5% of FEC CPU
-                        // work!). A 10 ms packet carries four frames across
-                        // its two fields, so one lost packet is fully healed.
-                        //
-                        // Opus RLD has a 2.5 ms codec lookahead, while the
-                        // IMA-ADPCM FEC backup has zero lookahead. Splicing
-                        // that FEC into an Opus stream would advance the
-                        // waveform by one subframe, so Opus gaps are healed by
-                        // phase-aligned CELT PLC in `decode_compressed_payload`
-                        // instead.
+                        // Lazy FEC Decoding: only decode backup frames that
+                        // cover missing slots ahead of the DAC playhead.
                         let opus_primary =
                             primary_is_opus(parsed.header.mode, parsed.primary_payload);
                         if !opus_primary
@@ -2548,11 +2232,11 @@ impl ClientEngine {
                         {
                             heal_packet_fec_with_modes(
                                 base_seq,
-                                next_play_seq,
+                                rx.next_play_seq,
                                 parsed.fec_n1_payload,
                                 parsed.fec_n2_payload,
-                                &sequencer,
-                                Some(&mut slot_codec_mode),
+                                &rx.sequencer,
+                                Some(&mut rx.slot_codec_mode),
                             );
                         }
 
@@ -2571,11 +2255,7 @@ impl ClientEngine {
                             }
 
                             let s = base_seq.wrapping_add(sub_idx);
-                            let seq_delta_to_playhead = s.wrapping_sub(next_play_seq) as i16;
-                            // A fragment whose playhead slot has already
-                            // passed is genuinely late loss. Count it before
-                            // skipping so diagnostics can separate true late
-                            // arrivals from generic out-of-window duplicates.
+                            let seq_delta_to_playhead = s.wrapping_sub(rx.next_play_seq) as i16;
                             if seq_delta_to_playhead < 0 {
                                 let payload = &prim[cursor..cursor + sub_len];
                                 let native_opus_span = if sub_idx == 0
@@ -2589,10 +2269,10 @@ impl ClientEngine {
                                 };
                                 let (dropped, late_sf) = account_late_primary_entry(
                                     s,
-                                    next_play_seq,
+                                    rx.next_play_seq,
                                     native_opus_span,
-                                    &mut window,
-                                    &mut late_drop_tracker,
+                                    &mut rx.loss_window,
+                                    &mut rx.late_drop_tracker,
                                 );
                                 telemetry
                                     .late_subframes_dropped
@@ -2601,76 +2281,30 @@ impl ClientEngine {
                                 cursor += sub_len;
                                 continue;
                             }
-                            // Skip redundant work before touching any decoder.
-                            // Party-mode broadcast and USB+Wi-Fi active-active
-                            // delivery send the same subframe twice. Slots at
-                            // or past RING_SLOTS ahead would alias a live slot
-                            // in the sequencer/Opus ring and overwrite it.
                             if seq_delta_to_playhead >= RING_SLOTS as i16
-                                || sequencer.has_primary(s)
+                                || rx.sequencer.has_primary(s)
                             {
                                 cursor += sub_len;
                                 continue;
                             }
 
                             let payload = &prim[cursor..cursor + sub_len];
-                            // A corrupt or truncated Opus frame can carry a
-                            // length beyond the native 10 ms scratch buffer.
-                            // Drop it rather than slicing past the ring slot or
-                            // feeding an oversized payload to the CELT decoder.
                             if payload.first() == Some(&TAG_OPUS_RLD)
                                 && sub_len > MAX_OPUS_NATIVE_FRAME_BYTES
                             {
                                 cursor += sub_len;
                                 continue;
                             }
-                            // Decode-at-pop for Opus (2.5 ms, native 5.0 ms, or
-                            // native 10.0 ms): buffer raw bytes so reordered
-                            // Wi-Fi packets decode losslessly in strict stream
-                            // order at the playhead.
-                            if payload.first() == Some(&TAG_OPUS_RLD)
-                                && sub_len <= MAX_OPUS_NATIVE_FRAME_BYTES
-                            {
-                                if (s.wrapping_sub(next_play_seq) as i16) >= 0 {
-                                    let ring_idx = (s as usize) & (RING_SLOTS - 1);
-                                    let slot = &mut opus_ring[ring_idx];
-                                    if slot.seq != Some(s) || slot.from_red {
-                                        slot.data[..sub_len].copy_from_slice(payload);
-                                        slot.len = sub_len as u16;
-                                        slot.seq = Some(s);
-                                        // A real primary always supersedes any
-                                        // earlier RED concealment in this slot
-                                        // and clears any stale sequencer slot.
-                                        slot.from_red = false;
-                                        slot_codec_mode[ring_idx] = Some((s, CodecMode::OpusRld));
-                                        sequencer.clear_slot(s);
-                                    }
-                                    // A native 5.0 ms (2 sf) or 10.0 ms (4 sf)
-                                    // Opus frame arrives as one primary entry
-                                    // covering `subframe_count` sequence slots.
-                                    let single_native_span = sub_idx == 0
-                                        && cursor + sub_len == prim.len()
-                                        && parsed.header.subframe_count > 1;
-                                    let end_seq = if single_native_span {
-                                        let span = parsed.header.subframe_count as u16;
-                                        for k in 1..span {
-                                            let sk = s.wrapping_add(k);
-                                            let kidx = (sk as usize) & (RING_SLOTS - 1);
-                                            if opus_ring[kidx].seq == Some(sk) {
-                                                opus_ring[kidx].seq = None;
-                                                opus_ring[kidx].from_red = false;
-                                            }
-                                            slot_codec_mode[kidx] = Some((sk, CodecMode::OpusRld));
-                                            sequencer.clear_slot(sk);
-                                        }
-                                        s.wrapping_add(span - 1)
-                                    } else {
-                                        s
-                                    };
-                                    if (end_seq.wrapping_sub(latest_rx_seq) as i16) > 0 {
-                                        latest_rx_seq = end_seq;
-                                    }
-                                }
+                            if rx.is_valid_opus_payload(payload) {
+                                let single_native_span = sub_idx == 0
+                                    && cursor + sub_len == prim.len()
+                                    && parsed.header.subframe_count > 1;
+                                rx.store_opus_primary(
+                                    s,
+                                    payload,
+                                    parsed.header.subframe_count,
+                                    single_native_span,
+                                );
                                 cursor += sub_len;
                                 continue;
                             }
@@ -2679,134 +2313,68 @@ impl ClientEngine {
                                 parsed.header.mode,
                                 CodecMode::CompressedLowDelay | CodecMode::OpusRld
                             ) {
-                                let payload = &prim[cursor..cursor + sub_len];
-                                // Opus payloads already returned in the block
-                                // above. Pass a temporary `None` here so
-                                // arriving VBR packets do not destroy the
-                                // playhead's `opus_decoder` 15-40 ms early
-                                // while unplayed Opus frames remain queued in
-                                // `opus_ring` (line 2794 drops `opus_decoder`
-                                // at the exact playhead pop boundary).
                                 let mut non_opus_dec: Option<OpusStreamDecoder> = None;
                                 decode_compressed_payload(
                                     payload,
                                     s,
                                     &mut non_opus_dec,
-                                    &sequencer,
-                                    next_play_seq,
+                                    &rx.sequencer,
+                                    rx.next_play_seq,
                                     &mut pcm_f32,
                                 )
                             } else if parsed.header.mode == CodecMode::RawPcm16 {
-                                decode_raw_pcm16_payload(
-                                    &prim[cursor..cursor + sub_len],
+                                decode_raw_pcm16_payload(payload, &mut pcm_f32)
+                            } else if decode_lossless_pcm24_to_f32(payload, &mut pcm_f32) {
+                                true
+                            } else if decode_lossless_subframe(payload, &mut pcm_i16).is_ok() {
+                                audioshare_protocol::lpc_lossless::i16_subframe_to_f32(
+                                    &pcm_i16,
                                     &mut pcm_f32,
-                                )
+                                );
+                                true
                             } else {
-                                let payload = &prim[cursor..cursor + sub_len];
-                                // True 24-bit profile: upper-16-bit LPC plus
-                                // the exact 8-bit LSB plane. Falls through to
-                                // the legacy 16-bit packer for all other tags.
-                                if decode_lossless_pcm24_to_f32(payload, &mut pcm_f32) {
-                                    true
-                                } else {
-                                    if decode_lossless_subframe(payload, &mut pcm_i16).is_ok() {
-                                        audioshare_protocol::lpc_lossless::i16_subframe_to_f32(
-                                            &pcm_i16,
-                                            &mut pcm_f32,
-                                        );
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
+                                false
                             };
 
                             if decoded_ok {
                                 let ring_idx = (s as usize) & (RING_SLOTS - 1);
-                                opus_ring[ring_idx].seq = None;
-                                opus_ring[ring_idx].from_red = false;
-                                sequencer.push_primary(s, &pcm_f32);
-                                // Opus payloads returned early above; any
-                                // non-Opus fallback subframe inside an OpusRld
-                                // packet has 0 ms lookahead (VBR/ADPCM).
+                                rx.opus_ring[ring_idx].seq = None;
+                                rx.opus_ring[ring_idx].from_red = false;
+                                rx.sequencer.push_primary(s, &pcm_f32);
                                 let effective_mode = if parsed.header.mode == CodecMode::OpusRld {
                                     CodecMode::CompressedLowDelay
                                 } else {
                                     parsed.header.mode
                                 };
-                                slot_codec_mode[ring_idx] = Some((s, effective_mode));
-                                if (s.wrapping_sub(latest_rx_seq) as i16) > 0 {
-                                    latest_rx_seq = s;
+                                rx.slot_codec_mode[ring_idx] = Some((s, effective_mode));
+                                if (s.wrapping_sub(rx.latest_rx_seq) as i16) > 0 {
+                                    rx.latest_rx_seq = s;
                                 }
                             }
                             cursor += sub_len;
                         }
 
-                        // Commit 2 (Phase 2b): Exact Opus RED [P-1]/[P-2].
-                        // On Wi-Fi the host piggybacks the two prior packed
-                        // Opus packets in the FEC fields. Unpack each tagged
-                        // blob into every slot still ahead of the playhead so
-                        // two consecutive 10 ms packets play back exactly
-                        // instead of falling back to phase-locked CELT PLC.
-                        // FEC accounting (loss window + fec_healed_frames) is
-                        // intentionally deferred to pop time below: counting
-                        // at insertion AND at pop would double-count, and
-                        // pop-time matches the ADPCM FEC path exactly.
-                        let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, usb_link);
-                        if late_lift > 0.0 {
-                            late_drop_tracker.credit_expand_from_late_packet(pkt_max_late_sf, usb_link);
-                            let now_late = pkt_now;
+                        if pkt_max_late_sf > 0 {
                             let bt_late =
                                 telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                             let hal_margin_late =
-                                hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
-                            let late_ceiling = effective_link_ceiling(
-                                usb_link,
+                                hal_burst_margin_for_link(last_hal_burst_sf, rx.usb_link);
+                            rx.apply_late_drop_lift(
+                                pkt_max_late_sf,
                                 bt_late,
-                                last_pkt_subframe_count,
-                                now_late,
-                                &mut scan_shield_until,
-                                &mut scan_shield_subframes,
                                 last_hal_burst_sf,
                                 hal_margin_late,
-                            )
-                            .max(initial_wifi_floor);
-                            adaptive_wifi_subframes =
-                                (adaptive_wifi_subframes + late_lift).min(late_ceiling);
-                            cushion_hold_until = cushion_hold_until
-                                .max(now_late + adaptive_hold_duration(usb_link, 4_000));
+                                pkt_now,
+                            );
                         }
 
                         if parsed.header.mode == CodecMode::OpusRld {
-                            for red_blob in
-                                [parsed.fec_n1_payload, parsed.fec_n2_payload]
-                            {
+                            for red_blob in [parsed.fec_n1_payload, parsed.fec_n2_payload] {
                                 if red_blob.first() == Some(&TAG_OPUS_RED) {
                                     let _ = audioshare_protocol::opus_codec::unpack_opus_red_blob(
                                         red_blob,
                                         |red_seq, red_payload| {
-                                            let delta =
-                                                red_seq.wrapping_sub(next_play_seq) as i16;
-                                            if delta >= 0
-                                                && delta < RING_SLOTS as i16
-                                                && !sequencer.has_primary(red_seq)
-                                                && red_payload.len() <= MAX_OPUS_NATIVE_FRAME_BYTES
-                                            {
-                                                let ring_idx =
-                                                    (red_seq as usize) & (RING_SLOTS - 1);
-                                                let slot = &mut opus_ring[ring_idx];
-                                                // Keep a genuine primary or an
-                                                // earlier RED copy in place.
-                                                if slot.seq != Some(red_seq) {
-                                                    slot.data[..red_payload.len()]
-                                                        .copy_from_slice(red_payload);
-                                                    slot.len = red_payload.len() as u16;
-                                                    slot.seq = Some(red_seq);
-                                                    slot.from_red = true;
-                                                    slot_codec_mode[ring_idx] =
-                                                        Some((red_seq, CodecMode::OpusRld));
-                                                }
-                                            }
+                                            rx.store_opus_red(red_seq, red_payload);
                                         },
                                     );
                                 }
@@ -2853,132 +2421,19 @@ impl ClientEngine {
             // (preserving `effective_target` frames of arriving clumps instead
             // of stalling behind packet #1 of a burst).
             if batch_packets > 0 && !batch_was_dtx {
-                let now_jump = latest_pass_now;
-                let relock_window_active =
-                    medium_blackout_relock_until.is_some_and(|until| now_jump < until);
-                if pre_batch_empty_ticks >= 16 || relock_window_active {
-                    let scan_shield_active =
-                        scan_shield_until.is_some_and(|until| now_jump < until);
-                    let hal_margin_jump = hal_burst_margin_for_link(last_hal_burst_sf, usb_link);
-                    let current_target_fifo_subframes = fifo_target_subframes(
-                        adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
-                    ) as i16;
-                    let relock_cushion = medium_blackout_relock_cushion(
-                        initial_wifi_floor,
-                        last_hal_burst_sf,
-                        hal_margin_jump,
-                    );
-                    let relock_target_sf = fifo_target_subframes(relock_cushion) as i16;
-                    let fifo_now_subframes =
-                        resampler.samples_to_subframes(burst_fifo.available_samples()) as i16;
-                    let resync_ahead = resync_ahead_subframes(fifo_now_subframes);
-                    let seq_delta_min = batch_min_seq.wrapping_sub(next_play_seq) as i16;
-                    let seq_delta_max = batch_max_end_seq.wrapping_sub(next_play_seq) as i16;
-                    let pre_batch_rx_silence = pre_batch_audio_rx_instant
-                        .map_or(Duration::ZERO, |rx_at| {
-                            now_jump.saturating_duration_since(rx_at)
-                        });
-                    let relock_cooldown_active =
-                        medium_blackout_relock_cooldown_until.is_some_and(|until| now_jump < until);
-                    let medium_relock = should_relock_medium_blackout(
-                        pre_batch_empty_ticks,
-                        pre_batch_rx_silence,
-                        relock_window_active,
-                        pre_blackout_scan_shield_active,
-                        relock_cooldown_active,
-                        seq_delta_max,
-                        relock_target_sf,
-                        resync_ahead,
-                    );
-                    let standard_jump = !medium_relock
-                        && should_jump_live_edge_blackout(
-                            pre_batch_empty_ticks,
-                            pre_batch_latest_rx_seq.wrapping_sub(next_play_seq) as i16,
-                            seq_delta_min.max(seq_delta_max),
-                            current_target_fifo_subframes,
-                            resync_ahead,
-                            scan_shield_active,
-                        );
-                    if medium_relock || standard_jump {
-                        if medium_relock {
-                            scan_shield_until = None;
-                            scan_shield_subframes = 0.0;
-                            adaptive_wifi_subframes = relock_cushion;
-                            late_drop_tracker.reset();
-                            cushion_hold_until = now_jump + adaptive_hold_duration(usb_link, 2_000);
-                            medium_blackout_relock_until = None;
-                            medium_blackout_relock_cooldown_until =
-                                Some(now_jump + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
-                            pre_blackout_scan_shield_active = false;
-                        } else if !usb_link {
-                            let bt_now =
-                                telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                            let stall_span =
-                                pre_batch_empty_ticks.max(seq_delta_max.max(0) as u16);
-                            let shield_armed = update_scan_shield(
-                                bt_now,
-                                last_pkt_subframe_count,
-                                stall_span,
-                                now_jump,
-                                &mut scan_shield_until,
-                                &mut scan_shield_subframes,
-                            );
-                            if shield_armed {
-                                let ceil = effective_link_ceiling(
-                                    usb_link,
-                                    bt_now,
-                                    last_pkt_subframe_count,
-                                    now_jump,
-                                    &mut scan_shield_until,
-                                    &mut scan_shield_subframes,
-                                    last_hal_burst_sf,
-                                    hal_margin_jump,
-                                );
-                                adaptive_wifi_subframes = adaptive_wifi_subframes
-                                    .max(scan_shield_subframes)
-                                    .min(ceil);
-                            }
-                        }
-                        let effective_target = fifo_target_subframes(
-                            adaptive_wifi_subframes.max(last_hal_burst_sf + hal_margin_jump),
-                        ) as u16;
-                        let window_start = batch_max_end_seq.wrapping_sub(effective_target);
-                        let mut target = if (window_start.wrapping_sub(batch_min_seq) as i16) > 0 {
-                            window_start
-                        } else {
-                            batch_min_seq
-                        };
-                        let mut probe = target;
-                        loop {
-                            let idx = (probe as usize) & (RING_SLOTS - 1);
-                            let has_slot = !sequencer.is_slot_missing(probe)
-                                || opus_ring[idx].seq == Some(probe);
-                            if has_slot || probe == batch_max_end_seq {
-                                target = probe;
-                                break;
-                            }
-                            probe = probe.wrapping_add(1);
-                        }
-                        if (target.wrapping_sub(next_play_seq) as i16) > 0 {
-                            opus_tail.clear();
-                            clear_skipped_playhead_slots(
-                                next_play_seq,
-                                target,
-                                &sequencer,
-                                &mut opus_ring,
-                                &mut slot_codec_mode,
-                                &mut opus_decoder,
-                            );
-                            next_play_seq = target;
-                            sequencer.arm_declick();
-                            consecutive_empty_ticks = 0;
-                            pre_blackout_scan_shield_active = false;
-                            late_drop_tracker.reset();
-                            last_plc_emit = None;
-                            resampler.reset_clock_window();
-                        }
-                    }
-                }
+                let bt_now_jump = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+                let hal_margin_jump = hal_burst_margin_for_link(last_hal_burst_sf, rx.usb_link);
+                let _ = rx.evaluate_batch_jump(
+                    pre_batch_empty_ticks,
+                    pre_batch_latest_rx_seq,
+                    pre_batch_audio_rx_instant,
+                    batch_min_seq,
+                    batch_max_end_seq,
+                    bt_now_jump,
+                    last_hal_burst_sf,
+                    hal_margin_jump,
+                    latest_pass_now,
+                );
             }
             // The HAL burst must be known before the base target and the
             // prebuffer gate are decided: a Dolby/BT burst is many subframes
@@ -3006,13 +2461,13 @@ impl ClientEngine {
                 .unwrap_or(480usize);
             if hal_burst_samples.abs_diff(last_hal_burst_samples) >= 120 {
                 last_hal_burst_samples = hal_burst_samples;
-                resampler.reset_clock_controller();
-                clock_anchor.reset();
+                rx.resampler.reset_clock_controller();
+                rx.clock_anchor.reset();
             }
-            let hal_burst_sf = resampler.samples_to_subframes(hal_burst_samples);
+            let hal_burst_sf = rx.resampler.samples_to_subframes(hal_burst_samples);
             last_hal_burst_sf = hal_burst_sf;
             let gaming_lock = telemetry.gaming_mode_hard_lock.load(Ordering::Relaxed);
-            let hal_margin_sf = hal_burst_margin_for_mode(hal_burst_sf, usb_link, gaming_lock);
+            let hal_margin_sf = hal_burst_margin_for_mode(hal_burst_sf, rx.usb_link, gaming_lock);
             // Detect silent `BurstDecouplerRing` partial/empty underruns from
             // the audio callback (invisible to HAL XRun counts because the
             // callback returns CONTINUE with faded/zero-filled samples). When
@@ -3020,55 +2475,18 @@ impl ClientEngine {
             // so the decoupler rises out of the underrun zone (`BurstDecouplerRing`
             // handles the consumer-side recovery fade via `needs_recovery_fade`).
             let cur_ring_underruns = current_ring_underruns!();
-            let dtx_or_unready = !stream_initialized
-                || !prebuffer_ready
-                || telemetry.server_dtx_silent.load(Ordering::Relaxed);
-            let ring_underrun_delta = if dtx_or_unready {
-                0
-            } else {
-                cur_ring_underruns.wrapping_sub(last_observed_ring_underruns)
-            };
-            last_observed_ring_underruns = cur_ring_underruns;
-            if ring_underrun_delta > 0 {
-                let underrun_ceiling = if usb_link {
-                    effective_link_ceiling(
-                        usb_link,
-                        false,
-                        last_pkt_subframe_count,
-                        latest_pass_now,
-                        &mut scan_shield_until,
-                        &mut scan_shield_subframes,
-                        hal_burst_sf,
-                        hal_margin_sf,
-                    )
-                    .max(initial_wifi_floor)
-                } else {
-                    adaptive_ceiling
-                };
-                let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
-                adaptive_wifi_subframes = (growth_base + 2.0).min(underrun_ceiling);
-                cushion_hold_until = latest_pass_now + adaptive_hold_duration(usb_link, 6_000);
-            }
+            let bt_now_target = telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
+            rx.observe_ring_underruns(
+                cur_ring_underruns,
+                bt_now_target,
+                hal_burst_sf,
+                hal_margin_sf,
+                latest_pass_now,
+            );
 
             // 4. Multi-Phone Group Sync Alignment + Competitive Gaming Hard-Lock
-            let relock_cap_active =
-                medium_blackout_relock_until.is_some_and(|until| latest_pass_now < until);
-            let effective_adaptive = if relock_cap_active {
-                adaptive_wifi_subframes.min(medium_blackout_relock_cushion(
-                    initial_wifi_floor,
-                    hal_burst_sf,
-                    hal_margin_sf,
-                ))
-            } else {
-                adaptive_wifi_subframes
-            };
-            let base_target = (if gaming_lock {
-                gaming_base_target_subframes(last_pkt_subframe_count, jitter_estimate_us)
-            } else {
-                effective_adaptive
-            })
-            .max(hal_burst_sf + hal_margin_sf);
-            let base_fifo_subframes = fifo_target_subframes(base_target);
+            let (base_target, base_fifo_subframes) =
+                rx.compute_base_target(gaming_lock, hal_burst_sf, hal_margin_sf, latest_pass_now);
             let my_downstream_delay_ms = telemetry
                 .downstream_bt_delay_ms
                 .load(Ordering::Relaxed)
@@ -3088,26 +2506,22 @@ impl ClientEngine {
             };
 
             let target_fifo_subframes = fifo_target_subframes(target_buf);
-            if target_fifo_subframes + 2 <= prev_clock_target_subframes {
-                // Group Sync exit or cushion shrink: reset the in-flight clock
-                // error window while preserving `clock_anchor` so smooth
-                // exponential decay never loses its setpoint mid-step.
-                resampler.reset_clock_window();
-                arm_clean_recovery_trim_on_target_drop(
-                    prev_clock_target_subframes,
-                    target_fifo_subframes,
-                    latest_pass_now,
-                    &mut clean_recovery_trim_until,
-                );
-            }
-            prev_clock_target_subframes = target_fifo_subframes;
+            let target_plan = rx.finalize_target_plan(
+                hal_burst_samples,
+                hal_burst_sf,
+                hal_margin_sf,
+                base_target,
+                base_fifo_subframes,
+                target_buf,
+                target_fifo_subframes,
+                latest_pass_now,
+                true,
+            );
 
             let mut prebuffer_just_became_ready = false;
-            if stream_initialized && !telemetry.server_dtx_silent.load(Ordering::Relaxed) {
-                let net_now = (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq) as i16)
-                    .max(0) as f32;
-                let fifo_now = resampler.samples_to_subframes(burst_fifo.available_samples());
-                let total_now = net_now + fifo_now;
+            if rx.stream_initialized && !telemetry.server_dtx_silent.load(Ordering::Relaxed) {
+                let net_now = rx.net_subframes();
+                let fifo_now = rx.fifo_subframes();
 
                 let group_extra = target_fifo_subframes.saturating_sub(base_fifo_subframes);
                 let target_jumped = target_fifo_subframes >= last_aligned_target_subframes + 4;
@@ -3115,34 +2529,34 @@ impl ClientEngine {
 
                 // Sequencer only prebuffers the base floor (4..=11 subframes = 10..=27.5 ms)
                 // so `seq_delta` never approaches STREAM_RESYNC_AHEAD_SUBFRAMES (180 subframes).
-                if !prebuffer_ready && total_now >= base_fifo_subframes as f32 {
-                    prebuffer_ready = true;
+                if rx.maybe_become_prebuffer_ready(
+                    hal_burst_sf,
+                    hal_margin_sf,
+                    base_fifo_subframes,
+                    current_ring_underruns!(),
+                ) {
                     prebuffer_just_became_ready = true;
-                    last_observed_ring_underruns = current_ring_underruns!();
                     telemetry.prebuffer_ready.store(true, Ordering::Relaxed);
-                    if burst_fifo.available_samples() == 0 {
-                        sequencer.arm_fade_in();
-                    } else {
-                        sequencer.arm_declick();
-                    }
                 }
 
                 // If Group Sync requires a deeper cushion (e.g. wired client aligning to
                 // a 145 ms Bluetooth peer), inject the lead-in cushion directly into
                 // `burst_fifo` (which holds up to 32,768 samples = 136 subframes @ 48kHz)
                 // ahead of real audio.
-                if prebuffer_ready && group_extra > 0
-                    && (burst_fifo.available_samples() == 0 || target_jumped)
+                if rx.prebuffer_ready
+                    && group_extra > 0
+                    && (rx.burst_fifo.available_samples() == 0 || target_jumped)
                     && (net_now + fifo_now) < target_fifo_subframes as f32
                 {
-                    let pad_subframes = ((target_fifo_subframes as f32) - (net_now + fifo_now)).max(0.0) as usize;
+                    let pad_subframes =
+                        ((target_fifo_subframes as f32) - (net_now + fifo_now)).max(0.0) as usize;
                     let pad_subframes = pad_subframes.min(group_extra);
-                    let pad_samples = resampler.subframes_to_samples(pad_subframes);
+                    let pad_samples = rx.resampler.subframes_to_samples(pad_subframes);
                     // If real audio is already queued in `burst_fifo`, append
                     // a 32-frame (~0.67 ms) raised-cosine fade-out tail from
                     // the last pushed sample to zero so mid-stream Group Sync
                     // alignment never steps straight into -90 dBFS dither.
-                    if burst_fifo.available_samples() > 0
+                    if rx.burst_fifo.available_samples() > 0
                         && (last_pushed_sample[0].abs() > 1e-4
                             || last_pushed_sample[1].abs() > 1e-4)
                     {
@@ -3154,7 +2568,7 @@ impl ClientEngine {
                             tail[i * 2] = last_pushed_sample[0] * w;
                             tail[i * 2 + 1] = last_pushed_sample[1] * w;
                         }
-                        let _ = burst_fifo.push_samples(&tail);
+                        let _ = rx.burst_fifo.push_samples(&tail);
                         last_pushed_sample = [0.0, 0.0];
                     }
                     let mut pad_chunk = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -3169,7 +2583,7 @@ impl ClientEngine {
                             &mut pad_chunk[..step],
                             &mut dither_rng,
                         );
-                        let pushed = burst_fifo.push_samples(&pad_chunk[..step]);
+                        let pushed = rx.burst_fifo.push_samples(&pad_chunk[..step]);
                         remaining = remaining.saturating_sub(pushed);
                         if pushed < step {
                             // Ring filled before the whole cushion was
@@ -3182,7 +2596,7 @@ impl ClientEngine {
                         // Dither padding is not real audio; fade the first real
                         // subframe in so the sequencer does not click at the
                         // padding/audio boundary.
-                        sequencer.arm_fade_in();
+                        rx.sequencer.arm_fade_in();
                     }
                 }
 
@@ -3200,22 +2614,8 @@ impl ClientEngine {
                 (target_fifo_subframes.saturating_sub(base_fifo_subframes) as u32) * 2500,
                 Ordering::Relaxed,
             );
-            let one_subframe_samples = resampler.subframes_to_samples(1);
-            // Reserve at least one full resampled subframe + margin below the
-            // physical ring capacity so high-rate USB DACs (192 / 384 kHz) under
-            // Group Sync never enter the refill loop when `push_samples` would
-            // truncate the tail of `resampled_out`.
-            let fifo_capacity = burst_fifo
-                .capacity_samples()
-                .saturating_sub(one_subframe_samples.saturating_add(16).max(2));
-            // Keep at least `hal_margin_sf` (`7.0 sf` = 17.5 ms on BT/Dolby,
-            // `5.0 sf` = 12.5 ms on wired low-latency) above one HAL burst so
-            // draining a burst still leaves comfortable capture margin above the
-            // emergency WSOLA PLC watermark.
-            let fifo_watermark = resampler
-                .subframes_to_samples(target_fifo_subframes)
-                .max(hal_burst_samples + one_subframe_samples * (hal_margin_sf as usize))
-                .min(fifo_capacity);
+            let one_subframe_samples = target_plan.one_subframe_samples;
+            let fifo_watermark = target_plan.fifo_watermark;
             // Keep emergency PLC watermark >= one normal wired HAL burst
             // (capped at 2 subframes = 5.0 ms) during healthy playback so huge
             // Dolby/BT callbacks stay safely above the emergency watermark
@@ -3224,412 +2624,68 @@ impl ClientEngine {
             // full `hal_burst_samples` so BT A2DP (20 ms) and Dolby (26-40 ms)
             // callbacks receive continuous smooth PLC fade-out instead of
             // 25-50 Hz chopped underruns.
-            let plc_emergency_watermark = plc_emergency_watermark_samples(
-                resampler.subframes_to_samples(PLC_EMERGENCY_WATERMARK_SUBFRAMES),
-                hal_burst_samples,
-                one_subframe_samples,
-                fifo_watermark,
-                consecutive_empty_ticks,
-                is_link_jittering(
-                    adaptive_wifi_subframes,
-                    initial_wifi_floor,
-                    hal_burst_sf,
-                    hal_margin_sf,
-                ),
-            );
+            let plc_emergency_watermark = target_plan.plc_emergency_watermark;
             last_fifo_watermark = fifo_watermark;
             last_plc_watermark = plc_emergency_watermark;
 
             // Trim any AP-flushed recovery burst BEFORE popping the first
             // subframe so we never play a single 2.5 ms blip of 200 ms-old
-            // audio and immediately refill `burst_fifo` from the live edge.
-            if stream_initialized
-                && prebuffer_ready
-                && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
-            {
-                let fifo_sf = resampler.samples_to_subframes(burst_fifo.available_samples());
-                let mut net_sf = (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq)
-                    as i16)
-                    .max(0) as f32;
-                let old_play_seq = next_play_seq;
-                let effective_trim_target =
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
-                let now_trim = latest_pass_now;
-                let mut trimmed_now = false;
-                if let Some(deadline) = clean_recovery_trim_until {
-                    if fifo_sf <= effective_trim_target + 1.0 || now_trim >= deadline {
-                        clean_recovery_trim_until = None;
-                        trimmed_now = trim_clean_recovery_backlog_with_hal(
-                            latest_rx_seq,
-                            &mut next_play_seq,
-                            &mut net_sf,
-                            fifo_sf,
-                            effective_trim_target,
-                            last_pkt_subframe_count,
-                        );
-                    }
-                } else {
-                    trimmed_now = trim_post_stall_backlog_with_hal(
-                        latest_rx_seq,
-                        &mut next_play_seq,
-                        &mut net_sf,
-                        fifo_sf,
-                        effective_trim_target,
-                        last_pkt_subframe_count,
-                        hal_burst_sf,
-                    );
-                }
-                if trimmed_now {
-                    next_play_seq = snap_trim_target_to_packet_boundary(
-                        old_play_seq,
-                        next_play_seq,
-                        latest_rx_seq,
-                        &sequencer,
-                        &opus_ring,
-                    );
-                    telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
-                    resampler.reset_clock_window();
-                    opus_tail.clear();
-                    clear_skipped_playhead_slots(
-                        old_play_seq,
-                        next_play_seq,
-                        &sequencer,
-                        &mut opus_ring,
-                        &mut slot_codec_mode,
-                        &mut opus_decoder,
-                    );
-                    sequencer.arm_declick();
-                }
+            if rx.try_trim_backlog(&target_plan, latest_pass_now, true).is_some() {
+                telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
             }
 
             let mut did_refill = false;
-            while stream_initialized
-                && prebuffer_ready
-                && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
-                && burst_fifo.available_samples() < fifo_watermark
-                && burst_fifo
+            while rx.stream_initialized
+                && rx.prebuffer_ready
+                && !rx.server_dtx_silent
+                && rx.burst_fifo.available_samples() < fifo_watermark
+                && rx
+                    .burst_fifo
                     .capacity_samples()
-                    .saturating_sub(burst_fifo.available_samples())
+                    .saturating_sub(rx.burst_fifo.available_samples())
                     >= one_subframe_samples + 32
             {
-                // If the slot at `next_play_seq` has no primary yet (empty OR
-                // currently only healed by lossy ADPCM FEC; bit-exact Opus RED
-                // sets `has_primary_slot`), wait while the FIFO has at least
-                // `plc_emergency_watermark` of real audio and
-                // `missing_delta < in_flight_wait`. At the live edge
-                // (`missing_delta < 0`), hold and pace concealment at 1.0x DAC
-                // speed; for known past gaps (`missing_delta >= 0`), conceal
-                // immediately without wall-clock sleep so real packets behind
-                // the hole refill the decoupler right away.
-                let missing_delta = latest_rx_seq.wrapping_sub(next_play_seq) as i16;
-                let in_flight_wait =
-                    in_flight_wait_for_cushion(last_pkt_subframe_count, adaptive_wifi_subframes);
-                let opus_slot_idx = (next_play_seq as usize) & (RING_SLOTS - 1);
-                let has_opus_tail = opus_tail.has_seq(next_play_seq);
-                let has_opus_ring = opus_ring[opus_slot_idx].seq == Some(next_play_seq);
-                let has_opus_slot = has_opus_tail || has_opus_ring;
-                // Unless the OWD gradient indicates a rising queue ramp
-                // (`owd_tracker.last_owd_gradient_ms_x10() > 20`, i.e. > 2.0 ms/s),
-                // wait for an in-flight primary Opus packet while the FIFO has
-                // headroom instead of prematurely consuming Opus RED and dropping
-                // the arriving primary as a late arrival. During a rising OWD
-                // ramp (e.g. 190 ms ramp), pop bit-exact Opus RED immediately so
-                // the FIFO keeps maximum shock-absorber depth.
-                let hold_opus_red = should_hold_opus_red_slot(
-                    has_opus_tail,
-                    has_opus_ring,
-                    opus_ring[opus_slot_idx].from_red,
-                    owd_tracker.last_owd_gradient_ms_x10(),
-                );
-                let has_primary_slot =
-                    sequencer.has_primary(next_play_seq) || (has_opus_slot && !hold_opus_red);
-                let slot_missing = sequencer.is_slot_missing(next_play_seq) && !has_opus_slot;
-                let live_edge_miss = slot_missing && missing_delta < 0;
-                // A concealed live-edge subframe buys exactly one 2.5 ms DAC
-                // slot. Never conceal twice inside the same slot at the live
-                // edge, or the playhead would race ahead of the network.
-                let plc_pace_ok = last_plc_emit
+                let plc_pace_ok = rx
+                    .last_plc_emit
                     .map(|t| t.elapsed() >= Duration::from_micros(2_500))
                     .unwrap_or(true);
-                if !plc_pace_ok && live_edge_miss {
-                    break;
-                }
-                if should_hold_missing_slot(
-                    !has_primary_slot,
-                    burst_fifo.available_samples(),
-                    plc_emergency_watermark,
-                    missing_delta,
-                    in_flight_wait,
-                ) {
-                    // Wait for the in-flight primary packet before triggering
-                    // WSOLA PLC or consuming lossy FEC/RED.
-                    break;
-                }
-                did_refill = true;
+                let bt_now = !rx.usb_link
+                    && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                 let quantum_work_start = Instant::now();
-                // Playhead-aligned codec-switch detection: arm the 1.0 ms
-                // raised-cosine declick splice on the exact transition frame
-                // when `next_play_seq` crosses between codecs (e.g. Lossless
-                // 0 ms lookahead <-> Opus 2.5 ms lookahead).
-                let play_slot_mode = if has_opus_slot {
-                    Some(CodecMode::OpusRld)
-                } else if !slot_missing {
-                    match slot_codec_mode[opus_slot_idx] {
-                        Some((seq_tag, mode)) if seq_tag == next_play_seq => Some(mode),
-                        _ => last_played_codec_mode,
-                    }
-                } else {
-                    None
+                let outcome = rx.pop_and_decode_subframe(
+                    &target_plan,
+                    bt_now,
+                    plc_pace_ok,
+                    quantum_work_start,
+                    &mut raw_subframe,
+                );
+                let PopDecodeOutcome::Popped {
+                    status,
+                    was_live_edge,
+                    is_fec,
+                    consecutive_empty_ticks,
+                    plc_burst_resynced,
+                    ..
+                } = outcome
+                else {
+                    break;
                 };
-                if detect_playhead_codec_switch(&mut last_played_codec_mode, play_slot_mode) {
-                    sequencer.arm_declick();
-                }
+                did_refill = true;
 
-                // Set only when this slot's bytes were recovered from Opus RED
-                // so the STATUS_PRIMARY_LOSSLESS arm below can reclassify the
-                // frame as FEC recovery instead of new primary audio.
-                let mut played_from_red = false;
-                let status = if let Some(from_red) = opus_tail.pop_seq(next_play_seq, &mut raw_subframe)
-                {
-                    played_from_red = from_red;
-                    sequencer.finalize_external_frame(&mut raw_subframe, false);
-                    STATUS_PRIMARY_LOSSLESS
-                } else if has_opus_ring {
-                    let slot = &mut opus_ring[opus_slot_idx];
-                    let len = slot.len as usize;
-                    let from_red = slot.from_red;
-                    slot.seq = None;
-                    if opus_decoder.is_none() {
-                        opus_decoder = OpusStreamDecoder::new();
-                    }
-                    let mut decoded_ok = opus_decoder
-                        .as_mut()
-                        .map(|d| {
-                            decode_opus_ring_slot(
-                                d,
-                                next_play_seq,
-                                &slot.data[..len],
-                                from_red,
-                                &mut opus_tail,
-                                &mut raw_subframe,
-                            )
-                        })
-                        .unwrap_or(false);
-                    if decoded_ok
-                        && consecutive_empty_ticks > 0
-                        && opus_post_plc_rail_blowup(&raw_subframe)
-                    {
-                        if let Some(d) = opus_decoder.as_mut() {
-                            let _ = d.reset();
-                            opus_tail.clear();
-                            decoded_ok = decode_opus_ring_slot(
-                                d,
-                                next_play_seq,
-                                &slot.data[..len],
-                                from_red,
-                                &mut opus_tail,
-                                &mut raw_subframe,
-                            );
-                            if decoded_ok && opus_post_plc_rail_blowup(&raw_subframe) {
-                                // Inter-frame delta energy still rails on a fresh decoder;
-                                // reset again so poisoned oldBandE does not cascade into
-                                // subsequent frames, and conceal this 2.5 ms slot smoothly.
-                                let _ = d.reset();
-                                opus_tail.clear();
-                                decoded_ok = false;
-                            }
-                            if decoded_ok {
-                                sequencer.arm_declick();
-                            }
-                        }
-                    }
-                    if decoded_ok {
-                        played_from_red = from_red;
-                        sequencer.finalize_external_frame(&mut raw_subframe, false);
-                        STATUS_PRIMARY_LOSSLESS
-                    } else {
-                        sequencer.pop_next(next_play_seq, &mut raw_subframe)
-                    }
-                } else if sequencer.is_slot_missing(next_play_seq)
-                    && last_played_codec_mode == Some(CodecMode::OpusRld)
-                    && opus_decoder.is_some()
-                    && should_advance_client_playhead(STATUS_EMPTY, latest_rx_seq, next_play_seq)
-                {
-                    // Phase-locked CELT PLC right at the playhead ONLY for real
-                    // packet-loss holes behind `latest_rx_seq`. At the live edge
-                    // calling `decode_plc` advances `last_seq` and locks out the
-                    // resuming real Opus frame.
-                    if opus_decoder
-                        .as_mut()
-                        .map(|d| d.decode_plc(next_play_seq, &mut raw_subframe))
-                        .unwrap_or(false)
-                    {
-                        if opus_tail.last_native_end_seq.is_some() {
-                            opus_tail.last_native_end_seq = Some(next_play_seq);
-                        }
-                        sequencer.finalize_external_frame(&mut raw_subframe, true);
-                        STATUS_EMPTY
-                    } else {
-                        sequencer.pop_next(next_play_seq, &mut raw_subframe)
-                    }
-                } else {
-                    let fifo_sf_now =
-                        resampler.samples_to_subframes(burst_fifo.available_samples());
-                    let plc_probe_seq = next_play_seq.wrapping_add(128);
-                    let expand_hold = !usb_link
-                        && !has_primary_slot
-                        && !slot_missing
-                        && plc_pace_ok
-                        && missing_delta < in_flight_wait
-                        && sequencer.is_slot_missing(plc_probe_seq)
-                        && late_drop_tracker
-                            .take_expand_step(fifo_sf_now, adaptive_wifi_subframes);
-                    if expand_hold {
-                        // Insert 1 smooth WSOLA hold frame without advancing
-                        // `next_play_seq` so the physical FIFO grows above the
-                        // jitter tail instead of staying trapped in ADPCM FEC.
-                        sequencer.pop_next(plc_probe_seq, &mut raw_subframe);
-                        opus_decoder = None;
-                        opus_tail.clear();
-                        // Mark via sentinel so playout match skips advancing `next_play_seq`.
-                        u32::MAX
-                    } else {
-                        let st = sequencer.pop_next(next_play_seq, &mut raw_subframe);
-                        if st != STATUS_EMPTY {
-                            // Leaving Opus for Lossless/VBR: drop stale Opus state so a
-                            // later switch back after >82s cannot hit 16-bit wrap lockout.
-                            opus_decoder = None;
-                            opus_tail.clear();
-                        }
-                        st
-                    }
-                };
-
-                let mut was_live_edge = false;
                 match status {
                     STATUS_PRIMARY_LOSSLESS | STATUS_HEALED_BY_FEC => {
-                        let is_fec = status == STATUS_HEALED_BY_FEC || played_from_red;
-                        let played_seq = next_play_seq;
-                        if consecutive_empty_ticks > 0 {
-                            resampler.reset_clock_window();
-                        }
-                        next_play_seq = next_play_seq.wrapping_add(1);
-                        consecutive_empty_ticks = 0;
-                        pre_blackout_scan_shield_active = false;
-                        last_plc_emit = (burst_fifo.available_samples() < plc_emergency_watermark)
-                            .then(Instant::now);
                         if is_fec {
-                            // Exact Opus RED or ADPCM FEC recovery. Only extend
-                            // `cushion_hold_until` on burst heals or elevated loss (>1.5%).
-                            late_drop_tracker.record_played_concealed(played_seq);
-                            window.record_fec();
-                            consecutive_fec_heals = consecutive_fec_heals.saturating_add(1);
-                            let elevated_loss =
-                                window.last_permille() > ADAPTIVE_DECAY_MAX_FEC_PERMILLE;
-                            if consecutive_fec_heals >= 2 || elevated_loss {
-                                adaptive_wifi_subframes =
-                                    (adaptive_wifi_subframes + 0.45).min(adaptive_ceiling);
-                                cushion_hold_until =
-                                    quantum_work_start + adaptive_hold_duration(usb_link, 6_000);
-                            } else {
-                                adaptive_wifi_subframes =
-                                    (adaptive_wifi_subframes + 0.15).min(adaptive_ceiling);
-                            }
                             telemetry.fec_healed_frames.fetch_add(1, Ordering::Relaxed);
                         } else {
-                            late_drop_tracker.record_played_primary(played_seq);
-                            consecutive_fec_heals = 0;
-                            window.record_primary();
                             telemetry
                                 .primary_frames_played
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     STATUS_EMPTY => {
-                        // Advance past a real packet-loss hole (`latest >= next`)
-                        // and hold at the live edge.
-                        if should_advance_client_playhead(
-                            STATUS_EMPTY,
-                            latest_rx_seq,
-                            next_play_seq,
-                        ) {
-                            late_drop_tracker.record_played_concealed(next_play_seq);
-                            next_play_seq = next_play_seq.wrapping_add(1);
-                        } else {
-                            was_live_edge = true;
-                        }
-                        consecutive_empty_ticks = consecutive_empty_ticks.saturating_add(1);
-                        let now_empty = Instant::now();
-                        // Start the real-time pacing window only on live-edge
-                        // misses; known past gaps refill immediately.
-                        last_plc_emit = if was_live_edge {
-                            Some(now_empty)
-                        } else {
-                            None
-                        };
-                        // Session high-water mark of the PLC burst length;
-                        // fetch_max is a single lock-free op, safe on the RT
-                        // refill path.
                         telemetry
                             .max_consecutive_plc
                             .fetch_max(consecutive_empty_ticks, Ordering::Relaxed);
-                        window.record_plc();
-                        // 2.4GHz burst delay exceeded cushion: expand cushion by
-                        // +1.0 subframe, clamped to the route-aware ceiling.
-                        let bt_now = !usb_link
-                            && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
-                        cushion_hold_until = now_empty + adaptive_hold_duration(usb_link, 4_000);
-                        if consecutive_empty_ticks == 1 {
-                            pre_blackout_scan_shield_active =
-                                scan_shield_until.is_some_and(|until| now_empty < until);
-                        }
-                        let rx_silence = last_audio_rx_instant
-                            .map_or(Duration::ZERO, |rx_at| {
-                                now_empty.saturating_duration_since(rx_at)
-                            });
-                        let relock_cooldown_active = medium_blackout_relock_cooldown_until
-                            .is_some_and(|until| now_empty < until);
-                        if should_arm_medium_blackout_relock(
-                            consecutive_empty_ticks,
-                            rx_silence,
-                            pre_blackout_scan_shield_active,
-                            relock_cooldown_active,
-                        ) {
-                            medium_blackout_relock_until =
-                                Some(now_empty + MEDIUM_BLACKOUT_RELOCK_WINDOW);
-                        }
-                        let shield_armed = if usb_link {
-                            false
-                        } else {
-                            update_scan_shield(
-                                bt_now,
-                                last_pkt_subframe_count,
-                                consecutive_empty_ticks,
-                                now_empty,
-                                &mut scan_shield_until,
-                                &mut scan_shield_subframes,
-                            )
-                        };
-                        let wifi_ceiling = effective_link_ceiling(
-                            usb_link,
-                            bt_now,
-                            last_pkt_subframe_count,
-                            now_empty,
-                            &mut scan_shield_until,
-                            &mut scan_shield_subframes,
-                            hal_burst_sf,
-                            hal_margin_sf,
-                        )
-                        .max(initial_wifi_floor);
-                        let growth_base = adaptive_wifi_subframes.max(hal_burst_sf + hal_margin_sf);
-                        adaptive_wifi_subframes = (growth_base + 1.0).min(wifi_ceiling);
-                        if shield_armed {
-                            scan_shield_clean_windows = 0;
-                            // Grow cushion immediately so Hit #1's arriving packet clump is
-                            // retained in the FIFO and shields Hits #2..#12 of the scan.
-                            adaptive_wifi_subframes =
-                                adaptive_wifi_subframes.max(scan_shield_subframes);
-                        }
                         telemetry
                             .plc_extrapolated_frames
                             .fetch_add(1, Ordering::Relaxed);
@@ -3638,56 +2694,33 @@ impl ClientEngine {
                         } else {
                             telemetry.plc_gap_frames.fetch_add(1, Ordering::Relaxed);
                         }
-
-                        // If Host disconnected or Wi-Fi dropped for >1000ms (400 PLC
-                        // subframes), suspend into clean standby. Allowing a full
-                        // second absorbs stock-OS Wi-Fi scans and brief slow-network
-                        // stalls without wiping the buffer into a resync glitch.
-                        if consecutive_empty_ticks >= 400 {
+                        if plc_burst_resynced {
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
                                     "PLC burst resync: {} consecutive empty ticks ({:.1}ms), resetting stream at seq {}",
                                     consecutive_empty_ticks,
                                     consecutive_empty_ticks as f32 * 2.5,
-                                    next_play_seq
+                                    rx.next_play_seq
                                 ),
                             );
-                            prebuffer_ready = false;
-                            stream_initialized = false;
                             last_host_state_seq = 0;
-                            last_plc_emit = None;
-                            owd_tracker.reset();
-                            opus_tail.clear();
-                            last_audio_rx_instant = None;
-                            last_played_codec_mode = None;
-                            consecutive_empty_ticks = 0;
-                            medium_blackout_relock_until = None;
-                            pre_blackout_scan_shield_active = false;
-                            late_drop_tracker.reset();
                             trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,
-                                &mut sequencer,
-                                &burst_fifo,
-                                &mut resampler,
-                                &mut clock_anchor,
-                                &mut opus_decoder,
-                                &mut opus_ring,
-                                &mut slot_codec_mode,
+                                &mut rx.sequencer,
+                                &rx.burst_fifo,
+                                &mut rx.resampler,
+                                &mut rx.clock_anchor,
+                                &mut rx.opus_decoder,
+                                &mut rx.opus_ring,
+                                &mut rx.slot_codec_mode,
                             );
+                            rx.complete_plc_burst_resync();
                             break;
                         }
                     }
-                    u32::MAX => {
-                        // Cushion-expansion WSOLA hold frame: keep `next_play_seq`
-                        // parked so the delayed primary arrives into the grown FIFO.
-                        last_plc_emit = Some(Instant::now());
-                    }
-                    _ => {
-                        next_play_seq = next_play_seq.wrapping_add(1);
-                        consecutive_empty_ticks = 0;
-                    }
+                    _ => {}
                 }
 
                 // 1. Apply 3-Band Studio Parametric EQ (0.00ms delay, click-free)
@@ -3705,8 +2738,6 @@ impl ClientEngine {
                 role_blender.process_in_place(role, &mut raw_subframe);
 
                 // 3. Apply Audiophile Bauer Headphone Crossfeed with smooth wet/dry ramp
-                // (bypass on non-Stereo speaker roles so headphone crossfeed
-                // never bleeds opposite channels into Mono/Center/Surround).
                 crossfeed.process_with_enable(
                     &mut raw_subframe,
                     role == audioshare_protocol::sync_and_eq::ChannelRole::Stereo
@@ -3726,13 +2757,11 @@ impl ClientEngine {
                 }
                 limiter.process_in_place(&mut raw_subframe);
 
-                // Apply Host Master Volume (0..=100%) with a short per-sample
-                // ramp so PC volume keys do not step the waveform.
+                // Apply Host Master Volume (0..=100%) with a short per-sample ramp
                 let host_vol = (telemetry.host_volume.load(Ordering::Relaxed) as f32) / 100.0;
                 apply_host_volume(&mut raw_subframe, &mut smoothed_host_vol, host_vol);
 
-                // Mix optional 1 kHz role-identification ping chime and per-role
-                // room-calibration channel check cadence (zero-alloc).
+                // Mix optional 1 kHz role-identification ping chime and channel check
                 poll_diagnostic_tone_triggers(
                     &telemetry,
                     role,
@@ -3753,87 +2782,19 @@ impl ClientEngine {
                     .client_vu_peak_pct
                     .store(vu_l.max(vu_r), Ordering::Relaxed);
 
-                // Feed 30s PCM16 WAV snapshot ring in 16-subframe (40 ms)
-                // batches without blocking the RT path (400 Hz -> 25 Hz RMWs).
+                // Feed 30s PCM16 WAV snapshot ring in 16-subframe (40 ms) batches.
                 snapshot_batch.push(&raw_subframe, &audio_snapshot);
 
-                // Move the popped subframe through the resampler and into the
-                // decoupler before measuring either queue. Measuring first
-                // counted this subframe in neither `net_subframes` (the
-                // playhead had already advanced) nor `fifo_subframes` (not
-                // pushed yet), leaving a permanent -1 subframe bias that the
-                // clock loop then "corrected" with negative drift.
-                let written_frames = resampler.process(&raw_subframe, &mut resampled_out);
-                // Hermite cubic interpolation can overshoot the limiter's
-                // ceiling by up to +1.8 dBFS under drift/44.1 kHz conversion;
-                // round the inter-sample peaks off before the DAC.
-                soft_limit_post_resample(&mut resampled_out[..written_frames * 2]);
+                let (written_frames, _pushed) = rx.resample_and_push(&raw_subframe);
                 if written_frames > 0 {
                     last_pushed_sample = [
-                        resampled_out[written_frames * 2 - 2],
-                        resampled_out[written_frames * 2 - 1],
+                        rx.resampled_out[written_frames * 2 - 2],
+                        rx.resampled_out[written_frames * 2 - 1],
                     ];
                 }
-                burst_fifo.push_samples(&resampled_out[..written_frames * 2]);
 
-                // Measure true network sequencer queue depth (Host Clock vs Client DAC Clock).
-                // The decoupler is filled at the output rate, so convert its
-                // sample count through the active base ratio instead of
-                // assuming 48 kHz.
-                let fifo_subframes = resampler.samples_to_subframes(burst_fifo.available_samples());
-                let mut net_subframes = (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq)
-                    as i16)
-                    .max(0) as f32;
-                // Cap the post-stall Hold-Playhead backlog at `target_buf + 6`
-                // subframes (15ms) instead of the old +16 (40ms), so 24-bit and
-                // 2.4GHz streams never accumulate permanent latency after a
-                // Wi-Fi stall. Only the sequencer share can be shortened; the
-                // decoupler is already feeding the DAC.
-                let old_play_seq = next_play_seq;
-                let effective_trim_target =
-                    target_buf.max(resampler.samples_to_subframes(fifo_watermark));
-                let trimmed_now = if clean_recovery_trim_until.is_some() {
-                    false
-                } else {
-                    trim_post_stall_backlog_with_hal(
-                        latest_rx_seq,
-                        &mut next_play_seq,
-                        &mut net_subframes,
-                        fifo_subframes,
-                        // A large HAL burst legitimately keeps the decoupler deep
-                        // between callbacks. Fast-forwarding that depth would
-                        // replay real audio and re-trigger PLC, so measure the cap
-                        // against the actual filled watermark instead of the bare
-                        // network target.
-                        effective_trim_target,
-                        last_pkt_subframe_count,
-                        hal_burst_sf,
-                    )
-                };
-                if trimmed_now {
-                    next_play_seq = snap_trim_target_to_packet_boundary(
-                        old_play_seq,
-                        next_play_seq,
-                        latest_rx_seq,
-                        &sequencer,
-                        &opus_ring,
-                    );
+                if rx.try_trim_backlog(&target_plan, quantum_work_start, false).is_some() {
                     telemetry.backlog_trims.fetch_add(1, Ordering::Relaxed);
-                    resampler.reset_clock_window();
-                    // Invalidate every skipped slot in `sequencer`, `opus_ring`,
-                    // `opus_tail`, and `slot_codec_mode`, and warm/reset `opus_decoder`.
-                    opus_tail.clear();
-                    clear_skipped_playhead_slots(
-                        old_play_seq,
-                        next_play_seq,
-                        &sequencer,
-                        &mut opus_ring,
-                        &mut slot_codec_mode,
-                        &mut opus_decoder,
-                    );
-                    // Fast-forward skipped real audio; splice the next frame
-                    // from the last played sample instead of clicking.
-                    sequencer.arm_declick();
                 }
 
                 let work_us = quantum_work_start
@@ -3846,18 +2807,11 @@ impl ClientEngine {
                         .store(p95_us, Ordering::Relaxed);
                 }
 
-                // Never synthesize more than one live-edge PLC subframe per
-                // loop pass without first polling the socket again. Known past
-                // holes (`!was_live_edge`) advance and immediately refill from
-                // real frames already waiting in the sequencer/Opus ring.
                 if status == STATUS_EMPTY && was_live_edge {
                     break;
                 }
             }
-            if !stream_initialized
-                || !prebuffer_ready
-                || telemetry.server_dtx_silent.load(Ordering::Relaxed)
-            {
+            if !rx.stream_initialized || !rx.prebuffer_ready || rx.server_dtx_silent {
                 work_tracker.reset();
                 telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
                 if refill_diagnostic_tones_during_standby(
@@ -3865,9 +2819,9 @@ impl ClientEngine {
                     &mut ping_chime,
                     &mut channel_check,
                     &mut last_channel_check_seq,
-                    &mut resampler,
-                    &mut resampled_out,
-                    &burst_fifo,
+                    &mut rx.resampler,
+                    &mut rx.resampled_out,
+                    &rx.burst_fifo,
                     fifo_watermark,
                     one_subframe_samples,
                     &mut last_pushed_sample,
@@ -3877,7 +2831,7 @@ impl ClientEngine {
                 }
             }
             if prebuffer_just_became_ready {
-                last_observed_ring_underruns = current_ring_underruns!();
+                rx.last_observed_ring_underruns = current_ring_underruns!();
             }
 
             let post_refill_now = if did_refill {
@@ -3891,94 +2845,38 @@ impl ClientEngine {
             // drained. A whole AAudio/CPAL burst (4-20 ms on Bluetooth) makes
             // the instantaneous combined depth look permanently low even when
             // the network clock is locked; see `clock_loop_observation`.
-            if stream_initialized
-                && prebuffer_ready
-                && !telemetry.server_dtx_silent.load(Ordering::Relaxed)
-                && consecutive_empty_ticks == 0
+            if rx.stream_initialized
+                && rx.prebuffer_ready
+                && !rx.server_dtx_silent
+                && rx.consecutive_empty_ticks == 0
             {
-                let fifo_subframes = resampler.samples_to_subframes(burst_fifo.available_samples());
-                let net_subframes = (latest_rx_seq.wrapping_add(1).wrapping_sub(next_play_seq)
-                    as i16)
-                    .max(0) as f32;
+                let fifo_subframes = rx.fifo_subframes();
+                let net_subframes = rx.net_subframes();
                 telemetry.buffered_audio_us.store(
                     ((net_subframes + fifo_subframes).max(0.0) * 2500.0) as u32,
                     Ordering::Relaxed,
                 );
-                // Sample on a fixed 2.5 ms cadence. Polling at the socket
-                // timeout rate injected fake error spikes; the windowed-mean
-                // controller assumes evenly spaced observations.
+                // Sample on a fixed 2.5 ms cadence.
                 if post_refill_now.saturating_duration_since(last_clock_sample)
                     >= Duration::from_micros(2_500)
                 {
-                    // Advance the deadline instead of resetting to "now" so a
-                    // few late passes do not accumulate into a slower sample
-                    // cadence. After a long stall (suspend/route change) the
-                    // accumulated debt is meaningless, so re-anchor once.
                     last_clock_sample += Duration::from_micros(2_500);
                     if post_refill_now.saturating_duration_since(last_clock_sample)
                         > Duration::from_millis(25)
                     {
                         last_clock_sample = post_refill_now;
                     }
-                    let wm_subframes = resampler.samples_to_subframes(fifo_watermark);
-                    let pkt_interval_ms = (last_pkt_subframe_count.max(1) as f32) * 2.5;
-                    let stall_thresh =
-                        Duration::from_secs_f32((pkt_interval_ms + 20.0).max(20.0) / 1000.0);
-                    let radio_stalled = !usb_link
-                        && last_audio_rx_instant.is_some_and(|rx_at| {
-                            post_refill_now.saturating_duration_since(rx_at) >= stall_thresh
-                        });
-                    // Pause clock updates while a shrunken cushion drains to the
-                    // new watermark OR while Wi-Fi packet arrival is stalled so
-                    // emptying FIFO during a scan never winds integral error negative.
-                    if clean_recovery_trim_until.is_some()
-                        || clock_pause_tracker.should_pause(
-                            fifo_subframes,
-                            wm_subframes,
-                            net_subframes,
-                            last_pkt_subframe_count,
-                            radio_stalled,
-                        )
-                    {
-                        resampler.reset_clock_window();
-                    } else {
-                        let burst_subframes = resampler.samples_to_subframes(hal_burst_samples);
-                        let bundle_mean_sf =
-                            (last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
-                        let raw_setpoint =
-                            (wm_subframes - 0.5 * burst_subframes + bundle_mean_sf).max(1.0);
-                        let anchor_floor = clock_anchor_floor_subframes(
-                            gaming_lock,
-                            base_target,
-                            initial_wifi_floor,
-                            hal_burst_sf,
-                            hal_margin_sf,
-                            wm_subframes,
-                        );
-                        let base_setpoint =
-                            (anchor_floor - 0.5 * burst_subframes + bundle_mean_sf).max(1.0);
-                        let obs = clock_loop_observation(net_subframes, fifo_subframes);
-                        resampler.set_low_jitter_fast_acq(
-                            jitter_estimate_us < 2000.0
-                                && owd_tracker.last_jitter_p95_us() < 4_000
-                                && consecutive_empty_ticks == 0,
-                        );
-                        if let Some(clock_setpoint) = clock_anchor.update(
-                            ClockAnchorSample {
-                                obs,
-                                raw_setpoint,
-                                base_setpoint,
-                                wm_sf: wm_subframes,
-                                hal_burst_sf: burst_subframes,
-                                pkt_subframes: last_pkt_subframe_count,
-                            },
-                            &mut resampler,
-                        ) {
-                            resampler.update_clock_loop(obs, clock_setpoint);
-                        }
-                    }
-                    let ppm =
-                        (((resampler.ratio / resampler.base_ratio) - 1.0) * 1_000_000.0) as i32;
+                    let wm_subframes = rx.resampler.samples_to_subframes(fifo_watermark);
+                    let burst_subframes = rx.resampler.samples_to_subframes(hal_burst_samples);
+                    let _ = rx.step_clock_sample(
+                        gaming_lock,
+                        base_target,
+                        burst_subframes,
+                        hal_margin_sf,
+                        wm_subframes,
+                        post_refill_now,
+                    );
+                    let ppm = rx.effective_ratio_ppm();
                     telemetry.clock_drift_ppm.store(ppm, Ordering::Relaxed);
                 }
             }
@@ -3986,24 +2884,24 @@ impl ClientEngine {
             // Publish the adaptive cushion and prebuffer state for the live
             // debug views. The audio path itself never reads these atomics.
             telemetry.adaptive_buffer_us.store(
-                (adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
+                (rx.adaptive_wifi_subframes.max(0.0) * 2500.0) as u32,
                 Ordering::Relaxed,
             );
             telemetry.scan_shield_active.store(
                 is_scan_shield_reported_active(
-                    scan_shield_until,
-                    scan_shield_subframes,
+                    rx.scan_shield_until,
+                    rx.scan_shield_subframes,
                     post_refill_now,
                 ),
                 Ordering::Relaxed,
             );
             telemetry.scan_shield_us.store(
-                (scan_shield_subframes.max(0.0) * 2500.0) as u32,
+                (rx.scan_shield_subframes.max(0.0) * 2500.0) as u32,
                 Ordering::Relaxed,
             );
             telemetry
                 .prebuffer_ready
-                .store(prebuffer_ready, Ordering::Relaxed);
+                .store(rx.prebuffer_ready, Ordering::Relaxed);
         }
         trace_batch.flush(&packet_trace);
         snapshot_batch.flush(&audio_snapshot);
