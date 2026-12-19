@@ -132,8 +132,6 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - [x] **Desktop & Android Platform Polish:** Added panic-free Linux tray SNI/D-Bus capability detection + fallback (`tray.rs`), SMTC album-art dominant-color ambient aura (`media_metadata.rs` `|np_rgb=RRGGBB` strictly `<= 255 B` beacon-safe + Desktop/Android Listen Halo tinting), 1-click Windows Defender Firewall status pill + `"Check Firewall"` re-probe (`settings_views.rs`), and API 26–37 Android Home Screen Quick-Connect Widget (`QuickConnectWidgetProvider.kt`).
 - [x] **Cross-Branch DSP Optimization (`BauerCrossfeedFilter`):** Eliminated `+14.6%` cross-branch regression (`398.1 ns/sf` → `~217 ns/sf`, **~37% faster than `main`**).
 - [ ] **Deferred for Real ARM64 Silicon Profiling:** Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`).
-- **Under Consideration *(Needs Trade-Off Evaluation Before Committing)*:**
-  - **Custom Windows Kernel Virtual Audio Driver:** Evaluating SysVAD vs. the shipped VB-Cable onboarding helper (`vbcable.rs`). *Downsides to weigh:* Bundling a custom Windows kernel virtual audio driver requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode.
 
 ---
 
@@ -155,6 +153,7 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - `1.5 ms` aggressive / unpaced bursting PLC pacer & aggressive mid-ramp `delay_pressure` (confirmed regression in `sim_probe` during `v1.1` `EXP-OPT-02` verification)
 - Weakening `SCAN_SHIELD_HOLD` (`25 s → 2 s`) or accelerating scan-shield decay during periodic `250 ms` OS Wi-Fi scans (`W-EXP` `EXP-2`: `225–390 ms` blackouts every `3.2–3.8 s` enforce a `~275–307 ms` physical buffering floor; faster decay kept `p95` flat at `307.5 ms` while regressing SNR `-1.64 dB`, trims `8 → 11`, and late drops `253 → 299`)
 - `scrcpy` as core camera transport & UDP payloads `> 1,380 B` MTU
+- **Custom Windows Kernel Virtual Audio Driver (Won't Do):** Bundling a custom SysVAD kernel driver requires a recurring EV code-signing certificate plus Microsoft WHQL/attestation signing to load without Test Signing Mode; keep the shipped zero-cost VB-Cable onboarding helper (`vbcable.rs`) instead.
 
 ---
 
