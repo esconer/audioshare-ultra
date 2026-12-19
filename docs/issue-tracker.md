@@ -1,4 +1,4 @@
-# AudioShare Ultra Known Issues & Intentional Deferrals (`v1.1.1`)
+# AudioShare Ultra Known Issues & Intentional Deferrals (`wire v3` / `v1.3-refactor`)
 
 This tracker logs verified user-reported issues, platform limitations, and intentional `v1.1` deferrals—including the technical root cause, current workaround, and what would be needed to revisit each item safely.
 

@@ -1,6 +1,6 @@
 # Troubleshooting & Tuning
 
-Diagnose and fix common Wi-Fi, USB, firewall, protocol, and audio routing issues in **AudioShare Ultra (`v1.1.1`)**. For live telemetry commands (`--latency-debug`, benchmark mode, and counters), see [CLI & Diagnostics](cli-and-diagnostics.md).
+Diagnose and fix common Wi-Fi, USB, firewall, protocol, and audio routing issues in **AudioShare Ultra (`wire v3` — `v1.1+` / `v1.3-refactor`)**. For live telemetry commands (`--latency-debug`, benchmark mode, and counters), see [CLI & Diagnostics](cli-and-diagnostics.md).
 
 ---
 

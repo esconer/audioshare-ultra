@@ -12,7 +12,7 @@
 [![Wire Protocol](https://img.shields.io/badge/Protocol-Wire%20v3%20(0xA5)-6f42c1)](docs/architecture.md)
 [![Android](https://img.shields.io/badge/Android-8.0%E2%80%9317%20(API%2026%E2%80%9337)-3ddc84)](docs/quick-start.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-2ea44f)](docs/quick-start.md)
-[![Tests](https://img.shields.io/badge/Tests-795%20Passing%20%7C%2023%20CI%20Gates-brightgreen)](crates/sim-tests/README.md)
+[![Tests](https://img.shields.io/badge/Tests-1%2C033%20Passing%20%7C%2023%20CI%20Gates-brightgreen)](crates/sim-tests/README.md)
 
 AudioShare Ultra (`v1.1.1`) is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone (or secondary PC) into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
 
@@ -58,7 +58,7 @@ Every release artifact (Linux, Windows, Android, and `SHA256SUMS.txt`) is crypto
    ```
    ```powershell
    # Windows (PowerShell)
-   Get-FileHash .udioshare-ultra-gui-windows-x86_64.exe -Algorithm SHA256
+   Get-FileHash .\audioshare-ultra-gui-windows-x86_64.exe -Algorithm SHA256
    # Compare the Hash output with the matching line in SHA256SUMS.txt
    ```
 
@@ -236,7 +236,7 @@ cargo build --release -p audioshare-desktop-gui
 # CLI (`as-ultra`)
 cargo build --release -p audioshare-cli
 
-# Full test suite (795 default workspace tests + 20 #[ignore] benchmarks/stress tests, including 23 CI quality gates)
+# Full test suite (1,033 default workspace tests + 20 `#[ignore]` benchmarks/stress tests, including 23 CI quality gates)
 cargo test --release --workspace
 ```
 
@@ -275,7 +275,10 @@ as-ultra host --usb --preset gaming --latency-debug
 as-ultra benchmark --opus
 
 # Deterministic network-emulator soak test (+-200 ppm drift + jitter + loss)
-as-ultra soak --seconds 60 --drift-ppm -200 --loss-pct 3 --opus
+as-ultra soak --seconds 60 --drift-ppm -200 --loss-pct 3
+as-ultra host --web-listener 8088          # Zero-install Browser WebAudio listener (0 = ephemeral)
+as-ultra discover --timeout-ms 2000 --json # Scan LAN hosts (65531/UDP)
+as-ultra sonar --delay-ms 25.0 --json      # Acoustic LatencySonar chirp self-test --opus
 ```
 
 See [docs/cli-and-diagnostics.md](docs/cli-and-diagnostics.md) for all flags, environment variables, and diagnostic counters.

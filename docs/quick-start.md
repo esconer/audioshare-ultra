@@ -1,6 +1,6 @@
 # Quick Start Guide
 
-Set up **AudioShare Ultra** (`v1.1.1`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
+Set up **AudioShare Ultra** (`wire v3` — `v1.1` / `v1.2` / `v1.3-refactor`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
 
 > **Version Compatibility (`wire v2` vs `wire v3`):** `v1.1` uses the **`wire v3`** protocol (`0xA5` / `ASULCTR3`), which is not wire-compatible with `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`). Install matching **`v1.1`** builds on both Desktop and Android—mixing versions triggers an automatic protocol mismatch banner. See [Troubleshooting](troubleshooting.md#1-protocol-version-mismatch-wire-v2-vs-wire-v3) if you see that warning.
 
@@ -143,6 +143,11 @@ Stream audio from a single game, browser, or media player instead of all system 
 
 - **PC to Multiple Phones:** Connect multiple Android devices to the same PC host at once; `GroupSyncEstimator` aligns heterogeneous device latencies for synchronized multi-room playback.
 - **Phone-to-Phone Party Mode:** Enable **Phone Media & Party Mode** on Android to broadcast internal Android playback audio to nearby phones (via **Share Party Join QR**) or forward it to a PC (**Forward → PC**) without needing a desktop host.
+
+---
+
+- **Zero-Install Browser WebAudio Party Listener (`v1.3`):** Enable the **Web Listener** card in the Desktop GUI (or pass `as-ultra host --web-listener <PORT>`, `0` for an ephemeral port) so friends on any phone or laptop browser can join at `http://<host-ip>:<port>/` over 48 kHz stereo WebSockets without installing an app (up to 16 concurrent browser listeners).
+- **Warm-Standby USB → Wi-Fi Failover & Quick-Connect Widget (`v1.3`):** Unplugging a wired USB cable seamlessly transitions playback back to Wi-Fi without dropping audio, and the Android Home Screen **Quick-Connect Widget** (`API 26–37`) lets you connect or disconnect in one tap.
 
 ---
 

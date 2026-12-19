@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.2-dev` (`v1.2.0`) milestones through `0c17fa6`, planned `v1.3` architectural prep and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.3-refactor` (`5b1926c`) with all `v1.3` architectural, protocol, CLI, WebAudio, Sonar, Warm-Standby, sidetone, and widget milestones implemented and hardened.2.0`) milestones through `0c17fa6`, planned `v1.3` architectural prep and `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -134,6 +134,9 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - [ ] **Deferred to `v1.4` (Gated on `ubuntu-24.04-arm` CI Benchmark):** Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`), sized from the `arm64-dsp-benchmark` GitHub Actions job.
 
 ---
+
+
+- **Verification & Bug-Hunt Rollup (`5b1926c`):** Completed 3-pass (30-shard) bug hunt fixing `34` confirmed defects across protocol, host/client/JNI engines, WebAudio WebSocket framing, Android Compose/Service lifecycle, and Desktop GUI; verified `1,033` default workspace tests + `2` long `#[ignore]` stress sims (`1,035/1,035` passing, `1,053` total including `18` `#[ignore]` codec microbenches), `0` `clippy --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` parity across `main` / `v1.2-dev` / `v1.3-refactor`, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
 
 ## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
 

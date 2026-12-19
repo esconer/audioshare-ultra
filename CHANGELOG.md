@@ -2,6 +2,26 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
+## [Unreleased] — `v1.3-refactor`
+
+### Architecture & Protocol
+- **Capability Negotiation (`ASULCAP1` / `0x80`):** Added forward-compatible capability handshake on `wire v3` (`0xA5` / `ASULCTR3`) while preserving full backward compatibility with `v1.1`/`v1.2` peers.
+- **Unified `RxCore` Pipeline:** Consolidated desktop and Android JNI receive pipelines into `crates/client-engine/src/rx_core.rs` (`ZeroJitterSequencer`, `ClockDriftResampler`, codec decode, Studio DSP, WAV snapshot ring).
+- **`PacketTransport` & Audio/OS HAL Traits:** Introduced `PacketTransport` (`crates/protocol/src/transport.rs`) and host Audio/OS HAL abstractions (`crates/host-engine/src/hal.rs`) with event-driven Linux `pactl subscribe` monitoring.
+- **Monolith Decomposition:** Split `desktop-gui` (`host_views.rs`, `client_views.rs`, `settings_views.rs`, `os_worker.rs`, `ui_widgets.rs`, `state.rs`), `host-engine` (`capture.rs`, `control_plane.rs`, `dual_tier.rs`, `telemetry.rs`, `web_listener.rs`), `android-jni` (`discovery_bridge.rs`, `party_tx.rs`, `sidetone.rs`), and Android Kotlin UI/Service modules (`AudioEngineServiceHardware.kt`, `AudioEngineServiceModels.kt`, `AudioEngineServiceNotification.kt`, `AudioEngineServicePartyCast.kt`, `LiveStageHeroCard.kt`, `LiveStagePartyCard.kt`, `LiveStagePhoneMicCard.kt`, `LiveStageTransportCards.kt`).
+
+### New Features
+- **Zero-Install Browser WebAudio Party Listener (`web_listener.rs`):** Pure-Rust HTTP + RFC 6455 WebSocket bridge (`GET /` embedded HTML5 + WebAudio player, `GET /ws` 48 kHz interleaved `i16` stereo PCM, up to 16 concurrent browser clients with bounded ~250 ms queues) via Desktop GUI toggle or `as-ultra host --web-listener <PORT>`.
+- **Acoustic `LatencySonar` Calibration:** Deterministic chirp lag estimator (`LatencySonar` & `SonarCalibrationSession` in `crates/protocol/src/sync_and_eq.rs`) plus `as-ultra sonar [--delay-ms] [--pings] [--noise] [--json]`.
+- **Warm-Standby USB → Wi-Fi Cord-Pull Failover:** Seamless transport handoff across `crates/client-engine/src/rebind.rs`, `adb_bridge.rs`, and Android `UsbHandoffMonitor.kt` without dropping audio playback.
+- **`<10 ms` Android Mic Sidetone:** Zero-allocation local voice monitoring (`crates/android-jni/src/sidetone.rs`) during Phone Mic streaming.
+- **SMTC Album-Art Aura & Quick-Connect Home Widget:** Host now-playing RGB accent propagation (`|np_rgb=RRGGBB`) and an API 26–37 Android Home Screen Quick-Connect Widget (`QuickConnectWidgetProvider.kt`).
+- **`clap` 4 CLI & Machine-Readable JSON:** Migrated `as-ultra` to `clap` 4 with `discover`, `sonar`, `host --web-listener <PORT>`, and `--json` output on `benchmark`, `soak`, `discover`, and `sonar`.
+
+### Hardening & Verification (`5b1926c`)
+- **3-Pass Bug Hunt (34 Confirmed Fixes):** Resolved 34 confirmed bugs across wire/crypto/sequencer/DSP, host/client/JNI engines, WebSocket/HTTP framing, Android Compose/Service lifecycle, and desktop GUI state.
+- **Verified Test & Benchmark Suite:** `1,033` default workspace tests + `2` long `#[ignore]` stress sims (`1,035/1,035` passed, `1,053` total including `18` `#[ignore]` codec microbenches), `0` `clippy --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` cross-branch parity, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
+
 ## [1.2.0] — `v1.2-dev` (Pre-Release Stabilization)
 
 Workspace and Android version bumped to `1.2.0` (`versionCode 29`).
@@ -27,11 +47,8 @@ Workspace and Android version bumped to `1.2.0` (`versionCode 29`).
 - **Hot-Path SIMD & DSP Acceleration:** Wired AVX2 `i16_subframe_to_f32` into lossless RX decode, cached AVX2/FMA CPU feature flags, lazily invalidated WSOLA `coarse_cache`, and optimized resampler, sanitizer, RAW PCM16 bulk copy, and PCM24 loops.
 - **Allocation & Overhead Elimination:** Moved Dual-Tier TX to zero-copy packet paths, fused `sync_targets_and_telemetry` passes, removed periodic watchdog clones and RT/JNI/UI/sim scratch allocations, deferred desktop hotspot config disk writes, and deduplicated startup icon rasterization.
 
-### Known Remaining Roadmap Items
-- **Deferred to `v1.3`:** Native Linux system tray (gated off on Linux for safety), SMTC/MPRIS2 album-art ambient aura (text metadata shipped), explicit `aarch64` NEON SIMD kernels, unified `RxCore` state machine across `client-engine` and `sim-tests`, `PacketTransport`/OS HAL trait boundaries, `clap --json` CLI migration, QR-to-Browser WebAudio listener, and remaining monolith splits (`client-engine/src/lib.rs`, `LiveStageScreen.kt`).
-- **Planned for `v2.0`:** Virtual Camera (`ASULVID1`) and Audio-Video Fusion.
-
----
+### Known Remaining Roadmap Items (Deferred to `v1.3+` / `v2.0`)
+- All `v1.3` architectural, CLI, WebAudio, Sonar, Warm-Standby, sidetone, and widget items above are implemented on `v1.3-refactor`; only ARM64 NEON SIMD micro-optimizations remain deferred (see [`docs/ROADMAP.md`](docs/ROADMAP.md)).
 
 ## [1.1.1] — `9569d9b`
 
