@@ -5,6 +5,7 @@ on:
     branches: [main, v1.2-dev, v1.3-refactor, master]
   push:
     branches: [v1.2-dev, v1.3-refactor]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -85,3 +86,26 @@ jobs:
       - name: Compile Android Debug Kotlin
         working-directory: ./android
         run: gradle :app:compileDebugKotlin --no-daemon
+
+  arm64-dsp-benchmark:
+    name: ARM64 DSP Benchmark (v1.4 NEON Sizing)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'v1.3-refactor')
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Release Protocol DSP Benchmarks (aarch64)
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "### ARM64 DSP Benchmark (\`${ARCH}\`)" >> "$GITHUB_STEP_SUMMARY"
+          lscpu | grep -E "Model name|Architecture|Flags" || true
+          OUT_FILE="${RUNNER_TEMP}/arm64_bench.log"
+          cargo test -p audioshare-protocol --release --locked -- --ignored --nocapture | tee "$OUT_FILE"
+          {
+            echo '```text'
+            grep -E '\[BENCH |test result:' "$OUT_FILE" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

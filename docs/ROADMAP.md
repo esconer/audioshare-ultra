@@ -131,7 +131,7 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - [x] **Phone-Side `<10 ms` AAudio Mic Sidetone:** Added lock-free `<10 ms` drop-oldest sidetone ring + soft-clipper + mandatory headset feedback lockout in `crates/android-jni/src/sidetone.rs` wired through JNI to `AudioEngineService.kt`, `AudioShareViewModel.kt`, `LiveStagePhoneMicCard.kt`, and `LiveStageScreen.kt`.
 - [x] **Desktop & Android Platform Polish:** Added panic-free Linux tray SNI/D-Bus capability detection + fallback (`tray.rs`), SMTC album-art dominant-color ambient aura (`media_metadata.rs` `|np_rgb=RRGGBB` strictly `<= 255 B` beacon-safe + Desktop/Android Listen Halo tinting), 1-click Windows Defender Firewall status pill + `"Check Firewall"` re-probe (`settings_views.rs`), and API 26–37 Android Home Screen Quick-Connect Widget (`QuickConnectWidgetProvider.kt`).
 - [x] **Cross-Branch DSP Optimization (`BauerCrossfeedFilter`):** Eliminated `+14.6%` cross-branch regression (`398.1 ns/sf` → `~217 ns/sf`, **~37% faster than `main`**).
-- [ ] **Deferred for Real ARM64 Silicon Profiling:** Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`).
+- [ ] **Deferred to `v1.4` (Gated on `ubuntu-24.04-arm` CI Benchmark):** Explicit `aarch64` NEON SIMD kernels (`ClockDriftResampler`, WSOLA, `soft_limit_post_resample`), sized from the `arm64-dsp-benchmark` GitHub Actions job.
 
 ---
 
