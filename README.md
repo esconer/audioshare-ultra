@@ -31,6 +31,55 @@ AudioShare Ultra (`v1.1.1`) is a real-time wireless and wired audio bridge writt
 
 Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB / Tethering**, or **Per-App Audio Isolation**? Read the [Quick Start Guide](docs/quick-start.md) or browse the [Documentation Hub](docs/README.md).
 
+### Which File Should I Download?
+
+Every release on [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases) uses explicit **GUI**, **CLI**, and **Bundle** naming so you can grab exactly what you need:
+
+| Platform | File | What's Inside | Best For |
+| --- | --- | --- | --- |
+| **Windows (x64)** | `audioshare-ultra-gui-windows-x86_64.exe` | Standalone **GUI** (`audioshare-gui`) | Most Windows users (double-click to run, no unzip needed) |
+| **Windows (x64)** | `audioshare-ultra-cli-windows-x86_64.exe` | Standalone **CLI** (`as-ultra`) | Scripting, headless hosts, benchmarks, or terminal users |
+| **Windows (x64)** | `audioshare-ultra-windows-x86_64-bundle.zip` | **GUI + CLI** bundle (`audioshare-gui.exe` + `as-ultra.exe`) | Portable archive with both apps together |
+| **Linux (Debian / Ubuntu)** | `audioshare-ultra_<ver>_amd64.deb` | **GUI + CLI** + desktop launcher & icon | Ubuntu, Debian, Mint, Pop!\_OS (`sudo apt install ./audioshare-ultra_*.deb`) |
+| **Linux (Fedora / RHEL / openSUSE)** | `audioshare-ultra-<ver>-1.x86_64.rpm` | **GUI + CLI** + desktop launcher & icon | Fedora, RHEL, openSUSE (`sudo dnf install ./audioshare-ultra-*.rpm`) |
+| **Linux (Any Distro — Portable GUI)** | `audioshare-ultra-gui-<ver>-x86_64.AppImage` | **GUI** by default (also dispatches CLI subcommands) | Universal portable Linux app (`chmod +x` and run; pass `cli` / `host` / `client` for CLI mode) |
+| **Linux (x64 — CLI Only)** | `audioshare-ultra-cli-linux-x86_64` | Standalone **CLI** binary (`as-ultra`) | Headless Linux servers, scripts, or terminal-only setups |
+| **Linux (x64 — Portable Archive)** | `audioshare-ultra-linux-x86_64-bundle.tar.gz` | **GUI + CLI** binaries (`audioshare-gui` + `as-ultra`) | Manual extraction on any Linux distribution |
+| **Android (8.0–17)** | `audioshare-ultra-android.apk` | Signed release **APK** | Android phones & tablets (speaker receiver, Phone Mic & Party Mode) |
+
+### Verifying Release Downloads
+
+Every release artifact (Linux, Windows, Android, and `SHA256SUMS.txt`) is cryptographically signed in GitHub Actions via **Sigstore Cosign** (`.sigstore.json` keyless OIDC bundles) and **GitHub SLSA Build Provenance**. `audioshare-ultra-android.apk` is additionally signed with the project's Android release keystore (verified automatically by Android on install and update).
+
+1. **Verify SHA-256 checksums:**
+   ```bash
+   # Linux / macOS
+   sha256sum -c --ignore-missing SHA256SUMS.txt
+   ```
+   ```powershell
+   # Windows (PowerShell)
+   Get-FileHash .udioshare-ultra-gui-windows-x86_64.exe -Algorithm SHA256
+   # Compare the Hash output with the matching line in SHA256SUMS.txt
+   ```
+
+2. **Verify a Sigstore Cosign signature bundle (`.sigstore.json`):**
+   Download both the file and its matching `<file>.sigstore.json` sidecar from the release page, then run:
+   ```bash
+   cosign verify-blob      --bundle audioshare-ultra-gui-windows-x86_64.exe.sigstore.json      --certificate-identity-regexp "https://github.com/esconer/audioshare-ultra/.github/workflows/release.yml@.*"      --certificate-oidc-issuer "https://token.actions.githubusercontent.com"      audioshare-ultra-gui-windows-x86_64.exe
+   ```
+   *(Replace the filename with any release asset or `SHA256SUMS.txt`.)*
+
+3. **Verify GitHub SLSA Build Provenance (using the [GitHub CLI](https://cli.github.com/)):**
+   ```bash
+   gh attestation verify audioshare-ultra-gui-windows-x86_64.exe      --repo esconer/audioshare-ultra
+   ```
+
+4. **Optional GPG verification** *(when `RELEASE-SIGNING-KEY.asc` and `.asc` files are present on a release)*:
+   ```bash
+   gpg --import RELEASE-SIGNING-KEY.asc
+   gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+   ```
+
 ## Screenshots
 
 ### Desktop (`Studio Console v4` — Windows & Linux)
