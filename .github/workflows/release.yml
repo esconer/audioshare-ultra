@@ -21,7 +21,7 @@ permissions:
   contents: write
 
 jobs:
-  # 1. Build Linux x86_64 GUI & CLI
+  # 1. Build Linux x86_64 GUI & CLI (.tar.gz, .deb, .rpm, .AppImage, standalone CLI)
   build-linux:
     runs-on: ubuntu-24.04
     steps:
@@ -29,13 +29,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Linux Audio & GUI Dependencies
+      - name: Install Linux Audio, GUI & Packaging Dependencies
         run: |
           # GitHub-hosted runner mirrors can return 503 for every Ubuntu host
           # (they can all resolve to one broken EC2 endpoint). Retry, then fall
           # back to an independent mirror by rewriting the sources file.
           APT_OPTS="-o Acquire::Retries=6 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-          DEPS="libasound2-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev"
+          DEPS="libasound2-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev rpm"
           install_deps() {
             for attempt in 1 2 3 4; do
               if sudo apt-get ${APT_OPTS} install -y --no-install-recommends ${DEPS}; then return 0; fi
@@ -66,24 +66,33 @@ jobs:
       - name: Run Workspace Tests (release gate, locked)
         run: cargo test --workspace --release --locked
 
-      - name: Build Linux Release Binaries (.tar.gz + Debian .deb)
+      - name: Build Linux Release Binaries (.tar.gz, .deb, .rpm, .AppImage + standalone CLI)
         run: |
+          set -euo pipefail
           cargo build --release --locked -p audioshare-desktop-gui -p audioshare-cli
+
+          VER=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          # Debian and RPM versions cannot contain '-': 1.0.0-beta.1 -> 1.0.0~beta.1
+          # so apt/dnf upgrade cleanly from pre-releases to final releases.
+          PKG_VER="${VER//-/\~}"
+          ICON_SRC="assets/icons/app-icon-studio-bridge.svg"
+
+          # 1. Tarball (.tar.gz) + Direct standalone CLI binary
           mkdir -p dist-linux
           cp target/release/audioshare-gui dist-linux/
           cp target/release/as-ultra dist-linux/
           tar -czvf audioshare-ultra-linux-x86_64.tar.gz -C dist-linux .
+          cp target/release/as-ultra as-ultra-linux-x86_64
+          chmod +x as-ultra-linux-x86_64
 
-          # Debian versions cannot contain '-': 1.0.0-beta.1 -> 1.0.0~beta.1
-          # so dpkg/apt upgrade cleanly from the pre-release to final 1.0.0.
-          VER=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
-          DEB_VER="${VER//-/\~}"
-          PKG="dist-deb/audioshare-ultra_${DEB_VER}_amd64"
-          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications"
+          # 2. Debian package (.deb) — installs GUI + CLI + desktop entry + icon
+          PKG="dist-deb/audioshare-ultra_${PKG_VER}_amd64"
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/scalable/apps"
           cp target/release/audioshare-gui target/release/as-ultra "$PKG/usr/bin/"
+          cp "$ICON_SRC" "$PKG/usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg"
           cat > "$PKG/DEBIAN/control" <<EOF
           Package: audioshare-ultra
-          Version: ${DEB_VER}
+          Version: ${PKG_VER}
           Section: sound
           Priority: optional
           Architecture: amd64
@@ -95,11 +104,98 @@ jobs:
           [Desktop Entry]
           Type=Application
           Name=AudioShare Ultra
+          Comment=Low-latency wireless and USB studio audio router
           Exec=/usr/bin/audioshare-gui
+          Icon=audioshare-ultra
           Categories=AudioVideo;Audio;
           Terminal=false
           EOF
-          dpkg-deb --build "$PKG" "audioshare-ultra_${DEB_VER}_amd64.deb"
+          dpkg-deb --build "$PKG" "audioshare-ultra_${PKG_VER}_amd64.deb"
+
+          # 3. RPM package (.rpm) — installs GUI + CLI + desktop entry + icon
+          RPM_TOP="$(pwd)/dist-rpm"
+          mkdir -p "$RPM_TOP/BUILD" "$RPM_TOP/RPMS" "$RPM_TOP/SOURCES" "$RPM_TOP/SPECS" "$RPM_TOP/SRPMS"
+          cat > "$RPM_TOP/SPECS/audioshare-ultra.spec" <<EOF
+          %define debug_package %{nil}
+          %define _build_id_links none
+
+          Name:           audioshare-ultra
+          Version:        ${PKG_VER}
+          Release:        1
+          Summary:        Low-latency wireless and USB studio audio router
+          License:        GPL-3.0-only
+          URL:            https://github.com/esconer/audioshare-ultra
+          Requires:       alsa-lib
+
+          %description
+          AudioShare Ultra streams low-latency lossless and adaptive Opus audio over Wi-Fi and USB ADB.
+          Includes both the desktop Studio Console GUI (audioshare-gui) and the CLI (as-ultra).
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+          install -m 0755 $(pwd)/target/release/audioshare-gui %{buildroot}/usr/bin/audioshare-gui
+          install -m 0755 $(pwd)/target/release/as-ultra %{buildroot}/usr/bin/as-ultra
+          install -m 0644 $(pwd)/${ICON_SRC} %{buildroot}/usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg
+          cat > %{buildroot}/usr/share/applications/audioshare-ultra.desktop <<DESKTOP
+          [Desktop Entry]
+          Type=Application
+          Name=AudioShare Ultra
+          Comment=Low-latency wireless and USB studio audio router
+          Exec=/usr/bin/audioshare-gui
+          Icon=audioshare-ultra
+          Categories=AudioVideo;Audio;
+          Terminal=false
+          DESKTOP
+
+          %files
+          /usr/bin/audioshare-gui
+          /usr/bin/as-ultra
+          /usr/share/applications/audioshare-ultra.desktop
+          /usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg
+          EOF
+          rpmbuild --define "_topdir $RPM_TOP" --target x86_64 -bb "$RPM_TOP/SPECS/audioshare-ultra.spec"
+          cp "$RPM_TOP/RPMS/x86_64/audioshare-ultra-${PKG_VER}-1.x86_64.rpm" .
+
+          # 4. AppImage (.AppImage) — bundles GUI + CLI with smart AppRun dispatch
+          APPDIR="dist-appimage/AudioShareUltra.AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+          cp target/release/audioshare-gui target/release/as-ultra "$APPDIR/usr/bin/"
+          cp "$ICON_SRC" "$APPDIR/audioshare-ultra.svg"
+          cp "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg"
+          ln -sf audioshare-ultra.svg "$APPDIR/.DirIcon"
+          cat > "$APPDIR/audioshare-ultra.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=AudioShare Ultra
+          Comment=Low-latency wireless and USB studio audio router
+          Exec=audioshare-gui
+          Icon=audioshare-ultra
+          Categories=AudioVideo;Audio;
+          Terminal=false
+          EOF
+          cp "$APPDIR/audioshare-ultra.desktop" "$APPDIR/usr/share/applications/audioshare-ultra.desktop"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          case "$(basename "${ARGV0:-$0}")" in
+            as-ultra*) exec "$HERE/usr/bin/as-ultra" "$@" ;;
+          esac
+          case "${1:-}" in
+            cli|--cli) shift; exec "$HERE/usr/bin/as-ultra" "$@" ;;
+            host|client|benchmark|soak|discover) exec "$HERE/usr/bin/as-ultra" "$@" ;;
+            *) exec "$HERE/usr/bin/audioshare-gui" "$@" ;;
+          esac
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL --retry 4 --retry-delay 5 \
+            -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
+            "$APPDIR" "audioshare-ultra-${VER}-x86_64.AppImage"
+          chmod +x "audioshare-ultra-${VER}-x86_64.AppImage"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -107,8 +203,11 @@ jobs:
           path: |
             audioshare-ultra-linux-x86_64.tar.gz
             audioshare-ultra_*.deb
+            audioshare-ultra-*.rpm
+            audioshare-ultra-*-x86_64.AppImage
+            as-ultra-linux-x86_64
 
-  # 2. Build Windows x86_64 GUI & CLI
+  # 2. Build Windows x86_64 GUI & CLI (.zip + direct GUI .exe + direct CLI .exe)
   build-windows:
     runs-on: windows-latest
     steps:
@@ -121,18 +220,23 @@ jobs:
       - name: Windows Workspace Tests (locked)
         run: cargo test --workspace --locked
 
-      - name: Build Windows Release Binaries
+      - name: Build Windows Release Binaries (.zip + direct .exe GUI & CLI)
         run: |
           cargo build --release --locked -p audioshare-desktop-gui -p audioshare-cli
           mkdir dist-win
           cp target/release/audioshare-gui.exe dist-win/
           cp target/release/as-ultra.exe dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath audioshare-ultra-windows-x86_64.zip
+          cp target/release/audioshare-gui.exe audioshare-ultra-windows-x86_64.exe
+          cp target/release/as-ultra.exe as-ultra-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v6
         with:
           name: audioshare-ultra-windows-x86_64
-          path: audioshare-ultra-windows-x86_64.zip
+          path: |
+            audioshare-ultra-windows-x86_64.zip
+            audioshare-ultra-windows-x86_64.exe
+            as-ultra-windows-x86_64.exe
 
   # 3. Build Signed Android APK (Rust NDK AAudio + Jetpack Compose)
   build-android:
@@ -215,6 +319,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: release-assets
+          merge-multiple: true
 
       - name: Resolve release tag and checksum artifacts
         id: release_meta
@@ -233,7 +338,7 @@ jobs:
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Publishing release for tag: ${TAG}"
           cd release-assets
-          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create pre-release / release
@@ -245,4 +350,4 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           overwrite_files: true
           files: |
-            release-assets/**/*
+            release-assets/*
