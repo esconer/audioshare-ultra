@@ -8188,15 +8188,25 @@ mod tests {
 
     #[test]
     fn decode_lossless_adaptive_scalar_extreme_residuals_return_err_without_overflow() {
-        // Order-2 mid & side with bit_width=16 blocks of 0xFF (max magnitude residuals)
+        // Order-2 mid & side with 30 blocks at nib=15 (bit_width=16) of 0xFF (max magnitude residuals)
         // previously overflowed non-wrapping `mid - (side >> 1)` / `r + side` in debug builds.
-        let mut encoded = Vec::with_capacity(17 + 30 * 17);
+        // Header layout: [TAG_LPC_ADAPTIVE, (s_order << 2) | m_order, widths[15]] (17 bytes).
+        let mut encoded = Vec::with_capacity(17 + 30 * 16);
         encoded.push(TAG_LPC_ADAPTIVE);
-        encoded.push(0b0000_1010); // m_ord = 2, s_ord = 2
-        // 15 bytes of block headers? Wait: adaptive header is 2 bytes + 15-byte mid/side bitwidths?
-        // Let's build a valid TAG_LPC_PACKED frame (order 2) with 16-bit max-magnitude blocks
-        // to exercise decode_lossless_subframe's scalar mid/side path directly.
-        encoded.clear();
+        encoded.push((2u8 << 2) | 2u8); // m_ord = 2, s_ord = 2
+        encoded.extend_from_slice(&[0xFFu8; 15]); // all 30 block nibbles = 15 (16-bit)
+        encoded.extend_from_slice(&[0xFFu8; 30 * 16]);
+        let mut out = [0i16; SUBFRAME_STEREO_SAMPLES];
+        let res_scalar = decode_lossless_adaptive_scalar(&encoded, 2, 2, &mut out);
+        assert_eq!(res_scalar, Err("Corrupt LPC residual out of i16 range"));
+        let res = decode_lossless_subframe(&encoded, &mut out);
+        assert_eq!(res, Err("Corrupt LPC residual out of i16 range"));
+    }
+
+    #[test]
+    fn decode_lossless_packed_extreme_residuals_return_err_without_overflow() {
+        // Order-2 TAG_LPC_PACKED frame with 30 blocks at bit_width=16 of 0xFF (max magnitude residuals).
+        let mut encoded = Vec::with_capacity(1 + 30 * 17);
         encoded.push(TAG_LPC_PACKED);
         for _ in 0..30 {
             encoded.push(16u8);

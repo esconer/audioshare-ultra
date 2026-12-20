@@ -1087,7 +1087,11 @@ pub fn pack_datagram_with_capabilities(
     }
     header.encrypted = session_key.is_some();
     let mac_extra = if header.encrypted { MAC_TAG_LEN } else { 0 };
-    let total_len = HEADER_LEN + primary.len() + fec_n1.len() + fec_n2.len() + mac_extra;
+    let total_len = HEADER_LEN
+        .saturating_add(primary.len())
+        .saturating_add(fec_n1.len())
+        .saturating_add(fec_n2.len())
+        .saturating_add(mac_extra);
 
     if total_len > MAX_SAFE_UDP_PAYLOAD {
         return Err(WireError::PacketExceedsMtu);
@@ -2366,5 +2370,55 @@ mod tests {
         assert!(!b_into_a.check_and_accept(true, 18), "seq 18 must be preserved after reverse merge");
         assert!(!b_into_a.check_and_accept(true, 15), "seq 15 must be preserved after reverse merge");
         assert!(b_into_a.check_and_accept(true, 19), "unseen seq 19 must still be accepted");
+    }
+
+    #[test]
+    fn pack_datagram_with_capabilities_rejects_oversized_slices() {
+        let mut out_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 1,
+            tx_timestamp_us: 0,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let oversized = vec![0u8; MAX_SAFE_UDP_PAYLOAD];
+        assert_eq!(
+            pack_datagram_with_capabilities(hdr, false, &oversized, &[], &[], None, &mut out_buf),
+            Err(WireError::PacketExceedsMtu)
+        );
+        let key = SessionKey::from_pin("4829");
+        let max_plain = vec![0u8; MAX_SAFE_UDP_PAYLOAD - HEADER_LEN];
+        assert_eq!(
+            pack_datagram_with_capabilities(
+                hdr,
+                true,
+                &max_plain,
+                &[],
+                &[],
+                Some(&key),
+                &mut out_buf
+            ),
+            Err(WireError::PacketExceedsMtu)
+        );
+        // Split across primary, fec_n1, and fec_n2 to exercise all saturating additions.
+        assert_eq!(
+            pack_datagram_with_capabilities(
+                hdr,
+                false,
+                &max_plain,
+                &[1u8],
+                &[2u8],
+                None,
+                &mut out_buf
+            ),
+            Err(WireError::PacketExceedsMtu)
+        );
     }
 }
