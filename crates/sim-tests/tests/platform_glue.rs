@@ -1,114 +1,103 @@
-//! Platform glue tests that require no production changes.
+//! Platform glue tests for the Windows firewall UAC helper.
 //!
-//! The PowerShell UAC launcher in `discovery_and_os.rs` is Windows-gated and
-//! builds its command inline, so it cannot be called from a Linux test. These
-//! tests use two layers:
-//!   1. a pure local mirror of the command construction, exercised with paths
-//!      containing spaces / Unicode / quotes;
+//! The Win32 `ShellExecuteExW("runas", ...)` UAC launcher in
+//! `discovery_and_os.rs` is Windows-gated, so these tests use two layers on
+//! Linux:
+//!   1. a pure local mirror of the `.cmd` script sanitizer/builder, exercised
+//!      with paths containing spaces, Unicode, quotes, `%`, `&`, and newlines;
 //!   2. a compile-time source guard (`include_str!`) that fails if production
-//!      drifts back to the nested `-Command` form that broke on spaced paths.
-//!
-//! Layer 1 tests a *copy* of the construction, not the production function.
-//! Layer 2 narrows that gap by checking the actual source text, but it is still
-//! a string-level assertion, not a runtime validation of PowerShell.
+//!      drifts back to nested PowerShell `-Command` or hidden `-EncodedCommand`
+//!      UAC launchers that Defender/AV kills on Windows 10/11.
 
-const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn encode_utf16le_base64(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
+fn sanitize_cmd_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' | '\r' | '\n' | '\0' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
     }
     out
 }
 
-/// Mirror of the production firewall script builder (double-quoted netsh rule
-/// names and a sanitized program path).
-fn build_firewall_script(exe_path: &str) -> String {
-    let exe = exe_path.replace('"', "");
+/// Mirror of the production native `netsh.exe` `.cmd` firewall builder.
+fn build_firewall_cmd(exe_path: &str) -> String {
     let mut script = String::from(
-        "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
-         netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n\
-         netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
+        "@echo off\r\n\
+         chcp 65001 >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" >nul 2>&1\r\n",
     );
-    if !exe.is_empty() {
+    if !exe_path.is_empty() {
+        let safe_exe = sanitize_cmd_double_quoted(exe_path);
         script.push_str(&format!(
-            "netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"{exe}\" profile=any | Out-Null\n"
+            "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=all dir=in program=\"{safe_exe}\" >nul 2>&1\r\n\
+             \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"{safe_exe}\" profile=any >nul 2>&1\r\n"
         ));
     }
+    script.push_str(
+        "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any >nul 2>&1\r\n\
+         exit /b %ERRORLEVEL%\r\n",
+    );
     script
 }
 
-/// Mirror of the production `Start-Process ... -EncodedCommand` wrapper.
-fn build_uac_command(encoded: &str) -> String {
-    format!(
-        "Start-Process -FilePath 'powershell' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'"
-    )
-}
-
 #[test]
-fn uac_command_survives_spaced_unicode_and_quoted_paths() {
+fn uac_cmd_script_survives_spaced_unicode_percent_and_quoted_paths() {
     for exe in [
         r"C:\Program Files\AudioShare Ultra\as-ultra.exe",
         r"C:\Users\First Last\Downloads\Über Audio\as-ultra.exe",
-        r"C:\Tools\it's\as-ultra.exe",
-        r#"C:\Tools\say"hi"\as-ultra.exe"#,
+        r"C:\Tools\O'Brien & Co\100% Audio\as-ultra.exe",
+        "C:\\Tools\\say\"hi\"\r\necho pwned\\as-ultra.exe",
         "",
     ] {
-        let script = build_firewall_script(exe);
+        let script = build_firewall_cmd(exe);
+        assert!(script.contains("chcp 65001"));
         assert!(script.contains("profile=any"));
         assert!(script.contains("AudioShare_Ultra_UDP"));
+        assert!(script.contains("exit /b %ERRORLEVEL%"));
         if !exe.is_empty() {
+            let expected = sanitize_cmd_double_quoted(exe);
             assert!(
-                script.contains(&exe.replace('"', "")),
-                "exe path lost from generated script: {exe}"
+                script.contains(&format!("program=\"{expected}\"")),
+                "sanitized exe path lost from generated cmd: {exe}"
+            );
+            assert!(
+                script.contains(&format!("delete rule name=all dir=in program=\"{expected}\"")),
+                "native netsh per-exe block-rule purge missing for: {exe}"
             );
         }
-
-        let encoded = encode_utf16le_base64(&script);
-        assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
-
-        let command = build_uac_command(&encoded);
-        assert!(command.contains("-EncodedCommand"), "wrong PowerShell mode");
+        // Verify injected newline cannot create an extra command line.
         assert!(
-            !command.contains("'-NoProfile','-NonInteractive','-Command'"),
-            "legacy nested -Command form regressed"
-        );
-        assert!(!command.contains('"'), "raw double quote would break the outer -Command string");
-        assert!(command.contains(&encoded), "encoded payload not carried verbatim");
-        assert_eq!(
-            command.matches('\'').count(),
-            10,
-            "unexpected quoting structure in UAC command"
+            !script.lines().any(|l| l.trim_start().starts_with("echo pwned")),
+            "newline injection escaped into a separate batch line"
         );
     }
 }
 
-/// Compile-time drift guard over the actual production source. This does not
-/// modify production code; it only fails the test if someone reintroduces the
-/// nested-quote launcher that n1-C2 fixed.
+/// Compile-time drift guard over the actual production source: ensures the
+/// Windows UAC firewall helper uses direct `ShellExecuteExW` + native
+/// `netsh.exe` and never regresses to nested PowerShell `-Command` or hidden
+/// `-EncodedCommand` UAC elevation.
 #[test]
-fn production_source_still_uses_encoded_command() {
+fn production_source_uses_direct_shellexecute_netsh_uac_and_probe_fallback() {
     const SOURCE: &str = include_str!("../../host-engine/src/discovery_and_os.rs");
     assert!(
-        SOURCE.contains("-EncodedCommand"),
-        "production firewall launcher no longer uses -EncodedCommand"
+        SOURCE.contains("fn ShellExecuteExW"),
+        "production firewall UAC launcher must use Win32 ShellExecuteExW"
+    );
+    assert!(
+        SOURCE.contains("delete rule name=all dir=in program="),
+        "production firewall opener must purge per-exe Block rules via native netsh"
+    );
+    assert!(
+        SOURCE.contains("parse_windows_firewall_probe_stdout"),
+        "production firewall probe must fall through to netsh on PS_ERR"
+    );
+    assert!(
+        !SOURCE.contains("Start-Process -FilePath 'powershell' -Verb RunAs"),
+        "nested PowerShell Start-Process -Verb RunAs UAC launcher regressed"
     );
     assert!(
         !SOURCE.contains("'-NoProfile','-NonInteractive','-Command'"),

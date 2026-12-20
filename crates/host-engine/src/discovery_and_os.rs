@@ -2324,71 +2324,312 @@ fn escape_powershell_single_quoted(s: &str) -> String {
     out
 }
 
+/// Sanitize a Windows path for embedding inside a double-quoted argument in a
+/// `.cmd` batch script: strips `"`, CR, LF, and NUL (all illegal in Windows
+/// paths) and doubles `%` so `cmd.exe` does not expand environment variables.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sanitize_windows_cmd_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' | '\r' | '\n' | '\0' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Resolve a tool inside `%SystemRoot%\System32\<rel_path>` on Windows so
+/// firewall operations do not fail if `PATH` is truncated or overridden.
+#[cfg(target_os = "windows")]
+fn windows_system32_tool(rel_path: &str, fallback: &str) -> String {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let p = std::path::PathBuf::from(root)
+            .join("System32")
+            .join(rel_path);
+        if p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    fallback.to_string()
+}
+
 /// Build the PowerShell probe script that verifies:
-/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled and covers
-///    `Any` or `Public` profiles (not `Private`-only), AND
-/// 2. No enabled inbound `Block` rule exists for the current executable
+/// 1. The `NetSecurity` CIM/WMI provider is operational (otherwise emits
+///    `PS_ERR` so callers fall through to `netsh` instead of treating a
+///    swallowed error as "blocked"),
+/// 2. Either the inbound `AudioShare_Ultra_UDP` Allow rule OR an inbound
+///    per-executable Allow rule for `current_exe()` (e.g., created via Windows
+///    Security Alert with Public + Private checked) is enabled and covers
+///    `Any` or `Public` profiles, AND
+/// 3. No enabled inbound `Block` rule exists for the current executable
 ///    (Windows Firewall always evaluates explicit per-executable Block rules
-///    before port Allow rules — e.g. when `audioshare-gui.exe` was dismissed
-///    in the Windows Security Alert while `as-ultra.exe` was allowed).
+///    before port Allow rules).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_windows_firewall_probe_script(exe_path: &str) -> String {
     let norm = normalize_windows_exe_path(exe_path);
     let mut script = String::from(
-        "$udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
+        "try {\n\
+         Get-NetFirewallProfile -ErrorAction Stop | Out-Null\n\
+         $udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
          Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') } | \
          Select-Object -First 1)\n\
-         $exeBlocked = $false\n",
+         $exeBlocked = $false\n\
+         $exeAllowed = $false\n",
     );
     if !norm.is_empty() {
         let escaped = escape_powershell_single_quoted(&norm);
         script.push_str(&format!(
             "$exe = '{escaped}'\n\
-             $exeBlocked = [bool](Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             $exeRules = @(Get-NetFirewallApplicationFilter -ErrorAction Stop | \
              Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
              Get-NetFirewallRule -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Block' }} | \
-             Select-Object -First 1)\n"
-        ));
-    }
-    script.push_str("if ($udpOk -and -not $exeBlocked) { 'OK' }\n");
-    script
-}
-
-/// Build the elevated PowerShell script that:
-/// 1. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
-/// 2. Purges any Windows auto-generated inbound `Block` rules bound to the
-///    current executable (since Block overrides Allow in Windows Firewall), and
-/// 3. Adds inbound `Allow` rules for UDP 65530-65532 and `current_exe()` across
-///    `profile=any` (Private + Public/Hotspot + Domain).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_windows_firewall_open_script(exe_path: &str) -> String {
-    let norm = normalize_windows_exe_path(exe_path);
-    let mut script = String::from(
-        "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
-         netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n",
-    );
-    if !norm.is_empty() {
-        let escaped = escape_powershell_single_quoted(&norm);
-        script.push_str(&format!(
-            "$exe = '{escaped}'\n\
-             Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
-             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
-             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block' }} | \
-             Remove-NetFirewallRule -ErrorAction SilentlyContinue\n\
-             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' }})\n\
+             $exeBlocked = [bool]($exeRules | Where-Object {{ $_.Action.ToString() -eq 'Block' }} | Select-Object -First 1)\n\
+             $exeAllowed = [bool]($exeRules | Where-Object {{ $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') }} | Select-Object -First 1)\n"
         ));
     }
     script.push_str(
-        "netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
+        "if (($udpOk -or $exeAllowed) -and -not $exeBlocked) { 'OK' } else { 'BLOCKED' }\n\
+         } catch { 'PS_ERR' }\n",
     );
     script
 }
 
+/// Parse the structured stdout emitted by `build_windows_firewall_probe_script`:
+/// - `Some(true)`  -> probe confirmed firewall is open (`OK`)
+/// - `Some(false)` -> probe confirmed firewall is blocked (`BLOCKED`)
+/// - `None`        -> PowerShell / `NetSecurity` CIM errored (`PS_ERR` or empty),
+///   so the caller must fall back to `netsh`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_firewall_probe_stdout(stdout: &str) -> Option<bool> {
+    match stdout.trim() {
+        "OK" => Some(true),
+        "BLOCKED" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `netsh advfirewall firewall show rule name=AudioShare_Ultra_UDP`
+/// output as a locale-tolerant fallback when PowerShell `NetSecurity` fails.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_netsh_udp_rule_output(stdout: &str) -> bool {
+    let out = stdout.to_ascii_lowercase();
+    let explicitly_disabled = out.lines().any(|l| {
+        let trimmed = l.trim();
+        trimmed.starts_with("enabled:") && trimmed.ends_with("no")
+    });
+    let explicitly_block = out.lines().any(|l| {
+        let trimmed = l.trim();
+        trimmed.starts_with("action:") && trimmed.contains("block")
+    });
+    !explicitly_disabled && !explicitly_block && out.contains("65530")
+}
+
+/// Format `cmd.exe` parameters to execute a `.cmd` script safely even when
+/// `%TEMP%` (e.g., a Windows username) contains spaces or shell metacharacters
+/// like `&`, `^`, `(`, or `)`. Under `cmd.exe /c` quoting rules, wrapping the
+/// quoted path in an outer pair of quotes (`""...""`) ensures `cmd.exe` strips
+/// only the outer pair and preserves the inner quotes around the path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_windows_cmd_exec_params(script_path: &str) -> String {
+    let cleaned: String = script_path
+        .chars()
+        .filter(|&c| !matches!(c, '"' | '\r' | '\n' | '\0'))
+        .collect();
+    format!("/d /c \"\"{cleaned}\"\"")
+}
+
+/// Build the native Windows `.cmd` batch script executed elevated via
+/// `ShellExecuteExW("runas", ...)` (no PowerShell, no `-EncodedCommand`, and
+/// no `NetSecurity` WMI/CIM dependency, avoiding Windows 10/11 AV/AMSI false
+/// positives and old Win 10 CIM failures):
+/// 1. Switches console codepage to UTF-8 (`chcp 65001`) for Unicode paths,
+/// 2. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
+/// 3. Purges ALL inbound rules (including Windows Security Alert auto-generated
+///    `Block` rules) bound to `current_exe()` via native `netsh.exe`,
+/// 4. Adds inbound `Allow` rules for `current_exe()` and UDP `65530-65532`
+///    across `profile=any` (Private + Public/Hotspot + Domain), and
+/// 5. Propagates the final `netsh.exe` exit code via `exit /b %ERRORLEVEL%`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_open_cmd(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "@echo off\r\n\
+         chcp 65001 >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" >nul 2>&1\r\n",
+    );
+    if !norm.is_empty() {
+        let safe_exe = sanitize_windows_cmd_double_quoted(&norm);
+        script.push_str(&format!(
+            "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=all dir=in program=\"{safe_exe}\" >nul 2>&1\r\n\
+             \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"{safe_exe}\" profile=any >nul 2>&1\r\n"
+        ));
+    }
+    script.push_str(
+        "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any >nul 2>&1\r\n\
+         exit /b %ERRORLEVEL%\r\n",
+    );
+    script
+}
+
+/// Outcome of an elevated Windows UAC command executed via `ShellExecuteExW`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsElevationOutcome {
+    /// Elevated process ran to completion with the given Win32 exit code.
+    Exited(u32),
+    /// User cancelled the UAC prompt (`ERROR_CANCELLED = 1223`).
+    Cancelled,
+    /// `ShellExecuteExW` or process wait failed with a Win32 error code.
+    LaunchFailed(u32),
+}
+
+/// Format the user-facing status message and `firewall_ok` flag from the
+/// elevation outcome and post-elevation verification probe.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_windows_firewall_result(
+    outcome: WindowsElevationOutcome,
+    configured_after: bool,
+) -> (String, bool) {
+    if configured_after {
+        return (
+            "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
+            true,
+        );
+    }
+    match outcome {
+        WindowsElevationOutcome::Cancelled => (
+            "UAC prompt was cancelled — click Allow on UAC or allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
+            false,
+        ),
+        WindowsElevationOutcome::Exited(0) => (
+            "Firewall command ran, but rule verification failed — check if Windows Defender Firewall service is running or if a third-party firewall is active.".into(),
+            false,
+        ),
+        WindowsElevationOutcome::Exited(code) => (
+            format!(
+                "Windows Firewall rejected the rule update (exit code {code}) — check Windows Defender Firewall service, Group Policy, or third-party firewall."
+            ),
+            false,
+        ),
+        WindowsElevationOutcome::LaunchFailed(err) => (
+            format!(
+                "Could not launch elevated firewall helper (Windows error {err}) — allow UDP 65530-65532 (Private + Public) manually in Windows Firewall."
+            ),
+            false,
+        ),
+    }
+}
+
+/// Execute `cmd.exe /d /c "<script_path>"` elevated via Win32 `ShellExecuteExW`
+/// (`"runas"`, `SW_HIDE`, `SEE_MASK_NOCLOSEPROCESS`) and return the real child
+/// exit code or UAC cancellation status without spawning PowerShell.
+#[cfg(target_os = "windows")]
+fn run_elevated_windows_cmd(script_path: &std::path::Path) -> WindowsElevationOutcome {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct SHELLEXECUTEINFOW {
+        cbSize: u32,
+        fMask: u32,
+        hwnd: *mut std::ffi::c_void,
+        lpVerb: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShow: i32,
+        hInstApp: *mut std::ffi::c_void,
+        lpIDList: *mut std::ffi::c_void,
+        lpClass: *const u16,
+        hkeyClass: *mut std::ffi::c_void,
+        dwHotKey: u32,
+        hIconOrMonitor: *mut std::ffi::c_void,
+        hProcess: *mut std::ffi::c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+        fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = to_wide_null(OsStr::new("runas"));
+    let cmd_exe = windows_system32_tool("cmd.exe", "cmd.exe");
+    let file = to_wide_null(OsStr::new(&cmd_exe));
+    let params_str = format_windows_cmd_exec_params(&script_path.to_string_lossy());
+    let params = to_wide_null(OsStr::new(&params_str));
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: ptr::null(),
+        nShow: SW_HIDE,
+        hInstApp: ptr::null_mut(),
+        lpIDList: ptr::null_mut(),
+        lpClass: ptr::null(),
+        hkeyClass: ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: ptr::null_mut(),
+        hProcess: ptr::null_mut(),
+    };
+
+    // SAFETY: All wide string pointers remain live for the duration of
+    // `ShellExecuteExW`, and `cbSize` matches `SHELLEXECUTEINFOW`.
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_CANCELLED {
+            WindowsElevationOutcome::Cancelled
+        } else {
+            WindowsElevationOutcome::LaunchFailed(err)
+        };
+    }
+
+    if sei.hProcess.is_null() {
+        return WindowsElevationOutcome::Exited(0);
+    }
+
+    // SAFETY: `sei.hProcess` is a valid process handle returned by
+    // `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`; we wait and close it.
+    let mut exit_code: u32 = 1;
+    unsafe {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        CloseHandle(sei.hProcess);
+    }
+    WindowsElevationOutcome::Exited(exit_code)
+}
+
 /// Returns `true` if Windows Defender Firewall has the inbound
-/// `AudioShare_Ultra_UDP` allow rule AND no enabled inbound `Block` rule on
-/// the current executable (does not require Administrator rights).
+/// `AudioShare_Ultra_UDP` allow rule (or an enabled inbound `Any|Public` allow
+/// rule for `current_exe()`) AND no enabled inbound `Block` rule on the current
+/// executable (does not require Administrator rights).
 /// Always returns `true` on non-Windows platforms.
 pub fn is_windows_firewall_configured() -> bool {
     #[cfg(target_os = "windows")]
@@ -2398,10 +2639,17 @@ pub fn is_windows_firewall_configured() -> bool {
             .unwrap_or_default();
         let probe_script = build_windows_firewall_probe_script(&exe_path);
         let encoded = encode_powershell_utf16le_base64(&probe_script);
+        let ps_exe = windows_system32_tool(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+            "powershell",
+        );
         // Prefer structured PowerShell NetSecurity properties (`Enabled == True`,
         // `Action == Allow`) because `netsh advfirewall` localizes field names
-        // and values on non-English Windows installs.
-        if let Ok(o) = silent_command("powershell")
+        // and values on non-English Windows installs. Only short-circuit when
+        // PowerShell returns an explicit `OK` or `BLOCKED` verdict; if
+        // `NetSecurity`/CIM fails (`PS_ERR` or empty stdout), fall through to
+        // `netsh`.
+        if let Ok(o) = silent_command(&ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2411,10 +2659,15 @@ pub fn is_windows_firewall_configured() -> bool {
             .output()
         {
             if o.status.success() {
-                return String::from_utf8_lossy(&o.stdout).trim() == "OK";
+                if let Some(verdict) =
+                    parse_windows_firewall_probe_stdout(&String::from_utf8_lossy(&o.stdout))
+                {
+                    return verdict;
+                }
             }
         }
-        silent_command("netsh")
+        let netsh_exe = windows_system32_tool("netsh.exe", "netsh");
+        silent_command(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -2424,21 +2677,8 @@ pub fn is_windows_firewall_configured() -> bool {
             ])
             .output()
             .map(|o| {
-                if !o.status.success() {
-                    return false;
-                }
-                let out = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                // Reject disabled or block rules; accept locale-agnostic
-                // non-"no" enabled rules that cover port 65530-65532.
-                let explicitly_disabled = out.lines().any(|l| {
-                    let trimmed = l.trim();
-                    trimmed.starts_with("enabled:") && trimmed.ends_with("no")
-                });
-                let explicitly_block = out.lines().any(|l| {
-                    let trimmed = l.trim();
-                    trimmed.starts_with("action:") && trimmed.contains("block")
-                });
-                !explicitly_disabled && !explicitly_block && out.contains("65530")
+                o.status.success()
+                    && parse_netsh_udp_rule_output(&String::from_utf8_lossy(&o.stdout))
             })
             .unwrap_or(false)
     }
@@ -2450,7 +2690,7 @@ pub fn is_windows_firewall_configured() -> bool {
 
 /// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
 /// Firewall and returns `(status_message, firewall_configured)` so callers can
-/// reuse the post-UAC verification result without running PowerShell twice.
+/// reuse the post-UAC verification result without running the probe twice.
 pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
@@ -2471,36 +2711,36 @@ pub fn open_os_firewall_ports_with_status() -> (String, bool) {
         let exe_path = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Add BOTH a port rule AND a program allow rule across `profile=any`
-        // (Public/Hotspot + Private + Domain), deleting any duplicate rules
-        // AND any Windows auto-generated inbound Block rules for `current_exe()`
-        // first. Uses `Start-Process -Verb RunAs` to trigger a standard Windows
-        // UAC prompt instead of failing silently as a standard user.
-        let script = build_windows_firewall_open_script(&exe_path);
-        let encoded = encode_powershell_utf16le_base64(&script);
-        let elevated = silent_command("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Start-Process -FilePath 'powershell' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'"
+        let script = build_windows_firewall_open_cmd(&exe_path);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!(
+            "audioshare_fw_{}_{}.cmd",
+            std::process::id(),
+            nonce
+        ));
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, script.as_bytes()));
+        if let Err(e) = write_res {
+            return (
+                format!(
+                    "Could not prepare firewall helper script ({e}) — allow UDP 65530-65532 (Private + Public) manually in Windows Firewall."
                 ),
-            ])
-            .status();
-        let configured =
-            elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured();
-        if configured {
-            (
-                "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
-                true,
-            )
-        } else {
-            (
-                "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
                 false,
-            )
+            );
         }
+        let outcome = run_elevated_windows_cmd(&temp_path);
+        let _ = std::fs::remove_file(&temp_path);
+        let configured_after = match outcome {
+            WindowsElevationOutcome::Cancelled | WindowsElevationOutcome::LaunchFailed(_) => false,
+            WindowsElevationOutcome::Exited(_) => is_windows_firewall_configured(),
+        };
+        classify_windows_firewall_result(outcome, configured_after)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -3864,13 +4104,14 @@ mod tests {
 
     #[test]
     fn test_windows_firewall_scripts_handle_per_exe_block_rules_and_quoting() {
-        let exe = r"\\?\C:\Users\O'Brien\AudioShare/audioshare-gui.exe";
+        let exe = r"\\?\C:\Users\O'Brien\100% Audio & Share/audioshare-gui.exe";
         assert_eq!(
             normalize_windows_exe_path(exe),
-            r"C:\Users\O'Brien\AudioShare\audioshare-gui.exe"
+            r"C:\Users\O'Brien\100% Audio & Share\audioshare-gui.exe"
         );
 
         let probe = build_windows_firewall_probe_script(exe);
+        assert!(probe.contains("Get-NetFirewallProfile -ErrorAction Stop"));
         assert!(probe.contains("AudioShare_Ultra_UDP"));
         assert!(probe.contains("O''Brien"));
         assert!(!probe.contains(r"\\?\"));
@@ -3878,17 +4119,61 @@ mod tests {
         assert!(probe.contains("-not [string]::IsNullOrEmpty($_.Program)"));
         assert!(probe.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
         assert!(probe.contains("$_.Action.ToString() -eq 'Block'"));
-        assert!(probe.contains("if ($udpOk -and -not $exeBlocked) { 'OK' }"));
+        assert!(probe.contains("$exeAllowed"));
+        assert!(probe.contains("if (($udpOk -or $exeAllowed) -and -not $exeBlocked) { 'OK' } else { 'BLOCKED' }"));
+        assert!(probe.contains("catch { 'PS_ERR' }"));
 
-        let open = build_windows_firewall_open_script(exe);
-        assert!(open.contains("O''Brien"));
-        assert!(open.contains("-not [string]::IsNullOrEmpty($_.Program)"));
-        assert!(open.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
-        assert!(open.contains("Remove-NetFirewallRule"));
-        assert!(open.contains("$_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block'"));
+        let open = build_windows_firewall_open_cmd(exe);
+        assert!(open.contains("chcp 65001"));
+        assert!(open.contains(r"%SystemRoot%\System32\netsh.exe"));
+        assert!(open.contains(r"100%% Audio & Share\audioshare-gui.exe"));
+        assert!(open.contains("delete rule name=all dir=in program="));
         assert!(open.contains("AudioShare_Ultra_App"));
         assert!(open.contains("AudioShare_Ultra_UDP"));
         assert!(open.contains("profile=any"));
+        assert!(open.contains("exit /b %ERRORLEVEL%"));
+        assert!(!open.contains("Remove-NetFirewallRule"));
+        assert!(!open.contains("-EncodedCommand"));
+
+        // Verify tri-state probe stdout parser falls through to netsh on PS_ERR / empty
+        assert_eq!(parse_windows_firewall_probe_stdout("OK\r\n"), Some(true));
+        assert_eq!(parse_windows_firewall_probe_stdout("BLOCKED\n"), Some(false));
+        assert_eq!(parse_windows_firewall_probe_stdout("PS_ERR\r\n"), None);
+        assert_eq!(parse_windows_firewall_probe_stdout(""), None);
+
+        // Verify netsh fallback parser
+        assert!(parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: Yes\nAction: Allow\nLocalPort: 65530-65532\n"
+        ));
+        assert!(!parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: No\nAction: Allow\nLocalPort: 65530-65532\n"
+        ));
+        assert!(!parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: Yes\nAction: Block\nLocalPort: 65530-65532\n"
+        ));
+
+        // Verify elevation outcome classification
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(0), true);
+        assert!(ok);
+        assert!(msg.contains("opened"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Cancelled, false);
+        assert!(!ok);
+        assert!(msg.contains("cancelled"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(5), false);
+        assert!(!ok);
+        assert!(msg.contains("exit code 5"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(0), false);
+        assert!(!ok);
+        assert!(msg.contains("third-party firewall"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::LaunchFailed(2), false);
+        assert!(!ok);
+        assert!(msg.contains("Windows error 2"));
+
+        // Verify cmd.exe /c double-outer-quote wrapping survives spaces & `&` in %TEMP%
+        assert_eq!(
+            format_windows_cmd_exec_params(r"C:\Users\A & B\AppData\Local\Temp\fw.cmd"),
+            r#"/d /c ""C:\Users\A & B\AppData\Local\Temp\fw.cmd"""#
+        );
     }
 
     #[test]
