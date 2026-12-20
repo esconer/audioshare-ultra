@@ -4156,15 +4156,20 @@ unsafe fn eval_3_consec_lags_full_avx2_fma(
         let d2_r = *p0.add(61);
         let ener2 = (ener1 + (a2_l * a2_l + a2_r * a2_r) - (d2_l * d2_l + d2_r * d2_r)).max(0.0);
 
-        [
-            (corr0 * corr0.abs()) / (ener0 + 1e-6f32),
-            (corr1 * corr1.abs()) / (ener1 + 1e-6f32),
-            (corr2 * corr2.abs()) / (ener2 + 1e-6f32),
-        ]
+        let c_v = _mm_setr_ps(corr0, corr1, corr2, 0.0);
+        let e_v = _mm_setr_ps(ener0 + 1e-6f32, ener1 + 1e-6f32, ener2 + 1e-6f32, 1.0f32);
+        let r_v = _mm_rcp_ps(e_v);
+        let r_v = _mm_mul_ps(r_v, _mm_sub_ps(_mm_set1_ps(2.0f32), _mm_mul_ps(e_v, r_v)));
+        let abs_m = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let sc = _mm_mul_ps(_mm_mul_ps(c_v, _mm_and_ps(c_v, abs_m)), r_v);
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sc);
+        [out[0], out[1], out[2]]
     }
 }
 
-/// Evaluate 4 lags at full 32-frame stereo resolution via AVX2+FMA.
+/// Evaluate 4 consecutive lags `[lo, lo+1, lo+2, lo+3]` at full 32-frame stereo resolution
+/// via single-pass AVX2+FMA with O(1) sliding-window energy and 4-wide `_mm_rcp_ps` + NR.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[inline]
@@ -4176,20 +4181,49 @@ unsafe fn eval_4_lags_full_avx2_fma(
 ) -> [f32; 4] {
     unsafe {
         use core::arch::x86_64::*;
-        let mut out = [0.0f32; 4];
-        for (idx, &lag) in lags.iter().enumerate() {
-            let cp = h_ptr.add((template_start - lag) * 2);
-            let mut c = _mm256_setzero_ps();
-            let mut e = _mm256_setzero_ps();
-            for (blk, &tv) in t.iter().enumerate() {
-                let x = _mm256_loadu_ps(cp.add(blk * 8));
-                c = _mm256_fmadd_ps(tv, x, c);
-                e = _mm256_fmadd_ps(x, x, e);
-            }
-            let corr = hsum256_ps(c);
-            let ener = hsum256_ps(e) + 1e-6f32;
-            out[idx] = (corr * corr.abs()) / ener;
+        let p0 = h_ptr.add((template_start - lags[0]) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+        let p3 = p0.sub(6);
+
+        let mut c0 = _mm256_setzero_ps();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        let mut e0 = _mm256_setzero_ps();
+        for (blk, &tv) in t.iter().enumerate() {
+            let off = blk * 8;
+            let x0 = _mm256_loadu_ps(p0.add(off));
+            let x1 = _mm256_loadu_ps(p1.add(off));
+            let x2 = _mm256_loadu_ps(p2.add(off));
+            let x3 = _mm256_loadu_ps(p3.add(off));
+            c0 = _mm256_fmadd_ps(tv, x0, c0);
+            c1 = _mm256_fmadd_ps(tv, x1, c1);
+            c2 = _mm256_fmadd_ps(tv, x2, c2);
+            c3 = _mm256_fmadd_ps(tv, x3, c3);
+            e0 = _mm256_fmadd_ps(x0, x0, e0);
         }
+
+        let corr4 = _mm_setr_ps(hsum256_ps(c0), hsum256_ps(c1), hsum256_ps(c2), hsum256_ps(c3));
+        let mut e_acc = hsum256_ps(e0) as f64;
+        let en0 = (e_acc.max(0.0) as f32) + 1e-6f32;
+        let mut step_e = |k: usize| -> f32 {
+            let add_p = p0.sub(k * 2);
+            let sub_p = p0.add(64 - k * 2);
+            let al = *add_p as f64;
+            let ar = *add_p.add(1) as f64;
+            let sl = *sub_p as f64;
+            let sr = *sub_p.add(1) as f64;
+            e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
+            (e_acc.max(0.0) as f32) + 1e-6f32
+        };
+        let ener4 = _mm_setr_ps(en0, step_e(1), step_e(2), step_e(3));
+        let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let r4 = _mm_rcp_ps(ener4);
+        let r4 = _mm_mul_ps(r4, _mm_sub_ps(_mm_set1_ps(2.0f32), _mm_mul_ps(ener4, r4)));
+        let score4 = _mm_mul_ps(_mm_mul_ps(corr4, _mm_and_ps(corr4, abs_mask)), r4);
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), score4);
         out
     }
 }
@@ -4572,6 +4606,168 @@ unsafe fn synthesize_wsola_consec_fast_avx2_fma(
     }
 }
 
+/// Periodic consecutive PLC fast path for AVX2+FMA (`60 <= pitch_lag < 120`, constant attenuation):
+/// computes one period `[0..pitch_lag]` once, then copy-wraps `[pitch_lag..120]` and tail from `raw_dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn synthesize_wsola_consec_wrap_fast_avx2_fma(
+    hist_ptr: *const f32,
+    raw_ptr: *mut f32,
+    out_ptr: *mut f32,
+    tail_ptr: *mut f32,
+    pitch_lag: usize,
+    base_start: usize,
+    a1: f32,
+    clamp_last: bool,
+    xfade_start: usize,
+    xfade_row: &[f32; 16],
+    xfade_stereo_row: &[f32; 32],
+    next_start: usize,
+    a2: f32,
+    att_val: f32,
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let wp_consec = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+        let hp = hist_ptr.add(base_start * 2);
+        let v_a1 = _mm256_set1_ps(a1);
+        let v_a2 = _mm256_set1_ps(a2);
+        let v_att = _mm256_set1_ps(att_val);
+
+        for blk in 0..8usize {
+            let i = blk * 8;
+            let h0 = _mm256_loadu_ps(hp.add(i));
+            let h1 = _mm256_loadu_ps(hp.add(i + 2));
+            let raw = _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), v_a1, h0);
+            _mm256_storeu_ps(raw_ptr.add(i), raw);
+            let att = _mm256_mul_ps(raw, v_att);
+            let w_in = _mm256_loadu_ps(wp_consec.add(i));
+            let tail = _mm256_loadu_ps(tail_ptr.add(i));
+            _mm256_storeu_ps(out_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(att, tail), w_in, tail));
+        }
+
+        let mid_end = xfade_start * 2;
+        let mut i = 64usize;
+        while i + 8 <= mid_end {
+            let h0 = _mm256_loadu_ps(hp.add(i));
+            let h1 = _mm256_loadu_ps(hp.add(i + 2));
+            let raw = _mm256_fmadd_ps(_mm256_sub_ps(h1, h0), v_a1, h0);
+            _mm256_storeu_ps(raw_ptr.add(i), raw);
+            _mm256_storeu_ps(out_ptr.add(i), _mm256_mul_ps(raw, v_att));
+            i += 8;
+        }
+        while i < mid_end {
+            let h0 = *hp.add(i);
+            let raw = h0 + (*hp.add(i + 2) - h0) * a1;
+            *raw_ptr.add(i) = raw;
+            *out_ptr.add(i) = raw * att_val;
+            i += 1;
+        }
+
+        let xfade_frames = pitch_lag - xfade_start;
+        let simd_frames = if clamp_last { xfade_frames - 1 } else { xfade_frames };
+        let bp = hist_ptr.add((base_start + xfade_start) * 2);
+        let np = hist_ptr.add((next_start + xfade_start) * 2);
+        let wp = xfade_stereo_row.as_ptr();
+        let rp_x = raw_ptr.add(xfade_start * 2);
+        let op_x = out_ptr.add(xfade_start * 2);
+        let xlen = simd_frames * 2;
+        let mut xi = 0usize;
+        while xi + 8 <= xlen {
+            let b0 = _mm256_loadu_ps(bp.add(xi));
+            let b1 = _mm256_loadu_ps(bp.add(xi + 2));
+            let s0 = _mm256_fmadd_ps(_mm256_sub_ps(b1, b0), v_a1, b0);
+            let n0 = _mm256_loadu_ps(np.add(xi));
+            let n1 = _mm256_loadu_ps(np.add(xi + 2));
+            let s1 = _mm256_fmadd_ps(_mm256_sub_ps(n1, n0), v_a2, n0);
+            let w = _mm256_loadu_ps(wp.add(xi));
+            let raw = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
+            _mm256_storeu_ps(rp_x.add(xi), raw);
+            _mm256_storeu_ps(op_x.add(xi), _mm256_mul_ps(raw, v_att));
+            xi += 8;
+        }
+        while xi < xlen {
+            let b0 = *bp.add(xi);
+            let s0 = b0 + (*bp.add(xi + 2) - b0) * a1;
+            let n0 = *np.add(xi);
+            let s1 = n0 + (*np.add(xi + 2) - n0) * a2;
+            let raw = s0 + (s1 - s0) * *wp.add(xi);
+            *rp_x.add(xi) = raw;
+            *op_x.add(xi) = raw * att_val;
+            xi += 1;
+        }
+        if clamp_last {
+            let off = pitch_lag - 1;
+            let k = off - xfade_start;
+            let w_in = xfade_row[k];
+            let l0 = *hist_ptr.add((HISTORY_FRAMES - 1) * 2);
+            let r0 = *hist_ptr.add((HISTORY_FRAMES - 1) * 2 + 1);
+            let p2 = (next_start + off) * 2;
+            let n_l0 = *hist_ptr.add(p2);
+            let n_r0 = *hist_ptr.add(p2 + 1);
+            let l1 = n_l0 + (*hist_ptr.add(p2 + 2) - n_l0) * a2;
+            let r1 = n_r0 + (*hist_ptr.add(p2 + 3) - n_r0) * a2;
+            let rl = l0 + (l1 - l0) * w_in;
+            let rr = r0 + (r1 - r0) * w_in;
+            *raw_ptr.add(off * 2) = rl;
+            *raw_ptr.add(off * 2 + 1) = rr;
+            *out_ptr.add(off * 2) = rl * att_val;
+            *out_ptr.add(off * 2 + 1) = rr * att_val;
+        }
+
+        let wrap_len = (SUBFRAME_FRAMES - pitch_lag) * 2;
+        let rp_w = raw_ptr.add(pitch_lag * 2);
+        let op_w = out_ptr.add(pitch_lag * 2);
+        let mut wi = 0usize;
+        while wi + 8 <= wrap_len {
+            let raw = _mm256_loadu_ps(raw_ptr.add(wi));
+            _mm256_storeu_ps(rp_w.add(wi), raw);
+            _mm256_storeu_ps(op_w.add(wi), _mm256_mul_ps(raw, v_att));
+            wi += 8;
+        }
+        while wi < wrap_len {
+            let raw = *raw_ptr.add(wi);
+            *rp_w.add(wi) = raw;
+            *op_w.add(wi) = raw * att_val;
+            wi += 1;
+        }
+
+        let tail_off = SUBFRAME_FRAMES - pitch_lag;
+        if tail_off + CROSSFADE_FRAMES <= pitch_lag {
+            let trp = raw_ptr.add(tail_off * 2);
+            for blk in 0..8usize {
+                let j = blk * 8;
+                _mm256_storeu_ps(tail_ptr.add(j), _mm256_mul_ps(_mm256_loadu_ps(trp.add(j)), v_att));
+            }
+        } else {
+            let first = (pitch_lag - tail_off) * 2;
+            let second = CROSSFADE_FRAMES * 2 - first;
+            let trp1 = raw_ptr.add(tail_off * 2);
+            let mut j = 0usize;
+            while j + 8 <= first {
+                _mm256_storeu_ps(tail_ptr.add(j), _mm256_mul_ps(_mm256_loadu_ps(trp1.add(j)), v_att));
+                j += 8;
+            }
+            while j < first {
+                *tail_ptr.add(j) = *trp1.add(j) * att_val;
+                j += 1;
+            }
+            let tp2 = tail_ptr.add(first);
+            let mut k = 0usize;
+            while k + 8 <= second {
+                _mm256_storeu_ps(tp2.add(k), _mm256_mul_ps(_mm256_loadu_ps(raw_ptr.add(k)), v_att));
+                k += 8;
+            }
+            while k < second {
+                *tp2.add(k) = *raw_ptr.add(k) * att_val;
+                k += 1;
+            }
+        }
+    }
+}
+
 /// General AVX2+FMA WSOLA synthesizer (tick-1, wrap, fade-out) with tick-1 onset splice applied
 /// to BOTH `raw_dst` AND `out` so tick-3 history never inherits an unspliced step.
 #[cfg(target_arch = "x86_64")]
@@ -4909,6 +5105,36 @@ unsafe fn plc_step_avx2_fma(
                         );
                         return Some((prev_lag, last_pitch_frac));
                     }
+                } else if prev_lag >= 60 {
+                    let (base_start, a1, clamp_last) = if last_pitch_frac > 0.0 {
+                        (HISTORY_FRAMES - prev_lag - 1, 1.0 - last_pitch_frac, false)
+                    } else {
+                        (HISTORY_FRAMES - prev_lag, -last_pitch_frac, true)
+                    };
+                    let xfade = (prev_lag / 3).clamp(4, 16);
+                    let xfade_start = prev_lag - xfade;
+                    let (next_start, a2) = if last_pitch_frac > 0.0 {
+                        (HISTORY_FRAMES - 2 * prev_lag - 1, 1.0 - 2.0 * last_pitch_frac)
+                    } else {
+                        (HISTORY_FRAMES - 2 * prev_lag, -2.0 * last_pitch_frac)
+                    };
+                    synthesize_wsola_consec_wrap_fast_avx2_fma(
+                        hist.as_ptr(),
+                        raw_dst.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                        plc_recovery_tail.as_mut_ptr(),
+                        prev_lag,
+                        base_start,
+                        a1,
+                        clamp_last,
+                        xfade_start,
+                        &xfade_lut[xfade],
+                        &xfade_stereo_lut[xfade],
+                        next_start,
+                        a2,
+                        0.85f32,
+                    );
+                    return Some((prev_lag, last_pitch_frac));
                 }
             }
         }
@@ -4960,6 +5186,881 @@ unsafe fn plc_step_avx2_fma(
             (0usize, 0.0f32)
         };
         synthesize_wsola_avx2_fma(
+            hist,
+            raw_dst,
+            out,
+            plc_recovery_tail,
+            pitch_lag,
+            base_start,
+            a1,
+            clamp_last,
+            use_xfade,
+            xfade_start,
+            xfade_row,
+            xfade_stereo_row,
+            next_start,
+            a2,
+            start_attenuation,
+            target_attenuation,
+            consecutive_plc_count == 1,
+            last_l,
+            last_r,
+            slope_l,
+            slope_r,
+        );
+        Some((pitch_lag, pitch_frac))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// AArch64 NEON Cached WSOLA PLC
+// ----------------------------------------------------------------------------
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn downsample_subframe_signed_neon(
+    src: *const f32,
+    r_sign: f32,
+    m2_dst: *mut f32,
+    m4_dst: *mut f32,
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let v_sign = vdupq_n_f32(r_sign);
+        for k in 0..M4_SUBFRAME_LEN {
+            let lr = vld2q_f32(src.add(k * 8));
+            let s = vfmaq_f32(lr.0, lr.1, v_sign);
+            let m2 = vpaddq_f32(s, s);
+            vst1_f32(m2_dst.add(k * 2), vget_low_f32(m2));
+            *m4_dst.add(k) = vaddvq_f32(s);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn downsample_subframe_m4_only_neon(src: *const f32, r_sign: f32, m4_dst: *mut f32) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let v_sign = vdupq_n_f32(r_sign);
+        for k in 0..M4_SUBFRAME_LEN {
+            let lr = vld2q_f32(src.add(k * 8));
+            let s = vfmaq_f32(lr.0, lr.1, v_sign);
+            *m4_dst.add(k) = vaddvq_f32(s);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn wsola_mid_side_sign_neon(tp: *const f32) -> f32 {
+    unsafe {
+        use core::arch::aarch64::*;
+        let mut em = vdupq_n_f32(0.0);
+        let mut es = vdupq_n_f32(0.0);
+        for blk in 0..8usize {
+            let lr = vld2q_f32(tp.add(blk * 8));
+            let m = vaddq_f32(lr.0, lr.1);
+            let s = vsubq_f32(lr.0, lr.1);
+            em = vfmaq_f32(em, m, m);
+            es = vfmaq_f32(es, s, s);
+        }
+        let e_mid = vaddvq_f32(em);
+        let e_side = vaddvq_f32(es);
+        if e_side > e_mid * 4.0 { -1.0 } else { 1.0 }
+    }
+}
+
+/// Zero-prefix-scan short-lag cached coarse scan (Zones 0 & 1: lags `16..=120`, 2x step) via NEON.
+/// Uses 2x4-lag dual accumulators and NaN-safe zone reduction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn wsola_coarse_scan_short_cached_neon(m2_hist_ptr: *const f32) -> (CoarseCand, CoarseCand) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let mp2 = m2_hist_ptr.add(284);
+        let eps2 = vdupq_n_f32(4e-6f32);
+        let neg_inf = vdupq_n_f32(f32::MIN);
+        let off2_lo_arr: [i32; 4] = [0, -2, -4, -6];
+        let off2_hi_arr: [i32; 4] = [-8, -10, -12, -14];
+        let mask1_arr: [u32; 4] = [u32::MAX, 0, 0, 0];
+        let off2_lo = vld1q_s32(off2_lo_arr.as_ptr());
+        let off2_hi = vld1q_s32(off2_hi_arr.as_ptr());
+        let mask1 = vld1q_u32(mask1_arr.as_ptr());
+
+        macro_rules! score_2x_neon {
+            ($c:expr, $e:expr) => {{
+                let ener = vaddq_f32($e, eps2);
+                let r0 = vrecpeq_f32(ener);
+                let r = vmulq_f32(r0, vrecpsq_f32(ener, r0));
+                vmulq_f32(vmulq_f32($c, vabsq_f32($c)), r)
+            }};
+        }
+
+        macro_rules! scan_blk8_neon {
+            ($off:expr) => {{
+                let tb0 = vdupq_n_f32(*mp2.add(60));
+                let a0 = vld1q_f32(mp2.add($off));
+                let b0 = vld1q_f32(mp2.add($off + 4));
+                let mut c0 = vmulq_f32(tb0, a0);
+                let mut e0 = vmulq_f32(a0, a0);
+                let mut c1 = vmulq_f32(tb0, b0);
+                let mut e1 = vmulq_f32(b0, b0);
+                for k in 1..16usize {
+                    let tb = vdupq_n_f32(*mp2.add(60 + k));
+                    let a = vld1q_f32(mp2.add($off + k));
+                    let b = vld1q_f32(mp2.add($off + 4 + k));
+                    c0 = vfmaq_f32(c0, tb, a);
+                    e0 = vfmaq_f32(e0, a, a);
+                    c1 = vfmaq_f32(c1, tb, b);
+                    e1 = vfmaq_f32(e1, b, b);
+                }
+                (score_2x_neon!(c0, e0), score_2x_neon!(c1, e1))
+            }};
+        }
+
+        macro_rules! finish_zone_neon {
+            ($best_sc:expr, $best_lg:expr) => {{
+                let is_ord = vceqq_f32($best_sc, $best_sc);
+                let clean = vbslq_f32(is_ord, $best_sc, neg_inf);
+                let max_s = vmaxvq_f32(clean);
+                let mut sc_arr = [0.0f32; 4];
+                let mut lg_arr = [0i32; 4];
+                vst1q_f32(sc_arr.as_mut_ptr(), clean);
+                vst1q_s32(lg_arr.as_mut_ptr(), $best_lg);
+                let mut found = false;
+                let mut best_lag = lg_arr[0] as usize;
+                for lane in 0..4usize {
+                    if sc_arr[lane] == max_s {
+                        best_lag = lg_arr[lane] as usize;
+                        found = true;
+                        break;
+                    }
+                }
+                CoarseCand {
+                    lag: best_lag,
+                    radius: 1,
+                    score: if found { max_s } else { f32::MIN },
+                }
+            }};
+        }
+
+        // Zone 0: lags 16..=56 (off=32: 56..=42, off=40: 40..=26, off=48: 24..=16 [5 lanes]).
+        let (s32a, s32b) = scan_blk8_neon!(32);
+        let (s40a, s40b) = scan_blk8_neon!(40);
+        let (s48a, s48b_raw) = scan_blk8_neon!(48);
+        let s48b = vbslq_f32(mask1, s48b_raw, neg_inf);
+
+        let mut best_sc = vbslq_f32(vceqq_f32(s32a, s32a), s32a, neg_inf);
+        let mut best_lg = vaddq_s32(vdupq_n_s32(56), off2_lo);
+        macro_rules! merge_z {
+            ($sc:expr, $lg:expr) => {{
+                let ord = vceqq_f32($sc, $sc);
+                let cln = vbslq_f32(ord, $sc, neg_inf);
+                let gt = vcgtq_f32(cln, best_sc);
+                best_sc = vbslq_f32(gt, cln, best_sc);
+                best_lg = vbslq_s32(gt, $lg, best_lg);
+            }};
+        }
+        merge_z!(s32b, vaddq_s32(vdupq_n_s32(56), off2_hi));
+        merge_z!(s40a, vaddq_s32(vdupq_n_s32(40), off2_lo));
+        merge_z!(s40b, vaddq_s32(vdupq_n_s32(40), off2_hi));
+        merge_z!(s48a, vaddq_s32(vdupq_n_s32(24), off2_lo));
+        merge_z!(s48b, vaddq_s32(vdupq_n_s32(24), off2_hi));
+        let z0 = finish_zone_neon!(best_sc, best_lg);
+
+        // Zone 1: lags 58..=120 (off=24, 16, 8, 0).
+        let (s24a, s24b) = scan_blk8_neon!(24);
+        let (s16a, s16b) = scan_blk8_neon!(16);
+        let (s8a, s8b) = scan_blk8_neon!(8);
+        let (s0a, s0b) = scan_blk8_neon!(0);
+
+        let mut best_sc = vbslq_f32(vceqq_f32(s24a, s24a), s24a, neg_inf);
+        let mut best_lg = vaddq_s32(vdupq_n_s32(72), off2_lo);
+        merge_z!(s24b, vaddq_s32(vdupq_n_s32(72), off2_hi));
+        merge_z!(s16a, vaddq_s32(vdupq_n_s32(88), off2_lo));
+        merge_z!(s16b, vaddq_s32(vdupq_n_s32(88), off2_hi));
+        merge_z!(s8a, vaddq_s32(vdupq_n_s32(104), off2_lo));
+        merge_z!(s8b, vaddq_s32(vdupq_n_s32(104), off2_hi));
+        merge_z!(s0a, vaddq_s32(vdupq_n_s32(120), off2_lo));
+        merge_z!(s0b, vaddq_s32(vdupq_n_s32(120), off2_hi));
+        let z1 = finish_zone_neon!(best_sc, best_lg);
+
+        (z0, z1)
+    }
+}
+
+/// Zero-prefix-scan long-lag cached coarse scan (Zones 2, 3, 4: lags `124..=600`, 4x step) via NEON.
+/// Uses 2x4-lag dual accumulators, NaN-safe zone reduction, and 4x neighbor-guided narrowing.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn wsola_coarse_scan_long_cached_neon(m4_hist_ptr: *const f32) -> [CoarseCand; 3] {
+    unsafe {
+        use core::arch::aarch64::*;
+        let mp4 = m4_hist_ptr.add(22);
+        let eps4 = vdupq_n_f32(16e-6f32);
+        let neg_inf = vdupq_n_f32(f32::MIN);
+        let off4_lo_arr: [i32; 4] = [0, -4, -8, -12];
+        let off4_hi_arr: [i32; 4] = [-16, -20, -24, -28];
+        let off4_lo = vld1q_s32(off4_lo_arr.as_ptr());
+        let off4_hi = vld1q_s32(off4_hi_arr.as_ptr());
+
+        let mut sc_tbl = [f32::MIN; 120];
+        let sp = sc_tbl.as_mut_ptr();
+
+        for blk in 0..15usize {
+            let off = blk * 8;
+            let tb0 = vdupq_n_f32(*mp4.add(150));
+            let a0 = vld1q_f32(mp4.add(off));
+            let b0 = vld1q_f32(mp4.add(off + 4));
+            let mut c0 = vmulq_f32(tb0, a0);
+            let mut e0 = vmulq_f32(a0, a0);
+            let mut c1 = vmulq_f32(tb0, b0);
+            let mut e1 = vmulq_f32(b0, b0);
+            for k in 1..8usize {
+                let tb = vdupq_n_f32(*mp4.add(150 + k));
+                let a = vld1q_f32(mp4.add(off + k));
+                let b = vld1q_f32(mp4.add(off + 4 + k));
+                c0 = vfmaq_f32(c0, tb, a);
+                e0 = vfmaq_f32(e0, a, a);
+                c1 = vfmaq_f32(c1, tb, b);
+                e1 = vfmaq_f32(e1, b, b);
+            }
+            let en0 = vaddq_f32(e0, eps4);
+            let r0 = vrecpeq_f32(en0);
+            let r0 = vmulq_f32(r0, vrecpsq_f32(en0, r0));
+            let sc0 = vmulq_f32(vmulq_f32(c0, vabsq_f32(c0)), r0);
+
+            let en1 = vaddq_f32(e1, eps4);
+            let r1 = vrecpeq_f32(en1);
+            let r1 = vmulq_f32(r1, vrecpsq_f32(en1, r1));
+            let sc1 = vmulq_f32(vmulq_f32(c1, vabsq_f32(c1)), r1);
+
+            vst1q_f32(sp.add(off), sc0);
+            vst1q_f32(sp.add(off + 4), sc1);
+        }
+
+        let reduce_zone = |off_start: usize, num_blks: usize, default_lag: usize| -> CoarseCand {
+            let mut best_sc = neg_inf;
+            let mut best_lg = vdupq_n_s32(default_lag as i32);
+            for b in 0..num_blks {
+                let off = off_start + b * 8;
+                let base_lag = (600 - off * 4) as i32;
+                let sa = vld1q_f32(sp.add(off));
+                let sb = vld1q_f32(sp.add(off + 4));
+                let cln_a = vbslq_f32(vceqq_f32(sa, sa), sa, neg_inf);
+                let cln_b = vbslq_f32(vceqq_f32(sb, sb), sb, neg_inf);
+                let gt_a = vcgtq_f32(cln_a, best_sc);
+                best_sc = vbslq_f32(gt_a, cln_a, best_sc);
+                best_lg = vbslq_s32(gt_a, vaddq_s32(vdupq_n_s32(base_lag), off4_lo), best_lg);
+                let gt_b = vcgtq_f32(cln_b, best_sc);
+                best_sc = vbslq_f32(gt_b, cln_b, best_sc);
+                best_lg = vbslq_s32(gt_b, vaddq_s32(vdupq_n_s32(base_lag), off4_hi), best_lg);
+            }
+            let max_s = vmaxvq_f32(best_sc);
+            let mut sc_arr = [0.0f32; 4];
+            let mut lg_arr = [0i32; 4];
+            vst1q_f32(sc_arr.as_mut_ptr(), best_sc);
+            vst1q_s32(lg_arr.as_mut_ptr(), best_lg);
+            let mut raw_lag = default_lag;
+            let mut found = false;
+            for lane in 0..4usize {
+                if sc_arr[lane] == max_s {
+                    raw_lag = lg_arr[lane] as usize;
+                    found = true;
+                    break;
+                }
+            }
+            let (narrow_lag, radius) = if found && (124..=600).contains(&raw_lag) {
+                let idx = (600 - raw_lag) / 4;
+                let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
+                let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
+                if s_lo > s_hi {
+                    (raw_lag - 1, 1usize)
+                } else {
+                    ((raw_lag + 1).min(600), 1usize)
+                }
+            } else {
+                (default_lag, 2usize)
+            };
+            CoarseCand {
+                lag: narrow_lag,
+                radius,
+                score: if found { max_s } else { f32::MIN },
+            }
+        };
+
+        let z2 = reduce_zone(88, 4, 152);
+        let z3 = reduce_zone(56, 4, 280);
+        let z4 = reduce_zone(0, 7, 408);
+        [z2, z3, z4]
+    }
+}
+
+/// Evaluate 3 consecutive lags `[lo, lo+1, lo+2]` at full 32-frame stereo resolution via NEON
+/// with O(1) sliding-window energy and 4-wide `vrecpeq_f32` + `vrecpsq_f32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn eval_3_consec_lags_full_neon(
+    h_ptr: *const f32,
+    template_start: usize,
+    t: &[core::arch::aarch64::float32x4_t; 16],
+    lo: usize,
+) -> [f32; 3] {
+    unsafe {
+        use core::arch::aarch64::*;
+        let p0 = h_ptr.add((template_start - lo) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+
+        let mut c0 = vdupq_n_f32(0.0);
+        let mut c1 = vdupq_n_f32(0.0);
+        let mut c2 = vdupq_n_f32(0.0);
+        let mut e0 = vdupq_n_f32(0.0);
+        for (blk, &tv) in t.iter().enumerate() {
+            let off = blk * 4;
+            let x0 = vld1q_f32(p0.add(off));
+            let x1 = vld1q_f32(p1.add(off));
+            let x2 = vld1q_f32(p2.add(off));
+            c0 = vfmaq_f32(c0, tv, x0);
+            c1 = vfmaq_f32(c1, tv, x1);
+            c2 = vfmaq_f32(c2, tv, x2);
+            e0 = vfmaq_f32(e0, x0, x0);
+        }
+
+        let corr0 = vaddvq_f32(c0);
+        let corr1 = vaddvq_f32(c1);
+        let corr2 = vaddvq_f32(c2);
+        let ener0 = vaddvq_f32(e0);
+
+        let a1_l = *p1;
+        let a1_r = *p1.add(1);
+        let d1_l = *p0.add(62);
+        let d1_r = *p0.add(63);
+        let ener1 = (ener0 + (a1_l * a1_l + a1_r * a1_r) - (d1_l * d1_l + d1_r * d1_r)).max(0.0);
+
+        let a2_l = *p2;
+        let a2_r = *p2.add(1);
+        let d2_l = *p0.add(60);
+        let d2_r = *p0.add(61);
+        let ener2 = (ener1 + (a2_l * a2_l + a2_r * a2_r) - (d2_l * d2_l + d2_r * d2_r)).max(0.0);
+
+        let c_arr = [corr0, corr1, corr2, 0.0f32];
+        let e_arr = [ener0 + 1e-6f32, ener1 + 1e-6f32, ener2 + 1e-6f32, 1.0f32];
+        let c_v = vld1q_f32(c_arr.as_ptr());
+        let e_v = vld1q_f32(e_arr.as_ptr());
+        let r0 = vrecpeq_f32(e_v);
+        let r_v = vmulq_f32(r0, vrecpsq_f32(e_v, r0));
+        let sc = vmulq_f32(vmulq_f32(c_v, vabsq_f32(c_v)), r_v);
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), sc);
+        [out[0], out[1], out[2]]
+    }
+}
+
+/// Evaluate 4 consecutive lags `[lo, lo+1, lo+2, lo+3]` at full 32-frame stereo resolution
+/// via single-pass NEON with O(1) `f64` sliding-window energy and `vrecpeq_f32` + `vrecpsq_f32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn eval_4_lags_full_neon(
+    h_ptr: *const f32,
+    template_start: usize,
+    t: &[core::arch::aarch64::float32x4_t; 16],
+    lags: [usize; 4],
+) -> [f32; 4] {
+    unsafe {
+        use core::arch::aarch64::*;
+        let p0 = h_ptr.add((template_start - lags[0]) * 2);
+        let p1 = p0.sub(2);
+        let p2 = p0.sub(4);
+        let p3 = p0.sub(6);
+
+        let mut c0 = vdupq_n_f32(0.0);
+        let mut c1 = vdupq_n_f32(0.0);
+        let mut c2 = vdupq_n_f32(0.0);
+        let mut c3 = vdupq_n_f32(0.0);
+        let mut e0 = vdupq_n_f32(0.0);
+        for (blk, &tv) in t.iter().enumerate() {
+            let off = blk * 4;
+            let x0 = vld1q_f32(p0.add(off));
+            let x1 = vld1q_f32(p1.add(off));
+            let x2 = vld1q_f32(p2.add(off));
+            let x3 = vld1q_f32(p3.add(off));
+            c0 = vfmaq_f32(c0, tv, x0);
+            c1 = vfmaq_f32(c1, tv, x1);
+            c2 = vfmaq_f32(c2, tv, x2);
+            c3 = vfmaq_f32(c3, tv, x3);
+            e0 = vfmaq_f32(e0, x0, x0);
+        }
+
+        let corr_arr = [vaddvq_f32(c0), vaddvq_f32(c1), vaddvq_f32(c2), vaddvq_f32(c3)];
+        let mut e_acc = vaddvq_f32(e0) as f64;
+        let en0 = (e_acc.max(0.0) as f32) + 1e-6f32;
+        let mut step_e = |k: usize| -> f32 {
+            let add_p = p0.sub(k * 2);
+            let sub_p = p0.add(64 - k * 2);
+            let al = *add_p as f64;
+            let ar = *add_p.add(1) as f64;
+            let sl = *sub_p as f64;
+            let sr = *sub_p.add(1) as f64;
+            e_acc += (al * al + ar * ar) - (sl * sl + sr * sr);
+            (e_acc.max(0.0) as f32) + 1e-6f32
+        };
+        let ener_arr = [en0, step_e(1), step_e(2), step_e(3)];
+        let c_v = vld1q_f32(corr_arr.as_ptr());
+        let e_v = vld1q_f32(ener_arr.as_ptr());
+        let r0 = vrecpeq_f32(e_v);
+        let r_v = vmulq_f32(r0, vrecpsq_f32(e_v, r0));
+        let sc = vmulq_f32(vmulq_f32(c_v, vabsq_f32(c_v)), r_v);
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), sc);
+        out
+    }
+}
+
+/// Cached AArch64 NEON pitch period finder: lazily syncs only dirty subframes of `CoarseHistoryCache`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn find_best_pitch_period_cached_neon(
+    history: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+    t: &[core::arch::aarch64::float32x4_t; 16],
+) -> (usize, f32) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
+        let h_ptr = history.as_ptr();
+
+        let mut te0 = vdupq_n_f32(0.0);
+        let mut te1 = vdupq_n_f32(0.0);
+        for blk in 0..8usize {
+            te0 = vfmaq_f32(te0, t[blk * 2], t[blk * 2]);
+            te1 = vfmaq_f32(te1, t[blk * 2 + 1], t[blk * 2 + 1]);
+        }
+        let tmpl_energy = vaddvq_f32(vaddq_f32(te0, te1));
+        let early_exit_thresh = tmpl_energy * 0.985;
+
+        let eval_lag = |lag: usize| -> f32 {
+            let cp = h_ptr.add((template_start - lag) * 2);
+            let mut c0 = vdupq_n_f32(0.0);
+            let mut c1 = vdupq_n_f32(0.0);
+            let mut e0 = vdupq_n_f32(0.0);
+            let mut e1 = vdupq_n_f32(0.0);
+            for blk in 0..8usize {
+                let x0 = vld1q_f32(cp.add(blk * 8));
+                let x1 = vld1q_f32(cp.add(blk * 8 + 4));
+                c0 = vfmaq_f32(c0, t[blk * 2], x0);
+                c1 = vfmaq_f32(c1, t[blk * 2 + 1], x1);
+                e0 = vfmaq_f32(e0, x0, x0);
+                e1 = vfmaq_f32(e1, x1, x1);
+            }
+            let corr = vaddvq_f32(vaddq_f32(c0, c1));
+            let ener = vaddvq_f32(vaddq_f32(e0, e1)) + 1e-6f32;
+            (corr * corr.abs()) / ener
+        };
+
+        let mut best_lag = SUBFRAME_FRAMES;
+        let mut best_score = f32::MIN;
+        let mut best_center_score = f32::MIN;
+        let mut best_sm: Option<f32> = None;
+        let mut best_sp: Option<f32> = None;
+
+        macro_rules! refine_cand {
+            ($cand:expr) => {{
+                let cand: CoarseCand = $cand;
+                let lo = cand.lag.saturating_sub(cand.radius).max(16);
+                let hi = (cand.lag + cand.radius).min(600);
+                let count = hi - lo + 1;
+                let mut local_scores = [0.0f32; 5];
+                if count == 3 {
+                    let s3 = eval_3_consec_lags_full_neon(h_ptr, template_start, t, lo);
+                    local_scores[0..3].copy_from_slice(&s3);
+                } else if count == 4 {
+                    let s4 = eval_4_lags_full_neon(h_ptr, template_start, t, [lo, lo + 1, lo + 2, lo + 3]);
+                    local_scores[0..4].copy_from_slice(&s4);
+                } else {
+                    for (idx, lag) in (lo..=hi).enumerate() {
+                        local_scores[idx] = eval_lag(lag);
+                    }
+                }
+                let mut local_lag = cand.lag;
+                let mut local_score = f32::MIN;
+                let mut local_idx = 0usize;
+                for (idx, &score) in local_scores.iter().enumerate().take(count) {
+                    if score > local_score {
+                        local_score = score;
+                        local_lag = lo + idx;
+                        local_idx = idx;
+                    }
+                }
+                let mut cmp_score = local_score;
+                if local_idx > 0 && local_lag < hi {
+                    let s_m = local_scores[local_idx - 1];
+                    let s_p = local_scores[local_idx + 1];
+                    let denom = 2.0 * (s_m - 2.0 * local_score + s_p);
+                    if denom.abs() > 1e-9 && s_m < local_score && s_p < local_score {
+                        let frac = ((s_m - s_p) / denom).clamp(-0.5, 0.5);
+                        cmp_score = local_score - 0.25 * (s_m - s_p) * frac;
+                    }
+                }
+                let threshold = if best_score == f32::MIN {
+                    f32::MIN
+                } else {
+                    best_score + best_score.abs() * 0.002
+                };
+                if cmp_score > threshold {
+                    best_score = cmp_score;
+                    best_center_score = local_score;
+                    best_lag = local_lag;
+                    best_sm = if local_idx > 0 { Some(local_scores[local_idx - 1]) } else { None };
+                    best_sp = if local_lag < hi { Some(local_scores[local_idx + 1]) } else { None };
+                }
+            }};
+        }
+
+        let r_sign = wsola_mid_side_sign_neon(h_ptr.add(template_start * 2));
+        let m2_head = hist_head / 4;
+        let m4_head = hist_head / 8;
+        let (m2_ptr, m4_ptr, dirty_mask) = if r_sign > 0.0 {
+            (
+                coarse.m2_mid.as_mut_ptr().add(m2_head),
+                coarse.m4_mid.as_mut_ptr().add(m4_head),
+                &mut coarse.dirty_mid_mask,
+            )
+        } else {
+            (
+                coarse.m2_side.as_mut_ptr().add(m2_head),
+                coarse.m4_side.as_mut_ptr().add(m4_head),
+                &mut coarse.dirty_side_mask,
+            )
+        };
+
+        let short_dirty = *dirty_mask & 0x03;
+        if short_dirty != 0 {
+            if (short_dirty & 0x01) != 0 {
+                downsample_subframe_signed_neon(
+                    h_ptr.add(5 * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m2_ptr.add(5 * M2_SUBFRAME_LEN),
+                    m4_ptr.add(5 * M4_SUBFRAME_LEN),
+                );
+            }
+            if (short_dirty & 0x02) != 0 {
+                downsample_subframe_signed_neon(
+                    h_ptr.add(4 * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m2_ptr.add(4 * M2_SUBFRAME_LEN),
+                    m4_ptr.add(4 * M4_SUBFRAME_LEN),
+                );
+            }
+            *dirty_mask &= !0x03;
+        }
+
+        let (z0, z1) = wsola_coarse_scan_short_cached_neon(m2_ptr);
+        let short_max = z0.score.max(z1.score);
+        if z0.score >= short_max * 0.85 || z0.score <= 0.0 {
+            refine_cand!(z0);
+        }
+        if best_score < early_exit_thresh && (z1.score >= short_max * 0.85 || z1.score <= 0.0) {
+            refine_cand!(z1);
+        }
+
+        if best_score < early_exit_thresh {
+            let mut rem = *dirty_mask & 0x3F;
+            while rem != 0 {
+                let b = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let s = 5 - b;
+                downsample_subframe_m4_only_neon(
+                    h_ptr.add(s * SUBFRAME_STEREO_SAMPLES),
+                    r_sign,
+                    m4_ptr.add(s * M4_SUBFRAME_LEN),
+                );
+            }
+            *dirty_mask = 0;
+
+            let [z2, z3, z4] = wsola_coarse_scan_long_cached_neon(m4_ptr);
+            let long_max = z2.score.max(z3.score).max(z4.score);
+            let mut refined_coarse = f32::MIN;
+            for z in [z2, z3, z4] {
+                if best_score >= early_exit_thresh {
+                    break;
+                }
+                if (z.score >= long_max * 0.90 && z.score > refined_coarse * 1.02) || z.score <= 0.0 {
+                    refine_cand!(z);
+                    if z.score > refined_coarse {
+                        refined_coarse = z.score;
+                    }
+                }
+            }
+        }
+
+        let frac = if best_lag > 16 && best_lag < 600 {
+            let s_m = best_sm.unwrap_or_else(|| eval_lag(best_lag - 1));
+            let s_p = best_sp.unwrap_or_else(|| eval_lag(best_lag + 1));
+            parabolic_sub_sample_free(s_m, best_center_score, s_p)
+        } else {
+            0.0
+        };
+        (best_lag, frac)
+    }
+}
+
+/// Straight-line consecutive PLC fast path for AArch64 NEON (`pitch_lag >= 120`, constant attenuation).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn synthesize_wsola_consec_fast_neon(
+    hist_ptr: *const f32,
+    raw_ptr: *mut f32,
+    out_ptr: *mut f32,
+    tail_ptr: *mut f32,
+    pitch_lag: usize,
+    base_start: usize,
+    safe_limit: usize,
+    a1: f32,
+    att_val: f32,
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let wp_consec = PLC_CONSEC_COS_LUT_STEREO.as_ptr();
+        let hp = hist_ptr.add(base_start * 2);
+        let v_a1 = vdupq_n_f32(a1);
+        let v_att = vdupq_n_f32(att_val);
+
+        if a1 == 0.0 {
+            for blk in 0..16usize {
+                let i = blk * 4;
+                let raw = vld1q_f32(hp.add(i));
+                vst1q_f32(raw_ptr.add(i), raw);
+                let att = vmulq_f32(raw, v_att);
+                let w_in = vld1q_f32(wp_consec.add(i));
+                let tail = vld1q_f32(tail_ptr.add(i));
+                vst1q_f32(out_ptr.add(i), vfmaq_f32(tail, vsubq_f32(att, tail), w_in));
+            }
+            let mut i = 64usize;
+            while i < SUBFRAME_STEREO_SAMPLES {
+                let raw = vld1q_f32(hp.add(i));
+                vst1q_f32(raw_ptr.add(i), raw);
+                vst1q_f32(out_ptr.add(i), vmulq_f32(raw, v_att));
+                i += 4;
+            }
+            let tail_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+            if tail_off + CROSSFADE_FRAMES <= safe_limit {
+                let thp = hist_ptr.add((base_start + tail_off) * 2);
+                for blk in 0..16usize {
+                    let j = blk * 4;
+                    vst1q_f32(tail_ptr.add(j), vmulq_f32(vld1q_f32(thp.add(j)), v_att));
+                }
+                return;
+            }
+        } else {
+            for blk in 0..16usize {
+                let i = blk * 4;
+                let h0 = vld1q_f32(hp.add(i));
+                let h1 = vld1q_f32(hp.add(i + 2));
+                let raw = vfmaq_f32(h0, vsubq_f32(h1, h0), v_a1);
+                vst1q_f32(raw_ptr.add(i), raw);
+                let att = vmulq_f32(raw, v_att);
+                let w_in = vld1q_f32(wp_consec.add(i));
+                let tail = vld1q_f32(tail_ptr.add(i));
+                vst1q_f32(out_ptr.add(i), vfmaq_f32(tail, vsubq_f32(att, tail), w_in));
+            }
+            let mut i = 64usize;
+            while i < SUBFRAME_STEREO_SAMPLES {
+                let h0 = vld1q_f32(hp.add(i));
+                let h1 = vld1q_f32(hp.add(i + 2));
+                let raw = vfmaq_f32(h0, vsubq_f32(h1, h0), v_a1);
+                vst1q_f32(raw_ptr.add(i), raw);
+                vst1q_f32(out_ptr.add(i), vmulq_f32(raw, v_att));
+                i += 4;
+            }
+            let tail_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+            if tail_off + CROSSFADE_FRAMES <= safe_limit {
+                let thp = hist_ptr.add((base_start + tail_off) * 2);
+                for blk in 0..16usize {
+                    let j = blk * 4;
+                    let h0 = vld1q_f32(thp.add(j));
+                    let h1 = vld1q_f32(thp.add(j + 2));
+                    let raw = vfmaq_f32(h0, vsubq_f32(h1, h0), v_a1);
+                    vst1q_f32(tail_ptr.add(j), vmulq_f32(raw, v_att));
+                }
+                return;
+            }
+        }
+
+        // Tail wraps across pitch_lag or hits end of history: scalar fallback for the 32-frame tail.
+        let mut cycle_off = if SUBFRAME_FRAMES == pitch_lag { 0 } else { SUBFRAME_FRAMES };
+        for i in 0..CROSSFADE_FRAMES {
+            let idx = base_start + cycle_off;
+            let (rl, rr) = if idx >= HISTORY_FRAMES - 1 {
+                (*hist_ptr.add((HISTORY_FRAMES - 1) * 2), *hist_ptr.add((HISTORY_FRAMES - 1) * 2 + 1))
+            } else {
+                let p = idx * 2;
+                let hl0 = *hist_ptr.add(p);
+                let hr0 = *hist_ptr.add(p + 1);
+                (
+                    hl0 + (*hist_ptr.add(p + 2) - hl0) * a1,
+                    hr0 + (*hist_ptr.add(p + 3) - hr0) * a1,
+                )
+            };
+            *tail_ptr.add(i * 2) = rl * att_val;
+            *tail_ptr.add(i * 2 + 1) = rr * att_val;
+            cycle_off += 1;
+            if cycle_off == pitch_lag {
+                cycle_off = 0;
+            }
+        }
+    }
+}
+
+/// Single-entry fused AArch64 NEON WSOLA PLC tick (falls back to scalar synthesis for tick-1/wrap).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn plc_step_neon(
+    hist: &[f32; HISTORY_STEREO_SAMPLES],
+    hist_head: usize,
+    coarse: &mut CoarseHistoryCache,
+    raw_dst: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    out: &mut [f32; SUBFRAME_STEREO_SAMPLES],
+    plc_recovery_tail: &mut [f32; CROSSFADE_FRAMES * 2],
+    consecutive_plc_count: u32,
+    last_pitch_lag: Option<usize>,
+    last_pitch_frac: f32,
+    last_l: f32,
+    last_r: f32,
+    xfade_lut: &[[f32; 16]; 17],
+    xfade_stereo_lut: &[[f32; 32]; 17],
+) -> Option<(usize, f32)> {
+    unsafe {
+        use core::arch::aarch64::*;
+        let tp = hist.as_ptr().add((HISTORY_FRAMES - CROSSFADE_FRAMES) * 2);
+        let t = [
+            vld1q_f32(tp),
+            vld1q_f32(tp.add(4)),
+            vld1q_f32(tp.add(8)),
+            vld1q_f32(tp.add(12)),
+            vld1q_f32(tp.add(16)),
+            vld1q_f32(tp.add(20)),
+            vld1q_f32(tp.add(24)),
+            vld1q_f32(tp.add(28)),
+            vld1q_f32(tp.add(32)),
+            vld1q_f32(tp.add(36)),
+            vld1q_f32(tp.add(40)),
+            vld1q_f32(tp.add(44)),
+            vld1q_f32(tp.add(48)),
+            vld1q_f32(tp.add(52)),
+            vld1q_f32(tp.add(56)),
+            vld1q_f32(tp.add(60)),
+        ];
+        let mut m0 = vdupq_n_f32(0.0);
+        let mut m1 = vdupq_n_f32(0.0);
+        for blk in 0..8usize {
+            m0 = vmaxq_f32(m0, vabsq_f32(t[blk * 2]));
+            m1 = vmaxq_f32(m1, vabsq_f32(t[blk * 2 + 1]));
+        }
+        if vmaxvq_f32(vmaxq_f32(m0, m1)) < 0.0015 {
+            let p_rem = hist.as_ptr().add((HISTORY_FRAMES - SUBFRAME_FRAMES) * 2);
+            let mut mr = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < (SUBFRAME_FRAMES - CROSSFADE_FRAMES) * 2 {
+                mr = vmaxq_f32(mr, vabsq_f32(vld1q_f32(p_rem.add(i))));
+                i += 4;
+            }
+            if vmaxvq_f32(mr) < 0.0015 {
+                return None;
+            }
+        }
+
+        if consecutive_plc_count > 1 && consecutive_plc_count <= 16 {
+            if let Some(prev_lag) = last_pitch_lag {
+                if prev_lag >= SUBFRAME_FRAMES {
+                    let (base_start, a1, clamp_last) = if last_pitch_frac > 0.0 {
+                        (HISTORY_FRAMES - prev_lag - 1, 1.0 - last_pitch_frac, false)
+                    } else {
+                        (HISTORY_FRAMES - prev_lag, -last_pitch_frac, true)
+                    };
+                    let safe_limit = if clamp_last {
+                        (HISTORY_FRAMES - 1).saturating_sub(base_start).min(prev_lag)
+                    } else {
+                        prev_lag
+                    };
+                    if safe_limit >= SUBFRAME_FRAMES {
+                        synthesize_wsola_consec_fast_neon(
+                            hist.as_ptr(),
+                            raw_dst.as_mut_ptr(),
+                            out.as_mut_ptr(),
+                            plc_recovery_tail.as_mut_ptr(),
+                            prev_lag,
+                            base_start,
+                            safe_limit,
+                            a1,
+                            0.85f32,
+                        );
+                        return Some((prev_lag, last_pitch_frac));
+                    }
+                }
+            }
+        }
+
+        let (start_attenuation, target_attenuation) = if consecutive_plc_count == 1 {
+            (1.0f32, 0.90f32)
+        } else if consecutive_plc_count <= 16 {
+            (0.85f32, 0.85f32)
+        } else if consecutive_plc_count <= 24 {
+            let prev_frac = ((consecutive_plc_count - 17) as f32) / 8.0;
+            let next_frac = ((consecutive_plc_count - 16) as f32) / 8.0;
+            ((1.0 - prev_frac) * 0.85, (1.0 - next_frac) * 0.85)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let (pitch_lag, pitch_frac) = if consecutive_plc_count > 1 {
+            if let Some(prev_lag) = last_pitch_lag {
+                (prev_lag, last_pitch_frac)
+            } else {
+                find_best_pitch_period_cached_neon(hist, hist_head, coarse, &t)
+            }
+        } else {
+            find_best_pitch_period_cached_neon(hist, hist_head, coarse, &t)
+        };
+        let (slope_l, slope_r) = if consecutive_plc_count == 1 {
+            let prev_l = hist[(HISTORY_FRAMES - 2) * 2];
+            let prev_r = hist[(HISTORY_FRAMES - 2) * 2 + 1];
+            (last_l - prev_l, last_r - prev_r)
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        let (base_start, a1, clamp_last) = if pitch_frac > 0.0 {
+            (HISTORY_FRAMES - pitch_lag - 1, 1.0 - pitch_frac, false)
+        } else {
+            (HISTORY_FRAMES - pitch_lag, -pitch_frac, true)
+        };
+        let use_xfade = pitch_lag < SUBFRAME_FRAMES && HISTORY_FRAMES >= 2 * pitch_lag;
+        let xfade = if use_xfade { (pitch_lag / 3).clamp(4, 16) } else { 0 };
+        let xfade_start = pitch_lag - xfade;
+        let xfade_row = if use_xfade { &xfade_lut[xfade] } else { &[0.0f32; 16] };
+        let xfade_stereo_row = if use_xfade { &xfade_stereo_lut[xfade] } else { &[0.0f32; 32] };
+        let (next_start, a2) = if use_xfade {
+            if pitch_frac > 0.0 {
+                (HISTORY_FRAMES - 2 * pitch_lag - 1, 1.0 - 2.0 * pitch_frac)
+            } else {
+                (HISTORY_FRAMES - 2 * pitch_lag, -2.0 * pitch_frac)
+            }
+        } else {
+            (0usize, 0.0f32)
+        };
+        synthesize_wsola_scalar(
             hist,
             raw_dst,
             out,
@@ -5784,6 +6885,8 @@ pub struct ZeroJitterSequencer {
     has_avx512f: bool,
     #[cfg(target_arch = "x86_64")]
     has_avx2_fma: bool,
+    #[cfg(target_arch = "aarch64")]
+    has_neon: bool,
     xfade_lut: &'static [[f32; 16]; 17],
     xfade_stereo_lut: &'static [[f32; 32]; 17],
     coarse_cache: Box<CoarseHistoryCache>,
@@ -5815,6 +6918,8 @@ impl ZeroJitterSequencer {
             #[cfg(target_arch = "x86_64")]
             has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma"),
+            #[cfg(target_arch = "aarch64")]
+            has_neon: std::arch::is_aarch64_feature_detected!("neon"),
             xfade_lut: plc_xfade_cos_lut(),
             xfade_stereo_lut: plc_xfade_cos_lut_stereo(),
             coarse_cache: CoarseHistoryCache::new_boxed(),
@@ -6698,7 +7803,45 @@ impl ZeroJitterSequencer {
                         )
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if self.has_neon {
+                        unsafe {
+                            plc_step_neon(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                raw_dst,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else {
+                        plc_step_scalar(
+                            hist,
+                            self.hist_head,
+                            &mut self.coarse_cache,
+                            raw_dst,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            self.last_pitch_frac,
+                            last_l,
+                            last_r,
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 {
                     plc_step_scalar(
                         hist,
@@ -6793,7 +7936,45 @@ impl ZeroJitterSequencer {
                         )
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if self.has_neon {
+                        unsafe {
+                            plc_step_neon(
+                                hist,
+                                self.hist_head,
+                                &mut self.coarse_cache,
+                                &mut raw_plc,
+                                out,
+                                &mut self.plc_recovery_tail,
+                                self.consecutive_plc_count,
+                                self.last_pitch_lag,
+                                self.last_pitch_frac,
+                                last_l,
+                                last_r,
+                                self.xfade_lut,
+                                self.xfade_stereo_lut,
+                            )
+                        }
+                    } else {
+                        plc_step_scalar(
+                            hist,
+                            self.hist_head,
+                            &mut self.coarse_cache,
+                            &mut raw_plc,
+                            out,
+                            &mut self.plc_recovery_tail,
+                            self.consecutive_plc_count,
+                            self.last_pitch_lag,
+                            self.last_pitch_frac,
+                            last_l,
+                            last_r,
+                            self.xfade_lut,
+                            self.xfade_stereo_lut,
+                        )
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 {
                     plc_step_scalar(
                         hist,
@@ -8363,7 +9544,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
-        fn prime_seq(freq: f32, avx512: bool, avx2: bool) -> ZeroJitterSequencer {
+        fn prime_seq(freq: f32, avx512: bool, avx2: bool, neon: bool) -> ZeroJitterSequencer {
             let mut seq = ZeroJitterSequencer::new();
             #[cfg(target_arch = "x86_64")]
             {
@@ -8372,7 +9553,11 @@ mod tests {
                     && std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("fma");
             }
-            let _ = (avx512, avx2);
+            #[cfg(target_arch = "aarch64")]
+            {
+                seq.has_neon = neon && std::arch::is_aarch64_feature_detected!("neon");
+            }
+            let _ = (avx512, avx2, neon);
             let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             for s in 0u16..8 {
@@ -8390,7 +9575,7 @@ mod tests {
             seq
         }
 
-        fn measure_backend(name: &str, avx512: bool, avx2: bool) {
+        fn measure_backend(name: &str, avx512: bool, avx2: bool, neon: bool) {
             let freqs = [1500.0f32, 440.0, 300.0, 100.0];
             let iters_t1 = 4000usize;
             let iters_burst = 2000usize;
@@ -8400,7 +9585,7 @@ mod tests {
 
             for run in 0..3 {
                 let mut seqs: Vec<ZeroJitterSequencer> =
-                    freqs.iter().map(|&f| prime_seq(f, avx512, avx2)).collect();
+                    freqs.iter().map(|&f| prime_seq(f, avx512, avx2, neon)).collect();
                 let saved_heads: Vec<usize> = seqs.iter().map(|s| s.hist_head).collect();
                 let saved_last: Vec<[f32; 2]> = seqs.iter().map(|s| s.last_played).collect();
 
@@ -8453,16 +9638,20 @@ mod tests {
             );
         }
 
-        measure_backend("scalar", false, false);
+        measure_backend("scalar", false, false, false);
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            measure_backend("neon", false, false, true);
+        }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
-            measure_backend("avx2_fma", false, true);
+            measure_backend("avx2_fma", false, true, false);
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f") {
-            measure_backend("avx512f", true, true);
+            measure_backend("avx512f", true, true, false);
         }
     }
 
@@ -8579,13 +9768,17 @@ mod tests {
         ];
 
         for &(freq, r_sign) in regimes {
-            let make_seq = |use_512: bool, use_avx2: bool| {
-                let _ = (use_512, use_avx2);
+            let make_seq = |use_512: bool, use_avx2: bool, use_neon: bool| {
+                let _ = (use_512, use_avx2, use_neon);
                 let mut seq = ZeroJitterSequencer::new();
                 #[cfg(target_arch = "x86_64")]
                 {
                     seq.has_avx512f = use_512;
                     seq.has_avx2_fma = use_avx2;
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    seq.has_neon = use_neon;
                 }
                 let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 for s in 0..8u16 {
@@ -8602,15 +9795,33 @@ mod tests {
                 seq
             };
 
-            let mut s_scalar = make_seq(false, false);
+            let mut s_scalar = make_seq(false, false, false);
             let mut out_s = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
             for (tick, slot) in out_s.iter_mut().enumerate() {
                 s_scalar.pop_next(8 + tick as u16, slot);
             }
 
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut s_neon = make_seq(false, false, true);
+                let mut out_n = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
+                for (tick, slot) in out_n.iter_mut().enumerate() {
+                    s_neon.pop_next(8 + tick as u16, slot);
+                }
+                assert_eq!(s_neon.last_pitch_lag, s_scalar.last_pitch_lag, "NEON vs scalar lag mismatch at {freq}Hz");
+                for tick in 0..4usize {
+                    let max_diff = out_n[tick]
+                        .iter()
+                        .zip(out_s[tick].iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(max_diff < 1e-3, "NEON vs scalar diff {max_diff} at {freq}Hz tick {}", tick + 1);
+                }
+            }
+
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-                let mut s_avx2 = make_seq(false, true);
+                let mut s_avx2 = make_seq(false, true, false);
                 let mut out_a = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
                 for (tick, slot) in out_a.iter_mut().enumerate() {
                     s_avx2.pop_next(8 + tick as u16, slot);
@@ -8628,7 +9839,7 @@ mod tests {
 
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx512f") {
-                let mut s_512 = make_seq(true, true);
+                let mut s_512 = make_seq(true, true, false);
                 let mut out_5 = [[0.0f32; SUBFRAME_STEREO_SAMPLES]; 4];
                 for (tick, slot) in out_5.iter_mut().enumerate() {
                     s_512.pop_next(8 + tick as u16, slot);
@@ -8648,7 +9859,7 @@ mod tests {
 
     #[test]
     fn test_c9_wsola_cached_nan_safe_and_tick1_history_splice_all_backends() {
-        // 1. NaN safety in cached coarse scans (scalar + AVX2+FMA)
+        // 1. NaN safety in cached coarse scans (scalar + AVX2+FMA + NEON)
         let m2_nan = [f32::NAN; M2_HISTORY_LEN];
         let m4_nan = [f32::NAN; M4_HISTORY_LEN];
         let (z0, z1) = wsola_coarse_scan_short_cached_scalar(&m2_nan);
@@ -8656,6 +9867,15 @@ mod tests {
         let longs = wsola_coarse_scan_long_cached_scalar(&m4_nan);
         for c in longs {
             assert!((16..=600).contains(&c.lag));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            let (nz0, nz1) = unsafe { wsola_coarse_scan_short_cached_neon(m2_nan.as_ptr()) };
+            assert!((16..=600).contains(&nz0.lag) && (16..=600).contains(&nz1.lag));
+            let nlongs = unsafe { wsola_coarse_scan_long_cached_neon(m4_nan.as_ptr()) };
+            for c in nlongs {
+                assert!((16..=600).contains(&c.lag));
+            }
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
@@ -8669,24 +9889,32 @@ mod tests {
 
         // 2. Tick-1 onset slope AND tick-1 history onset splice (no tick-3 discontinuity) across all backends
         #[allow(unused_mut)]
-        let mut backends: Vec<(&str, bool, bool)> = vec![("scalar", false, false)];
+        let mut backends: Vec<(&str, bool, bool, bool)> = vec![("scalar", false, false, false)];
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            backends.push(("neon", false, false, true));
+        }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            backends.push(("avx2_fma", false, true));
+            backends.push(("avx2_fma", false, true, false));
         }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f") {
-            backends.push(("avx512f", true, true));
+            backends.push(("avx512f", true, true, false));
         }
 
-        for (name, use_512, use_avx2) in backends {
+        for (name, use_512, use_avx2, use_neon) in backends {
             let mut seq = ZeroJitterSequencer::new();
             #[cfg(target_arch = "x86_64")]
             {
                 seq.has_avx512f = use_512;
                 seq.has_avx2_fma = use_avx2;
             }
-            let _ = (use_512, use_avx2);
+            #[cfg(target_arch = "aarch64")]
+            {
+                seq.has_neon = use_neon;
+            }
+            let _ = (use_512, use_avx2, use_neon);
             let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
             for s in 0..8u16 {
                 let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
