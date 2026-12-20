@@ -140,11 +140,32 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 
 ## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
 
-- **Isolated `crates/video-engine` + Camera Live Space:** Native Android `CameraX` + `MediaCodec` H.264 Baseline over `UDP 65531` / ADB `tcp:65531` with a strict **`500 ms` audio-health circuit breaker** (audio always wins), unlocking the 3rd Live Space (**Camera**) in the Android UI:
-  - **M1:** USB ADB + desktop preview.
-  - **M2:** Linux PipeWire `NV12` virtual webcam.
-  - **M3:** Windows preview / OBS bridge + optional signed `MFCreateVirtualCamera` COM DLL.
-  - **M4:** Wi-Fi video + **ON AIR / PREVIEW** tally light (when OBS/Zoom opens the node), **Ghost Teleprompter** overlay, **Dual-Cam PiP**, and **Clapless Shared-Clock Lip-Sync** (stamping `ASULVID1` to `ASULCTR3` + `PhoneMic`).
+- **Isolated `crates/video-engine` + Camera Live Space:** Native Android `CameraX` + `MediaCodec` H.264 Baseline over `UDP 65531` / ADB `tcp:65531` (payloads strictly `<= 1,380 B` MTU) with a strict **`500 ms` audio-health circuit breaker** (audio always wins), unlocking the 3rd Live Space (**Camera**) in the Android UI.
+
+### Architecture (Cert-Free, Zero Third-Party Camera Apps)
+
+- **Strict Audio/Video Isolation:** `crates/video-engine` owns `ASULVID1` framing, ADB `tcp:65531` / UDP `65531` receive, H.264 → `NV12` decoding, and frame pacing. It never runs on `host-engine` / `client-engine` audio threads and reads only a lock-free audio-health snapshot (last good audio packet, XRuns, PLC rate) to trip/release the `500 ms` circuit breaker (auto-throttle or pause video when audio degrades).
+- **Decoupled Output Trait (`VideoSink`):**
+  - **M1 (`PreviewSink`):** Renders decoded frames directly inside `desktop-gui` — zero OS registration, zero drivers, zero certs on Windows and Linux.
+  - **M2 (`PipeWireCameraSink` — Linux):** Publishes a native PipeWire `NV12` virtual camera node at runtime — zero certs, zero admin step, zero external apps.
+  - **M3 (`SharedMemorySink` — Windows, No EV/WHQL Cert & No OBS):** Writes decoded `NV12` frames into a named Windows shared-memory ring buffer (`CreateFileMappingW`). Thin user-mode COM DLL shim(s) only read frames from shared memory so consumer-app crashes never affect the audio engine:
+    - **Win11 (build 22000+):** User-mode `MFCreateVirtualCamera` (`IMFMediaSource` via `mfsensorgroup.dll`) — shows up across Windows Settings, Camera, Teams, Zoom, Chrome, Edge, Discord, and OBS without any kernel driver or WHQL signing.
+    - **Win10 + Win11 fallback:** User-mode DirectShow virtual camera filter (`CLSID_VideoInputDeviceCategory`) for broad classic-app compatibility (Zoom, Discord, OBS, browsers; absent in MF-only/Windows Camera apps).
+    - **Setup UX:** One-time UAC admin prompt when the installer or a 1-click *Enable Virtual Camera* button registers the bundled COM DLL (`regsvr32`). No third-party helper app required; standard SmartScreen warnings on an unsigned main `.exe`/installer remain separate from driver signing (Microsoft Store MSIX packaging is an optional free signing path later).
+- **Quality Presets & Adaptive Control (`Auto / 480p / 720p / 1080p`, 30 fps H.264 Baseline, zero B-frames):**
+  - `480p30` (854×480, `1–2 Mbps`), `720p30` (1280×720, `2–5 Mbps`), `1080p30` (1920×1080, `4–8 Mbps`).
+  - **`Auto` (default):** Starts at `720p30` on Wi-Fi or `1080p30` on USB ADB. Adjusts **bitrate first** live (`PARAMETER_KEY_VIDEO_BITRATE`, zero blink); steps **resolution** (`1080p → 720p → 480p`) only under sustained congestion or when the `500 ms` audio-health circuit breaker trips, with `10–15 s` clean-link hysteresis before stepping back up. `480p` acts as the soft floor before pausing video to protect audio.
+- **End-to-End Video Calling Audio Strategy:**
+  - **Linux:** Native PipeWire exposes both **AudioShare Ultra Camera** and **AudioShare Ultra Mic** with zero extra installs.
+  - **Windows + Phone Mic:** Select **AudioShare Ultra Camera** + **VB-Cable** (one-time free install, already Microsoft-signed, guided by `vbcable.rs`) — Windows Audio Engine only enumerates kernel-mode audio devices, so there is no user-mode equivalent of `MFCreateVirtualCamera` for microphones.
+  - **Windows + PC/Headset Mic (Camera Only):** No VB-Cable needed.
+
+### Milestones
+
+- **M1:** `ASULVID1` wire spec + `crates/video-engine` + `VideoSink` (`PreviewSink`) + USB ADB `tcp:65531` + desktop preview + `500 ms` audio-health circuit breaker.
+- **M2:** Linux PipeWire `NV12` virtual webcam (`PipeWireCameraSink`).
+- **M3:** Windows `SharedMemorySink` + user-mode COM shim(s) (`MFCreateVirtualCamera` on Win11 and/or DirectShow for Win10+11) with 1-click registration — zero EV/WHQL certs, zero OBS dependency.
+- **M4:** Wi-Fi video (`UDP 65531`) + **ON AIR / PREVIEW** tally light (when OBS/Zoom opens the node), **Ghost Teleprompter** overlay, **Dual-Cam PiP**, and **Clapless Shared-Clock Lip-Sync** (stamping `ASULVID1` to `ASULCTR3` + `PhoneMic`).
 
 ---
 
