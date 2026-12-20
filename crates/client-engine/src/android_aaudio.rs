@@ -1093,3 +1093,38 @@ impl Drop for AAudioInputGuard {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard_with_buf(frames_per_burst: u32, current_buf_frames: i32) -> AAudioOutputGuard {
+        AAudioOutputGuard {
+            stream: core::ptr::null_mut(),
+            ctx_ptr: core::ptr::null_mut(),
+            actual_sample_rate: 48_000,
+            frames_per_burst,
+            last_xrun_count: 0,
+            last_xrun_at: Instant::now(),
+            initial_buf_frames: current_buf_frames,
+            current_buf_frames,
+            burst_frames: frames_per_burst as i32,
+            max_auto_buf_frames: current_buf_frames,
+            normal_mixer: false,
+            granted_sharing_mode: AAUDIO_SHARING_MODE_SHARED,
+        }
+    }
+
+    #[test]
+    fn test_is_double_buffered_boundaries_and_overflow_safety() {
+        assert!(!guard_with_buf(0, 0).is_double_buffered());
+        assert!(!guard_with_buf(0, 384).is_double_buffered());
+        assert!(!guard_with_buf(192, -1).is_double_buffered());
+        assert!(!guard_with_buf(192, 383).is_double_buffered());
+        assert!(guard_with_buf(192, 384).is_double_buffered());
+        assert!(guard_with_buf(192, 576).is_double_buffered());
+        // Overflow guard: values above i32::MAX / 2 must never wrap negative.
+        assert!(!guard_with_buf((i32::MAX as u32) / 2 + 1, 192).is_double_buffered());
+        assert!(!guard_with_buf(u32::MAX, i32::MAX).is_double_buffered());
+    }
+}

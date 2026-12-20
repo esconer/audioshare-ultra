@@ -521,6 +521,21 @@ fn test_status_banners_distinguish_pin_and_hardware_delay_from_wifi() {
     assert!(dolby.contains("95 ms"));
     assert!(dolby.contains("not Wi-Fi lag"));
 
+    // Non-BT >= 120 ms can include Wi-Fi buffering (e.g. ScanShield) and must not claim "not Wi-Fi lag".
+    let high_wifi_linux = format_host_hardware_delay_banner(0, 180, 200, true, true)
+        .expect("Non-BT delay >= 120ms must show banner");
+    assert!(high_wifi_linux.contains("180 ms"));
+    assert!(high_wifi_linux.contains("Wi-Fi buffering"));
+    assert!(!high_wifi_linux.contains("not Wi-Fi lag"));
+    assert!(high_wifi_linux.contains("+200 ms"));
+
+    let high_wifi_win = format_host_hardware_delay_banner(0, 120, 125, true, false)
+        .expect("Non-BT delay >= 120ms must show banner on Windows");
+    assert!(high_wifi_win.contains("120 ms"));
+    assert!(high_wifi_win.contains("Wi-Fi buffering"));
+    assert!(!high_wifi_win.contains("Auto video lip-sync"));
+    assert!(!high_wifi_win.contains("not Wi-Fi lag"));
+
     // Host rejected handshake / PIN mismatch banner
     assert_eq!(format_host_rejected_handshake_banner(0, true), None);
     let rej_pin = format_host_rejected_handshake_banner(3, true).unwrap();

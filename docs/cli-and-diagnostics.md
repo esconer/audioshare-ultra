@@ -147,8 +147,8 @@ as-ultra sonar --delay-ms 42.5 --pings 7 --json
 
 Key counters displayed in the `--latency-debug` HUD (and in Desktop/Android Telemetry views):
 
-- **`true_loss` / `fec_healed` / `plc_extrapolated_frames`:** Distinguishes raw packet loss from packets transparently healed by LPC-FEC / Opus RED versus frames requiring Packet Loss Concealment (PLC).
-- **`jitter_p95` / `target_buffer_ms`:** 95th-percentile arrival jitter and active `ZeroJitterSequencer` playhead cushion.
+- **`true_loss` (`true_loss_permille`) / `fec_healed` / `plc_extrapolated_frames`:** `true_loss` is measured in **2.5 ms subframe ticks** (`plc / (primary + fec)`), not raw wire-packet loss—so a single 100–140 ms radio blackout produces a much higher `true_loss` percentage than the wire-packet loss rate. `fec_healed` counts slots recovered by LPC-FEC / Opus RED; `plc_extrapolated_frames` counts slots requiring Packet Loss Concealment (PLC).
+- **`jitter_p95` vs. `network_jitter_ms` / `target_buffer_ms`:** Host-side `jitter_p95` is the **95th-percentile** arrival jitter (captures burst spikes), whereas client-side `network_jitter_ms` is the smoothed **EWMA** arrival jitter. `target_buffer_ms` is the active `ZeroJitterSequencer` playhead cushion.
 - **`scan_shield_active` / `scan_shield_ms`:** Indicates whether Android background Wi-Fi scan protection is armed and holding extra cushion before decaying cleanly.
 - **`bt_10ms_gate`:** Indicates whether Bluetooth A2DP 2.4 GHz coexistence hysteresis is holding 10 ms framing steady.
 - **`auth_failures` / `legacy_v2_mismatch_packets` (`v2_mismatch`):** Flags Pairing PIN mismatches or legacy `v1.0.x` (`wire v2` / `0xA4`) peers.

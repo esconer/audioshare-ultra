@@ -256,6 +256,16 @@ pub(crate) fn format_host_hardware_delay_banner(
             "Bluetooth headset delay ({bt_mode_label} {bt_delay_ms} ms — physical Bluetooth radio, not Wi-Fi lag • Total ~{total_lipsync_ms} ms)"
         ));
     }
+    if downstream_delay_ms >= 120 {
+        if is_linux && auto_bt_video_lipsync && total_lipsync_ms > 0 {
+            return Some(format!(
+                "High downstream delay ({downstream_delay_ms} ms — may include phone DSP or Wi-Fi buffering) • Auto video lip-sync +{total_lipsync_ms} ms"
+            ));
+        }
+        return Some(format!(
+            "High downstream delay ({downstream_delay_ms} ms — may include phone DSP or Wi-Fi buffering)"
+        ));
+    }
     if downstream_delay_ms > 40 {
         return Some(format!(
             "Phone audio hardware / Dolby DSP delay ({downstream_delay_ms} ms — physical device output, not Wi-Fi lag)"
