@@ -7001,4 +7001,82 @@ fn test_prod_rx_core_ignores_stale_dtx_heartbeat() {
     assert!(rx.server_dtx_silent);
 }
 
+#[test]
+fn test_apply_dtx_heartbeat_telemetry_gates_stale_heartbeat() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(3.5, false), SAMPLE_RATE, t0);
+    rx.stream_initialized = true;
+    rx.server_dtx_silent = false;
+    rx.latest_rx_seq = 100;
+    rx.last_observed_ring_underruns = 2;
+
+    let telemetry = ClientTelemetry::default();
+    telemetry
+        .codec_mode
+        .store(CodecMode::OpusRld as u8, Ordering::Relaxed);
+    telemetry.server_dtx_silent.store(false, Ordering::Relaxed);
+    telemetry.prebuffer_ready.store(true, Ordering::Relaxed);
+    telemetry
+        .buffered_audio_us
+        .store(15_000, Ordering::Relaxed);
+    telemetry.client_vu_peak_pct.store(42, Ordering::Relaxed);
+    telemetry
+        .client_vu_peak_lr_packed
+        .store(0x2a2a, Ordering::Relaxed);
+
+    let mut batch_was_dtx = false;
+    let mut batch_packets = 3usize;
+
+    // Stale heartbeat behind latest_rx_seq must leave all telemetry and batch state untouched.
+    assert!(!apply_dtx_heartbeat_telemetry(
+        &mut rx,
+        &telemetry,
+        99,
+        &mut batch_was_dtx,
+        &mut batch_packets,
+        7,
+    ));
+    assert_eq!(
+        telemetry.codec_mode.load(Ordering::Relaxed),
+        CodecMode::OpusRld as u8
+    );
+    assert!(!telemetry.server_dtx_silent.load(Ordering::Relaxed));
+    assert!(telemetry.prebuffer_ready.load(Ordering::Relaxed));
+    assert_eq!(telemetry.buffered_audio_us.load(Ordering::Relaxed), 15_000);
+    assert_eq!(telemetry.client_vu_peak_pct.load(Ordering::Relaxed), 42);
+    assert_eq!(
+        telemetry.client_vu_peak_lr_packed.load(Ordering::Relaxed),
+        0x2a2a
+    );
+    assert!(!batch_was_dtx);
+    assert_eq!(batch_packets, 3);
+    assert_eq!(rx.last_observed_ring_underruns, 2);
+
+    // Valid heartbeat at latest_rx_seq must update all DTX telemetry and batch state.
+    assert!(apply_dtx_heartbeat_telemetry(
+        &mut rx,
+        &telemetry,
+        100,
+        &mut batch_was_dtx,
+        &mut batch_packets,
+        7,
+    ));
+    assert_eq!(
+        telemetry.codec_mode.load(Ordering::Relaxed),
+        CodecMode::SilenceHeartbeat as u8
+    );
+    assert!(telemetry.server_dtx_silent.load(Ordering::Relaxed));
+    assert!(!telemetry.prebuffer_ready.load(Ordering::Relaxed));
+    assert_eq!(telemetry.buffered_audio_us.load(Ordering::Relaxed), 0);
+    assert_eq!(telemetry.client_vu_peak_pct.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        telemetry.client_vu_peak_lr_packed.load(Ordering::Relaxed),
+        0
+    );
+    assert!(batch_was_dtx);
+    assert_eq!(batch_packets, 0);
+    assert_eq!(rx.last_observed_ring_underruns, 7);
+}
+
+
 

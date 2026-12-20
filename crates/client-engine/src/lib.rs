@@ -2252,34 +2252,32 @@ impl ClientEngine {
                             (parsed.header.subframe_count.max(1) as u32) * 2500,
                             Ordering::Relaxed,
                         );
-                        if parsed.header.mode != CodecMode::SilenceHeartbeat {
-                            rx.observe_pkt_subframe_count(parsed.header.subframe_count.max(1));
-                        }
-                        telemetry
-                            .codec_mode
-                            .store(parsed.header.mode as u8, Ordering::Relaxed);
-
                         // DTX heartbeats are not audio: they arrive every
                         // 200 ms and must not feed the RFC 3550 jitter
                         // estimator, which assumes back-to-back 2.5 ms
-                        // packets. They still advance both sequence trackers
-                        // so a long silence cannot leave `latest_rx_seq`
-                        // behind the 16-bit wrap point.
+                        // packets. Gate all telemetry and trace-epoch updates
+                        // on `enter_dtx_silence` so stale out-of-order
+                        // heartbeats behind `latest_rx_seq` cannot clobber
+                        // live audio state.
                         if parsed.header.mode == CodecMode::SilenceHeartbeat {
-                            telemetry.server_dtx_silent.store(true, Ordering::Relaxed);
-                            batch_was_dtx = true;
-                            batch_packets = 0;
-                            telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
-                            telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
-                            telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
-                            telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
-                            rx.last_observed_ring_underruns = current_ring_underruns!();
-                            let _ = rx.enter_dtx_silence(base_seq);
-                            trace_batch.flush(&packet_trace);
-                            snapshot_batch.flush(&audio_snapshot);
-                            trace_tracker.reset_sequence_epoch();
+                            if apply_dtx_heartbeat_telemetry(
+                                &mut rx,
+                                &telemetry,
+                                base_seq,
+                                &mut batch_was_dtx,
+                                &mut batch_packets,
+                                current_ring_underruns!(),
+                            ) {
+                                trace_batch.flush(&packet_trace);
+                                snapshot_batch.flush(&audio_snapshot);
+                                trace_tracker.reset_sequence_epoch();
+                            }
                             continue;
                         }
+                        rx.observe_pkt_subframe_count(parsed.header.subframe_count.max(1));
+                        telemetry
+                            .codec_mode
+                            .store(parsed.header.mode as u8, Ordering::Relaxed);
 
                         // Log codec mode transitions when the first packet of a
                         // new mode arrives. The actual declick splice is armed
@@ -3096,4 +3094,34 @@ impl Drop for ClientEngine {
         self.stop();
     }
 }
+
+/// Applies DTX silence state/telemetry updates only when `rx.enter_dtx_silence(base_seq)`
+/// accepts the heartbeat (ignoring stale out-of-order heartbeats behind `latest_rx_seq`).
+/// Returns `true` if the heartbeat was accepted.
+#[inline]
+pub(crate) fn apply_dtx_heartbeat_telemetry(
+    rx: &mut RxCore,
+    telemetry: &ClientTelemetry,
+    base_seq: u16,
+    batch_was_dtx: &mut bool,
+    batch_packets: &mut usize,
+    ring_underruns: u32,
+) -> bool {
+    if !rx.enter_dtx_silence(base_seq) {
+        return false;
+    }
+    telemetry
+        .codec_mode
+        .store(CodecMode::SilenceHeartbeat as u8, Ordering::Relaxed);
+    telemetry.server_dtx_silent.store(true, Ordering::Relaxed);
+    *batch_was_dtx = true;
+    *batch_packets = 0;
+    telemetry.buffered_audio_us.store(0, Ordering::Relaxed);
+    telemetry.client_vu_peak_pct.store(0, Ordering::Relaxed);
+    telemetry.client_vu_peak_lr_packed.store(0, Ordering::Relaxed);
+    telemetry.prebuffer_ready.store(false, Ordering::Relaxed);
+    rx.last_observed_ring_underruns = ring_underruns;
+    true
+}
+
 
