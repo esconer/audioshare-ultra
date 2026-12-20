@@ -169,22 +169,28 @@ jobs:
           cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/audioshare-ultra.png"
           cp "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg"
           ln -sf audioshare-ultra.png "$APPDIR/.DirIcon"
-          cat > "$APPDIR/usr/share/metainfo/audioshare-ultra.appdata.xml" <<EOF
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
+          cat > "$APPDIR/usr/share/metainfo/com.audioshare.ultra.appdata.xml" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <component type="desktop-application">
-            <id>audioshare-ultra.desktop</id>
+            <id>com.audioshare.ultra</id>
             <metadata_license>CC0-1.0</metadata_license>
             <project_license>GPL-3.0-only</project_license>
             <name>AudioShare Ultra</name>
             <summary>Low-latency wireless and USB studio audio router</summary>
+            <developer_name>AudioShare Ultra Contributors</developer_name>
             <description>
               <p>AudioShare Ultra streams low-latency lossless and adaptive Opus audio between PCs and Android devices over Wi-Fi, USB Tethering, USB ADB, and zero-install Browser WebAudio.</p>
             </description>
-            <launchable type="desktop-id">audioshare-ultra.desktop</launchable>
+            <launchable type="desktop-id">com.audioshare.ultra.desktop</launchable>
             <url type="homepage">https://github.com/esconer/audioshare-ultra</url>
+            <content_rating type="oars-1.1" />
+            <releases>
+              <release version="${VER}" date="${RELEASE_DATE}" />
+            </releases>
           </component>
           EOF
-          cat > "$APPDIR/audioshare-ultra.desktop" <<EOF
+          cat > "$APPDIR/com.audioshare.ultra.desktop" <<EOF
           [Desktop Entry]
           Type=Application
           Name=AudioShare Ultra
@@ -194,7 +200,7 @@ jobs:
           Categories=AudioVideo;Audio;
           Terminal=false
           EOF
-          cp "$APPDIR/audioshare-ultra.desktop" "$APPDIR/usr/share/applications/audioshare-ultra.desktop"
+          cp "$APPDIR/com.audioshare.ultra.desktop" "$APPDIR/usr/share/applications/com.audioshare.ultra.desktop"
           cat > "$APPDIR/AppRun" <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
