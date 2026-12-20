@@ -11,10 +11,12 @@ import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffCandidate
 import com.audioshare.ultra.service.UsbHandoffMonitor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 @Immutable
 data class DiscoveredHostItem(
@@ -315,12 +317,21 @@ data class AudioShareUiState(
     val manualPinUserEdited: Boolean = false,
     val protocolMismatchDismissed: Boolean = false,
     val pendingLocalNetworkAction: PendingLocalNetworkAction? = null,
-    val lastObservedRoute: String? = null
+    val lastObservedRoute: String? = null,
+    val autoCheckUpdates: Boolean = false,
+    val updateUiState: UpdateUiState = UpdateUiState.Idle
 )
 
 /** Rotation-safe state holder for the modular Compose UI. */
 class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
+    companion object {
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    }
+
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+    private var autoCheckAttempted = false
+    private var updateCheckInFlight = false
 
     private val _uiState = MutableStateFlow(loadInitial())
     val uiState: StateFlow<AudioShareUiState> = _uiState.asStateFlow()
@@ -503,7 +514,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true),
             mediaStyleNotification = prefs.getBoolean("media_style_notification", true),
             perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", false),
-            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
+            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, false)
         )
     }
 
@@ -534,6 +546,67 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun setMediaStyleNotification(enabled: Boolean) {
         prefs.edit().putBoolean("media_style_notification", enabled).apply()
         _uiState.update { it.copy(mediaStyleNotification = enabled) }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, enabled).apply()
+        _uiState.update { it.copy(autoCheckUpdates = enabled) }
+    }
+
+    fun maybeAutoCheckForUpdates() {
+        if (autoCheckAttempted) return
+        val snap = _uiState.value
+        if (!snap.autoCheckUpdates) return
+        autoCheckAttempted = true
+        val isIdle = !snap.isConnected &&
+            !snap.castPhoneInternalAudio &&
+            !snap.sharePhoneMic &&
+            !AudioEngineService.isClientConnecting
+        if (!isIdle) return
+        val lastCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastCheckMs < UpdateChecker.CHECK_INTERVAL_MS) return
+        checkForUpdatesNow()
+    }
+
+    fun checkForUpdatesNow() {
+        if (updateCheckInFlight) return
+        updateCheckInFlight = true
+        _uiState.update { it.copy(updateUiState = UpdateUiState.Checking) }
+        val appContext = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val installedVersion = UpdateChecker.getInstalledVersionName(appContext)
+                val result = UpdateChecker.fetchLatestUpdate(installedVersion)
+                if (result is UpdateUiState.UpToDate || result is UpdateUiState.Available) {
+                    prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+                }
+                _uiState.update { it.copy(updateUiState = result) }
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Update check failed."
+                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+            } finally {
+                updateCheckInFlight = false
+            }
+        }
+    }
+
+    fun downloadPendingUpdate() {
+        val current = _uiState.value.updateUiState
+        if (current !is UpdateUiState.Available) return
+        val offer = current.offer
+        val result = UpdateChecker.enqueueApkDownload(getApplication<Application>(), offer)
+        result.fold(
+            onSuccess = { viaBrowser ->
+                _uiState.update {
+                    it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+                }
+            },
+            onFailure = { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+            }
+        )
     }
 
     fun refreshHeadsetConnected(): Boolean {

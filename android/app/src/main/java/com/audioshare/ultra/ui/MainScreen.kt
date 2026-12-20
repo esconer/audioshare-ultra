@@ -914,6 +914,11 @@ private fun MainScreenContent(
         }
     }
 
+    // Opt-in idle update check (runs at most once per launch and once per 24h)
+    LaunchedEffect(Unit) {
+        vm.maybeAutoCheckForUpdates()
+    }
+
     // 2s Host Discovery & Service State Sync
     LaunchedEffect(Unit) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -1834,7 +1839,12 @@ private fun MainScreenContent(
             autoUsbHandoffEnabled = autoUsbHandoffEnabled,
             onToggleAutoUsbHandoff = { vm.setAutoUsbHandoffEnabled(it) },
             perRouteProfilesEnabled = state.perRouteProfilesEnabled,
-            onTogglePerRouteProfiles = { vm.setPerRouteProfilesEnabled(it) }
+            onTogglePerRouteProfiles = { vm.setPerRouteProfilesEnabled(it) },
+            autoCheckUpdates = state.autoCheckUpdates,
+            updateUiState = state.updateUiState,
+            onAutoCheckUpdatesChange = { vm.setAutoCheckUpdates(it) },
+            onCheckForUpdatesNow = { vm.checkForUpdatesNow() },
+            onDownloadUpdate = { vm.downloadPendingUpdate() }
         )
 
         ActiveSheet.MANUAL_PIN -> ManualPinSheet(

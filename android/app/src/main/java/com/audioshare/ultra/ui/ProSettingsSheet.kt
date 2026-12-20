@@ -70,7 +70,12 @@ fun ProSettingsSheet(
     autoUsbHandoffEnabled: Boolean = false,
     onToggleAutoUsbHandoff: (Boolean) -> Unit = {},
     perRouteProfilesEnabled: Boolean = false,
-    onTogglePerRouteProfiles: (Boolean) -> Unit = {}
+    onTogglePerRouteProfiles: (Boolean) -> Unit = {},
+    autoCheckUpdates: Boolean = false,
+    updateUiState: UpdateUiState = UpdateUiState.Idle,
+    onAutoCheckUpdatesChange: (Boolean) -> Unit = {},
+    onCheckForUpdatesNow: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -519,6 +524,97 @@ fun ProSettingsSheet(
                                 text = "Export Trace (.csv)",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Updates (opt-in 24h idle check; zero extra permissions)
+                FlagshipSubCard(contentPadding = 10.dp, contentSpacing = 8.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Text(
+                                text = "Check for Updates",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textPrimary
+                            )
+                            Text(
+                                text = "Opt-in: checks once every 24h when idle. Zero extra permissions.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textSecondary
+                            )
+                        }
+                        StudioToggleSwitch(
+                            checked = autoCheckUpdates,
+                            onCheckedChange = onAutoCheckUpdatesChange
+                        )
+                    }
+
+                    val statusText = when (updateUiState) {
+                        UpdateUiState.Idle -> "Automatic checks are ${if (autoCheckUpdates) "enabled" else "off"}."
+                        UpdateUiState.Checking -> "Checking GitHub Releases..."
+                        is UpdateUiState.UpToDate -> "Up to date (v${updateUiState.currentVersion})"
+                        is UpdateUiState.Available -> "Update available: v${updateUiState.offer.version}"
+                        is UpdateUiState.DownloadEnqueued -> if (updateUiState.viaBrowser) {
+                            "Opened v${updateUiState.version} download in browser."
+                        } else {
+                            "Downloading v${updateUiState.version}. Tap notification when finished to install."
+                        }
+                        is UpdateUiState.Error -> updateUiState.message
+                    }
+                    val statusColor = when (updateUiState) {
+                        is UpdateUiState.Available -> tokens.accent
+                        is UpdateUiState.Error -> tokens.dangerText
+                        else -> tokens.textSecondary
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor
+                    )
+
+                    FlagshipSecondaryButton(
+                        onClick = onCheckForUpdatesNow,
+                        enabled = updateUiState !is UpdateUiState.Checking,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = if (updateUiState is UpdateUiState.Checking) "Checking..." else "Check Now",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (updateUiState is UpdateUiState.Available) {
+                        FlagshipPrimaryButton(
+                            onClick = onDownloadUpdate,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Download APK (v${updateUiState.offer.version})",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
