@@ -239,6 +239,8 @@ pub struct HostTelemetry {
     /// User-configurable manual video lip-sync trim in milliseconds, clamped to
     /// `-200..=400` ms and folded into [`Self::video_lipsync_offset_ms`].
     pub manual_lipsync_trim_ms: AtomicI16,
+    /// Hysteresis latch for non-BT high-latency auto lip-sync (>=120 ms on, <=95 ms off).
+    pub(crate) non_bt_lipsync_engaged: AtomicBool,
     /// Raw user/UI bitrate selection. Diagnostics reports the effective rate
     /// below instead, since profile/loss decisions can clamp or floor it.
     pub target_bitrate_kbps: AtomicU16,
@@ -337,6 +339,7 @@ impl Default for HostTelemetry {
             enable_group_sync: AtomicBool::new(false),
             manual_group_sync_trim_ms: AtomicU16::new(0),
             manual_lipsync_trim_ms: AtomicI16::new(0),
+            non_bt_lipsync_engaged: AtomicBool::new(false),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),
@@ -508,17 +511,44 @@ impl HostTelemetry {
     }
 
     /// Total estimated one-way audio delay (ms) reported to Linux
-    /// PipeWire/PulseAudio for browser/player video lip-sync when a
-    /// Bluetooth client is connected. Returns `0` when no BT earbuds are active.
+    /// PipeWire/PulseAudio for browser/player video lip-sync.
+    ///
+    /// - When a Bluetooth client is connected (`bt > 0`), reports the full
+    ///   capture-to-ear estimate plus any clamped manual trim.
+    /// - Without Bluetooth, auto-engages at `>= 120 ms` downstream delay
+    ///   (e.g. `ScanShield` / heavy Wi-Fi congestion), stays engaged until
+    ///   `<= 95 ms` to prevent `0 <-> 125 ms` flapping, and quantizes the base
+    ///   offset to 25 ms steps to avoid player A/V stutter during buffer ramps.
+    ///   A positive manual trim is always honored even without BT.
     pub fn video_lipsync_offset_ms(&self) -> u16 {
+        const NON_BT_LIPSYNC_ENGAGE_MS: u16 = 120;
+        const NON_BT_LIPSYNC_DISENGAGE_MS: u16 = 95;
+        const NON_BT_LIPSYNC_STEP_MS: u16 = 25;
+
         let bt = self.max_client_bt_delay_ms.load(Ordering::Relaxed);
-        if bt == 0 {
-            return 0;
-        }
-        let downstream = self
-            .max_client_downstream_delay_ms
+        let raw_downstream = self.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let trim_ms = self
+            .manual_lipsync_trim_ms
             .load(Ordering::Relaxed)
-            .max(bt);
+            .clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
+
+        if bt == 0 {
+            let mut engaged = self.non_bt_lipsync_engaged.load(Ordering::Relaxed);
+            if !engaged && raw_downstream >= NON_BT_LIPSYNC_ENGAGE_MS {
+                engaged = true;
+                self.non_bt_lipsync_engaged.store(true, Ordering::Relaxed);
+            } else if engaged && raw_downstream <= NON_BT_LIPSYNC_DISENGAGE_MS {
+                engaged = false;
+                self.non_bt_lipsync_engaged.store(false, Ordering::Relaxed);
+            }
+            if !engaged {
+                return i32::from(trim_ms).clamp(0, i32::from(u16::MAX)) as u16;
+            }
+        } else {
+            self.non_bt_lipsync_engaged.store(false, Ordering::Relaxed);
+        }
+
+        let downstream = raw_downstream.max(bt);
         let packet_ms = (self.tx_packet_interval_us.load(Ordering::Relaxed) / 1000) as u16;
         // Include Linux PipeWire/WASAPI capture buffering and Opus RLD encoder
         // lookahead so the host's ProcessLatency offset covers the full
@@ -531,18 +561,17 @@ impl HostTelemetry {
         } else {
             0
         };
-        // `downstream` already includes BT delay + excess FIFO above the 10 ms
-        // base floor. Add the base floor, framing, capture backlog, codec
-        // lookahead, and the clamped manual lip-sync trim (never negative).
-        let base_ms = downstream
+        // `downstream` already includes BT delay (when active) + excess FIFO
+        // above the 10 ms base floor. Add the base floor, framing, capture
+        // backlog, and codec lookahead.
+        let mut base_ms = downstream
             .saturating_add(10)
             .saturating_add(packet_ms)
             .saturating_add(cap_ms)
             .saturating_add(codec_ms);
-        let trim_ms = self
-            .manual_lipsync_trim_ms
-            .load(Ordering::Relaxed)
-            .clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS);
+        if bt == 0 {
+            base_ms = (base_ms / NON_BT_LIPSYNC_STEP_MS) * NON_BT_LIPSYNC_STEP_MS;
+        }
         (i32::from(base_ms) + i32::from(trim_ms)).clamp(0, i32::from(u16::MAX)) as u16
     }
 }

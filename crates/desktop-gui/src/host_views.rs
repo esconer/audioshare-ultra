@@ -739,8 +739,8 @@ impl AudioShareApp {
                 if uw::setting_switch_row(
                     ui,
                     dark,
-                    "Auto Bluetooth Video Lip-Sync (PipeWire)",
-                    "Offset desktop video playback to match connected Bluetooth headset delay",
+                    "Auto Video Lip-Sync (PipeWire)",
+                    "Offset desktop video for Bluetooth delay or high-latency Wi-Fi (>=120 ms)",
                     &mut self.auto_bt_video_lipsync,
                 ) {
                     self.save_persistent_config();

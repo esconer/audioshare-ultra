@@ -335,6 +335,7 @@ impl HostEngine {
             enable_group_sync: AtomicBool::new(false),
             manual_group_sync_trim_ms: AtomicU16::new(0),
             manual_lipsync_trim_ms: AtomicI16::new(0),
+            non_bt_lipsync_engaged: AtomicBool::new(false),
             target_bitrate_kbps: AtomicU16::new(256),
             effective_bitrate_kbps: AtomicU16::new(256),
             host_volume: AtomicU8::new(discovery_and_os::UNITY_HOST_VOLUME),

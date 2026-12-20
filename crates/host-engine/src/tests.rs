@@ -3714,9 +3714,12 @@ fn test_default_capture_idle_ms_windows_vs_non_windows() {
 #[test]
 fn test_manual_lipsync_trim_clamping_and_floor() {
     let t = HostTelemetry::new();
-    // No BT client => always 0 even with positive manual trim.
+    // No BT client at low latency: positive manual trim still applies, negative floors at 0.
     t.set_manual_lipsync_trim_ms(120);
+    assert_eq!(t.video_lipsync_offset_ms(), 120);
+    t.set_manual_lipsync_trim_ms(-40);
     assert_eq!(t.video_lipsync_offset_ms(), 0);
+    t.set_manual_lipsync_trim_ms(120);
 
     t.max_client_bt_delay_ms.store(150, Ordering::Relaxed);
     t.max_client_downstream_delay_ms.store(150, Ordering::Relaxed);
@@ -3739,6 +3742,55 @@ fn test_manual_lipsync_trim_clamping_and_floor() {
     // Moderate negative trim subtracts cleanly.
     t.set_manual_lipsync_trim_ms(-40);
     assert_eq!(t.video_lipsync_offset_ms(), 125);
+}
+
+#[test]
+fn test_video_lipsync_non_bt_high_latency_safeguards() {
+    let t = HostTelemetry::new();
+    // Below 120 ms non-BT threshold stays at 0 ms (no PipeWire churn).
+    t.max_client_downstream_delay_ms.store(119, Ordering::Relaxed);
+    t.tx_packet_interval_us.store(10_000, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 0);
+
+    // At 120 ms non-BT (lossless, 5 ms pkt): base = 135 ms -> quantized to 125 ms.
+    t.max_client_downstream_delay_ms.store(120, Ordering::Relaxed);
+    t.tx_packet_interval_us.store(5_000, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 125);
+
+    // Hysteresis: oscillating below 120 ms stays engaged until <= 95 ms.
+    t.max_client_downstream_delay_ms.store(118, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 125);
+    t.max_client_downstream_delay_ms.store(96, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 100);
+    t.max_client_downstream_delay_ms.store(95, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 0);
+    // Once disengaged, stays off below 120 ms.
+    t.max_client_downstream_delay_ms.store(115, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 0);
+
+    // Re-engage at 178 ms non-BT (Opus RLD, 10 ms pkt):
+    // 178 + 10 + 10 + 3 (codec lookahead) = 201 -> 200 ms (vs 198 -> 175 without codec_ms).
+    t.max_client_downstream_delay_ms.store(178, Ordering::Relaxed);
+    t.tx_packet_interval_us.store(10_000, Ordering::Relaxed);
+    t.active_codec_mode.store(
+        audioshare_protocol::wire::CodecMode::OpusRld as u8,
+        Ordering::Relaxed,
+    );
+    assert_eq!(t.video_lipsync_offset_ms(), 200);
+
+    // Manual trim still adjusts cleanly on top of the quantized non-BT offset.
+    t.set_manual_lipsync_trim_ms(40);
+    assert_eq!(t.video_lipsync_offset_ms(), 240);
+    t.set_manual_lipsync_trim_ms(-200);
+    assert_eq!(t.video_lipsync_offset_ms(), 0);
+
+    // BT connect clears the non-BT latch so disconnecting at 110 ms returns 0.
+    t.set_manual_lipsync_trim_ms(0);
+    t.max_client_bt_delay_ms.store(80, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 201);
+    t.max_client_bt_delay_ms.store(0, Ordering::Relaxed);
+    t.max_client_downstream_delay_ms.store(110, Ordering::Relaxed);
+    assert_eq!(t.video_lipsync_offset_ms(), 0);
 }
 
 #[test]
