@@ -184,6 +184,31 @@ impl AdbBridgeStopHandle {
     }
 }
 
+/// Connect to an `adb reverse` loopback TCP listener while rejecting Linux's
+/// TCP simultaneous-open self-connect (`local_addr == peer_addr`).
+///
+/// When `server_addr.port()` falls in the OS ephemeral port range (e.g.
+/// `32768..60999` on Linux), `TcpStream::connect_timeout(127.0.0.1:P)` can
+/// randomly draw `P` as its own ephemeral source port and complete a loopback
+/// TCP handshake to *itself* with no listener present. Rejecting
+/// `local_addr == peer_addr` prevents false-positive ADB tunnel detection on
+/// local UDP ports.
+pub(crate) fn connect_adb_tcp_filtered(
+    server_addr: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&server_addr, timeout)?;
+    if let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) {
+        if local == peer {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "rejected loopback TCP self-connect (local_addr == peer_addr)",
+            ));
+        }
+    }
+    Ok(stream)
+}
+
 pub(crate) struct AdbTcpClientBridge {
     running: Arc<AtomicBool>,
     link_lost: Arc<AtomicBool>,
@@ -228,10 +253,10 @@ impl AdbTcpClientBridge {
         // even if `adb reverse` has not finished setting up yet.
         #[cfg(not(target_os = "android"))]
         let probe = Some(
-            TcpStream::connect_timeout(&server_addr, Duration::from_millis(300)).ok()?,
+            connect_adb_tcp_filtered(server_addr, Duration::from_millis(300)).ok()?,
         );
         #[cfg(target_os = "android")]
-        let probe = TcpStream::connect_timeout(&server_addr, Duration::from_millis(150)).ok();
+        let probe = connect_adb_tcp_filtered(server_addr, Duration::from_millis(150)).ok();
 
         // Stable UDP endpoint handed to ClientEngine. Match the address family
         // of `server_addr` so both `127.0.0.1` and `[::1]` work cleanly across
@@ -283,8 +308,8 @@ impl AdbTcpClientBridge {
                             }
                             continue;
                         }
-                        match TcpStream::connect_timeout(
-                            &server_addr_clone,
+                        match connect_adb_tcp_filtered(
+                            server_addr_clone,
                             Duration::from_millis(150),
                         ) {
                             Ok(stream) => stream,

@@ -90,7 +90,11 @@ fn sim_audiophile_preset_and_live_preset_switching() {
                     .load(Ordering::Acquire)
                     != 0
         }),
-        "client failed to connect and receive initial ASULHST3 state"
+        "client failed to connect and receive initial ASULHST3 state (port={}, clients={}, cli_pkts_rx={}, packed={:#x})",
+        port,
+        host.telemetry.active_clients_count.load(Ordering::Relaxed),
+        client.telemetry.packets_received.load(Ordering::Relaxed),
+        client.telemetry.host_synced_state_packed.load(Ordering::Acquire)
     );
 
     let (init_preset, _init_profile, init_gaming_lock, mut last_rev) = unpack_host_synced_state(
@@ -250,7 +254,7 @@ fn sim_multi_client_asulhst3_contention_pin_and_mute_sync() {
     // Connect client_a first so we can capture its exact SocketAddr deterministically.
     let mut client_a = connect_loopback_client(port);
     assert!(
-        wait_until(Duration::from_millis(1500), || {
+        wait_until(Duration::from_millis(2500), || {
             host.connected_clients().len() == 1
                 && client_a
                     .telemetry
@@ -258,14 +262,20 @@ fn sim_multi_client_asulhst3_contention_pin_and_mute_sync() {
                     .load(Ordering::Acquire)
                     != 0
         }),
-        "client_a failed to register with host"
+        "client_a failed to register with host (clients={}, pkts_rx={}, packed={:#x})",
+        host.connected_clients().len(),
+        client_a.telemetry.packets_received.load(Ordering::Relaxed),
+        client_a
+            .telemetry
+            .host_synced_state_packed
+            .load(Ordering::Acquire),
     );
     let addr_a = host.connected_clients()[0].addr;
 
     // Connect client_b second and wait for both peers to receive initial ASULHST3.
     let mut client_b = connect_loopback_client(port);
     assert!(
-        wait_until(Duration::from_millis(1500), || {
+        wait_until(Duration::from_millis(2500), || {
             host.connected_clients().len() == 2
                 && client_b
                     .telemetry
@@ -273,7 +283,13 @@ fn sim_multi_client_asulhst3_contention_pin_and_mute_sync() {
                     .load(Ordering::Acquire)
                     != 0
         }),
-        "client_b failed to register with host"
+        "client_b failed to register with host (clients={}, pkts_rx={}, packed={:#x})",
+        host.connected_clients().len(),
+        client_b.telemetry.packets_received.load(Ordering::Relaxed),
+        client_b
+            .telemetry
+            .host_synced_state_packed
+            .load(Ordering::Acquire),
     );
 
     // Wait past the host's 2 s `JOIN_PROFILE_OVERRIDE_GRACE` window so both

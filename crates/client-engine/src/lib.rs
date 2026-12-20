@@ -1403,8 +1403,62 @@ impl ClientEngine {
                     );
                     if rx.finish_output_reopen() {
                         for _ in 0..512 {
-                            if socket.recv_from(&mut recv_buf).is_err() {
+                            let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) else {
                                 break;
+                            };
+                            if src_addr != effective_server_addr {
+                                continue;
+                            }
+                            // Preserve control packets (`ASULHST3`, `ASULCAP1`) that
+                            // arrived during the audio output reopen window while
+                            // discarding stale audio frames.
+                            if len == HOST_STATE_LEN && &recv_buf[..8] == HOST_STATE_MAGIC {
+                                match HostStatePacket::decode_verified(
+                                    &recv_buf[..len],
+                                    active_key.as_ref(),
+                                ) {
+                                    Some(host_state) => {
+                                        if should_accept_host_state_seq(
+                                            last_host_state_seq,
+                                            host_state.state_seq,
+                                        ) {
+                                            last_host_state_seq = host_state.state_seq;
+                                            let preset =
+                                                StreamPreset::from_u8(host_state.stream_preset);
+                                            let qp = host_state.quality_profile.min(4);
+                                            telemetry
+                                                .latency_preset
+                                                .store(preset.as_u8(), Ordering::Relaxed);
+                                            telemetry
+                                                .gaming_mode_hard_lock
+                                                .store(host_state.gaming_lock, Ordering::Relaxed);
+                                            clear_superseded_host_sync_commands(&telemetry);
+                                            cmd_state
+                                                .sync_from_host(preset, host_state.gaming_lock);
+                                            host_state_rev = host_state_rev.wrapping_add(1).max(1);
+                                            telemetry.host_synced_state_packed.store(
+                                                ClientTelemetry::pack_host_synced_state(
+                                                    preset.as_u8(),
+                                                    qp,
+                                                    host_state.gaming_lock,
+                                                    host_state_rev,
+                                                ),
+                                                Ordering::Release,
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            } else if len >= 8 && &recv_buf[..8] == CONTROL_MAGIC_CAPABILITY {
+                                if let Some(caps) = apply_capability_ack(
+                                    &recv_buf[..len],
+                                    active_key.as_ref(),
+                                    &telemetry,
+                                ) {
+                                    negotiated_caps = caps;
+                                }
                             }
                         }
                     }
@@ -1422,19 +1476,31 @@ impl ClientEngine {
                         .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_millis(500))
                         .unwrap_or(true);
                 if failed || retry_due {
-                    *desktop_stream = None;
-                    prepare_output_reopen!();
-                    if let Ok((stream, rate, err, observed_frames, ring_underruns)) =
-                        Self::spawn_desktop_output_sink(Arc::clone(&burst_fifo))
-                    {
-                        rx.resampler.set_output_sample_rate(rate);
-                        *desktop_stream =
-                            Some((stream, rate, err, observed_frames, ring_underruns));
+                    let had_stream = desktop_stream.is_some();
+                    if had_stream {
+                        *desktop_stream = None;
+                        prepare_output_reopen!();
                     }
+                    let opened =
+                        if let Ok((stream, rate, err, observed_frames, ring_underruns)) =
+                            Self::spawn_desktop_output_sink(Arc::clone(&burst_fifo))
+                        {
+                            if !had_stream {
+                                prepare_output_reopen!();
+                            }
+                            rx.resampler.set_output_sample_rate(rate);
+                            *desktop_stream =
+                                Some((stream, rate, err, observed_frames, ring_underruns));
+                            true
+                        } else {
+                            false
+                        };
                     let reopened_now = Instant::now();
                     last_desktop_open_attempt = Some(reopened_now);
                     pass_now = reopened_now;
-                    finish_output_reopen!();
+                    if had_stream || opened {
+                        finish_output_reopen!();
+                    }
                 }
             }
 
