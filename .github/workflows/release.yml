@@ -413,7 +413,7 @@ jobs:
               --output "${asset}.asc" "$asset"
           done
 
-      - name: Resolve release tag, generate SHA256SUMS.txt, and Sign All Assets with Cosign
+      - name: Resolve release tag, generate latest.json & SHA256SUMS.txt, and Sign All Assets with Cosign
         id: release_meta
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
@@ -434,6 +434,65 @@ jobs:
           echo "Publishing release for tag: ${TAG}"
 
           cd release-assets
+          # Emit opt-in updater manifest (latest.json) before checksumming/signing so it is hashed, Cosign-signed, and uploaded
+          RELEASE_TAG="${TAG}" python3 - <<'PY'
+          import datetime
+          import glob
+          import hashlib
+          import json
+          import os
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag[1:] if tag.startswith("v") else tag
+          repo_url = "https://github.com/esconer/audioshare-ultra"
+          release_url = f"{repo_url}/releases/tag/{tag}"
+          dl_prefix = f"{repo_url}/releases/download/{tag}"
+
+          def file_entry(path: str) -> dict:
+              h = hashlib.sha256()
+              size = 0
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+                      size += len(chunk)
+              name = os.path.basename(path)
+              return {
+                  "name": name,
+                  "url": f"{dl_prefix}/{name}",
+                  "sha256": h.hexdigest(),
+                  "size": size,
+              }
+
+          candidates = {
+              "windows_x64": ["audioshare-ultra-gui-windows-x86_64.exe"],
+              "linux_appimage_x64": sorted(glob.glob("audioshare-ultra-gui-*-x86_64.AppImage")),
+              "android_apk": ["audioshare-ultra-android.apk"],
+          }
+
+          assets = {}
+          for key, paths in candidates.items():
+              for path in paths:
+                  if os.path.isfile(path):
+                      assets[key] = file_entry(path)
+                      break
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": release_url,
+              "assets": assets,
+          }
+
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          print("Generated latest.json:")
+          print(json.dumps(manifest, indent=2))
+          PY
+
           # Checksum all primary release binaries/packages (excluding signature sidecars)
           find . -maxdepth 1 -type f \
             ! -name 'SHA256SUMS.txt' \
@@ -443,15 +502,20 @@ jobs:
             -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          # Optional GPG signature on SHA256SUMS.txt itself
+          # Optional GPG signature on SHA256SUMS.txt and latest.json
           if [ -n "${GPG_PRIVATE_KEY}" ]; then
             KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
             printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback \
               --passphrase-fd 0 --armor --detach-sign --local-user "${KEY_ID}" \
               --output SHA256SUMS.txt.asc SHA256SUMS.txt
+            if [ -f latest.json ]; then
+              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 --armor --detach-sign --local-user "${KEY_ID}" \
+                --output latest.json.asc latest.json
+            fi
           fi
 
-          # Keyless Sigstore Cosign signature bundle (.sigstore.json) for EVERY asset + SHA256SUMS.txt
+          # Keyless Sigstore Cosign signature bundle (.sigstore.json) for EVERY asset + SHA256SUMS.txt + latest.json
           for asset in *; do
             [ -f "$asset" ] || continue
             case "$asset" in
@@ -472,6 +536,7 @@ jobs:
             release-assets/*.exe
             release-assets/*.apk
             release-assets/audioshare-ultra-cli-linux-x86_64
+            release-assets/latest.json
             release-assets/SHA256SUMS.txt
 
       - name: Create pre-release / release
