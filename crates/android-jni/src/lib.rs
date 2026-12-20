@@ -33,7 +33,8 @@ pub use sidetone::{
 use party_tx::{
     db_to_tenths, format_party_peers_snapshot, parse_party_peer_ip, party_peer_trims_store,
     sanitize_party_peer_delay_trim_ms, sanitize_party_peer_gain_db, PartyPeerTrim,
-    PARTY_DESIRED_BITRATE_KBPS, PARTY_DESIRED_CODEC_PROFILE, PARTY_PEER_TRIMS_GEN,
+    MAX_PARTY_PEER_TRIMS, PARTY_DESIRED_BITRATE_KBPS, PARTY_DESIRED_CODEC_PROFILE,
+    PARTY_PEER_TRIMS_GEN,
 };
 
 static GLOBAL_ANDROID_CLIENT: RwLock<Option<ClientEngine>> = RwLock::new(None);
@@ -304,11 +305,21 @@ pub fn android_set_party_peer_trim(peer_ip: &str, gain_db: f32, delay_trim_ms: i
     };
     let clean_gain = sanitize_party_peer_gain_db(gain_db);
     let clean_delay = sanitize_party_peer_delay_trim_ms(delay_trim_ms);
-    {
+    let changed = {
         let mut guard = party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(ip, PartyPeerTrim { gain_db: clean_gain, delay_trim_ms: clean_delay });
+        if clean_gain == 0.0 && clean_delay == 0 {
+            guard.remove(&ip).is_some()
+        } else {
+            if !guard.contains_key(&ip) && guard.len() >= MAX_PARTY_PEER_TRIMS {
+                return false;
+            }
+            guard.insert(ip, PartyPeerTrim { gain_db: clean_gain, delay_trim_ms: clean_delay });
+            true
+        }
+    };
+    if changed {
+        PARTY_PEER_TRIMS_GEN.fetch_add(1, Ordering::Release);
     }
-    PARTY_PEER_TRIMS_GEN.fetch_add(1, Ordering::Release);
     with_mic_tx(|tx| {
         let mut snap = tx
             .party_telemetry

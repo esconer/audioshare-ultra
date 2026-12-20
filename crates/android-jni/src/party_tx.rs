@@ -36,6 +36,7 @@ pub(crate) static PARTY_DESIRED_BITRATE_KBPS: AtomicU16 = AtomicU16::new(256);
 
 /// Per-peer Party gain (dB) and delay trim (ms) keyed by peer IP so user trims
 /// survive brief reconnects and can be updated from JNI without blocking the RT TX thread.
+pub(crate) const MAX_PARTY_PEER_TRIMS: usize = 64;
 pub(crate) static PARTY_PEER_TRIMS: OnceLock<Mutex<HashMap<IpAddr, PartyPeerTrim>>> = OnceLock::new();
 pub(crate) static PARTY_PEER_TRIMS_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -1018,6 +1019,22 @@ impl AdbMicTxQueue {
     }
 }
 
+pub(crate) fn connect_adb_mic_tcp_filtered(
+    target: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&target, timeout)?;
+    if let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) {
+        if local == peer {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "rejected loopback TCP self-connect",
+            ));
+        }
+    }
+    Ok(stream)
+}
+
 pub(crate) struct AdbMicTcpSender {
     pub(crate) queue: Arc<AdbMicTxQueue>,
     pub(crate) running: Arc<AtomicBool>,
@@ -1043,7 +1060,7 @@ impl AdbMicTcpSender {
                             .unwrap_or(true)
                     {
                         last_attempt = Some(Instant::now());
-                        if let Ok(s) = TcpStream::connect_timeout(&target, Duration::from_millis(250)) {
+                        if let Ok(s) = connect_adb_mic_tcp_filtered(target, Duration::from_millis(250)) {
                             let _ = s.set_nodelay(true);
                             let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
                             #[cfg(target_os = "android")]

@@ -1982,3 +1982,109 @@ fn android_set_mic_sidetone_config_clamps_gain() {
     assert!(!GLOBAL_SIDETONE_CONFIG.is_active());
 }
 
+#[test]
+fn connect_adb_mic_tcp_filtered_accepts_listener_and_rejects_closed_port() {
+    use crate::party_tx::connect_adb_mic_tcp_filtered;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::time::Duration;
+
+    // Live loopback listener must succeed.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+    let live_addr = listener.local_addr().expect("listener local_addr");
+    let stream = connect_adb_mic_tcp_filtered(live_addr, Duration::from_millis(250))
+        .expect("connect to live loopback listener should succeed");
+    assert_ne!(stream.local_addr().ok(), stream.peer_addr().ok());
+    drop(stream);
+    drop(listener);
+
+    // Closed loopback port must fail and never self-connect across 25 attempts.
+    let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
+    let closed_addr: SocketAddr = closed_listener.local_addr().expect("closed local_addr");
+    drop(closed_listener);
+
+    for attempt in 0..25 {
+        let res = connect_adb_mic_tcp_filtered(closed_addr, Duration::from_millis(100));
+        assert!(
+            res.is_err(),
+            "attempt {attempt}: expected Err for closed loopback port {closed_addr}, got Ok"
+        );
+    }
+}
+
+#[test]
+fn android_set_party_peer_trim_enforces_cap_and_frees_neutral_slot() {
+    use crate::party_tx::{party_peer_trims_store, MAX_PARTY_PEER_TRIMS, PARTY_PEER_TRIMS_GEN};
+    use std::net::IpAddr;
+    use std::sync::atomic::Ordering;
+
+    let _guard = PARTY_TRIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Start from a clean store so cap assertions are deterministic.
+    {
+        let mut guard = party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    let make_ip = |i: usize| format!("10.99.0.{}", i + 1);
+
+    // Fill to MAX_PARTY_PEER_TRIMS with distinct non-neutral trims.
+    for i in 0..MAX_PARTY_PEER_TRIMS {
+        assert!(
+            android_set_party_peer_trim(&make_ip(i), -3.0, 5),
+            "expected insert {i} to succeed under cap"
+        );
+    }
+    assert_eq!(
+        party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner()).len(),
+        MAX_PARTY_PEER_TRIMS
+    );
+
+    // 65th distinct non-neutral IP must be rejected without inserting or bumping generation.
+    let gen_before_reject = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+    let overflow_ip = make_ip(MAX_PARTY_PEER_TRIMS);
+    assert!(!android_set_party_peer_trim(&overflow_ip, -6.0, 10));
+    assert_eq!(
+        PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire),
+        gen_before_reject,
+        "rejected overflow insert must not bump generation"
+    );
+    let overflow_parsed: IpAddr = overflow_ip.parse().unwrap();
+    assert!(!party_peer_trims_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&overflow_parsed));
+
+    // Updating an existing IP while at cap must succeed and bump generation.
+    let gen_before_update = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+    assert!(android_set_party_peer_trim(&make_ip(0), -9.0, 12));
+    assert!(PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire) > gen_before_update);
+
+    // Resetting an existing IP to neutral (0.0, 0) must remove it, free a slot, and bump generation.
+    let gen_before_reset = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+    assert!(android_set_party_peer_trim(&make_ip(0), 0.0, 0));
+    assert!(PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire) > gen_before_reset);
+    assert_eq!(
+        party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner()).len(),
+        MAX_PARTY_PEER_TRIMS - 1
+    );
+
+    // Resetting an absent IP to neutral returns true without bumping generation.
+    let gen_before_noop_reset = PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire);
+    assert!(android_set_party_peer_trim(&make_ip(0), 0.0, 0));
+    assert_eq!(
+        PARTY_PEER_TRIMS_GEN.load(Ordering::Acquire),
+        gen_before_noop_reset
+    );
+
+    // Now the previously rejected overflow IP fits into the freed slot.
+    assert!(android_set_party_peer_trim(&overflow_ip, -6.0, 10));
+    assert_eq!(
+        party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner()).len(),
+        MAX_PARTY_PEER_TRIMS
+    );
+
+    // Clean up so other tests aren't affected.
+    party_peer_trims_store().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+
