@@ -555,6 +555,122 @@ impl AudioShareApp {
 
             ui.add_space(8.0);
             ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Updates")
+                    .size(12.5)
+                    .strong()
+                    .color(p.ink_primary),
+            );
+            ui.add_space(2.0);
+            if uw::setting_switch_row(
+                ui,
+                dark,
+                "Check for updates automatically",
+                "Opt-in: checks GitHub Releases at most once every 24h on startup while idle",
+                &mut self.auto_check_updates,
+            ) {
+                self.save_persistent_config();
+            }
+            ui.add_space(4.0);
+            let mut action_check_now = false;
+            let mut action_install: Option<(super::updater::UpdateAsset, super::updater::InstallCapability)> =
+                None;
+            let mut action_open_url: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                let busy = self.update_check_in_flight || self.update_install_in_flight;
+                let check_lbl = if self.update_check_in_flight {
+                    "Checking…"
+                } else {
+                    "Check Now"
+                };
+                if ui.add_enabled(!busy, egui::Button::new(check_lbl)).clicked() {
+                    action_check_now = true;
+                }
+                match &self.update_status {
+                    super::updater::UpdateUiStatus::Idle => {}
+                    super::updater::UpdateUiStatus::Checking => {
+                        uw::status_pill(
+                            ui,
+                            "Checking…",
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                    }
+                    super::updater::UpdateUiStatus::UpToDate { checked_version } => {
+                        uw::status_pill(
+                            ui,
+                            &format!("Up to date (v{checked_version})"),
+                            p.ok_bg,
+                            p.ok_fg,
+                        );
+                    }
+                    super::updater::UpdateUiStatus::Available(offer) => {
+                        uw::status_pill(
+                            ui,
+                            &format!("Update available: v{}", offer.version),
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                        if offer.capability.can_self_install() {
+                            if let Some(asset) = &offer.asset {
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            egui::RichText::new("Install & Restart")
+                                                .strong()
+                                                .color(p.ink_primary),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    action_install =
+                                        Some((asset.clone(), offer.capability.clone()));
+                                }
+                            }
+                        } else if ui
+                            .button(
+                                egui::RichText::new("Open Release Page")
+                                    .strong()
+                                    .color(p.sig_cyan),
+                            )
+                            .on_hover_text(&offer.release_url)
+                            .clicked()
+                        {
+                            action_open_url = Some(offer.release_url.clone());
+                        }
+                    }
+                    super::updater::UpdateUiStatus::Installing => {
+                        uw::status_pill(
+                            ui,
+                            "Downloading & verifying…",
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                    }
+                    super::updater::UpdateUiStatus::InstalledPendingExit => {
+                        uw::status_pill(ui, "Update installed — restarting…", p.ok_bg, p.ok_fg);
+                    }
+                    super::updater::UpdateUiStatus::Error(err) => {
+                        uw::status_pill(ui, &format!("Error: {err}"), p.warn_bg, p.warn_fg);
+                    }
+                }
+            });
+            if action_check_now {
+                self.dispatch_update_check(ctx);
+            }
+            if let Some((asset, cap)) = action_install {
+                self.dispatch_update_install(asset, cap, ctx);
+            }
+            if let Some(url) = action_open_url {
+                if let Err(err) = super::updater::open_release_page(&url) {
+                    self.show_toast(err);
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
             ui.label(
                 egui::RichText::new(format!(
                     "AudioShare Ultra v{} ({}/{})",

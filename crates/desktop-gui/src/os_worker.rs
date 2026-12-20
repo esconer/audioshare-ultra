@@ -24,6 +24,10 @@ use super::state::{
     format_phone_mic_listening_status, format_snapshot_export_status, snapshot_export_dir,
     write_snapshot_wav_to_dir,
 };
+use super::updater::{
+    download_and_apply_update, fetch_latest_manifest, now_epoch_secs, InstallCapability,
+    UpdateAsset, UpdateCheckOutcome, UpdateUiStatus,
+};
 use super::AudioShareApp;
 
 /// Results sent back from detached workers that run blocking OS/engine
@@ -73,6 +77,13 @@ pub(crate) enum BgTaskResult {
     },
     VbCableScan {
         detected_device: Option<String>,
+    },
+    UpdateCheckDone {
+        result: Result<UpdateCheckOutcome, String>,
+        checked_at_epoch_secs: u64,
+    },
+    UpdateInstallDone {
+        result: Result<String, String>,
     },
 }
 
@@ -165,6 +176,48 @@ impl AudioShareApp {
             || self.phone_mic_task_in_flight
             || self.snapshot_export_in_flight
             || self.vbcable_scan_in_flight
+            || self.update_check_in_flight
+            || self.update_install_in_flight
+    }
+
+    pub(crate) fn dispatch_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_check_in_flight || self.update_install_in_flight {
+            return;
+        }
+        self.update_check_in_flight = true;
+        self.update_status = UpdateUiStatus::Checking;
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        let current_version = env!("CARGO_PKG_VERSION");
+        std::thread::spawn(move || {
+            let result = fetch_latest_manifest(current_version);
+            let checked_at_epoch_secs = now_epoch_secs();
+            let _ = tx.send(BgTaskResult::UpdateCheckDone {
+                result,
+                checked_at_epoch_secs,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(crate) fn dispatch_update_install(
+        &mut self,
+        asset: UpdateAsset,
+        cap: InstallCapability,
+        ctx: &egui::Context,
+    ) {
+        if self.update_install_in_flight || self.update_check_in_flight {
+            return;
+        }
+        self.update_install_in_flight = true;
+        self.update_status = UpdateUiStatus::Installing;
+        let tx = self.bg_task_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = download_and_apply_update(&asset, &cap);
+            let _ = tx.send(BgTaskResult::UpdateInstallDone { result });
+            ctx_clone.request_repaint();
+        });
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -652,6 +705,45 @@ impl AudioShareApp {
                 }
                 false
             }
+            BgTaskResult::UpdateCheckDone {
+                result,
+                checked_at_epoch_secs,
+            } => {
+                self.update_check_in_flight = false;
+                match result {
+                    Ok(UpdateCheckOutcome::UpToDate { checked_version }) => {
+                        self.last_update_check_epoch_secs = checked_at_epoch_secs;
+                        self.save_persistent_config();
+                        self.update_status = UpdateUiStatus::UpToDate { checked_version };
+                    }
+                    Ok(UpdateCheckOutcome::Available(offer)) => {
+                        self.last_update_check_epoch_secs = checked_at_epoch_secs;
+                        self.save_persistent_config();
+                        let ver = offer.version.clone();
+                        self.update_status = UpdateUiStatus::Available(offer);
+                        self.show_toast(format!("Update available: v{ver}"));
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateUiStatus::Error(err);
+                    }
+                }
+                false
+            }
+            BgTaskResult::UpdateInstallDone { result } => {
+                self.update_install_in_flight = false;
+                match result {
+                    Ok(msg) => {
+                        self.update_status = UpdateUiStatus::InstalledPendingExit;
+                        self.force_quit = true;
+                        self.show_toast(msg);
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateUiStatus::Error(err.clone());
+                        self.show_toast(err);
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -666,6 +758,11 @@ impl AudioShareApp {
             // A result may have arrived while the idle Host tab had no
             // repaint scheduled; make sure the banner gets drawn.
             ctx.request_repaint();
+        }
+        if matches!(self.update_status, UpdateUiStatus::InstalledPendingExit) {
+            self.force_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         if needs_app_restore || (self.pending_restore_all_apps && !self.app_route_task_in_flight) {
             let deferred = self.pending_restore_deferred_module.take();
@@ -708,6 +805,8 @@ impl AudioShareApp {
         self.phone_mic_task_in_flight = false;
         self.snapshot_export_in_flight = false;
         self.vbcable_scan_in_flight = false;
+        self.update_check_in_flight = false;
+        self.update_install_in_flight = false;
         self.tray.shutdown();
 
         if self.lipsync_tracker.needs_shutdown_reset() {

@@ -2614,3 +2614,204 @@ fn test_sync_host_telemetry_controls_preserves_usb_ll_across_balanced_audiophile
         2
     );
 }
+
+#[test]
+fn test_updater_sha256_nist_vectors() {
+    assert_eq!(
+        updater::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        updater::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        updater::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(
+        updater::sha256_hex(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        ),
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    );
+    assert_eq!(
+        updater::sha256_hex(&vec![b'a'; 1000]),
+        "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "audioshare-updater-sha256-test-{}.bin",
+        std::process::id()
+    ));
+    let payload = b"audioshare-ultra-sha256-file-test-payload";
+    std::fs::write(&tmp_path, payload).expect("write temp payload");
+    let file_hash = updater::sha256_file_hex(&tmp_path).expect("hash temp file");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(file_hash, updater::sha256_hex(payload));
+}
+
+#[test]
+fn test_updater_semver_and_comparison() {
+    assert_eq!(updater::parse_semver("1.2.3"), Some((1, 2, 3)));
+    assert_eq!(updater::parse_semver("v1.2.3"), Some((1, 2, 3)));
+    assert_eq!(updater::parse_semver("V10.0.4-rc1"), Some((10, 0, 4)));
+    assert_eq!(updater::parse_semver("1.2.3+build.99"), Some((1, 2, 3)));
+    assert_eq!(updater::parse_semver("  v2.0.1-beta.2  "), Some((2, 0, 1)));
+    assert_eq!(updater::parse_semver("1.2"), None);
+    assert_eq!(updater::parse_semver("1.2.3.4"), None);
+    assert_eq!(updater::parse_semver("v1.x.3"), None);
+    assert_eq!(updater::parse_semver(""), None);
+
+    assert!(updater::is_newer_version("1.3.0", "1.2.9"));
+    assert!(updater::is_newer_version("v2.0.0", "1.99.99"));
+    assert!(updater::is_newer_version("1.2.4-rc1", "1.2.3"));
+    assert!(!updater::is_newer_version("1.2.3", "1.2.3"));
+    assert!(!updater::is_newer_version("1.2.2", "1.2.3"));
+    assert!(!updater::is_newer_version("invalid", "1.2.3"));
+}
+
+#[test]
+fn test_updater_url_pinning() {
+    assert!(updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/latest/download/latest.json"
+    ));
+    assert!(updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/download/v1.4.0/audioshare-ultra-x86_64.AppImage"
+    ));
+    assert!(updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0"
+    ));
+
+    // Reject HTTP, wrong host, empty suffix, traversal, whitespace, query, fragment, backslash.
+    assert!(!updater::is_pinned_release_url(
+        "http://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://evil.example.com/esconer/audioshare-ultra/releases/tag/v1.4.0"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/other/audioshare-ultra/releases/tag/v1.4.0"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/../../other/repo"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0?redirect=1"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0#frag"
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0 "
+    ));
+    assert!(!updater::is_pinned_release_url(
+        "https://github.com/esconer/audioshare-ultra/releases/tag\\v1.4.0"
+    ));
+}
+
+#[test]
+fn test_updater_manifest_parsing() {
+    let valid = r#"{
+  "schema_version": 1,
+  "version": "1.4.0",
+  "tag": "v1.4.0",
+  "published_at": "2026-12-20T00:00:00Z",
+  "release_url": "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0",
+  "assets": {
+    "windows_x64": {
+      "name": "audioshare-ultra-windows-x64.exe",
+      "url": "https://github.com/esconer/audioshare-ultra/releases/download/v1.4.0/audioshare-ultra-windows-x64.exe",
+      "sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+      "size": 123456
+    },
+    "linux_appimage_x64": {
+      "name": "audioshare-ultra-x86_64.AppImage",
+      "url": "https://github.com/esconer/audioshare-ultra/releases/download/v1.4.0/audioshare-ultra-x86_64.AppImage",
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "size": 654321
+    },
+    "android_apk": null
+  }
+}"#;
+    let m = updater::parse_latest_manifest(valid).expect("valid manifest must parse");
+    assert_eq!(m.version, "1.4.0");
+    assert_eq!(m.tag, "v1.4.0");
+    let win = m.windows_x64.expect("windows asset present");
+    assert_eq!(win.size, 123456);
+    assert_eq!(
+        win.sha256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert!(m.linux_appimage_x64.is_some());
+    assert!(m.android_apk.is_none());
+
+    // Reject unpinned release_url
+    let bad_release_url = valid.replace(
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0",
+        "https://evil.example.com/tag/v1.4.0",
+    );
+    assert!(updater::parse_latest_manifest(&bad_release_url).is_err());
+
+    // Reject unpinned asset url
+    let bad_asset_url = valid.replace(
+        "https://github.com/esconer/audioshare-ultra/releases/download/v1.4.0/audioshare-ultra-windows-x64.exe",
+        "http://github.com/esconer/audioshare-ultra/releases/download/v1.4.0/audioshare-ultra-windows-x64.exe",
+    );
+    assert!(updater::parse_latest_manifest(&bad_asset_url).is_err());
+
+    // Reject short / non-hex sha256
+    let bad_sha = valid.replace(
+        "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+        "not-a-valid-sha256",
+    );
+    assert!(updater::parse_latest_manifest(&bad_sha).is_err());
+
+    // Reject malformed JSON
+    assert!(updater::parse_latest_manifest("{bad json").is_err());
+    // Reject wrong schema_version
+    assert!(updater::parse_latest_manifest(&valid.replace("\"schema_version\": 1", "\"schema_version\": 2")).is_err());
+}
+
+#[test]
+fn test_updater_auto_check_24h_throttle() {
+    let day = updater::UPDATE_CHECK_INTERVAL_SECS;
+    // Disabled -> never check even on first launch or after 10 days.
+    assert!(!updater::should_auto_check(false, true, 0, 1_000_000));
+    assert!(!updater::should_auto_check(false, true, 100, 100 + day * 10));
+    // Active stream -> never auto-check.
+    assert!(!updater::should_auto_check(true, false, 0, 1_000_000));
+    // Enabled + idle + never checked -> check.
+    assert!(updater::should_auto_check(true, true, 0, 1_000_000));
+    // Enabled + idle + checked recently -> skip.
+    assert!(!updater::should_auto_check(true, true, 1_000_000, 1_000_000 + day - 1));
+    // Enabled + idle + 24h elapsed -> check.
+    assert!(updater::should_auto_check(true, true, 1_000_000, 1_000_000 + day));
+    // Clock skew backward -> saturating_sub yields 0 -> skip.
+    assert!(!updater::should_auto_check(true, true, 1_000_000, 999_000));
+}
+
+#[test]
+fn test_updater_settings_round_trip_and_defaults() {
+    let mut app = AudioShareApp::test_instance();
+    assert!(!app.auto_check_updates);
+    assert_eq!(app.last_update_check_epoch_secs, 0);
+
+    // Legacy config without updater keys keeps strict opt-in default OFF.
+    app.parse_config_string("dark_mode=true\n");
+    assert!(!app.auto_check_updates);
+    assert_eq!(app.last_update_check_epoch_secs, 0);
+
+    // Round-trip serialize -> parse.
+    app.auto_check_updates = true;
+    app.last_update_check_epoch_secs = 1_766_200_000;
+    let serialized = app.format_persistent_config();
+
+    let mut reloaded = AudioShareApp::test_instance();
+    reloaded.parse_config_string(&serialized);
+    assert!(reloaded.auto_check_updates);
+    assert_eq!(reloaded.last_update_check_epoch_secs, 1_766_200_000);
+}

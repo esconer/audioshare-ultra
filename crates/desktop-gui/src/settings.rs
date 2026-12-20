@@ -78,7 +78,9 @@ impl AudioShareApp {
              manual_lipsync_trim_ms={}\n\
              enable_volume_mirror={}\n\
              phone_rx_rnnoise={}\n\
-             phone_rx_ptt_mode={}\n",
+             phone_rx_ptt_mode={}\n\
+             auto_check_updates={}\n\
+             last_update_check_epoch_secs={}\n",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,
@@ -112,6 +114,8 @@ impl AudioShareApp {
             self.enable_volume_mirror,
             self.phone_rx_rnnoise,
             self.phone_rx_ptt_mode,
+            self.auto_check_updates,
+            self.last_update_check_epoch_secs,
         )
     }
 
@@ -258,6 +262,12 @@ impl AudioShareApp {
                     "enable_volume_mirror" => self.enable_volume_mirror = v.trim() == "true",
                     "phone_rx_rnnoise" => self.phone_rx_rnnoise = v.trim() == "true",
                     "phone_rx_ptt_mode" => self.phone_rx_ptt_mode = v.trim() == "true",
+                    "auto_check_updates" => self.auto_check_updates = v.trim() == "true",
+                    "last_update_check_epoch_secs" => {
+                        if let Ok(n) = v.trim().parse::<u64>() {
+                            self.last_update_check_epoch_secs = n;
+                        }
+                    }
                     _ => {}
                 }
             }

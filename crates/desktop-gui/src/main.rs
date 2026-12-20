@@ -8,6 +8,7 @@ mod settings_views;
 mod state;
 mod tray;
 mod ui_widgets;
+mod updater;
 mod vbcable;
 
 use std::borrow::Cow;
@@ -317,6 +318,11 @@ struct AudioShareApp {
     minimize_on_close: bool,
     autostart_stream_on_launch: bool,
     os_boot_autostart: bool,
+    auto_check_updates: bool,
+    last_update_check_epoch_secs: u64,
+    update_status: updater::UpdateUiStatus,
+    update_check_in_flight: bool,
+    update_install_in_flight: bool,
     force_quit: bool,
     #[cfg(test)]
     config_save_count: std::cell::Cell<usize>,
@@ -475,6 +481,11 @@ impl AudioShareApp {
             minimize_on_close: true,
             autostart_stream_on_launch: false,
             os_boot_autostart: false,
+            auto_check_updates: false,
+            last_update_check_epoch_secs: 0,
+            update_status: updater::UpdateUiStatus::Idle,
+            update_check_in_flight: false,
+            update_install_in_flight: false,
             force_quit: false,
             #[cfg(test)]
             config_save_count: std::cell::Cell::new(0),
@@ -583,9 +594,18 @@ impl AudioShareApp {
         } else {
             app.pairing_pin = Self::generate_initial_pairing_pin();
         }
+        updater::cleanup_stale_old_binary();
         let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
         if app.autostart_stream_on_launch || launched_via_autostart {
             app.toggle_host(Some(ctx));
+        }
+        if updater::should_auto_check(
+            app.auto_check_updates,
+            !app.any_stream_active(),
+            app.last_update_check_epoch_secs,
+            updater::now_epoch_secs(),
+        ) {
+            app.dispatch_update_check(ctx);
         }
         app
     }
