@@ -112,22 +112,23 @@ enum Commands {
 #[derive(Debug, clap::Args, Clone, PartialEq, Eq)]
 struct HostArgs {
     /// Emit a built-in test tone instead of live system audio capture
-    #[arg(long)]
+    #[arg(long, overrides_with = "test_tone")]
     test_tone: bool,
     /// Optimize host framing for wired USB ADB or USB Tethering (1 sf / 2.5 ms)
-    #[arg(long)]
+    #[arg(long, overrides_with = "usb")]
     usb: bool,
     /// Use the zero-lookahead pure-Rust VBR fallback instead of Opus RLD
-    #[arg(long)]
+    #[arg(long, overrides_with = "vbr")]
     vbr: bool,
     /// Route system audio through the virtual speaker
-    #[arg(long)]
+    #[arg(long, overrides_with = "virtual_speaker")]
     virtual_speaker: bool,
     /// Encrypt the session with the given pairing PIN
     #[arg(
         long = "pin",
         value_name = "PIN",
         action = ArgAction::Append,
+        allow_hyphen_values = true,
         value_parser = parse_pin_value
     )]
     pins: Vec<String>,
@@ -141,7 +142,7 @@ struct HostArgs {
     )]
     preset: StreamPreset,
     /// Show the live component latency breakdown (alias: --debug)
-    #[arg(long = "latency-debug", alias = "debug")]
+    #[arg(long = "latency-debug", alias = "debug", overrides_with = "latency_debug")]
     latency_debug: bool,
     /// Start the zero-install browser WebAudio party listener on the given TCP port (0 = ephemeral)
     #[arg(long = "web-listener", value_name = "PORT")]
@@ -162,6 +163,7 @@ struct ClientArgs {
         long = "pin",
         value_name = "PIN",
         action = ArgAction::Append,
+        allow_hyphen_values = true,
         value_parser = parse_pin_value
     )]
     pins: Vec<String>,
@@ -175,17 +177,17 @@ struct ClientArgs {
     )]
     preset: StreamPreset,
     /// Show the live component latency breakdown (alias: --debug)
-    #[arg(long = "latency-debug", alias = "debug")]
+    #[arg(long = "latency-debug", alias = "debug", overrides_with = "latency_debug")]
     latency_debug: bool,
 }
 
 #[derive(Debug, clap::Args, Clone, Copy, PartialEq, Eq)]
 struct BenchmarkArgs {
     /// Also benchmark Opus RLD codec
-    #[arg(long = "opus")]
+    #[arg(long = "opus", overrides_with = "include_opus")]
     include_opus: bool,
     /// Emit machine-readable JSON output on stdout
-    #[arg(long = "json")]
+    #[arg(long = "json", overrides_with = "json")]
     json: bool,
 }
 
@@ -201,10 +203,10 @@ struct SoakArgs {
     #[arg(long = "loss-pct", default_value_t = 3, value_parser = parse_soak_loss_pct)]
     loss_pct: u32,
     /// Use Opus RLD codec instead of LPC+FEC
-    #[arg(long = "opus")]
+    #[arg(long = "opus", overrides_with = "use_opus")]
     use_opus: bool,
     /// Emit machine-readable JSON output on stdout
-    #[arg(long = "json")]
+    #[arg(long = "json", overrides_with = "json")]
     json: bool,
 }
 
@@ -214,7 +216,7 @@ struct DiscoverArgs {
     #[arg(long = "timeout-ms", default_value_t = 2000, value_parser = parse_discover_timeout_ms)]
     timeout_ms: u64,
     /// Emit machine-readable JSON output on stdout
-    #[arg(long = "json")]
+    #[arg(long = "json", overrides_with = "json")]
     json: bool,
 }
 
@@ -230,7 +232,7 @@ struct SonarArgs {
     #[arg(long = "noise", default_value_t = 0.01, value_parser = parse_sonar_noise)]
     noise: f32,
     /// Emit machine-readable JSON output on stdout
-    #[arg(long = "json")]
+    #[arg(long = "json", overrides_with = "json")]
     json: bool,
 }
 
@@ -2751,5 +2753,127 @@ mod tests {
         let sub = cmd.find_subcommand_mut("host").expect("host subcommand");
         let help = sub.render_help().to_string();
         assert!(help.contains("--pin"), "host --help must show host-specific flags");
+    }
+
+    #[test]
+    fn test_clap_hyphen_pins_and_repeated_bool_flags_parity() {
+        let host_pin = match Cli::try_parse_from(["as-ultra", "host", "--pin", "-1234"])
+            .expect("host --pin -1234 should parse")
+            .command
+        {
+            Some(Commands::Host(h)) => h,
+            other => panic!("expected Host, got {other:?}"),
+        };
+        assert_eq!(host_pin.pins.last().map(|s| s.as_str()), Some("-1234"));
+
+        let client_pin = match Cli::try_parse_from([
+            "as-ultra",
+            "client",
+            "127.0.0.1:65530",
+            "--pin",
+            "-1234",
+        ])
+        .expect("client --pin -1234 should parse")
+        .command
+        {
+            Some(Commands::Client(c)) => c,
+            other => panic!("expected Client, got {other:?}"),
+        };
+        assert_eq!(client_pin.pins.last().map(|s| s.as_str()), Some("-1234"));
+
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pin", "--usb"]).is_err());
+        assert!(Cli::try_parse_from(["as-ultra", "host", "--pin", "-h"]).is_err());
+
+        let host_dup = match Cli::try_parse_from([
+            "as-ultra",
+            "host",
+            "--test-tone",
+            "--test-tone",
+            "--usb",
+            "--usb",
+            "--vbr",
+            "--vbr",
+            "--virtual-speaker",
+            "--virtual-speaker",
+            "--latency-debug",
+            "--debug",
+        ])
+        .expect("host duplicate bool flags should parse")
+        .command
+        {
+            Some(Commands::Host(h)) => h,
+            other => panic!("expected Host, got {other:?}"),
+        };
+        assert!(host_dup.test_tone);
+        assert!(host_dup.usb);
+        assert!(host_dup.vbr);
+        assert!(host_dup.virtual_speaker);
+        assert!(host_dup.latency_debug);
+
+        let client_dup = match Cli::try_parse_from([
+            "as-ultra",
+            "client",
+            "--latency-debug",
+            "--debug",
+        ])
+        .expect("client duplicate bool flags should parse")
+        .command
+        {
+            Some(Commands::Client(c)) => c,
+            other => panic!("expected Client, got {other:?}"),
+        };
+        assert!(client_dup.latency_debug);
+
+        let bench_dup = match Cli::try_parse_from([
+            "as-ultra",
+            "benchmark",
+            "--opus",
+            "--opus",
+            "--json",
+            "--json",
+        ])
+        .expect("benchmark duplicate bool flags should parse")
+        .command
+        {
+            Some(Commands::Benchmark(b)) => b,
+            other => panic!("expected Benchmark, got {other:?}"),
+        };
+        assert!(bench_dup.include_opus);
+        assert!(bench_dup.json);
+
+        let soak_dup = match Cli::try_parse_from([
+            "as-ultra",
+            "soak",
+            "--opus",
+            "--opus",
+            "--json",
+            "--json",
+        ])
+        .expect("soak duplicate bool flags should parse")
+        .command
+        {
+            Some(Commands::Soak(s)) => s,
+            other => panic!("expected Soak, got {other:?}"),
+        };
+        assert!(soak_dup.use_opus);
+        assert!(soak_dup.json);
+
+        let discover_dup = match Cli::try_parse_from(["as-ultra", "discover", "--json", "--json"])
+            .expect("discover duplicate bool flags should parse")
+            .command
+        {
+            Some(Commands::Discover(d)) => d,
+            other => panic!("expected Discover, got {other:?}"),
+        };
+        assert!(discover_dup.json);
+
+        let sonar_dup = match Cli::try_parse_from(["as-ultra", "sonar", "--json", "--json"])
+            .expect("sonar duplicate bool flags should parse")
+            .command
+        {
+            Some(Commands::Sonar(s)) => s,
+            other => panic!("expected Sonar, got {other:?}"),
+        };
+        assert!(sonar_dup.json);
     }
 }
