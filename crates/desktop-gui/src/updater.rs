@@ -93,24 +93,19 @@ pub(crate) fn now_epoch_secs() -> u64 {
 }
 
 /// Validates that `url` is a pinned HTTPS GitHub release URL under this repo,
-/// rejecting traversal (`..`), whitespace, control characters, query strings,
-/// fragments, and backslashes.
+/// rejecting traversal (`..`) and enforcing a strict ASCII allowlist so no
+/// shell/`cmd.exe` metacharacters, whitespace, control characters, query
+/// strings, fragments, or backslashes can pass.
 pub(crate) fn is_pinned_release_url(url: &str) -> bool {
     let Some(suffix) = url.strip_prefix(PINNED_RELEASE_URL_PREFIX) else {
         return false;
     };
-    if suffix.is_empty() {
+    if suffix.is_empty() || url.contains("..") {
         return false;
     }
-    if url.contains("..")
-        || url.contains('?')
-        || url.contains('#')
-        || url.contains('\\')
-        || url.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    true
+    suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b'~'))
 }
 
 pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
@@ -633,9 +628,13 @@ pub(crate) fn parse_latest_manifest(json: &str) -> Result<UpdateManifest, String
     let JsonValue::Object(root) = JsonParser::new(json).parse_root()? else {
         return Err("Update manifest root must be a JSON object.".into());
     };
-    if let Some(schema_ver) = json_u64(&root, "schema_version") {
-        if schema_ver != 1 {
+    match json_u64(&root, "schema_version") {
+        Some(1) => {}
+        Some(schema_ver) => {
             return Err(format!("Unsupported manifest schema_version: {schema_ver}."));
+        }
+        None => {
+            return Err("Manifest missing valid integer 'schema_version'.".into());
         }
     }
     let version = json_str(&root, "version")
@@ -739,6 +738,8 @@ pub(crate) fn fetch_latest_manifest(current_version: &str) -> Result<UpdateCheck
             "-fsSL",
             "--proto",
             "=https",
+            "--proto-redir",
+            "=https",
             "--tlsv1.2",
             "--max-time",
             "15",
@@ -837,6 +838,8 @@ pub(crate) fn download_and_apply_update(
         .args([
             "-fsSL",
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--tlsv1.2",
             "--max-time",

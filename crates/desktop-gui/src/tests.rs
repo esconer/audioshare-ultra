@@ -2711,6 +2711,21 @@ fn test_updater_url_pinning() {
     assert!(!updater::is_pinned_release_url(
         "https://github.com/esconer/audioshare-ultra/releases/tag\\v1.4.0"
     ));
+    for bad in [
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0&calc",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0|dir",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0^",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/%PATH%",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/\"v1.4.0\"",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0<x>",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/(v1.4.0)",
+        "https://github.com/esconer/audioshare-ultra/releases/tag/v1.4.0!",
+    ] {
+        assert!(
+            !updater::is_pinned_release_url(bad),
+            "expected URL to be rejected: {bad}"
+        );
+    }
 }
 
 #[test]
@@ -2772,8 +2787,9 @@ fn test_updater_manifest_parsing() {
 
     // Reject malformed JSON
     assert!(updater::parse_latest_manifest("{bad json").is_err());
-    // Reject wrong schema_version
+    // Reject wrong or missing schema_version
     assert!(updater::parse_latest_manifest(&valid.replace("\"schema_version\": 1", "\"schema_version\": 2")).is_err());
+    assert!(updater::parse_latest_manifest(&valid.replace("\"schema_version\": 1,\n", "")).is_err());
 }
 
 #[test]
