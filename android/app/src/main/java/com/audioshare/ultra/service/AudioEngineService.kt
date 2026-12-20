@@ -168,7 +168,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         var isPartyCasting: Boolean
             get() = _sessionStateFlow.value.isPartyCasting
-            private set(value) {
+            internal set(value) {
                 if (_sessionStateFlow.value.isPartyCasting != value) {
                     updateSessionState { it.copy(isPartyCasting = value) }
                 }
@@ -176,7 +176,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         var isPartyCastStarting: Boolean
             get() = _sessionStateFlow.value.isPartyCastStarting
-            private set(value) {
+            internal set(value) {
                 if (_sessionStateFlow.value.isPartyCastStarting != value) {
                     updateSessionState { it.copy(isPartyCastStarting = value) }
                 }
@@ -184,11 +184,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @Volatile
         var activePartyPin: String = ""
-            private set
+            internal set
 
         var isPhoneMicActive: Boolean
             get() = _sessionStateFlow.value.isPhoneMicActive
-            private set(value) {
+            internal set(value) {
                 if (_sessionStateFlow.value.isPhoneMicActive != value) {
                     updateSessionState { it.copy(isPhoneMicActive = value) }
                 }
@@ -196,7 +196,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         var sleepRemainingMinutes: Int
             get() = _sessionStateFlow.value.sleepRemainingMinutes
-            private set(value) {
+            internal set(value) {
                 if (_sessionStateFlow.value.sleepRemainingMinutes != value) {
                     updateSessionState { it.copy(sleepRemainingMinutes = value) }
                 }

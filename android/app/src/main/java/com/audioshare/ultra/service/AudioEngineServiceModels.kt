@@ -1,7 +1,6 @@
 package com.audioshare.ultra.service
 
-import com.audioshare.ultra.service.AudioEngineService.Companion.*
-
+import com.audioshare.ultra.service.AudioEngineService.Companion.isLoopbackHost
 import android.content.ContentValues
 import android.content.Context
 import android.media.AudioAttributes
