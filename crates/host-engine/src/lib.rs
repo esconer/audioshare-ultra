@@ -588,11 +588,19 @@ impl HostEngine {
     fn evict_same_ip_stale_ports(
         map: &mut HashMap<SocketAddr, ConnectedClient>,
         src_addr: SocketAddr,
-    ) {
+    ) -> Vec<SocketAddr> {
         if src_addr.ip().is_loopback() {
-            return;
+            return Vec::new();
         }
-        map.retain(|addr, _| addr.ip() != src_addr.ip() || addr.port() == src_addr.port());
+        let mut evicted = Vec::new();
+        map.retain(|addr, _| {
+            let keep = addr.ip() != src_addr.ip() || addr.port() == src_addr.port();
+            if !keep {
+                evicted.push(*addr);
+            }
+            keep
+        });
+        evicted
     }
 
     /// Count of legacy protocol v2 (`0xA4` / `ASULCTR2`) packets detected by
@@ -1478,7 +1486,17 @@ impl HostEngine {
                             continue;
                         }
                     }
-                    Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                    let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                    let post_count = map.len() + usize::from(!map.contains_key(&src_addr));
+                    for stale in evicted_stale {
+                        audioshare_protocol::diagnostics::info(
+                            "host-clients",
+                            format!(
+                                "replaced stale port {} with {} (total {})",
+                                stale, src_addr, post_count
+                            ),
+                        );
+                    }
                     if !Self::can_admit_client(&map, src_addr) {
                         // At capacity: drop the new join rather than evicting
                         // an existing client mid-stream.
@@ -1662,7 +1680,17 @@ impl HostEngine {
                                     continue;
                                 }
                             }
-                            Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                            let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                            let post_count = map.len() + usize::from(!map.contains_key(&src_addr));
+                            for stale in evicted_stale {
+                                audioshare_protocol::diagnostics::info(
+                                    "host-clients",
+                                    format!(
+                                        "replaced stale port {} with {} (total {})",
+                                        stale, src_addr, post_count
+                                    ),
+                                );
+                            }
                             if !Self::can_admit_client(&map, src_addr) {
                                 // At capacity: feedback from an unknown peer must not
                                 // grow the map, clear kick cooldowns, or execute remote commands.

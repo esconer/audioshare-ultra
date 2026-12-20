@@ -377,6 +377,17 @@ fn aaudio_shrink_target_frames(
 }
 
 #[inline]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn should_skip_bt_route_reopen(
+    want_dolby: bool,
+    bt_active: bool,
+    is_exclusive: bool,
+    is_double_buffered: bool,
+) -> bool {
+    want_dolby || (!bt_active && is_exclusive) || (bt_active && !is_exclusive && is_double_buffered)
+}
+
+#[inline]
 ///   to shared mode, and respects the 300 ms debounce window.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn should_reopen_aaudio_soft(
@@ -751,10 +762,11 @@ impl ClientEngine {
         audioshare_protocol::diagnostics::info(
             "client-connect",
             format!(
-                "connected to {} (pin={}, target_buffer_subframes={}, dolby={})",
+                "connected to {} (pin={}, target_buffer_subframes={}, effective_floor_subframes={}, dolby={})",
                 effective_config.server_addr,
                 if clean_pin.is_some() { "set" } else { "none" },
                 config.target_buffer_subframes,
+                initial_floor_subframes,
                 config.dolby_effects,
             ),
         );
@@ -1545,7 +1557,16 @@ impl ClientEngine {
                     .as_ref()
                     .map(|g| g.is_exclusive())
                     .unwrap_or(false);
-                let skip_bt_route = want_dolby || (!bt_active && is_exclusive);
+                let is_double_buffered = aaudio_guard
+                    .as_ref()
+                    .map(|g| g.is_double_buffered())
+                    .unwrap_or(false);
+                let skip_bt_route = should_skip_bt_route_reopen(
+                    want_dolby,
+                    bt_active,
+                    is_exclusive,
+                    is_double_buffered,
+                );
                 if route_change && skip_bt_route && !hard_reason {
                     last_bt_active = bt_active;
                 }

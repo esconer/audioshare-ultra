@@ -329,6 +329,15 @@ impl AAudioOutputGuard {
         self.granted_sharing_mode == AAUDIO_SHARING_MODE_EXCLUSIVE
     }
 
+    /// True when the active stream already holds at least 2x its HAL burst,
+    /// matching the Bluetooth non-MMAP double-buffered target so a late
+    /// `bt-route` notification does not trigger a redundant second reopen.
+    #[inline]
+    pub fn is_double_buffered(&self) -> bool {
+        self.frames_per_burst > 0
+            && i64::from(self.current_buf_frames) >= i64::from(self.frames_per_burst) * 2
+    }
+
     #[inline]
     pub fn needs_reopen(&self) -> bool {
         if self.ctx_ptr.is_null() {

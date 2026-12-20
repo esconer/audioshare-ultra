@@ -3400,6 +3400,20 @@ fn test_should_reopen_aaudio_soft_dolby_skip_and_exclusive_reclaim() {
 }
 
 #[test]
+fn test_should_skip_bt_route_reopen_avoids_double_open_on_a2dp_connect() {
+    // Reproduces v1.2 log (+510.487s -> +510.788s): disconnect reopen already
+    // yielded shared non-MMAP double-buffered stream (sharing=1, buf=384 >= 2*192).
+    assert!(should_skip_bt_route_reopen(false, true, false, true));
+    // Must still reopen when BT connects if stream is exclusive or only 1x burst.
+    assert!(!should_skip_bt_route_reopen(false, true, true, true));
+    assert!(!should_skip_bt_route_reopen(false, true, false, false));
+    // Dolby ON skips regardless; leaving BT skips when already Exclusive.
+    assert!(should_skip_bt_route_reopen(true, false, false, false));
+    assert!(should_skip_bt_route_reopen(false, false, true, false));
+    assert!(!should_skip_bt_route_reopen(false, false, false, true));
+}
+
+#[test]
 fn test_is_udp_route_error_classifies_roam_errors() {
     use std::io::{Error, ErrorKind};
     assert!(is_udp_route_error(&Error::from(ErrorKind::HostUnreachable)));

@@ -1325,7 +1325,8 @@ fn test_same_ip_reconnect_evicts_stale_port() {
     map.insert(old, client(old));
     map.insert(other, client(other));
 
-    HostEngine::evict_same_ip_stale_ports(&mut map, new);
+    let evicted = HostEngine::evict_same_ip_stale_ports(&mut map, new);
+    assert_eq!(evicted, vec![old], "evicted stale port must be reported for logging");
     assert!(!map.contains_key(&old), "stale port must be evicted");
     assert!(map.contains_key(&other), "other devices must survive");
 
@@ -1334,7 +1335,8 @@ fn test_same_ip_reconnect_evicts_stale_port() {
     let lo2: SocketAddr = "127.0.0.1:50001".parse().unwrap();
     map.insert(lo1, client(lo1));
     map.insert(lo2, client(lo2));
-    HostEngine::evict_same_ip_stale_ports(&mut map, lo2);
+    let lo_evicted = HostEngine::evict_same_ip_stale_ports(&mut map, lo2);
+    assert!(lo_evicted.is_empty(), "loopback peers must not be evicted");
     assert!(map.contains_key(&lo1));
     assert!(map.contains_key(&lo2));
 }
