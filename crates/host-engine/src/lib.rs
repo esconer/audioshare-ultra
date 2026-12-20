@@ -50,9 +50,10 @@ pub use control_plane::{
     should_broadcast_group_sync, stream_preset_for_quality_profile, ConnectedClient,
 };
 pub use dual_tier::{
-    classify_peer_transport_tier, dual_tier_secondary_timestamp_us, plan_dual_tier_fanout,
-    split_peers_by_transport_tier, DualTierFanoutPlan, TxTransportTier,
-    DUAL_TIER_CLEAN_MAX_JITTER_US, DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE,
+    classify_peer_transport_tier, clean_wired_should_split_per_subframe,
+    dual_tier_secondary_timestamp_us, plan_dual_tier_fanout, split_peers_by_transport_tier,
+    DualTierFanoutPlan, TxTransportTier, DUAL_TIER_CLEAN_MAX_JITTER_US,
+    DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE,
 };
 pub use telemetry::{
     is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostTelemetry, NetworkInterfaceInfo,
@@ -3315,7 +3316,12 @@ impl HostEngine {
                         clean_wired_timestamp_offset_us,
                     );
                     let mut clean_sent = false;
-                    match plan_datagram_with_fec(clean_cursor, active_key.is_some(), 0, 0) {
+                    let clean_plan = if clean_wired_should_split_per_subframe(subframes_per_pkt) {
+                        DatagramPlan::SplitPerSubframe
+                    } else {
+                        plan_datagram_with_fec(clean_cursor, active_key.is_some(), 0, 0)
+                    };
+                    match clean_plan {
                         DatagramPlan::Single { .. } => {
                             clean_sent = pack_and_send(
                                 &socket,

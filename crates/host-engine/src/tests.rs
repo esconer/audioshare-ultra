@@ -5648,6 +5648,26 @@ fn test_p8_dual01_split_per_subframe_nonce_disjointness() {
 }
 
 #[test]
+fn test_clean_wired_should_split_per_subframe_and_timestamps() {
+    assert!(!clean_wired_should_split_per_subframe(1));
+    assert!(clean_wired_should_split_per_subframe(2));
+    assert!(clean_wired_should_split_per_subframe(4));
+
+    for &ts in &[0u32, 1, 2, 1_000_000, u32::MAX] {
+        let mut seen = Vec::with_capacity(5);
+        seen.push(ts);
+        for split_idx in 0..4u32 {
+            let sec_ts = dual_tier_secondary_timestamp_us(ts, 1 + split_idx);
+            assert!(
+                !seen.contains(&sec_ts),
+                "duplicate timestamp {sec_ts} for ts={ts}, split_idx={split_idx}"
+            );
+            seen.push(sec_ts);
+        }
+    }
+}
+
+#[test]
 fn test_p8_dual02_all_usb_transition_resets_loss_and_bt_governors() {
     let now = Instant::now();
     let usb_peer: SocketAddr = "127.0.0.1:50501".parse().unwrap();

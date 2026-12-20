@@ -128,3 +128,17 @@ pub const fn dual_tier_secondary_timestamp_us(
     primary_tx_timestamp_us.wrapping_sub(offset_us)
 }
 
+/// Return `true` when the secondary [`TxTransportTier::CleanWired`] lossless
+/// fanout must split a bundled tick into individual 1-subframe datagrams.
+///
+/// Keeping `CleanWired` USB peers on 1-subframe lossless datagrams prevents
+/// wireless bundling (`subframes_per_pkt = 2..4`) from inflating the USB
+/// receiver's `last_pkt_subframe_count` and Gaming jitter-buffer target from
+/// `4 sf (10 ms)` to `6–7 sf (15–17.5 ms)`, while also avoiding MTU
+/// fragmentation. Each split datagram carries a unique `tx_timestamp_us`
+/// offset via [`dual_tier_secondary_timestamp_us`].
+#[inline]
+pub const fn clean_wired_should_split_per_subframe(subframes_per_pkt: usize) -> bool {
+    subframes_per_pkt > 1
+}
+
