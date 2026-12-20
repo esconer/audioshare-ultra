@@ -6838,13 +6838,16 @@ fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
         let fallback_addr = SocketAddr::new(ip, wifi_port);
         client.set_wifi_fallback_target(Some(fallback_addr));
 
-        // Simulate cord-pull: close ADB TCP stream.
+        // Simulate cord-pull: close both the accepted ADB TCP stream and its
+        // listener so `adb_bridge` cannot silently reconnect 400 ms later and
+        // clear `link_lost` before a busy CI `rx_thread` consumes it.
         let t_pull = Instant::now();
         drop(accepted_tcp);
+        drop(tcp_listener);
 
         let mut buf = [0u8; 2048];
         let mut saw_hello = false;
-        let deadline = t_pull + Duration::from_millis(500);
+        let deadline = t_pull + Duration::from_millis(1500);
         while Instant::now() < deadline {
             if let Ok((len, _src)) = wifi_rx.recv_from(&mut buf) {
                 if len == CONTROL_MAGIC_HELLO.len() && &buf[..len] == CONTROL_MAGIC_HELLO {
@@ -6863,8 +6866,9 @@ fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
         let fallback_addr: SocketAddr = format!("192.168.1.99:{wifi_port}").parse().unwrap();
         client.set_wifi_fallback_target(Some(fallback_addr));
         drop(accepted_tcp);
+        drop(tcp_listener);
 
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline && client.active_server_addr() != fallback_addr {
             std::thread::sleep(Duration::from_millis(5));
         }
