@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, v1.2-dev, v1.3-dev, master]
   push:
-    branches: [v1.2-dev, v1.3-refactor]
+    branches: [v1.2-dev, v1.3-dev]
   workflow_dispatch:
 
 permissions:
