@@ -3,6 +3,9 @@ use std::net::SocketAddr;
 
 use audioshare_protocol::sync_and_eq::{LatencySonar, SonarCalibrationSession, SonarLagEstimate};
 use audioshare_protocol::transport::{MockPacketTransport, PacketTransport};
+use audioshare_protocol::wire::StreamPreset;
+use audioshare_sim_tests::engine_sim::{run_sim, CodecChoice, SimConfig, TransportMode};
+use audioshare_sim_tests::signals::SignalKind;
 
 const SAMPLE_RATE: u32 = 48_000;
 
@@ -197,3 +200,83 @@ fn mock_packet_transport_tx_rx_and_fault_injection() {
     assert_eq!(&rx_buf[..n], b"ping");
     assert_eq!(from, peer);
 }
+
+#[test]
+fn v1_3_clean_usb_and_wifi_latency_parity_holds() {
+    let cases = [
+        (
+            "usb_1sf_lossless_clean",
+            SimConfig {
+                name: "v1_3_usb_1sf_lossless_clean".to_string(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::UsbClean,
+                codec: CodecChoice::Lossless16,
+                subframes_per_pkt: 1,
+                duration_sec: 4.0,
+                stream_preset: StreamPreset::Balanced,
+                ..SimConfig::default()
+            },
+        ),
+        (
+            "wifi_2sf_lossless_clean",
+            SimConfig {
+                name: "v1_3_wifi_2sf_lossless_clean".to_string(),
+                signal: SignalKind::MusicLike,
+                transport: TransportMode::WifiClean,
+                codec: CodecChoice::Lossless16,
+                subframes_per_pkt: 2,
+                duration_sec: 4.0,
+                stream_preset: StreamPreset::Balanced,
+                ..SimConfig::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in cases {
+        let r = run_sim(&cfg).report;
+        assert_eq!(r.counters.xruns, 0, "{label}: unexpected xruns");
+        assert_eq!(r.counters.resync_stops, 0, "{label}: unexpected resync_stops");
+        assert_eq!(r.counters.plc_frames, 0, "{label}: unexpected plc_frames");
+        assert!(
+            r.latency.p50_ms <= 16.0,
+            "{label}: lat_p50_ms={:.2} exceeded 16.0 ms ceiling",
+            r.latency.p50_ms
+        );
+        assert!(
+            r.snr_db >= 50.0,
+            "{label}: snr_db={:.2} fell below 50.0 dB floor",
+            r.snr_db
+        );
+    }
+}
+
+#[test]
+fn v1_3_gaming_mode_keeps_low_latency_envelope() {
+    let cfg = SimConfig {
+        name: "v1_3_gaming_wifi_moderate".to_string(),
+        signal: SignalKind::MusicLike,
+        transport: TransportMode::WifiModerate,
+        codec: CodecChoice::SmartAuto,
+        duration_sec: 4.0,
+        stream_preset: StreamPreset::Gaming,
+        ..SimConfig::default()
+    };
+
+    let r = run_sim(&cfg).report;
+    assert_eq!(r.counters.xruns, 0, "gaming_wifi_moderate: unexpected xruns");
+    assert_eq!(
+        r.counters.resync_stops, 0,
+        "gaming_wifi_moderate: unexpected resync_stops"
+    );
+    assert!(
+        r.latency.p50_ms <= 36.0,
+        "gaming_wifi_moderate: lat_p50_ms={:.2} exceeded 36.0 ms ceiling",
+        r.latency.p50_ms
+    );
+    assert!(
+        r.snr_db >= 40.0,
+        "gaming_wifi_moderate: snr_db={:.2} fell below 40.0 dB floor",
+        r.snr_db
+    );
+}
+
