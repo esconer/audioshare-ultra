@@ -6910,18 +6910,21 @@ fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
 fn test_connect_adb_tcp_filtered_rejects_loopback_self_connect() {
     // Rapidly bind-and-drop ephemeral loopback TCP ports and probe them with
     // `connect_adb_tcp_filtered`. On Linux, immediately connecting to a freshly
-    // freed ephemeral port frequently triggers a TCP simultaneous-open
-    // self-connect (`local_addr == peer_addr`) with no listener present; our
-    // filter must reject every such connection as `Err`.
+    // freed ephemeral port can trigger a TCP simultaneous-open self-connect
+    // (`local_addr == peer_addr`) with no listener present; our filter must
+    // never return such a stream. If a parallel test binds the freed port in
+    // the drop-to-connect gap, `local != peer` holds for that real listener.
     for _ in 0..64 {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe TCP listener");
         let addr = probe.local_addr().expect("probe local addr");
         drop(probe);
-        let res = adb_bridge::connect_adb_tcp_filtered(addr, Duration::from_millis(50));
-        assert!(
-            res.is_err(),
-            "connect_adb_tcp_filtered must never succeed against unbound loopback port {addr}"
-        );
+        if let Ok(stream) = adb_bridge::connect_adb_tcp_filtered(addr, Duration::from_millis(50)) {
+            assert_ne!(
+                stream.local_addr().unwrap(),
+                stream.peer_addr().unwrap(),
+                "connect_adb_tcp_filtered must never return a loopback self-connect on {addr}"
+            );
+        }
     }
 
     // Positive control: a real loopback TCP listener must still succeed with
