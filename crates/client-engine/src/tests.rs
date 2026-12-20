@@ -6813,15 +6813,36 @@ fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
         .expect("set read timeout");
     let wifi_port = wifi_rx.local_addr().unwrap().port();
 
-    // Discover a local non-loopback IPv4 if available; fall back to testing
-    // `execute_udp_rebind` directly on loopback if the sandbox has no LAN NIC.
-    let non_loopback_ip = UdpSocket::bind("0.0.0.0:0")
+    // Discover a local non-loopback IPv4 that can actually deliver local UDP
+    // datagrams to `wifi_rx` (on Windows CI runners, Windows Defender Firewall
+    // drops inbound UDP to the non-loopback Azure NIC IP for unsigned test
+    // binaries even when the client successfully rebinds and sends HELLO).
+    let reachable_non_loopback_ip = UdpSocket::bind("0.0.0.0:0")
         .ok()
         .and_then(|s| {
             let _ = s.connect("192.0.2.1:80");
             s.local_addr().ok().map(|a| a.ip())
         })
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .filter(|&ip| {
+            let probe_addr = SocketAddr::new(ip, wifi_port);
+            let Ok(probe_tx) = UdpSocket::bind("0.0.0.0:0") else {
+                return false;
+            };
+            if probe_tx.send_to(b"ASULPRB1", probe_addr).is_err() {
+                return false;
+            }
+            let mut probe_buf = [0u8; 32];
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline {
+                if let Ok((n, _)) = wifi_rx.recv_from(&mut probe_buf) {
+                    if n == 8 && &probe_buf[..n] == b"ASULPRB1" {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
 
     let mut client = ClientEngine::connect(ClientConfig {
         server_addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
@@ -6834,7 +6855,7 @@ fn test_client_engine_adb_eof_triggers_wifi_failover_with_hello() {
 
     let (accepted_tcp, _) = accept_within(&tcp_listener, Duration::from_secs(1), "failover adb");
 
-    if let Some(ip) = non_loopback_ip {
+    if let Some(ip) = reachable_non_loopback_ip {
         let fallback_addr = SocketAddr::new(ip, wifi_port);
         client.set_wifi_fallback_target(Some(fallback_addr));
 
