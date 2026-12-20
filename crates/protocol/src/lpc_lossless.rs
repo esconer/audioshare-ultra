@@ -5184,6 +5184,7 @@ const IMA_NEXT_IDX_1: [[u8; 8]; 89] = {
 /// Precomputed 2-step next ADPCM step index scaled by 64 (row stride of `IMA_NEXT_IDX_2_SCALED`
 /// in `u16` elements), eliminating `shl` from the critical path.
 /// Layout: `IMA_NEXT_IDX_2_SCALED[idx * 64 + ((n0 & 7) << 3) + (n1 & 7)] = next_idx * 64`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const IMA_NEXT_IDX_2_SCALED: [u16; 89 * 64] = {
     let mut table = [0u16; 89 * 64];
     let mut idx = 0usize;
@@ -7121,6 +7122,7 @@ mod tests {
             }
             let mut enc_scalar = [0u8; MAX_LOSSLESS_SUBFRAME_BYTES];
             let n_scalar = encode_lossless_subframe_scalar(&pcm, &mut enc_scalar);
+            let _ = n_scalar;
 
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {

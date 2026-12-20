@@ -1914,7 +1914,7 @@ impl ClockDriftResampler {
         #[cfg(target_arch = "aarch64")]
         {
             // SAFETY: All slices are fixed-size [f32; 20]; NEON is mandatory on AArch64.
-            return unsafe {
+            unsafe {
                 interpolate_sinc_kernel_neon(
                     hist_l.as_ptr(),
                     hist_r.as_ptr(),
@@ -1922,7 +1922,7 @@ impl ClockDriftResampler {
                     row1.as_ptr(),
                     alpha,
                 )
-            };
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         interpolate_sinc_kernel_scalar(hist_l, hist_r, row0, row1, one_minus, alpha)

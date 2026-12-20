@@ -5379,8 +5379,8 @@ unsafe fn wsola_coarse_scan_short_cached_neon(m2_hist_ptr: *const f32) -> (Coars
         let (s8a, s8b) = scan_blk8_neon!(8);
         let (s0a, s0b) = scan_blk8_neon!(0);
 
-        let mut best_sc = vbslq_f32(vceqq_f32(s24a, s24a), s24a, neg_inf);
-        let mut best_lg = vaddq_s32(vdupq_n_s32(72), off2_lo);
+        best_sc = vbslq_f32(vceqq_f32(s24a, s24a), s24a, neg_inf);
+        best_lg = vaddq_s32(vdupq_n_s32(72), off2_lo);
         merge_z!(s24b, vaddq_s32(vdupq_n_s32(72), off2_hi));
         merge_z!(s16a, vaddq_s32(vdupq_n_s32(88), off2_lo));
         merge_z!(s16b, vaddq_s32(vdupq_n_s32(88), off2_hi));
@@ -7378,6 +7378,7 @@ impl ZeroJitterSequencer {
 
     #[inline]
     #[cfg(test)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn refine_pitch_period_local_scalar(&self, center_lag: usize) -> (usize, f32) {
         let template_start = HISTORY_FRAMES - CROSSFADE_FRAMES;
         let tmpl: &[f32; CROSSFADE_FRAMES * 2] = self.history_slice()
@@ -9117,6 +9118,7 @@ mod tests {
             [template_start * 2..(template_start + CROSSFADE_FRAMES) * 2]
             .try_into()
             .unwrap();
+        let _ = tmpl;
 
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
