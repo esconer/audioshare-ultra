@@ -577,6 +577,7 @@ fn sanitize_in_place_f32(buf: &mut [f32]) {
     sanitize_in_place_f32_scalar(buf);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn interpolate_sinc_kernel_scalar(
     hist_l: &[f32; SINC_TAPS],
@@ -632,6 +633,7 @@ fn interpolate_sinc_kernel_scalar(
 /// history+input window (`buf_l`/`buf_r` of length >= `SINC_TAPS + in_avail`).
 /// Eliminates per-sample `copy_within` history shifts and uses the 4-way
 /// unrolled dot product so ARM64 NEON auto-vectorizes cleanly.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
 fn resample_window_scalar(
     buf_l: &[f32],
@@ -700,49 +702,48 @@ unsafe fn interpolate_sinc_kernel_avx2_fma(
     alpha: f32,
 ) -> (f32, f32) {
     unsafe {
-    use core::arch::x86_64::*;
-    // Fixed SINC_TAPS == 20: 8 + 8 (AVX2) + 4 (SSE) taps, all statically in-bounds.
-    let v_om = _mm256_set1_ps(one_minus);
-    let v_al = _mm256_set1_ps(alpha);
+        use core::arch::x86_64::*;
+        let _ = one_minus;
+        // Fixed SINC_TAPS == 20: 8 + 8 (AVX2) + 4 (SSE) taps, all statically in-bounds.
+        let v_al = _mm256_set1_ps(alpha);
 
-    let r0_0 = _mm256_loadu_ps(row0.as_ptr());
-    let r1_0 = _mm256_loadu_ps(row1.as_ptr());
-    let w0 = _mm256_fmadd_ps(r1_0, v_al, _mm256_mul_ps(r0_0, v_om));
-    let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(hist_l.as_ptr()), w0);
-    let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(hist_r.as_ptr()), w0);
+        let r0_0 = _mm256_loadu_ps(row0.as_ptr());
+        let r1_0 = _mm256_loadu_ps(row1.as_ptr());
+        let w0 = _mm256_fmadd_ps(_mm256_sub_ps(r1_0, r0_0), v_al, r0_0);
+        let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(hist_l.as_ptr()), w0);
+        let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(hist_r.as_ptr()), w0);
 
-    let r0_1 = _mm256_loadu_ps(row0.as_ptr().add(8));
-    let r1_1 = _mm256_loadu_ps(row1.as_ptr().add(8));
-    let w1 = _mm256_fmadd_ps(r1_1, v_al, _mm256_mul_ps(r0_1, v_om));
-    acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(hist_l.as_ptr().add(8)), w1, acc_l);
-    acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(hist_r.as_ptr().add(8)), w1, acc_r);
+        let r0_1 = _mm256_loadu_ps(row0.as_ptr().add(8));
+        let r1_1 = _mm256_loadu_ps(row1.as_ptr().add(8));
+        let w1 = _mm256_fmadd_ps(_mm256_sub_ps(r1_1, r0_1), v_al, r0_1);
+        acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(hist_l.as_ptr().add(8)), w1, acc_l);
+        acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(hist_r.as_ptr().add(8)), w1, acc_r);
 
-    // Remaining 4 taps (16..20)
-    let v_om4 = _mm_set1_ps(one_minus);
-    let v_al4 = _mm_set1_ps(alpha);
-    let r0_2 = _mm_loadu_ps(row0.as_ptr().add(16));
-    let r1_2 = _mm_loadu_ps(row1.as_ptr().add(16));
-    let w2 = _mm_fmadd_ps(r1_2, v_al4, _mm_mul_ps(r0_2, v_om4));
-    let tail_l = _mm_mul_ps(_mm_loadu_ps(hist_l.as_ptr().add(16)), w2);
-    let tail_r = _mm_mul_ps(_mm_loadu_ps(hist_r.as_ptr().add(16)), w2);
+        // Remaining 4 taps (16..20): reuse low 128-bit lane of v_al
+        let v_al4 = _mm256_castps256_ps128(v_al);
+        let r0_2 = _mm_loadu_ps(row0.as_ptr().add(16));
+        let r1_2 = _mm_loadu_ps(row1.as_ptr().add(16));
+        let w2 = _mm_fmadd_ps(_mm_sub_ps(r1_2, r0_2), v_al4, r0_2);
+        let tail_l = _mm_mul_ps(_mm_loadu_ps(hist_l.as_ptr().add(16)), w2);
+        let tail_r = _mm_mul_ps(_mm_loadu_ps(hist_r.as_ptr().add(16)), w2);
 
-    // Horizontal reduction: combine 256-bit halves + 128-bit tail
-    let sum_l4 = _mm_add_ps(
-        _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
-        tail_l,
-    );
-    let sum_r4 = _mm_add_ps(
-        _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
-        tail_r,
-    );
-    let shuf_l = _mm_movehdup_ps(sum_l4);
-    let pair_l = _mm_add_ps(sum_l4, shuf_l);
-    let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
+        // Horizontal reduction: combine 256-bit halves + 128-bit tail
+        let sum_l4 = _mm_add_ps(
+            _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
+            tail_l,
+        );
+        let sum_r4 = _mm_add_ps(
+            _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
+            tail_r,
+        );
+        let shuf_l = _mm_movehdup_ps(sum_l4);
+        let pair_l = _mm_add_ps(sum_l4, shuf_l);
+        let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
 
-    let shuf_r = _mm_movehdup_ps(sum_r4);
-    let pair_r = _mm_add_ps(sum_r4, shuf_r);
-    let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
-    (res_l, res_r)
+        let shuf_r = _mm_movehdup_ps(sum_r4);
+        let pair_r = _mm_add_ps(sum_r4, shuf_r);
+        let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
+        (res_l, res_r)
     }
 }
 
@@ -769,73 +770,95 @@ unsafe fn resample_window_avx512_fma(
         let mut base = 0usize;
         let mut out_idx = 0usize;
         let out_ptr = out_stereo.as_mut_ptr();
-        let unity_exact = ratio == 1.0;
 
-        loop {
-            while p < 1.0 && out_idx < max_out_frames {
-                if unity_exact && p == 0.0 {
-                    *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
-                    *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
-                } else {
-                    let frac = (p as f32).clamp(0.0, 1.0);
-                    let scaled = frac * (SINC_PHASES as f32);
-                    let idx = (scaled as usize).min(SINC_PHASES - 1);
-                    let alpha = scaled - (idx as f32);
-                    let one_minus = 1.0 - alpha;
-                    let row0 = table.get_unchecked(idx).as_ptr();
-                    let row1 = table.get_unchecked(idx + 1).as_ptr();
+        macro_rules! eval_sinc_avx512 {
+            () => {{
+                let frac = (p as f32).clamp(0.0, 1.0);
+                let scaled = frac * (SINC_PHASES as f32);
+                let idx = (scaled as usize).min(SINC_PHASES - 1);
+                let alpha = scaled - (idx as f32);
+                let row0 = table.get_unchecked(idx).as_ptr();
+                let row1 = table.get_unchecked(idx + 1).as_ptr();
 
-                    // Taps 0..16 in one 512-bit ZMM
-                    let v_om = _mm512_set1_ps(one_minus);
-                    let v_al = _mm512_set1_ps(alpha);
-                    let w0 = _mm512_fmadd_ps(
-                        _mm512_loadu_ps(row1),
-                        v_al,
-                        _mm512_mul_ps(_mm512_loadu_ps(row0), v_om),
-                    );
-                    let acc_l = _mm512_mul_ps(_mm512_loadu_ps(buf_l.add(base)), w0);
-                    let acc_r = _mm512_mul_ps(_mm512_loadu_ps(buf_r.add(base)), w0);
+                // Taps 0..16 in one 512-bit ZMM using single-broadcast lerp:
+                // r0 + (r1 - r0) * alpha
+                let v_al = _mm512_set1_ps(alpha);
+                let r0_0 = _mm512_loadu_ps(row0);
+                let w0 = _mm512_fmadd_ps(
+                    _mm512_sub_ps(_mm512_loadu_ps(row1), r0_0),
+                    v_al,
+                    r0_0,
+                );
+                let acc_l = _mm512_mul_ps(_mm512_loadu_ps(buf_l.add(base)), w0);
+                let acc_r = _mm512_mul_ps(_mm512_loadu_ps(buf_r.add(base)), w0);
 
-                    // Taps 16..20 in one 128-bit XMM
-                    let v_om4 = _mm_set1_ps(one_minus);
-                    let v_al4 = _mm_set1_ps(alpha);
-                    let w1 = _mm_fmadd_ps(
-                        _mm_loadu_ps(row1.add(16)),
-                        v_al4,
-                        _mm_mul_ps(_mm_loadu_ps(row0.add(16)), v_om4),
-                    );
-                    let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w1);
-                    let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w1);
+                // Taps 16..20 in one 128-bit XMM reusing low 128-bit lane of v_al
+                let v_al4 = _mm512_castps512_ps128(v_al);
+                let r0_1 = _mm_loadu_ps(row0.add(16));
+                let w1 = _mm_fmadd_ps(
+                    _mm_sub_ps(_mm_loadu_ps(row1.add(16)), r0_1),
+                    v_al4,
+                    r0_1,
+                );
+                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w1);
+                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w1);
 
-                    // Pure AVX-512F reduction (no AVX-512DQ extractf32x8): 4x128-bit lanes + tail
-                    let l0 = _mm512_castps512_ps128(acc_l);
-                    let l1 = _mm512_extractf32x4_ps(acc_l, 1);
-                    let l2 = _mm512_extractf32x4_ps(acc_l, 2);
-                    let l3 = _mm512_extractf32x4_ps(acc_l, 3);
-                    let sum_l4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(l0, l1), _mm_add_ps(l2, l3)), tail_l);
-                    let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
-                    let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
+                // Pure AVX-512F reduction (no AVX-512DQ extractf32x8): 4x128-bit lanes + tail
+                let l0 = _mm512_castps512_ps128(acc_l);
+                let l1 = _mm512_extractf32x4_ps(acc_l, 1);
+                let l2 = _mm512_extractf32x4_ps(acc_l, 2);
+                let l3 = _mm512_extractf32x4_ps(acc_l, 3);
+                let sum_l4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(l0, l1), _mm_add_ps(l2, l3)), tail_l);
+                let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
+                let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
 
-                    let r0 = _mm512_castps512_ps128(acc_r);
-                    let r1 = _mm512_extractf32x4_ps(acc_r, 1);
-                    let r2 = _mm512_extractf32x4_ps(acc_r, 2);
-                    let r3 = _mm512_extractf32x4_ps(acc_r, 3);
-                    let sum_r4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3)), tail_r);
-                    let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
-                    let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
+                let r0 = _mm512_castps512_ps128(acc_r);
+                let r1 = _mm512_extractf32x4_ps(acc_r, 1);
+                let r2 = _mm512_extractf32x4_ps(acc_r, 2);
+                let r3 = _mm512_extractf32x4_ps(acc_r, 3);
+                let sum_r4 = _mm_add_ps(_mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3)), tail_r);
+                let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
+                let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
 
-                    *out_ptr.add(out_idx * 2) = res_l;
-                    *out_ptr.add(out_idx * 2 + 1) = res_r;
+                *out_ptr.add(out_idx * 2) = res_l;
+                *out_ptr.add(out_idx * 2 + 1) = res_r;
+            }};
+        }
+
+        if ratio == 1.0 {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    if p == 0.0 {
+                        *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
+                        *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
+                    } else {
+                        eval_sinc_avx512!();
+                    }
+                    out_idx += 1;
+                    p += ratio;
                 }
-                out_idx += 1;
-                p += ratio;
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
             }
-            while p >= 1.0 && base < in_avail {
-                base += 1;
-                p -= 1.0;
-            }
-            if out_idx >= max_out_frames || base >= in_avail {
-                break;
+        } else {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    eval_sinc_avx512!();
+                    out_idx += 1;
+                    p += ratio;
+                }
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
             }
         }
         *phase = p;
@@ -865,81 +888,274 @@ unsafe fn resample_window_avx2_fma(
         let mut base = 0usize;
         let mut out_idx = 0usize;
         let out_ptr = out_stereo.as_mut_ptr();
-        let unity_exact = ratio == 1.0;
 
-        loop {
-            while p < 1.0 && out_idx < max_out_frames {
-                if unity_exact && p == 0.0 {
-                    *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
-                    *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
-                } else {
-                    let frac = (p as f32).clamp(0.0, 1.0);
-                    let scaled = frac * (SINC_PHASES as f32);
-                    let idx = (scaled as usize).min(SINC_PHASES - 1);
-                    let alpha = scaled - (idx as f32);
-                    let one_minus = 1.0 - alpha;
-                    let row0 = table.get_unchecked(idx).as_ptr();
-                    let row1 = table.get_unchecked(idx + 1).as_ptr();
+        macro_rules! eval_sinc_avx2 {
+            () => {{
+                let frac = (p as f32).clamp(0.0, 1.0);
+                let scaled = frac * (SINC_PHASES as f32);
+                let idx = (scaled as usize).min(SINC_PHASES - 1);
+                let alpha = scaled - (idx as f32);
+                let row0 = table.get_unchecked(idx).as_ptr();
+                let row1 = table.get_unchecked(idx + 1).as_ptr();
 
-                    let v_om = _mm256_set1_ps(one_minus);
-                    let v_al = _mm256_set1_ps(alpha);
+                // Single-broadcast lerp: r0 + (r1 - r0) * alpha
+                let v_al = _mm256_set1_ps(alpha);
 
-                    let w0 = _mm256_fmadd_ps(
-                        _mm256_loadu_ps(row1),
-                        v_al,
-                        _mm256_mul_ps(_mm256_loadu_ps(row0), v_om),
-                    );
-                    let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(buf_l.add(base)), w0);
-                    let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(buf_r.add(base)), w0);
+                let r0_0 = _mm256_loadu_ps(row0);
+                let w0 = _mm256_fmadd_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(row1), r0_0),
+                    v_al,
+                    r0_0,
+                );
+                let mut acc_l = _mm256_mul_ps(_mm256_loadu_ps(buf_l.add(base)), w0);
+                let mut acc_r = _mm256_mul_ps(_mm256_loadu_ps(buf_r.add(base)), w0);
 
-                    let w1 = _mm256_fmadd_ps(
-                        _mm256_loadu_ps(row1.add(8)),
-                        v_al,
-                        _mm256_mul_ps(_mm256_loadu_ps(row0.add(8)), v_om),
-                    );
-                    acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(buf_l.add(base + 8)), w1, acc_l);
-                    acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(buf_r.add(base + 8)), w1, acc_r);
+                let r0_1 = _mm256_loadu_ps(row0.add(8));
+                let w1 = _mm256_fmadd_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(row1.add(8)), r0_1),
+                    v_al,
+                    r0_1,
+                );
+                acc_l = _mm256_fmadd_ps(_mm256_loadu_ps(buf_l.add(base + 8)), w1, acc_l);
+                acc_r = _mm256_fmadd_ps(_mm256_loadu_ps(buf_r.add(base + 8)), w1, acc_r);
 
-                    let v_om4 = _mm_set1_ps(one_minus);
-                    let v_al4 = _mm_set1_ps(alpha);
-                    let w2 = _mm_fmadd_ps(
-                        _mm_loadu_ps(row1.add(16)),
-                        v_al4,
-                        _mm_mul_ps(_mm_loadu_ps(row0.add(16)), v_om4),
-                    );
-                    let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w2);
-                    let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w2);
+                // Reuse low 128-bit lane of v_al instead of re-broadcasting _mm_set1_ps.
+                let v_al4 = _mm256_castps256_ps128(v_al);
+                let r0_2 = _mm_loadu_ps(row0.add(16));
+                let w2 = _mm_fmadd_ps(
+                    _mm_sub_ps(_mm_loadu_ps(row1.add(16)), r0_2),
+                    v_al4,
+                    r0_2,
+                );
+                let tail_l = _mm_mul_ps(_mm_loadu_ps(buf_l.add(base + 16)), w2);
+                let tail_r = _mm_mul_ps(_mm_loadu_ps(buf_r.add(base + 16)), w2);
 
-                    let sum_l4 = _mm_add_ps(
-                        _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
-                        tail_l,
-                    );
-                    let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
-                    let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
+                let sum_l4 = _mm_add_ps(
+                    _mm_add_ps(_mm256_castps256_ps128(acc_l), _mm256_extractf128_ps(acc_l, 1)),
+                    tail_l,
+                );
+                let pair_l = _mm_add_ps(sum_l4, _mm_movehdup_ps(sum_l4));
+                let res_l = _mm_cvtss_f32(_mm_add_ss(pair_l, _mm_movehl_ps(pair_l, pair_l)));
 
-                    let sum_r4 = _mm_add_ps(
-                        _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
-                        tail_r,
-                    );
-                    let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
-                    let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
+                let sum_r4 = _mm_add_ps(
+                    _mm_add_ps(_mm256_castps256_ps128(acc_r), _mm256_extractf128_ps(acc_r, 1)),
+                    tail_r,
+                );
+                let pair_r = _mm_add_ps(sum_r4, _mm_movehdup_ps(sum_r4));
+                let res_r = _mm_cvtss_f32(_mm_add_ss(pair_r, _mm_movehl_ps(pair_r, pair_r)));
 
-                    *out_ptr.add(out_idx * 2) = res_l;
-                    *out_ptr.add(out_idx * 2 + 1) = res_r;
+                *out_ptr.add(out_idx * 2) = res_l;
+                *out_ptr.add(out_idx * 2 + 1) = res_r;
+            }};
+        }
+
+        if ratio == 1.0 {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    if p == 0.0 {
+                        *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
+                        *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
+                    } else {
+                        eval_sinc_avx2!();
+                    }
+                    out_idx += 1;
+                    p += ratio;
                 }
-                out_idx += 1;
-                p += ratio;
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
             }
-            while p >= 1.0 && base < in_avail {
-                base += 1;
-                p -= 1.0;
-            }
-            if out_idx >= max_out_frames || base >= in_avail {
-                break;
+        } else {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    eval_sinc_avx2!();
+                    out_idx += 1;
+                    p += ratio;
+                }
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
             }
         }
         *phase = p;
         (base, out_idx)
+    }
+}
+
+/// ARM64 NEON 20-tap Kaiser-sinc stereo interpolation kernel.
+/// Uses 5 x `float32x4_t` in `[0, 4, 12, 16, 8]` order (center lobe last for
+/// `< 1e-6` parity on +20 dBFS rails) and single-broadcast lerp
+/// `vfmaq_f32(r0, vsubq_f32(r1, r0), v_alpha)`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn interpolate_sinc_kernel_neon(
+    hist_l: *const f32,
+    hist_r: *const f32,
+    row0: *const f32,
+    row1: *const f32,
+    alpha: f32,
+) -> (f32, f32) {
+    unsafe {
+        use core::arch::aarch64::{
+            vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vsubq_f32,
+        };
+        let v_alpha = vdupq_n_f32(alpha);
+
+        let r0_0 = vld1q_f32(row0);
+        let r1_0 = vld1q_f32(row1);
+        let w0 = vfmaq_f32(r0_0, vsubq_f32(r1_0, r0_0), v_alpha);
+        let mut acc_l = vmulq_f32(vld1q_f32(hist_l), w0);
+        let mut acc_r = vmulq_f32(vld1q_f32(hist_r), w0);
+
+        macro_rules! mac4 {
+            ($k:expr) => {{
+                let r0 = vld1q_f32(row0.add($k));
+                let r1 = vld1q_f32(row1.add($k));
+                let w = vfmaq_f32(r0, vsubq_f32(r1, r0), v_alpha);
+                acc_l = vfmaq_f32(acc_l, vld1q_f32(hist_l.add($k)), w);
+                acc_r = vfmaq_f32(acc_r, vld1q_f32(hist_r.add($k)), w);
+            }};
+        }
+
+        // Outer wings before center lobe (k = 8..12) to match scalar precision.
+        mac4!(4);
+        mac4!(12);
+        mac4!(16);
+        mac4!(8);
+
+        (vaddvq_f32(acc_l), vaddvq_f32(acc_r))
+    }
+}
+
+/// Hoisted ARM64 NEON 20-tap Kaiser-sinc resampler over a contiguous planar
+/// history+input window (`buf_l`/`buf_r` of length `SINC_TAPS + in_avail`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn resample_window_neon(
+    buf_l: *const f32,
+    buf_r: *const f32,
+    in_avail: usize,
+    out_stereo: &mut [f32],
+    phase: &mut f64,
+    ratio: f64,
+    table: &[[f32; SINC_TAPS]; SINC_PHASES + 1],
+) -> (usize, usize) {
+    unsafe {
+        let max_out_frames = out_stereo.len() / 2;
+        let mut p = *phase;
+        let mut base = 0usize;
+        let mut out_idx = 0usize;
+        let out_ptr = out_stereo.as_mut_ptr();
+
+        macro_rules! eval_sinc_neon {
+            () => {{
+                let frac = (p as f32).clamp(0.0, 1.0);
+                let scaled = frac * (SINC_PHASES as f32);
+                let idx = (scaled as usize).min(SINC_PHASES - 1);
+                let alpha = scaled - (idx as f32);
+                let row0 = table.get_unchecked(idx).as_ptr();
+                let row1 = table.get_unchecked(idx + 1).as_ptr();
+                let (res_l, res_r) = interpolate_sinc_kernel_neon(
+                    buf_l.add(base),
+                    buf_r.add(base),
+                    row0,
+                    row1,
+                    alpha,
+                );
+                *out_ptr.add(out_idx * 2) = res_l;
+                *out_ptr.add(out_idx * 2 + 1) = res_r;
+            }};
+        }
+
+        if ratio == 1.0 {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    if p == 0.0 {
+                        *out_ptr.add(out_idx * 2) = *buf_l.add(base + SINC_CENTER);
+                        *out_ptr.add(out_idx * 2 + 1) = *buf_r.add(base + SINC_CENTER);
+                    } else {
+                        eval_sinc_neon!();
+                    }
+                    out_idx += 1;
+                    p += ratio;
+                }
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
+            }
+        } else {
+            loop {
+                while p < 1.0 && out_idx < max_out_frames {
+                    eval_sinc_neon!();
+                    out_idx += 1;
+                    p += ratio;
+                }
+                while p >= 1.0 && base < in_avail {
+                    base += 1;
+                    p -= 1.0;
+                }
+                if out_idx >= max_out_frames || base >= in_avail {
+                    break;
+                }
+            }
+        }
+        *phase = p;
+        (base, out_idx)
+    }
+}
+
+/// ARM64 NEON stereo sanitize+clamp+deinterleave using `vld2q_f32`.
+/// Matches `sanitize_f32_scalar`: finite values clamped to `[-1e6, 1e6]`,
+/// NaN and ±Inf mapped to `0.0`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sanitize_deinterleave_stereo_neon(
+    in_stereo: &[f32],
+    l_ptr: *mut f32,
+    r_ptr: *mut f32,
+    frames: usize,
+) {
+    unsafe {
+        use core::arch::aarch64::{
+            vabsq_f32, vandq_u32, vcltq_f32, vdupq_n_f32, vld2q_f32, vmaxq_f32, vminq_f32,
+            vreinterpretq_f32_u32, vreinterpretq_u32_f32, vst1q_f32,
+        };
+        let frames = (in_stereo.len() / 2).min(frames);
+        let s_ptr = in_stereo.as_ptr();
+        let neg_lim = vdupq_n_f32(-1.0e6);
+        let pos_lim = vdupq_n_f32(1.0e6);
+        let inf = vdupq_n_f32(f32::INFINITY);
+
+        let mut k = 0usize;
+        while k + 4 <= frames {
+            let pair = vld2q_f32(s_ptr.add(k * 2));
+            let fin_l = vcltq_f32(vabsq_f32(pair.0), inf);
+            let fin_r = vcltq_f32(vabsq_f32(pair.1), inf);
+            let cl = vminq_f32(vmaxq_f32(pair.0, neg_lim), pos_lim);
+            let cr = vminq_f32(vmaxq_f32(pair.1, neg_lim), pos_lim);
+            let out_l = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(cl), fin_l));
+            let out_r = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(cr), fin_r));
+            vst1q_f32(l_ptr.add(k), out_l);
+            vst1q_f32(r_ptr.add(k), out_r);
+            k += 4;
+        }
+        while k < frames {
+            *l_ptr.add(k) = sanitize_f32_scalar(*s_ptr.add(k * 2));
+            *r_ptr.add(k) = sanitize_f32_scalar(*s_ptr.add(k * 2 + 1));
+            k += 1;
+        }
     }
 }
 
@@ -1397,13 +1613,29 @@ impl ClockDriftResampler {
                 }
                 return;
             }
-            for k in 0..frames {
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: Bounds clamped to `frames`; NEON is mandatory on AArch64.
                 unsafe {
-                    dst_l.add(k).write(sanitize_f32_scalar(in_stereo[k * 2]));
-                    dst_r.add(k).write(sanitize_f32_scalar(in_stereo[k * 2 + 1]));
+                    sanitize_deinterleave_stereo_neon(
+                        &in_stereo[..frames * 2],
+                        dst_l,
+                        dst_r,
+                        frames,
+                    );
                 }
+                return;
             }
-            return;
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for k in 0..frames {
+                    unsafe {
+                        dst_l.add(k).write(sanitize_f32_scalar(in_stereo[k * 2]));
+                        dst_r.add(k).write(sanitize_f32_scalar(in_stereo[k * 2 + 1]));
+                    }
+                }
+                return;
+            }
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -1663,6 +1895,7 @@ impl ClockDriftResampler {
         let scaled = frac * (SINC_PHASES as f32);
         let idx = (scaled as usize).min(SINC_PHASES - 1);
         let alpha = scaled - (idx as f32);
+        #[cfg(not(target_arch = "aarch64"))]
         let one_minus = 1.0 - alpha;
         let row0 = &table[idx];
         let row1 = &table[idx + 1];
@@ -1678,6 +1911,20 @@ impl ClockDriftResampler {
                 };
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: All slices are fixed-size [f32; 20]; NEON is mandatory on AArch64.
+            return unsafe {
+                interpolate_sinc_kernel_neon(
+                    hist_l.as_ptr(),
+                    hist_r.as_ptr(),
+                    row0.as_ptr(),
+                    row1.as_ptr(),
+                    alpha,
+                )
+            };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         interpolate_sinc_kernel_scalar(hist_l, hist_r, row0, row1, one_minus, alpha)
     }
 
@@ -1947,7 +2194,23 @@ impl ClockDriftResampler {
                             )
                         }
                     }
-                    #[cfg(not(target_arch = "x86_64"))]
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // SAFETY: `bl`/`br` have `SINC_TAPS + chunk` valid floats,
+                        // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
+                        unsafe {
+                            resample_window_neon(
+                                bl.as_ptr(),
+                                br.as_ptr(),
+                                chunk,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        }
+                    }
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                     {
                         resample_window_scalar(
                             bl,
@@ -2094,7 +2357,23 @@ impl ClockDriftResampler {
                         )
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
+                    // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
+                    unsafe {
+                        resample_window_neon(
+                            buf_l.as_ptr(),
+                            buf_r.as_ptr(),
+                            pull_frames,
+                            out_slice,
+                            &mut self.phase,
+                            self.ratio,
+                            table,
+                        )
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 {
                     resample_window_scalar(
                         &buf_l,
@@ -6538,6 +6817,124 @@ mod tests {
                 long_scalar[i].to_bits(),
                 "long sanitize_copy_f32 mismatch at index {i}"
             );
+        }
+    }
+
+    #[test]
+    fn test_resample_window_simd_direct_parity() {
+        let table = sinc_table();
+        let in_avail = 128usize;
+        let win_len = SINC_TAPS + in_avail;
+        let mut buf_l = vec![0.0f32; win_len];
+        let mut buf_r = vec![0.0f32; win_len];
+        for k in 0..win_len {
+            // Mix normal and +20 dBFS rails (10.0) to stress rounding order.
+            buf_l[k] = ((k as f32) * 0.23).sin() * 10.0;
+            buf_r[k] = ((k as f32) * 0.41).cos() * 10.0;
+        }
+        let ratios = [1.0f64, 1.0005, 48_000.0 / 44_100.0, 0.9994];
+        let out_frames = 120usize;
+
+        for &ratio in &ratios {
+            let mut out_scalar = vec![0.0f32; out_frames * 2];
+            let mut phase_s = 0.0f64;
+            let (cons_s, prod_s) = resample_window_scalar(
+                &buf_l,
+                &buf_r,
+                in_avail,
+                &mut out_scalar,
+                &mut phase_s,
+                ratio,
+                table,
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let mut out_avx2 = vec![0.0f32; out_frames * 2];
+                    let mut phase_a = 0.0f64;
+                    let (cons_a, prod_a) = unsafe {
+                        resample_window_avx2_fma(
+                            buf_l.as_ptr(),
+                            buf_r.as_ptr(),
+                            in_avail,
+                            &mut out_avx2,
+                            &mut phase_a,
+                            ratio,
+                            table,
+                        )
+                    };
+                    assert_eq!((cons_a, prod_a), (cons_s, prod_s));
+                    assert_eq!(phase_a.to_bits(), phase_s.to_bits());
+                    for i in 0..(prod_s * 2) {
+                        let diff = (out_avx2[i] - out_scalar[i]).abs();
+                        assert!(
+                            diff < 1e-5,
+                            "avx2 mismatch ratio={ratio} i={i}: avx2={} scalar={} diff={diff}",
+                            out_avx2[i],
+                            out_scalar[i]
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let mut out_512 = vec![0.0f32; out_frames * 2];
+                    let mut phase_5 = 0.0f64;
+                    let (cons_5, prod_5) = unsafe {
+                        resample_window_avx512_fma(
+                            buf_l.as_ptr(),
+                            buf_r.as_ptr(),
+                            in_avail,
+                            &mut out_512,
+                            &mut phase_5,
+                            ratio,
+                            table,
+                        )
+                    };
+                    assert_eq!((cons_5, prod_5), (cons_s, prod_s));
+                    assert_eq!(phase_5.to_bits(), phase_s.to_bits());
+                    for i in 0..(prod_s * 2) {
+                        let diff = (out_512[i] - out_scalar[i]).abs();
+                        assert!(
+                            diff < 1e-5,
+                            "avx512 mismatch ratio={ratio} i={i}: avx512={} scalar={} diff={diff}",
+                            out_512[i],
+                            out_scalar[i]
+                        );
+                    }
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut out_neon = vec![0.0f32; out_frames * 2];
+                let mut phase_n = 0.0f64;
+                let (cons_n, prod_n) = unsafe {
+                    resample_window_neon(
+                        buf_l.as_ptr(),
+                        buf_r.as_ptr(),
+                        in_avail,
+                        &mut out_neon,
+                        &mut phase_n,
+                        ratio,
+                        table,
+                    )
+                };
+                assert_eq!((cons_n, prod_n), (cons_s, prod_s));
+                assert_eq!(phase_n.to_bits(), phase_s.to_bits());
+                for i in 0..(prod_s * 2) {
+                    let diff = (out_neon[i] - out_scalar[i]).abs();
+                    assert!(
+                        diff < 1e-6,
+                        "neon mismatch ratio={ratio} i={i}: neon={} scalar={} diff={diff}",
+                        out_neon[i],
+                        out_scalar[i]
+                    );
+                }
+            }
         }
     }
 
