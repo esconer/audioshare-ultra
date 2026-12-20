@@ -6587,7 +6587,7 @@ fn rx_core_config_presets_preserve_calibrated_i04_thresholds() {
     assert!(!prod.reset_fifo_on_dtx);
     assert!(sim.reset_fifo_on_dtx);
 
-    assert!(!prod.ignore_stale_dtx_heartbeat);
+    assert!(prod.ignore_stale_dtx_heartbeat);
     assert!(sim.ignore_stale_dtx_heartbeat);
 
     assert!(prod.enable_native_opus_span);
@@ -6605,12 +6605,15 @@ fn rx_core_dtx_enter_stale_filter_and_wake_resync() {
     );
     prod_rx.latest_rx_seq = 120;
     prod_rx.prebuffer_ready = true;
-    // Production accepts DTX heartbeat and clears prebuffer_ready while preserving cushion.
+    // Production ignores stale DTX heartbeat behind latest_rx_seq, then accepts current/newer
+    // while clearing prebuffer_ready and preserving cushion.
     prod_rx.adaptive_wifi_subframes = 14.0;
-    assert!(prod_rx.enter_dtx_silence(110));
+    assert!(!prod_rx.enter_dtx_silence(110));
+    assert!(!prod_rx.server_dtx_silent);
+    assert!(prod_rx.enter_dtx_silence(120));
     assert!(prod_rx.server_dtx_silent);
     assert!(!prod_rx.prebuffer_ready);
-    assert_eq!(prod_rx.next_play_seq, 110);
+    assert_eq!(prod_rx.next_play_seq, 120);
     assert_eq!(prod_rx.adaptive_wifi_subframes, 14.0);
     assert!(matches!(
         prod_rx.evaluate_packet_resync(200, 1, 0, 0, t0 + Duration::from_millis(50)),
@@ -6969,4 +6972,33 @@ fn test_reset_rx_loss_window_on_rebind_clears_departing_link_counters() {
     assert_eq!(window.last_true_loss_permille(), 0);
     assert_eq!(window.last_late_drop_permille(), 0);
 }
+
+#[test]
+fn test_prod_rx_core_ignores_stale_dtx_heartbeat() {
+    let t0 = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::production(3.5, false), SAMPLE_RATE, t0);
+    rx.stream_initialized = true;
+    rx.server_dtx_silent = false;
+    rx.latest_rx_seq = 100;
+
+    // Stale out-of-order heartbeat behind latest_rx_seq must be rejected.
+    assert!(!rx.enter_dtx_silence(99));
+    assert!(!rx.server_dtx_silent);
+
+    // Current or newer heartbeat must be accepted.
+    assert!(rx.enter_dtx_silence(100));
+    assert!(rx.server_dtx_silent);
+
+    // Reset and verify u16 wraparound across 65535 -> 0 -> 1.
+    rx.stream_initialized = true;
+    rx.server_dtx_silent = false;
+    rx.latest_rx_seq = 1;
+
+    assert!(!rx.enter_dtx_silence(65535));
+    assert!(!rx.server_dtx_silent);
+
+    assert!(rx.enter_dtx_silence(2));
+    assert!(rx.server_dtx_silent);
+}
+
 

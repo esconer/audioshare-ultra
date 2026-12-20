@@ -96,7 +96,7 @@ pub struct RxCoreConfig {
     /// until DTX wake (production `false`).
     pub reset_fifo_on_dtx: bool,
     /// Whether out-of-order `SilenceHeartbeat` packets behind `latest_rx_seq` are ignored.
-    /// Simulation uses `true`; production uses `false`.
+    /// Both production and simulation use `true`.
     pub ignore_stale_dtx_heartbeat: bool,
     /// Whether `opus_ring` accepts native multi-subframe Opus frames up to
     /// `MAX_OPUS_NATIVE_FRAME_BYTES` and uses `OpusDecodedTail`.
@@ -121,7 +121,7 @@ impl RxCoreConfig {
             owd_skip_reordered_behind_head: true,
             clock_pause_uses_radio_stall: true,
             reset_fifo_on_dtx: false,
-            ignore_stale_dtx_heartbeat: false,
+            ignore_stale_dtx_heartbeat: true,
             enable_native_opus_span: true,
         }
     }
