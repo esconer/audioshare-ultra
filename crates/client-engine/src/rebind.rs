@@ -250,6 +250,14 @@ pub(super) fn on_staged_handoff_bind_succeeded(retry_state: &mut Option<StagedHa
     *retry_state = None;
 }
 
+/// Discards stale departing-link loss/FEC/PLC/late-drop counters and cached
+/// permille rates on a successful UDP socket rebind or transport failover so
+/// the first 500 ms feedback window on the new transport starts clean.
+#[inline]
+pub(crate) fn reset_rx_loss_window_on_rebind(loss_window: &mut LossWindow) {
+    loss_window.reset();
+}
+
 /// Returns `true` when a previously failed staged handoff target is ready to
 /// be retried after its cooldown deadline.
 #[inline]

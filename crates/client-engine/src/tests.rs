@@ -6934,3 +6934,39 @@ fn test_connect_adb_tcp_filtered_rejects_loopback_self_connect() {
         "real TCP connection must have distinct local and peer addresses"
     );
 }
+
+#[test]
+fn test_reset_rx_loss_window_on_rebind_clears_departing_link_counters() {
+    let mut window = LossWindow::default();
+    // Simulate a prior closed window with elevated loss/FEC/PLC/late-drop rates
+    // from the departing link.
+    window.record_primary();
+    window.record_fec();
+    window.record_plc();
+    window.record_late_drop(3);
+    assert!(window.close() > 0);
+    assert!(window.last_permille() > 0);
+    assert!(window.last_true_loss_permille() > 0);
+    assert!(window.last_late_drop_permille() > 0);
+
+    // Also accumulate partial in-flight counters before the socket rebind.
+    window.record_primary();
+    window.record_fec();
+    window.record_plc();
+    window.record_late_drop(5);
+
+    reset_rx_loss_window_on_rebind(&mut window);
+
+    // Cached permille fields from the prior closed window must be zeroed.
+    assert_eq!(window.last_permille(), 0);
+    assert_eq!(window.last_true_loss_permille(), 0);
+    assert_eq!(window.last_late_drop_permille(), 0);
+
+    // Closing the first window on the new transport must report zero across
+    // all counters (confirming partial primary/fec/plc/late_drops were cleared).
+    assert_eq!(window.close(), 0);
+    assert_eq!(window.last_permille(), 0);
+    assert_eq!(window.last_true_loss_permille(), 0);
+    assert_eq!(window.last_late_drop_permille(), 0);
+}
+
