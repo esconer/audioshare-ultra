@@ -70,7 +70,7 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
     if (gain) gain.gain.value = Number(vol.value) / 100;
   });
 
-  function stop() {
+  function stop(statusText) {
     if (ws) { try { ws.close(); } catch (_) {} ws = null; }
     if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; gain = null; }
     connecting = false;
@@ -78,13 +78,15 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
     nextPlayTime = 0;
     toggle.textContent = 'Connect';
     toggle.classList.remove('active');
-    setStatus('Idle', 0);
+    setStatus(statusText || 'Idle', 0);
   }
 
   let connecting = false;
+  let hadError = false;
   toggle.addEventListener('click', async () => {
     if (ws || connecting) { stop(); return; }
     connecting = true;
+    hadError = false;
     toggle.disabled = true;
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -107,17 +109,16 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
       toggle.classList.add('active');
       setStatus('Connecting...', 0);
     } catch (_) {
-      stop();
-      setStatus('Connection error', 0);
+      stop('Connection error');
       return;
     } finally {
       connecting = false;
       toggle.disabled = false;
     }
 
-    ws.onopen = () => setStatus('Connected (48 kHz PCM16)', 0);
-    ws.onclose = () => { if (ctx) stop(); };
-    ws.onerror = () => setStatus('Connection error', 0);
+    ws.onopen = () => { hadError = false; setStatus('Connected (48 kHz PCM16)', 0); };
+    ws.onclose = () => { if (ctx) stop(hadError ? 'Connection error' : 'Idle'); };
+    ws.onerror = () => { hadError = true; setStatus('Connection error', 0); };
     ws.onmessage = (ev) => {
       if (!ctx || !gain || !(ev.data instanceof ArrayBuffer)) return;
       const view = new Int16Array(ev.data);
@@ -634,18 +635,72 @@ fn write_ws_frame(stream: &mut TcpStream, frame: &[u8], running: &AtomicBool) ->
     true
 }
 
+fn header_values<'a>(req: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    req.lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(move |line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then_some(v.trim())
+        })
+}
+
 fn extract_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
-    for line in req.lines().skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim());
-            }
-        }
+    req.lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then_some(v.trim())
+        })
+}
+
+fn has_connection_upgrade(req: &str) -> bool {
+    header_values(req, "connection").any(|val| {
+        val.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    })
+}
+
+fn is_valid_ws_origin(req: &str) -> bool {
+    let mut origins = header_values(req, "origin");
+    let Some(origin) = origins.next() else {
+        // Absent Origin header remains allowed for non-browser local/test clients.
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
     }
-    None
+
+    let rest = if origin
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &origin[7..]
+    } else if origin
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &origin[8..]
+    } else {
+        return false;
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    let mut hosts = header_values(req, "host");
+    let Some(host) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() || host.is_empty() {
+        return false;
+    }
+
+    authority.eq_ignore_ascii_case(host)
 }
 
 fn handle_connection(
@@ -665,13 +720,14 @@ fn handle_connection(
     let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
     let method = first_line.next().unwrap_or("");
     let path = first_line.next().unwrap_or("");
+    let route_path = path.split('?').next().unwrap_or(path);
 
     if method != "GET" {
         let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
-    match path {
+    match route_path {
         "/" | "/index.html" => {
             let body = EMBEDDED_PLAYER_HTML.as_bytes();
             let header = format!(
@@ -685,12 +741,23 @@ fn handle_connection(
             let is_upgrade = extract_header(&req, "upgrade")
                 .map(|v| v.eq_ignore_ascii_case("websocket"))
                 .unwrap_or(false);
-            let Some(ws_key) = extract_header(&req, "sec-websocket-key") else {
+            let has_conn_upgrade = has_connection_upgrade(&req);
+            let ws_key = extract_header(&req, "sec-websocket-key").filter(|v| !v.is_empty());
+            let (true, true, Some(ws_key)) = (is_upgrade, has_conn_upgrade, ws_key) else {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
                 return;
             };
-            if !is_upgrade {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            let is_version_13 = extract_header(&req, "sec-websocket-version")
+                .map(|v| v.trim() == "13")
+                .unwrap_or(false);
+            if !is_version_13 {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n",
+                );
+                return;
+            }
+            if !is_valid_ws_origin(&req) {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
             let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
@@ -972,5 +1039,152 @@ mod tests {
             }
             _ => panic!("expected ping frame"),
         }
+    }
+
+    fn send_http_request(req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let clients: WsClientList = Arc::new(Mutex::new(Vec::new()));
+        let client_count = Arc::new(AtomicUsize::new(0));
+        let has_clients = Arc::new(AtomicBool::new(false));
+        let next_client_id = Arc::new(AtomicUsize::new(1));
+
+        let r = Arc::clone(&running);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, r, clients, client_count, has_clients, next_client_id);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match client.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+        }
+        running.store(false, Ordering::Release);
+        drop(client);
+        let _ = server.join();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn ws_handshake_connection_header_validation() {
+        let missing = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(missing).starts_with("HTTP/1.1 400 Bad Request"));
+
+        let wrong = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: keep-alive\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(wrong).starts_with("HTTP/1.1 400 Bad Request"));
+
+        let multiline = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: keep-alive\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        let resp = send_http_request(multiline);
+        assert!(resp.starts_with("HTTP/1.1 101 Switching Protocols"), "got: {resp}");
+    }
+
+    #[test]
+    fn ws_handshake_version_validation() {
+        let missing = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let resp = send_http_request(missing);
+        assert!(resp.starts_with("HTTP/1.1 426 Upgrade Required"), "got: {resp}");
+        assert!(resp.contains("Sec-WebSocket-Version: 13"), "got: {resp}");
+
+        let wrong = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 8\r\n\r\n";
+        let resp2 = send_http_request(wrong);
+        assert!(resp2.starts_with("HTTP/1.1 426 Upgrade Required"), "got: {resp2}");
+        assert!(resp2.contains("Sec-WebSocket-Version: 13"), "got: {resp2}");
+    }
+
+    #[test]
+    fn ws_handshake_origin_cswsh_validation() {
+        let cases_403 = [
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: null\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1@evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: evil.example\r\nOrigin: http://127.0.0.1:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        ];
+        for req in cases_403 {
+            let resp = send_http_request(req);
+            assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "req={req:?} got={resp:?}");
+        }
+
+        let same_ipv4 = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Origin: http://127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(same_ipv4).starts_with("HTTP/1.1 101 Switching Protocols"));
+
+        let same_ipv6 = "GET /ws HTTP/1.1\r\n\
+            Host: [::1]:8080\r\n\
+            Origin: http://[::1]:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(same_ipv6).starts_with("HTTP/1.1 101 Switching Protocols"));
+    }
+
+    #[test]
+    fn query_string_routes_cleanly() {
+        let html_req = "GET /?v=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        let html_resp = send_http_request(html_req);
+        assert!(html_resp.starts_with("HTTP/1.1 200 OK"), "got: {html_resp}");
+
+        let ws_req = "GET /ws?v=1 HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        let ws_resp = send_http_request(ws_req);
+        assert!(ws_resp.starts_with("HTTP/1.1 101 Switching Protocols"), "got: {ws_resp}");
+    }
+
+    #[test]
+    fn embedded_html_preserves_connection_error_on_close() {
+        assert!(EMBEDDED_PLAYER_HTML.contains("let hadError = false;"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("function stop(statusText)"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("setStatus(statusText || 'Idle', 0);"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("stop('Connection error');"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("hadError = true; setStatus('Connection error', 0);"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("if (ctx) stop(hadError ? 'Connection error' : 'Idle');"));
     }
 }
