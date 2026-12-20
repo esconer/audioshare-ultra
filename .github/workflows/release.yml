@@ -78,6 +78,7 @@ jobs:
           # so apt/dnf upgrade cleanly from pre-releases to final releases.
           PKG_VER="${VER//-/\~}"
           ICON_SRC="assets/icons/app-icon-studio-bridge.svg"
+          ICON_PNG="assets/icons/app-icon-studio-bridge.png"
 
           # 1. Portable bundle (.tar.gz containing GUI + CLI) + direct standalone CLI binary
           mkdir -p dist-linux
@@ -162,11 +163,27 @@ jobs:
 
           # 4. GUI AppImage (.AppImage) — launches GUI by default, dispatches CLI subcommands to as-ultra
           APPDIR="dist-appimage/AudioShareUltra.AppDir"
-          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps" "$APPDIR/usr/share/icons/hicolor/256x256/apps" "$APPDIR/usr/share/metainfo"
           cp target/release/audioshare-gui target/release/as-ultra "$APPDIR/usr/bin/"
-          cp "$ICON_SRC" "$APPDIR/audioshare-ultra.svg"
+          cp "$ICON_PNG" "$APPDIR/audioshare-ultra.png"
+          cp "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/audioshare-ultra.png"
           cp "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/scalable/apps/audioshare-ultra.svg"
-          ln -sf audioshare-ultra.svg "$APPDIR/.DirIcon"
+          ln -sf audioshare-ultra.png "$APPDIR/.DirIcon"
+          cat > "$APPDIR/usr/share/metainfo/audioshare-ultra.appdata.xml" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <component type="desktop-application">
+            <id>audioshare-ultra.desktop</id>
+            <metadata_license>CC0-1.0</metadata_license>
+            <project_license>GPL-3.0-only</project_license>
+            <name>AudioShare Ultra</name>
+            <summary>Low-latency wireless and USB studio audio router</summary>
+            <description>
+              <p>AudioShare Ultra streams low-latency lossless and adaptive Opus audio between PCs and Android devices over Wi-Fi, USB Tethering, USB ADB, and zero-install Browser WebAudio.</p>
+            </description>
+            <launchable type="desktop-id">audioshare-ultra.desktop</launchable>
+            <url type="homepage">https://github.com/esconer/audioshare-ultra</url>
+          </component>
+          EOF
           cat > "$APPDIR/audioshare-ultra.desktop" <<EOF
           [Desktop Entry]
           Type=Application
@@ -186,7 +203,7 @@ jobs:
           esac
           case "${1:-}" in
             cli|--cli) shift; exec "$HERE/usr/bin/as-ultra" "$@" ;;
-            host|client|benchmark|soak|discover) exec "$HERE/usr/bin/as-ultra" "$@" ;;
+            host|client|benchmark|soak|discover|sonar) exec "$HERE/usr/bin/as-ultra" "$@" ;;
             *) exec "$HERE/usr/bin/audioshare-gui" "$@" ;;
           esac
           EOF
