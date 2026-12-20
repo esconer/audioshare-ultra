@@ -731,7 +731,7 @@ impl AudioShareApp {
 
     pub(crate) fn copy_diagnostics_report(&mut self, ctx: &egui::Context) {
         let mut summary = format!(
-            "HostMsg : {}\nClientMg: {}",
+            "HostMsg : {}\nClientMsg: {}",
             self.host_status_msg, self.client_status_msg
         );
         if let Some(ref host) = self.host_engine {

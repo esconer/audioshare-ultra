@@ -2485,3 +2485,117 @@ fn test_linux_tray_capability_detection_and_safe_fallback() {
     assert_eq!(ctrl.poll_actions(), vec![TrayAction::ToggleMute]);
 }
 
+#[test]
+fn test_copy_diagnostics_report_uses_client_msg_label() {
+    let mut app = AudioShareApp::test_instance();
+    app.host_status_msg = "Host Ready".into();
+    app.client_status_msg = "Client Connected".into();
+
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        app.copy_diagnostics_report(ctx);
+    });
+    output.textures_delta.clear();
+    let copied = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("copy_diagnostics_report must emit CopyText command");
+
+    assert!(
+        copied.contains("ClientMsg: Client Connected"),
+        "expected 'ClientMsg: Client Connected' in diagnostics report, got:\n{copied}"
+    );
+    assert!(
+        !copied.contains("ClientMg:"),
+        "diagnostics report must not contain typo 'ClientMg:', got:\n{copied}"
+    );
+    assert!(
+        copied.contains("HostMsg : Host Ready"),
+        "expected 'HostMsg : Host Ready' in diagnostics report, got:\n{copied}"
+    );
+}
+
+#[test]
+fn test_sync_host_telemetry_controls_preserves_usb_ll_across_balanced_audiophile() {
+    let mut app = AudioShareApp::test_instance();
+    let telemetry = audioshare_host_engine::HostTelemetry::default();
+
+    // Start in Balanced with USB low-latency pacing enabled (subframes = 1).
+    app.stream_preset = StreamPreset::Balanced;
+    app.usb_low_latency_pacing = true;
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Audiophile.as_u8(), Ordering::Relaxed);
+    telemetry
+        .configured_subframes_per_packet
+        .store(1, Ordering::Relaxed);
+
+    // Balanced -> Audiophile must preserve usb_low_latency_pacing and subframes == 1.
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Audiophile);
+    assert!(
+        app.usb_low_latency_pacing,
+        "Balanced -> Audiophile must preserve usb_low_latency_pacing"
+    );
+    assert_eq!(
+        telemetry
+            .configured_subframes_per_packet
+            .load(Ordering::Relaxed),
+        1,
+        "Balanced -> Audiophile must preserve configured_subframes_per_packet"
+    );
+
+    // Audiophile -> Balanced with pacing still enabled must also preserve it.
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Balanced);
+    assert!(
+        app.usb_low_latency_pacing,
+        "Audiophile -> Balanced must preserve usb_low_latency_pacing"
+    );
+    assert_eq!(
+        telemetry
+            .configured_subframes_per_packet
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Balanced (with pacing disabled) -> Gaming sets pacing true and subframes == 1.
+    app.usb_low_latency_pacing = false;
+    telemetry
+        .configured_subframes_per_packet
+        .store(2, Ordering::Relaxed);
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    assert!(app.usb_low_latency_pacing);
+    assert_eq!(
+        telemetry
+            .configured_subframes_per_packet
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Gaming -> Balanced reverts pacing to false and subframes == 2.
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Balanced);
+    assert!(!app.usb_low_latency_pacing);
+    assert_eq!(
+        telemetry
+            .configured_subframes_per_packet
+            .load(Ordering::Relaxed),
+        2
+    );
+}

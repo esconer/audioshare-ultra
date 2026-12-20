@@ -880,7 +880,8 @@ impl AudioShareApp {
         let telemetry_preset =
             StreamPreset::from_u8(telemetry.stream_preset.load(Ordering::Relaxed));
         let telemetry_gaming_lock = telemetry.host_gaming_lock.load(Ordering::Relaxed);
-        let preset_changed = telemetry_preset != self.stream_preset;
+        let prev_preset = self.stream_preset;
+        let preset_changed = telemetry_preset != prev_preset;
         if telemetry_profile != self.quality_profile
             || preset_changed
             || telemetry_gaming_lock != self.gaming_hard_lock
@@ -889,12 +890,20 @@ impl AudioShareApp {
             self.stream_preset = telemetry_preset;
             self.gaming_hard_lock = telemetry_gaming_lock;
             if preset_changed {
-                let next_usb_ll = matches!(telemetry_preset, StreamPreset::Gaming);
-                if self.usb_low_latency_pacing != next_usb_ll {
-                    self.usb_low_latency_pacing = next_usb_ll;
+                if matches!(telemetry_preset, StreamPreset::Gaming) {
+                    if !self.usb_low_latency_pacing {
+                        self.usb_low_latency_pacing = true;
+                        telemetry
+                            .configured_subframes_per_packet
+                            .store(1, Ordering::Relaxed);
+                    }
+                } else if matches!(prev_preset, StreamPreset::Gaming)
+                    && self.usb_low_latency_pacing
+                {
+                    self.usb_low_latency_pacing = false;
                     telemetry
                         .configured_subframes_per_packet
-                        .store(if next_usb_ll { 1 } else { 2 }, Ordering::Relaxed);
+                        .store(2, Ordering::Relaxed);
                 }
             }
         }
