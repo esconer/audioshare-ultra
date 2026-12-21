@@ -240,15 +240,48 @@ fn print_report(name: &str, r: &QualityReport, csv: bool) {
     );
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+#[derive(Debug)]
+struct ParsedArgs {
+    cfg: SimConfig,
+    trace_in: Option<PathBuf>,
+    dump_wav: Option<PathBuf>,
+    show_events: bool,
+    csv: bool,
+}
+
+#[derive(Debug)]
+enum CliAction {
+    Help,
+    List,
+    Run(Box<ParsedArgs>),
+}
+
+fn parse_positive_finite_f64(flag: &str, v: &str) -> Result<f64, String> {
+    let val = v
+        .parse::<f64>()
+        .map_err(|_| format!("error: invalid {flag} '{v}'"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("error: {flag} must be finite and > 0 (got '{v}')"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_u32(flag: &str, v: &str) -> Result<u32, String> {
+    let val = v
+        .parse::<u32>()
+        .map_err(|_| format!("error: invalid {flag} '{v}'"))?;
+    if val == 0 {
+        return Err(format!("error: {flag} must be > 0 (got '{v}')"));
+    }
+    Ok(val)
+}
+
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        print_help();
-        return;
+        return Ok(CliAction::Help);
     }
     if args.iter().any(|a| a == "--list") {
-        print_list();
-        return;
+        return Ok(CliAction::List);
     }
 
     let mut cfg = SimConfig::default();
@@ -258,120 +291,134 @@ fn main() {
     let mut csv = false;
 
     let mut i = 0usize;
-    let next_val = |idx: &mut usize, flag: &str| -> String {
+    let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
         *idx += 1;
         if *idx >= args.len() {
-            eprintln!("error: missing value for {flag}");
-            process::exit(2);
+            return Err(format!("error: missing value for {flag}"));
         }
-        args[*idx].clone()
+        Ok(args[*idx].clone())
     };
 
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
             "--preset" | "--scenario" => {
-                let id = next_val(&mut i, arg);
+                let id = next_val(&mut i, arg)?;
                 let Some(p) = resolve_scenario_preset(&id) else {
-                    eprintln!("error: unknown scenario '{id}' (use --list)");
-                    process::exit(2);
+                    return Err(format!("error: unknown scenario '{id}' (use --list)"));
                 };
                 cfg = p.config;
             }
             "--codec" => {
-                let v = next_val(&mut i, arg);
-                cfg.codec = CodecChoice::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: invalid codec '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.codec =
+                    CodecChoice::parse(&v).ok_or_else(|| format!("error: invalid codec '{v}'"))?;
             }
             "--signal" => {
-                let v = next_val(&mut i, arg);
-                cfg.signal = SignalKind::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: invalid signal '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.signal =
+                    SignalKind::parse(&v).ok_or_else(|| format!("error: invalid signal '{v}'"))?;
             }
             "--transport" => {
-                let v = next_val(&mut i, arg);
-                cfg.transport = TransportMode::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: invalid transport '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.transport = TransportMode::parse(&v)
+                    .ok_or_else(|| format!("error: invalid transport '{v}'"))?;
             }
             "--hal-ms" => {
-                let v = next_val(&mut i, arg);
-                cfg.hal_period_ms = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --hal-ms '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.hal_period_ms = parse_positive_finite_f64("--hal-ms", &v)?;
             }
             "--rate" => {
-                let v = next_val(&mut i, arg);
-                cfg.out_rate_hz = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --rate '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.out_rate_hz = parse_positive_u32("--rate", &v)?;
             }
             "--cap-rate" => {
-                let v = next_val(&mut i, arg);
-                cfg.cap_rate_hz = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --cap-rate '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.cap_rate_hz = parse_positive_u32("--cap-rate", &v)?;
             }
             "--drift" => {
-                let v = next_val(&mut i, arg);
-                cfg.drift_ppm = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --drift '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.drift_ppm = v
+                    .parse()
+                    .map_err(|_| format!("error: invalid --drift '{v}'"))?;
             }
             "--secs" => {
-                let v = next_val(&mut i, arg);
-                cfg.duration_sec = v.parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid --secs '{v}'");
-                    process::exit(2);
-                });
+                let v = next_val(&mut i, arg)?;
+                cfg.duration_sec = parse_positive_finite_f64("--secs", &v)?;
             }
             "--sf" => {
-                let v = next_val(&mut i, arg);
-                cfg.subframes_per_pkt = v
+                let v = next_val(&mut i, arg)?;
+                let sf = v
                     .parse::<u8>()
-                    .unwrap_or_else(|_| {
-                        eprintln!("error: invalid --sf '{v}'");
-                        process::exit(2);
-                    })
-                    .clamp(1, 4);
+                    .map_err(|_| format!("error: invalid --sf '{v}'"))?;
+                if !(1..=4).contains(&sf) {
+                    return Err(format!("error: --sf must be in 1..=4 (got '{v}')"));
+                }
+                cfg.subframes_per_pkt = sf;
             }
             "--bt-coex" => cfg.bt_coex = true,
             "--smart-dtx" => cfg.smart_dtx = true,
             "--preset-mode" => {
-                let v = next_val(&mut i, arg);
+                let v = next_val(&mut i, arg)?;
                 cfg.stream_preset = match v.to_ascii_lowercase().as_str() {
                     "balanced" => StreamPreset::Balanced,
                     "gaming" => StreamPreset::Gaming,
                     "audiophile" => StreamPreset::Audiophile,
                     _ => {
-                        eprintln!("error: unknown --preset-mode '{v}' (expected balanced|gaming|audiophile)");
-                        process::exit(2);
+                        return Err(format!(
+                            "error: unknown --preset-mode '{v}' (expected balanced|gaming|audiophile)"
+                        ));
                     }
                 };
             }
-            "--trace-in" => trace_in = Some(PathBuf::from(next_val(&mut i, arg))),
+            "--trace-in" => trace_in = Some(PathBuf::from(next_val(&mut i, arg)?)),
             "--dump-wav" => {
-                dump_wav = Some(PathBuf::from(next_val(&mut i, arg)));
+                dump_wav = Some(PathBuf::from(next_val(&mut i, arg)?));
                 cfg.capture_wavs = true;
             }
             "--events" => show_events = true,
             "--csv" => csv = true,
             other => {
-                eprintln!("error: unknown option '{other}' (try --help)");
-                process::exit(2);
+                return Err(format!("error: unknown option '{other}' (try --help)"));
             }
         }
         i += 1;
     }
+
+    Ok(CliAction::Run(Box::new(ParsedArgs {
+        cfg,
+        trace_in,
+        dump_wav,
+        show_events,
+        csv,
+    })))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let parsed = match parse_args(&args) {
+        Ok(CliAction::Help) => {
+            print_help();
+            return;
+        }
+        Ok(CliAction::List) => {
+            print_list();
+            return;
+        }
+        Ok(CliAction::Run(p)) => *p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            process::exit(2);
+        }
+    };
+
+    let ParsedArgs {
+        mut cfg,
+        trace_in,
+        dump_wav,
+        show_events,
+        csv,
+    } = parsed;
 
     let (label, report, events, wavs) = if let Some(path) = trace_in {
         let recs = parse_trace_file(&path).unwrap_or_else(|e| {
@@ -437,5 +484,65 @@ fn main() {
             }
             println!("\nWrote WAVs to {}", dir.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_t04_rejects_invalid_numeric_flags() {
+        for bad in ["0", "-1", "-0.01", "NaN", "inf", "-inf", "abc"] {
+            let err = parse_args(&svec(&["--hal-ms", bad])).unwrap_err();
+            assert!(err.contains("--hal-ms"), "expected --hal-ms error for '{bad}', got: {err}");
+
+            let err = parse_args(&svec(&["--secs", bad])).unwrap_err();
+            assert!(err.contains("--secs"), "expected --secs error for '{bad}', got: {err}");
+        }
+
+        for bad in ["0", "-48000", "abc"] {
+            let err = parse_args(&svec(&["--rate", bad])).unwrap_err();
+            assert!(err.contains("--rate"), "expected --rate error for '{bad}', got: {err}");
+
+            let err = parse_args(&svec(&["--cap-rate", bad])).unwrap_err();
+            assert!(err.contains("--cap-rate"), "expected --cap-rate error for '{bad}', got: {err}");
+        }
+    }
+
+    #[test]
+    fn test_t04_rejects_out_of_range_sf() {
+        for bad in ["0", "5", "99", "255", "-1", "abc"] {
+            let err = parse_args(&svec(&["--sf", bad])).unwrap_err();
+            assert!(err.contains("--sf"), "expected --sf error for '{bad}', got: {err}");
+        }
+    }
+
+    #[test]
+    fn test_t04_accepts_valid_boundaries() {
+        let parsed = match parse_args(&svec(&[
+            "--hal-ms", "5.0", "--rate", "48000", "--cap-rate", "44100", "--secs", "1.5", "--sf",
+            "1",
+        ]))
+        .expect("valid boundary args should succeed")
+        {
+            CliAction::Run(p) => *p,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert_eq!(parsed.cfg.hal_period_ms, 5.0);
+        assert_eq!(parsed.cfg.out_rate_hz, 48_000);
+        assert_eq!(parsed.cfg.cap_rate_hz, 44_100);
+        assert_eq!(parsed.cfg.duration_sec, 1.5);
+        assert_eq!(parsed.cfg.subframes_per_pkt, 1);
+
+        let parsed_sf4 = match parse_args(&svec(&["--sf", "4"])).expect("--sf 4 should succeed") {
+            CliAction::Run(p) => *p,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert_eq!(parsed_sf4.cfg.subframes_per_pkt, 4);
     }
 }
