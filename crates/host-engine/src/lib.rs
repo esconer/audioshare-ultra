@@ -2912,6 +2912,7 @@ impl HostEngine {
             // `is_dtx_active` was evaluated right after subframe collection,
             // before any encoder allocation or encoding work.
             let mut sent_any = false;
+            let mut primary_sent_any = false;
             let mut tx_packet_started_at: Option<Instant> = None;
             if is_dtx_active {
                 // Receivers drop their Opus decoder and sequencer state on
@@ -3308,6 +3309,8 @@ impl HostEngine {
                     }
                 }
 
+                primary_sent_any = sent_any;
+
                 // Secondary CleanWired lossless fanout when mixed USB + congested Wi-Fi
                 // peers are active under SmartAuto. Skipped completely on the single-tier
                 // fast path (zero extra encode or allocation overhead).
@@ -3478,7 +3481,7 @@ impl HostEngine {
             // carries (base_seq, subframe_count) so the receiver can place
             // recovered subframes at exact sequence numbers across framing
             // transitions. A >255 B bitrate spike is skipped for that packet.
-            if opus_red_active && has_targets && !is_dtx_active && sent_any {
+            if opus_red_active && has_targets && !is_dtx_active && primary_sent_any {
                 // The Opus payloads live in `primary_bundle`, each preceded by
                 // a 2-byte big-endian length. Rebuild exact slices from the
                 // recorded ranges (no allocation on the RT TX path).

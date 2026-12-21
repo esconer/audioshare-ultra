@@ -1230,34 +1230,54 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         let prev_source = PREV_DEFAULT_SOURCE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .clone();
         // Always restore `@DEFAULT_SOURCE@` to the previously snapshotted real
         // microphone if it is still pointing at `AudioShare_Ultra.monitor`, even
         // if the isolated app already exited (`to_restore.is_empty()`).
-        let current_source = crate::discovery_and_os::pactl_command()
+        let current_source_out = crate::discovery_and_os::pactl_command()
             .arg("get-default-source")
             .output()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if current_source == "AudioShare_Ultra.monitor" {
-            if let Some(prev) =
-                prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
-            {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["set-default-source", &prev])
-                    .output();
-            } else if let Ok(out) = crate::discovery_and_os::pactl_command()
-                .arg("get-default-sink")
-                .output()
-            {
-                let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !sink.is_empty() && sink != "AudioShare_Ultra" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &format!("{}.monitor", sink)])
-                        .output();
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let mut clear_prev_source = false;
+        if let Some(current_source) = current_source_out {
+            if current_source == "AudioShare_Ultra.monitor" {
+                if let Some(prev) =
+                    prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
+                {
+                    if crate::discovery_and_os::pactl_command()
+                        .args(["set-default-source", &prev])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        clear_prev_source = true;
+                    }
+                } else if let Ok(out) = crate::discovery_and_os::pactl_command()
+                    .arg("get-default-sink")
+                    .output()
+                {
+                    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !sink.is_empty()
+                        && sink != "AudioShare_Ultra"
+                        && crate::discovery_and_os::pactl_command()
+                            .args(["set-default-source", &format!("{}.monitor", sink)])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    {
+                        clear_prev_source = true;
+                    }
                 }
+            } else {
+                clear_prev_source = true;
             }
+        }
+        if clear_prev_source {
+            *PREV_DEFAULT_SOURCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         if let Some(module_id) = take_created_sink_module_id() {
             let _ = crate::discovery_and_os::pactl_command()
