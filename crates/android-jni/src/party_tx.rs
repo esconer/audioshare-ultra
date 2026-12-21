@@ -1632,6 +1632,12 @@ impl PhoneMicTransmitter {
                 let mut fec_pair_2 = [0u8; ADPCM_FEC_BYTES * 2];
                 let mut sidetone_proc = crate::sidetone::SidetoneProcessor::new();
                 let mut sidetone_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                let sidetone_queue =
+                    Arc::new(crate::sidetone::SharedSidetoneQueue::new());
+                #[cfg(target_os = "android")]
+                let mut sidetone_out: Option<crate::sidetone::SidetoneOutputStream> = None;
+                #[cfg(target_os = "android")]
+                let mut sidetone_last_open_attempt: Option<Instant> = None;
                 let mut peers = initial_peers;
                 let mut listener_ips = unique_peer_ip_count(&peers);
                 // Per-peer authenticated feedback history lives in
@@ -1876,12 +1882,44 @@ impl PhoneMicTransmitter {
                                 frame.fill(0.0);
                             }
                             if use_hardware_mic {
-                                sidetone_proc.process_frame(
+                                let want_sidetone =
+                                    !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
+                                #[cfg(target_os = "android")]
+                                {
+                                    if want_sidetone {
+                                        if sidetone_out
+                                            .as_ref()
+                                            .is_some_and(|s| s.needs_reopen())
+                                        {
+                                            sidetone_out = None;
+                                        }
+                                        if sidetone_out.is_none()
+                                            && sidetone_last_open_attempt.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_secs(2)
+                                            })
+                                        {
+                                            sidetone_last_open_attempt = Some(Instant::now());
+                                            sidetone_out = crate::sidetone::SidetoneOutputStream::open(
+                                                Arc::clone(&sidetone_queue),
+                                            );
+                                        }
+                                    } else if sidetone_out.is_some() {
+                                        sidetone_queue.request_clear();
+                                        sidetone_out = None;
+                                        sidetone_last_open_attempt = None;
+                                    }
+                                }
+                                let n = sidetone_proc.process_frame(
                                     frame,
                                     &mut sidetone_buf,
                                     &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
                                     muted,
                                 );
+                                if want_sidetone {
+                                    sidetone_queue.push_stereo(&sidetone_buf[..n]);
+                                } else {
+                                    sidetone_queue.request_clear();
+                                }
                             }
                             let mut sf_peak = 0.0f32;
                             for &s in frame.iter() {
