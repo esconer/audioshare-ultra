@@ -827,8 +827,13 @@ impl SidetoneOutputController {
             guard.0 = active;
             cvar.notify_one();
         } else {
-            // Undo swap so the next tick retries the transition notification.
-            self.desired_active.store(!active, Ordering::Release);
+            // Roll back only if no concurrent caller superseded `desired_active`.
+            let _ = self.desired_active.compare_exchange(
+                active,
+                !active,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }

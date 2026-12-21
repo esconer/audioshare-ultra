@@ -6991,6 +6991,34 @@ fn test_reset_rx_loss_window_on_rebind_clears_departing_link_counters() {
 }
 
 #[test]
+fn test_reset_rx_owd_tracker_on_rebind_clears_departing_link_state() {
+    let mut tracker = OwdTracker::new();
+    // Simulate a prior closed window with elevated jitter and OWD gradient
+    // from the departing link.
+    assert!(tracker.observe(1_000, 1_000, true).is_none());
+    assert!(tracker.observe(13_500, 3_500, true).is_some());
+    assert!(tracker.observe(36_000, 6_000, true).is_some());
+    tracker.close_window();
+    assert!(tracker.last_jitter_p95_us() > 0);
+    assert_ne!(tracker.last_owd_gradient_ms_x10(), 0);
+
+    // Also record an in-flight packet on the departing link before rebind.
+    assert!(tracker.observe(50_000, 8_500, true).is_some());
+
+    reset_rx_owd_tracker_on_rebind(&mut tracker);
+
+    assert_eq!(tracker.last_jitter_p95_us(), 0);
+    assert_eq!(tracker.last_owd_gradient_ms_x10(), 0);
+
+    // First post-rebind observation must establish a new baseline rather than
+    // computing a transit delta against the departing link's timestamps.
+    assert!(tracker.observe(500_000, 100_000, true).is_none());
+    tracker.close_window();
+    assert_eq!(tracker.last_jitter_p95_us(), 0);
+    assert_eq!(tracker.last_owd_gradient_ms_x10(), 0);
+}
+
+#[test]
 fn test_prod_rx_core_ignores_stale_dtx_heartbeat() {
     let t0 = Instant::now();
     let mut rx = RxCore::new(RxCoreConfig::production(3.5, false), SAMPLE_RATE, t0);

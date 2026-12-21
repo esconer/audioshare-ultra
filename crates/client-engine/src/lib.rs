@@ -1965,6 +1965,7 @@ impl ClientEngine {
                             }
                             socket = new_socket;
                             reset_rx_loss_window_on_rebind(&mut rx.loss_window);
+                            reset_rx_owd_tracker_on_rebind(&mut rx.owd_tracker);
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);

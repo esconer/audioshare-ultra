@@ -258,6 +258,14 @@ pub(crate) fn reset_rx_loss_window_on_rebind(loss_window: &mut LossWindow) {
     loss_window.reset();
 }
 
+/// Discards stale departing-link OWD/jitter/gradient accumulators and timestamp
+/// references on a successful UDP socket rebind or transport failover so
+/// post-rebind feedback and first-packet OWD/scan_shield start clean.
+#[inline]
+pub(crate) fn reset_rx_owd_tracker_on_rebind(owd_tracker: &mut OwdTracker) {
+    owd_tracker.reset();
+}
+
 /// Returns `true` when a previously failed staged handoff target is ready to
 /// be retried after its cooldown deadline.
 #[inline]
