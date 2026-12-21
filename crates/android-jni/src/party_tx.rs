@@ -633,6 +633,9 @@ pub(crate) fn apply_party_peer_trims(
         if let Some(trim) = trims.get(&addr.ip()) {
             state.gain_db = sanitize_party_peer_gain_db(trim.gain_db);
             state.delay_trim_ms = sanitize_party_peer_delay_trim_ms(trim.delay_trim_ms as i32);
+        } else {
+            state.gain_db = 0.0;
+            state.delay_trim_ms = 0;
         }
     }
 }

@@ -2088,3 +2088,24 @@ fn android_set_party_peer_trim_enforces_cap_and_frees_neutral_slot() {
 }
 
 
+
+#[test]
+fn test_apply_party_peer_trims_resets_removed_peer_to_neutral() {
+    let mut peers = HashMap::new();
+    let addr: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+    let state = PartyPeerState {
+        last_seen: Instant::now(),
+        delay_ms: 0,
+        fec_permille: 0,
+        gain_db: -6.0,
+        delay_trim_ms: 20,
+        feedback_replay: FeedbackReplayWindow::default(),
+    };
+    peers.insert(addr, state);
+
+    let trims: HashMap<IpAddr, PartyPeerTrim> = HashMap::new();
+    apply_party_peer_trims(&mut peers, &trims);
+    let updated = peers.get(&addr).expect("peer present");
+    assert_eq!(updated.gain_db, 0.0);
+    assert_eq!(updated.delay_trim_ms, 0);
+}
