@@ -657,6 +657,18 @@ impl AudioShareApp {
                     super::updater::UpdateUiStatus::InstalledPendingExit => {
                         uw::status_pill(ui, "Update installed — restarting…", p.ok_bg, p.ok_fg);
                     }
+                    super::updater::UpdateUiStatus::InstalledManualRestartRequired(err) => {
+                        ui.scope(|ui| {
+                            uw::status_pill(
+                                ui,
+                                "Update installed — please restart manually",
+                                p.warn_bg,
+                                p.warn_fg,
+                            )
+                        })
+                        .response
+                        .on_hover_text(format!("Auto-relaunch failed: {err}"));
+                    }
                     super::updater::UpdateUiStatus::Error(err) => {
                         let short = uw::truncate_schematic_label(&format!("Error: {err}"), 48);
                         ui.scope(|ui| uw::status_pill(ui, &short, p.warn_bg, p.warn_fg)).response.on_hover_text(err);

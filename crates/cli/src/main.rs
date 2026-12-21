@@ -196,8 +196,13 @@ struct SoakArgs {
     /// Duration in seconds (>= 1, default 60)
     #[arg(long, default_value_t = 60, value_parser = parse_soak_seconds)]
     seconds: u32,
-    /// Simulated clock drift in ppm (default -200)
-    #[arg(long = "drift-ppm", default_value_t = -200, allow_hyphen_values = true)]
+    /// Simulated clock drift in ppm (-500000..=500000, default -200)
+    #[arg(
+        long = "drift-ppm",
+        default_value_t = -200,
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(i32).range(-500_000..=500_000)
+    )]
     drift_ppm: i32,
     /// Simulated packet loss % (0..=100, default 3)
     #[arg(long = "loss-pct", default_value_t = 3, value_parser = parse_soak_loss_pct)]
@@ -2460,6 +2465,29 @@ mod tests {
         assert!(soak.json);
         assert_eq!(soak.seconds, 60);
         assert_eq!(soak.loss_pct, 3);
+
+        assert_eq!(
+            parse_soak_args(&args(&["--drift-ppm", "-500000"]))
+                .expect("min drift_ppm")
+                .drift_ppm,
+            -500_000
+        );
+        assert_eq!(
+            parse_soak_args(&args(&["--drift-ppm", "500000"]))
+                .expect("max drift_ppm")
+                .drift_ppm,
+            500_000
+        );
+        assert!(parse_soak_args(&args(&["--drift-ppm", "500001"])).is_err());
+        assert!(parse_soak_args(&args(&["--drift-ppm", "-500001"])).is_err());
+        assert_eq!(
+            run_soak_cli_with_stop(&args(&["--drift-ppm", "500001"]), &AtomicBool::new(false)),
+            2
+        );
+        assert_eq!(
+            run_soak_cli_with_stop(&args(&["--drift-ppm", "-500001"]), &AtomicBool::new(false)),
+            2
+        );
 
         let disc_default = parse_discover_args(&args(&[])).expect("discover defaults");
         assert_eq!(

@@ -2669,6 +2669,28 @@ fn test_updater_semver_and_comparison() {
     assert!(!updater::is_newer_version("1.2.3", "1.2.3"));
     assert!(!updater::is_newer_version("1.2.2", "1.2.3"));
     assert!(!updater::is_newer_version("invalid", "1.2.3"));
+
+    // Malformed prerelease / build metadata suffixes must be rejected.
+    assert_eq!(updater::parse_semver("1.3.0-"), None);
+    assert_eq!(updater::parse_semver("1.3.0-beta."), None);
+    assert_eq!(updater::parse_semver("1.3.0-beta..1"), None);
+    assert_eq!(updater::parse_semver("1.3.0+"), None);
+    assert_eq!(updater::parse_semver("1.3.0+$$$"), None);
+    assert_eq!(updater::parse_semver("1.3.0-alpha+$$$"), None);
+
+    // SemVer 2.0.0 prerelease precedence and build metadata invariance.
+    assert!(updater::is_newer_version("1.3.0-beta.2", "1.3.0-beta.1"));
+    assert!(updater::is_newer_version("1.3.0-beta.10", "1.3.0-beta.2"));
+    assert!(updater::is_newer_version("1.3.0-alpha.beta", "1.3.0-alpha.1"));
+    assert!(updater::is_newer_version("1.3.0-alpha.1", "1.3.0-alpha"));
+    assert!(updater::is_newer_version("1.3.0", "1.3.0-beta.2"));
+    assert!(!updater::is_newer_version("1.3.0-beta.2", "1.3.0"));
+    assert!(!updater::is_newer_version("1.3.0-beta.1", "1.3.0-beta.2"));
+    assert!(!updater::is_newer_version("1.3.0+build.2", "1.3.0+build.1"));
+    assert!(!updater::is_newer_version("1.3.0+build.1", "1.3.0"));
+    assert!(!updater::is_newer_version("1.3.0-rc.1+build.9", "1.3.0-rc.1+build.1"));
+    assert!(!updater::is_newer_version("1.3.0-", "1.2.9"));
+    assert!(!updater::is_newer_version("1.3.0+$$$", "1.2.9"));
 }
 
 #[test]
@@ -2953,4 +2975,44 @@ fn test_updater_os_worker_state_transitions() {
     assert!(!app.update_install_in_flight);
     assert!(!app.force_quit);
     assert!(matches!(app.update_status, updater::UpdateUiStatus::Error(_)));
+}
+
+#[test]
+fn test_updater_stream_guards_and_manual_restart_status() {
+    let mut app = AudioShareApp::test_instance();
+    let ctx = egui::Context::default();
+
+    // While update_install_in_flight is true, all stream/hotspot start entrypoints are blocked.
+    app.update_install_in_flight = true;
+    assert!(app.update_blocks_new_starts());
+    assert!(app.block_start_for_update());
+    app.toggle_host(Some(&ctx));
+    assert!(app.host_engine.is_none());
+    app.connect_client("127.0.0.1:65530".parse().unwrap(), false);
+    assert!(app.client_engine.is_none());
+    app.toggle_phone_rx_mode(PhoneRxRoutingMode::PlayOnPcSpeakers, &ctx);
+    assert!(!app.phone_mic_task_in_flight);
+    app.dispatch_hotspot_start(&ctx);
+    assert!(!app.hotspot_task_in_flight);
+    app.update_install_in_flight = false;
+
+    // On relaunch failure (using a non-existent path), resources must be shut down,
+    // force_quit set true, status set to InstalledManualRestartRequired (NOT InstalledPendingExit),
+    // and new starts remain blocked.
+    app.update_install_in_flight = true;
+    app.apply_bg_task_result(BgTaskResult::UpdateInstallDone {
+        result: Ok((
+            "Update installed".into(),
+            std::path::PathBuf::from("/nonexistent/audioshare-relaunch-missing-bin"),
+        )),
+    });
+    assert!(!app.update_install_in_flight);
+    assert!(app.force_quit);
+    assert!(app.shutdown_requested.load(Ordering::Acquire));
+    assert!(matches!(
+        app.update_status,
+        updater::UpdateUiStatus::InstalledManualRestartRequired(_)
+    ));
+    assert!(app.update_blocks_new_starts());
+    assert!(app.block_start_for_update());
 }

@@ -124,33 +124,39 @@ impl AudioShareApp {
         self.config_save_count
             .set(self.config_save_count.get().saturating_add(1));
         let content = self.format_persistent_config();
-        // Write to a temp file then rename so a crash cannot truncate the live
-        // config, and keep the secrets owner-only on Unix.
+        // Write to a unique temp file then sync + rename so concurrent saves or
+        // crashes cannot truncate/corrupt the live config, keeping secrets owner-only on Unix.
         let path = Self::config_file_path();
-        let tmp = path.with_extension("conf.tmp");
-        #[cfg(unix)]
-        {
+        static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("conf.{}.{}.tmp", std::process::id(), nonce));
+        let write_result: std::io::Result<()> = (|| {
             use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            if let Ok(mut f) = std::fs::OpenOptions::new()
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                file
+            };
+            #[cfg(not(unix))]
+            let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-            {
-                if f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .is_err()
-                    || f.write_all(content.as_bytes()).is_err()
-                    || std::fs::rename(&tmp, &path).is_err()
-                {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        if std::fs::write(&tmp, content).is_err() || std::fs::rename(&tmp, &path).is_err() {
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
             let _ = std::fs::remove_file(&tmp);
+            eprintln!("Failed to save config to {:?}: {}", path, err);
         }
     }
 

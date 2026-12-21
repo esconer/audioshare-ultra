@@ -129,7 +129,7 @@ impl AudioShareApp {
     }
 
     pub(crate) fn dispatch_hotspot_start(&mut self, ctx: &egui::Context) {
-        if self.hotspot_task_in_flight {
+        if self.block_start_for_update() || self.hotspot_task_in_flight {
             return;
         }
         self.flush_hotspot_config_if_dirty();
@@ -781,23 +781,26 @@ impl AudioShareApp {
                 self.update_install_in_flight = false;
                 match result {
                     Ok((msg, relaunch_target)) => {
-                        self.update_status = UpdateUiStatus::InstalledPendingExit;
                         self.force_quit = true;
                         // Tear down audio engines, UDP sockets, tray, and null-sink
                         // BEFORE spawning the updated binary so ports/devices are free.
                         self.shutdown_resources();
                         if let Err(err) = crate::updater::spawn_detached_relaunch(&relaunch_target) {
-                            // Resources are already shut down and the binary on disk has been
-                            // replaced, so keep `InstalledPendingExit` to avoid leaving a
-                            // torn-down zombie window open.
+                            // Keep resources shut down (preserving e9ed9ae's anti-zombie
+                            // invariant) while switching to InstalledManualRestartRequired
+                            // so the window does NOT auto-close before the user reads the
+                            // manual-restart instructions. All start actions stay blocked.
                             eprintln!(
                                 "Update installed at {:?}, but auto-relaunch failed: {err}",
                                 relaunch_target
                             );
+                            self.update_status =
+                                UpdateUiStatus::InstalledManualRestartRequired(err.clone());
                             self.show_toast(format!(
                                 "Update installed; auto-relaunch failed ({err}). Please restart AudioShare Ultra."
                             ));
                         } else {
+                            self.update_status = UpdateUiStatus::InstalledPendingExit;
                             self.show_toast(msg);
                         }
                     }

@@ -661,6 +661,30 @@ impl AudioShareApp {
         }
     }
 
+    pub(crate) fn block_start_for_update(&mut self) -> bool {
+        if self.update_install_in_flight {
+            self.show_toast("Update installation in progress — wait before starting audio or hotspot.");
+            return true;
+        }
+        match &self.update_status {
+            updater::UpdateUiStatus::InstalledManualRestartRequired(_) => {
+                self.show_toast("Update installed — please restart AudioShare Ultra to resume streaming.");
+                true
+            }
+            updater::UpdateUiStatus::InstalledPendingExit => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn update_blocks_new_starts(&self) -> bool {
+        self.update_install_in_flight
+            || matches!(
+                self.update_status,
+                updater::UpdateUiStatus::InstalledPendingExit
+                    | updater::UpdateUiStatus::InstalledManualRestartRequired(_)
+            )
+    }
+
     fn toggle_host(&mut self, ctx: Option<&egui::Context>) {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
@@ -689,6 +713,9 @@ impl AudioShareApp {
             self.os_guard = None;
             self.host_status_msg = "Host stopped.".into();
         } else {
+            if self.block_start_for_update() {
+                return;
+            }
             if self.pin_dirty {
                 self.apply_pin_now();
             }
@@ -799,6 +826,9 @@ impl AudioShareApp {
     }
 
     fn connect_client(&mut self, addr: SocketAddr, use_pin: bool) {
+        if self.block_start_for_update() {
+            return;
+        }
         if self.pin_dirty {
             self.apply_pin_now();
         }
@@ -1925,10 +1955,14 @@ impl AudioShareApp {
         if self.phone_mic_task_in_flight {
             return;
         }
-        self.flush_pin_if_dirty();
         if self.phone_mic_receiver.is_some() && self.phone_rx_mode == target {
+            self.flush_pin_if_dirty();
             self.dispatch_phone_mic_stop(ctx);
         } else {
+            if self.block_start_for_update() {
+                return;
+            }
+            self.flush_pin_if_dirty();
             let prev = self.phone_rx_mode;
             self.phone_rx_mode = target;
             let existing = self.phone_mic_receiver.take();
@@ -1995,7 +2029,7 @@ impl AudioShareApp {
             .stroke(egui::Stroke::new(1.0, on_air_stroke))
             .corner_radius(egui::CornerRadius::same(4));
             if ui
-                .add(on_air_btn)
+                .add_enabled(host_live || !self.update_blocks_new_starts(), on_air_btn)
                 .on_hover_text("Toggle Host Broadcast Server (UDP 65530)")
                 .clicked()
             {
@@ -2122,7 +2156,9 @@ impl AudioShareApp {
                 let mic_active =
                     phone_live && self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
 
-                ui.add_enabled_ui(!self.phone_mic_task_in_flight, |ui| {
+                ui.add_enabled_ui(
+                    !self.phone_mic_task_in_flight && (phone_live || !self.update_blocks_new_starts()),
+                    |ui| {
                     let spk_lbl = if narrow { "→ Spk" } else { "Phone → Spk" };
                     if uw::toggle_pill(ui, spk_lbl, spk_active, p.sig_violet, &p)
                         .on_hover_text("Play inbound phone audio on PC speakers (UDP 65532)")

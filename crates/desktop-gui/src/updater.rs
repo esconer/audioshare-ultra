@@ -82,6 +82,7 @@ pub(crate) enum UpdateUiStatus {
     Available(UpdateOffer),
     Installing,
     InstalledPendingExit,
+    InstalledManualRestartRequired(String),
     Error(String),
 }
 
@@ -112,18 +113,114 @@ pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses `MAJOR.MINOR.PATCH` after trimming whitespace and stripping a leading
-/// `v`/`V` and any `-prerelease` or `+build` suffix.
-pub(crate) fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre_release: Vec<PreReleaseId>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let core_cmp = (self.major, self.minor, self.patch).cmp(&(
+            other.major,
+            other.minor,
+            other.patch,
+        ));
+        if core_cmp != Ordering::Equal {
+            return core_cmp;
+        }
+        match (self.pre_release.is_empty(), other.pre_release.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => self.pre_release.cmp(&other.pre_release),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_valid_ident_chars(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_prerelease(raw: &str) -> Option<Vec<PreReleaseId>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for part in raw.split('.') {
+        if !is_valid_ident_chars(part) {
+            return None;
+        }
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            ids.push(PreReleaseId::Numeric(part.parse::<u64>().ok()?));
+        } else {
+            ids.push(PreReleaseId::AlphaNum(part.to_string()));
+        }
+    }
+    Some(ids)
+}
+
+fn parse_build_metadata(raw: &str) -> bool {
+    !raw.is_empty() && raw.split('.').all(is_valid_ident_chars)
+}
+
+fn parse_semver_full(v: &str) -> Option<SemVer> {
     let trimmed = v.trim();
     let no_prefix = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let core = no_prefix
-        .split(['-', '+'])
-        .next()
-        .unwrap_or(no_prefix);
+
+    let (without_build, build) = match no_prefix.split_once('+') {
+        Some((before, after)) => (before, Some(after)),
+        None => (no_prefix, None),
+    };
+    if let Some(meta) = build {
+        if !parse_build_metadata(meta) {
+            return None;
+        }
+    }
+
+    let (core, pre_release) = match without_build.split_once('-') {
+        Some((before, after)) => (before, parse_prerelease(after)?),
+        None => (without_build, Vec::new()),
+    };
+
     let mut parts = core.split('.');
     let major = parts.next()?;
     let minor = parts.next()?;
@@ -137,11 +234,23 @@ pub(crate) fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
         }
         s.parse::<u64>().ok()
     };
-    Some((parse_num(major)?, parse_num(minor)?, parse_num(patch)?))
+    Some(SemVer {
+        major: parse_num(major)?,
+        minor: parse_num(minor)?,
+        patch: parse_num(patch)?,
+        pre_release,
+    })
+}
+
+/// Parses `MAJOR.MINOR.PATCH` after trimming whitespace and stripping a leading
+/// `v`/`V`, validating any `-prerelease` and `+build` suffixes per SemVer 2.0.0.
+pub(crate) fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let sv = parse_semver_full(v)?;
+    Some((sv.major, sv.minor, sv.patch))
 }
 
 pub(crate) fn is_newer_version(remote: &str, local: &str) -> bool {
-    match (parse_semver(remote), parse_semver(local)) {
+    match (parse_semver_full(remote), parse_semver_full(local)) {
         (Some(r), Some(l)) => r > l,
         _ => false,
     }
