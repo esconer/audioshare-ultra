@@ -266,6 +266,18 @@ pub(crate) fn reset_rx_owd_tracker_on_rebind(owd_tracker: &mut OwdTracker) {
     owd_tracker.reset();
 }
 
+/// Discards stale departing-link RFC3550 jitter EWMA and telemetry gauge on a
+/// successful UDP socket rebind or transport failover so Wi-Fi jitter cannot
+/// re-pin a USB cushion or skew Gaming mode effective delay.
+#[inline]
+pub(crate) fn reset_rx_jitter_on_rebind(
+    jitter_estimate_us: &mut f32,
+    network_jitter_us: &AtomicU32,
+) {
+    *jitter_estimate_us = 0.0;
+    network_jitter_us.store(0, Ordering::Relaxed);
+}
+
 /// Returns `true` when a previously failed staged handoff target is ready to
 /// be retried after its cooldown deadline.
 #[inline]
@@ -306,6 +318,7 @@ pub(super) fn build_post_rebind_feedback(
     fb.late_drop_permille = 0;
     fb.jitter_p95_us = 0;
     fb.owd_gradient_ms_x10 = 0;
+    fb.echo_tx_timestamp_us = 0;
     let base_target_for_fb = (if gaming_lock_now {
         gaming_base_target_subframes(last_pkt_subframe_count, 0.0)
     } else {
@@ -347,6 +360,90 @@ pub fn adaptive_hold_duration(usb_link: bool, wifi_ms: u64) -> Duration {
         Duration::from_millis(1_500)
     } else {
         Duration::from_millis(wifi_ms)
+    }
+}
+
+#[cfg(test)]
+mod r2_t01_tests {
+    use super::*;
+
+    #[test]
+    fn build_post_rebind_feedback_clears_echo_tx_timestamp_us() {
+        let fb = ClientFeedbackPacket {
+            echo_tx_timestamp_us: 0x1234_5678,
+            jitter_p95_us: 9_500,
+            ..Default::default()
+        };
+        let mut feedback_seq = 10u32;
+        let encoded = build_post_rebind_feedback(
+            fb,
+            &mut feedback_seq,
+            true,
+            false,
+            2,
+            6.0,
+            0.0,
+            0,
+            0,
+            None,
+        );
+        let decoded = ClientFeedbackPacket::decode_verified(&encoded, None)
+            .expect("encoded feedback packet must decode");
+        assert_eq!(decoded.echo_tx_timestamp_us, 0);
+        assert_eq!(decoded.jitter_p95_us, 0);
+    }
+
+    #[test]
+    fn reset_rx_jitter_on_rebind_clears_jitter_and_prevents_usb_repin() {
+        let now = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(10.0, false), 48_000, now);
+        // Simulate high Wi-Fi jitter before handoff.
+        rx.usb_link = false;
+        rx.last_pkt_subframe_count = 2;
+        rx.jitter_estimate_us = 25_000.0;
+        rx.adaptive_wifi_subframes = 18.0;
+        let network_jitter_us = AtomicU32::new(25_000);
+
+        // Execute Wi-Fi -> USB handoff.
+        let mut config_addr: SocketAddr = "192.168.1.10:5000".parse().unwrap();
+        let mut effective_addr = config_addr;
+        let active_addr = Mutex::new(config_addr);
+        let usb_target: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        execute_udp_rebind(
+            None,
+            Some(usb_target),
+            &mut config_addr,
+            &mut effective_addr,
+            &active_addr,
+            &mut rx.usb_link,
+            &mut rx.configured_floor,
+            rx.last_pkt_subframe_count,
+            &mut rx.initial_wifi_floor,
+            &mut rx.adaptive_wifi_subframes,
+            None,
+            1,
+            |_| Ok(()),
+        )
+        .expect("USB rebind succeeds");
+
+        reset_rx_loss_window_on_rebind(&mut rx.loss_window);
+        reset_rx_owd_tracker_on_rebind(&mut rx.owd_tracker);
+        reset_rx_jitter_on_rebind(&mut rx.jitter_estimate_us, &network_jitter_us);
+
+        assert!(rx.usb_link);
+        assert_eq!(rx.jitter_estimate_us, 0.0);
+        assert_eq!(network_jitter_us.load(Ordering::Relaxed), 0);
+
+        // First post-handoff USB packet with clean timing must not re-pin to 12.0 sf.
+        // Start from the USB floor (6.0 sf) to verify proactive_floor does not lift it.
+        rx.adaptive_wifi_subframes = USB_ADAPTIVE_MIN_SUBFRAMES;
+        rx.observe_packet_timing(10_000, 10_000, true, false, 0.0, now, true);
+        rx.observe_packet_timing(15_000, 15_000, true, false, 0.0, now, true);
+        assert!(
+            rx.adaptive_wifi_subframes < 12.0,
+            "first post-handoff USB packet must not re-pin cushion to 12.0 sf, got {}",
+            rx.adaptive_wifi_subframes
+        );
     }
 }
 

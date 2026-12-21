@@ -870,6 +870,7 @@ impl OwdTracker {
         self.jitter_count = 0;
         self.last_jitter_p95_us = 0;
         self.last_owd_gradient_ms_x10 = 0;
+        self.last_tx_timestamp_us = 0;
     }
 }
 
@@ -1529,6 +1530,21 @@ pub(super) fn reset_tracking_on_output_reopen(
         late_drop_tracker.reset();
         trace_batch.flush(packet_trace);
         trace_tracker.reset_sequence_epoch();
+    }
+}
+
+#[cfg(test)]
+mod r2_t01_tests {
+    use super::*;
+
+    #[test]
+    fn owd_tracker_reset_clears_last_tx_timestamp_us() {
+        let mut tracker = OwdTracker::new();
+        tracker.observe(10_000, 5_000, true);
+        tracker.observe(22_000, 15_000, true);
+        assert_eq!(tracker.last_tx_timestamp_us(), 15_000);
+        tracker.reset();
+        assert_eq!(tracker.last_tx_timestamp_us(), 0);
     }
 }
 

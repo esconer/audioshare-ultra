@@ -323,6 +323,13 @@ impl BauerCrossfeedFilter {
 
             self.idx = (self.idx + 1) & 15;
         }
+        if !enabled && self.wet_mix <= 1.0e-5 {
+            self.wet_mix = 0.0;
+            self.delay_l = [0.0; 16];
+            self.delay_r = [0.0; 16];
+            self.lp_l = 0.0;
+            self.lp_r = 0.0;
+        }
     }
     #[inline]
     fn process_steady_scalar(&mut self, stereo: &mut [f32]) {
@@ -679,6 +686,9 @@ impl StereoBiquad {
                     unsafe {
                         self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
                     }
+                    if stereo.len() > n_frames * 2 {
+                        Self::sanitize_slice_hoisted_scalar(&mut stereo[n_frames * 2..]);
+                    }
                     return;
                 }
             }
@@ -918,6 +928,9 @@ impl StudioEqualizer {
                     // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
                     unsafe {
                         self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    if stereo.len() > n_frames * 2 {
+                        StereoBiquad::sanitize_slice_hoisted_scalar(&mut stereo[n_frames * 2..]);
                     }
                     return;
                 }
@@ -6108,5 +6121,83 @@ mod tests {
             "expected lag ~{expected_lag}, got {}",
             est.lag_samples
         );
+    }
+
+    #[test]
+    fn bauer_crossfeed_clears_state_after_full_ramp_down() {
+        let mut filter = BauerCrossfeedFilter::new();
+        // Populate delay lines and LP state with 384+ enabled frames of loud signal.
+        let mut loud = vec![0.8f32; 400 * 2];
+        filter.process_with_enable(&mut loud, true);
+
+        // Ramp down with 384+ disabled frames so wet_mix hits exact 0.0 inside the loop.
+        let mut ramp_down = vec![0.8f32; 400 * 2];
+        filter.process_with_enable(&mut ramp_down, false);
+
+        // Call bypassed once more (would skip cleanup if guarded by `wet_mix > 0.0`).
+        let mut bypassed = vec![0.0f32; 16 * 2];
+        filter.process_with_enable(&mut bypassed, false);
+
+        // Re-enable with silence: stale delay/LP energy must be completely cleared.
+        let mut silence = vec![0.0f32; 16 * 2];
+        filter.process_with_enable(&mut silence, true);
+        for (i, &s) in silence.iter().enumerate() {
+            assert!(
+                s.abs() < 1.0e-20,
+                "stale crossfeed energy leaked at sample {i}: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_biquad_avx2_odd_tail_sanitization_parity() {
+        for &(bad, expected) in &[
+            (f32::NAN, 0.0f32),
+            (f32::INFINITY, 0.0f32),
+            (f32::NEG_INFINITY, 0.0f32),
+            (2.0e6f32, 1.0e6f32),
+        ] {
+            let mut bq = StereoBiquad::passthrough();
+            bq.set_peaking_eq(1000.0, 1.0, 6.0);
+            // Settle into steady-state fast path (slewing = false, wet_mix = 1.0).
+            let mut warmup = vec![0.0f32; 1024 * 2];
+            bq.process_stereo_in_place(&mut warmup);
+
+            // Odd length >= 17 hits the AVX2+FMA fast path on x86_64.
+            let mut buf = vec![0.0f32; 17];
+            buf[16] = bad;
+            bq.process_stereo_in_place(&mut buf);
+            assert_eq!(
+                buf[16].to_bits(),
+                expected.to_bits(),
+                "StereoBiquad odd tail mismatch for input {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_equalizer_avx2_odd_tail_sanitization_parity() {
+        for &(bad, expected) in &[
+            (f32::NAN, 0.0f32),
+            (f32::INFINITY, 0.0f32),
+            (f32::NEG_INFINITY, 0.0f32),
+            (2.0e6f32, 1.0e6f32),
+        ] {
+            let mut eq = StudioEqualizer::new();
+            eq.update_if_changed(30, 30, 30);
+            // Settle all 3 bands into the fused steady-state fast path.
+            let mut warmup = vec![0.0f32; 1024 * 2];
+            eq.process(&mut warmup);
+
+            // Odd length >= 9 hits the AVX2+FMA fused 3-band fast path on x86_64.
+            let mut buf = vec![0.0f32; 9];
+            buf[8] = bad;
+            eq.process(&mut buf);
+            assert_eq!(
+                buf[8].to_bits(),
+                expected.to_bits(),
+                "StudioEqualizer odd tail mismatch for input {bad}"
+            );
+        }
     }
 }
