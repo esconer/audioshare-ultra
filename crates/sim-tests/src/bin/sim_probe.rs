@@ -336,7 +336,13 @@ fn main() {
             }
             "--sf" => {
                 let v = next_val(&mut i, arg);
-                cfg.subframes_per_pkt = v.parse::<u8>().unwrap_or(2).clamp(1, 4);
+                cfg.subframes_per_pkt = v
+                    .parse::<u8>()
+                    .unwrap_or_else(|_| {
+                        eprintln!("error: invalid --sf '{v}'");
+                        process::exit(2);
+                    })
+                    .clamp(1, 4);
             }
             "--bt-coex" => cfg.bt_coex = true,
             "--smart-dtx" => cfg.smart_dtx = true,

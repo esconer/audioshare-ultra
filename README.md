@@ -278,7 +278,7 @@ as-ultra benchmark --opus
 as-ultra soak --seconds 60 --drift-ppm -200 --loss-pct 3
 as-ultra host --web-listener 8088          # Zero-install Browser WebAudio listener (0 = ephemeral)
 as-ultra discover --timeout-ms 2000 --json # Scan LAN hosts (65531/UDP)
-as-ultra sonar --delay-ms 25.0 --json      # Acoustic LatencySonar chirp self-test --opus
+as-ultra sonar --delay-ms 25.0 --json      # Acoustic LatencySonar chirp self-test
 ```
 
 See [docs/cli-and-diagnostics.md](docs/cli-and-diagnostics.md) for all flags, environment variables, and diagnostic counters.

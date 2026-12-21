@@ -2,9 +2,9 @@
 
 `audioshare-sim-tests` runs deterministic, wall-clock-independent simulations of the full AudioShare Ultra audio pipeline (`HostEngine` → Wire v3 / FEC / Opus RED / AEAD → impairment channel → `ZeroJitterSequencer` → `ClockDriftResampler` → `BauerCrossfeed` / `StudioEq` / `TruePeakLimiter`) without needing real audio hardware, Wi-Fi cards, or Android devices.
 
-## Inventory (`15` Integration Suites — `111` Default + `2` `#[ignore]` = `113` Crate Tests)
+## Inventory (`15` Integration Suites — `113` Default + `2` `#[ignore]` = `115` Crate Tests)
 
-The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`) plus `15` integration test suites (`99` default + `2` `#[ignore]` long stress sims = `101` integration tests):
+The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`) plus `15` integration test suites (`101` default + `2` `#[ignore]` long stress sims = `103` integration tests):
 
 | Suite | Tests | What It Verifies |
 | --- | --- | --- |
@@ -21,16 +21,16 @@ The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `tra
 | `v1_1_wire_v3_sims` | 7 | `wire v3` (`0xA5` / `ASULCTR3`) header, telemetry, `StreamPreset`, and legacy `v2` mismatch handling |
 | `v1_2_preset_and_sync_sims` | 2 | `v1.2` `StreamPreset` switching and `GroupSyncEstimator` multi-room latency alignment |
 | `v1_2_wave3_group_and_trace` | 10 | `v1.2` Wave-3 group-sync convergence, asymmetric peer delays, and trace-driven multi-peer sims |
-| `v1_3_sonar_and_transport` | 5 | `v1.3` `LatencySonar` chirp lag estimation, `SonarCalibrationSession`, `ASULCAP1` negotiation, and `PacketTransport` abstraction |
+| `v1_3_sonar_and_transport` | 7 | `v1.3` `LatencySonar` chirp lag estimation, `SonarCalibrationSession`, `ASULCAP1` negotiation, and `PacketTransport` abstraction |
 | `wifi_and_audio_quality` | 5 + 1 `#[ignore]` | Clean 5 GHz, 2.4 GHz + BT coex, burst-loss audio quality, SNR/THD checks, and long soak sim |
 
 ## Running the Harness
 
 ```bash
-# Run all default simulation & unit tests in this crate (111 tests)
+# Run all default simulation & unit tests in this crate (113 tests)
 cargo test -p audioshare-sim-tests
 
-# Include the 2 long-running #[ignore] stress simulations (113 tests)
+# Include the 2 long-running #[ignore] stress simulations (115 tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run only the 23 release-blocking CI quality gates

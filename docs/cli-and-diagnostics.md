@@ -123,7 +123,7 @@ as-ultra discover --timeout-ms 3000 --json
 | Flag | Default / Range | Description |
 | --- | --- | --- |
 | `--timeout-ms <MS>` | `2000` (`100..=300000`) | Discovery scan timeout in milliseconds |
-| `--json` | flag | Emit machine-readable JSON array of discovered hosts on `stdout` |
+| `--json` | flag | Emit machine-readable JSON object `{ "port", "timeout_ms", "hosts": [...] }` on `stdout` |
 
 ### `as-ultra sonar`
 
@@ -145,7 +145,7 @@ as-ultra sonar --delay-ms 42.5 --pings 7 --json
 
 ## 5. Live Telemetry Counters (`--latency-debug`)
 
-Key counters displayed in the `--latency-debug` HUD (and in Desktop/Android Telemetry views):
+Key telemetry counters across the CLI HUD / `--latency-debug` output and Desktop/Android Telemetry views:
 
 - **`true_loss` (`true_loss_permille`) / `fec_healed` / `plc_extrapolated_frames`:** `true_loss` is measured in **2.5 ms subframe ticks** (`plc / (primary + fec)`), not raw wire-packet loss—so a single 100–140 ms radio blackout produces a much higher `true_loss` percentage than the wire-packet loss rate. `fec_healed` counts slots recovered by LPC-FEC / Opus RED; `plc_extrapolated_frames` counts slots requiring Packet Loss Concealment (PLC).
 - **`jitter_p95` vs. `network_jitter_ms` / `target_buffer_ms`:** Host-side `jitter_p95` is the **95th-percentile** arrival jitter (captures burst spikes), whereas client-side `network_jitter_ms` is the smoothed **EWMA** arrival jitter. `target_buffer_ms` is the active `ZeroJitterSequencer` playhead cushion.
@@ -163,7 +163,7 @@ On `v1.3-refactor`, the workspace contains **`1,053` tests** (`1,033` default + 
 # Run all 1,033 default workspace tests
 cargo test --workspace
 
-# Run all 15 sim-test integration suites + 2 long #[ignore] stress sims (113 crate tests)
+# Run all 15 sim-test integration suites + 2 long #[ignore] stress sims (115 crate tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run the 23 release-blocking CI quality gates
