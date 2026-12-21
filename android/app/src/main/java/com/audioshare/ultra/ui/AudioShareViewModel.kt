@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class DiscoveredHostItem(
@@ -331,7 +332,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
     private var autoCheckAttempted = false
-    private var updateCheckInFlight = false
+    private val updateCheckInFlight = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(loadInitial())
     val uiState: StateFlow<AudioShareUiState> = _uiState.asStateFlow()
@@ -570,8 +571,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkForUpdatesNow() {
-        if (updateCheckInFlight) return
-        updateCheckInFlight = true
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
         _uiState.update { it.copy(updateUiState = UpdateUiState.Checking) }
         val appContext = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
@@ -586,7 +586,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: "Update check failed."
                 _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
             } finally {
-                updateCheckInFlight = false
+                updateCheckInFlight.set(false)
             }
         }
     }

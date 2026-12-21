@@ -174,6 +174,11 @@ object UpdateChecker {
             }
 
             val json = JSONObject(body)
+            val rawSchema = json.opt("schema_version")
+            val schemaVersion = (rawSchema as? Int)?.toLong() ?: (rawSchema as? Long)
+            if (schemaVersion != 1L) {
+                return UpdateUiState.Error("Unsupported update manifest schema.")
+            }
             val version = json.optString("version", "").trim()
             if (version.isEmpty()) {
                 return UpdateUiState.Error("Update manifest is missing version.")
