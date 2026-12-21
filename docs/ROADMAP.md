@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.3-refactor` (`5b1926c`) with all `v1.3` architectural, protocol, CLI, WebAudio, Sonar, Warm-Standby, sidetone, and widget milestones implemented and hardened.2.0`) milestones through `0c17fa6`, planned `v1.3` architectural prep and `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.2` (`0c17fa6`), `v1.3` (`5b1926c`), and `v1.4` milestones, planned `v2.0` releases, and explicitly rejected designs.
 
 ---
 
@@ -132,9 +132,9 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - [x] **Desktop & Android Platform Polish:** Added panic-free Linux tray SNI/D-Bus capability detection + fallback (`tray.rs`), SMTC album-art dominant-color ambient aura (`media_metadata.rs` `|np_rgb=RRGGBB` strictly `<= 255 B` beacon-safe + Desktop/Android Listen Halo tinting), 1-click Windows Defender Firewall status pill + `"Check Firewall"` re-probe (`settings_views.rs`), and API 26–37 Android Home Screen Quick-Connect Widget (`QuickConnectWidgetProvider.kt`).
 - [x] **Cross-Branch DSP Optimization (`BauerCrossfeedFilter`):** Eliminated `+14.6%` cross-branch regression (`398.1 ns/sf` → `~217 ns/sf`, **~37% faster than `main`**).
 - [x] **Implemented for `v1.4` — Targeted `aarch64` NEON SIMD (`81bc137`, `af520b4`, `a350d93`):** Explicit NEON `vfmaq_f32` kernels for `ClockDriftResampler` sinc and `WSOLA PLC` plus optimized `x86_64` AVX2/AVX-512 sinc & WSOLA kernels (portable GPR VBR, `soft_limit_quiet`, and serial IIR filters kept portable); verified with `aarch64-unknown-linux-gnu` clippy (`-D warnings`) and 315 protocol tests.
-- [x] **Implemented for `v1.4` — Opt-In Auto-Updates (Desktop + Android, Toggle-Gated; `faa351e`, `f8741a3`, `7a1cf47`, `4f23eea`):**
-  - **Strict Opt-In:** Controlled by a **`Check for Updates`** GUI toggle (`auto_check_updates`, optional *Include Beta / Pre-releases* sub-toggle, plus manual *Check Now*). Zero outbound network calls when OFF; when ON, checks at most once per 24h on startup while idle (never during active streaming).
-  - **Zero-Backend Manifest (`latest.json`):** Emitted by `release.yml` alongside `SHA256SUMS.txt` on GitHub Releases (avoids API rate limits), HTTPS-pinned to `github.com/esconer/audioshare-ultra/releases/...` with mandatory SHA-256 verification (and optional Ed25519 manifest signature for Desktop).
+- [x] **Implemented for `v1.4` — Opt-In Auto-Updates (Desktop + Android, Toggle-Gated, Stable Channel):**
+  - **Strict Opt-In:** Controlled by a **`Check for updates automatically`** GUI toggle (`auto_check_updates`, default OFF, plus manual *Check Now*). Zero outbound network calls when OFF; when ON, checks at most once per 24h on startup while idle (never during active streaming).
+  - **Zero-Backend Manifest (`latest.json`):** Emitted by `release.yml` alongside `SHA256SUMS.txt`, GPG/Cosign signatures, and SLSA provenance on GitHub Releases (avoids API rate limits), HTTPS-pinned to `github.com/esconer/audioshare-ultra/releases/...` with mandatory SHA-256 + exact byte-size verification on Desktop.
   - **Desktop Install:** Standalone Windows `.exe` (rename running binary to `.old`, swap verified `.exe`, relaunch) and Linux `.AppImage` (atomic `rename()` over `$APPIMAGE`, relaunch); `.deb`/`.rpm` installs link to the GitHub Release rather than fighting the package manager.
   - **Android Install (`DownloadManager` — Zero Extra Permissions):** Enqueues the release APK in Android's native `DownloadManager` (`DIRECTORY_DOWNLOADS`, `VISIBILITY_VISIBLE_NOTIFY_COMPLETED`)—no `REQUEST_INSTALL_PACKAGES` and no storage permission on API 29–37 (browser fallback on API 26–28). User taps the completed notification and Android's Package Installer upgrades while enforcing release-keystore signature parity.
 
