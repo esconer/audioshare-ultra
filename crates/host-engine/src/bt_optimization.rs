@@ -175,6 +175,20 @@ fn media_command_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|prev| now.saturating_duration_since(prev) >= MEDIA_CMD_MIN_INTERVAL)
 }
 
+#[cfg(target_os = "linux")]
+fn retain_failed_lipsync_targets<T: Clone + PartialEq>(
+    history: &mut Vec<T>,
+    reset_results: &[(T, bool)],
+) {
+    for (target, succeeded) in reset_results {
+        if *succeeded {
+            history.retain(|h| h != target);
+        } else if !history.contains(target) {
+            history.push(target.clone());
+        }
+    }
+}
+
 /// Apply the offset synchronously. Used by both the async normal path and the
 /// exit-time synchronous reset (which must finish before the process dies).
 #[cfg(target_os = "linux")]
@@ -188,10 +202,11 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     let mut targets = resolve_linux_lipsync_targets();
     let history = LIPSYNC_APPLIED_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
     if bt_delay_ms == 0 {
-        // Reset any sink we previously offset even if the default sink changed.
-        for old in history.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            if !targets.contains(&old) {
-                targets.push(old);
+        // Reset any sink we previously offset even if the default sink changed,
+        // without draining until each reset actually succeeds.
+        for old in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !targets.contains(old) {
+                targets.push(old.clone());
             }
         }
     } else {
@@ -204,6 +219,7 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     }
     let prop = format!("{{ ns = {} }}", offset_ns);
     let us_str = offset_us.to_string();
+    let mut reset_results = Vec::new();
     for sink in &targets {
         // Apply EITHER native PipeWire node ProcessLatency OR PulseAudio port
         // offset — never both sequentially, because PipeWire-Pulse exposes both
@@ -211,20 +227,35 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
         // into a 2x video lip-sync offset. On reset (`bt_delay_ms == 0`), clear
         // both defensively to recover from any prior session.
         let mut pw_applied = false;
+        let mut pw_ok: Option<bool> = None;
         if let Some(ref node_id) = sink.node_id {
-            pw_applied = Command::new("pw-cli")
+            let ok = Command::new("pw-cli")
                 .args(["s", node_id, "ProcessLatency", &prop])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
+            pw_applied = ok;
+            pw_ok = Some(ok);
         }
+        let mut pa_ok: Option<bool> = None;
         if !pw_applied || bt_delay_ms == 0 {
             if let (Some(ref card), Some(ref port)) = (&sink.card_idx, &sink.active_port) {
-                let _ = crate::discovery_and_os::pactl_command()
+                let ok = crate::discovery_and_os::pactl_command()
                     .args(["set-port-latency-offset", card, port, &us_str])
-                    .output();
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                pa_ok = Some(ok);
             }
         }
+        if bt_delay_ms == 0 {
+            let succeeded = pw_ok.unwrap_or(true) && pa_ok.unwrap_or(true);
+            reset_results.push((sink.clone(), succeeded));
+        }
+    }
+    if bt_delay_ms == 0 {
+        let mut hist = history.lock().unwrap_or_else(|e| e.into_inner());
+        retain_failed_lipsync_targets(&mut hist, &reset_results);
     }
 }
 
@@ -948,5 +979,25 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
             select_best_mpris_player(&candidates),
             Some("org.mpris.MediaPlayer2.playing")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_target_retention_keeps_failed_resets_and_drops_succeeded() {
+        let mut history = vec!["sink_a".to_string(), "sink_b".to_string(), "sink_c".to_string()];
+        let results = vec![
+            ("sink_a".to_string(), true),
+            ("sink_b".to_string(), false),
+            ("sink_d".to_string(), false),
+        ];
+        retain_failed_lipsync_targets(&mut history, &results);
+        assert_eq!(
+            history,
+            vec!["sink_b".to_string(), "sink_c".to_string(), "sink_d".to_string()]
+        );
+
+        // Retrying sink_b successfully drops it while sink_d stays retained.
+        retain_failed_lipsync_targets(&mut history, &[("sink_b".to_string(), true)]);
+        assert_eq!(history, vec!["sink_c".to_string(), "sink_d".to_string()]);
     }
 }

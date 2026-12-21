@@ -1474,6 +1474,78 @@ pub fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: 
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
 /// initialization and 1.5 s idle standby always clear stale loss counters and
 /// restart the 500 ms window cleanly.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReplayWindow {
+    initialized: bool,
+    max_seq: u16,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    /// Checks and records an audio packet sequence number in a 64-packet
+    /// sliding window using signed 16-bit modular arithmetic.
+    /// Returns `true` if accepted, `false` if duplicate or older than 63 packets.
+    fn check_and_record(&mut self, seq: u16) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let delta = seq.wrapping_sub(self.max_seq) as i16;
+        if delta > 0 {
+            let shift = delta as u32;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.max_seq = seq;
+            true
+        } else if delta >= -63 {
+            let shift = (-delta) as u32;
+            let bit = 1u64 << shift;
+            if (self.bitmap & bit) != 0 {
+                false
+            } else {
+                self.bitmap |= bit;
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Checks a `SilenceHeartbeat` sequence number.
+    /// Strictly older heartbeats (`delta < 0`) are always rejected, even during
+    /// `dtx_silent`. Equal `seq` (`delta == 0`) is permitted while `dtx_silent`
+    /// is already true so repeated DTX keepalive heartbeats stay alive.
+    /// Strictly newer heartbeats (`delta > 0`) advance the window.
+    fn check_and_record_heartbeat(&mut self, seq: u16, dtx_silent: bool) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let delta = seq.wrapping_sub(self.max_seq) as i16;
+        if delta < 0 {
+            return false;
+        }
+        if delta == 0 {
+            return dtx_silent;
+        }
+        let shift = delta as u32;
+        self.bitmap = if shift >= 64 {
+            1
+        } else {
+            (self.bitmap << shift) | 1
+        };
+        self.max_seq = seq;
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PcFeedbackWindow {
     primary_frames: u32,
@@ -1835,6 +1907,7 @@ impl PhoneMicReceiver {
 
                 let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
                 let mut initialized = false;
+                let mut replay_window = ReplayWindow::default();
                 let mut prebuffer_ready = false;
                 let mut dtx_silent = false;
                 let mut next_seq: u16 = 0;
@@ -1886,6 +1959,7 @@ impl PhoneMicReceiver {
                             .unwrap_or_else(|poison| poison.into_inner())
                             .clone();
                         key_version_seen = current_key_version;
+                        replay_window = ReplayWindow::default();
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network
@@ -1938,13 +2012,15 @@ impl PhoneMicReceiver {
                             };
                         {
                             let base_seq = parsed.header.sequence;
-                            if parsed.header.mode == CodecMode::SilenceHeartbeat
-                                && initialized
-                                && !dtx_silent
-                                && (base_seq.wrapping_sub(latest_seq) as i16) < 0
-                            {
-                                // Ignore stale/reordered DTX heartbeats from before
-                                // already-received audio before mutating sender/delay/arrival state.
+                            let is_heartbeat = parsed.header.mode == CodecMode::SilenceHeartbeat;
+                            let accepted = if is_heartbeat {
+                                replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
+                            } else {
+                                replay_window.check_and_record(base_seq)
+                            };
+                            if !accepted {
+                                // Reject duplicate/replayed/too-old packets before
+                                // mutating sender, delay, telemetry, or receiver state.
                                 continue;
                             }
                             last_sender_addr = Some(src_addr);
@@ -1969,23 +2045,25 @@ impl PhoneMicReceiver {
 
                             // DTX heartbeat: the host stopped sending audio
                             // but kept the NAT mapping and clock alive. Drop
-                            // every held slot and park the playhead here, so
-                            // the next real packet starts a fresh cushion
-                            // instead of replaying stale concealment.
-                            if parsed.header.mode == CodecMode::SilenceHeartbeat {
-                                sequencer.reset();
-                                voice_processor.reset_denoiser();
-                                opus_decoder = None;
-                                for slot in &mut opus_ring {
-                                    slot.clear();
+                            // every held slot and park the playhead here on
+                            // entry (`!dtx_silent -> dtx_silent`), so repeated
+                            // keepalives don't churn decoder/feedback state.
+                            if is_heartbeat {
+                                if !dtx_silent {
+                                    sequencer.reset();
+                                    voice_processor.reset_denoiser();
+                                    opus_decoder = None;
+                                    for slot in &mut opus_ring {
+                                        slot.clear();
+                                    }
+                                    opus_stream_active = false;
+                                    peak_clone.store(0, Ordering::Relaxed);
+                                    prebuffer_ready = false;
+                                    dtx_silent = true;
+                                    feedback_window.reset(last_packet_arrival);
                                 }
-                                opus_stream_active = false;
-                                peak_clone.store(0, Ordering::Relaxed);
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
-                                prebuffer_ready = false;
-                                dtx_silent = true;
-                                feedback_window.reset(last_packet_arrival);
                                 continue;
                             }
 
@@ -4367,5 +4445,58 @@ mod tests {
         assert_eq!(sink_id.as_deref(), Some("41"));
         assert_eq!(src_id.as_deref(), Some("42"));
         assert_eq!(prev_src.as_deref(), Some("alsa_input.usb-mic"));
+    }
+
+    #[test]
+    fn replay_window_accepts_normal_and_ooo_and_rejects_duplicates_and_old() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(10));
+        assert!(rw.check_and_record(11));
+        assert!(rw.check_and_record(15));
+        // Out-of-order within 64-packet window accepted once.
+        assert!(rw.check_and_record(13));
+        assert!(rw.check_and_record(12));
+        // Exact duplicates rejected.
+        assert!(!rw.check_and_record(15));
+        assert!(!rw.check_and_record(13));
+        assert!(!rw.check_and_record(10));
+
+        // Boundary: max_seq = 100 -> delta = -63 (seq 37) accepted, delta = -64 (seq 36) rejected.
+        assert!(rw.check_and_record(100));
+        assert!(rw.check_and_record(37));
+        assert!(!rw.check_and_record(37)); // duplicate at boundary
+        assert!(!rw.check_and_record(36)); // too old (delta = -64)
+    }
+
+    #[test]
+    fn replay_window_handles_u16_wrap_around() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(65530));
+        assert!(rw.check_and_record(65535));
+        assert!(rw.check_and_record(0));
+        assert!(rw.check_and_record(5));
+        // Out-of-order across wrap-around boundary accepted once.
+        assert!(rw.check_and_record(65532));
+        assert!(rw.check_and_record(3));
+        // Replays across wrap-around rejected.
+        assert!(!rw.check_and_record(65532));
+        assert!(!rw.check_and_record(65530));
+        assert!(!rw.check_and_record(5));
+    }
+
+    #[test]
+    fn replay_window_silence_heartbeat_allows_repeat_only_in_dtx_and_rejects_older() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(100));
+        // Strictly older heartbeat rejected whether active or in DTX silence.
+        assert!(!rw.check_and_record_heartbeat(99, false));
+        assert!(!rw.check_and_record_heartbeat(99, true));
+        // Same seq heartbeat rejected while active audio, accepted as keepalive when already dtx_silent.
+        assert!(!rw.check_and_record_heartbeat(100, false));
+        assert!(rw.check_and_record_heartbeat(100, true));
+        // Newer heartbeat advances high-water mark so previous seq becomes stale.
+        assert!(rw.check_and_record_heartbeat(104, false));
+        assert!(!rw.check_and_record_heartbeat(100, true));
+        assert!(rw.check_and_record_heartbeat(104, true));
     }
 }

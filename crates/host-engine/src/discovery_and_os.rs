@@ -2124,6 +2124,28 @@ fn windows_hotspot_holder() -> &'static Mutex<Option<Child>> {
     HOLDER.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(target_os = "windows")]
+static WINDOWS_HOTSPOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn stop_windows_hotspot_and_bump_gen() -> u64 {
+    let (gen, prev_child) = {
+        let mut holder = windows_hotspot_holder()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen = WINDOWS_HOTSPOT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        (gen, holder.take())
+    };
+    if let Some(mut child) = prev_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = silent_command("netsh")
+        .args(["wlan", "stop", "hostednetwork"])
+        .output();
+    gen
+}
+
 impl DirectHotspotController {
     pub fn start_direct_5ghz_hotspot(ssid: &str, password: &str) -> Result<String, String> {
         #[cfg(target_os = "linux")]
@@ -2159,7 +2181,7 @@ impl DirectHotspotController {
         #[cfg(target_os = "windows")]
         {
             validate_windows_softap_credentials(ssid, password)?;
-            Self::stop_direct_hotspot();
+            let my_gen = stop_windows_hotspot_and_bump_gen();
             // Modern Windows 10/11 Wi-Fi Direct Legacy SoftAP (works without
             // an internet connection and on WDI Wi-Fi 6/6E/7 drivers where
             // `netsh wlan start hostednetwork` was removed). The SoftAP stays
@@ -2184,6 +2206,15 @@ impl DirectHotspotController {
                 let mut holder = windows_hotspot_holder()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if WINDOWS_HOTSPOT_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    drop(holder);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Wi-Fi Direct SoftAP '{}' startup was cancelled",
+                        ssid
+                    ));
+                }
                 if let Some(mut prev) = holder.take() {
                     let _ = prev.kill();
                     let _ = prev.wait();
@@ -2256,13 +2287,7 @@ impl DirectHotspotController {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(mut child) = windows_hotspot_holder().lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            let _ = silent_command("netsh")
-                .args(["wlan", "stop", "hostednetwork"])
-                .output();
+            let _ = stop_windows_hotspot_and_bump_gen();
         }
     }
 }
@@ -2688,22 +2713,46 @@ pub fn is_windows_firewall_configured() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE: i32 = 42;
+
+#[cfg(target_os = "linux")]
+fn classify_linux_firewall_exit_status(code: Option<i32>) -> (String, bool) {
+    match code {
+        Some(0) => (
+            "Firewall ports 65530-65532/UDP opened successfully!".into(),
+            true,
+        ),
+        Some(LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE) => (
+            "No active firewall detected; no rule required.".into(),
+            true,
+        ),
+        Some(126) => ("Firewall authorization cancelled by user.".into(), false),
+        Some(127) => (
+            "pkexec unavailable; configure UDP ports 65530-65532 manually.".into(),
+            false,
+        ),
+        Some(c) => (
+            format!("Firewall configuration failed (exit code {}).", c),
+            false,
+        ),
+        None => (
+            "Firewall configuration terminated unexpectedly.".into(),
+            false,
+        ),
+    }
+}
+
 /// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
 /// Firewall and returns `(status_message, firewall_configured)` so callers can
 /// reuse the post-UAC verification result without running the probe twice.
 pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
-        let cmd = "ufw allow 65530:65532/udp || (firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent)";
+        let cmd = "if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi 'Status: active'; then ufw allow 65530:65532/udp; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent; else exit 42; fi";
         match Command::new("pkexec").args(["sh", "-c", cmd]).status() {
-            Ok(s) if s.success() => (
-                "Firewall ports 65530-65532/UDP opened successfully!".into(),
-                true,
-            ),
-            _ => (
-                "Firewall rule skipped or no active firewall detected.".into(),
-                true,
-            ),
+            Ok(s) => classify_linux_firewall_exit_status(s.code()),
+            Err(e) => (format!("Failed to launch pkexec: {}", e), false),
         }
     }
     #[cfg(target_os = "windows")]
@@ -3434,9 +3483,13 @@ fn pactl_get_default(kind: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn pactl_set_default(kind: &str, value: &str) {
+fn pactl_set_default(kind: &str, value: &str) -> bool {
     let arg = format!("set-default-{}", kind);
-    let _ = pactl_command().args([arg.as_str(), value]).output();
+    pactl_command()
+        .args([arg.as_str(), value])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// True when a PulseAudio sink with this exact name is already registered.
@@ -3597,9 +3650,13 @@ impl VirtualSpeakerAndRadioGuard {
             {
                 self.prev_default_source = Some(source);
             }
-            pactl_set_default("sink", "AudioShare_Ultra");
-            pactl_set_default("source", "AudioShare_Ultra.monitor");
-            self.active = true;
+            if pactl_set_default("sink", "AudioShare_Ultra") {
+                if pactl_set_default("source", "AudioShare_Ultra.monitor") {
+                    self.active = true;
+                } else if let Some(ref sink) = self.prev_default_sink {
+                    let _ = pactl_set_default("sink", sink);
+                }
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -3723,6 +3780,15 @@ impl VirtualSpeakerAndRadioGuard {
             }
         } else {
             let detached = self.disable_virtual_speaker_deferred_unload();
+            #[cfg(target_os = "linux")]
+            if let Some(id) = detached {
+                if crate::app_routing::has_isolated_linux_apps() {
+                    crate::app_routing::restore_created_sink_module_id(id);
+                } else {
+                    Self::unload_detached_virtual_speaker_module(Some(id));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             Self::unload_detached_virtual_speaker_module(detached);
         }
     }
@@ -3770,8 +3836,12 @@ impl Drop for VirtualSpeakerAndRadioGuard {
         self.deactivate();
 
         #[cfg(target_os = "linux")]
-        if let Some(ref id) = self.pactl_module_id {
-            let _ = pactl_command().args(["unload-module", id]).output();
+        if let Some(id) = self.pactl_module_id.take() {
+            if crate::app_routing::has_isolated_linux_apps() {
+                crate::app_routing::restore_created_sink_module_id(id);
+            } else {
+                let _ = pactl_command().args(["unload-module", &id]).output();
+            }
         }
 
         // `_radio_guard` drops automatically right after `Drop::drop` returns.
@@ -5416,5 +5486,28 @@ mod tests {
             Some(35)
         });
         assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_firewall_exit_status_distinguishes_no_firewall_from_cancel_or_failure() {
+        let (_, ok_zero) = classify_linux_firewall_exit_status(Some(0));
+        assert!(ok_zero);
+
+        let (_, ok_no_fw) = classify_linux_firewall_exit_status(Some(LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE));
+        assert!(ok_no_fw);
+
+        let (msg_cancel, ok_cancel) = classify_linux_firewall_exit_status(Some(126));
+        assert!(!ok_cancel);
+        assert!(msg_cancel.contains("cancelled"));
+
+        let (_, ok_missing) = classify_linux_firewall_exit_status(Some(127));
+        assert!(!ok_missing);
+
+        let (_, ok_err) = classify_linux_firewall_exit_status(Some(1));
+        assert!(!ok_err);
+
+        let (_, ok_sig) = classify_linux_firewall_exit_status(None);
+        assert!(!ok_sig);
     }
 }

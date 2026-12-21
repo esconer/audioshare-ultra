@@ -31,6 +31,16 @@ pub(crate) fn take_created_sink_module_id() -> Option<String> {
         .take()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_created_sink_module_id(module_id: String) {
+    let mut slot = CREATED_APP_ROUTING_SINK_MODULE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(module_id);
+    }
+}
+
 /// True while one or more Linux applications are actively isolated onto
 /// `AudioShare_Ultra`. Used by `VirtualSpeakerAndRadioGuard::deactivate` so
 /// deactivating Virtual Speaker never clobbers `@DEFAULT_SOURCE@` while
@@ -1083,8 +1093,10 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
             .unwrap_or_else(|e| e.into_inner());
         // Ensure the sink that the host captures exists. Do not make it the
         // default output, so only explicitly routed apps are streamed.
+        let mut created_module_id: Option<String> = None;
         if !crate::discovery_and_os::pactl_sink_exists("AudioShare_Ultra") {
             if let Some(id) = crate::discovery_and_os::load_audioshare_null_sink_module() {
+                created_module_id = Some(id.clone());
                 *CREATED_APP_ROUTING_SINK_MODULE
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(id);
@@ -1099,6 +1111,17 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         let (current_default_sink, fallback_sink) = resolve_non_virtual_fallback_sink();
         let restore_target = if current_default_sink.as_deref() == Some("AudioShare_Ultra") {
             let Some(real_sink) = fallback_sink else {
+                if let Some(id) = created_module_id {
+                    let _ = crate::discovery_and_os::pactl_command()
+                        .args(["unload-module", &id])
+                        .output();
+                    let mut slot = CREATED_APP_ROUTING_SINK_MODULE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.as_deref() == Some(id.as_str()) {
+                        *slot = None;
+                    }
+                }
                 return Err(
                     "Refusing per-app isolation while @DEFAULT_SINK@ is AudioShare_Ultra and no physical fallback sink is available"
                         .into(),

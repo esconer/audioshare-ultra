@@ -401,11 +401,17 @@ struct RunningWebListener {
 impl RunningWebListener {
     fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        // Poke the listener once so a blocking accept wakes immediately.
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(h) = self.accept_handle.take() {
+            // Poke the listener once so a blocking accept wakes immediately.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for RunningWebListener {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -421,6 +427,7 @@ pub struct WebListenerHub {
     next_client_id: Arc<AtomicUsize>,
     active_conn_threads: Arc<AtomicUsize>,
     clients: WsClientList,
+    lifecycle: Mutex<()>,
     server: Mutex<Option<RunningWebListener>>,
 }
 
@@ -438,6 +445,7 @@ impl WebListenerHub {
             next_client_id: Arc::new(AtomicUsize::new(1)),
             active_conn_threads: Arc::new(AtomicUsize::new(0)),
             clients: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Mutex::new(()),
             server: Mutex::new(None),
         }
     }
@@ -463,7 +471,8 @@ impl WebListenerHub {
     }
 
     pub fn start(&self, port: u16) -> io::Result<u16> {
-        self.stop();
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked();
 
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let local_port = listener.local_addr()?.port();
@@ -539,6 +548,11 @@ impl WebListenerHub {
     }
 
     pub fn stop(&self) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         if let Some(mut srv) = self.server.lock().unwrap_or_else(|e| e.into_inner()).take() {
             srv.stop();
         }
@@ -1186,5 +1200,49 @@ mod tests {
         assert!(EMBEDDED_PLAYER_HTML.contains("stop('Connection error');"));
         assert!(EMBEDDED_PLAYER_HTML.contains("hadError = true; setStatus('Connection error', 0);"));
         assert!(EMBEDDED_PLAYER_HTML.contains("if (ctx) stop(hadError ? 'Connection error' : 'Idle');"));
+    }
+
+    #[test]
+    fn web_listener_concurrent_and_repeated_start_stop_cleans_up() {
+        let hub = Arc::new(WebListenerHub::new());
+        // Back-to-back start on port 0 replaces the previous listener cleanly.
+        let p1 = hub.start(0).expect("first start");
+        assert!(p1 > 0);
+        let p2 = hub.start(0).expect("second start");
+        assert!(p2 > 0);
+        assert!(hub.url("127.0.0.1").is_some());
+
+        // Concurrent starts serialized by lifecycle mutex must never leak or panic.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let h = Arc::clone(&hub);
+            handles.push(std::thread::spawn(move || {
+                let port = h.start(0).expect("concurrent start");
+                assert!(port > 0);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("start thread panicked");
+        }
+
+        let final_port = hub
+            .url("127.0.0.1")
+            .and_then(|u| {
+                u.rsplit(':')
+                    .next()
+                    .and_then(|s| s.trim_end_matches('/').parse::<u16>().ok())
+            })
+            .expect("final port present");
+        hub.stop();
+        assert!(hub.url("127.0.0.1").is_none());
+        // Listener socket must be closed after stop.
+        assert!(
+            TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], final_port)),
+                Duration::from_millis(200),
+            )
+            .is_err(),
+            "listener port {final_port} remained open after stop()"
+        );
     }
 }
