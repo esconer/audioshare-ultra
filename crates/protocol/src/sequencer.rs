@@ -3857,7 +3857,7 @@ unsafe fn wsola_coarse_scan_short_cached_avx2_fma(m2_hist_ptr: *const f32) -> (C
         let sc40 = score_2x!(c40, e40);
         let sc32 = score_2x!(c32, e32);
 
-        let mut best_sc = sc32;
+        let mut best_sc = _mm256_blendv_ps(neg_inf, sc32, _mm256_cmp_ps(sc32, sc32, _CMP_EQ_OQ));
         let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(56), lane_off2);
         let lg40 = _mm256_add_epi32(_mm256_set1_epi32(40), lane_off2);
         let gt = _mm256_cmp_ps(sc40, best_sc, _CMP_GT_OQ);
@@ -3902,7 +3902,7 @@ unsafe fn wsola_coarse_scan_short_cached_avx2_fma(m2_hist_ptr: *const f32) -> (C
         let sc8 = score_2x!(c8, e8);
         let sc0 = score_2x!(c0, e0);
 
-        let mut best_sc = sc24;
+        let mut best_sc = _mm256_blendv_ps(neg_inf, sc24, _mm256_cmp_ps(sc24, sc24, _CMP_EQ_OQ));
         let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(72), lane_off2);
         let lg16 = _mm256_add_epi32(_mm256_set1_epi32(88), lane_off2);
         let gt = _mm256_cmp_ps(sc16, best_sc, _CMP_GT_OQ);
@@ -4077,7 +4077,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         }
 
         // Zone 2: 112 (152..124), 104 (184..156), 96 (216..188), 88 (248..220)
-        let mut best_sc = sc112;
+        let mut best_sc = _mm256_blendv_ps(neg_inf, sc112, _mm256_cmp_ps(sc112, sc112, _CMP_EQ_OQ));
         let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(152), lane_off4);
         merge_vec!(best_sc, best_lg, sc104, 184);
         merge_vec!(best_sc, best_lg, sc96, 216);
@@ -4085,7 +4085,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         let z2 = finish_zone_long_avx2!(best_sc, best_lg);
 
         // Zone 3: 80 (280..252), 72 (312..284), 64 (344..316), 56 (376..348)
-        let mut best_sc = sc80;
+        let mut best_sc = _mm256_blendv_ps(neg_inf, sc80, _mm256_cmp_ps(sc80, sc80, _CMP_EQ_OQ));
         let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(280), lane_off4);
         merge_vec!(best_sc, best_lg, sc72, 312);
         merge_vec!(best_sc, best_lg, sc64, 344);
@@ -4093,7 +4093,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         let z3 = finish_zone_long_avx2!(best_sc, best_lg);
 
         // Zone 4: 48 (408..380) .. 0 (600..572)
-        let mut best_sc = sc48;
+        let mut best_sc = _mm256_blendv_ps(neg_inf, sc48, _mm256_cmp_ps(sc48, sc48, _CMP_EQ_OQ));
         let mut best_lg = _mm256_add_epi32(_mm256_set1_epi32(408), lane_off4);
         merge_vec!(best_sc, best_lg, sc40, 440);
         merge_vec!(best_sc, best_lg, sc32, 472);
