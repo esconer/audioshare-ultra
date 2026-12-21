@@ -1182,10 +1182,20 @@ unsafe fn wsola_coarse_scan_short_avx512(
             }};
         }
 
+        let neg_inf = _mm512_set1_ps(f32::MIN);
+
+        macro_rules! scrub_nan {
+            ($v:expr) => {{
+                let v = $v;
+                _mm512_mask_mov_ps(neg_inf, _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q), v)
+            }};
+        }
+
         macro_rules! finish_zone {
             ($best_sc:expr, $best_lg:expr) => {{
-                let max_s = _mm512_reduce_max_ps($best_sc);
-                let eq_mask = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
+                let clean_sc = scrub_nan!($best_sc);
+                let max_s = _mm512_reduce_max_ps(clean_sc);
+                let eq_mask = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
                 let lane = if eq_mask == 0 { 0usize } else { (31 - eq_mask.leading_zeros()) as usize };
                 let mut lg_arr = [0i32; 16];
                 _mm512_storeu_si512(lg_arr.as_mut_ptr() as *mut __m512i, $best_lg);
@@ -1197,7 +1207,7 @@ unsafe fn wsola_coarse_scan_short_avx512(
             }};
         }
 
-        let sc_32 = eval_2x!(32);
+        let sc_32 = scrub_nan!(eval_2x!(32));
         let mut best_sc = sc_32;
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(56), lane_off2);
         let sc_48 = eval_2x!(48);
@@ -1207,7 +1217,7 @@ unsafe fn wsola_coarse_scan_short_avx512(
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_48);
         let z0 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = eval_2x!(16);
+        let mut best_sc = scrub_nan!(eval_2x!(16));
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(88), lane_off2);
         let sc_0 = eval_2x!(0);
         let lg_0 = _mm512_add_epi32(_mm512_set1_epi32(120), lane_off2);
@@ -1321,10 +1331,18 @@ unsafe fn wsola_coarse_scan_long_avx512(
             }};
         }
 
+        macro_rules! scrub_nan {
+            ($v:expr) => {{
+                let v = $v;
+                _mm512_mask_mov_ps(neg_inf, _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q), v)
+            }};
+        }
+
         macro_rules! finish_zone {
             ($best_sc:expr, $best_lg:expr) => {{
-                let max_s = _mm512_reduce_max_ps($best_sc);
-                let eq_mask = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
+                let clean_sc = scrub_nan!($best_sc);
+                let max_s = _mm512_reduce_max_ps(clean_sc);
+                let eq_mask = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
                 let lane = if eq_mask == 0 { 0usize } else { (31 - eq_mask.leading_zeros()) as usize };
                 let mut lg_arr = [0i32; 16];
                 _mm512_storeu_si512(lg_arr.as_mut_ptr() as *mut __m512i, $best_lg);
@@ -1336,7 +1354,7 @@ unsafe fn wsola_coarse_scan_long_avx512(
             }};
         }
 
-        let mut best_sc = eval_4x!(104);
+        let mut best_sc = scrub_nan!(eval_4x!(104));
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(184), lane_off4);
         let sc_88 = eval_4x!(88);
         let lg_88 = _mm512_add_epi32(_mm512_set1_epi32(248), lane_off4);
@@ -1345,7 +1363,7 @@ unsafe fn wsola_coarse_scan_long_avx512(
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_88);
         let z2 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = eval_4x!(72);
+        let mut best_sc = scrub_nan!(eval_4x!(72));
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(312), lane_off4);
         let sc_56 = eval_4x!(56);
         let lg_56 = _mm512_add_epi32(_mm512_set1_epi32(376), lane_off4);
@@ -1354,7 +1372,7 @@ unsafe fn wsola_coarse_scan_long_avx512(
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_56);
         let z3 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = eval_4x!(40);
+        let mut best_sc = scrub_nan!(eval_4x!(40));
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(440), lane_off4);
         for q in [24usize, 8] {
             let sc = eval_4x!(q);
@@ -1575,10 +1593,20 @@ unsafe fn wsola_coarse_scan_short_cached_avx512(m2_hist_ptr: *const f32) -> (Coa
             }};
         }
 
+        let neg_inf = _mm512_set1_ps(f32::MIN);
+
+        macro_rules! scrub_nan {
+            ($v:expr) => {{
+                let v = $v;
+                _mm512_mask_mov_ps(neg_inf, _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q), v)
+            }};
+        }
+
         macro_rules! finish_zone {
             ($best_sc:expr, $best_lg:expr) => {{
-                let max_s = _mm512_reduce_max_ps($best_sc);
-                let eq = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
+                let clean_sc = scrub_nan!($best_sc);
+                let max_s = _mm512_reduce_max_ps(clean_sc);
+                let eq = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
                 let lane = if eq == 0 { 0i32 } else { (31 - eq.leading_zeros()) as i32 };
                 let lag_i32 = _mm_cvtsi128_si32(_mm512_castsi512_si128(
                     _mm512_permutexvar_epi32(_mm512_set1_epi32(lane), $best_lg),
@@ -1591,7 +1619,7 @@ unsafe fn wsola_coarse_scan_short_cached_avx512(m2_hist_ptr: *const f32) -> (Coa
             }};
         }
 
-        let sc_32 = score_2x!(c32, e32);
+        let sc_32 = scrub_nan!(score_2x!(c32, e32));
         let mut best_sc = sc_32;
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(56), lane_off2);
         let sc_48 = score_2x!(c48, e48);
@@ -1601,7 +1629,7 @@ unsafe fn wsola_coarse_scan_short_cached_avx512(m2_hist_ptr: *const f32) -> (Coa
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_48);
         let z0 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = score_2x!(c16, e16);
+        let mut best_sc = scrub_nan!(score_2x!(c16, e16));
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(88), lane_off2);
         let sc_0 = score_2x!(c0, e0);
         let lg_0 = _mm512_add_epi32(_mm512_set1_epi32(120), lane_off2);
@@ -1714,10 +1742,18 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         _mm512_storeu_ps(sp.add(88), sc_88);
         _mm512_storeu_ps(sp.add(104), sc_104);
 
+        macro_rules! scrub_nan {
+            ($v:expr) => {{
+                let v = $v;
+                _mm512_mask_mov_ps(neg_inf, _mm512_cmp_ps_mask(v, v, _CMP_ORD_Q), v)
+            }};
+        }
+
         macro_rules! finish_zone {
             ($best_sc:expr, $best_lg:expr) => {{
-                let max_s = _mm512_reduce_max_ps($best_sc);
-                let eq = _mm512_cmp_ps_mask($best_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
+                let clean_sc = scrub_nan!($best_sc);
+                let max_s = _mm512_reduce_max_ps(clean_sc);
+                let eq = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
                 let lane = if eq == 0 { 0i32 } else { (31 - eq.leading_zeros()) as i32 };
                 let lag_i32 = _mm_cvtsi128_si32(_mm512_castsi512_si128(
                     _mm512_permutexvar_epi32(_mm512_set1_epi32(lane), $best_lg),
@@ -1743,7 +1779,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
             }};
         }
 
-        let mut best_sc = sc_104;
+        let mut best_sc = scrub_nan!(sc_104);
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(184), lane_off4);
         let lg_88 = _mm512_add_epi32(_mm512_set1_epi32(248), lane_off4);
         let gt = _mm512_cmp_ps_mask(sc_88, best_sc, _CMP_GT_OQ);
@@ -1751,7 +1787,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_88);
         let z2 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = sc_72;
+        let mut best_sc = scrub_nan!(sc_72);
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(312), lane_off4);
         let lg_56 = _mm512_add_epi32(_mm512_set1_epi32(376), lane_off4);
         let gt = _mm512_cmp_ps_mask(sc_56, best_sc, _CMP_GT_OQ);
@@ -1759,7 +1795,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_56);
         let z3 = finish_zone!(best_sc, best_lg);
 
-        let mut best_sc = sc_40;
+        let mut best_sc = scrub_nan!(sc_40);
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(440), lane_off4);
         let lg_24 = _mm512_add_epi32(_mm512_set1_epi32(504), lane_off4);
         let gt = _mm512_cmp_ps_mask(sc_24, best_sc, _CMP_GT_OQ);

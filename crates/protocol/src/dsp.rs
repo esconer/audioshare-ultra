@@ -1468,6 +1468,8 @@ pub struct ClockDriftResampler {
     has_avx2_fma: bool,
     #[cfg(target_arch = "x86_64")]
     has_fma: bool,
+    #[cfg(all(test, target_arch = "aarch64"))]
+    force_scalar_neon: bool,
 }
 
 impl ClockDriftResampler {
@@ -1503,6 +1505,8 @@ impl ClockDriftResampler {
                 && std::arch::is_x86_feature_detected!("fma"),
             #[cfg(target_arch = "x86_64")]
             has_fma: std::arch::is_x86_feature_detected!("fma"),
+            #[cfg(all(test, target_arch = "aarch64"))]
+            force_scalar_neon: false,
         }
     }
 
@@ -1613,7 +1617,7 @@ impl ClockDriftResampler {
                 }
                 return;
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", not(test)))]
             {
                 // SAFETY: Bounds clamped to `frames`; NEON is mandatory on AArch64.
                 unsafe {
@@ -1626,7 +1630,20 @@ impl ClockDriftResampler {
                 }
                 return;
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(all(target_arch = "aarch64", test))]
+            if !self.force_scalar_neon {
+                // SAFETY: Bounds clamped to `frames`; NEON is mandatory on AArch64.
+                unsafe {
+                    sanitize_deinterleave_stereo_neon(
+                        &in_stereo[..frames * 2],
+                        dst_l,
+                        dst_r,
+                        frames,
+                    );
+                }
+                return;
+            }
+            #[cfg(any(not(target_arch = "aarch64"), test))]
             {
                 for k in 0..frames {
                     unsafe {
@@ -2194,7 +2211,7 @@ impl ClockDriftResampler {
                             )
                         }
                     }
-                    #[cfg(target_arch = "aarch64")]
+                    #[cfg(all(target_arch = "aarch64", not(test)))]
                     {
                         // SAFETY: `bl`/`br` have `SINC_TAPS + chunk` valid floats,
                         // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
@@ -2208,6 +2225,34 @@ impl ClockDriftResampler {
                                 self.ratio,
                                 table,
                             )
+                        }
+                    }
+                    #[cfg(all(target_arch = "aarch64", test))]
+                    {
+                        if self.force_scalar_neon {
+                            resample_window_scalar(
+                                bl,
+                                br,
+                                chunk,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        } else {
+                            // SAFETY: `bl`/`br` have `SINC_TAPS + chunk` valid floats,
+                            // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
+                            unsafe {
+                                resample_window_neon(
+                                    bl.as_ptr(),
+                                    br.as_ptr(),
+                                    chunk,
+                                    out_slice,
+                                    &mut self.phase,
+                                    self.ratio,
+                                    table,
+                                )
+                            }
                         }
                     }
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2357,7 +2402,7 @@ impl ClockDriftResampler {
                         )
                     }
                 }
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(target_arch = "aarch64", not(test)))]
                 {
                     // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
                     // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
@@ -2371,6 +2416,34 @@ impl ClockDriftResampler {
                             self.ratio,
                             table,
                         )
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", test))]
+                {
+                    if self.force_scalar_neon {
+                        resample_window_scalar(
+                            &buf_l,
+                            &buf_r,
+                            pull_frames,
+                            out_slice,
+                            &mut self.phase,
+                            self.ratio,
+                            table,
+                        )
+                    } else {
+                        // SAFETY: `buf_l`/`buf_r` have `SINC_TAPS + pull_frames` valid floats,
+                        // `out_slice` has `rem_out * 2` floats; NEON is mandatory on AArch64.
+                        unsafe {
+                            resample_window_neon(
+                                buf_l.as_ptr(),
+                                buf_r.as_ptr(),
+                                pull_frames,
+                                out_slice,
+                                &mut self.phase,
+                                self.ratio,
+                                table,
+                            )
+                        }
                     }
                 }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -8136,6 +8209,10 @@ mod tests {
             {
                 r_scalar.has_avx512f_fma = false;
                 r_scalar.has_avx2_fma = false;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                r_scalar.force_scalar_neon = true;
             }
             let mut r_simd = ClockDriftResampler::new();
             r_scalar.ratio = ratio;
