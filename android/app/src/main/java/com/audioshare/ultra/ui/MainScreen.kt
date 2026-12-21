@@ -1979,7 +1979,9 @@ private fun MainScreenContent(
             onDismiss = { showQrScanner = false },
             onScanned = { host, pin ->
                 showQrScanner = false
-                connectToHost(host.trim(), null, pin.trim())
+                val cleanHost = host.trim()
+                val effectivePin = pin?.trim() ?: HostPinStore.getPin(prefs, cleanHost)
+                connectToHost(cleanHost, null, effectivePin)
             },
             onEnterManually = {
                 showQrScanner = false

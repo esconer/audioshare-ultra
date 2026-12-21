@@ -468,7 +468,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             if (it == 96 || it == 160 || it == 256 || it == 320 || it == 510) it else 256
         }
         val savedPartyCodec = prefs.getInt("party_codec_profile", 0).let {
-            if (it in 0..2) it else 0
+            if (it in 0..3) it else 0
         }
         val savedPartyBitrate = prefs.getInt("party_bitrate_kbps", 256).let {
             if (it == 96 || it == 160 || it == 256 || it == 320) it else 256

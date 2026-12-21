@@ -13,6 +13,8 @@ import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.R
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.ui.HostPinStore
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * Zero-dependency Home Screen Quick-Connect widget (API 26-37 safe).
@@ -24,6 +26,41 @@ class QuickConnectWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_TOGGLE_CONNECT = "com.audioshare.ultra.widget.ACTION_TOGGLE_CONNECT"
+        private const val PREFS_NAME = "audioshare_ultra_prefs"
+        private const val KEY_WIDGET_ACTION_TOKEN = "widget_action_token"
+        private const val EXTRA_WIDGET_TOKEN = "com.audioshare.ultra.widget.EXTRA_WIDGET_TOKEN"
+        private const val TOKEN_BYTES = 16
+        private const val TOKEN_HEX_LENGTH = TOKEN_BYTES * 2
+
+        private fun getOrCreateWidgetToken(context: Context): String {
+            synchronized(this) {
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val existing = prefs.getString(KEY_WIDGET_ACTION_TOKEN, null)
+                if (!existing.isNullOrEmpty() && existing.length == TOKEN_HEX_LENGTH) {
+                    return existing
+                }
+                val bytes = ByteArray(TOKEN_BYTES)
+                SecureRandom().nextBytes(bytes)
+                val sb = StringBuilder(TOKEN_HEX_LENGTH)
+                for (b in bytes) {
+                    sb.append(String.format("%02x", b))
+                }
+                val token = sb.toString()
+                prefs.edit().putString(KEY_WIDGET_ACTION_TOKEN, token).commit()
+                return token
+            }
+        }
+
+        private fun isValidWidgetToken(context: Context, provided: String?): Boolean {
+            if (provided.isNullOrEmpty()) return false
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val stored = prefs.getString(KEY_WIDGET_ACTION_TOKEN, null)
+            if (stored.isNullOrEmpty() || stored.length != TOKEN_HEX_LENGTH) return false
+            return MessageDigest.isEqual(
+                stored.toByteArray(Charsets.UTF_8),
+                provided.toByteArray(Charsets.UTF_8)
+            )
+        }
 
         fun requestWidgetUpdate(context: Context) {
             val appCtx = context.applicationContext ?: context
@@ -44,7 +81,7 @@ class QuickConnectWidgetProvider : AppWidgetProvider() {
         ) {
             val views = RemoteViews(context.packageName, R.layout.widget_quick_connect)
             val isActive = AudioEngineService.isStreaming || AudioEngineService.isClientConnecting
-            val prefs = context.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val lastHost = prefs.getString("last_host_addr", "")?.trim().orEmpty()
 
             val statusText = when {
@@ -64,6 +101,7 @@ class QuickConnectWidgetProvider : AppWidgetProvider() {
 
             val toggleIntent = Intent(context, QuickConnectWidgetProvider::class.java).apply {
                 action = ACTION_TOGGLE_CONNECT
+                putExtra(EXTRA_WIDGET_TOKEN, getOrCreateWidgetToken(context))
             }
             val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val togglePendingIntent = PendingIntent.getBroadcast(
@@ -102,6 +140,9 @@ class QuickConnectWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == ACTION_TOGGLE_CONNECT) {
+            if (!isValidWidgetToken(context, intent.getStringExtra(EXTRA_WIDGET_TOKEN))) {
+                return
+            }
             handleToggleConnect(context)
             requestWidgetUpdate(context)
         }

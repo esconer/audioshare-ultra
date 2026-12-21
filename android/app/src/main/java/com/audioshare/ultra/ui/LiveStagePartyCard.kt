@@ -294,6 +294,7 @@ internal fun PartyBroadcastCard(
     val codecSummary = when (partyCodecProfile) {
         1 -> "16-Bit Lossless"
         2 -> "10ms Stab · ${partyBitrateKbps.coerceIn(96, 160)}k"
+        3 -> "Pure VBR · ${partyBitrateKbps}k"
         else -> "Opus RLD · ${partyBitrateKbps}k"
     }
 
@@ -492,7 +493,7 @@ internal fun PartyBroadcastCard(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(0 to "Opus RLD", 1 to "16-Bit", 2 to "10ms Stab").forEach { (idx, lbl) ->
+                        listOf(0 to "Opus RLD", 1 to "16-Bit", 2 to "10ms Stab", 3 to "Pure VBR").forEach { (idx, lbl) ->
                             val selected = partyCodecProfile == idx
                             Surface(
                                 modifier = Modifier
@@ -507,12 +508,13 @@ internal fun PartyBroadcastCard(
                                 )
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = lbl,
                                         fontSize = 10.sp,
+                                        maxLines = 1,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (selected) tokens.partyText else tokens.textSecondary
                                     )

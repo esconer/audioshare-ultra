@@ -136,7 +136,7 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
         // Snapshot the user's locked Party codec, bitrate, and speaker-mute
         // preference before handing startCasting() to engineExecutor.
         val partyCodecProfile = prefs.getInt("party_codec_profile", 0).let {
-            if (it in 0..2) it else 0
+            if (it in 0..3) it else 0
         }
         val partyBitrateKbps = prefs.getInt("party_bitrate_kbps", 256).coerceIn(96, 320)
         val muteLocal = prefs.getBoolean("party_mute_local", true)

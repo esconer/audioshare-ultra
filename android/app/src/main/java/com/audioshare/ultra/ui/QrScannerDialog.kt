@@ -62,7 +62,7 @@ private val QR_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
 @Composable
 fun QrScannerDialog(
     onDismiss: () -> Unit,
-    onScanned: (host: String, pin: String) -> Unit,
+    onScanned: (host: String, pin: String?) -> Unit,
     onEnterManually: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -291,7 +291,7 @@ fun QrScannerDialog(
                                                 uri.host.equals("connect", ignoreCase = true)
                                             ) {
                                                 val host = uri.getQueryParameter("host").orEmpty().trim()
-                                                val pin = uri.getQueryParameter("pin").orEmpty().trim()
+                                                val pin: String? = uri.getQueryParameter("pin")?.trim()
                                                 if (host.isNotBlank() &&
                                                     host.length <= 64 &&
                                                     host.matches(QR_HOST_REGEX) &&
