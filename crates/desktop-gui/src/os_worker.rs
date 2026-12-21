@@ -787,8 +787,16 @@ impl AudioShareApp {
                         // BEFORE spawning the updated binary so ports/devices are free.
                         self.shutdown_resources();
                         if let Err(err) = crate::updater::spawn_detached_relaunch(&relaunch_target) {
-                            self.update_status = UpdateUiStatus::Error(err.clone());
-                            self.show_toast(err);
+                            // Resources are already shut down and the binary on disk has been
+                            // replaced, so keep `InstalledPendingExit` to avoid leaving a
+                            // torn-down zombie window open.
+                            eprintln!(
+                                "Update installed at {:?}, but auto-relaunch failed: {err}",
+                                relaunch_target
+                            );
+                            self.show_toast(format!(
+                                "Update installed; auto-relaunch failed ({err}). Please restart AudioShare Ultra."
+                            ));
                         } else {
                             self.show_toast(msg);
                         }

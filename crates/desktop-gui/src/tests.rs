@@ -2840,6 +2840,12 @@ fn test_updater_sha256_block_boundaries_and_large_file() {
         updater::sha256_hex(&b55),
         "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
     );
+    // 56-byte length-spill boundary (2-block pad: 56 + 1 + 8 > 64)
+    let b56 = vec![b'a'; 56];
+    assert_eq!(
+        updater::sha256_hex(&b56),
+        "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    );
     // 64-byte exact block boundary (2-block pad)
     let b64 = vec![b'a'; 64];
     assert_eq!(
@@ -2889,6 +2895,11 @@ fn test_updater_json_parser_strict_rfc8259_and_size_guard() {
     assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": 1024.")).is_err());
     assert!(updater::parse_latest_manifest(&base.replace("\"schema_version\": 1", "\"schema_version\": 1.0")).is_err());
     assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": 0")).is_err());
+    assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": -1")).is_err());
+    assert!(updater::parse_latest_manifest(&base.replace(
+        "\"size\": 1024",
+        &format!("\"size\": {}", updater::MAX_BINARY_BYTES + 1)
+    )).is_err());
 
     // Valid escaped characters & UTF-16 surrogate pair in non-URL metadata field
     let escaped = base.replace("\"tag\": \"v1.5.0\"", "\"tag\": \"v1.5.0\\u0020\\uD83D\\uDE00\"");
