@@ -423,7 +423,10 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          TAG=$(printf '%s' "${INPUT_TAG}" | tr -d '\r\n' | xargs || true)
+          TAG="${INPUT_TAG//$'\r'/}"
+          TAG="${TAG//$'\n'/}"
+          TAG="${TAG#"${TAG%%[![:space:]]*}"}"
+          TAG="${TAG%"${TAG##*[![:space:]]}"}"
           if [ -z "$TAG" ]; then
             if [[ "${GITHUB_REF_INPUT}" == refs/tags/v* ]]; then
               TAG="${GITHUB_REF_NAME_INPUT}"
@@ -432,7 +435,7 @@ jobs:
               TAG="v${VERSION}"
             fi
           fi
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$TAG" == *".."* ]]; then
             echo "Invalid release tag: ${TAG}" >&2
             exit 1
           fi
