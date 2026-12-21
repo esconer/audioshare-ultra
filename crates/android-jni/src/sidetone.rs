@@ -365,12 +365,13 @@ impl SharedSidetoneQueue {
     /// so the AAudio output callback never emits stale samples or clicks.
     #[inline]
     pub fn pop_into_zero_filled(&self, out: &mut [f32]) -> usize {
-        let w = self.write_pos.load(Ordering::Acquire);
         if self.clear_requested.swap(false, Ordering::AcqRel) {
+            let w = self.write_pos.load(Ordering::Acquire);
             self.read_pos.store(w, Ordering::Release);
             out.fill(0.0);
             return 0;
         }
+        let w = self.write_pos.load(Ordering::Acquire);
         let r = self.read_pos.load(Ordering::Relaxed);
         let avail = w.wrapping_sub(r);
         let to_read = (out.len().min(avail)) & !1;
@@ -502,6 +503,7 @@ mod android_aaudio_sidetone {
             stream: *mut *mut AAudioStream,
         ) -> i32;
         fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> i32;
+        fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_getFormat(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_getChannelCount(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_getFramesPerBurst(stream: *mut AAudioStream) -> i32;
@@ -661,9 +663,11 @@ mod android_aaudio_sidetone {
                 return None;
             }
 
+            let actual_rate = AAudioStream_getSampleRate(stream);
             let actual_format = AAudioStream_getFormat(stream);
             let actual_channels = AAudioStream_getChannelCount(stream);
-            if !matches!(actual_format, AAUDIO_FORMAT_PCM_FLOAT | AAUDIO_FORMAT_PCM_I16)
+            if actual_rate != SIDETONE_SAMPLE_RATE
+                || !matches!(actual_format, AAUDIO_FORMAT_PCM_FLOAT | AAUDIO_FORMAT_PCM_I16)
                 || !matches!(actual_channels, 1 | 2)
             {
                 AAudioStream_close(stream);
@@ -703,6 +707,144 @@ mod android_aaudio_sidetone {
         }
         if !ctx_ptr.is_null() {
             let _ = Box::from_raw(ctx_ptr);
+        }
+    }
+}
+
+
+/// Off-RT lifecycle controller for [`SidetoneOutputStream`] on Android.
+///
+/// The Phone Mic TX thread calls `set_active(bool)` (lock-free atomic fast-path
+/// when the state is unchanged). A dedicated background thread performs all
+/// blocking AAudio binder IPC (`openStream`, `requestStart`, `requestStop`,
+/// `close`) with a `2 s` retry backoff on open failures and clears the queue
+/// before reopening on disconnect.
+#[cfg(target_os = "android")]
+pub struct SidetoneOutputController {
+    desired_active: std::sync::Arc<AtomicBool>,
+    state: std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl SidetoneOutputController {
+    pub fn spawn(queue: std::sync::Arc<SharedSidetoneQueue>) -> Self {
+        let desired_active = std::sync::Arc::new(AtomicBool::new(false));
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((false, false)), // (desired, stop)
+            std::sync::Condvar::new(),
+        ));
+        let state_bg = std::sync::Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("as-ultra-sidetone-ctl".into())
+            .spawn(move || {
+                let mut stream: Option<SidetoneOutputStream> = None;
+                let mut last_open_attempt: Option<std::time::Instant> = None;
+                let (lock, cvar) = &*state_bg;
+                loop {
+                    let (want, stop) = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.1 {
+                                break *guard;
+                            }
+                            let needs_reopen =
+                                stream.as_ref().is_some_and(SidetoneOutputStream::needs_reopen);
+                            let retry_ready = last_open_attempt.is_none_or(|t| {
+                                t.elapsed() >= std::time::Duration::from_secs(2)
+                            });
+                            let need_action = (guard.0
+                                && (needs_reopen || (stream.is_none() && retry_ready)))
+                                || (!guard.0 && stream.is_some());
+                            if need_action {
+                                break *guard;
+                            }
+                            let timeout = if guard.0 && stream.is_none() {
+                                last_open_attempt
+                                    .map(|t| {
+                                        std::time::Duration::from_secs(2)
+                                            .saturating_sub(t.elapsed())
+                                            .max(std::time::Duration::from_millis(20))
+                                    })
+                                    .unwrap_or(std::time::Duration::from_millis(250))
+                            } else if guard.0 || stream.is_some() {
+                                std::time::Duration::from_millis(250)
+                            } else {
+                                std::time::Duration::from_secs(60)
+                            };
+                            guard = cvar
+                                .wait_timeout(guard, timeout)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    };
+                    if stop {
+                        queue.request_clear();
+                        stream = None;
+                        break;
+                    }
+                    if want {
+                        if stream
+                            .as_ref()
+                            .is_some_and(SidetoneOutputStream::needs_reopen)
+                        {
+                            queue.request_clear();
+                            stream = None;
+                        }
+                        if stream.is_none()
+                            && last_open_attempt.is_none_or(|t| {
+                                t.elapsed() >= std::time::Duration::from_secs(2)
+                            })
+                        {
+                            last_open_attempt = Some(std::time::Instant::now());
+                            stream = SidetoneOutputStream::open(std::sync::Arc::clone(&queue));
+                        }
+                    } else {
+                        if stream.is_some() {
+                            queue.request_clear();
+                            stream = None;
+                        }
+                        last_open_attempt = None;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            desired_active,
+            state,
+            worker,
+        }
+    }
+
+    /// Lock-free on steady state; notifies the control thread only on edges.
+    #[inline]
+    pub fn set_active(&self, active: bool) {
+        if self.desired_active.swap(active, Ordering::AcqRel) == active {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.try_lock() {
+            guard.0 = active;
+            cvar.notify_one();
+        } else {
+            // Undo swap so the next tick retries the transition notification.
+            self.desired_active.store(!active, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for SidetoneOutputController {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = false;
+            guard.1 = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -796,5 +938,19 @@ mod stereo_ramp_tests {
         let mut out = [1.0f32; 4];
         assert_eq!(q.pop_into_zero_filled(&mut out), 2);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn shared_sidetone_queue_clear_discards_samples_pushed_before_clear() {
+        let q = SharedSidetoneQueue::new();
+        assert_eq!(q.push_stereo(&[0.5, -0.5, 0.25, -0.25]), 4);
+        q.request_clear();
+        let mut out = [9.0f32; 4];
+        assert_eq!(q.pop_into_zero_filled(&mut out), 0);
+        assert_eq!(out, [0.0; 4]);
+        // Subsequent pushes after clear are delivered cleanly.
+        assert_eq!(q.push_stereo(&[0.125, -0.125]), 2);
+        assert_eq!(q.pop_into_zero_filled(&mut out), 2);
+        assert_eq!(out, [0.125, -0.125, 0.0, 0.0]);
     }
 }

@@ -1635,9 +1635,12 @@ impl PhoneMicTransmitter {
                 let sidetone_queue =
                     Arc::new(crate::sidetone::SharedSidetoneQueue::new());
                 #[cfg(target_os = "android")]
-                let mut sidetone_out: Option<crate::sidetone::SidetoneOutputStream> = None;
-                #[cfg(target_os = "android")]
-                let mut sidetone_last_open_attempt: Option<Instant> = None;
+                let sidetone_ctl: Option<crate::sidetone::SidetoneOutputController> =
+                    use_hardware_mic.then(|| {
+                        crate::sidetone::SidetoneOutputController::spawn(Arc::clone(
+                            &sidetone_queue,
+                        ))
+                    });
                 let mut peers = initial_peers;
                 let mut listener_ips = unique_peer_ip_count(&peers);
                 // Per-peer authenticated feedback history lives in
@@ -1799,6 +1802,13 @@ impl PhoneMicTransmitter {
                     // but skip noise shaping, LPC/Opus, FEC and AEAD packing
                     // while nobody is listening.
                     if peers.is_empty() {
+                        if use_hardware_mic {
+                            sidetone_queue.request_clear();
+                            #[cfg(target_os = "android")]
+                            if let Some(ref ctl) = sidetone_ctl {
+                                ctl.set_active(false);
+                            }
+                        }
                         // The last listener may have just disconnected: clear
                         // the stale group-sync badge and reset DTX history so
                         // the next peer starts from a clean silence count.
@@ -1882,39 +1892,18 @@ impl PhoneMicTransmitter {
                                 frame.fill(0.0);
                             }
                             if use_hardware_mic {
-                                let want_sidetone =
-                                    !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
-                                #[cfg(target_os = "android")]
-                                {
-                                    if want_sidetone {
-                                        if sidetone_out
-                                            .as_ref()
-                                            .is_some_and(|s| s.needs_reopen())
-                                        {
-                                            sidetone_out = None;
-                                        }
-                                        if sidetone_out.is_none()
-                                            && sidetone_last_open_attempt.is_none_or(|t| {
-                                                t.elapsed() >= Duration::from_secs(2)
-                                            })
-                                        {
-                                            sidetone_last_open_attempt = Some(Instant::now());
-                                            sidetone_out = crate::sidetone::SidetoneOutputStream::open(
-                                                Arc::clone(&sidetone_queue),
-                                            );
-                                        }
-                                    } else if sidetone_out.is_some() {
-                                        sidetone_queue.request_clear();
-                                        sidetone_out = None;
-                                        sidetone_last_open_attempt = None;
-                                    }
-                                }
                                 let n = sidetone_proc.process_frame(
                                     frame,
                                     &mut sidetone_buf,
                                     &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
                                     muted,
                                 );
+                                let want_sidetone =
+                                    !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
+                                #[cfg(target_os = "android")]
+                                if let Some(ref ctl) = sidetone_ctl {
+                                    ctl.set_active(want_sidetone);
+                                }
                                 if want_sidetone {
                                     sidetone_queue.push_stereo(&sidetone_buf[..n]);
                                 } else {
@@ -2222,6 +2211,13 @@ impl PhoneMicTransmitter {
                             party_telem_clone
                                 .capture_vu_peak_pct
                                 .store(0, Ordering::Relaxed);
+                            if use_hardware_mic {
+                                sidetone_queue.request_clear();
+                                #[cfg(target_os = "android")]
+                                if let Some(ref ctl) = sidetone_ctl {
+                                    ctl.set_active(false);
+                                }
+                            }
                         }
                         // When Party Mode's capture ring stays dry for >= 3 s
                         // (e.g. paused music), emit periodic 200 ms DTX
