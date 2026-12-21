@@ -847,42 +847,14 @@ private fun MainScreenContent(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    // Consume QR deep links
+    // Queue incoming QR/BROWSABLE deep links for explicit user confirmation
+    var pendingDeepLinkConfirm by remember { mutableStateOf<MainActivity.PendingDeepLink?>(null) }
     val pendingDeepLink by MainActivity.pendingDeepLink.collectAsState()
     LaunchedEffect(pendingDeepLink) {
         val link = pendingDeepLink ?: return@LaunchedEffect
-        val (linkedHost, linkedPin) = link
         MainActivity.clearPendingDeepLink(link)
-        if (linkedHost.isNotEmpty()) {
-            val needsLocalNetPerm = !MainActivity.isLoopbackAddress(linkedHost) &&
-                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
-                !MainActivity.hasLocalNetworkPermission(context)
-            vm.update { cur ->
-                cur.copy(
-                    hostAddress = linkedHost,
-                    pinCode = linkedPin,
-                    manualAuthError = null,
-                    manualAuthInfo = null,
-                    pendingAuthFailureAbort = false,
-                    manualPinTargetOnly = false,
-                    protocolMismatchDismissed = false,
-                    lastHandledAuthFailures = 0L,
-                    activeSheet = if (cur.activeSheet == ActiveSheet.MANUAL_PIN) ActiveSheet.NONE else cur.activeSheet,
-                    pendingLocalNetworkAction = if (needsLocalNetPerm) {
-                        PendingLocalNetworkAction.Connect(linkedHost, null, linkedPin)
-                    } else {
-                        cur.pendingLocalNetworkAction
-                    },
-                    awaitingConnectResult = if (needsLocalNetPerm) cur.awaitingConnectResult else (AudioEngineService.isClientConnecting || !AudioEngineService.isStreaming),
-                    connectAttemptId = if (needsLocalNetPerm) cur.connectAttemptId else cur.connectAttemptId + 1
-                )
-            }
-            if (needsLocalNetPerm) {
-                hasLocalNetworkPerm = false
-                localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
-            } else {
-                vm.resetTelemetry()
-            }
+        if (link.host.isNotEmpty()) {
+            pendingDeepLinkConfirm = link
         }
     }
 
@@ -1974,13 +1946,54 @@ private fun MainScreenContent(
         )
     }
 
+    pendingDeepLinkConfirm?.let { link ->
+        AlertDialog(
+            onDismissRequest = { pendingDeepLinkConfirm = null },
+            containerColor = tokens.surface1,
+            titleContentColor = tokens.textPrimary,
+            textContentColor = tokens.textSecondary,
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Connect to PC?") },
+            text = {
+                Text(
+                    text = if (link.pin != null) {
+                        "Connect to ${link.host}? This link includes a pairing PIN that will be saved for this host."
+                    } else {
+                        "Connect to ${link.host}? Any existing saved PIN for this host will be kept."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.textSecondary
+                )
+            },
+            confirmButton = {
+                FlagshipPrimaryButton(
+                    onClick = {
+                        pendingDeepLinkConfirm = null
+                        val effectivePin = link.pin?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: HostPinStore.getPin(prefs, link.host)
+                        connectToHost(link.host, null, effectivePin)
+                    }
+                ) {
+                    Text("Connect", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                FlagshipSecondaryButton(
+                    onClick = { pendingDeepLinkConfirm = null }
+                ) {
+                    Text("Cancel", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
+    }
+
     if (showQrScanner) {
         QrScannerDialog(
             onDismiss = { showQrScanner = false },
             onScanned = { host, pin ->
                 showQrScanner = false
                 val cleanHost = host.trim()
-                val effectivePin = pin?.trim() ?: HostPinStore.getPin(prefs, cleanHost)
+                val effectivePin = pin?.trim()?.takeIf { it.isNotEmpty() } ?: HostPinStore.getPin(prefs, cleanHost)
                 connectToHost(cleanHost, null, effectivePin)
             },
             onEnterManually = {

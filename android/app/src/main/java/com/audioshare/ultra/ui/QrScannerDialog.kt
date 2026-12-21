@@ -291,7 +291,7 @@ fun QrScannerDialog(
                                                 uri.host.equals("connect", ignoreCase = true)
                                             ) {
                                                 val host = uri.getQueryParameter("host").orEmpty().trim()
-                                                val pin: String? = uri.getQueryParameter("pin")?.trim()
+                                                val pin: String? = uri.getQueryParameter("pin")?.trim()?.takeIf { it.isNotEmpty() }
                                                 if (host.isNotBlank() &&
                                                     host.length <= 64 &&
                                                     host.matches(QR_HOST_REGEX) &&

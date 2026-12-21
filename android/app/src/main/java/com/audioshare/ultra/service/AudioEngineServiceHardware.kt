@@ -136,14 +136,18 @@ internal fun AudioEngineService.setupHardwareBluetoothMediaSession() {
         )
         setCallback(object : MediaSession.Callback() {
             override fun onPlay() {
-                updateMediaSessionPlaybackState(true)
-                nativeSendMediaCommand(10)
-                if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                if (!remoteMediaPlaying) {
+                    updateMediaSessionPlaybackState(true)
+                    nativeSendMediaCommand(10)
+                    if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                }
             }
             override fun onPause() {
-                updateMediaSessionPlaybackState(false)
-                nativeSendMediaCommand(10)
-                if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                if (remoteMediaPlaying) {
+                    updateMediaSessionPlaybackState(false)
+                    nativeSendMediaCommand(10)
+                    if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                }
             }
             override fun onSkipToNext() { nativeSendMediaCommand(11) }
             override fun onSkipToPrevious() { nativeSendMediaCommand(12) }
@@ -156,8 +160,22 @@ internal fun AudioEngineService.setupHardwareBluetoothMediaSession() {
                 }
                 if (event?.action == KeyEvent.ACTION_DOWN) {
                     when (event.keyCode) {
-                        KeyEvent.KEYCODE_MEDIA_PLAY,
-                        KeyEvent.KEYCODE_MEDIA_PAUSE,
+                        KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                            if (!remoteMediaPlaying) {
+                                updateMediaSessionPlaybackState(true)
+                                nativeSendMediaCommand(10)
+                                if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                            }
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                            if (remoteMediaPlaying) {
+                                updateMediaSessionPlaybackState(false)
+                                nativeSendMediaCommand(10)
+                                if (foregroundStarted) startForegroundNotification(currentHostAddr, currentIsUsb)
+                            }
+                            return true
+                        }
                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                             updateMediaSessionPlaybackState(!remoteMediaPlaying)
                             nativeSendMediaCommand(10)

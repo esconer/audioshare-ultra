@@ -1508,6 +1508,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         val gainDb = intent?.getFloatExtra("GAIN_DB", prefs.getFloat("gain_db", 0.0f)) ?: 0.0f
         val pin = intent?.getStringExtra("PIN") ?: HostPinStore.getPin(prefs, hostAddr)
+        val prevHostAddr = currentHostAddr
+        val prevIsUsb = currentIsUsb
+        val prevActiveHostAddr = activeHostAddr
+        val prevActiveStreamIsUsb = activeStreamIsUsb
         dolbyEffects = prefs.getBoolean("dolby_fx", false)
         currentGainDb = gainDb
         currentHostAddr = hostAddr
@@ -1534,6 +1538,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 broadcastStreamState(false, errMsg)
                 return START_NOT_STICKY
             }
+            currentHostAddr = prevHostAddr
+            currentIsUsb = prevIsUsb
+            activeHostAddr = prevActiveHostAddr
+            activeStreamIsUsb = prevActiveStreamIsUsb
+            startForegroundNotification(currentHostAddr, currentIsUsb)
             broadcastStreamState(false, errMsg)
             return START_STICKY
         }
@@ -1605,13 +1614,31 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     false
                 )
             }.getOrDefault(false)
-            mainHandler.post { handleClientStartResult(started, hostAddr, gen) }
+            mainHandler.post {
+                handleClientStartResult(
+                    started,
+                    hostAddr,
+                    gen,
+                    prevHostAddr,
+                    prevIsUsb,
+                    prevActiveHostAddr,
+                    prevActiveStreamIsUsb
+                )
+            }
         }
         return START_STICKY
     }
 
     /** Called on the main looper after the blocking native client start finishes. */
-    private fun handleClientStartResult(started: Boolean, hostAddr: String, gen: Long) {
+    private fun handleClientStartResult(
+        started: Boolean,
+        hostAddr: String,
+        gen: Long,
+        prevHostAddr: String,
+        prevIsUsb: Boolean,
+        prevActiveHostAddr: String,
+        prevActiveStreamIsUsb: Boolean
+    ) {
         // A teardown or a newer connect may have happened while JNI was blocking.
         if (serviceDestroyed || gen != connectGen.get()) return
         isClientConnecting = false
@@ -1640,6 +1667,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 )
                 return
             }
+            currentHostAddr = prevHostAddr
+            currentIsUsb = prevIsUsb
+            activeHostAddr = prevActiveHostAddr
+            activeStreamIsUsb = prevActiveStreamIsUsb
             startForegroundNotification(currentHostAddr, currentIsUsb)
             broadcastStreamState(
                 false,

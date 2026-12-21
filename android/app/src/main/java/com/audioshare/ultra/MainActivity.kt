@@ -14,7 +14,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.audioshare.ultra.service.AudioEngineService
-import com.audioshare.ultra.ui.HostPinStore
 import com.audioshare.ultra.ui.MainScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +25,60 @@ class MainActivity : ComponentActivity() {
         const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
         const val API_LEVEL_ANDROID_17 = 37
         private val DEEP_LINK_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
+        private val DEEP_LINK_IPV4_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+        private val DEEP_LINK_IPV6_CHARS_REGEX = Regex("^[0-9a-fA-F:.]+$")
+        private val deepLinkSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        data class PendingDeepLink(val host: String, val pin: String?, val id: Long = 0L)
+
+        fun isValidDeepLinkHostPort(raw: String): Boolean {
+            if (raw.isEmpty() || raw.length > 64 || !raw.matches(DEEP_LINK_HOST_REGEX)) return false
+            val hostPart: String
+            val portPart: String?
+            if (raw.startsWith('[')) {
+                val closeIdx = raw.indexOf(']')
+                if (closeIdx <= 1) return false
+                hostPart = raw.substring(1, closeIdx)
+                if (!hostPart.contains(':') || !hostPart.matches(DEEP_LINK_IPV6_CHARS_REGEX)) return false
+                val rest = raw.substring(closeIdx + 1)
+                portPart = if (rest.isEmpty()) {
+                    null
+                } else if (rest.startsWith(':') && rest.length > 1) {
+                    rest.substring(1)
+                } else {
+                    return false
+                }
+                val isValidV6 = runCatching {
+                    java.net.InetAddress.getByName(hostPart) is java.net.Inet6Address
+                }.getOrDefault(false)
+                if (!isValidV6) return false
+            } else {
+                val colonIdx = raw.indexOf(':')
+                if (colonIdx >= 0 && raw.indexOf(':', colonIdx + 1) >= 0) {
+                    // Unbracketed IPv6 literal without port
+                    if (!raw.matches(DEEP_LINK_IPV6_CHARS_REGEX)) return false
+                    return runCatching {
+                        java.net.InetAddress.getByName(raw) is java.net.Inet6Address
+                    }.getOrDefault(false)
+                }
+                hostPart = if (colonIdx >= 0) raw.substring(0, colonIdx) else raw
+                portPart = if (colonIdx >= 0) raw.substring(colonIdx + 1) else null
+                if (colonIdx >= 0 && portPart.isNullOrEmpty()) return false
+                val ipv4Match = DEEP_LINK_IPV4_REGEX.matchEntire(hostPart) ?: return false
+                for (i in 1..4) {
+                    val octetStr = ipv4Match.groupValues[i]
+                    if (octetStr.length > 1 && octetStr.startsWith('0')) return false
+                    val octet = octetStr.toIntOrNull() ?: return false
+                    if (octet !in 0..255) return false
+                }
+            }
+            if (portPart != null) {
+                if (portPart.startsWith('0') || portPart.any { !it.isDigit() }) return false
+                val port = portPart.toIntOrNull() ?: return false
+                if (port !in 1..65535) return false
+            }
+            return true
+        }
 
         fun hasLocalNetworkPermission(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < API_LEVEL_ANDROID_17) return true
@@ -38,10 +91,10 @@ class MainActivity : ComponentActivity() {
         fun isLoopbackAddress(addr: String): Boolean =
             AudioEngineService.isLoopbackHost(addr)
 
-        private val _pendingDeepLink = MutableStateFlow<Pair<String, String>?>(null)
-        val pendingDeepLink: StateFlow<Pair<String, String>?> = _pendingDeepLink.asStateFlow()
+        private val _pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
+        val pendingDeepLink: StateFlow<PendingDeepLink?> = _pendingDeepLink.asStateFlow()
 
-        fun clearPendingDeepLink(consumed: Pair<String, String>) {
+        fun clearPendingDeepLink(consumed: PendingDeepLink) {
             _pendingDeepLink.compareAndSet(consumed, null)
         }
     }
@@ -141,42 +194,13 @@ class MainActivity : ComponentActivity() {
                 uri.host.equals("connect", ignoreCase = true)
             ) {
                 val scannedHost = uri.getQueryParameter("host")?.trim()
-                if (!scannedHost.isNullOrEmpty() &&
-                    scannedHost.length <= 64 &&
-                    scannedHost.matches(DEEP_LINK_HOST_REGEX)
-                ) {
-                    val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-                    val rawPinParam = uri.getQueryParameter("pin")
-                    val effectivePin = if (rawPinParam != null) {
-                        val trimmedPin = rawPinParam.trim()
-                        HostPinStore.savePin(prefs, scannedHost, trimmedPin)
-                        trimmedPin
-                    } else {
-                        HostPinStore.getPin(prefs, scannedHost)
-                    }
-
-                    prefs.edit().putString("last_host_addr", scannedHost).apply()
-
-                    _pendingDeepLink.value = scannedHost to effectivePin
-
-                    if (!isLoopbackAddress(scannedHost) && !hasLocalNetworkPermission(this)) {
-                        return
-                    }
-
-                    val svcIntent = Intent(this, AudioEngineService::class.java).apply {
-                        putExtra("HOST_ADDR", scannedHost)
-                        putExtra("PIN", effectivePin)
-                    }
-                    AudioEngineService.isClientConnecting = true
-                    runCatching {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            startForegroundService(svcIntent)
-                        } else {
-                            startService(svcIntent)
-                        }
-                    }.onFailure {
-                        AudioEngineService.isClientConnecting = false
-                    }
+                if (!scannedHost.isNullOrEmpty() && isValidDeepLinkHostPort(scannedHost)) {
+                    val cleanPin = uri.getQueryParameter("pin")?.trim()?.takeIf { it.isNotEmpty() }
+                    _pendingDeepLink.value = PendingDeepLink(
+                        host = scannedHost,
+                        pin = cleanPin,
+                        id = deepLinkSeq.incrementAndGet()
+                    )
                 }
             }
         }
