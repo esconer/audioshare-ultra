@@ -245,7 +245,7 @@ fn aaudio_buffer_frames_for_profile(burst: i32, capacity: i32, normal_mixer: boo
         // not enough for DMA, so give it exactly two bursts; the granted
         // capacity still caps the result. The raw low-latency path keeps the
         // verified burst/capacity policy below unchanged.
-        Some((burst * 2).min(capacity.max(burst)))
+        Some(burst.saturating_mul(2).min(capacity.max(burst)))
     } else {
         aaudio_buffer_frames_for_raw_burst(burst, capacity)
     }
@@ -273,7 +273,7 @@ fn aaudio_buffer_frames_for_raw_burst(burst: i32, capacity: i32) -> Option<i32> 
     } else if burst >= 240 {
         // Double-buffer speaker/USB bursts so HAL DMA never runs
         // single-buffered (XRuns on 240/256-frame Android devices).
-        Some((burst * 2).min(capacity.max(burst)))
+        Some(burst.saturating_mul(2).min(capacity.max(burst)))
     } else {
         // Start Exclusive/Low-Latency streams at hardware double-buffering (2x
         // burst) instead of the old fixed 3x/256: on a 48 kHz phone a 96-frame
@@ -281,7 +281,7 @@ fn aaudio_buffer_frames_for_raw_burst(burst: i32, capacity: i32) -> Option<i32> 
         // frames (8.0 ms), instead of 288/576 frames. `tune_buffer_on_xrun()`
         // grows by +1 burst up to 4x/effective capacity if the HAL ever reports
         // an XRun, so the lower starting point stays safe.
-        Some((burst * 2).max(192).min(capacity.max(burst)))
+        Some(burst.saturating_mul(2).max(192).min(capacity.max(burst)))
     }
 }
 
@@ -330,7 +330,7 @@ fn aaudio_latency_tuner_growth(
     if current_buf_frames >= max_auto_buf_frames {
         return None;
     }
-    let target = (current_buf_frames + burst_frames).min(max_auto_buf_frames);
+    let target = current_buf_frames.saturating_add(burst_frames).min(max_auto_buf_frames);
     if target > current_buf_frames {
         Some((current_buf_frames, target))
     } else {
@@ -3158,4 +3158,30 @@ pub(crate) fn apply_dtx_heartbeat_telemetry(
     true
 }
 
+#[cfg(test)]
+mod aaudio_overflow_tests {
+    use super::*;
 
+    #[test]
+    fn aaudio_burst_and_tuner_saturate_without_overflow() {
+        let burst = i32::MAX / 2 + 10;
+        let cap = i32::MAX;
+        assert_eq!(aaudio_buffer_frames_for_profile(burst, cap, true), Some(i32::MAX));
+        assert_eq!(aaudio_buffer_frames_for_raw_burst(burst, cap), Some(burst));
+        assert_eq!(aaudio_buffer_frames_for_raw_burst(burst, i32::MAX - 5), Some(burst));
+
+        let mut last_xruns = 0u32;
+        assert_eq!(
+            aaudio_latency_tuner_growth(1, &mut last_xruns, false, burst, burst, i32::MAX),
+            Some((burst, i32::MAX))
+        );
+        assert_eq!(last_xruns, 1);
+
+        let mut last_xruns2 = 0u32;
+        assert_eq!(
+            aaudio_latency_tuner_growth(1, &mut last_xruns2, false, i32::MAX, 100, i32::MAX),
+            Some((100, i32::MAX))
+        );
+        assert_eq!(last_xruns2, 1);
+    }
+}

@@ -1750,31 +1750,39 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         }
 
         macro_rules! finish_zone {
-            ($best_sc:expr, $best_lg:expr) => {{
+            ($best_sc:expr, $best_lg:expr, $default_lag:expr) => {{
                 let clean_sc = scrub_nan!($best_sc);
                 let max_s = _mm512_reduce_max_ps(clean_sc);
-                let eq = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
-                let lane = if eq == 0 { 0i32 } else { (31 - eq.leading_zeros()) as i32 };
-                let lag_i32 = _mm_cvtsi128_si32(_mm512_castsi512_si128(
-                    _mm512_permutexvar_epi32(_mm512_set1_epi32(lane), $best_lg),
-                ));
-                let raw_lag = lag_i32 as usize;
-                let (narrow_lag, radius) = if eq != 0 && (124..=600).contains(&raw_lag) {
-                    let idx = (600 - raw_lag) / 4;
-                    let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
-                    let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
-                    if s_lo > s_hi {
-                        (raw_lag - 1, 1usize)
-                    } else {
-                        ((raw_lag + 1).min(600), 1usize)
+                if max_s <= f32::MIN {
+                    CoarseCand {
+                        lag: $default_lag,
+                        radius: 2,
+                        score: f32::MIN,
                     }
                 } else {
-                    (raw_lag, 2usize)
-                };
-                CoarseCand {
-                    lag: narrow_lag,
-                    radius,
-                    score: if eq == 0 { f32::MIN } else { max_s },
+                    let eq = _mm512_cmp_ps_mask(clean_sc, _mm512_set1_ps(max_s), _CMP_EQ_OQ) as u32;
+                    let lane = if eq == 0 { 0i32 } else { (31 - eq.leading_zeros()) as i32 };
+                    let lag_i32 = _mm_cvtsi128_si32(_mm512_castsi512_si128(
+                        _mm512_permutexvar_epi32(_mm512_set1_epi32(lane), $best_lg),
+                    ));
+                    let raw_lag = lag_i32 as usize;
+                    let (narrow_lag, radius) = if eq != 0 && (124..=600).contains(&raw_lag) {
+                        let idx = (600 - raw_lag) / 4;
+                        let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
+                        let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
+                        if s_lo > s_hi {
+                            (raw_lag - 1, 1usize)
+                        } else {
+                            ((raw_lag + 1).min(600), 1usize)
+                        }
+                    } else {
+                        ($default_lag, 2usize)
+                    };
+                    CoarseCand {
+                        lag: narrow_lag,
+                        radius,
+                        score: if eq == 0 { f32::MIN } else { max_s },
+                    }
                 }
             }};
         }
@@ -1785,7 +1793,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         let gt = _mm512_cmp_ps_mask(sc_88, best_sc, _CMP_GT_OQ);
         best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_88);
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_88);
-        let z2 = finish_zone!(best_sc, best_lg);
+        let z2 = finish_zone!(best_sc, best_lg, 152);
 
         let mut best_sc = scrub_nan!(sc_72);
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(312), lane_off4);
@@ -1793,7 +1801,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         let gt = _mm512_cmp_ps_mask(sc_56, best_sc, _CMP_GT_OQ);
         best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_56);
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_56);
-        let z3 = finish_zone!(best_sc, best_lg);
+        let z3 = finish_zone!(best_sc, best_lg, 280);
 
         let mut best_sc = scrub_nan!(sc_40);
         let mut best_lg = _mm512_add_epi32(_mm512_set1_epi32(440), lane_off4);
@@ -1811,7 +1819,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx512(m4_hist_ptr: *const f32) -> [Coar
         let gt = _mm512_cmp_ps_mask(sc_0, best_sc, _CMP_GT_OQ);
         best_sc = _mm512_mask_mov_ps(best_sc, gt, sc_0);
         best_lg = _mm512_mask_mov_epi32(best_lg, gt, lg_0);
-        let z4 = finish_zone!(best_sc, best_lg);
+        let z4 = finish_zone!(best_sc, best_lg, 408);
 
         [z2, z3, z4]
     }
@@ -4071,34 +4079,42 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         _mm256_storeu_ps(sp, sc0);
 
         macro_rules! finish_zone_long_avx2 {
-            ($best_sc:expr, $best_lg:expr) => {{
+            ($best_sc:expr, $best_lg:expr, $default_lag:expr) => {{
                 let is_ord = _mm256_cmp_ps($best_sc, $best_sc, _CMP_ORD_Q);
                 let clean_sc = _mm256_blendv_ps(neg_inf, $best_sc, is_ord);
                 let max_s = hmax256_ps(clean_sc);
-                let eq = _mm256_movemask_ps(_mm256_and_ps(
-                    is_ord,
-                    _mm256_cmp_ps(clean_sc, _mm256_set1_ps(max_s), _CMP_EQ_OQ),
-                )) as u32;
-                let mut lgs = [0i32; 8];
-                _mm256_storeu_si256(lgs.as_mut_ptr() as *mut __m256i, $best_lg);
-                let lane = if eq == 0 { 0usize } else { (31 - eq.leading_zeros()) as usize };
-                let raw_lag = lgs[lane] as usize;
-                let (narrow_lag, radius) = if eq != 0 && (124..=600).contains(&raw_lag) {
-                    let idx = (600 - raw_lag) / 4;
-                    let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
-                    let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
-                    if s_lo > s_hi {
-                        (raw_lag - 1, 1usize)
-                    } else {
-                        ((raw_lag + 1).min(600), 1usize)
+                if max_s <= f32::MIN {
+                    CoarseCand {
+                        lag: $default_lag,
+                        radius: 2,
+                        score: f32::MIN,
                     }
                 } else {
-                    (raw_lag, 2usize)
-                };
-                CoarseCand {
-                    lag: narrow_lag,
-                    radius,
-                    score: if eq == 0 { f32::MIN } else { max_s },
+                    let eq = _mm256_movemask_ps(_mm256_and_ps(
+                        is_ord,
+                        _mm256_cmp_ps(clean_sc, _mm256_set1_ps(max_s), _CMP_EQ_OQ),
+                    )) as u32;
+                    let mut lgs = [0i32; 8];
+                    _mm256_storeu_si256(lgs.as_mut_ptr() as *mut __m256i, $best_lg);
+                    let lane = if eq == 0 { 0usize } else { (31 - eq.leading_zeros()) as usize };
+                    let raw_lag = lgs[lane] as usize;
+                    let (narrow_lag, radius) = if eq != 0 && (124..=600).contains(&raw_lag) {
+                        let idx = (600 - raw_lag) / 4;
+                        let s_hi = if idx > 0 { *sp.add(idx - 1) } else { f32::MIN };
+                        let s_lo = if idx + 1 < 120 { *sp.add(idx + 1) } else { f32::MIN };
+                        if s_lo > s_hi {
+                            (raw_lag - 1, 1usize)
+                        } else {
+                            ((raw_lag + 1).min(600), 1usize)
+                        }
+                    } else {
+                        ($default_lag, 2usize)
+                    };
+                    CoarseCand {
+                        lag: narrow_lag,
+                        radius,
+                        score: if eq == 0 { f32::MIN } else { max_s },
+                    }
                 }
             }};
         }
@@ -4118,7 +4134,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         merge_vec!(best_sc, best_lg, sc104, 184);
         merge_vec!(best_sc, best_lg, sc96, 216);
         merge_vec!(best_sc, best_lg, sc88, 248);
-        let z2 = finish_zone_long_avx2!(best_sc, best_lg);
+        let z2 = finish_zone_long_avx2!(best_sc, best_lg, 152);
 
         // Zone 3: 80 (280..252), 72 (312..284), 64 (344..316), 56 (376..348)
         let mut best_sc = _mm256_blendv_ps(neg_inf, sc80, _mm256_cmp_ps(sc80, sc80, _CMP_EQ_OQ));
@@ -4126,7 +4142,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         merge_vec!(best_sc, best_lg, sc72, 312);
         merge_vec!(best_sc, best_lg, sc64, 344);
         merge_vec!(best_sc, best_lg, sc56, 376);
-        let z3 = finish_zone_long_avx2!(best_sc, best_lg);
+        let z3 = finish_zone_long_avx2!(best_sc, best_lg, 280);
 
         // Zone 4: 48 (408..380) .. 0 (600..572)
         let mut best_sc = _mm256_blendv_ps(neg_inf, sc48, _mm256_cmp_ps(sc48, sc48, _CMP_EQ_OQ));
@@ -4137,7 +4153,7 @@ unsafe fn wsola_coarse_scan_long_cached_avx2_fma(m4_hist_ptr: *const f32) -> [Co
         merge_vec!(best_sc, best_lg, sc16, 536);
         merge_vec!(best_sc, best_lg, sc8, 568);
         merge_vec!(best_sc, best_lg, sc0, 600);
-        let z4 = finish_zone_long_avx2!(best_sc, best_lg);
+        let z4 = finish_zone_long_avx2!(best_sc, best_lg, 408);
 
         [z2, z3, z4]
     }
@@ -5499,6 +5515,13 @@ unsafe fn wsola_coarse_scan_long_cached_neon(m4_hist_ptr: *const f32) -> [Coarse
                 best_lg = vbslq_s32(gt_b, vaddq_s32(vdupq_n_s32(base_lag), off4_hi), best_lg);
             }
             let max_s = vmaxvq_f32(best_sc);
+            if max_s <= f32::MIN {
+                return CoarseCand {
+                    lag: default_lag,
+                    radius: 2,
+                    score: f32::MIN,
+                };
+            }
             let mut sc_arr = [0.0f32; 4];
             let mut lg_arr = [0i32; 4];
             vst1q_f32(sc_arr.as_mut_ptr(), best_sc);
@@ -10152,4 +10175,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_wsola_long_scan_nan_and_inf_matches_scalar() {
+        let assert_zones_eq = |label: &str, got: [CoarseCand; 3], expected: [CoarseCand; 3]| {
+            for (z, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(g.lag, e.lag, "{label} zone {z} lag mismatch");
+                assert_eq!(g.radius, e.radius, "{label} zone {z} radius mismatch");
+                assert_eq!(
+                    g.score.to_bits(),
+                    e.score.to_bits(),
+                    "{label} zone {z} score mismatch (got {} expected {})",
+                    g.score,
+                    e.score
+                );
+            }
+        };
+
+        for (label, val) in [
+            ("all_nan", f32::NAN),
+            ("all_pos_inf", f32::INFINITY),
+            ("all_neg_inf", f32::NEG_INFINITY),
+        ] {
+            let m4 = [val; M4_HISTORY_LEN];
+            let expected = wsola_coarse_scan_long_cached_scalar(&m4);
+            for (z, c) in expected.iter().enumerate() {
+                assert_eq!(c.radius, 2, "scalar {label} zone {z} expected fallback radius=2");
+                assert_eq!(c.score, f32::MIN, "scalar {label} zone {z} expected f32::MIN score");
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let got = unsafe { wsola_coarse_scan_long_cached_neon(m4.as_ptr()) };
+                assert_zones_eq(&format!("neon_{label}"), got, expected);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                let got = unsafe { wsola_coarse_scan_long_cached_avx2_fma(m4.as_ptr()) };
+                assert_zones_eq(&format!("avx2_fma_{label}"), got, expected);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let got = unsafe { wsola_coarse_scan_long_cached_avx512(m4.as_ptr()) };
+                assert_zones_eq(&format!("avx512_{label}"), got, expected);
+            }
+        }
+    }
+
 }
+

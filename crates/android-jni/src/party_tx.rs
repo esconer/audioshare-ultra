@@ -788,14 +788,23 @@ pub(crate) fn update_party_peer_feedback(
     // start clean.
     let mut feedback_replay = if let Some(existing) = peers.get(&src) {
         existing.feedback_replay
-    } else if authenticated && feedback_seq > 8 {
+    } else if authenticated {
         // Deterministically check EVERY existing entry on `src.ip()` (both
         // static targets and any active dynamic port): if any entry rejects
         // `feedback_seq` as a replay, reject immediately; otherwise seed the
         // new window from the entry that had the highest replay watermark.
+        // Fresh reconnects (`feedback_seq <= 8`) may bypass an entry only once
+        // that entry has expired (`>= PARTY_PEER_TIMEOUT`).
         let mut best_window = FeedbackReplayWindow::default();
         for (addr, peer) in peers.iter() {
             if addr.ip() == src.ip() {
+                let expired = now.saturating_duration_since(peer.last_seen) >= PARTY_PEER_TIMEOUT;
+                if feedback_seq <= 8 {
+                    if !expired {
+                        return false;
+                    }
+                    continue;
+                }
                 let mut probe = peer.feedback_replay;
                 if !probe.check_and_accept(true, feedback_seq) {
                     return false;
@@ -2502,4 +2511,54 @@ mod party_peer_bug_hunter_tests {
             now,
         ));
     }
+
+    #[test]
+    fn authenticated_low_seq_replay_cannot_evict_active_peer_until_expired() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        let active = SocketAddr::new(ip, 45001);
+        let spoofed = SocketAddr::new(ip, 45999);
+        let now = Instant::now();
+
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 10, true, &[], now));
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 20, true, &[], now));
+
+        // Replaying an authenticated low seq (<= 8) from a spoofed port while the
+        // existing peer is still active must be rejected and must not evict or
+        // reset the replay watermark.
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            0,
+            0,
+            1,
+            true,
+            &[],
+            now + Duration::from_secs(1),
+        ));
+        assert!(peers.contains_key(&active));
+        assert!(!peers.contains_key(&spoofed));
+        let mut active_probe = peers.get(&active).unwrap().feedback_replay;
+        assert!(!active_probe.check_and_accept(true, 20));
+        assert!(active_probe.check_and_accept(true, 21));
+
+        // Once the old peer has expired (>= PARTY_PEER_TIMEOUT), a fresh
+        // authenticated reconnect with seq=1 on a new port is allowed.
+        let after_expiry = now + PARTY_PEER_TIMEOUT;
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            115,
+            5,
+            1,
+            true,
+            &[],
+            after_expiry,
+        ));
+        assert!(peers.contains_key(&spoofed));
+        let mut spoofed_probe = peers.get(&spoofed).unwrap().feedback_replay;
+        assert!(!spoofed_probe.check_and_accept(true, 1));
+        assert!(spoofed_probe.check_and_accept(true, 2));
+    }
 }
+
