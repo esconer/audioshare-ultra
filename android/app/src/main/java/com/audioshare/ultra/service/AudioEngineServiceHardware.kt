@@ -199,12 +199,24 @@ internal fun AudioEngineService.startBluetoothRouteMonitoring() {
         val callback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                 reportBluetoothRoute()
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                AudioEngineService.syncSidetoneConfig(
+                    this@startBluetoothRouteMonitoring,
+                    prefs.getBoolean("sidetone_enabled", false),
+                    prefs.getInt("sidetone_gain_pct", 50)
+                )
                 mainHandler.removeCallbacks(btRouteRecheckRunnable)
                 mainHandler.postDelayed(btRouteRecheckRunnable, 350L)
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                 reportBluetoothRoute()
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                AudioEngineService.syncSidetoneConfig(
+                    this@startBluetoothRouteMonitoring,
+                    prefs.getBoolean("sidetone_enabled", false),
+                    prefs.getInt("sidetone_gain_pct", 50)
+                )
                 mainHandler.removeCallbacks(btRouteRecheckRunnable)
                 mainHandler.postDelayed(btRouteRecheckRunnable, 350L)
             }

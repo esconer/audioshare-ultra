@@ -560,12 +560,12 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         if (autoCheckAttempted) return
         val snap = _uiState.value
         if (!snap.autoCheckUpdates) return
-        autoCheckAttempted = true
         val isIdle = !snap.isConnected &&
             !snap.castPhoneInternalAudio &&
             !snap.sharePhoneMic &&
             !AudioEngineService.isClientConnecting
         if (!isIdle) return
+        autoCheckAttempted = true
         val lastCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
         val nowMs = System.currentTimeMillis()
         if (nowMs >= lastCheckMs && nowMs - lastCheckMs < UpdateChecker.CHECK_INTERVAL_MS) return

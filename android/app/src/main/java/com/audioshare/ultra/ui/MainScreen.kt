@@ -1867,7 +1867,9 @@ private fun MainScreenContent(
             onHostAddressChange = { nextAddr ->
                 val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
                 vm.update { current ->
-                    val nextPin = if (savedPin.isNotEmpty() && (!current.manualPinUserEdited || current.pinCode.isEmpty())) {
+                    val nextPin = if (!current.manualPinUserEdited) {
+                        savedPin
+                    } else if (savedPin.isNotEmpty() && current.pinCode.isEmpty()) {
                         savedPin
                     } else {
                         current.pinCode

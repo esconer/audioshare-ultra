@@ -287,7 +287,9 @@ fun QrScannerDialog(
                                                 BinaryBitmap(HybridBinarizer(src))
                                             ).text
                                             val uri = Uri.parse(text)
-                                            if (uri.scheme == "asultra" && uri.host == "connect") {
+                                            if (uri.scheme.equals("asultra", ignoreCase = true) &&
+                                                uri.host.equals("connect", ignoreCase = true)
+                                            ) {
                                                 val host = uri.getQueryParameter("host").orEmpty().trim()
                                                 val pin = uri.getQueryParameter("pin").orEmpty().trim()
                                                 if (host.isNotBlank() &&

@@ -968,9 +968,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     // Auto-mute if wired headphones are unplugged or Bluetooth earbuds disconnect unexpectedly
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !serviceStopped && isStreaming) {
-                val stopOnDisconnect = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
-                    .getBoolean("stop_on_disconnect", true)
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !serviceStopped) {
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                if (micCaptureActive) {
+                    syncSidetoneConfig(
+                        this@AudioEngineService,
+                        prefs.getBoolean("sidetone_enabled", false),
+                        prefs.getInt("sidetone_gain_pct", 50)
+                    )
+                }
+                if (!isStreaming) return
+                val stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true)
                 if (!stopOnDisconnect) return
                 runCatching {
                     nativeLogEvent(1, "audio-noisy", "Audio becoming noisy - output auto-muted")
@@ -1275,6 +1283,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 return START_STICKY
             }
             acquireRealtimeHardwareLocks()
+            startBluetoothRouteMonitoring()
             runOnEngine {
                 previousCaster?.stopCasting()
                 if (serviceDestroyed || gen != micGen.get()) return@runOnEngine
