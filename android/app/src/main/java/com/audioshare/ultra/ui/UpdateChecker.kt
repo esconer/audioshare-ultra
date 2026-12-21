@@ -84,14 +84,10 @@ object UpdateChecker {
             .trim()
         if (cleaned.isEmpty()) return null
         val parts = cleaned.split('.')
-        if (parts.size < 2 || parts.size > 3) return null
+        if (parts.size != 3) return null
         val major = parts[0].toIntOrNull() ?: return null
         val minor = parts[1].toIntOrNull() ?: return null
-        val patch = if (parts.size == 3) {
-            parts[2].toIntOrNull() ?: return null
-        } else {
-            0
-        }
+        val patch = parts[2].toIntOrNull() ?: return null
         if (major < 0 || minor < 0 || patch < 0) return null
         return Triple(major, minor, patch)
     }

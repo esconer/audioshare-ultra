@@ -334,6 +334,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
     private var autoCheckAttempted = false
     private val updateCheckInFlight = AtomicBoolean(false)
+    private val updateDownloadInFlight = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(loadInitial())
     val uiState: StateFlow<AudioShareUiState> = _uiState.asStateFlow()
@@ -597,21 +598,31 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadPendingUpdate() {
         val current = _uiState.value.updateUiState
         if (current !is UpdateUiState.Available) return
+        if (!updateDownloadInFlight.compareAndSet(false, true)) return
         val offer = current.offer
         val appContext = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
-            val result = UpdateChecker.enqueueApkDownload(appContext, offer)
-            result.fold(
-                onSuccess = { viaBrowser ->
-                    _uiState.update {
-                        it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+            try {
+                val result = UpdateChecker.enqueueApkDownload(appContext, offer)
+                result.fold(
+                    onSuccess = { viaBrowser ->
+                        _uiState.update {
+                            it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                        _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
                     }
-                },
-                onFailure = { err ->
-                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
-                    _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
-                }
-            )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+            } finally {
+                updateDownloadInFlight.set(false)
+            }
         }
     }
 
