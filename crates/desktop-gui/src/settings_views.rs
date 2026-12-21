@@ -577,8 +577,11 @@ impl AudioShareApp {
             let mut action_install: Option<(super::updater::UpdateAsset, super::updater::InstallCapability)> =
                 None;
             let mut action_open_url: Option<String> = None;
+            let mut action_quit_app = false;
             ui.horizontal_wrapped(|ui| {
-                let busy = self.update_check_in_flight || self.update_install_in_flight;
+                let busy = self.update_check_in_flight
+                    || self.update_install_in_flight
+                    || self.update_blocks_new_starts();
                 let check_lbl = if self.update_check_in_flight {
                     "Checking…"
                 } else {
@@ -668,6 +671,9 @@ impl AudioShareApp {
                         })
                         .response
                         .on_hover_text(format!("Auto-relaunch failed: {err}"));
+                        if ui.button("Quit App").clicked() {
+                            action_quit_app = true;
+                        }
                     }
                     super::updater::UpdateUiStatus::Error(err) => {
                         let short = uw::truncate_schematic_label(&format!("Error: {err}"), 48);
@@ -685,6 +691,10 @@ impl AudioShareApp {
                 if let Err(err) = super::updater::open_release_page(&url) {
                     self.show_toast(err);
                 }
+            }
+            if action_quit_app {
+                self.force_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
 
             ui.add_space(8.0);

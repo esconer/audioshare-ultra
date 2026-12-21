@@ -277,11 +277,8 @@ fn parse_positive_u32(flag: &str, v: &str) -> Result<u32, String> {
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.is_empty() {
         return Ok(CliAction::Help);
-    }
-    if args.iter().any(|a| a == "--list") {
-        return Ok(CliAction::List);
     }
 
     let mut cfg = SimConfig::default();
@@ -302,6 +299,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--list" => return Ok(CliAction::List),
             "--preset" | "--scenario" => {
                 let id = next_val(&mut i, arg)?;
                 let Some(p) = resolve_scenario_preset(&id) else {
@@ -338,9 +337,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--drift" => {
                 let v = next_val(&mut i, arg)?;
-                cfg.drift_ppm = v
+                let drift: i32 = v
                     .parse()
                     .map_err(|_| format!("error: invalid --drift '{v}'"))?;
+                if !(-500_000..=500_000).contains(&drift) {
+                    return Err(format!(
+                        "error: --drift must be in -500000..=500000 (got '{v}')"
+                    ));
+                }
+                cfg.drift_ppm = drift;
             }
             "--secs" => {
                 let v = next_val(&mut i, arg)?;
@@ -544,5 +549,34 @@ mod tests {
             other => panic!("expected Run, got {other:?}"),
         };
         assert_eq!(parsed_sf4.cfg.subframes_per_pkt, 4);
+    }
+
+    #[test]
+    fn test_r2_t03_drift_bounds_and_help_parse_order() {
+        for bad in ["-1000000", "-2000000", "500001"] {
+            let err = parse_args(&svec(&["--drift", bad])).unwrap_err();
+            assert!(
+                err.contains("--drift"),
+                "expected --drift error for '{bad}', got: {err}"
+            );
+        }
+
+        for good in [-500_000i32, 500_000i32] {
+            let parsed = match parse_args(&svec(&["--drift", &good.to_string()]))
+                .unwrap_or_else(|e| panic!("--drift {good} should succeed, got: {e}"))
+            {
+                CliAction::Run(p) => *p,
+                other => panic!("expected Run for --drift {good}, got {other:?}"),
+            };
+            assert_eq!(parsed.cfg.drift_ppm, good);
+        }
+
+        let parsed_help_path = match parse_args(&svec(&["--trace-in", "--help"]))
+            .expect("--trace-in --help should treat --help as a path")
+        {
+            CliAction::Run(p) => *p,
+            other => panic!("expected Run for --trace-in --help, got {other:?}"),
+        };
+        assert_eq!(parsed_help_path.trace_in, Some(PathBuf::from("--help")));
     }
 }

@@ -181,7 +181,10 @@ impl AudioShareApp {
     }
 
     pub(crate) fn dispatch_update_check(&mut self, ctx: &egui::Context) {
-        if self.update_check_in_flight || self.update_install_in_flight {
+        if self.update_check_in_flight
+            || self.update_install_in_flight
+            || self.update_blocks_new_starts()
+        {
             return;
         }
         self.update_check_in_flight = true;

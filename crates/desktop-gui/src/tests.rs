@@ -2691,6 +2691,15 @@ fn test_updater_semver_and_comparison() {
     assert!(!updater::is_newer_version("1.3.0-rc.1+build.9", "1.3.0-rc.1+build.1"));
     assert!(!updater::is_newer_version("1.3.0-", "1.2.9"));
     assert!(!updater::is_newer_version("1.3.0+$$$", "1.2.9"));
+
+    // SemVer 2.0.0 §2 & §9: reject leading zeros in core and numeric prerelease identifiers.
+    assert_eq!(updater::parse_semver("01.02.03"), None);
+    assert_eq!(updater::parse_semver("1.02.3"), None);
+    assert_eq!(updater::parse_semver("1.2.03"), None);
+    assert_eq!(updater::parse_semver("1.0.0-01"), None);
+    assert!(!updater::is_newer_version("1.0.0-01", "1.0.0-0"));
+    assert_eq!(updater::parse_semver("1.0.0-0"), Some((1, 0, 0)));
+    assert_eq!(updater::parse_semver("0.0.0"), Some((0, 0, 0)));
 }
 
 #[test]
@@ -3015,4 +3024,32 @@ fn test_updater_stream_guards_and_manual_restart_status() {
     ));
     assert!(app.update_blocks_new_starts());
     assert!(app.block_start_for_update());
+}
+
+#[test]
+fn test_r2_t03_dispatch_update_check_noop_when_manual_restart_or_pending_exit() {
+    let ctx = egui::Context::default();
+
+    // InstalledManualRestartRequired must block dispatch_update_check and preserve status.
+    let mut app = AudioShareApp::test_instance();
+    app.update_status =
+        updater::UpdateUiStatus::InstalledManualRestartRequired("exec failed".into());
+    app.dispatch_update_check(&ctx);
+    assert!(!app.update_check_in_flight);
+    assert!(matches!(
+        app.update_status,
+        updater::UpdateUiStatus::InstalledManualRestartRequired(_)
+    ));
+    assert!(app.update_blocks_new_starts());
+
+    // InstalledPendingExit must also block dispatch_update_check and preserve status.
+    let mut app2 = AudioShareApp::test_instance();
+    app2.update_status = updater::UpdateUiStatus::InstalledPendingExit;
+    app2.dispatch_update_check(&ctx);
+    assert!(!app2.update_check_in_flight);
+    assert!(matches!(
+        app2.update_status,
+        updater::UpdateUiStatus::InstalledPendingExit
+    ));
+    assert!(app2.update_blocks_new_starts());
 }

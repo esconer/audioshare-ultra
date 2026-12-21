@@ -187,6 +187,9 @@ fn parse_prerelease(raw: &str) -> Option<Vec<PreReleaseId>> {
             return None;
         }
         if part.bytes().all(|b| b.is_ascii_digit()) {
+            if part.len() > 1 && part.starts_with('0') {
+                return None;
+            }
             ids.push(PreReleaseId::Numeric(part.parse::<u64>().ok()?));
         } else {
             ids.push(PreReleaseId::AlphaNum(part.to_string()));
@@ -230,6 +233,9 @@ fn parse_semver_full(v: &str) -> Option<SemVer> {
     }
     let parse_num = |s: &str| -> Option<u64> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if s.len() > 1 && s.starts_with('0') {
             return None;
         }
         s.parse::<u64>().ok()

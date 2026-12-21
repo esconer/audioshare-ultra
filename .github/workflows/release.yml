@@ -439,8 +439,15 @@ jobs:
             echo "Invalid release tag: ${TAG}" >&2
             exit 1
           fi
+          CARGO_VER=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          TAG_VER="${TAG#v}"
+          if [[ "${TAG_VER}" != "${CARGO_VER}" ]]; then
+            echo "ERROR: Release tag '${TAG}' (version '${TAG_VER}') does not match Cargo.toml [workspace.package] version '${CARGO_VER}'." >&2
+            echo "Refusing to publish mismatched binaries and latest.json (would trigger an infinite self-update loop)." >&2
+            exit 1
+          fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Publishing release for tag: ${TAG}"
+          echo "Publishing release for tag: ${TAG} (verified against Cargo.toml v${CARGO_VER})"
 
           cd release-assets
           # Emit opt-in updater manifest (latest.json) before checksumming/signing so it is hashed, Cosign-signed, and uploaded
