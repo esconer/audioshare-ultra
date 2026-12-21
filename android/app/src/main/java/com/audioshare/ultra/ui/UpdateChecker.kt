@@ -179,27 +179,27 @@ object UpdateChecker {
             if (schemaVersion != 1L) {
                 return UpdateUiState.Error("Unsupported update manifest schema.")
             }
-            val version = json.optString("version", "").trim()
+            val version = json.optNonNullString("version")
             if (version.isEmpty()) {
                 return UpdateUiState.Error("Update manifest is missing version.")
             }
-            val tag = json.optString("tag", "v$version").trim().ifEmpty { "v$version" }
-            val releaseUrl = json.optString("release_url", "").trim()
+            val tag = json.optNonNullString("tag").ifEmpty { "v$version" }
+            val releaseUrl = json.optNonNullString("release_url")
             if (!isPinnedReleaseUrl(releaseUrl)) {
                 return UpdateUiState.Error("Update manifest release URL failed pinning check.")
             }
 
             val apkAsset = json.optJSONObject("assets")?.optJSONObject("android_apk")?.let { obj ->
-                val assetUrl = obj.optString("url", "").trim()
+                val assetUrl = obj.optNonNullString("url")
                 if (!isPinnedReleaseUrl(assetUrl)) {
                     null
                 } else {
-                    val rawName = obj.optString("name", "").trim()
+                    val rawName = obj.optNonNullString("name")
                         .ifEmpty { "AudioShareUltra-v$version.apk" }
                     UpdateAsset(
                         name = rawName,
                         url = assetUrl,
-                        sha256 = obj.optString("sha256", "").trim(),
+                        sha256 = obj.optNonNullString("sha256"),
                         size = obj.optLong("size", 0L).coerceAtLeast(0L)
                     )
                 }
@@ -294,16 +294,26 @@ object UpdateChecker {
                         setAllowedOverMetered(true)
                         setAllowedOverRoaming(false)
                     }
-                    dm.enqueue(request)
-                    return Result.success(false)
+                    val downloadId = dm.enqueue(request)
+                    if (downloadId >= 0L) {
+                        return Result.success(false)
+                    }
                 } catch (_: SecurityException) {
                     // Fall back to browser below.
                 } catch (_: IllegalArgumentException) {
+                    // Fall back to browser below.
+                } catch (_: IllegalStateException) {
                     // Fall back to browser below.
                 }
             }
         }
 
         return openInBrowser(context, fallbackUrl)
+    }
+
+    /** Reads a JSON string without org.json's quirk of coercing JSON null to "null". */
+    private fun JSONObject.optNonNullString(key: String): String {
+        if (isNull(key)) return ""
+        return (opt(key) as? String)?.trim() ?: ""
     }
 }

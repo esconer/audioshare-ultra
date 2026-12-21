@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -566,7 +567,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         if (!isIdle) return
         val lastCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastCheckMs < UpdateChecker.CHECK_INTERVAL_MS) return
+        if (nowMs >= lastCheckMs && nowMs - lastCheckMs < UpdateChecker.CHECK_INTERVAL_MS) return
         checkForUpdatesNow()
     }
 
@@ -582,6 +583,8 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
                     prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
                 }
                 _uiState.update { it.copy(updateUiState = result) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: "Update check failed."
                 _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
@@ -595,18 +598,21 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val current = _uiState.value.updateUiState
         if (current !is UpdateUiState.Available) return
         val offer = current.offer
-        val result = UpdateChecker.enqueueApkDownload(getApplication<Application>(), offer)
-        result.fold(
-            onSuccess = { viaBrowser ->
-                _uiState.update {
-                    it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+        val appContext = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = UpdateChecker.enqueueApkDownload(appContext, offer)
+            result.fold(
+                onSuccess = { viaBrowser ->
+                    _uiState.update {
+                        it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                    _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
                 }
-            },
-            onFailure = { err ->
-                val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
-                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
-            }
-        )
+            )
+        }
     }
 
     fun refreshHeadsetConnected(): Boolean {
