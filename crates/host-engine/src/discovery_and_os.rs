@@ -2743,14 +2743,24 @@ fn classify_linux_firewall_exit_status(code: Option<i32>) -> (String, bool) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_firewall_open_cmd() -> &'static str {
+    "if command -v ufw >/dev/null 2>&1 && LC_ALL=C LANG=C ufw status | grep -qi 'Status: active'; then ufw allow 65530:65532/udp; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent; else exit 42; fi"
+}
+
 /// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
 /// Firewall and returns `(status_message, firewall_configured)` so callers can
 /// reuse the post-UAC verification result without running the probe twice.
 pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
-        let cmd = "if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi 'Status: active'; then ufw allow 65530:65532/udp; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent; else exit 42; fi";
-        match Command::new("pkexec").args(["sh", "-c", cmd]).status() {
+        let cmd = build_linux_firewall_open_cmd();
+        match Command::new("pkexec")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["sh", "-c", cmd])
+            .status()
+        {
             Ok(s) => classify_linux_firewall_exit_status(s.code()),
             Err(e) => (format!("Failed to launch pkexec: {}", e), false),
         }
@@ -5509,5 +5519,14 @@ mod tests {
 
         let (_, ok_sig) = classify_linux_firewall_exit_status(None);
         assert!(!ok_sig);
+    }
+
+    #[test]
+    fn linux_firewall_open_cmd_forces_c_locale_for_ufw_status() {
+        let cmd = build_linux_firewall_open_cmd();
+        assert!(
+            cmd.contains("LC_ALL=C LANG=C ufw status | grep -qi 'Status: active'"),
+            "ufw status check must force LC_ALL=C LANG=C inside sh -c because pkexec strips env: {cmd}"
+        );
     }
 }

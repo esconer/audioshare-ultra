@@ -1127,6 +1127,12 @@ impl HostEngine {
         // joining a session that already has another active receiver.
         let mut join_override_grace: HashMap<IpAddr, Instant> = HashMap::new();
         let mut client_last_feedback_seq: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut client_seen_cap_salts: HashMap<SocketAddr, std::collections::VecDeque<[u8; 16]>> =
+            HashMap::new();
+        let mut consumed_byes: std::collections::VecDeque<(
+            u32,
+            [u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
+        )> = std::collections::VecDeque::new();
         // Capture-callback gap instrumentation. Anchors are reset when the
         // capture source changes, so a rebind's fresh heartbeat is never
         // compared against the old stream's epoch.
@@ -1182,6 +1188,8 @@ impl HostEngine {
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 key_version_seen = current_key_version;
                 client_last_feedback_seq.clear();
+                client_seen_cap_salts.clear();
+                consumed_byes.clear();
             }
             let prev_host_gaming_lock = last_broadcast_host_state.2;
             let current_host_state = (
@@ -2013,7 +2021,13 @@ impl HostEngine {
                     let active_key = active_key_cache.as_ref();
                     let negotiated = {
                         let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                        match apply_capability_probe(&ctrl_buf[..len], src_addr, active_key, &mut map)
+                        match apply_capability_probe_with_replay_guard(
+                            &ctrl_buf[..len],
+                            src_addr,
+                            active_key,
+                            &mut map,
+                            &mut client_seen_cap_salts,
+                        )
                         {
                             Ok(Some(caps)) => {
                                 cached_all_cap_ext =
@@ -2044,11 +2058,12 @@ impl HostEngine {
                     } else {
                         None
                     };
-                    if !bye_packet_authorized(
+                    if !bye_packet_authorized_with_replay_guard(
                         src_addr,
                         &ctrl_buf[..len],
                         active_key_cache.as_ref(),
                         last_feedback_seq,
+                        &mut consumed_byes,
                     ) {
                         drop(map);
                         Self::note_rejected_handshake(
@@ -2059,6 +2074,7 @@ impl HostEngine {
                     }
                     if map.remove(&src_addr).is_some() {
                         client_last_feedback_seq.remove(&src_addr);
+                        client_seen_cap_salts.remove(&src_addr);
                         telemetry
                             .active_clients_count
                             .store(map.len().min(u8::MAX as usize) as u8, Ordering::Relaxed);
@@ -2122,6 +2138,7 @@ impl HostEngine {
                     let before = map.len();
                     map.retain(|_, client| client.last_seen.elapsed() < Duration::from_secs(10));
                     client_last_feedback_seq.retain(|addr, _| map.contains_key(addr));
+                    client_seen_cap_salts.retain(|addr, _| map.contains_key(addr));
                     if map.len() != before {
                         let expired = before - map.len();
                         let remaining = map.len();

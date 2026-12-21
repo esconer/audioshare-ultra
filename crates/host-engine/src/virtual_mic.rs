@@ -2381,6 +2381,7 @@ impl PhoneMicReceiver {
                         last_sender_addr = None;
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
+                        reset_replay_window_on_idle_standby(&mut replay_window);
                         sequencer.reset();
                         opus_decoder = None;
                         opus_stream_active = false;
@@ -2780,6 +2781,11 @@ impl Drop for PhoneMicReceiver {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[inline]
+fn reset_replay_window_on_idle_standby(replay_window: &mut ReplayWindow) {
+    *replay_window = ReplayWindow::default();
 }
 
 #[cfg(test)]
@@ -4498,5 +4504,18 @@ mod tests {
         assert!(rw.check_and_record_heartbeat(104, false));
         assert!(!rw.check_and_record_heartbeat(100, true));
         assert!(rw.check_and_record_heartbeat(104, true));
+    }
+
+    #[test]
+    fn replay_window_resets_on_idle_standby_and_accepts_seq_zero() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(1000));
+        // Before idle standby reset, seq=0 is far behind the high-water mark and rejected.
+        assert!(!rw.check_and_record(0));
+        reset_replay_window_on_idle_standby(&mut rw);
+        // After idle standby reset, a restarted phone stream at seq=0 is accepted immediately.
+        assert!(rw.check_and_record(0));
+        assert!(rw.check_and_record(1));
+        assert!(!rw.check_and_record(0));
     }
 }

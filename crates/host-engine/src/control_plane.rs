@@ -1,7 +1,7 @@
 //! Host control plane: client registry, loss/probe/BT governors, FEC & datagram planning,
 //! and `ASULCTR3`/`ASULHST3`/`ASULBYE1` packet helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -1457,16 +1457,37 @@ pub(crate) fn batch_has_capability_ext(
         })
 }
 
+/// Maximum number of recent `ASULCAP1` handshake salts remembered per peer for
+/// replay suppression.
+pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 16;
+
 /// Handle an incoming `ASULCAP1` capability probe from an already-admitted peer.
 ///
-/// Never admits unknown clients. Returns `Some(negotiated_caps)` when a valid
-/// client probe (`!is_host && !is_ack`) matched an existing `ConnectedClient`,
-/// and writes the negotiated bitmask into `entry.negotiated_caps`.
+/// Never admits unknown clients, never refreshes `entry.last_seen`, and never
+/// resets `entry.consecutive_send_errors` (liveness belongs to replay-checked
+/// `ASULCTR3` feedback). Returns `Some(negotiated_caps)` when a valid client
+/// probe (`!is_host && !is_ack`) matched an existing `ConnectedClient`, and
+/// writes the negotiated bitmask into `entry.negotiated_caps`.
+#[cfg(test)]
 pub(crate) fn apply_capability_probe(
     buf: &[u8],
     src_addr: SocketAddr,
     active_key: Option<&SessionKey>,
     map: &mut HashMap<SocketAddr, ConnectedClient>,
+) -> Result<Option<u32>, &'static str> {
+    let mut seen_salts = HashMap::new();
+    apply_capability_probe_with_replay_guard(buf, src_addr, active_key, map, &mut seen_salts)
+}
+
+/// Replay-guarded variant of [`apply_capability_probe`] that remembers recently
+/// consumed `session_salt` values per peer when `active_key` is present so a
+/// replayed `ASULCAP1` cannot revert `negotiated_caps` or trigger ACK floods.
+pub(crate) fn apply_capability_probe_with_replay_guard(
+    buf: &[u8],
+    src_addr: SocketAddr,
+    active_key: Option<&SessionKey>,
+    map: &mut HashMap<SocketAddr, ConnectedClient>,
+    seen_salts: &mut HashMap<SocketAddr, VecDeque<[u8; 16]>>,
 ) -> Result<Option<u32>, &'static str> {
     let Some(pkt) = CapabilityPacket::decode_verified(buf, active_key) else {
         return Err("invalid ASULCAP1 packet or MAC");
@@ -1477,10 +1498,18 @@ pub(crate) fn apply_capability_probe(
     let Some(entry) = map.get_mut(&src_addr) else {
         return Ok(None);
     };
+    if active_key.is_some() {
+        let ring = seen_salts.entry(src_addr).or_default();
+        if ring.contains(&pkt.session_salt) {
+            return Ok(None);
+        }
+        if ring.len() >= MAX_SEEN_CAPABILITY_SALTS {
+            ring.pop_front();
+        }
+        ring.push_back(pkt.session_salt);
+    }
     let negotiated = negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits);
     entry.negotiated_caps = negotiated;
-    entry.last_seen = Instant::now();
-    entry.consecutive_send_errors = 0;
     Ok(Some(negotiated))
 }
 
@@ -1665,19 +1694,49 @@ pub(crate) fn bare_bye_allowed(src_addr: SocketAddr, encrypted: bool) -> bool {
     !encrypted || src_addr.ip().is_loopback()
 }
 
+/// Maximum number of consumed authenticated `(bye_seq, tag)` pairs retained
+/// per active session key to block cross-client `ASULBYE1` replay.
+pub(crate) const MAX_CONSUMED_BYES: usize = 64;
+
+/// Maximum forward distance allowed between a peer's `last_feedback_seq` and
+/// its authenticated `ASULBYE1` `bye_seq` (clients emit `feedback_seq + 1`).
+pub(crate) const MAX_BYE_SEQ_FORWARD_DELTA: u32 = 64;
+
 /// Authorize a `CONTROL_MAGIC_BYE` (`ASULBYE1`) datagram from `src_addr`.
 ///
 /// Under PIN encryption, non-loopback peers must send a 28-byte replay-resistant
 /// authenticated BYE `[ASULBYE1 (8B) | bye_seq (4B BE) | tag (16B)]` whose
 /// `bye_seq` is non-zero and strictly newer than the registered client's
-/// `last_feedback_seq` (or any non-zero `bye_seq` when `last_seq == 0`), and
-/// whose HMAC tag verifies under `active_key`. Bare loopback BYE remains
-/// allowed for local ADB bridges; bare non-loopback BYE is rejected.
+/// `last_feedback_seq` (within [`MAX_BYE_SEQ_FORWARD_DELTA`]), whose `(bye_seq, tag)`
+/// pair has not already been consumed in the current session, and whose HMAC tag
+/// verifies under `active_key`. Bare loopback BYE remains allowed for local ADB
+/// bridges; bare non-loopback BYE is rejected.
+#[cfg(test)]
 pub(crate) fn bye_packet_authorized(
     src_addr: SocketAddr,
     ctrl_buf: &[u8],
     active_key: Option<&SessionKey>,
     last_feedback_seq: Option<u32>,
+) -> bool {
+    let mut consumed = VecDeque::new();
+    bye_packet_authorized_with_replay_guard(
+        src_addr,
+        ctrl_buf,
+        active_key,
+        last_feedback_seq,
+        &mut consumed,
+    )
+}
+
+/// Replay-guarded `ASULBYE1` authorization tracking consumed `(bye_seq, tag)`
+/// pairs across the session so Client A's authenticated BYE can never be
+/// replayed with Client B's `src_addr` to evict Client B.
+pub(crate) fn bye_packet_authorized_with_replay_guard(
+    src_addr: SocketAddr,
+    ctrl_buf: &[u8],
+    active_key: Option<&SessionKey>,
+    last_feedback_seq: Option<u32>,
+    consumed_byes: &mut VecDeque<(u32, [u8; audioshare_protocol::crypto::AEAD_TAG_LEN])>,
 ) -> bool {
     match active_key {
         None => true,
@@ -1689,10 +1748,21 @@ pub(crate) fn bye_packet_authorized(
                         [12..12 + audioshare_protocol::crypto::AEAD_TAG_LEN]
                         .try_into()
                         .unwrap();
-                    if bye_seq != 0
-                        && (last_seq == 0 || (bye_seq.wrapping_sub(last_seq) as i32) > 0)
+                    let seq_ok = bye_seq != 0
+                        && if last_seq == 0 {
+                            bye_seq <= MAX_BYE_SEQ_FORWARD_DELTA
+                        } else {
+                            let delta = bye_seq.wrapping_sub(last_seq) as i32;
+                            delta > 0 && delta <= MAX_BYE_SEQ_FORWARD_DELTA as i32
+                        };
+                    if seq_ok
+                        && !consumed_byes.iter().any(|&(s, t)| s == bye_seq && t == tag)
                         && key.verify_bye(bye_seq, &tag)
                     {
+                        if consumed_byes.len() >= MAX_CONSUMED_BYES {
+                            consumed_byes.pop_front();
+                        }
+                        consumed_byes.push_back((bye_seq, tag));
                         return true;
                     }
                 }
@@ -1709,5 +1779,154 @@ pub(crate) fn evict_registered_client_on_bye(
     encrypted: bool,
 ) -> bool {
     bare_bye_allowed(src_addr, encrypted) && map.remove(&src_addr).is_some()
+}
+
+#[cfg(test)]
+mod replay_guard_tests {
+    use super::*;
+
+    fn make_auth_bye(key: &SessionKey, bye_seq: u32) -> [u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN] {
+        let mut buf = [0u8; 8 + 4 + audioshare_protocol::crypto::AEAD_TAG_LEN];
+        buf[..8].copy_from_slice(CONTROL_MAGIC_BYE);
+        buf[8..12].copy_from_slice(&bye_seq.to_be_bytes());
+        buf[12..].copy_from_slice(&key.sign_bye(bye_seq));
+        buf
+    }
+
+    #[test]
+    fn bye_replay_guard_blocks_cross_client_replay_and_excessive_forward_jump() {
+        let key = SessionKey::from_pin("4829");
+        let client_a: SocketAddr = "192.168.1.10:65530".parse().unwrap();
+        let client_b: SocketAddr = "192.168.1.20:65530".parse().unwrap();
+        let mut consumed = VecDeque::new();
+
+        // Client A sends valid authenticated BYE for seq 501 (last_feedback_seq = 500).
+        let bye_a = make_auth_bye(&key, 501);
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_a,
+            &bye_a,
+            Some(&key),
+            Some(500),
+            &mut consumed,
+        ));
+        assert_eq!(consumed.len(), 1);
+
+        // Replaying Client A's consumed BYE from Client B's address must be rejected,
+        // even if Client B is at seq 500 or seq 0.
+        assert!(!bye_packet_authorized_with_replay_guard(
+            client_b,
+            &bye_a,
+            Some(&key),
+            Some(500),
+            &mut consumed,
+        ));
+        assert!(!bye_packet_authorized_with_replay_guard(
+            client_b,
+            &bye_a,
+            Some(&key),
+            Some(0),
+            &mut consumed,
+        ));
+
+        // Even an unconsumed BYE far ahead of Client B's last_feedback_seq is rejected.
+        let far_bye = make_auth_bye(&key, 500);
+        assert!(!bye_packet_authorized_with_replay_guard(
+            client_b,
+            &far_bye,
+            Some(&key),
+            Some(10),
+            &mut consumed,
+        ));
+        // Clearing consumed set (e.g., on SessionKey change) allows fresh session BYE.
+        consumed.clear();
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_b,
+            &bye_a,
+            Some(&key),
+            Some(500),
+            &mut consumed,
+        ));
+    }
+
+    #[test]
+    fn capability_probe_replay_does_not_refresh_liveness_clear_errors_or_revert_caps() {
+        let key = SessionKey::from_pin("6123");
+        let peer: SocketAddr = "192.168.1.30:65530".parse().unwrap();
+        let stale_last_seen = Instant::now() - Duration::from_secs(8);
+        let mut map = HashMap::new();
+        map.insert(
+            peer,
+            ConnectedClient {
+                addr: peer,
+                last_seen: stale_last_seen,
+                is_usb: false,
+                muted: false,
+                fec_rate_permille: 0,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
+                bluetooth_delay_ms: 0,
+                hardware_delay_ms: 0,
+                client_volume: 100,
+                gaming_lock: false,
+                feedback_window: FeedbackReplayWindow::default(),
+                consecutive_send_errors: 3,
+                negotiated_caps: 0,
+            },
+        );
+        let mut seen_salts = HashMap::new();
+
+        // First probe (caps = 0) is accepted, does NOT refresh last_seen or clear send errors.
+        let old_probe = CapabilityPacket::new(false, false, 0);
+        let mut old_buf = [0u8; CAPABILITY_LEN];
+        old_probe.encode_signed(Some(&key), &mut old_buf);
+        assert_eq!(
+            apply_capability_probe_with_replay_guard(
+                &old_buf,
+                peer,
+                Some(&key),
+                &mut map,
+                &mut seen_salts
+            ),
+            Ok(Some(0))
+        );
+        let entry = map.get(&peer).unwrap();
+        assert_eq!(entry.last_seen, stale_last_seen);
+        assert_eq!(entry.consecutive_send_errors, 3);
+
+        // Fresh second probe upgrades negotiated_caps.
+        let new_probe = CapabilityPacket::new(false, false, LOCAL_SUPPORTED_CAPS);
+        let mut new_buf = [0u8; CAPABILITY_LEN];
+        new_probe.encode_signed(Some(&key), &mut new_buf);
+        assert_eq!(
+            apply_capability_probe_with_replay_guard(
+                &new_buf,
+                peer,
+                Some(&key),
+                &mut map,
+                &mut seen_salts
+            ),
+            Ok(Some(LOCAL_SUPPORTED_CAPS))
+        );
+        assert_eq!(map.get(&peer).unwrap().negotiated_caps, LOCAL_SUPPORTED_CAPS);
+
+        // Replaying old_buf must be ignored and must NOT revert negotiated_caps,
+        // refresh last_seen, or clear consecutive_send_errors.
+        assert_eq!(
+            apply_capability_probe_with_replay_guard(
+                &old_buf,
+                peer,
+                Some(&key),
+                &mut map,
+                &mut seen_salts
+            ),
+            Ok(None)
+        );
+        let entry = map.get(&peer).unwrap();
+        assert_eq!(entry.negotiated_caps, LOCAL_SUPPORTED_CAPS);
+        assert_eq!(entry.last_seen, stale_last_seen);
+        assert_eq!(entry.consecutive_send_errors, 3);
+    }
 }
 

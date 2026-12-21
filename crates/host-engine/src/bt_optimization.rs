@@ -176,6 +176,32 @@ fn media_command_due(last: Option<Instant>, now: Instant) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_LIPSYNC_HISTORY_TARGETS: usize = 16;
+
+#[cfg(target_os = "linux")]
+fn lipsync_reset_cleared(
+    pw_ok: Option<bool>,
+    pa_ok: Option<bool>,
+    still_present: bool,
+) -> bool {
+    if !still_present {
+        return true;
+    }
+    matches!((pw_ok, pa_ok), (Some(true), _) | (_, Some(true)) | (None, None))
+}
+
+#[cfg(target_os = "linux")]
+fn push_lipsync_target_capped<T: Clone + PartialEq>(history: &mut Vec<T>, target: &T) {
+    if history.contains(target) {
+        return;
+    }
+    if history.len() >= MAX_LIPSYNC_HISTORY_TARGETS {
+        history.remove(0);
+    }
+    history.push(target.clone());
+}
+
+#[cfg(target_os = "linux")]
 fn retain_failed_lipsync_targets<T: Clone + PartialEq>(
     history: &mut Vec<T>,
     reset_results: &[(T, bool)],
@@ -183,8 +209,8 @@ fn retain_failed_lipsync_targets<T: Clone + PartialEq>(
     for (target, succeeded) in reset_results {
         if *succeeded {
             history.retain(|h| h != target);
-        } else if !history.contains(target) {
-            history.push(target.clone());
+        } else {
+            push_lipsync_target_capped(history, target);
         }
     }
 }
@@ -199,11 +225,12 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     }
     let offset_us = (bt_delay_ms as u64) * 1_000;
     let offset_ns = offset_us * 1_000;
-    let mut targets = resolve_linux_lipsync_targets();
+    let live_targets = resolve_linux_lipsync_targets();
+    let mut targets = live_targets.clone();
     let history = LIPSYNC_APPLIED_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
     if bt_delay_ms == 0 {
         // Reset any sink we previously offset even if the default sink changed,
-        // without draining until each reset actually succeeds.
+        // without draining live sinks until at least one backend reset succeeds.
         for old in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if !targets.contains(old) {
                 targets.push(old.clone());
@@ -212,9 +239,7 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     } else {
         let mut hist = history.lock().unwrap_or_else(|e| e.into_inner());
         for t in &targets {
-            if !hist.contains(t) {
-                hist.push(t.clone());
-            }
+            push_lipsync_target_capped(&mut hist, t);
         }
     }
     let prop = format!("{{ ns = {} }}", offset_ns);
@@ -249,7 +274,8 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
             }
         }
         if bt_delay_ms == 0 {
-            let succeeded = pw_ok.unwrap_or(true) && pa_ok.unwrap_or(true);
+            let still_present = live_targets.contains(sink);
+            let succeeded = lipsync_reset_cleared(pw_ok, pa_ok, still_present);
             reset_results.push((sink.clone(), succeeded));
         }
     }
@@ -999,5 +1025,38 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
         // Retrying sink_b successfully drops it while sink_d stays retained.
         retain_failed_lipsync_targets(&mut history, &[("sink_b".to_string(), true)]);
         assert_eq!(history, vec!["sink_c".to_string(), "sink_d".to_string()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_reset_clears_on_single_backend_success_or_unplugged_sink() {
+        // Unplugged sink (not in live target list) is pruned even if both backends fail.
+        assert!(lipsync_reset_cleared(Some(false), Some(false), false));
+        // Live sink clears as soon as any backend that ran succeeds.
+        assert!(lipsync_reset_cleared(Some(true), Some(false), true));
+        assert!(lipsync_reset_cleared(Some(false), Some(true), true));
+        assert!(lipsync_reset_cleared(Some(true), None, true));
+        assert!(lipsync_reset_cleared(None, Some(true), true));
+        // Neither backend ran -> nothing to retry.
+        assert!(lipsync_reset_cleared(None, None, true));
+        // Live sink where every backend that ran failed stays retained.
+        assert!(!lipsync_reset_cleared(Some(false), Some(false), true));
+        assert!(!lipsync_reset_cleared(Some(false), None, true));
+        assert!(!lipsync_reset_cleared(None, Some(false), true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_history_is_capped_at_max_entries() {
+        let mut history = Vec::new();
+        for i in 0..(MAX_LIPSYNC_HISTORY_TARGETS + 5) {
+            push_lipsync_target_capped(&mut history, &format!("sink_{i}"));
+        }
+        assert_eq!(history.len(), MAX_LIPSYNC_HISTORY_TARGETS);
+        assert_eq!(history.first().map(String::as_str), Some("sink_5"));
+        assert_eq!(
+            history.last().map(String::as_str),
+            Some(&format!("sink_{}", MAX_LIPSYNC_HISTORY_TARGETS + 4)[..])
+        );
     }
 }
