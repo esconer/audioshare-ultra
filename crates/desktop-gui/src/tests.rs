@@ -3053,3 +3053,76 @@ fn test_r2_t03_dispatch_update_check_noop_when_manual_restart_or_pending_exit() 
     ));
     assert!(app2.update_blocks_new_starts());
 }
+
+#[test]
+fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
+    use super::os_worker::PhoneMicRuntimeTarget;
+    use audioshare_protocol::crypto::SessionKey;
+    use std::cell::RefCell;
+
+    struct FakePhoneMicTarget {
+        rnnoise: RefCell<bool>,
+        ptt_mode: RefCell<bool>,
+        ptt_active: RefCell<bool>,
+        session_key: RefCell<Option<SessionKey>>,
+        session_key_updates: RefCell<usize>,
+    }
+
+    impl PhoneMicRuntimeTarget for FakePhoneMicTarget {
+        fn set_rnnoise_enabled(&self, enabled: bool) {
+            *self.rnnoise.borrow_mut() = enabled;
+        }
+        fn set_ptt_mode(&self, enabled: bool) {
+            *self.ptt_mode.borrow_mut() = enabled;
+        }
+        fn set_ptt_active(&self, active: bool) {
+            *self.ptt_active.borrow_mut() = active;
+        }
+        fn set_session_key(&self, key: Option<SessionKey>) {
+            *self.session_key.borrow_mut() = key;
+            *self.session_key_updates.borrow_mut() += 1;
+        }
+    }
+
+    let mut app = AudioShareApp::test_instance();
+    app.enable_pin_encryption = true;
+    app.pairing_pin = " 4829 ".into();
+    app.phone_rx_rnnoise = true;
+    app.phone_rx_ptt_mode = true;
+    app.phone_rx_ptt_active = true;
+
+    let target = FakePhoneMicTarget {
+        rnnoise: RefCell::new(false),
+        ptt_mode: RefCell::new(false),
+        ptt_active: RefCell::new(false),
+        session_key: RefCell::new(None),
+        session_key_updates: RefCell::new(0),
+    };
+
+    app.sync_phone_mic_runtime_state(&target);
+    assert!(*target.rnnoise.borrow());
+    assert!(*target.ptt_mode.borrow());
+    assert!(*target.ptt_active.borrow());
+    assert_eq!(*target.session_key_updates.borrow(), 1);
+    assert!(target.session_key.borrow().is_some());
+    assert!(
+        target.session_key.borrow().as_ref() == Some(&SessionKey::from_pin("4829")),
+        "expected trimmed PIN session key to match"
+    );
+
+    // Turning off encryption while a start/restart is in flight must clear the key.
+    app.enable_pin_encryption = false;
+    app.phone_rx_rnnoise = false;
+    app.phone_rx_ptt_active = false;
+    app.sync_phone_mic_runtime_state(&target);
+    assert!(!*target.rnnoise.borrow());
+    assert!(*target.ptt_mode.borrow());
+    assert!(!*target.ptt_active.borrow());
+    assert_eq!(*target.session_key_updates.borrow(), 2);
+    assert!(target.session_key.borrow().is_none());
+
+    // Blank/whitespace PIN with encryption enabled must also yield None.
+    app.enable_pin_encryption = true;
+    app.pairing_pin = "   ".into();
+    assert!(app.current_phone_mic_session_key().is_none());
+}

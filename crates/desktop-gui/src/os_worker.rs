@@ -18,6 +18,7 @@ use audioshare_host_engine::discovery_and_os::{
 };
 use audioshare_host_engine::virtual_mic::{PhoneMicReceiver, PhoneRxRoutingMode, PHONE_MIC_PORT};
 use audioshare_protocol::dsp::AudioSnapshotRing;
+use audioshare_protocol::crypto::SessionKey;
 use eframe::egui;
 
 use super::state::{
@@ -436,6 +437,66 @@ impl AudioShareApp {
             }
         });
     }
+}
+
+/// Trait abstracting the runtime controls synced onto a `PhoneMicReceiver`
+/// when a background start or aborted restart completes on the UI thread.
+pub(crate) trait PhoneMicRuntimeTarget {
+    fn set_rnnoise_enabled(&self, enabled: bool);
+    fn set_ptt_mode(&self, enabled: bool);
+    fn set_ptt_active(&self, active: bool);
+    fn set_session_key(&self, key: Option<SessionKey>);
+}
+
+impl PhoneMicRuntimeTarget for PhoneMicReceiver {
+    fn set_rnnoise_enabled(&self, enabled: bool) {
+        PhoneMicReceiver::set_rnnoise_enabled(self, enabled);
+    }
+
+    fn set_ptt_mode(&self, enabled: bool) {
+        PhoneMicReceiver::set_ptt_mode(self, enabled);
+    }
+
+    fn set_ptt_active(&self, active: bool) {
+        PhoneMicReceiver::set_ptt_active(self, active);
+    }
+
+    fn set_session_key(&self, key: Option<SessionKey>) {
+        PhoneMicReceiver::set_session_key(self, key);
+    }
+}
+
+impl AudioShareApp {
+    /// Computes the current effective phone-mic `SessionKey` matching
+    /// `apply_pin_now()` (trimming whitespace and treating blank PINs as
+    /// unencrypted).
+    pub(crate) fn current_phone_mic_session_key(&self) -> Option<SessionKey> {
+        let pin = if self.enable_pin_encryption {
+            let trimmed = self.pairing_pin.trim();
+            if !trimmed.is_empty() {
+                Some(trimmed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        pin.map(|p| {
+            let mut derived = SessionKey::from_pin(p);
+            // Fresh nonce salt so a live re-apply never reuses a keystream.
+            derived.rotate_session_salt();
+            derived
+        })
+    }
+
+    /// Re-applies the latest UI DSP and PIN/session-key state to a
+    /// `PhoneMicReceiver` returned from a background worker.
+    pub(crate) fn sync_phone_mic_runtime_state(&self, rx: &impl PhoneMicRuntimeTarget) {
+        rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
+        rx.set_ptt_mode(self.phone_rx_ptt_mode);
+        rx.set_ptt_active(self.phone_rx_ptt_active);
+        rx.set_session_key(self.current_phone_mic_session_key());
+    }
 
     pub(crate) fn dispatch_phone_mic_start(
         &mut self,
@@ -690,9 +751,7 @@ impl AudioShareApp {
                 }
                 match result {
                     Ok(rx) => {
-                        rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
-                        rx.set_ptt_mode(self.phone_rx_ptt_mode);
-                        rx.set_ptt_active(self.phone_rx_ptt_active);
+                        self.sync_phone_mic_runtime_state(&rx);
                         self.phone_rx_mode = requested_mode;
                         self.phone_rx_status = format_phone_mic_listening_status(
                             requested_mode,
@@ -728,6 +787,7 @@ impl AudioShareApp {
                     receiver.stop();
                     return false;
                 }
+                self.sync_phone_mic_runtime_state(&receiver);
                 self.phone_rx_mode = fallback_mode;
                 self.phone_rx_status = format!("Error: {}", msg);
                 self.show_toast(msg);

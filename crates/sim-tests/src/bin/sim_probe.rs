@@ -276,6 +276,22 @@ fn parse_positive_u32(flag: &str, v: &str) -> Result<u32, String> {
     Ok(val)
 }
 
+fn parse_bounded_f64(flag: &str, v: &str, min: f64, max: f64) -> Result<f64, String> {
+    let val = parse_positive_finite_f64(flag, v)?;
+    if val < min || val > max {
+        return Err(format!("error: {flag} must be in {min}..={max} (got '{v}')"));
+    }
+    Ok(val)
+}
+
+fn parse_bounded_u32(flag: &str, v: &str, min: u32, max: u32) -> Result<u32, String> {
+    let val = parse_positive_u32(flag, v)?;
+    if !(min..=max).contains(&val) {
+        return Err(format!("error: {flag} must be in {min}..={max} (got '{v}')"));
+    }
+    Ok(val)
+}
+
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if args.is_empty() {
         return Ok(CliAction::Help);
@@ -325,15 +341,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--hal-ms" => {
                 let v = next_val(&mut i, arg)?;
-                cfg.hal_period_ms = parse_positive_finite_f64("--hal-ms", &v)?;
+                cfg.hal_period_ms = parse_bounded_f64("--hal-ms", &v, 0.5, 250.0)?;
             }
             "--rate" => {
                 let v = next_val(&mut i, arg)?;
-                cfg.out_rate_hz = parse_positive_u32("--rate", &v)?;
+                cfg.out_rate_hz = parse_bounded_u32("--rate", &v, 8_000, 384_000)?;
             }
             "--cap-rate" => {
                 let v = next_val(&mut i, arg)?;
-                cfg.cap_rate_hz = parse_positive_u32("--cap-rate", &v)?;
+                cfg.cap_rate_hz = parse_bounded_u32("--cap-rate", &v, 8_000, 384_000)?;
             }
             "--drift" => {
                 let v = next_val(&mut i, arg)?;
@@ -349,7 +365,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--secs" => {
                 let v = next_val(&mut i, arg)?;
-                cfg.duration_sec = parse_positive_finite_f64("--secs", &v)?;
+                let secs = parse_positive_finite_f64("--secs", &v)?;
+                if secs > 3600.0 {
+                    return Err(format!(
+                        "error: --secs must be in (0, 3600] (got '{v}')"
+                    ));
+                }
+                cfg.duration_sec = secs;
             }
             "--sf" => {
                 let v = next_val(&mut i, arg)?;
@@ -578,5 +600,60 @@ mod tests {
             other => panic!("expected Run for --trace-in --help, got {other:?}"),
         };
         assert_eq!(parsed_help_path.trace_in, Some(PathBuf::from("--help")));
+    }
+
+    #[test]
+    fn test_r3_t03_rejects_unbounded_numeric_flags() {
+        for bad in ["0.1", "250.1", "1e9"] {
+            let err = parse_args(&svec(&["--hal-ms", bad])).unwrap_err();
+            assert!(
+                err.contains("--hal-ms"),
+                "expected --hal-ms error for '{bad}', got: {err}"
+            );
+        }
+
+        for bad in ["3600.1", "1e9"] {
+            let err = parse_args(&svec(&["--secs", bad])).unwrap_err();
+            assert!(
+                err.contains("--secs"),
+                "expected --secs error for '{bad}', got: {err}"
+            );
+        }
+
+        for bad in ["7999", "384001", "4294967295"] {
+            let err = parse_args(&svec(&["--rate", bad])).unwrap_err();
+            assert!(
+                err.contains("--rate"),
+                "expected --rate error for '{bad}', got: {err}"
+            );
+
+            let err = parse_args(&svec(&["--cap-rate", bad])).unwrap_err();
+            assert!(
+                err.contains("--cap-rate"),
+                "expected --cap-rate error for '{bad}', got: {err}"
+            );
+        }
+
+        // Valid bounds must still succeed.
+        let parsed = match parse_args(&svec(&[
+            "--hal-ms", "12.0", "--secs", "5.0", "--rate", "192000", "--cap-rate", "96000",
+        ]))
+        .expect("valid in-range args should succeed")
+        {
+            CliAction::Run(p) => *p,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        assert_eq!(parsed.cfg.hal_period_ms, 12.0);
+        assert_eq!(parsed.cfg.duration_sec, 5.0);
+        assert_eq!(parsed.cfg.out_rate_hz, 192_000);
+        assert_eq!(parsed.cfg.cap_rate_hz, 96_000);
+
+        for rate in ["8000", "48000", "96000", "192000", "384000"] {
+            assert!(parse_args(&svec(&["--rate", rate])).is_ok());
+            assert!(parse_args(&svec(&["--cap-rate", rate])).is_ok());
+        }
+        assert!(parse_args(&svec(&["--hal-ms", "0.5"])).is_ok());
+        assert!(parse_args(&svec(&["--hal-ms", "250.0"])).is_ok());
+        assert!(parse_args(&svec(&["--secs", "3600.0"])).is_ok());
     }
 }
