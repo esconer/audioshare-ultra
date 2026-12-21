@@ -137,10 +137,6 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
   - **Zero-Backend Manifest (`latest.json`):** Emitted by `release.yml` alongside `SHA256SUMS.txt`, GPG/Cosign signatures, and SLSA provenance on GitHub Releases (avoids API rate limits), HTTPS-pinned to `github.com/esconer/audioshare-ultra/releases/...` with mandatory SHA-256 + exact byte-size verification on Desktop.
   - **Desktop Install:** Standalone Windows `.exe` (rename running binary to `.old`, swap verified `.exe`, relaunch) and Linux `.AppImage` (atomic `rename()` over `$APPIMAGE`, relaunch); `.deb`/`.rpm` installs link to the GitHub Release rather than fighting the package manager.
   - **Android Install (`DownloadManager` — Zero Extra Permissions):** Enqueues the release APK in Android's native `DownloadManager` (`DIRECTORY_DOWNLOADS`, `VISIBILITY_VISIBLE_NOTIFY_COMPLETED`)—no `REQUEST_INSTALL_PACKAGES` and no storage permission on API 29–37 (browser fallback on API 26–28). User taps the completed notification and Android's Package Installer upgrades while enforcing release-keystore signature parity.
-
----
-
-
 - **Verification & Bug-Hunt Rollup (`5b1926c`):** Completed 3-pass (30-shard) bug hunt fixing `34` confirmed defects across protocol, host/client/JNI engines, WebAudio WebSocket framing, Android Compose/Service lifecycle, and Desktop GUI; verified `1,033` default workspace tests + `2` long `#[ignore]` stress sims (`1,035/1,035` passing, `1,053` total including `18` `#[ignore]` codec microbenches), `0` `clippy --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` parity across `main` / `v1.2-dev` / `v1.3-refactor`, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
 
 ## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
