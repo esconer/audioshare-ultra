@@ -423,8 +423,7 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          TAG=$(printf '%s' "${INPUT_TAG}" | tr -d '
-' | xargs || true)
+          TAG=$(printf '%s' "${INPUT_TAG}" | tr -d '\r\n' | xargs || true)
           if [ -z "$TAG" ]; then
             if [[ "${GITHUB_REF_INPUT}" == refs/tags/v* ]]; then
               TAG="${GITHUB_REF_NAME_INPUT}"
