@@ -71,36 +71,113 @@ object UpdateChecker {
         return true
     }
 
+    private data class SemVer(
+        val major: Int,
+        val minor: Int,
+        val patch: Int,
+        val prerelease: List<String>
+    )
+
+    private val SEMVER_IDENT_REGEX = Regex("^[0-9A-Za-z-]+$")
+    private val SEMVER_DIGITS_REGEX = Regex("^[0-9]+$")
+
     /**
-     * Parses `MAJOR.MINOR.PATCH` after stripping a leading `v`/`V` and any
-     * optional `-prerelease` or `+build` suffix. Returns `null` if invalid.
+     * Parses `MAJOR.MINOR.PATCH[-prerelease][+build]` strictly per SemVer 2.0.0
+     * after stripping an optional single leading `v`/`V`. Returns `null` if invalid.
      */
-    private fun parseSemverTriple(raw: String): Triple<Int, Int, Int>? {
-        val cleaned = raw.trim()
-            .removePrefix("v")
-            .removePrefix("V")
-            .substringBefore('-')
-            .substringBefore('+')
-            .trim()
-        if (cleaned.isEmpty()) return null
-        val parts = cleaned.split('.')
+    private fun parseSemver(raw: String): SemVer? {
+        val trimmed = raw.trim()
+        val withoutPrefix = if (trimmed.startsWith('v') || trimmed.startsWith('V')) {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+        if (withoutPrefix.isEmpty()) return null
+
+        val plusIdx = withoutPrefix.indexOf('+')
+        val beforeBuild = if (plusIdx >= 0) {
+            val buildMeta = withoutPrefix.substring(plusIdx + 1)
+            if (buildMeta.isEmpty()) return null
+            val buildParts = buildMeta.split('.')
+            if (buildParts.any { it.isEmpty() || !SEMVER_IDENT_REGEX.matches(it) }) return null
+            withoutPrefix.substring(0, plusIdx)
+        } else {
+            withoutPrefix
+        }
+
+        val dashIdx = beforeBuild.indexOf('-')
+        val core = if (dashIdx >= 0) beforeBuild.substring(0, dashIdx) else beforeBuild
+        val prerelease = if (dashIdx >= 0) {
+            val preRaw = beforeBuild.substring(dashIdx + 1)
+            if (preRaw.isEmpty()) return null
+            val preParts = preRaw.split('.')
+            if (preParts.any { part ->
+                    part.isEmpty() ||
+                        !SEMVER_IDENT_REGEX.matches(part) ||
+                        (SEMVER_DIGITS_REGEX.matches(part) && part.length > 1 && part.startsWith('0'))
+                }
+            ) {
+                return null
+            }
+            preParts
+        } else {
+            emptyList()
+        }
+
+        val parts = core.split('.')
         if (parts.size != 3) return null
+        if (parts.any { !SEMVER_DIGITS_REGEX.matches(it) || (it.length > 1 && it.startsWith('0')) }) {
+            return null
+        }
         val major = parts[0].toIntOrNull() ?: return null
         val minor = parts[1].toIntOrNull() ?: return null
         val patch = parts[2].toIntOrNull() ?: return null
         if (major < 0 || minor < 0 || patch < 0) return null
-        return Triple(major, minor, patch)
+        return SemVer(major, minor, patch, prerelease)
+    }
+
+    private fun compareNumericStrings(a: String, b: String): Int {
+        val na = a.trimStart('0').ifEmpty { "0" }
+        val nb = b.trimStart('0').ifEmpty { "0" }
+        if (na.length != nb.length) return na.length.compareTo(nb.length)
+        return na.compareTo(nb)
+    }
+
+    private fun compareSemver(a: SemVer, b: SemVer): Int {
+        if (a.major != b.major) return a.major.compareTo(b.major)
+        if (a.minor != b.minor) return a.minor.compareTo(b.minor)
+        if (a.patch != b.patch) return a.patch.compareTo(b.patch)
+
+        val aHasPre = a.prerelease.isNotEmpty()
+        val bHasPre = b.prerelease.isNotEmpty()
+        if (!aHasPre && !bHasPre) return 0
+        if (aHasPre && !bHasPre) return -1
+        if (!aHasPre && bHasPre) return 1
+
+        val count = minOf(a.prerelease.size, b.prerelease.size)
+        for (i in 0 until count) {
+            val ai = a.prerelease[i]
+            val bi = b.prerelease[i]
+            if (ai == bi) continue
+            val aNum = SEMVER_DIGITS_REGEX.matches(ai)
+            val bNum = SEMVER_DIGITS_REGEX.matches(bi)
+            return when {
+                aNum && bNum -> compareNumericStrings(ai, bi)
+                aNum -> -1
+                bNum -> 1
+                else -> ai.compareTo(bi)
+            }
+        }
+        return a.prerelease.size.compareTo(b.prerelease.size)
     }
 
     /**
      * Returns `true` strictly when [remote] is a valid semver newer than [local].
      */
     fun isNewerVersion(remote: String, local: String): Boolean {
-        val r = parseSemverTriple(remote) ?: return false
-        val l = parseSemverTriple(local) ?: return false
-        if (r.first != l.first) return r.first > l.first
-        if (r.second != l.second) return r.second > l.second
-        return r.third > l.third
+        val r = parseSemver(remote) ?: return false
+        val l = parseSemver(local) ?: return false
+        return compareSemver(r, l) > 0
     }
 
     /**

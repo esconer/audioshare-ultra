@@ -137,7 +137,9 @@ class MainActivity : ComponentActivity() {
         }
         // Check if launched via 1-Scan QR Code (asultra://connect?host=IP:PORT&pin=PIN)
         intent.data?.let { uri ->
-            if (uri.scheme == "asultra" && uri.host == "connect") {
+            if (uri.scheme.equals("asultra", ignoreCase = true) &&
+                uri.host.equals("connect", ignoreCase = true)
+            ) {
                 val scannedHost = uri.getQueryParameter("host")?.trim()
                 if (!scannedHost.isNullOrEmpty() &&
                     scannedHost.length <= 64 &&

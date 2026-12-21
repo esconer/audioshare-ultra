@@ -715,6 +715,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     internal val btRouteRecheckRunnable = Runnable {
         if (!serviceDestroyed && !serviceStopped && audioDeviceCallback != null) {
             reportBluetoothRoute()
+            if (micCaptureActive) {
+                val prefs = getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+                syncSidetoneConfig(
+                    this@AudioEngineService,
+                    prefs.getBoolean("sidetone_enabled", false),
+                    prefs.getInt("sidetone_gain_pct", 50)
+                )
+            }
         }
     }
     internal val btRoutePollRunnable = object : Runnable {
@@ -1014,7 +1022,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // AudioFocus, becomingNoisyReceiver, audioDeviceCallback) so an
             // active Party Mode session does not route peer media keys right
             // back into our own dead MediaSession.
-            releaseClientPlaybackResources()
+            releaseClientPlaybackResources(keepMicMonitoring = micCaptureActive)
             isClientConnecting = false
             isStreaming = false
             activeStreamIsUsb = false
@@ -1284,6 +1292,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             }
             acquireRealtimeHardwareLocks()
             startBluetoothRouteMonitoring()
+            registerBecomingNoisyReceiver()
             runOnEngine {
                 previousCaster?.stopCasting()
                 if (serviceDestroyed || gen != micGen.get()) return@runOnEngine
@@ -1347,6 +1356,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                         stopStreamAndService()
                     } else {
+                        if (!isStreaming && !isClientConnecting) {
+                            unregisterRouteAndNoisyMonitoring()
+                        }
                         releaseWifiLockIfUnused()
                         startForegroundNotification(
                             currentHostAddr,
@@ -1529,22 +1541,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         requestAudioFocus(dolbyEffects)
         startBluetoothRouteMonitoring()
         startNetworkMonitoring()
-        if (!noisyReceiverRegistered) {
-            try {
-                val noisyFilter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    registerReceiver(
-                        becomingNoisyReceiver,
-                        noisyFilter,
-                        Context.RECEIVER_NOT_EXPORTED
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    registerReceiver(becomingNoisyReceiver, noisyFilter)
-                }
-                noisyReceiverRegistered = true
-            } catch (_: Exception) {}
-        }
+        registerBecomingNoisyReceiver()
 
         if (!screenWakeReceiverRegistered) {
             try {
@@ -1627,7 +1624,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // switching to an invalid host address while Party/Mic was active,
             // `android_start_stream` returned Err before stopping the old client).
             resetProtocolMismatchState()
-            releaseClientPlaybackResources()
+            releaseClientPlaybackResources(keepMicMonitoring = micCaptureActive)
             runOnEngine {
                 if (gen == connectGen.get()) {
                     nativeStopClient()
@@ -1770,15 +1767,33 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    /**
-     * Stopping an FGS that never reached startForeground() violates the
-     * foreground-service contract, so publish a minimal notification first.
-     */
-    private fun releaseClientPlaybackResources() {
-        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-        focusRequest = null
-        lostAudioFocus = false
-        focusAttenuated = false
+    internal fun registerBecomingNoisyReceiver() {
+        if (noisyReceiverRegistered) return
+        try {
+            val noisyFilter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(
+                    becomingNoisyReceiver,
+                    noisyFilter,
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(becomingNoisyReceiver, noisyFilter)
+            }
+            noisyReceiverRegistered = true
+        } catch (_: Exception) {}
+    }
+
+    internal fun unregisterBecomingNoisyReceiver() {
+        if (!noisyReceiverRegistered) return
+        try {
+            unregisterReceiver(becomingNoisyReceiver)
+        } catch (_: Exception) {}
+        noisyReceiverRegistered = false
+    }
+
+    internal fun unregisterRouteAndNoisyMonitoring() {
         audioDeviceCallback?.let { callback ->
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -1790,15 +1805,24 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         mainHandler.removeCallbacks(btRouteRecheckRunnable)
         mainHandler.removeCallbacks(btRoutePollRunnable)
         lastServiceOutputRouteName = null
+        unregisterBecomingNoisyReceiver()
+    }
+
+    /**
+     * Stopping an FGS that never reached startForeground() violates the
+     * foreground-service contract, so publish a minimal notification first.
+     */
+    private fun releaseClientPlaybackResources(keepMicMonitoring: Boolean = false) {
+        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        focusRequest = null
+        lostAudioFocus = false
+        focusAttenuated = false
+        if (!keepMicMonitoring) {
+            unregisterRouteAndNoisyMonitoring()
+        }
         stopMetadataPoll()
         audioManager = null
         stopNetworkMonitoring()
-        if (noisyReceiverRegistered) {
-            try {
-                unregisterReceiver(becomingNoisyReceiver)
-            } catch (_: Exception) {}
-            noisyReceiverRegistered = false
-        }
         if (screenWakeReceiverRegistered) {
             try {
                 unregisterReceiver(screenWakeReceiver)

@@ -777,9 +777,11 @@ private fun MainScreenContent(
     // Pause UsbHandoffMonitor polling whenever the UI is not visible (ON_STOP).
     DisposableEffect(lifecycleOwner, vm) {
         vm.setUiVisible(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        vm.refreshHeadsetConnected()
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> vm.setUiVisible(true)
+                Lifecycle.Event.ON_RESUME -> vm.refreshHeadsetConnected()
                 Lifecycle.Event.ON_STOP -> vm.setUiVisible(false)
                 else -> Unit
             }
@@ -986,6 +988,7 @@ private fun MainScreenContent(
                 }
                 val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
                 vm.setActiveOutputRoute(route)
+                vm.refreshHeadsetConnected()
                 delay(2000)
             }
         }
@@ -1082,6 +1085,7 @@ private fun MainScreenContent(
     LaunchedEffect(state.btEarbudsDetected) {
         val route = withContext(Dispatchers.IO) { detectActiveOutputRoute(context) }
         vm.setActiveOutputRoute(route)
+        vm.refreshHeadsetConnected()
     }
 
     LaunchedEffect(state.activeAudioOutputRoute, state.perRouteProfilesEnabled) {
@@ -1672,7 +1676,12 @@ private fun MainScreenContent(
                         onOpenSpatialSheet = { vm.update { it.copy(activeSheet = ActiveSheet.SPATIAL) } },
                         onOpenEqSheet = { vm.update { it.copy(activeSheet = ActiveSheet.EQ) } },
                         onOpenTelemetrySheet = { vm.update { it.copy(activeSheet = ActiveSheet.TELEMETRY) } },
-                        onOpenProSheet = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } }
+                        onOpenProSheet = { vm.update { it.copy(activeSheet = ActiveSheet.PRO) } },
+                        sidetoneEnabled = state.sidetoneEnabled,
+                        sidetoneGainPct = state.sidetoneGainPct,
+                        headsetConnected = state.headsetConnected,
+                        onToggleSidetone = { vm.setSidetoneEnabled(it) },
+                        onSidetoneGainChange = { vm.setSidetoneGainPct(it) }
                     )
                 }
             }
@@ -1867,16 +1876,18 @@ private fun MainScreenContent(
             onHostAddressChange = { nextAddr ->
                 val savedPin = HostPinStore.getSavedPinForHost(prefs, nextAddr).orEmpty()
                 vm.update { current ->
-                    val nextPin = if (!current.manualPinUserEdited) {
-                        savedPin
-                    } else if (savedPin.isNotEmpty() && current.pinCode.isEmpty()) {
-                        savedPin
-                    } else {
-                        current.pinCode
+                    val hostChanged = HostPinStore.normalizeHost(current.hostAddress) !=
+                        HostPinStore.normalizeHost(nextAddr)
+                    val nextPin = when {
+                        hostChanged -> savedPin
+                        !current.manualPinUserEdited -> savedPin
+                        savedPin.isNotEmpty() && current.pinCode.isEmpty() -> savedPin
+                        else -> current.pinCode
                     }
                     current.copy(
                         hostAddress = nextAddr,
                         pinCode = nextPin,
+                        manualPinUserEdited = if (hostChanged) false else current.manualPinUserEdited,
                         manualAuthError = null,
                         manualAuthInfo = null
                     )
