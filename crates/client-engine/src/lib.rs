@@ -1968,6 +1968,14 @@ impl ClientEngine {
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
+                            if matches!(fb.requested_mode, 20 | 21) {
+                                let _ = telemetry.pending_codec_backend_command.compare_exchange(
+                                    0,
+                                    fb.requested_mode,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
+                            }
                             last_host_state_seq = 0;
                             fb_bytes = build_post_rebind_feedback(
                                 fb,
