@@ -2806,8 +2806,8 @@ fn test_updater_auto_check_24h_throttle() {
     assert!(!updater::should_auto_check(true, true, 1_000_000, 1_000_000 + day - 1));
     // Enabled + idle + 24h elapsed -> check.
     assert!(updater::should_auto_check(true, true, 1_000_000, 1_000_000 + day));
-    // Clock skew backward -> saturating_sub yields 0 -> skip.
-    assert!(!updater::should_auto_check(true, true, 1_000_000, 999_000));
+    // Clock skew backward -> do not lock out auto-checks indefinitely.
+    assert!(updater::should_auto_check(true, true, 1_000_000, 999_000));
 }
 
 #[test]
@@ -2830,4 +2830,116 @@ fn test_updater_settings_round_trip_and_defaults() {
     reloaded.parse_config_string(&serialized);
     assert!(reloaded.auto_check_updates);
     assert_eq!(reloaded.last_update_check_epoch_secs, 1_766_200_000);
+}
+
+#[test]
+fn test_updater_sha256_block_boundaries_and_large_file() {
+    // 55-byte boundary (1-block pad: 55 + 1 + 8 = 64)
+    let b55 = vec![b'a'; 55];
+    assert_eq!(
+        updater::sha256_hex(&b55),
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    );
+    // 64-byte exact block boundary (2-block pad)
+    let b64 = vec![b'a'; 64];
+    assert_eq!(
+        updater::sha256_hex(&b64),
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    );
+    // >64 KiB file streaming boundary (70 KiB)
+    let big = vec![0x5Au8; 70 * 1024 + 13];
+    let expected = updater::sha256_hex(&big);
+    let tmp = std::env::temp_dir().join(format!(
+        "as_ultra_sha256_big_{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, &big).expect("write big temp file");
+    let file_hash = updater::sha256_file_hex(&tmp).expect("hash big temp file");
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(file_hash, expected);
+}
+
+#[test]
+fn test_updater_json_parser_strict_rfc8259_and_size_guard() {
+    let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let base = format!(
+        r#"{{
+            "schema_version": 1,
+            "version": "1.5.0",
+            "tag": "v1.5.0",
+            "release_url": "https://github.com/esconer/audioshare-ultra/releases/tag/v1.5.0",
+            "assets": {{
+                "windows_x64": {{
+                    "name": "app.exe",
+                    "url": "https://github.com/esconer/audioshare-ultra/releases/download/v1.5.0/app.exe",
+                    "sha256": "{sha}",
+                    "size": 1024
+                }}
+            }}
+        }}"#
+    );
+    assert!(updater::parse_latest_manifest(&base).is_ok());
+
+    // Reject \u+041 (non-hex leading '+')
+    let bad_hex = base.replace("app.exe", r"\u+041pp.exe");
+    assert!(updater::parse_latest_manifest(&bad_hex).is_err());
+
+    // Reject leading-zero JSON numbers, trailing decimal dot, float schema_version, and size == 0
+    assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": 01024")).is_err());
+    assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": 1024.")).is_err());
+    assert!(updater::parse_latest_manifest(&base.replace("\"schema_version\": 1", "\"schema_version\": 1.0")).is_err());
+    assert!(updater::parse_latest_manifest(&base.replace("\"size\": 1024", "\"size\": 0")).is_err());
+
+    // Valid escaped characters & UTF-16 surrogate pair in non-URL metadata field
+    let escaped = base.replace("\"tag\": \"v1.5.0\"", "\"tag\": \"v1.5.0\\u0020\\uD83D\\uDE00\"");
+    let parsed = updater::parse_latest_manifest(&escaped).expect("escaped manifest");
+    assert_eq!(parsed.tag, "v1.5.0 \u{1F600}");
+
+    // Oversized manifest > 64 KiB rejected
+    let huge = format!("{}{}", " ".repeat(updater::MAX_MANIFEST_BYTES + 1), base);
+    assert!(updater::parse_latest_manifest(&huge).is_err());
+
+    // Excess nesting depth > 16 rejected
+    let deep = format!("{}1{}", "{\"a\":".repeat(20), "}".repeat(20));
+    assert!(updater::parse_latest_manifest(&deep).is_err());
+}
+
+#[test]
+fn test_updater_os_worker_state_transitions() {
+    let mut app = AudioShareApp::test_instance();
+    app.update_check_in_flight = true;
+    app.last_update_check_epoch_secs = 500;
+
+    // Error must clear busy flag and NOT overwrite last_update_check_epoch_secs.
+    app.apply_bg_task_result(BgTaskResult::UpdateCheckDone {
+        result: Err("network timeout".into()),
+        checked_at_epoch_secs: 999,
+    });
+    assert!(!app.update_check_in_flight);
+    assert_eq!(app.last_update_check_epoch_secs, 500);
+    assert!(matches!(app.update_status, updater::UpdateUiStatus::Error(_)));
+
+    // UpToDate updates timestamp and status.
+    app.update_check_in_flight = true;
+    app.apply_bg_task_result(BgTaskResult::UpdateCheckDone {
+        result: Ok(updater::UpdateCheckOutcome::UpToDate {
+            checked_version: "1.2.0".into(),
+        }),
+        checked_at_epoch_secs: 1234,
+    });
+    assert!(!app.update_check_in_flight);
+    assert_eq!(app.last_update_check_epoch_secs, 1234);
+    assert!(matches!(
+        app.update_status,
+        updater::UpdateUiStatus::UpToDate { .. }
+    ));
+
+    // Install error clears busy flag and keeps force_quit false.
+    app.update_install_in_flight = true;
+    app.apply_bg_task_result(BgTaskResult::UpdateInstallDone {
+        result: Err("SHA-256 mismatch".into()),
+    });
+    assert!(!app.update_install_in_flight);
+    assert!(!app.force_quit);
+    assert!(matches!(app.update_status, updater::UpdateUiStatus::Error(_)));
 }

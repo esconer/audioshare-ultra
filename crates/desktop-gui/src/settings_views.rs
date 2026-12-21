@@ -614,17 +614,22 @@ impl AudioShareApp {
                         );
                         if offer.capability.can_self_install() {
                             if let Some(asset) = &offer.asset {
-                                if ui
+                                let stream_active = self.any_stream_active();
+                                let btn = ui
                                     .add_enabled(
-                                        !busy,
+                                        !busy && !stream_active,
                                         egui::Button::new(
                                             egui::RichText::new("Install & Restart")
                                                 .strong()
                                                 .color(p.ink_primary),
                                         ),
                                     )
-                                    .clicked()
-                                {
+                                    .on_disabled_hover_text(if stream_active {
+                                        "Stop active stream before installing update"
+                                    } else {
+                                        "Update operation in progress"
+                                    });
+                                if btn.clicked() {
                                     action_install =
                                         Some((asset.clone(), offer.capability.clone()));
                                 }
@@ -653,7 +658,8 @@ impl AudioShareApp {
                         uw::status_pill(ui, "Update installed — restarting…", p.ok_bg, p.ok_fg);
                     }
                     super::updater::UpdateUiStatus::Error(err) => {
-                        uw::status_pill(ui, &format!("Error: {err}"), p.warn_bg, p.warn_fg);
+                        let short = uw::truncate_schematic_label(&format!("Error: {err}"), 48);
+                        ui.scope(|ui| uw::status_pill(ui, &short, p.warn_bg, p.warn_fg)).response.on_hover_text(err);
                     }
                 }
             });

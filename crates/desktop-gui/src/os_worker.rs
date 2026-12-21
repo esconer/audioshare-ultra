@@ -83,7 +83,7 @@ pub(crate) enum BgTaskResult {
         checked_at_epoch_secs: u64,
     },
     UpdateInstallDone {
-        result: Result<String, String>,
+        result: Result<(String, std::path::PathBuf), String>,
     },
 }
 
@@ -190,13 +190,35 @@ impl AudioShareApp {
         let ctx_clone = ctx.clone();
         let current_version = env!("CARGO_PKG_VERSION");
         std::thread::spawn(move || {
+            struct PanicGuard {
+                tx: std::sync::mpsc::Sender<BgTaskResult>,
+                ctx: egui::Context,
+                sent: bool,
+            }
+            impl Drop for PanicGuard {
+                fn drop(&mut self) {
+                    if !self.sent {
+                        let _ = self.tx.send(BgTaskResult::UpdateCheckDone {
+                            result: Err("Update check worker exited unexpectedly.".into()),
+                            checked_at_epoch_secs: 0,
+                        });
+                        self.ctx.request_repaint();
+                    }
+                }
+            }
+            let mut guard = PanicGuard {
+                tx,
+                ctx: ctx_clone,
+                sent: false,
+            };
             let result = fetch_latest_manifest(current_version);
             let checked_at_epoch_secs = now_epoch_secs();
-            let _ = tx.send(BgTaskResult::UpdateCheckDone {
+            let _ = guard.tx.send(BgTaskResult::UpdateCheckDone {
                 result,
                 checked_at_epoch_secs,
             });
-            ctx_clone.request_repaint();
+            guard.sent = true;
+            guard.ctx.request_repaint();
         });
     }
 
@@ -209,14 +231,40 @@ impl AudioShareApp {
         if self.update_install_in_flight || self.update_check_in_flight {
             return;
         }
+        if self.any_stream_active() {
+            self.show_toast("Stop active stream before installing an update.");
+            return;
+        }
         self.update_install_in_flight = true;
         self.update_status = UpdateUiStatus::Installing;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
+        let cancel = std::sync::Arc::clone(&self.shutdown_requested);
         std::thread::spawn(move || {
-            let result = download_and_apply_update(&asset, &cap);
-            let _ = tx.send(BgTaskResult::UpdateInstallDone { result });
-            ctx_clone.request_repaint();
+            struct PanicGuard {
+                tx: std::sync::mpsc::Sender<BgTaskResult>,
+                ctx: egui::Context,
+                sent: bool,
+            }
+            impl Drop for PanicGuard {
+                fn drop(&mut self) {
+                    if !self.sent {
+                        let _ = self.tx.send(BgTaskResult::UpdateInstallDone {
+                            result: Err("Update installer worker exited unexpectedly.".into()),
+                        });
+                        self.ctx.request_repaint();
+                    }
+                }
+            }
+            let mut guard = PanicGuard {
+                tx,
+                ctx: ctx_clone,
+                sent: false,
+            };
+            let result = download_and_apply_update(&asset, &cap, &cancel);
+            let _ = guard.tx.send(BgTaskResult::UpdateInstallDone { result });
+            guard.sent = true;
+            guard.ctx.request_repaint();
         });
     }
 
@@ -732,10 +780,18 @@ impl AudioShareApp {
             BgTaskResult::UpdateInstallDone { result } => {
                 self.update_install_in_flight = false;
                 match result {
-                    Ok(msg) => {
+                    Ok((msg, relaunch_target)) => {
                         self.update_status = UpdateUiStatus::InstalledPendingExit;
                         self.force_quit = true;
-                        self.show_toast(msg);
+                        // Tear down audio engines, UDP sockets, tray, and null-sink
+                        // BEFORE spawning the updated binary so ports/devices are free.
+                        self.shutdown_resources();
+                        if let Err(err) = crate::updater::spawn_detached_relaunch(&relaunch_target) {
+                            self.update_status = UpdateUiStatus::Error(err.clone());
+                            self.show_toast(err);
+                        } else {
+                            self.show_toast(msg);
+                        }
                     }
                     Err(err) => {
                         self.update_status = UpdateUiStatus::Error(err.clone());

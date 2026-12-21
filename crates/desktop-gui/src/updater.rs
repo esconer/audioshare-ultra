@@ -157,10 +157,10 @@ pub(crate) fn should_auto_check(
     if !enabled || !is_idle {
         return false;
     }
-    if last_check_epoch_secs == 0 {
+    if last_check_epoch_secs == 0 || now_epoch_secs < last_check_epoch_secs {
         return true;
     }
-    now_epoch_secs.saturating_sub(last_check_epoch_secs) >= UPDATE_CHECK_INTERVAL_SECS
+    now_epoch_secs - last_check_epoch_secs >= UPDATE_CHECK_INTERVAL_SECS
 }
 
 // ---------------------------------------------------------------------------
@@ -308,12 +308,12 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("Failed to read file for SHA-256: {e}"))?;
-        if n == 0 {
-            break;
-        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read file for SHA-256: {e}")),
+        };
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
@@ -326,7 +326,8 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
 enum JsonValue {
     Null,
     Bool,
-    Number(f64),
+    U64(u64),
+    Number,
     String(String),
     Array,
     Object(BTreeMap<String, JsonValue>),
@@ -455,6 +456,9 @@ impl<'a> JsonParser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "Truncated \\uXXXX escape in JSON string.".to_string())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("Invalid hex digit in \\uXXXX escape.".to_string());
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "Invalid \\uXXXX escape.".to_string())?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| "Invalid hex digit in \\uXXXX escape.".to_string())
@@ -530,36 +534,64 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let is_neg = self.peek() == Some(b'-');
+        if is_neg {
             self.pos += 1;
         }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("Leading zeros are not allowed in JSON numbers.".into());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("Invalid number syntax in JSON manifest.".into()),
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
+            if self.pos == frac_start {
+                return Err("Expected digit after decimal point in JSON number.".into());
+            }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err("Expected digit in JSON number exponent.".into());
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "Invalid number in JSON manifest.".to_string())?;
+        if !is_neg && !is_float {
+            if let Ok(u) = s.parse::<u64>() {
+                return Ok(JsonValue::U64(u));
+            }
+        }
         let n = s
             .parse::<f64>()
             .map_err(|_| "Invalid number syntax in JSON manifest.".to_string())?;
         if !n.is_finite() {
             return Err("Non-finite number in JSON manifest.".into());
         }
-        Ok(JsonValue::Number(n))
+        Ok(JsonValue::Number)
     }
 }
 
@@ -572,9 +604,7 @@ fn json_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Option<&'a s
 
 fn json_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Option<u64> {
     match obj.get(key) {
-        Some(JsonValue::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
-            Some(*n as u64)
-        }
+        Some(JsonValue::U64(u)) => Some(*u),
         _ => None,
     }
 }
@@ -612,7 +642,9 @@ fn parse_asset(
             "Manifest asset '{key}' has invalid SHA-256 digest."
         ));
     }
-    let size = json_u64(obj, "size").unwrap_or(0);
+    let size = json_u64(obj, "size")
+        .filter(|&s| s > 0 && s <= MAX_BINARY_BYTES)
+        .ok_or_else(|| format!("Manifest asset '{key}' missing valid positive 'size'."))?;
     Ok(Some(UpdateAsset {
         name,
         url,
@@ -692,8 +724,12 @@ pub(crate) fn detect_install_capability() -> InstallCapability {
     {
         if let Some(appimage) = std::env::var_os("APPIMAGE") {
             let p = PathBuf::from(appimage);
-            if p.is_file() {
-                return InstallCapability::LinuxAppImage(p);
+            if p.is_absolute() {
+                if let Ok(canon) = fs::canonicalize(&p) {
+                    if canon.is_file() {
+                        return InstallCapability::LinuxAppImage(canon);
+                    }
+                }
             }
         }
         InstallCapability::ExternalReleasePage
@@ -788,7 +824,7 @@ pub(crate) fn fetch_latest_manifest(current_version: &str) -> Result<UpdateCheck
     }
 }
 
-fn spawn_detached_relaunch(target: &Path) -> Result<(), String> {
+pub(crate) fn spawn_detached_relaunch(target: &Path) -> Result<(), String> {
     let mut cmd = Command::new(target);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -806,7 +842,11 @@ fn spawn_detached_relaunch(target: &Path) -> Result<(), String> {
 pub(crate) fn download_and_apply_update(
     asset: &UpdateAsset,
     cap: &InstallCapability,
-) -> Result<String, String> {
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(String, PathBuf), String> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Update cancelled during shutdown.".into());
+    }
     if !is_pinned_release_url(&asset.url) {
         return Err("Asset URL rejected by HTTPS release pinning policy.".into());
     }
@@ -831,7 +871,14 @@ pub(crate) fn download_and_apply_update(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("audioshare-ultra");
-    let tmp_path = parent.join(format!(".{file_name}.update.tmp"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.update.{}.{nonce}.tmp",
+        std::process::id()
+    ));
     let _ = fs::remove_file(&tmp_path);
 
     let output = curl_command()
@@ -896,6 +943,11 @@ pub(crate) fn download_and_apply_update(
         );
     }
 
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Update cancelled during shutdown.".into());
+    }
+
     match cap {
         InstallCapability::StandaloneWindowsExe(_) => {
             let old_path = target.with_extension("exe.old");
@@ -909,8 +961,10 @@ pub(crate) fn download_and_apply_update(
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!("Failed to install verified update: {e}"));
             }
-            spawn_detached_relaunch(target)?;
-            Ok(format!("Installed {}. Restarting…", asset.name))
+            Ok((
+                format!("Installed {}. Restarting…", asset.name),
+                target.to_path_buf(),
+            ))
         }
         InstallCapability::LinuxAppImage(_) => {
             #[cfg(unix)]
@@ -925,8 +979,10 @@ pub(crate) fn download_and_apply_update(
                 let _ = fs::remove_file(&tmp_path);
                 format!("Failed to replace AppImage atomically: {e}")
             })?;
-            spawn_detached_relaunch(target)?;
-            Ok(format!("Installed {}. Restarting…", asset.name))
+            Ok((
+                format!("Installed {}. Restarting…", asset.name),
+                target.to_path_buf(),
+            ))
         }
         InstallCapability::ExternalReleasePage => unreachable!(),
     }
