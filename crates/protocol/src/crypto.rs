@@ -170,6 +170,28 @@ impl CipherSuite {
     }
 }
 
+/// Detect whether the current CPU provides hardware-accelerated AES-GCM instructions.
+///
+/// - `x86_64`: requires both `aes` (AES-NI) and `pclmulqdq` (CLMUL GHASH).
+/// - `aarch64`: requires `aes` (ARMv8 Crypto Extensions).
+/// - Other targets: returns `false` so [`CipherSuite::ChaCha20Poly1305`] is used.
+#[inline]
+pub fn platform_has_hw_aes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
 /// Derive a domain-separated 128-bit AES-128-GCM subkey from the 256-bit
 /// PBKDF2 master session key so both cipher suites have independent keys.
 #[inline]
@@ -1313,6 +1335,19 @@ mod tests {
         z.zeroize();
         let mut buf = ct;
         assert!(!z.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+    }
+
+    #[test]
+    fn test_platform_has_hw_aes_matches_cpu_features() {
+        let detected = platform_has_hw_aes();
+        #[cfg(target_arch = "x86_64")]
+        let expected = std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq");
+        #[cfg(target_arch = "aarch64")]
+        let expected = std::arch::is_aarch64_feature_detected!("aes");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let expected = false;
+        assert_eq!(detected, expected);
     }
 }
 

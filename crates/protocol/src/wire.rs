@@ -1,5 +1,5 @@
 use crate::crypto::{
-    SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
+    CipherSuite, SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
 };
 use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
@@ -375,13 +375,40 @@ pub const CAP_ASULVID1: u32 = 1 << 1;
 pub const CAP_SPAKE2: u32 = 1 << 2;
 /// Capability bit 3: reserved for future Golomb-Rice LPC coding.
 pub const CAP_GOLOMB_RICE_LPC: u32 = 1 << 3;
-/// Capability bits advertised by this build.
+/// Capability bit 4: peer supports hardware-accelerated `AES-128-GCM` audio AEAD.
+pub const CAP_CIPHER_AES128_GCM: u32 = 1 << 4;
+/// Capability bits unconditionally advertised by this build.
 pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION;
+
+/// Capability bits advertised by this build on the current runtime platform.
+#[inline]
+pub fn local_supported_caps() -> u32 {
+    if crate::crypto::platform_has_hw_aes() {
+        LOCAL_SUPPORTED_CAPS | CAP_CIPHER_AES128_GCM
+    } else {
+        LOCAL_SUPPORTED_CAPS
+    }
+}
 
 /// Compute the mutually supported capability bitmask between local and peer.
 #[inline]
 pub const fn negotiate_capabilities(local: u32, peer: u32) -> u32 {
     local & peer
+}
+
+/// Negotiate the session AEAD [`CipherSuite`] from host and peer `ASULCAP1` bitmasks.
+///
+/// Returns [`CipherSuite::Aes128Gcm`] **only** when both `host_caps` and `peer_caps`
+/// advertise [`CAP_CIPHER_AES128_GCM`]. For all other combinations (including `0` /
+/// legacy peers that never send `ASULCAP1`), always falls back to
+/// [`CipherSuite::ChaCha20Poly1305`].
+#[inline]
+pub const fn negotiate_cipher_suite(host_caps: u32, peer_caps: u32) -> CipherSuite {
+    if (negotiate_capabilities(host_caps, peer_caps) & CAP_CIPHER_AES128_GCM) != 0 {
+        CipherSuite::Aes128Gcm
+    } else {
+        CipherSuite::ChaCha20Poly1305
+    }
 }
 
 /// 48-Byte Wire Extension Capability Negotiation Packet (`ASULCAP1`).
@@ -2250,6 +2277,30 @@ mod tests {
             ),
             CAP_SPAKE2
         );
+        assert_eq!(CAP_CIPHER_AES128_GCM, 1 << 4);
+        assert_eq!(
+            negotiate_cipher_suite(0, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(CAP_CIPHER_AES128_GCM, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(0, CAP_CIPHER_AES128_GCM),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(CAP_EXT_NEGOTIATION, CAP_EXT_NEGOTIATION),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(
+                CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM,
+                CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM
+            ),
+            CipherSuite::Aes128Gcm
+        );
 
         let key = SessionKey::from_pin("8421");
         let wrong_key = SessionKey::from_pin("0000");
@@ -2662,6 +2713,48 @@ mod kani_proofs {
             assert_eq!(decoded.subframe_count, subframe_count & 0x07);
         } else {
             assert_eq!(res.err(), Some(WireError::InvalidSubframeCount));
+        }
+    }
+
+    #[kani::proof]
+    fn kani_negotiate_cipher_suite_iff_both_set_aes_bit() {
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        let suite = negotiate_cipher_suite(host_caps, peer_caps);
+        let both_have_aes = (host_caps & CAP_CIPHER_AES128_GCM) != 0
+            && (peer_caps & CAP_CIPHER_AES128_GCM) != 0;
+        if both_have_aes {
+            assert_eq!(suite, CipherSuite::Aes128Gcm);
+        } else {
+            assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
+        }
+        // Legacy peers advertising 0 always fall back to ChaCha20-Poly1305.
+        assert_eq!(
+            negotiate_cipher_suite(host_caps, 0),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            negotiate_cipher_suite(0, peer_caps),
+            CipherSuite::ChaCha20Poly1305
+        );
+    }
+
+    #[kani::proof]
+    fn kani_fleet_cipher_intersection_downgrades_if_any_peer_lacks_bit() {
+        let host_caps: u32 = kani::any();
+        let peer1: u32 = kani::any();
+        let peer2: u32 = kani::any();
+        let peer3: u32 = kani::any();
+        let all_peers = peer1 & peer2 & peer3;
+        let suite = negotiate_cipher_suite(host_caps, all_peers);
+        let all_support = (host_caps & CAP_CIPHER_AES128_GCM) != 0
+            && (peer1 & CAP_CIPHER_AES128_GCM) != 0
+            && (peer2 & CAP_CIPHER_AES128_GCM) != 0
+            && (peer3 & CAP_CIPHER_AES128_GCM) != 0;
+        if all_support {
+            assert_eq!(suite, CipherSuite::Aes128Gcm);
+        } else {
+            assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
         }
     }
 }

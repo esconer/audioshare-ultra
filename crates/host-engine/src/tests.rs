@@ -6185,4 +6185,86 @@ fn test_beacon_payload_aura_rgb_respects_255_byte_cap() {
     );
 }
 
+#[test]
+fn w4_01_aes128_gcm_capability_negotiation_and_mixed_fleet_fallback() {
+    use audioshare_protocol::crypto::{platform_has_hw_aes, CipherSuite};
+    use audioshare_protocol::wire::{
+        local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_CIPHER_AES128_GCM,
+        CAP_EXT_NEGOTIATION,
+    };
+
+    let peer_aes_a: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let peer_aes_b: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let peer_legacy: SocketAddr = "127.0.0.1:42003".parse().unwrap();
+    let peer_untracked: SocketAddr = "127.0.0.1:42099".parse().unwrap();
+
+    let make_peer = |addr: SocketAddr, negotiated_caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps,
+    };
+
+    let aes_caps = CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM;
+    let mut map = HashMap::new();
+    map.insert(peer_aes_a, make_peer(peer_aes_a, 0));
+    map.insert(peer_aes_b, make_peer(peer_aes_b, aes_caps));
+    map.insert(peer_legacy, make_peer(peer_legacy, CAP_EXT_NEGOTIATION));
+
+    // Probe from peer_aes_a advertising AES-128-GCM matches host runtime capability.
+    let key = SessionKey::from_pin("8421");
+    let probe = CapabilityPacket::new(false, false, aes_caps);
+    let mut probe_buf = [0u8; CAPABILITY_LEN];
+    probe.encode_signed(Some(&key), &mut probe_buf);
+    let negotiated = apply_capability_probe(&probe_buf, peer_aes_a, Some(&key), &mut map)
+        .expect("valid probe")
+        .expect("admitted peer");
+    let expected_caps = if platform_has_hw_aes() {
+        aes_caps
+    } else {
+        CAP_EXT_NEGOTIATION
+    };
+    assert_eq!(negotiated, expected_caps);
+    assert_eq!(negotiated, local_supported_caps());
+
+    // Effective batch cipher suite checks with explicit host_caps.
+    // Empty target list -> ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[]),
+        CipherSuite::ChaCha20Poly1305
+    );
+    // Host lacking CAP_CIPHER_AES128_GCM -> ChaCha20-Poly1305 even when peer supports it.
+    assert_eq!(
+        effective_batch_cipher_suite(CAP_EXT_NEGOTIATION, &map, &[peer_aes_b]),
+        CipherSuite::ChaCha20Poly1305
+    );
+    // Single AES peer with AES-capable host -> AES-128-GCM.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b]),
+        CipherSuite::Aes128Gcm
+    );
+    // Mixed fleet (AES + legacy) -> safe downgrade to ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b, peer_legacy]),
+        CipherSuite::ChaCha20Poly1305
+    );
+    // Untracked peer in target list -> safe downgrade to ChaCha20-Poly1305.
+    assert_eq!(
+        effective_batch_cipher_suite(aes_caps, &map, &[peer_aes_b, peer_untracked]),
+        CipherSuite::ChaCha20Poly1305
+    );
+}
+
 

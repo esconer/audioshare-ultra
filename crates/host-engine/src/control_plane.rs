@@ -7,17 +7,20 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::{CipherSuite, SessionKey};
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lpc_red_subframe, QualityProfile, ADPCM_FEC_BYTES,
     MAX_LPC_RED_BYTES,
 };
 use audioshare_protocol::opus_codec::{OpusFrameSize, OpusStreamEncoder, MAX_OPUS_SUBFRAME_BYTES};
 use audioshare_protocol::wire::{
-    negotiate_capabilities, pack_datagram_with_capabilities, CapabilityPacket, CodecMode,
-    FeedbackReplayWindow, HostStatePacket, StreamPreset, WireHeader, CAPABILITY_LEN,
-    CAP_EXT_NEGOTIATION, HEADER_LEN, HOST_STATE_LEN, LOCAL_SUPPORTED_CAPS, MAC_TAG_LEN,
+    local_supported_caps, negotiate_capabilities, negotiate_cipher_suite,
+    pack_datagram_with_capabilities, CapabilityPacket, CodecMode, FeedbackReplayWindow,
+    HostStatePacket, StreamPreset, WireHeader, CAPABILITY_LEN, CAP_EXT_NEGOTIATION, HEADER_LEN,
+    HOST_STATE_LEN, MAC_TAG_LEN,
 };
+#[cfg(test)]
+use audioshare_protocol::wire::LOCAL_SUPPORTED_CAPS;
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 
 use crate::telemetry::HostTelemetry;
@@ -1461,6 +1464,34 @@ pub(crate) fn batch_has_capability_ext(
         })
 }
 
+/// Compute the effective session [`CipherSuite`] across all `targets`.
+///
+/// Intersects `host_caps` with every target's negotiated `ASULCAP1` capability
+/// bitmask. Returns [`CipherSuite::Aes128Gcm`] **only** when `targets` is
+/// non-empty, `host_caps` advertises `CAP_CIPHER_AES128_GCM`, and every
+/// connected peer in `targets` also advertised `CAP_CIPHER_AES128_GCM`.
+/// Missing peers, empty target lists, or any legacy peer lacking the bit safely
+/// fall back to [`CipherSuite::ChaCha20Poly1305`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn effective_batch_cipher_suite(
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> CipherSuite {
+    if targets.is_empty() {
+        return CipherSuite::ChaCha20Poly1305;
+    }
+    let mut all_peers_caps = u32::MAX;
+    for addr in targets {
+        match map.get(addr) {
+            Some(client) => all_peers_caps &= client.negotiated_caps,
+            None => return CipherSuite::ChaCha20Poly1305,
+        }
+    }
+    negotiate_cipher_suite(host_caps, all_peers_caps)
+}
+
 /// Maximum number of recent `ASULCAP1` handshake salts remembered per peer for
 /// replay suppression.
 pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 16;
@@ -1512,7 +1543,7 @@ pub(crate) fn apply_capability_probe_with_replay_guard(
         }
         ring.push_back(pkt.session_salt);
     }
-    let negotiated = negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits);
+    let negotiated = negotiate_capabilities(local_supported_caps(), pkt.cap_bits);
     entry.negotiated_caps = negotiated;
     Ok(Some(negotiated))
 }
