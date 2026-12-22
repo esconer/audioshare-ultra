@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::Mutex;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -114,35 +114,50 @@ fn resolve_linux_lipsync_targets() -> Vec<LinuxSinkInfo> {
 /// cancels earlier queued work by clobbering the desired value to `u16::MAX`.
 #[cfg(target_os = "linux")]
 struct LipsyncCoalescer {
-    latest_requested: AtomicU16,
-    pending: AtomicBool,
+    // Bit 16: pending flag. Low 16 bits: latest requested delay in ms (u16::MAX = unset).
+    // Packing both into a single AtomicU32 makes request(), record_sync(), and take_pending()
+    // strictly linearizable with zero tearing window between value and pending flag.
+    state: AtomicU32,
 }
 
 #[cfg(target_os = "linux")]
 impl LipsyncCoalescer {
+    const PENDING_BIT: u32 = 1 << 16;
+    const DELAY_MASK: u32 = 0xFFFF;
+
     const fn new() -> Self {
         Self {
-            latest_requested: AtomicU16::new(u16::MAX),
-            pending: AtomicBool::new(false),
+            state: AtomicU32::new(u16::MAX as u32),
         }
     }
 
     fn request(&self, bt_delay_ms: u16) -> bool {
-        if self.latest_requested.swap(bt_delay_ms, Ordering::AcqRel) == bt_delay_ms {
-            return false;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::DELAY_MASK) as u16 == bt_delay_ms {
+                return false;
+            }
+            let next = Self::PENDING_BIT | (bt_delay_ms as u32);
+            match self.state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        self.pending.store(true, Ordering::Release);
-        true
     }
 
     fn record_sync(&self, bt_delay_ms: u16) {
-        self.latest_requested.store(bt_delay_ms, Ordering::Release);
-        self.pending.store(false, Ordering::Release);
+        self.state.store(bt_delay_ms as u32, Ordering::Release);
     }
 
     fn take_pending(&self) -> Option<u16> {
-        if self.pending.swap(false, Ordering::AcqRel) {
-            let val = self.latest_requested.load(Ordering::Acquire);
+        let prev = self.state.fetch_and(!Self::PENDING_BIT, Ordering::AcqRel);
+        if (prev & Self::PENDING_BIT) != 0 {
+            let val = (prev & Self::DELAY_MASK) as u16;
             if val != u16::MAX {
                 return Some(val);
             }
@@ -151,7 +166,7 @@ impl LipsyncCoalescer {
     }
 
     fn latest(&self) -> u16 {
-        self.latest_requested.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & Self::DELAY_MASK) as u16
     }
 }
 
