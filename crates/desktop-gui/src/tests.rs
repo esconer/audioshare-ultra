@@ -1249,6 +1249,48 @@ fn test_adaptive_repaint_interval_throttles_when_silent_or_hidden() {
 }
 
 #[test]
+fn test_unfocused_and_minimized_toast_repaint_policy() {
+    // Hidden/minimized idle window must not wake at 4 Hz for an unseen toast/bg task.
+    assert_eq!(
+        adaptive_repaint_interval_ms(
+            WorkspaceTab::Broadcast,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true
+        ),
+        None
+    );
+
+    // Focused active window keeps full 60 ms meter cadence.
+    assert_eq!(apply_unfocused_repaint_throttle(Some(60), true, false), Some(60));
+    // Visible but unfocused window throttles 60 ms meter cadence to 250 ms (4 Hz).
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(60), false, false),
+        Some(250)
+    );
+    // Slower intervals and 0 Hz idle are untouched when unfocused.
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(500), false, false),
+        Some(500)
+    );
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(1000), false, false),
+        Some(1000)
+    );
+    assert_eq!(apply_unfocused_repaint_throttle(None, false, false), None);
+    // Minimized/hidden windows pass through unchanged.
+    assert_eq!(
+        apply_unfocused_repaint_throttle(Some(500), false, true),
+        Some(500)
+    );
+}
+
+#[test]
 fn test_firewall_probe_in_flight_lifecycle() {
     let mut app = AudioShareApp::test_instance();
     assert!(!app.firewall_probe_in_flight);

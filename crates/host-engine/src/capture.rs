@@ -872,6 +872,64 @@ impl LoopbackCaptureScratch {
     }
 }
 
+/// Convert a `Duration` into a relative Windows `SetWaitableTimer` due time
+/// (negative 100-nanosecond ticks). Clamps zero to `-1` (smallest non-zero
+/// relative wait) and saturates large durations at `-i64::MAX` so negation
+/// never overflows `i64`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn duration_to_win_relative_due_time_100ns(duration: Duration) -> i64 {
+    let ticks_100ns = duration.as_nanos() / 100;
+    let clamped = ticks_100ns.clamp(1, i64::MAX as u128) as i64;
+    -clamped
+}
+
+/// Validate whether a `winmm` `timeBeginPeriod` return code succeeded
+/// (`TIMERR_NOERROR == 0`). Only successful acquisitions may call
+/// `timeEndPeriod` on drop so a failed call never underflows the process timer
+/// period reference count.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn is_win_time_begin_period_ok(rc: u32) -> bool {
+    rc == 0
+}
+
+/// RAII guard for Windows `timeBeginPeriod(period_ms)` / `timeEndPeriod(period_ms)`.
+/// Pairs `timeEndPeriod` strictly with successful (`TIMERR_NOERROR == 0`)
+/// acquisitions so drop can never leak or decrement an unrelated caller's count.
+#[cfg(target_os = "windows")]
+pub(crate) struct WinTimerPeriodGuard {
+    period_ms: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl WinTimerPeriodGuard {
+    pub(crate) fn acquire(period_ms: u32) -> Option<Self> {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: `timeBeginPeriod` is thread-safe and ref-counted per process.
+        let rc = unsafe { timeBeginPeriod(period_ms) };
+        is_win_time_begin_period_ok(rc).then_some(Self { period_ms })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: `self` is only constructed after `timeBeginPeriod(self.period_ms)`
+        // returned `TIMERR_NOERROR (0)`.
+        unsafe {
+            let _ = timeEndPeriod(self.period_ms);
+        }
+    }
+}
+
 /// RAII silent WASAPI render stream that keeps the Windows loopback clock
 /// active between tracks or while audio playback is paused, preventing WASAPI
 /// from suspending loopback callbacks when no other render client is active.
@@ -946,6 +1004,8 @@ pub enum HostCaptureStream {
         _stream: cpal::Stream,
         #[cfg(target_os = "windows")]
         _silent_keepalive: Option<WasapiSilentKeepalive>,
+        #[cfg(target_os = "windows")]
+        _timer_period: Option<WinTimerPeriodGuard>,
     },
 }
 
@@ -1481,6 +1541,9 @@ impl HostEngine {
             .map_err(|e| format!("Failed to build loopback stream: {}", e))?;
 
         #[cfg(target_os = "windows")]
+        let _timer_period = WinTimerPeriodGuard::acquire(1);
+
+        #[cfg(target_os = "windows")]
         let _silent_keepalive = WasapiSilentKeepalive::start(&device, &supported_cfg);
 
         stream
@@ -1490,6 +1553,8 @@ impl HostEngine {
             _stream: stream,
             #[cfg(target_os = "windows")]
             _silent_keepalive,
+            #[cfg(target_os = "windows")]
+            _timer_period,
         })
     }
 
@@ -1531,5 +1596,47 @@ pub(crate) fn apply_raised_cosine_fade_in(pcm: &mut [f32; SUBFRAME_STEREO_SAMPLE
 #[inline]
 pub(crate) fn i32_capture_to_f32(sample: i32) -> f32 {
     ((sample as f64) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[cfg(test)]
+mod win_rt_tests {
+    use super::*;
+
+    #[test]
+    fn win_relative_due_time_clamps_zero_and_converts_subms() {
+        assert_eq!(duration_to_win_relative_due_time_100ns(Duration::ZERO), -1);
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_nanos(50)),
+            -1
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_nanos(100)),
+            -1
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_micros(2500)),
+            -25_000
+        );
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::from_millis(1)),
+            -10_000
+        );
+    }
+
+    #[test]
+    fn win_relative_due_time_saturates_without_overflow() {
+        assert_eq!(
+            duration_to_win_relative_due_time_100ns(Duration::MAX),
+            -i64::MAX
+        );
+    }
+
+    #[test]
+    fn win_time_begin_period_only_accepts_timerr_noerror() {
+        assert!(is_win_time_begin_period_ok(0));
+        assert!(!is_win_time_begin_period_ok(1));
+        assert!(!is_win_time_begin_period_ok(97)); // TIMERR_NOCANDO
+        assert!(!is_win_time_begin_period_ok(u32::MAX));
+    }
 }
 

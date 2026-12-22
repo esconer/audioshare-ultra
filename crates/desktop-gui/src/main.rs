@@ -39,7 +39,7 @@ use audioshare_protocol::wire::StreamPreset;
 use eframe::egui;
 use os_worker::BgTaskResult;
 use state::{
-    adaptive_repaint_interval_ms, default_qr_iface_index, format_idle_footer_repaint_label, effective_client_pin, format_ping_chime_status, gate_global_shortcuts, host_codec_display_name, is_loopback_feedback_risk, is_virtual_speaker_paused, live_client_session_key_update, plan_virtual_speaker_toggle, refreshed_qr_iface_index_by_ip, ActiveModal, GlobalShortcuts, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
+    adaptive_repaint_interval_ms, apply_unfocused_repaint_throttle, default_qr_iface_index, format_idle_footer_repaint_label, effective_client_pin, format_ping_chime_status, gate_global_shortcuts, host_codec_display_name, is_loopback_feedback_risk, is_virtual_speaker_paused, live_client_session_key_update, plan_virtual_speaker_toggle, refreshed_qr_iface_index_by_ip, ActiveModal, GlobalShortcuts, WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
 use tray::{TrayAction, TrayController, TraySnapshot};
 use ui_widgets as uw;
@@ -1345,7 +1345,12 @@ impl eframe::App for AudioShareApp {
             self.phone_ppm.update(0, false, dt_secs);
         }
 
-        if let Some(interval_ms) = self.current_repaint_interval_ms(is_minimized) {
+        let is_focused = ctx.input(|i| i.focused);
+        if let Some(interval_ms) = apply_unfocused_repaint_throttle(
+            self.current_repaint_interval_ms(is_minimized),
+            is_focused,
+            is_hidden_or_minimized,
+        ) {
             ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
@@ -2483,8 +2488,11 @@ impl AudioShareApp {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 6.0 };
                 if streams.is_empty() {
+                    let footer_minimized = ui
+                        .ctx()
+                        .input(|i| i.viewport().minimized.unwrap_or(false));
                     let idle_label = format_idle_footer_repaint_label(
-                        self.current_repaint_interval_ms(false),
+                        self.current_repaint_interval_ms(footer_minimized),
                     );
                     ui.label(
                         egui::RichText::new(idle_label.as_ref())

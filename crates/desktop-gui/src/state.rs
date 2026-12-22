@@ -536,10 +536,26 @@ pub(crate) fn adaptive_repaint_interval_ms(
     }
     if tab == WorkspaceTab::Listen && !is_minimized {
         Some(1000)
-    } else if has_toast_or_bg_task {
+    } else if has_toast_or_bg_task && !is_minimized {
         Some(250)
     } else {
         None
+    }
+}
+
+/// Throttle fast foreground meter repaints (`< 250 ms`) down to `250 ms` (4 Hz)
+/// when the window is visible but unfocused (e.g. user alt-tabbed to a game or
+/// browser), preserving live stats visibility while cutting idle/background
+/// GPU and CPU wakeups by ~4x. Minimized/hidden windows already return `>= 500 ms`
+/// or `None` from `adaptive_repaint_interval_ms`.
+pub(crate) const fn apply_unfocused_repaint_throttle(
+    interval_ms: Option<u64>,
+    is_focused: bool,
+    is_hidden_or_minimized: bool,
+) -> Option<u64> {
+    match interval_ms {
+        Some(ms) if !is_focused && !is_hidden_or_minimized && ms < 250 => Some(250),
+        other => other,
     }
 }
 
