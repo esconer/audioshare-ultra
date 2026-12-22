@@ -1,6 +1,6 @@
 # CLI Reference & Live Diagnostics (`as-ultra`)
 
-`as-ultra` is the headless Rust CLI (`clap` 4) for **AudioShare Ultra** (`v1.3-refactor` / `wire v3`). It shares the exact same `audioshare-host-engine`, `audioshare-client-engine`, and `audioshare-protocol` crates as the Desktop GUI and Android JNI engine.
+`as-ultra` is the headless Rust CLI (`clap` 4) for **AudioShare Ultra** (`v1.3-dev` / `1.2.0-beta.2` · `wire v3`). It shares the exact same `audioshare-host-engine`, `audioshare-client-engine`, and `audioshare-protocol` crates as the Desktop GUI and Android JNI engine.
 
 ---
 
@@ -36,7 +36,7 @@ as-ultra host [OPTIONS]
 | `--pin <PIN>` | repeatable | Encrypt the session with ChaCha20-Poly1305 AEAD using the given pairing PIN |
 | `--preset <MODE>` | `balanced` (default) | Select `StreamPreset`: `balanced`, `gaming`, or `audiophile` |
 | `--latency-debug` (alias `--debug`) | flag | Display live per-component latency breakdown and Wi-Fi/BT telemetry |
-| `--web-listener <PORT>` | `u16` (`0` = ephemeral) | Start the zero-install browser WebAudio Party Listener (`GET /` player + `GET /ws` 48 kHz PCM16 WebSocket, up to 16 clients) |
+| `--web-listener <PORT>` | `u16` (`0` = ephemeral) | Start the zero-install browser WebAudio Party Listener (`GET /?token=<hex>` player + `GET /ws?token=<hex>` 48 kHz PCM16 WebSocket, up to 16 clients). Prints the authenticated URL containing the ephemeral 16-hex-char CSPRNG token. |
 
 ### Examples
 
@@ -48,6 +48,7 @@ as-ultra host --latency-debug
 as-ultra host --usb --preset gaming --pin 123456
 
 # Host with zero-install Browser WebAudio listener on TCP port 8088 (or 0 for ephemeral)
+# Open the printed http://<host-ip>:8088/?token=<hex> URL in any LAN browser
 as-ultra host --web-listener 8088
 ```
 
@@ -155,15 +156,15 @@ Key telemetry counters across the CLI HUD / `--latency-debug` output and Desktop
 
 ---
 
-## 6. Workspace Test & Verification Commands
+## 6. Workspace Test & Formal Verification Commands
 
-On `v1.3-refactor`, the workspace contains **`1,053` tests** (`1,033` default + `20` `#[ignore]`: `18` codec microbenches in `audioshare-protocol` + `2` long stress simulations in `audioshare-sim-tests`):
+On `v1.3-dev` (`1.2.0-beta.2`), the workspace contains **`1,126` tests** (`1,106` default + `20` `#[ignore]`: `18` codec microbenches in `audioshare-protocol` + `2` long stress simulations in `audioshare-sim-tests`) plus **`11` `#[cfg(kani)]` formal verification harnesses** in `audioshare-protocol`:
 
 ```bash
-# Run all 1,033 default workspace tests
+# Run all 1,106 default workspace tests
 cargo test --workspace
 
-# Run all 15 sim-test integration suites + 2 long #[ignore] stress sims (115 crate tests)
+# Run all 15 sim-test integration suites + unit tests + 2 long #[ignore] stress sims (120 crate tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run the 23 release-blocking CI quality gates
@@ -174,6 +175,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 # Run the 20-scenario Wi-Fi / BT / USB sim_probe CSV matrix
 cargo run --release -p audioshare-sim-tests --bin sim_probe
+
+# Run the 11 Kani formal verification harnesses in audioshare-protocol (requires cargo-kani)
+cargo kani -p audioshare-protocol
 ```
 
 ---

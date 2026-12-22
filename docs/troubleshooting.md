@@ -1,6 +1,6 @@
 # Troubleshooting & Tuning
 
-Diagnose and fix common Wi-Fi, USB, firewall, protocol, and audio routing issues in **AudioShare Ultra (`wire v3` — `v1.1+` / `v1.3-refactor`)**. For live telemetry commands (`--latency-debug`, benchmark mode, and counters), see [CLI & Diagnostics](cli-and-diagnostics.md).
+Diagnose and fix common Wi-Fi, USB, firewall, protocol, WebAudio listener, and audio routing issues in **AudioShare Ultra (`wire v3` — `v1.1+` / `v1.3-dev`)**. For live telemetry commands (`--latency-debug`, benchmark mode, and counters), see [CLI & Diagnostics](cli-and-diagnostics.md).
 
 ---
 
@@ -10,10 +10,10 @@ Diagnose and fix common Wi-Fi, USB, firewall, protocol, and audio routing issues
 - Desktop displays: **`Legacy client detected (wire v2 / 0xA4). Update the Android app to v1.1 (wire v3 / 0xA5).`** and the `legacy_v2_mismatch_packets` (`v2_mismatch`) counter increments.
 - Android displays: **`Legacy Wire v2 Host Detected — Update PC app to v1.1 (Wire v3) for full compatibility.`**
 
-**Why it happens:** `v1.1` upgraded the wire format from **`wire v2`** (`0xA4` / `ASULCTR2`) to **`wire v3`** (`0xA5` / `ASULCTR3`) to support richer telemetry, `StreamPreset` signaling, and larger Opus RED frames. Legacy `v1.0.x` peers are detected and blocked cleanly rather than silently dropping audio.
+**Why it happens:** `v1.1+` (`v1.1`, `v1.2`, and `v1.3-dev`) uses **`wire v3`** (`0xA5` / `ASULCTR3`, with forward-compatible `ASULCAP1` capability negotiation on `v1.3-dev`) to support richer telemetry, `StreamPreset` signaling, and larger Opus RED frames. Legacy `v1.0.x` (`wire v2` / `0xA4` / `ASULCTR2`) peers are detected and blocked cleanly rather than silently dropping audio.
 
 **Fix:**
-1. Upgrade **both** Desktop (`audioshare-gui` / `as-ultra`) and Android (`.apk`) to matching **`v1.1`** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
+1. Upgrade **both** Desktop (`audioshare-gui` / `as-ultra`) and Android (`.apk`) to matching **`wire v3` (`v1.1+` / `v1.2.0-beta.2`)** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
 2. Restart the host and reconnect—the mismatch banner clears automatically once `wire v3` (`0xA5`) packets are exchanged.
 
 ---
@@ -33,7 +33,7 @@ On Android 17+, denying the **Local Network** (`ACCESS_LOCAL_NETWORK`) runtime p
 
 If you previously clicked **Cancel** on the first Windows Security firewall popup, Windows Defender automatically creates an inbound per-executable **`Block`** rule bound to `audioshare-gui.exe`. Because Windows Firewall evaluates explicit **`Block`** rules **before** **`Allow`** rules, UDP packets are silently dropped even if ports `65530–65532` appear allowed.
 
-- **Recommended fix:** Click **Open Firewall** in the Desktop GUI and accept the UAC prompt. AudioShare Ultra automatically **purges** any Windows auto-generated inbound `Block` rules for the current executable and installs the `AudioShare_Ultra_UDP` allow rule for UDP `65530–65532` across both Private and Public profiles.
+- **Recommended fix:** Click **Open Firewall** in the Desktop GUI (uses direct `ShellExecuteExW` `netsh` UAC elevation) and accept the UAC prompt. AudioShare Ultra automatically **purges** any Windows auto-generated inbound `Block` rules for the current executable and installs the `AudioShare_Ultra_UDP` allow rule for UDP `65530–65532` across both Private and Public profiles. Use **Check Firewall** in Network settings to verify status in one click.
 - **Manual check:** If UAC is unavailable, open **Windows Defender Firewall with Advanced Security → Inbound Rules**, delete any `Block` rules targeting `audioshare-gui.exe` or `as-ultra.exe`, and allow inbound UDP `65530–65532` (Private and Public).
 
 ### Linux Firewall, Network Isolation & Manual Connect
@@ -48,7 +48,7 @@ If you previously clicked **Cancel** on the first Windows Security firewall popu
 
 ## 3. Isolate Audio Routing, Clipping, or Dropouts (`Ping 1 kHz` & 30s WAV Export)
 
-When you hear silence, wrong-channel audio, crackles, or distortion, use the built-in `v1.1` diagnostic tools to pinpoint whether the issue is in **host capture**, the **network**, or **local playback**:
+When you hear silence, wrong-channel audio, crackles, or distortion, use the built-in diagnostic tools to pinpoint whether the issue is in **host capture**, the **network**, or **local playback**:
 
 ### Step 1: Verify Local Output with the 1 kHz Speaker Ping
 
@@ -77,6 +77,7 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 - **`scan_shield` (`scan_shield_active=true`, `scan_shield_ms`):** Android periodically runs background Wi-Fi scans that stall packet delivery for ~100–250 ms. When a scan burst or stall hits, the client arms `scan_shield` to temporarily hold a higher jitter cushion and prevent repeated audio dropouts, then smoothly decays the cushion back down (`decay_expired_scan_shield`) without triggering audible hard-skip trims.
 - **`bt_10ms_gate` (`bt_10ms_gate=true`):** When Bluetooth A2DP coexistence contention is detected on the link, the host engages a 10 ms hysteresis gate to keep 10 ms framing steady instead of oscillating between frame sizes.
 - **SmartAuto (`Balanced` preset) Wi-Fi Scan Stability & Roam Rebind:** Brief transitions from 16-bit LPC to Opus RLD (with a 15 s dwell and Wi-Fi scan ping-pong damping) are intentional protection against background Wi-Fi scans—not a broken link. If your phone roams between mesh APs or changes subnets, AudioShare Ultra automatically rebinds sockets and re-locks the playhead.
+- **Windows Bluetooth Video Lip-Sync:** When watching video on Windows with a Bluetooth receiver (`> 40 ms` BT hardware delay), the Broadcast tab shows a closeable VLC audio-track sync card with the exact `-<offset> ms` adjustment to enter in VLC.
 
 ### Tuning Tips for Cleaner Wi-Fi Playback
 
@@ -116,12 +117,10 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 ---
 
-## 6. PIN Mismatch / Authentication Failures
+## 6. PIN Mismatch / Authentication Failures & Browser WebAudio `403 Forbidden`
 
-**Symptom:** `auth_failures` increments, a **PIN mismatch** banner appears, and no audio plays.
-
-- Verify the **Pairing PIN** matches on both Desktop and Android, or re-scan the host QR code (which updates Android's per-host `HostPinStore` automatically).
-- If you turned **Require Pairing PIN** off on the host, re-scan the updated QR code or clear the saved PIN for that host on Android so the client stops sending signed packets to an open host.
+- **UDP Pairing PIN Mismatch:** If `auth_failures` increments and a **PIN mismatch** banner appears, verify the **Pairing PIN** matches on both Desktop and Android, or re-scan the host QR code (which updates Android's per-host `HostPinStore` automatically). If you turned **Require Pairing PIN** off on the host, re-scan the updated QR code or clear the saved PIN for that host on Android so the client stops sending signed packets to an open host.
+- **Browser WebAudio Listener `403 Forbidden`:** `WebListenerHub` guards `GET /`, `/index.html`, and `/ws` with an ephemeral 16-hex-char `?token=<hex>` query parameter that rotates every time the host or Web Listener restarts. If a bookmarked or previously opened browser tab shows `403 Forbidden`, re-scan the current QR code in the Desktop GUI or open the fresh URL printed by `as-ultra host --web-listener`.
 
 ---
 
@@ -131,6 +130,7 @@ When you hear silence, wrong-channel audio, crackles, or distortion, use the bui
 
 - Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) and reboot if Windows has not registered the endpoint yet.
 - Open Windows **Sound Settings** and ensure `CABLE Input` (playback) and `CABLE Output` (recording) are enabled. AudioShare Ultra automatically recognizes renamed Windows 11 endpoints (`Speakers (VB-Audio Virtual Cable)`, `CABLE In 16 Ch`) and reopens the sink if temporarily disabled.
+- The VB-Cable onboarding/status card on `Phone -> PC` only appears when actively using `VirtualMicForCalls` or on a VB-Cable error (and can be closed with `×`; re-selecting `VirtualMicForCalls` resets dismissal).
 - If you only want to hear phone audio on your PC speakers without installing VB-Cable, click **`Phone → Spk`** instead.
 
 ---

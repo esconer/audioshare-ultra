@@ -2,9 +2,9 @@
 
 `audioshare-sim-tests` runs deterministic, wall-clock-independent simulations of the full AudioShare Ultra audio pipeline (`HostEngine` → Wire v3 / FEC / Opus RED / AEAD → impairment channel → `ZeroJitterSequencer` → `ClockDriftResampler` → `BauerCrossfeed` / `StudioEq` / `TruePeakLimiter`) without needing real audio hardware, Wi-Fi cards, or Android devices.
 
-## Inventory (`15` Integration Suites — `113` Default + `2` `#[ignore]` = `115` Crate Tests)
+## Inventory (`15` Integration Suites — `118` Default + `2` `#[ignore]` = `120` Crate Tests)
 
-The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`) plus `15` integration test suites (`101` default + `2` `#[ignore]` long stress sims = `103` integration tests):
+The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `trace_replay`), `5` `sim_probe` CLI validation unit tests (`src/bin/sim_probe.rs`), and `15` integration test suites (`101` default + `2` `#[ignore]` long stress sims = `103` integration tests):
 
 | Suite | Tests | What It Verifies |
 | --- | --- | --- |
@@ -27,10 +27,10 @@ The crate contains `12` library unit tests (`engine_sim`, `lib`, `metrics`, `tra
 ## Running the Harness
 
 ```bash
-# Run all default simulation & unit tests in this crate (113 tests)
+# Run all default simulation & unit tests in this crate (118 tests)
 cargo test -p audioshare-sim-tests
 
-# Include the 2 long-running #[ignore] stress simulations (115 tests)
+# Include the 2 long-running #[ignore] stress simulations (120 tests)
 cargo test -p audioshare-sim-tests -- --include-ignored
 
 # Run only the 23 release-blocking CI quality gates
@@ -46,4 +46,4 @@ cargo run --release -p audioshare-sim-tests --bin sim_probe
 - `src/metrics.rs` — SNR, THD, peak amplitude, glitch/discontinuity detection, and latency percentile calculators.
 - `src/signals.rs` — Deterministic test signal generators (multi-tone, swept sine, impulse, speech-like envelopes).
 - `src/trace_replay.rs` — Packet-arrival trace loader and deterministic replayer for captured Wi-Fi/BT jitter logs.
-- `src/bin/sim_probe.rs` — 20-scenario benchmark & impairment matrix runner emitting CSV metrics for cross-branch regression comparison.
+- `src/bin/sim_probe.rs` — 20-scenario benchmark & impairment matrix runner emitting CSV metrics for cross-branch regression comparison (plus 5 CLI flag-validation unit tests).

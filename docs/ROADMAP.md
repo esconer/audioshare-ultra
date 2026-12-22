@@ -116,7 +116,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(In Progress on `v1.3-refactor` — Prerequisite for `v2.0`)*
+## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Implemented on `v1.3-dev` · `1.2.0-beta.2`, Android `versionCode 30` — Prerequisite for `v2.0`)*
 
 Focused structural cleanup and remaining `v1.2` items to keep the codebase modular before adding `crates/video-engine`:
 
@@ -128,7 +128,7 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
 - [x] **Warm-Standby USB → Wi-Fi Cord-Pull Failover:** Caches host LAN Wi-Fi IP during USB playback in `ClientEngine` (`rebind.rs`, `lib.rs`) and Android (`UsbHandoffMonitor.kt`, `AudioEngineServiceHardware.kt`) with immediate ADB EOF link-loss signaling (`adb_bridge.rs`) for `<150 ms` Wi-Fi handshake recovery without active-active dual-transmit overhead.
 - [x] **Automated `LatencySonar` Chirp Room Calibration:** Added zero-alloc mono/stereo normalized cross-correlation lag estimator + `SonarCalibrationSession` (MAD/median outlier rejection, `[-50, 50]` ms trim) in `crates/protocol/src/sync_and_eq.rs`, deterministic `sim-tests`, and `as-ultra sonar --json` CLI support.
 - [x] **QR-to-Browser Zero-Install WebAudio Party Listener:** Added zero-extra-crate pure-Rust HTTP + RFC 6455 WebSocket PCM16 bridge (`crates/host-engine/src/web_listener.rs`, zero-alloc stack RT tap, pre-spawn `MAX_CLIENTS` cap) with embedded WebAudio player, Desktop GUI QR/URL card, and `as-ultra host --web-listener` CLI flag.
-- [x] **Phone-Side `<10 ms` AAudio Mic Sidetone:** Added lock-free `<10 ms` drop-oldest sidetone ring + soft-clipper + mandatory headset feedback lockout in `crates/android-jni/src/sidetone.rs` wired through JNI to `AudioEngineService.kt`, `AudioShareViewModel.kt`, `LiveStagePhoneMicCard.kt`, and `LiveStageScreen.kt`.
+- [x] **Phone-Side `<10 ms` AAudio Mic Sidetone:** Added lock-free `<10 ms` drop-oldest sidetone ring + soft-clipper + lazy shared-mode AAudio playback drain + mandatory headset feedback lockout in `crates/android-jni/src/sidetone.rs` (eliminating `SharedSidetoneQueue` aliasing UB) wired through JNI to `AudioEngineService.kt`, `AudioShareViewModel.kt`, `LiveStagePhoneMicCard.kt`, and `LiveStageScreen.kt`.
 - [x] **Desktop & Android Platform Polish:** Added panic-free Linux tray SNI/D-Bus capability detection + fallback (`tray.rs`), SMTC album-art dominant-color ambient aura (`media_metadata.rs` `|np_rgb=RRGGBB` strictly `<= 255 B` beacon-safe + Desktop/Android Listen Halo tinting), 1-click Windows Defender Firewall status pill + `"Check Firewall"` re-probe (`settings_views.rs`), and API 26–37 Android Home Screen Quick-Connect Widget (`QuickConnectWidgetProvider.kt`).
 - [x] **Cross-Branch DSP Optimization (`BauerCrossfeedFilter`):** Eliminated `+14.6%` cross-branch regression (`398.1 ns/sf` → `~217 ns/sf`, **~37% faster than `main`**).
 - [x] **Implemented for `v1.4` — Targeted `aarch64` NEON SIMD (`81bc137`, `af520b4`, `a350d93`):** Explicit NEON `vfmaq_f32` kernels for `ClockDriftResampler` sinc and `WSOLA PLC` plus optimized `x86_64` AVX2/AVX-512 sinc & WSOLA kernels (portable GPR VBR, `soft_limit_quiet`, and serial IIR filters kept portable); verified with `aarch64-unknown-linux-gnu` clippy (`-D warnings`) and 315 protocol tests.
@@ -137,7 +137,9 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
   - **Zero-Backend Manifest (`latest.json`):** Emitted by `release.yml` alongside `SHA256SUMS.txt`, GPG/Cosign signatures, and SLSA provenance on GitHub Releases (avoids API rate limits), HTTPS-pinned to `github.com/esconer/audioshare-ultra/releases/...` with mandatory SHA-256 + exact byte-size verification on Desktop.
   - **Desktop Install:** Standalone Windows `.exe` (rename running binary to `.old`, swap verified `.exe`, relaunch) and Linux `.AppImage` (atomic `rename()` over `$APPIMAGE`, relaunch); `.deb`/`.rpm` installs link to the GitHub Release rather than fighting the package manager.
   - **Android Install (`DownloadManager` — Zero Extra Permissions):** Enqueues the release APK in Android's native `DownloadManager` (`DIRECTORY_DOWNLOADS`, `VISIBILITY_VISIBLE_NOTIFY_COMPLETED`)—no `REQUEST_INSTALL_PACKAGES` and no storage permission on API 29–37 (browser fallback on API 26–28). User taps the completed notification and Android's Package Installer upgrades while enforcing release-keystore signature parity.
-- **Verification & Bug-Hunt Rollup (`5b1926c`):** Completed 3-pass (30-shard) bug hunt fixing `34` confirmed defects across protocol, host/client/JNI engines, WebAudio WebSocket framing, Android Compose/Service lifecycle, and Desktop GUI; verified `1,033` default workspace tests + `2` long `#[ignore]` stress sims (`1,035/1,035` passing, `1,053` total including `18` `#[ignore]` codec microbenches), `0` `clippy --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` parity across `main` / `v1.2-dev` / `v1.3-refactor`, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
+- [x] **Safeguarded Non-BT Auto Lip-Sync & Closeable Windows UI Cards (`7f4676e`, `202a8ce`, `0662d2c`):** Added safeguarded non-BT high-latency auto lip-sync with hysteresis, a closeable Windows BT VLC sync guidance card on the Broadcast tab, and a gated/closeable VB-Cable onboarding card on the `Phone -> PC` tab.
+- [x] **Formal Verification (`97293c4`):** Added `11` `#[cfg(kani)]` formal verification harnesses in `crates/protocol` (`7` in `wire.rs` + `4` in `lpc_lossless.rs`) covering wire parsing, replay/watermark invariants, DTX partitioning, and ADPCM/VBR/ZigZag bit-exactness.
+- **Verification & Bug-Hunt Rollup (`5b1926c` → `0662d2c`):** Completed the 3-pass (30-shard) bug hunt (`34` confirmed fixes) plus Rounds 1–4 security/regression audits and adversarial patch reviews; verified **`1,106` default workspace tests + `20` `#[ignore]` (`1,126` total: `18` codec microbenches + `2` long stress sims)**, **`11` Kani harnesses**, `0` `clippy --workspace --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` parity across `main` / `v1.2-dev` / `v1.3-dev`, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
 
 ## Future Audio, Performance & Hardening Backlog *(Planned — Post-`25fefa9`)*
 
@@ -157,7 +159,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 ### Protocol & Security Upgrades (Next Wire Revision)
 - [ ] **Per-Connection Salt for `ASULBYE1`:** Bind `SessionKey::sign_bye` to a handshake-negotiated session nonce (complementing the Round 4 per-`SocketAddr` `consumed_byes` guard from `aaac816`) to close the residual cross-peer spoof window when two Party peers share the same `feedback_seq`.
 - [ ] **Random `stream_epoch` for Phone Mic (`virtual_mic.rs`):** Include a per-start random epoch in phone-mic headers so restarted phone streams starting at `seq = 0` work without resetting `ReplayWindow` after `1.5 s` idle gaps.
-- [x] **Ephemeral QR Token for `WebListenerHub` (`web_listener.rs`):** Append a short random `?token=<hex>` to the browser QR URL to keep zero-install pairing frictionless while preventing unauthenticated LAN hosts from connecting to `/ws` on `0.0.0.0:<port>`.
+- [x] **Ephemeral QR Token for `WebListenerHub` (`ebf4fc6`, `0662d2c`):** Generates a 64-bit OS CSPRNG `?token=<16-hex-char>` per listener start validated via `subtle::ConstantTimeEq` (`ct_eq_bytes`) on `GET /`, `/index.html`, and `/ws`, with `Referrer-Policy: no-referrer`, `Connection: close` on errors, and no tokenless fallback URLs in GUI/CLI.
 
 ### Cross-Platform CI & Quality Gates
 - [ ] **Android JVM & `aarch64` NEON CI Coverage:** Add Gradle JVM unit tests for `MainActivity.isValidDeepLinkHostPort`, `QrScannerDialog`, and `AudioEngineService` host-state transitions, plus an ARM64/NEON test job so Kotlin and NEON WSOLA/sinc paths are continuously verified alongside Linux `x86_64`.
@@ -210,7 +212,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 
 ## Related Documentation
 
-- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.2.0` (`v1.2-dev`) and `v1.1.1`.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.3-dev` (`1.2.0-beta.2`), `v1.2.0` (`v1.2-dev`), and `v1.1.1`.
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.

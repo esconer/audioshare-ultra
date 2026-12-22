@@ -1,21 +1,21 @@
 # System Architecture & Wire v3 Protocol
 
-Architecture overview of **AudioShare Ultra** on `v1.3-refactor` (`wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
+Architecture overview of **AudioShare Ultra** on `v1.3-dev` (`1.2.0-beta.2`, Android `versionCode 30` · `wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
 
 ---
 
 ## 1. Workspace Layout (`7` Rust Crates + Android App)
 
-| Crate / Module | Responsibility | Key Modules (`v1.3-refactor`) |
+| Crate / Module | Responsibility | Key Modules (`v1.3-dev`) |
 | --- | --- | --- |
-| `crates/protocol` | Zero-allocation wire format, codecs, crypto, sequencer, DSP, transport & sonar | `wire.rs` (`0xA5` / `ASULCTR3` / `ASULCAP1`), `lpc_lossless.rs`, `opus_codec.rs`, `crypto.rs` (ChaCha20-Poly1305), `sequencer.rs` (`ZeroJitterSequencer`), `dsp.rs` (`ClockDriftResampler`, `BurstDecouplerRing`, `TruePeakLimiter`, `BauerCrossfeedFilter`, 3-band EQ, Night DRC), `sync_and_eq.rs` (`GroupSyncEstimator`, `LatencySonar`, `SonarCalibrationSession`), `transport.rs` (`PacketTransport`), `latency.rs`, `diagnostics.rs` |
-| `crates/host-engine` | Desktop audio capture, TX pacing, SmartAuto codec control, discovery, virtual mic & WebAudio bridge | `capture.rs` (WASAPI loopback / Process Loopback / PipeWire-PulseAudio), `control_plane.rs`, `dual_tier.rs`, `bt_optimization.rs`, `app_routing.rs`, `discovery_and_os.rs`, `hal.rs` (Audio/OS HAL traits + event-driven Linux `pactl subscribe`), `media_metadata.rs` (SMTC now-playing + `|np_rgb=RRGGBB`), `virtual_mic.rs`, `web_listener.rs` (pure-Rust HTTP + RFC 6455 WebSocket), `telemetry.rs` |
+| `crates/protocol` | Zero-allocation wire format, codecs, crypto, sequencer, DSP (`x86_64` AVX2/AVX-512 & `aarch64` NEON SIMD), transport, sonar & Kani formal proofs | `wire.rs` (`0xA5` / `ASULCTR3` / `ASULCAP1` + 7 `#[kani::proof]` harnesses), `lpc_lossless.rs` (+ 4 `#[kani::proof]` harnesses), `opus_codec.rs`, `crypto.rs` (ChaCha20-Poly1305 & `ct_eq_bytes` via `subtle::ConstantTimeEq`), `sequencer.rs` (`ZeroJitterSequencer`), `dsp.rs` (`ClockDriftResampler`, `BurstDecouplerRing`, `TruePeakLimiter`, `BauerCrossfeedFilter`, 3-band EQ, Night DRC), `sync_and_eq.rs` (`GroupSyncEstimator`, `LatencySonar`, `SonarCalibrationSession`), `transport.rs` (`PacketTransport`), `latency.rs`, `diagnostics.rs` |
+| `crates/host-engine` | Desktop audio capture, Dual-Tier TX pacing, SmartAuto codec control, discovery, virtual mic (RNNoise + PTT) & WebAudio bridge | `capture.rs` (WASAPI loopback / Process Loopback / PipeWire-PulseAudio), `control_plane.rs`, `dual_tier.rs`, `bt_optimization.rs`, `app_routing.rs`, `discovery_and_os.rs` (opt-in Virtual-Speaker-gated Windows volume mirror + Linux `pactl subscribe`), `hal.rs` (Audio/OS HAL traits), `media_metadata.rs` (SMTC/MPRIS2 now-playing + `|np_rgb=RRGGBB`), `virtual_mic.rs`, `web_listener.rs` (pure-Rust HTTP + RFC 6455 WebSocket with ephemeral `?token=` guard), `telemetry.rs` |
 | `crates/client-engine` | Unified RX pipeline, clock sync, Android AAudio & USB/Wi-Fi failover | `rx_core.rs` (shared desktop + Android JNI receive core), `clock_sync.rs`, `codec_dsp.rs`, `rebind.rs` & `adb_bridge.rs` (roam rebind + Warm-Standby USB → Wi-Fi cord-pull failover), `android_aaudio.rs`, `telemetry.rs` |
-| `crates/android-jni` | Rust ↔ Kotlin JNI bridge, Party TX & low-latency sidetone | `lib.rs`, `discovery_bridge.rs`, `party_tx.rs` (Phone-to-Phone Party broadcaster), `sidetone.rs` (`<10 ms` Android mic sidetone) |
-| `crates/desktop-gui` | Studio Console v4 (`egui` / `eframe`) | `main.rs`, `host_views.rs`, `client_views.rs`, `settings_views.rs`, `ui_widgets.rs`, `state.rs`, `settings.rs`, `os_worker.rs`, `tray.rs`, `vbcable.rs` |
+| `crates/android-jni` | Rust ↔ Kotlin JNI bridge, Party TX & low-latency sidetone | `lib.rs`, `discovery_bridge.rs`, `party_tx.rs` (Phone-to-Phone Party broadcaster), `sidetone.rs` (`<10 ms` Android mic sidetone with lazy shared-mode AAudio playback drain) |
+| `crates/desktop-gui` | Studio Console v4 (`egui` / `eframe`) | `main.rs`, `host_views.rs` (closeable Windows BT VLC sync card, gated VB-Cable card), `client_views.rs`, `settings_views.rs`, `ui_widgets.rs`, `state.rs`, `settings.rs`, `os_worker.rs`, `tray.rs`, `updater.rs` (opt-in `latest.json` verifier/installer), `vbcable.rs` |
 | `crates/cli` | Headless `clap` 4 CLI (`as-ultra`) | `main.rs` (`host`, `client`, `benchmark`, `soak`, `discover`, `sonar`, `--web-listener`, `--json`) |
 | `crates/sim-tests` | Offline deterministic simulation & CI quality gate harness | `engine_sim.rs`, `metrics.rs`, `signals.rs`, `trace_replay.rs`, `bin/sim_probe.rs`, and `15` integration suites |
-| `android/` | Native Android app (Kotlin + Jetpack Compose, API `26–37`) | `AudioEngineService*` (`Hardware`, `Models`, `Notification`, `PartyCast`), `UsbHandoffMonitor.kt`, `PhoneAudioCaster.kt`, `QuickConnectTileService.kt`, `QuickConnectWidgetProvider.kt`, `LiveStage*` cards, `HostPinStore.kt`, `WakeOnLanHelper.kt` |
+| `android/` | Native Android app (Kotlin + Jetpack Compose, API `26–37`) | `AudioEngineService*` (`Hardware`, `Models`, `Notification`, `PartyCast`), `UsbHandoffMonitor.kt`, `PhoneAudioCaster.kt`, `QuickConnectTileService.kt`, `QuickConnectWidgetProvider.kt`, `LiveStage*` cards, `HostPinStore.kt`, `UpdateChecker.kt`, `WakeOnLanHelper.kt` |
 
 ---
 
@@ -24,15 +24,17 @@ Architecture overview of **AudioShare Ultra** on `v1.3-refactor` (`wire v3` / `0
 - **Ports:**
   - `65530/UDP` (or `127.0.0.1:65530` via `adb reverse` TCP): PC → Client audio & control (`wire v3`).
   - `65531/UDP`: LAN host discovery beacons (`DiscoveryBeacon` / `DiscoveryScanner`).
-  - `65532/UDP` (or `127.0.0.1:65532` via `adb reverse` TCP): Phone → PC inbound microphone stream.
-  - Ephemeral or user-selected TCP port (`--web-listener <PORT>`, `0` = ephemeral): Optional zero-install Browser WebAudio Party Listener (`GET /` + `GET /ws`).
+  - `65532/UDP` (or `127.0.0.1:65532` via `adb reverse` TCP): Phone → PC inbound microphone stream (`PhoneMicReceiver` with replay window, RNNoise, and click-free PTT).
+  - Ephemeral or user-selected TCP port (`--web-listener <PORT>`, `0` = ephemeral): Optional zero-install Browser WebAudio Party Listener (`GET /?token=<hex>` + `GET /ws?token=<hex>`).
 - **Audio Framing:** `48 kHz` stereo, `2.5 ms` base subframe (`120` stereo frames = `240` samples).
-  - **Lossless Path:** Zero-lookahead 16-bit (or 24-bit Studio Master) LPC with ADPCM FEC (`ADPCM_FEC_BYTES`) for single-packet healing.
+  - **Lossless Path:** Zero-lookahead 16-bit (or 24-bit Studio Master) LPC with ADPCM/LPC-RED FEC (`ADPCM_FEC_BYTES` / `TAG_LPC_RED`) for single-packet healing.
   - **Adaptive Opus RLD Path:** `2.5 ms`, `5.0 ms`, or `10.0 ms` constrained VBR Opus RLD with adaptive RED interleaving (`(1,2)` / `(1,3)` / `(1,4)` / `(2,6)`).
 - **Control & Capability Frames:**
-  - `ASULCTR3` carries RTT pings, receiver telemetry (`true_loss`, `jitter_p95`, `scan_shield`, `bt_10ms_gate`), `StreamPreset` signaling, `GroupSyncEstimator` group delay alignment, and SMTC now-playing metadata (`|np_rgb=RRGGBB` album-art aura).
+  - `ASULCTR3` carries RTT pings, receiver telemetry (`true_loss`, `jitter_p95`, `scan_shield`, `bt_10ms_gate`), `StreamPreset` signaling (`ASULHST3`), `GroupSyncEstimator` group delay alignment, and SMTC/MPRIS2 now-playing metadata (`|np_rgb=RRGGBB` album-art aura).
   - `ASULCAP1` (`0x80` capability frame) negotiates `v1.3+` optional extensions cleanly while remaining wire-compatible with `v1.1`/`v1.2` `wire v3` peers. Legacy `v1.0.x` (`wire v2` / `0xA4` / `ASULCTR2`) peers are rejected with a clear mismatch banner.
-- **Security:** Optional Pairing PIN derives a ChaCha20-Poly1305 AEAD `SessionKey` protecting audio, control, and Phone Mic datagrams with replay-window validation.
+- **Security:**
+  - Optional Pairing PIN derives a ChaCha20-Poly1305 AEAD `SessionKey` protecting audio, control, `ASULBYE1` (per-peer replay-guarded), and Phone Mic datagrams with replay-window validation.
+  - `WebListenerHub` generates a 64-bit OS CSPRNG `?token=<16-hex-char>` per listener start (validated in constant time via `audioshare_protocol::crypto::ct_eq_bytes` before WebSocket upgrade), serves `200 OK` HTML with `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and closes error responses with `Connection: close`.
 
 ---
 
@@ -40,21 +42,37 @@ Architecture overview of **AudioShare Ultra** on `v1.3-refactor` (`wire v3` / `0
 
 ### Host TX Pipeline (`crates/host-engine`)
 1. **Capture (`capture.rs` & `hal.rs`):** Captures 48 kHz stereo PCM via Windows WASAPI Loopback (or Process Loopback for per-app isolation) or Linux PipeWire/PulseAudio (`pactl subscribe` event-driven routing and virtual speaker guards).
-2. **SmartAuto & Dual-Tier Engine (`dual_tier.rs`, `bt_optimization.rs`):** Evaluates receiver feedback (`true_loss`, `jitter_p95`, `bt_10ms_gate`, `scan_shield`) with 15 s dwell and anti-flap hysteresis to switch smoothly between bit-perfect LPC and Opus RLD + adaptive RED.
+2. **SmartAuto & Dual-Tier Engine (`dual_tier.rs`, `bt_optimization.rs`):** Maintains separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so lossy wireless peers never force wired USB or clean 5 GHz peers to downgrade, evaluating receiver feedback (`true_loss`, `jitter_p95`, `bt_10ms_gate`, `scan_shield`) with 15 s dwell and anti-flap hysteresis.
 3. **Transport (`transport.rs` & `web_listener.rs`):** Sends paced packets over `PacketTransport` (UDP LAN/USB-Tether or `TCP_NODELAY` `adb reverse`) and optionally fans out interleaved `i16` 48 kHz stereo PCM over pure-Rust RFC 6455 WebSockets (`web_listener.rs`, up to 16 browser clients with bounded 100-frame ~250 ms queues so slow browsers never backpressure the RT TX thread).
 
 ### Unified Client RX Pipeline (`crates/client-engine/src/rx_core.rs`)
 Both the Desktop RX client and Android JNI engine share `RxCore`:
-1. **Transport & Failover (`rebind.rs`, `adb_bridge.rs`, `UsbHandoffMonitor.kt`):** Handles AP roam socket rebinds and **Warm-Standby USB → Wi-Fi cord-pull failover** so unplugging a USB cable transitions seamlessly back to Wi-Fi without dropping playback.
+1. **Transport & Failover (`rebind.rs`, `adb_bridge.rs`, `UsbHandoffMonitor.kt`):** Handles AP roam socket rebinds, USB-C fast-rebind handoff, and **Warm-Standby USB → Wi-Fi cord-pull failover** so unplugging a USB cable transitions seamlessly back to Wi-Fi without dropping playback.
 2. **Jitter & Loss Healing (`ZeroJitterSequencer`):** RFC 1982 wraparound-safe packet ordering, LPC-FEC and Opus RED healing, `scan_shield` arming/smooth decay for Android background Wi-Fi scans, and `GroupSyncEstimator` multi-room delay padding.
-3. **Drift & Studio DSP (`ClockDriftResampler`, `codec_dsp.rs`, `dsp.rs`):** Lock-free fractional resampling for host/client crystal drift, 3-band parametric EQ (`90 Hz`, `2.5 kHz`, `10 kHz`), Night Mode DRC, `BauerCrossfeedFilter`, channel-role routing, `TruePeakLimiter`, 1 kHz speaker ping, and 30-second atomic WAV snapshot ring.
-4. **Output (`android_aaudio.rs` / desktop audio backend):** AAudio Exclusive MMAP (`~5 ms` hardware path) on Android with automatic fallback to Shared Mixer for Dolby Atmos or Bluetooth A2DP, plus `<10 ms` local mic sidetone (`crates/android-jni/src/sidetone.rs`) during Phone Mic sessions.
+3. **Drift & Studio DSP (`ClockDriftResampler`, `codec_dsp.rs`, `dsp.rs`):** Lock-free fractional resampling (`x86_64` AVX2/AVX-512 and `aarch64` NEON `vfmaq_f32` kernels for sinc & WSOLA PLC), 3-band parametric EQ (`90 Hz`, `2.5 kHz`, `10 kHz`), Night Mode DRC, `BauerCrossfeedFilter`, channel-role routing, `TruePeakLimiter`, 1 kHz speaker ping, and 30-second atomic WAV snapshot ring.
+4. **Output (`android_aaudio.rs` / desktop audio backend):** AAudio Exclusive MMAP (`~5 ms` hardware path) on Android with automatic fallback to Shared Mixer for Dolby Atmos or Bluetooth A2DP, plus `<10 ms` local mic sidetone (`crates/android-jni/src/sidetone.rs`, lazy shared-mode AAudio playback drain with mandatory headset feedback lockout) during Phone Mic sessions.
 
 ### Acoustic `LatencySonar` Calibration (`crates/protocol/src/sync_and_eq.rs`)
 `LatencySonar` generates band-limited chirp pulses and estimates acoustic round-trip lag via normalized cross-correlation; `SonarCalibrationSession` aggregates multi-ping measurements with outlier rejection to calibrate speaker/Bluetooth lip-sync delay (exercised via `as-ultra sonar` and `v1_3_sonar_and_transport`).
 
+### Opt-In Auto-Update Architecture (`updater.rs`, `UpdateChecker.kt`)
+- Strictly opt-in (`auto_check_updates` default `false`; zero outbound requests when off, max 1 idle check per 24 h when on).
+- Reads `latest.json` pinned to `github.com/esconer/audioshare-ultra/releases/...` (strict `schema_version == 1`).
+- Desktop (`updater.rs`) verifies SHA-256 and exact byte size before swapping standalone `.exe` / `.AppImage` binaries; Android (`UpdateChecker.kt`) delegates to native `DownloadManager` with zero extra install/storage permissions on API 29–37.
+
 ---
 
-## 4. Verification & Simulation Architecture
+## 4. Verification, Formal Proofs & Simulation Architecture
 
-The workspace maintains **`1,053` tests** (`1,033` default + `20` `#[ignore]`) across all 7 crates, including **`15` integration suites** in `crates/sim-tests` (`23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, and the `sim_probe` 20-scenario CSV regression harness). See [`crates/sim-tests/README.md`](../crates/sim-tests/README.md) for the full suite inventory.
+- **Workspace Test Suite (`1,126` total: `1,106` default + `20` `#[ignore]`):**
+  - `audioshare-protocol`: `320` default + `18` `#[ignore]` microbenches (`338`)
+  - `audioshare-host-engine`: `264`
+  - `audioshare-client-engine`: `171`
+  - `audioshare-desktop-gui`: `111`
+  - `audioshare-android-jni`: `86`
+  - `audioshare-cli`: `36`
+  - `audioshare-sim-tests`: `118` default + `2` `#[ignore]` stress sims (`120`, including `15` integration suites, `23` release-blocking CI quality gates, property-based engine invariants, real-world Wi-Fi/BT trace replay, and the `sim_probe` 20-scenario CSV regression harness).
+- **Formal Verification (`11` `#[cfg(kani)]` Harnesses in `crates/protocol`):**
+  - `wire.rs` (7 proofs): feedback `seq == 0` rejection, replay rejection, jump bitmap reset, merge watermark, DTX silent/pre-DTX guard partition, `WireHeader` roundtrip, and panic-free `ParsedPacket::parse` over arbitrary bytes.
+  - `lpc_lossless.rs` (4 proofs): ADPCM fast-vs-scalar equivalence, ADPCM step invariants, VBR encoder `w3` fast-vs-scalar equivalence, and ZigZag roundtrip.
+- See [`crates/sim-tests/README.md`](../crates/sim-tests/README.md) for the full simulation suite inventory.
