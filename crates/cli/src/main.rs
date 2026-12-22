@@ -815,10 +815,11 @@ fn run_host_cmd(args: &HostArgs) {
                     .first()
                     .map(|i| i.ip.to_string())
                     .unwrap_or_else(|| "127.0.0.1".to_string());
-                let url = host
-                    .web_listener_url(&display_ip)
-                    .unwrap_or_else(|| format!("http://{display_ip}:{bound_port}/"));
-                println!("[+] WebAudio Browser Listener: {url} (port {bound_port})");
+                if let Some(url) = host.web_listener_url(&display_ip) {
+                    println!("[+] WebAudio Browser Listener: {url} (port {bound_port})");
+                } else {
+                    eprintln!("[!] Warning: WebAudio Browser Listener bound port {bound_port} but URL/token is unavailable");
+                }
             }
             Err(e) => {
                 eprintln!("[!] Warning: failed to start --web-listener on port {port}: {e}");

@@ -23,7 +23,7 @@ use super::state::{
 use super::state::{
     format_client_v3_telemetry, format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
-    format_phone_mic_auth_banner, format_web_listener_client_count, format_web_listener_url,
+    format_phone_mic_auth_banner, format_web_listener_client_count,
     is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint, ActiveModal,
     WorkspaceTab, DEFAULT_GROUP_SYNC_TRIM_MS,
 };
@@ -306,10 +306,6 @@ impl AudioShareApp {
         }
 
         #[cfg(target_os = "windows")]
-        if bt_delay <= 40 {
-            self.bt_lipsync_card_dismissed = false;
-        }
-        #[cfg(target_os = "windows")]
         if should_show_windows_bt_sync_card(bt_delay, self.bt_lipsync_card_dismissed) {
             let offset_ms = u32::from(if total_lipsync > 0 {
                 total_lipsync
@@ -319,13 +315,20 @@ impl AudioShareApp {
             ui.add_space(6.0);
             uw::studio_card(ui, dark, |ui| {
                 ui.horizontal(|ui| {
-                    uw::status_pill(
-                        ui,
-                        &format!(
-                            "Bluetooth headset delay ({bt_delay} ms — no auto audio sync on Windows)"
-                        ),
-                        p.warn_bg,
-                        p.warn_fg,
+                    let content_w = (ui.available_width() - 28.0).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            uw::status_pill(
+                                ui,
+                                &format!(
+                                    "Bluetooth headset delay ({bt_delay} ms — no auto audio sync on Windows)"
+                                ),
+                                p.warn_bg,
+                                p.warn_fg,
+                            );
+                        },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1270,14 +1273,11 @@ impl AudioShareApp {
             });
 
             if let Some(port) = active_port {
-                let url = primary_ip
-                    .as_deref()
-                    .and_then(|ip| {
-                        self.host_engine
-                            .as_ref()
-                            .and_then(|h| h.web_listener_url(ip))
-                    })
-                    .or_else(|| primary_ip.as_deref().map(|ip| format_web_listener_url(ip, port)));
+                let url = primary_ip.as_deref().and_then(|ip| {
+                    self.host_engine
+                        .as_ref()
+                        .and_then(|h| h.web_listener_url(ip))
+                });
 
                 if let Some(url) = url {
                     ui.add_space(6.0);
@@ -1415,10 +1415,11 @@ impl AudioShareApp {
             ui.add_space(6.0);
         }
 
-        // Windows VB-Cable status & onboarding helper (only when trying Virtual Mic)
+        // Windows VB-Cable status & onboarding helper (only when actively using Virtual Mic or on VB-Cable error)
         #[cfg(target_os = "windows")]
         if should_show_vbcable_onboarding_card(
-            self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls,
+            self.phone_mic_receiver.is_some()
+                && self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls,
             &self.phone_rx_status,
             self.vbcable_card_dismissed,
         ) {

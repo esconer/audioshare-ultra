@@ -415,20 +415,8 @@ fn generate_ephemeral_token() -> String {
     out
 }
 
-/// Constant-time equality comparison for ASCII/UTF-8 token byte slices.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// Validate the `?token=<hex>` query parameter in constant time.
-/// Rejects missing, empty, or duplicated `token` parameters.
+/// Rejects missing, empty, bare, or duplicated `token` parameters.
 fn is_valid_query_token(query: Option<&str>, expected_token: &str) -> bool {
     let Some(query) = query else {
         return false;
@@ -438,16 +426,21 @@ fn is_valid_query_token(query: Option<&str>, expected_token: &str) -> bool {
     }
     let mut found: Option<&str> = None;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "token" {
+        match pair.split_once('=') {
+            Some(("token", v)) => {
                 if found.is_some() {
                     return false;
                 }
                 found = Some(v);
             }
+            None if pair == "token" => return false,
+            _ => {}
         }
     }
-    found.is_some_and(|tok| !tok.is_empty() && constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
+    found.is_some_and(|tok| {
+        !tok.is_empty()
+            && audioshare_protocol::crypto::ct_eq_bytes(tok.as_bytes(), expected_token.as_bytes())
+    })
 }
 
 impl RunningWebListener {
@@ -810,19 +803,23 @@ fn handle_connection(
     };
 
     if method != "GET" {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return;
     }
 
     match route_path {
         "/" | "/index.html" => {
             if !is_valid_query_token(query, &expected_token) {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 return;
             }
             let body = EMBEDDED_PLAYER_HTML.as_bytes();
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(header.as_bytes());
@@ -830,7 +827,9 @@ fn handle_connection(
         }
         "/ws" => {
             if !is_valid_query_token(query, &expected_token) {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 return;
             }
             let is_upgrade = extract_header(&req, "upgrade")
@@ -839,7 +838,9 @@ fn handle_connection(
             let has_conn_upgrade = has_connection_upgrade(&req);
             let ws_key = extract_header(&req, "sec-websocket-key").filter(|v| !v.is_empty());
             let (true, true, Some(ws_key)) = (is_upgrade, has_conn_upgrade, ws_key) else {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 return;
             };
             let is_version_13 = extract_header(&req, "sec-websocket-version")
@@ -847,12 +848,14 @@ fn handle_connection(
                 .unwrap_or(false);
             if !is_version_13 {
                 let _ = stream.write_all(
-                    b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n",
+                    b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 return;
             }
             if !is_valid_ws_origin(&req) {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 return;
             }
             let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
@@ -861,7 +864,7 @@ fn handle_connection(
                 let mut guard = clients.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() >= MAX_CLIENTS {
                     let _ = stream.write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                     return;
                 }
@@ -976,7 +979,9 @@ fn handle_connection(
             has_clients.store(count > 0, Ordering::Relaxed);
         }
         _ => {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         }
     }
 }
@@ -1349,6 +1354,47 @@ mod tests {
             Sec-WebSocket-Version: 13\r\n\r\n";
         assert!(send_http_request(ws_dup_tok).starts_with("HTTP/1.1 403 Forbidden"));
 
+        // Bare duplicate `token` without `=`, empty duplicate, double-?, uppercase, percent-encoded, fragment, off-by-one length
+        for bad_q in [
+            "token=0123456789abcdef&token",
+            "token&token=0123456789abcdef",
+            "token=0123456789abcdef&token=",
+            "?token=0123456789abcdef",
+            "token=0123456789ABCDEF",
+            "token=%30123456789abcdef",
+            "token=0123456789abcdef#frag",
+            "token=0123456789abcde",
+            "token=0123456789abcdef0",
+        ] {
+            assert!(
+                !is_valid_query_token(Some(bad_q), TEST_TOKEN),
+                "expected rejection for query={bad_q:?}"
+            );
+        }
+
+        // /index.html requires valid token and sets Referrer-Policy + Cache-Control
+        let idx_no_tok = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        let idx_no_tok_resp = send_http_request(idx_no_tok);
+        assert!(idx_no_tok_resp.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(idx_no_tok_resp.contains("Connection: close"));
+
+        let idx_ok = "GET /index.html?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        let idx_ok_resp = send_http_request(idx_ok);
+        assert!(idx_ok_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(idx_ok_resp.contains("Referrer-Policy: no-referrer"));
+        assert!(idx_ok_resp.contains("Cache-Control: no-store"));
+
+        // Path normalization variants must 404 even with a valid token
+        for bad_path in ["/ws/", "//ws", "/./ws", "//"] {
+            let req = format!(
+                "GET {bad_path}?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"
+            );
+            assert!(
+                send_http_request(&req).starts_with("HTTP/1.1 404 Not Found"),
+                "expected 404 for {bad_path}"
+            );
+        }
+
         let ws_ok = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
@@ -1376,9 +1422,30 @@ mod tests {
             Some(format!("http://[::1]:{p1}/?token={t1}").as_str())
         );
 
-        let _p2 = hub.start(0).expect("second start");
+        let p2 = hub.start(0).expect("second start");
         let t2 = hub.token().expect("token after restart");
         assert_ne!(t1, t2, "token must rotate on every start()");
+
+        // Old token t1 must be rejected with 403 on the restarted listener.
+        let mut old_tok_conn = TcpStream::connect(("127.0.0.1", p2)).expect("connect restarted listener");
+        old_tok_conn
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        old_tok_conn
+            .write_all(
+                format!(
+                    "GET /?token={t1} HTTP/1.1\r\nHost: 127.0.0.1:{p2}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp = String::new();
+        old_tok_conn.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "old token t1 should be rejected after restart, got: {resp}"
+        );
+
         hub.stop();
         assert!(hub.token().is_none());
     }

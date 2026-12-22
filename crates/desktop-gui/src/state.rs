@@ -735,6 +735,7 @@ pub(crate) fn should_recommend_group_sync(client_count: usize, enable_group_sync
 
 /// Format the LAN/localhost HTTP URL for the zero-install WebAudio Party Listener.
 /// Properly wraps bare IPv6 addresses in brackets and trims whitespace.
+#[cfg(test)]
 pub(crate) fn format_web_listener_url(host_ip: &str, port: u16) -> String {
     let ip = host_ip.trim();
     if ip.contains(':') && !ip.starts_with('[') {

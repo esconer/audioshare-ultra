@@ -6036,6 +6036,22 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
     unauth.read_to_string(&mut unauth_resp).unwrap();
     assert!(unauth_resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={unauth_resp}");
 
+    let mut unauth_ws = TcpStream::connect(("127.0.0.1", port)).expect("connect unauth GET /ws");
+    unauth_ws
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    unauth_ws
+        .write_all(
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .unwrap();
+    let mut unauth_ws_resp = String::new();
+    unauth_ws.read_to_string(&mut unauth_ws_resp).unwrap();
+    assert!(
+        unauth_ws_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "ws_resp={unauth_ws_resp}"
+    );
+
     // 1. GET /?token=<hex> serves valid HTML5 WebAudio player page.
     let mut http = TcpStream::connect(("127.0.0.1", port)).expect("connect GET /");
     http.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

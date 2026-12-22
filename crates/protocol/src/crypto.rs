@@ -124,6 +124,12 @@ impl SessionHandshakeSalt {
         true
     }
 }
+/// Constant-time byte-slice equality backed by `subtle::ConstantTimeEq`.
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
 /// Recommended upper bound between [`SessionKey::rotate_session_salt`] calls
 /// (30 minutes), safely below the ~71.58-minute `u32` microsecond wrap.
 pub const RECOMMENDED_SALT_ROTATION_SECS: u64 = 30 * 60;
@@ -533,6 +539,14 @@ impl Drop for ZeroizingSessionKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ct_eq_bytes_matches_and_rejects_mismatches() {
+        assert!(ct_eq_bytes(b"0123456789abcdef", b"0123456789abcdef"));
+        assert!(!ct_eq_bytes(b"0123456789abcdef", b"0123456789abcde0"));
+        assert!(!ct_eq_bytes(b"0123456789abcdef", b"0123456789abcde"));
+        assert!(ct_eq_bytes(b"", b""));
+    }
     use crate::wire::{CodecMode, HEADER_LEN};
 
     fn header() -> WireHeader {

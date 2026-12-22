@@ -24,13 +24,29 @@ impl AudioShareApp {
 
         ui.add_space(6.0);
         if self.is_vbcable_initial_scan_pending() {
-            ui.horizontal_wrapped(|ui| {
-                uw::status_pill(
-                    ui,
-                    "Scanning for VB-Cable…",
-                    uw::with_alpha(p.sig_cyan, 28),
-                    p.sig_cyan,
+            ui.horizontal(|ui| {
+                let content_w = (ui.available_width() - 28.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, 0.0),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        uw::status_pill(
+                            ui,
+                            "Scanning for VB-Cable…",
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                    },
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Dismiss VB-Cable card")
+                        .clicked()
+                    {
+                        self.vbcable_card_dismissed = true;
+                    }
+                });
             });
             return;
         }
@@ -40,71 +56,95 @@ impl AudioShareApp {
 
         match status.state {
             VbCableOnboardingState::InstalledAndSelected => {
-                ui.horizontal_wrapped(|ui| {
-                    uw::status_pill(ui, &pill_label, p.ok_bg, p.ok_fg);
-                    let scan_lbl = if self.vbcable_scan_in_flight {
-                        "Scanning…"
-                    } else {
-                        "Re-scan Audio Devices"
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.vbcable_scan_in_flight,
-                            egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
-                        )
-                        .clicked()
-                    {
-                        self.dispatch_vbcable_scan(&ctx);
-                    }
+                ui.horizontal(|ui| {
+                    let content_w = (ui.available_width() - 28.0).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            uw::status_pill(ui, &pill_label, p.ok_bg, p.ok_fg);
+                            let scan_lbl = if self.vbcable_scan_in_flight {
+                                "Scanning…"
+                            } else {
+                                "Re-scan Audio Devices"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !self.vbcable_scan_in_flight,
+                                    egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
+                                )
+                                .clicked()
+                            {
+                                self.dispatch_vbcable_scan(&ctx);
+                            }
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Dismiss VB-Cable card")
+                            .clicked()
+                        {
+                            self.vbcable_card_dismissed = true;
+                        }
+                    });
                 });
             }
             VbCableOnboardingState::InstalledNotSelected { device_name } => {
                 uw::studio_card(ui, dark, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let allow_vs_select = Self::vbcable_card_allows_virtual_speaker_select(tab);
-                        let (badge_label, badge_bg, badge_fg) = if allow_vs_select {
-                            (
-                                pill_label.clone(),
-                                uw::with_alpha(p.sig_cyan, 28),
-                                p.sig_cyan,
-                            )
-                        } else {
-                            (
-                                format!("VB-Cable Ready · {device_name}"),
-                                p.ok_bg,
-                                p.ok_fg,
-                            )
-                        };
-                        uw::status_pill(ui, &badge_label, badge_bg, badge_fg);
-                        if allow_vs_select
-                            && ui
-                                .button(
-                                    egui::RichText::new("Select VB-Cable Output")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(p.ink_primary),
-                                )
-                                .on_hover_text(
-                                    "Enable Virtual Speaker routing using the highest-priority VB-Cable endpoint",
-                                )
-                                .clicked()
-                        {
-                            self.select_vbcable_output(device_name, Some(&ctx));
-                        }
-                        let scan_lbl = if self.vbcable_scan_in_flight {
-                            "Scanning…"
-                        } else {
-                            "Re-scan Audio Devices"
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.vbcable_scan_in_flight,
-                                egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
-                            )
-                            .clicked()
-                        {
-                            self.dispatch_vbcable_scan(&ctx);
-                        }
+                    ui.horizontal(|ui| {
+                        let content_w = (ui.available_width() - 28.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                            |ui| {
+                                let allow_vs_select =
+                                    Self::vbcable_card_allows_virtual_speaker_select(tab);
+                                let (badge_label, badge_bg, badge_fg) = if allow_vs_select {
+                                    (
+                                        pill_label.clone(),
+                                        uw::with_alpha(p.sig_cyan, 28),
+                                        p.sig_cyan,
+                                    )
+                                } else {
+                                    (
+                                        format!("VB-Cable Ready · {device_name}"),
+                                        p.ok_bg,
+                                        p.ok_fg,
+                                    )
+                                };
+                                uw::status_pill(ui, &badge_label, badge_bg, badge_fg);
+                                if allow_vs_select
+                                    && ui
+                                        .button(
+                                            egui::RichText::new("Select VB-Cable Output")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.ink_primary),
+                                        )
+                                        .on_hover_text(
+                                            "Enable Virtual Speaker routing using the highest-priority VB-Cable endpoint",
+                                        )
+                                        .clicked()
+                                {
+                                    self.select_vbcable_output(device_name, Some(&ctx));
+                                }
+                                let scan_lbl = if self.vbcable_scan_in_flight {
+                                    "Scanning…"
+                                } else {
+                                    "Re-scan Audio Devices"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.vbcable_scan_in_flight,
+                                        egui::Button::new(egui::RichText::new(scan_lbl).size(11.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.dispatch_vbcable_scan(&ctx);
+                                }
+                            },
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("×")
@@ -120,16 +160,14 @@ impl AudioShareApp {
             VbCableOnboardingState::NotDetected => {
                 uw::studio_card(ui, dark, |ui| {
                     ui.horizontal(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            uw::status_pill(ui, &pill_label, p.warn_bg, p.warn_fg);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Install free VB-Cable to mute PC speakers automatically or enable Phone Virtual Mic.",
-                                )
-                                .size(11.5)
-                                .color(p.muted_text),
-                            );
-                        });
+                        let content_w = (ui.available_width() - 28.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                            |ui| {
+                                uw::status_pill(ui, &pill_label, p.warn_bg, p.warn_fg);
+                            },
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("×")
@@ -140,6 +178,14 @@ impl AudioShareApp {
                             }
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Install free VB-Cable to mute PC speakers automatically or enable Phone Virtual Mic.",
+                        )
+                        .size(11.5)
+                        .color(p.muted_text),
+                    );
                     ui.add_space(4.0);
                     for step in VbCableStatus::onboarding_steps() {
                         ui.label(

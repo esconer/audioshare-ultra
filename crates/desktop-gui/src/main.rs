@@ -697,6 +697,7 @@ impl AudioShareApp {
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
             self.web_listener_port = None;
+            self.bt_lipsync_card_dismissed = false;
             if self.lipsync_tracker.should_apply(0) {
                 apply_automatic_video_lipsync_offset_ms(0);
             }
@@ -1404,6 +1405,9 @@ impl eframe::App for AudioShareApp {
             // Include Wi-Fi FIFO and packetization, not just the raw A2DP
             // estimate, so video lands in sync with the audible stream.
             let total_lipsync_ms = host.telemetry.video_lipsync_offset_ms();
+            if host.telemetry.max_client_bt_delay_ms.load(Ordering::Relaxed) <= 40 {
+                self.bt_lipsync_card_dismissed = false;
+            }
 
             if self.last_rate_calc.elapsed() >= Duration::from_secs(1) {
                 let dt = self.last_rate_calc.elapsed().as_secs_f32().max(0.1);
