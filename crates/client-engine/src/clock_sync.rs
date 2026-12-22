@@ -1137,6 +1137,39 @@ pub fn update_scan_shield(
     false
 }
 
+/// Minimum forward jump span (90 ms, matching `base_wifi_ceiling(false, 4)`)
+/// that promotes a non-BT `LiveJump` to arm `scan_shield` when recent loss/RED
+/// recovery is active (`last_loss_permille > 0`).
+pub const SCAN_SHIELD_RED_BURST_MIN_DELTA_SF: i16 = 36;
+
+/// Returns the effective stall span passed to [`update_scan_shield`] when a
+/// live-edge jump occurs.
+///
+/// On non-BT Wi-Fi with active loss/RED (`last_loss_permille > 0`), a live-edge
+/// jump whose forward span reaches at least 90 ms (`d_max >= 36 sf`) after at
+/// least 40 ms of starvation (`pre_batch_empty_ticks >= 16`) indicates a harsh
+/// bursting link rather than an isolated jitter glitch. Promoting the span to
+/// `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (48 sf / 120 ms) closes the 90-120 ms
+/// blind spot that otherwise causes repeated `LiveJump`s.
+#[inline]
+pub fn live_jump_scan_shield_span(
+    bt_active: bool,
+    pre_batch_empty_ticks: u16,
+    d_max: i16,
+    last_loss_permille: u16,
+) -> u16 {
+    let stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
+    let red_burst_jump = !bt_active
+        && last_loss_permille > 0
+        && d_max >= SCAN_SHIELD_RED_BURST_MIN_DELTA_SF
+        && pre_batch_empty_ticks >= 16;
+    if red_burst_jump {
+        stall_span.max(SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS)
+    } else {
+        stall_span
+    }
+}
+
 /// Returns `true` when recovering from a `>= 40 ms` live-edge blackout where
 /// jumping `next_play_seq` to `base_seq` avoids replaying a long PLC gap.
 /// Suppressed while `scan_shield` is active or while `seq_delta` fits within
@@ -1545,6 +1578,32 @@ mod r2_t01_tests {
         assert_eq!(tracker.last_tx_timestamp_us(), 15_000);
         tracker.reset();
         assert_eq!(tracker.last_tx_timestamp_us(), 0);
+    }
+
+    #[test]
+    fn live_jump_scan_shield_span_promotes_only_non_bt_red_bursts() {
+        // Non-BT with active loss/RED, >= 16 empty ticks, d_max >= 36 sf -> promoted to 48 sf.
+        assert_eq!(
+            live_jump_scan_shield_span(false, 20, 40, 71),
+            SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+        );
+        // Exact boundary values.
+        assert_eq!(
+            live_jump_scan_shield_span(false, 16, SCAN_SHIELD_RED_BURST_MIN_DELTA_SF, 1),
+            SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+        );
+        // Clean link (loss_permille == 0) must NOT promote.
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 0), 40);
+        // Short starvation (< 16 empty ticks) must NOT promote.
+        assert_eq!(live_jump_scan_shield_span(false, 15, 40, 100), 40);
+        // Short jump delta (< 36 sf) must NOT promote.
+        assert_eq!(live_jump_scan_shield_span(false, 20, 35, 100), 35);
+        // Already >= 48 sf preserves larger span.
+        assert_eq!(live_jump_scan_shield_span(false, 55, 62, 100), 62);
+        // Negative d_max never underflows or wraps.
+        assert_eq!(live_jump_scan_shield_span(false, 20, -10, 100), 20);
+        // BT keeps existing stall_span unchanged.
+        assert_eq!(live_jump_scan_shield_span(true, 20, 40, 100), 40);
     }
 }
 

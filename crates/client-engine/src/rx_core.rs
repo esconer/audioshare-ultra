@@ -27,7 +27,8 @@ use super::clock_sync::{
     disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling, fifo_target_subframes,
     gaming_base_target_subframes, hal_burst_margin_for_link,
     in_flight_wait_for_cushion, is_contiguous_clump_continuation, is_link_jittering,
-    late_drop_cushion_lift_subframes, medium_blackout_relock_cushion,
+    late_drop_cushion_lift_subframes, live_jump_scan_shield_span,
+    medium_blackout_relock_cushion,
     plc_emergency_watermark_samples, resync_ahead_subframes, resync_behind_subframes,
     should_advance_client_playhead, should_arm_medium_blackout_relock, should_hold_missing_slot,
     should_jump_live_edge_blackout, should_relock_medium_blackout,
@@ -899,13 +900,18 @@ impl RxCore {
                 Some(now + MEDIUM_BLACKOUT_RELOCK_COOLDOWN);
             self.pre_blackout_scan_shield_active = false;
         } else if !self.usb_link {
-            let stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
+            let shield_span = live_jump_scan_shield_span(
+                bt_active,
+                pre_batch_empty_ticks,
+                d_max,
+                self.loss_window.last_permille(),
+            );
             let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
             let prev_sf = self.scan_shield_subframes;
             if update_scan_shield(
                 bt_active,
                 self.last_pkt_subframe_count,
-                stall_span,
+                shield_span,
                 now,
                 &mut self.scan_shield_until,
                 &mut self.scan_shield_subframes,
