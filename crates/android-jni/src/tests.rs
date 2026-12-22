@@ -2150,3 +2150,37 @@ fn test_uncontacted_static_target_allows_initial_low_feedback_seq() {
         "low feedback_seq on new port must be rejected while an active contacted peer exists"
     );
 }
+
+#[test]
+fn test_adb_mic_tx_queue_spsc_and_concurrent_clear_stale() {
+    use std::sync::Arc;
+    let q = Arc::new(crate::party_tx::AdbMicTxQueue::new());
+    let prod_q = Arc::clone(&q);
+    let clr_q = Arc::clone(&q);
+    let prod = std::thread::spawn(move || {
+        let payload = [0xABu8; 24];
+        for _ in 0..16 {
+            let _ = prod_q.try_push(&payload);
+            std::thread::yield_now();
+        }
+    });
+    let clearer = std::thread::spawn(move || {
+        for _ in 0..4 {
+            clr_q.clear_stale();
+            std::thread::yield_now();
+        }
+    });
+    let cons = std::thread::spawn(move || {
+        let mut out = [0u8; 2 + audioshare_protocol::MAX_SAFE_UDP_PAYLOAD];
+        for _ in 0..16 {
+            if let Some(len) = q.pop_into(&mut out) {
+                assert_eq!(len, 26);
+                assert_eq!(&out[2..26], &[0xABu8; 24]);
+            }
+            std::thread::yield_now();
+        }
+    });
+    prod.join().unwrap();
+    clearer.join().unwrap();
+    cons.join().unwrap();
+}

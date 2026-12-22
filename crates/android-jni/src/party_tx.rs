@@ -967,6 +967,7 @@ pub(crate) struct AdbMicFrameSlot {
 pub(crate) struct AdbMicTxQueue {
     pub(crate) write_idx: AtomicUsize,
     pub(crate) read_idx: AtomicUsize,
+    pub(crate) clear_requested: AtomicBool,
     pub(crate) slots: Box<[AdbMicFrameSlot]>,
 }
 
@@ -984,6 +985,7 @@ impl AdbMicTxQueue {
         Self {
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
+            clear_requested: AtomicBool::new(false),
             slots,
         }
     }
@@ -1012,6 +1014,11 @@ impl AdbMicTxQueue {
     }
 
     pub(crate) fn pop_into(&self, out: &mut [u8; 2 + MAX_SAFE_UDP_PAYLOAD]) -> Option<usize> {
+        if self.clear_requested.swap(false, Ordering::AcqRel) {
+            let w = self.write_idx.load(Ordering::Acquire);
+            self.read_idx.store(w, Ordering::Release);
+            return None;
+        }
         let r = self.read_idx.load(Ordering::Relaxed);
         let w = self.write_idx.load(Ordering::Acquire);
         if r == w {
@@ -1027,10 +1034,11 @@ impl AdbMicTxQueue {
         Some(len)
     }
 
-    /// Discard stale frames queued while the ADB TCP tunnel was disconnected.
+    /// Request the consumer thread to discard stale frames queued while the ADB
+    /// TCP tunnel was disconnected. Consumer-applied so calling from any thread
+    /// cannot race with an in-progress `pop_into`.
     pub(crate) fn clear_stale(&self) {
-        let w = self.write_idx.load(Ordering::Acquire);
-        self.read_idx.store(w, Ordering::Release);
+        self.clear_requested.store(true, Ordering::Release);
     }
 }
 

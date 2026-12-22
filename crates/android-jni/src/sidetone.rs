@@ -351,10 +351,15 @@ impl SharedSidetoneQueue {
         }
         // SAFETY: SPSC contract guarantees the consumer will not read slots in
         // `[w, w + to_write)` until `write_pos` is published with `Release`.
-        let buf = unsafe { &mut *self.buf.get() };
+        // Use raw element pointers rather than `&mut *self.buf.get()` so we
+        // never materialize a whole-array mutable reference that aliases the
+        // consumer thread's concurrent reads.
+        let base = self.buf.get() as *mut f32;
         let mut idx = w & SHARED_RING_MASK;
         for &s in &samples[..to_write] {
-            buf[idx] = if s.is_finite() { s } else { 0.0 };
+            unsafe {
+                base.add(idx).write(if s.is_finite() { s } else { 0.0 });
+            }
             idx = (idx + 1) & SHARED_RING_MASK;
         }
         self.write_pos.store(w.wrapping_add(to_write), Ordering::Release);
@@ -378,10 +383,13 @@ impl SharedSidetoneQueue {
         if to_read > 0 {
             // SAFETY: SPSC contract guarantees the producer will not overwrite
             // slots in `[r, r + to_read)` until `read_pos` advances with `Release`.
-            let buf = unsafe { &*self.buf.get() };
+            // Use raw element pointers rather than `&*self.buf.get()` so we
+            // never materialize a whole-array shared reference that aliases the
+            // producer thread's concurrent writes.
+            let base = self.buf.get() as *const f32;
             let mut idx = r & SHARED_RING_MASK;
             for dst in out.iter_mut().take(to_read) {
-                *dst = buf[idx];
+                *dst = unsafe { base.add(idx).read() };
                 idx = (idx + 1) & SHARED_RING_MASK;
             }
             self.read_pos.store(r.wrapping_add(to_read), Ordering::Release);
@@ -957,5 +965,33 @@ mod stereo_ramp_tests {
         assert_eq!(q.push_stereo(&[0.125, -0.125]), 2);
         assert_eq!(q.pop_into_zero_filled(&mut out), 2);
         assert_eq!(out, [0.125, -0.125, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn shared_sidetone_queue_spsc_concurrent_push_pop_and_clear() {
+        use std::sync::Arc;
+        let q = Arc::new(SharedSidetoneQueue::new());
+        let prod_q = Arc::clone(&q);
+        let prod = std::thread::spawn(move || {
+            let chunk = [0.25f32, -0.25, 0.5, -0.5, 0.125, -0.125, 0.75, -0.75];
+            for i in 0..16 {
+                let _ = prod_q.push_stereo(&chunk);
+                if i == 7 {
+                    prod_q.request_clear();
+                }
+                std::thread::yield_now();
+            }
+        });
+        let cons = std::thread::spawn(move || {
+            let mut out = [0.0f32; 8];
+            for _ in 0..16 {
+                let n = q.pop_into_zero_filled(&mut out);
+                assert_eq!(n % 2, 0);
+                assert!(out.iter().all(|s| s.is_finite()));
+                std::thread::yield_now();
+            }
+        });
+        prod.join().unwrap();
+        cons.join().unwrap();
     }
 }
