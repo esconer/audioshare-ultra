@@ -1,6 +1,6 @@
 # CLI Reference & Live Diagnostics (`as-ultra`)
 
-`as-ultra` is the headless Rust CLI (`clap` 4) for **AudioShare Ultra** (`v1.3-dev` / `1.2.0-beta.2` · `wire v3`). It shares the exact same `audioshare-host-engine`, `audioshare-client-engine`, and `audioshare-protocol` crates as the Desktop GUI and Android JNI engine.
+`as-ultra` is the headless Rust CLI (`clap` 4) for **AudioShare Ultra** (`1.2.0` (`v1.2.0` / `v1.3-dev`) · `wire v3`). It shares the exact same `audioshare-host-engine`, `audioshare-client-engine`, and `audioshare-protocol` crates as the Desktop GUI and Android JNI engine.
 
 ---
 
@@ -158,7 +158,7 @@ Key telemetry counters across the CLI HUD / `--latency-debug` output and Desktop
 
 ## 6. Workspace Test & Formal Verification Commands
 
-On `v1.3-dev` (`1.2.0-beta.2`), the workspace contains **`1,126` tests** (`1,106` default + `20` `#[ignore]`: `18` codec microbenches in `audioshare-protocol` + `2` long stress simulations in `audioshare-sim-tests`) plus **`11` `#[cfg(kani)]` formal verification harnesses** in `audioshare-protocol`:
+On `v1.3-dev` (`1.2.0`), the workspace contains **`1,126` tests** (`1,106` default + `20` `#[ignore]`: `18` codec microbenches in `audioshare-protocol` + `2` long stress simulations in `audioshare-sim-tests`) plus **`11` `#[cfg(kani)]` formal verification harnesses** in `audioshare-protocol`:
 
 ```bash
 # Run all 1,106 default workspace tests

@@ -13,7 +13,7 @@ Diagnose and fix common Wi-Fi, USB, firewall, protocol, WebAudio listener, and a
 **Why it happens:** `v1.1+` (`v1.1`, `v1.2`, and `v1.3-dev`) uses **`wire v3`** (`0xA5` / `ASULCTR3`, with forward-compatible `ASULCAP1` capability negotiation on `v1.3-dev`) to support richer telemetry, `StreamPreset` signaling, and larger Opus RED frames. Legacy `v1.0.x` (`wire v2` / `0xA4` / `ASULCTR2`) peers are detected and blocked cleanly rather than silently dropping audio.
 
 **Fix:**
-1. Upgrade **both** Desktop (`audioshare-gui` / `as-ultra`) and Android (`.apk`) to matching **`wire v3` (`v1.1+` / `v1.2.0-beta.2`)** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
+1. Upgrade **both** Desktop (`audioshare-gui` / `as-ultra`) and Android (`.apk`) to matching **`wire v3` (`v1.1+` / `v1.2.0`)** builds from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases).
 2. Restart the host and reconnect—the mismatch banner clears automatically once `wire v3` (`0xA5`) packets are exchanged.
 
 ---

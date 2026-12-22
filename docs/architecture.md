@@ -1,6 +1,6 @@
 # System Architecture & Wire v3 Protocol
 
-Architecture overview of **AudioShare Ultra** on `v1.3-dev` (`1.2.0-beta.2`, Android `versionCode 30` · `wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
+Architecture overview of **AudioShare Ultra** on `v1.3-dev` (`1.2.0`, Android `versionCode 31` · `wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
 
 ---
 

@@ -116,7 +116,7 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Implemented on `v1.3-dev` · `1.2.0-beta.2`, Android `versionCode 30` — Prerequisite for `v2.0`)*
+## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Implemented on `v1.3-dev` · `1.2.0`, Android `versionCode 31` — Prerequisite for `v2.0`)*
 
 Focused structural cleanup and remaining `v1.2` items to keep the codebase modular before adding `crates/video-engine`:
 
@@ -212,7 +212,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 
 ## Related Documentation
 
-- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.3-dev` (`1.2.0-beta.2`), `v1.2.0` (`v1.2-dev`), and `v1.1.1`.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.3-dev` (`1.2.0`), `v1.2.0` (`v1.2-dev`), and `v1.1.1`.
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.

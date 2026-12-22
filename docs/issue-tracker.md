@@ -1,6 +1,6 @@
 # AudioShare Ultra Known Issues & Platform Constraints (`wire v3` / `v1.3-dev`)
 
-This tracker logs verified user-reported issues, platform limitations, and intentional design constraints—including the technical root cause, current behavior or workaround, and status on `v1.3-dev` (`1.2.0-beta.2`).
+This tracker logs verified user-reported issues, platform limitations, and intentional design constraints—including the technical root cause, current behavior or workaround, and status on `v1.3-dev` (`1.2.0`).
 
 For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshooting.md). For planned releases, see the [Roadmap](ROADMAP.md).
 

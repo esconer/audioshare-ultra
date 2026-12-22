@@ -2,7 +2,7 @@
 
 All notable changes to **AudioShare Ultra** are documented in this file.
 
-## [Unreleased] — `v1.3-dev` (`1.2.0-beta.2`, Android `versionCode 30`)
+## [1.2.0] — `2026-12-22` (Android `versionCode 31`)
 
 ### Architecture, Protocol & SIMD
 - **Capability Negotiation (`ASULCAP1` / `0x80`):** Added forward-compatible capability handshake on `wire v3` (`0xA5` / `ASULCTR3`) while preserving full backward compatibility with `v1.1`/`v1.2` peers.
@@ -26,9 +26,9 @@ All notable changes to **AudioShare Ultra** are documented in this file.
 - **Multi-Round Security & Regression Audits:** Completed the 3-pass bug hunt (`34` confirmed fixes) plus Rounds 1–4 security/regression audits (`ASULBYE1` per-peer replay guard, PhoneMic replay window, QR/deep-link host/PIN validation, widget broadcast authentication, updater URL/JSON/relaunch hardening, `sim_probe` numeric flag bounds, and Windows `ShellExecuteExW` `netsh` firewall UAC).
 - **Verified Test & Benchmark Suite:** `1,106` default workspace tests + `20` `#[ignore]` (`1,126` total: `18` codec microbenches + `2` long stress sims), `11` Kani harnesses, `0` `clippy --workspace --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` cross-branch parity, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
 
-## [1.2.0] — `v1.2-dev` (Pre-Release Stabilization)
+## [1.2.0-beta.1] — `v1.2-dev` (Pre-Release Stabilization)
 
-Workspace and Android version bumped to `1.2.0` (`versionCode 29`).
+Workspace and Android version bumped to `1.2.0` (`versionCode 29`; later `v1.2.0-beta.2` used `versionCode 30`, and stable `1.2.0` ships with `versionCode 31`).
 
 ### Added
 - **Dual-Tier Per-Transport TX Fanout (`host-engine`):** Separate Clean/USB Lossless and Adaptive Wi-Fi/BT Opus TX tiers so lossy wireless peers no longer force wired USB or clean 5 GHz peers to downgrade.
