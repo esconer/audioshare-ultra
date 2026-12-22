@@ -2267,7 +2267,6 @@ impl NoiseShapedQuantizer {
         src_f32: &[f32; 240],
         dst_i16: &mut [i16; 240],
     ) -> i16 {
-        const INV_65535: f32 = 1.0 / 65535.0;
         const ONE_BITS: u32 = 1.0f32.to_bits();
 
         // Hoisted NaN/Inf/clamp scan: 4-way unrolled integer bit-max catches
@@ -2293,6 +2292,41 @@ impl NoiseShapedQuantizer {
             &clean_buf
         };
 
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("fma") {
+                // SAFETY: `fma` feature verified by runtime CPUID check above.
+                return unsafe { self.quantize_stereo_subframe_scalar_fma(clean, dst_i16) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.quantize_stereo_subframe_scalar_loop::<true>(clean, dst_i16)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.quantize_stereo_subframe_scalar_loop::<false>(clean, dst_i16)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    #[inline]
+    unsafe fn quantize_stereo_subframe_scalar_fma(
+        &mut self,
+        clean: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        self.quantize_stereo_subframe_scalar_loop::<true>(clean, dst_i16)
+    }
+
+    #[inline(always)]
+    fn quantize_stereo_subframe_scalar_loop<const USE_FMA: bool>(
+        &mut self,
+        clean: &[f32; 240],
+        dst_i16: &mut [i16; 240],
+    ) -> i16 {
+        const INV_65535: f32 = 1.0 / 65535.0;
         let mut err_l = if self.err_l.is_finite() { self.err_l } else { 0.0 };
         let mut err_r = if self.err_r.is_finite() { self.err_r } else { 0.0 };
         let mut prev_diff_abs = self.prev_diff_abs;
@@ -2328,18 +2362,32 @@ impl NoiseShapedQuantizer {
                 r1 - r2
             };
 
-            // Dual-channel L+R ILP + shortened error recurrence matching AVX2 path:
-            // err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
-            let scaled_l = in_l * 32766.0;
-            let scaled_r = in_r * 32766.0;
-            let base_l = scaled_l + dither_l;
-            let base_r = scaled_r + dither_r;
-            let sum_l = (-0.85f32).mul_add(err_l, base_l);
-            let sum_r = (-0.85f32).mul_add(err_r, base_r);
-            let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
-            let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
-            err_l = q_l + 0.85f32.mul_add(err_l, -scaled_l);
-            err_r = q_r + 0.85f32.mul_add(err_r, -scaled_r);
+            let (q_l, q_r) = if USE_FMA {
+                // Hardware-FMA shortened error recurrence (bit-exact with AVX2+FMA path):
+                // err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
+                let scaled_l = in_l * 32766.0;
+                let scaled_r = in_r * 32766.0;
+                let base_l = scaled_l + dither_l;
+                let base_r = scaled_r + dither_r;
+                let sum_l = (-0.85f32).mul_add(err_l, base_l);
+                let sum_r = (-0.85f32).mul_add(err_r, base_r);
+                let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
+                let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
+                err_l = q_l + 0.85f32.mul_add(err_l, -scaled_l);
+                err_r = q_r + 0.85f32.mul_add(err_r, -scaled_r);
+                (q_l, q_r)
+            } else {
+                // Baseline non-FMA scalar path (avoids slow libm `fmaf` calls):
+                let base_l = in_l * 32766.0 + dither_l;
+                let base_r = in_r * 32766.0 + dither_r;
+                let sum_l = base_l - 0.85 * err_l;
+                let sum_r = base_r - 0.85 * err_r;
+                let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
+                let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
+                err_l = (q_l - sum_l) + dither_l;
+                err_r = (q_r - sum_r) + dither_r;
+                (q_l, q_r)
+            };
 
             let out_l = q_l as i16;
             let out_r = q_r as i16;

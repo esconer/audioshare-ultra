@@ -5233,9 +5233,12 @@ const IMA_NEXT_STATE: [[u32; 8]; 89] = {
     table
 };
 
-/// Fast bit-exact branchless single-channel IMA-ADPCM encode step (`deadzone == false`, `min_idx == 0`).
-/// Eliminates unpredictable sign and magnitude branches and updates `(idx, step)` via a single
-/// `IMA_NEXT_STATE[idx][mag]` load (valid for all `mag in 0..=7`).
+/// Fast bit-exact single-channel IMA-ADPCM encode step (`deadzone == false`, `min_idx == 0`).
+/// Splits on `diff < step` (`mag < 4`, the common steady-state case):
+/// - When `diff < step`, `next_idx = idx.saturating_sub(1)` is independent of `b1`/`b0`,
+///   allowing the out-of-order CPU to fetch `IMA_STEP_TABLE[next_idx]` in parallel with
+///   quantizing `b1`/`b0` and updating `pred`.
+/// - When `diff >= step`, `IMA_NEXT_STATE[idx][mag]` fetches `(next_idx, next_step)` in 1 load.
 #[inline(always)]
 fn encode_adpcm_step_fast(sample: i16, pred: &mut i32, idx: &mut usize, step: &mut i32) -> u8 {
     let st = *step;
@@ -5245,32 +5248,88 @@ fn encode_adpcm_step_fast(sample: i16, pred: &mut i32, idx: &mut usize, step: &m
     let s4 = st >> 2;
     let s8 = st >> 3;
 
-    let is_neg = raw < 0;
-    let mut d = if is_neg { -raw } else { raw };
-    let mut mag = 0usize;
-    if d >= st {
-        mag = 4;
-        d -= st;
+    let mut next_pred: i32;
+    let nib: u8;
+    if raw >= 0 {
+        let mut d = raw;
+        let mag: usize;
+        if d < st {
+            let next_idx = (*idx).saturating_sub(1);
+            *idx = next_idx;
+            // SAFETY: `next_idx <= *idx <= 88`.
+            *step = unsafe { *IMA_STEP_TABLE.get_unchecked(next_idx) };
+            let mut m = 0usize;
+            if d >= s2 {
+                m = 2;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+        } else {
+            d -= st;
+            let mut m = 4usize;
+            if d >= s2 {
+                m = 6;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+            // SAFETY: `*idx <= 88` and `mag <= 7`.
+            let st_next = unsafe { *IMA_NEXT_STATE.get_unchecked(*idx).get_unchecked(mag) };
+            *idx = (st_next & 0xFFFF) as usize;
+            *step = (st_next >> 16) as i32;
+        }
+        next_pred = (s + s8) - d;
+        nib = mag as u8;
+    } else {
+        let mut d = -raw;
+        let mag: usize;
+        if d < st {
+            let next_idx = (*idx).saturating_sub(1);
+            *idx = next_idx;
+            // SAFETY: `next_idx <= *idx <= 88`.
+            *step = unsafe { *IMA_STEP_TABLE.get_unchecked(next_idx) };
+            let mut m = 0usize;
+            if d >= s2 {
+                m = 2;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+        } else {
+            d -= st;
+            let mut m = 4usize;
+            if d >= s2 {
+                m = 6;
+                d -= s2;
+            }
+            if d >= s4 {
+                m |= 1;
+                d -= s4;
+            }
+            mag = m;
+            // SAFETY: `*idx <= 88` and `mag <= 7`.
+            let st_next = unsafe { *IMA_NEXT_STATE.get_unchecked(*idx).get_unchecked(mag) };
+            *idx = (st_next & 0xFFFF) as usize;
+            *step = (st_next >> 16) as i32;
+        }
+        next_pred = (s - s8) + d;
+        nib = 8 | (mag as u8);
     }
-    if d >= s2 {
-        mag |= 2;
-        d -= s2;
-    }
-    if d >= s4 {
-        mag |= 1;
-        d -= s4;
-    }
-    let delta = s8 - d;
-    let mut next_pred = if is_neg { s - delta } else { s + delta };
     if ((next_pred + 32768) as u32) > 65535 {
         next_pred = next_pred.clamp(-32768, 32767);
     }
     *pred = next_pred;
-    // SAFETY: `*idx <= 88` and `mag <= 7`.
-    let st_next = unsafe { *IMA_NEXT_STATE.get_unchecked(*idx).get_unchecked(mag) };
-    *idx = (st_next & 0xFFFF) as usize;
-    *step = (st_next >> 16) as i32;
-    (u8::from(is_neg) << 3) | (mag as u8)
+    nib
 }
 
 /// Scalar GPR loop for the 119 stereo ADPCM frames (`deadzone_until == 0`).
