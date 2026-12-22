@@ -81,6 +81,8 @@ const DSP_CPU_AVX512F: u8 = 0x01;
 const DSP_CPU_AVX512F_DQ: u8 = 0x02;
 #[cfg(target_arch = "x86_64")]
 const DSP_CPU_AVX2: u8 = 0x04;
+#[cfg(target_arch = "x86_64")]
+const DSP_CPU_AVX2_FMA: u8 = 0x08;
 
 #[cfg(target_arch = "x86_64")]
 static DSP_CPU_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -98,6 +100,9 @@ fn init_dsp_cpu_flags() -> u8 {
     }
     if std::arch::is_x86_feature_detected!("avx2") {
         flags |= DSP_CPU_AVX2;
+        if std::arch::is_x86_feature_detected!("fma") {
+            flags |= DSP_CPU_AVX2_FMA;
+        }
     }
     DSP_CPU_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
     flags
@@ -1937,10 +1942,8 @@ impl ClockDriftResampler {
 
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: All slices are fixed-size [f32; 20] and gated by AVX2+FMA detection.
+            if (dsp_cpu_flags() & DSP_CPU_AVX2_FMA) != 0 {
+                // SAFETY: All slices are fixed-size [f32; 20] and gated by cached AVX2+FMA detection.
                 return unsafe {
                     interpolate_sinc_kernel_avx2_fma(hist_l, hist_r, row0, row1, one_minus, alpha)
                 };
@@ -2166,7 +2169,14 @@ impl ClockDriftResampler {
                 let rem_in = in_frames - in_idx;
                 let rem_out = max_out_frames - out_idx;
                 let limit = rem_in.min(CHUNK);
-                let chunk = self.needed_input_frames_capped(rem_out, limit);
+                // When the AA filter is inactive, deinterleave+sanitize is stateless
+                // and `resample_window_*` stops at `rem_out` and returns exact `consumed`,
+                // so calling the serial f64 `needed_input_frames_capped` loop is redundant.
+                let chunk = if self.aa_active {
+                    self.needed_input_frames_capped(rem_out, limit)
+                } else {
+                    limit
+                };
                 let bl_ptr = buf_l.as_mut_ptr() as *mut f32;
                 let br_ptr = buf_r.as_mut_ptr() as *mut f32;
                 // SAFETY: `0..SINC_TAPS` are initialized from `self.hist_l`/`self.hist_r` and
