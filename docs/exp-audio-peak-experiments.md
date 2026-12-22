@@ -2,13 +2,13 @@
 
 This document records every verified experiment cycle executed on the **`exp/audio-peak`** branch (branched from `dev` at `ff9925a`), including exact BEFORE-vs-AFTER benchmark numbers, closed-loop `sim_probe` and `ci_quality_gate` results, formal verification (`Kani` / `Miri`, zero Python), adversarial audit catches, deferred audits, and rejected dead ends.
 
-> **Branch Policy:** All experiments live on `exp/audio-peak` (branched from `dev` `ff9925a`). `main` (`31934ea`) is untouched. Every merged commit passed fresh-context Adversarial Verification (`user:bug-hunter` + `user:formal-verifier`), `cargo clippy --workspace --all-targets -- -D warnings`, and release `ci_quality_gate` (`23/23`).
+> **Branch Policy:** All experiments live on `exp/audio-peak` (branched from `dev` `ff9925a`). `dev` (`ff9925a`) and `main` (`31934ea`) remain untouched until explicit user merge approval. Every landed commit passed fresh-context Adversarial Verification (`user:bug-hunter` + `user:formal-verifier`), `cargo clippy --workspace --all-targets -- -D warnings`, and release `ci_quality_gate` (`23/23`).
 
 ---
 
 ## Cumulative Snapshot (`dev` `ff9925a` → `exp/audio-peak`)
 
-### 1. Verified Hot-Path, Crypto, Codec, Network & Concurrency Wins (`--release`, AMD EPYC 9B45)
+### 1. Verified Hot-Path, Crypto, Codec, Network, OS RT, Lip-Sync & Formal Wins (`--release`, AMD EPYC 9B45)
 
 | Experiment / Track | Target | Baseline (`ff9925a`) | Verified (`exp/audio-peak`) | Delta / Speedup | Formal & Gate Status |
 | :--- | :--- | ---: | ---: | :--- | :--- |
@@ -26,6 +26,19 @@ This document records every verified experiment cycle executed on the **`exp/aud
 | **E-06 (`922dabb`)** | Weak-memory concurrency audit + 8 new Kani harnesses (`wire.rs`, `latency.rs`) | Unverified control/cap-ext packets & latency math | 8 formal Kani proofs + 25 Miri tests | **0/1,830 Kani checks failed**, 0 Miri UB/races; caught `LipsyncCoalescer` race | 8/8 Kani proofs + V-E06 approved |
 | **E-06 Fix (`b5bcf9b`)** | `bt_optimization.rs`: pack `LipsyncCoalescer` into single `AtomicU32` | Split `AtomicU16` + `AtomicBool` (lost-update tearing window) | Single `AtomicU32` (`PENDING_BIT \| delay_ms`) | Strictly linearizable wait-free CAS + `fetch_and` | `15/15` tests + Miri (0 UB/races) + 0 clippy warnings |
 | **W3-02 (`b43a83e`)** | `client-engine`: kernel `SO_TIMESTAMPNS` / `SCM_TIMESTAMPNS` in `UdpBatchRx` | Userspace receive timestamp only | Zero-alloc per-slot `CmsgBuf` + monotonic kernel ns timestamps | **+0.15% (`+8.3 ns/pkt`)** overhead on 32-pkt loopback bursts | `184/184` tests + Miri + Kani + glibc/bionic/musl ABI audited + V-W3-02 approved |
+| **W4-01 (`bdddaad`)** | `ASULCAP1` `CAP_CIPHER_AES128_GCM` (`1<<4`) + `platform_has_hw_aes()` + fleet intersection | Static `LOCAL_SUPPORTED_CAPS`, no AES negotiation | Runtime HW-AES detection + mixed-fleet ChaCha20 fallback | Safe automatic AES-128-GCM eligibility without breaking legacy peers | 2/2 Kani proofs (0/30 failed) + V-W4-01 approved |
+| **W4-02 (`4b7f6ff`)** | `client-engine`: live `SO_TIMESTAMPNS` RX wiring via `KernelRxClock` | Userspace `Instant::now()` only | Zero-alloc `KernelRxClock` (50 ms NTP step guard + 2 ms jitter clamp) | Removes OS wake-jitter from RX clock & jitter estimation | 2/2 Kani proofs (0/317 failed) + Miri (6/6) + V-W4-02 approved |
+| **W4-03 (`f2584a7`)** | `clock_sync.rs` / `rx_core.rs`: `live_jump_scan_shield_span` (90–120 ms blind spot fix) | `wifi_harsh` SNR `2.87 dB`, `67.50 ms` gap, `3` LiveJumps | **`13.38 dB` SNR (+10.51 dB)**, **`40.00 ms` gap (-41%)**, `1` LiveJump | **-52% dropout samples**, **-52% late drops**, 100% bit-exact on all 5 other scenarios | Miri clean + `23/23` gate + V-W4-03 approved |
+| **W4-04 (`765309e`)** | Runtime `HostEngine::{set_opus_complexity, opus_complexity}` + `scripts/build_pgo_release.sh` | Fixed compile-time Opus complexity, manual PGO | Change-guarded atomic complexity switching + automated PGO release script | Zero-alloc runtime switching + repeatable **-27.6%** PGO builds | `bash -n` + Miri + `23/23` gate + V-W4-04 approved |
+| **W5-05 (`1a36310`)** | `protocol/src/net_qos.rs`: unified cross-platform WMM QoS / DSCP socket tagging | Inline `socket2` `set_tos`/`set_tclass_v6` | Typed `DscpClass` (`MediaCs5` `0xA0` `AC_VI` default), IPv4 `IP_TOS` + IPv6 `IPV6_TCLASS` | ECN-zero guaranteed; loopback `getsockopt` verified | Miri + `23/23` gate + V-W5-05 approved |
+| **W5-01 (`388802c`)** | Live end-to-end `ASULCAP1` `AES-128-GCM` TX/RX switching (`host-engine` + `client-engine`) | ChaCha20-only TX/RX | Pre-keyed `SessionKeyPair`, dual-tier fanout, sticky `preferred_rx_suite` fallback | **7.34× faster AEAD** on capable fleets, zero Wire v3 changes, seamless mixed-fleet fallback | Tag-before-decrypt verified in crate sources + V-W5-01 approved |
+| **W5-04 (`566e56c`)** | Android dynamic `dlsym` API 33+ ADPF (`APerformanceHint_*`) + callback TID + `adpf.rs` | No ADPF hooks, `Vec` alloc in `nativeGetRealtimeTids` | RAII `AdpfHintSession` (`OnceLock` `dlsym`), `CachePadded` callback TID, stack `collect_unique_tids` | Zero link-time API 33 requirement, zero JNI heap alloc | Official NDK ABI verified + Miri (5/5) + V-W5-04 approved |
+| **W5-03 (`6b86b06`)** | Windows RAII `WinTimerPeriodGuard` + `desktop-gui` unfocused/minimized repaint throttling | Unpaired timer period, 60 ms unfocused & 250 ms minimized idle repaints | RAII `timeBeginPeriod(1)`/`timeEndPeriod(1)` + unfocused `60 → 250 ms` + minimized toast `0 Hz` | Lower idle/background GPU+CPU wakeups, safer Windows timer cleanup | Miri (3/3) + `112/112` GUI tests + V-W5-03 approved |
+| **W5-06 (`b9b7353`)** | Hoist `UdpBatchTx<32>` (~6 KiB) out of `pack_and_send` + host `zero_alloc_hotpath` test | Per-call ~6 KiB stack init in `pack_and_send` | `THREAD_BATCH_TX` + `pack_and_send_with_batch` + `#[global_allocator]` test | Proves `(0 allocs, 0 reallocs)` across plaintext, ChaCha20, AES-128-GCM, bundles, loopback UDP | Miri + `23/23` gate + V-W5-06 approved |
+| **W5-02 (`cac6b50`)** | Adaptive 2–4 subframe `bundle.rs` TX/RX wiring behind `CAP_SUBFRAME_BUNDLE` (`1<<5`) | Unwired `bundle.rs` module | Runtime `set_bundle_depth(1\|2\|4)` (default `1`), stack `SubframeBundleAccumulator`, mixed-fleet safe | Opt-in battery/Wi-Fi mode (**-75% radio wakeups**, **-25.5% wire**) with zero legacy collision | 2/2 Kani proofs (0/522 failed) + V-W5-02 approved |
+| **W6-01 (`2fcaa54`)** | Localhost `127.0.0.1:19847` `/v1/lipsync` endpoint + `LipsyncSyncController` + `mpv`/VLC bridges | No external player lip-sync API | Lock-free 59-bit `AtomicLipsyncState`, 12 ms deadband / 1.5 s hold, Cinema-Sync 65 ms floor, `mpv` Lua + VLC script | Automatic **±2–5 ms** movie/video lip-sync with zero audio-thread overhead | Kani (0/227 failed) + Miri (5/5) + `bash -n` + V-W6-01 approved |
+| **W6-02 (`87f9fe7`)** | Formal verification expansion (`clock_sync.rs` ScanShield + `net_qos.rs` DSCP) | Unit-tested only | 3 non-vacuous Kani proofs + 10/10 `kani::cover!` witnesses | Machine-checked overflow/NaN/bounds freedom for ScanShield & 64-point ECN-zero DSCP bijection | 3/3 Kani proofs (0/52 failed, 10/10 cover) + V-W6-02 approved |
+| **W6-03 (`e4acdb4`)** | Client-engine thread-scoped `zero_alloc_rx_hotpath` proof (`#[global_allocator]`) | No steady-state client RX allocation guard | Per-thread `pthread_self()`/`GetCurrentThreadId()` `CountingAllocator` + non-vacuous canary | Proves `(0 allocs, 0 reallocs)` across Resampler, Quantizer, LPC, Bundle, AEAD, `RxCore` | V-W6-03 caught `libtest` cross-thread flake, fixed & re-approved (10/10 runs) |
 
 ---
 
@@ -55,7 +68,7 @@ This document records every verified experiment cycle executed on the **`exp/aud
 
 #### T-03 — SmartAuto RED Stride Widening `(2,6)→(3,6)` (`517dce6`) — **REJECTED (NOT MERGED)**
 - **Reason for Rejection:** Widening RED stride `(2,6)→(3,6)` + jitter-gated window-1 escalation regressed `smart_auto_marginal_pingpong` (`15.69 → 13.77 dB`, `plc 55 → 111`, `rms_flickers 115 → 199`) and `wifi_harsh` `plc` (`276 → 286`) for only `+0.04 dB` noise.
-- **Valuable Ablation Discovery:** `sev=200` + `(3,6)` jumped `wifi_harsh` SNR from **`2.87 → 15.20 dB`** (`live_jumps 3 → 0`) and `wifi_loss_30pct` to `10.15 dB` (`silence_gap_ms 677.5 → 590.0 ms`), *only* failing because client-side `ScanShield` mistook the recovered `t=2179 ms` burst for a Wi-Fi AP scan clump (`lat_p95 135.46 → 273.46 ms`).
+- **Valuable Ablation Discovery:** `sev=200` + `(3,6)` jumped `wifi_harsh` SNR from **`2.87 → 15.20 dB`** (`live_jumps 3 → 0`) and `wifi_loss_30pct` to `10.15 dB` (`silence_gap_ms 677.5 → 590.0 ms`), *only* failing because client-side `ScanShield` mistook the recovered `t=2179 ms` burst for a Wi-Fi AP scan clump (`lat_p95 135.46 → 273.46 ms`). This discovery led directly to the Wave 4 **`W4-03`** fix (`f2584a7`).
 
 #### E-01 — Network Kernel & Wi-Fi QoS Audit — **DEFERRED → IMPLEMENTED IN WAVE 2 (`W2-01`)**
 - **Loopback UDP Batching Benchmark (`1380 B`, `5,000` iters):**
@@ -81,12 +94,11 @@ This document records every verified experiment cycle executed on the **`exp/aud
 - **Opus 1.5 Finding:** `opus-rs 0.1.42` has no DRED/LACE/OSCE support and disables in-band FEC for `CeltOnly` (`RestrictedLowDelay`); Wire v3 `TAG_OPUS_RED` remains the right redundancy mechanism.
 - **Verification:** `3/3` Kani harnesses verified (`0/326` failed across `proof_cvsd_step_update_equiv`, `proof_div_64_trunc_equiv`, `proof_encode_adpcm_step_equiv`), `41/41` `lpc_lossless` tests, `23/23` `ci_quality_gate`; `V-E04` `APPROVED`.
 
-#### E-05 — Compiler PGO & `target-cpu=x86-64-v3` Benchmark — **BENCHMARKED (CI PIPELINE CANDIDATE)**
+#### E-05 — Compiler PGO & `target-cpu=x86-64-v3` Benchmark — **AUTOMATED IN WAVE 4 (`W4-04`)**
 - **PGO (`-Cprofile-generate` / `-Cprofile-use` trained on 5 `sim_probe` scenarios + 18 protocol benches):**
   - 18 protocol microbenches total: `9.39 s → 6.80 s` (**-27.6%**), with **100% identical `sim_probe` CSV parity**.
   - Binary size shrank: `sim_probe` `-3.2%` (`1,946,144 → 1,883,496 B`), protocol test binary `-10.6%` (`3,667,896 → 3,279,864 B`).
   - Top PGO wins: `resamp_48_44k1` **-66.5%** (2.99×), `decode_lossless_adaptive` **-60.4%** (2.53×), `vbr_enc_320_scalar` **-55.5%**, `resample_drift` **-52.4%**, `fec_dec_fast` **-50.8%**, `aead_dec_240b` **-35.6%**.
-- **`target-cpu=x86-64-v3`:** ChaCha20-Poly1305 `3,807.6 → 1,854.6 ns` (**2.05×**), `lim_boost` scalar **3.52×**, `vu_peak_lr_packed` scalar **3.06×**, `sinc_old_arm64_ref` **1.99×** *(note: `W3-04` later confirmed `lim_boost`/`vu_peak`/`snapshot` already runtime-dispatch AVX2/AVX-512 on portable builds; those `v3` rows measured forced-scalar fallbacks)*.
 
 #### E-06 — Weak-Memory Concurrency Audit & Formal Verification (`922dabb`, `b5bcf9b`) — **KEPT (APPROVED)**
 - **Files:** `crates/protocol/src/latency.rs`, `crates/protocol/src/wire.rs` (`922dabb`), plus surgical fix in `crates/host-engine/src/bt_optimization.rs` (`b5bcf9b`).
@@ -94,9 +106,7 @@ This document records every verified experiment cycle executed on the **`exp/aud
 - **Confirmed Concurrency Bug Caught & Fixed (`b5bcf9b`):** `LipsyncCoalescer` in `crates/host-engine/src/bt_optimization.rs` split `latest_requested: AtomicU16` and `pending: AtomicBool`, allowing `record_sync(old_ms)` to interleave between `request(new_ms)`'s `swap` and `pending.store(true)` (lost update). Packed `(PENDING_BIT | delay_ms)` into a single `AtomicU32` using portable `compare_exchange_weak` + `fetch_and(!PENDING_BIT)`, verified with `15/15` release tests, `0` clippy warnings, and `cargo +nightly miri test` (`0.20s`, 0 UB/races).
 - **Formal Verification (`922dabb`):**
   - **25/25 targeted Miri tests PASS** across `latency`, `wire`, `clock_sync`, and `rebind` (`0` UB/data races).
-  - **8/8 new non-vacuous Kani harnesses PASS** (`0/1,830` total checks failed), independently re-verified by `V-E06` (`APPROVED`):
-    - `latency.rs`: `kani_codec_mode_name_total_no_panic` (`0/49`), `kani_estimated_one_way_ms_finite_and_bounded` (`0/43`), `kani_downstream_stage_dominates_components` (`0/23`).
-    - `wire.rs`: `kani_client_feedback_roundtrip_bijection` (`0/454`), `kani_client_feedback_decode_arbitrary_bytes_no_panic` (`0/239`), `kani_host_state_roundtrip_bijection` (`0/230`), `kani_host_state_decode_arbitrary_bytes_no_panic` (`0/121`), `kani_wire_header_capability_ext_and_heartbeat_roundtrip` (`0/671`).
+  - **8/8 new non-vacuous Kani harnesses PASS** (`0/1,830` total checks failed), independently re-verified by `V-E06` (`APPROVED`).
 
 ---
 
@@ -116,54 +126,120 @@ This document records every verified experiment cycle executed on the **`exp/aud
 
 ### Wave 3 — Specialist Optimizations & Formal Verification
 
-#### W3-01 — `ScanShield` + RED Joint Tuning — **DEFERRED (BASELINE LOGGED)**
-- **Finding:** Confirmed `ScanShield` lives in `crates/client-engine/src/clock_sync.rs:1105-1330` and `rx_core.rs` (outside `sequencer.rs`). Logged full `ca5f0da` `--release` `sim_probe` baseline (`wifi_harsh: 2.87 dB / 67.50 ms gap / 276 plc / p95 135.46 ms`, `wifi_ap_clump_184: 19.27 dB / p95 295.02 ms`, `wifi_loss_30pct: 9.75 dB / p95 240.02 ms`, `wifi_clean_high_melody: 49.60 dB / p95 15.02 ms`, `wifi_bt_a2dp_44k1_coex: 25.07 dB / p95 49.90 ms`, `smart_auto_marginal_pingpong: 15.69 dB / p95 54.79 ms`) for future joint tuning.
+#### W3-01 — `ScanShield` + RED Joint Tuning — **BASELINE LOGGED → SOLVED IN WAVE 4 (`W4-03`)**
+- Logged full `ca5f0da` `--release` `sim_probe` baseline (`wifi_harsh: 2.87 dB / 67.50 ms gap / 276 plc / p95 135.46 ms`, plus all 5 other scenarios).
 
 #### W3-02 — Kernel `SO_TIMESTAMPNS` / `SCM_TIMESTAMPNS` RX Timestamps (`b43a83e`) — **KEPT (APPROVED)**
 - **Files:** `crates/client-engine/src/udp_batch.rs`
 - **Design:** Added `enable_kernel_rx_timestamps(&UdpSocket) -> bool`, zero-alloc-per-call 16-byte-aligned `Box<[CmsgBuf; N]>` control buffers, `extract_scm_timestampns` with unaligned reads, overflow/non-progress guards, and `timespec_to_ns` bounds checks, plus panic-free `UdpBatchRx::packet_rx_timestamp_ns(idx) -> Option<u64>`.
-- **Measured Results (`5,000` iters, `256 B` loopback bursts):**
-  - `burst=16`: `6,119.5 → 6,093.9 ns/pkt` (`-0.42%`, noise).
-  - `burst=32`: `5,680.0 → 5,688.3 ns/pkt` (`+0.15%`, `+8.3 ns/pkt`).
-  - `32/32` loopback packets delivered monotonic kernel timestamps within `CLOCK_REALTIME`.
-- **Verification:** `184/184` `client-engine` tests, `0` clippy warnings, `23/23` `ci_quality_gate`, Miri clean, Kani `prove_cmsg_align_checked_monotonic_and_aligned` (`0/11` failed), and glibc/bionic(32/64-bit)/musl ABI audit in `libc-0.2.191`; `V-W3-02` `APPROVED`.
+- **Measured Results:** `burst=32`: `+0.15%` (`+8.3 ns/pkt`); `32/32` loopback packets delivered monotonic kernel timestamps.
+- **Verification:** `184/184` `client-engine` tests, Miri clean, Kani `prove_cmsg_align_checked_monotonic_and_aligned` (`0/11` failed), `V-W3-02` `APPROVED`.
 
 #### W3-03 — Party Mode Multi-Client `sendmmsg` TX Fan-Out (`494dd1f`) — **KEPT (APPROVED)**
 - **Files:** `crates/host-engine/src/udp_batch_tx.rs` (new), `crates/host-engine/src/control_plane.rs`
-- **Design:** Zero-alloc `UdpBatchTx<N>` (`libc::sendmmsg` with `MSG_DONTWAIT`, exact per-peer error attribution, `EINTR` retry, non-zero progress guard, and portable `send_to` fallback), wired into `pack_and_send` and `send_host_state_packet` for multi-client sessions while keeping direct `send_to` on the 1-client fast path.
-- **Measured Results (`1024 B` payload, `2,000` iters loopback):**
-  - `4` peers: `18,859.5 → 15,550.2 ns` (**1.21×**, verifier re-run **1.23×**).
-  - `8` peers: `36,033.7 → 24,714.8 ns` (**1.46×**, verifier re-run **1.37×**).
-  - `16` peers: `70,274.3 → 41,842.1 ns` (**1.68×**, verifier re-run **1.29×**).
-- **Verification:** `271/271` `host-engine` tests, `0` clippy warnings, `23/23` `ci_quality_gate`, and glibc/bionic/musl ABI audit in `libc-0.2.191`; `V-W3-03` `APPROVED`.
+- **Measured Results (`1024 B` payload, `2,000` iters loopback):** `4` peers **1.21×**, `8` peers **1.46×**, `16` peers **1.68×** (`V-W3-03` `APPROVED`).
 
 #### W3-04 — Runtime SIMD Dispatch Audit & Resampler Hot-Path (`ea08aab`) — **KEPT (APPROVED)**
 - **Files:** `crates/protocol/src/dsp.rs`
-- **Audit Finding:** Confirmed `TruePeakLimiter`, `vu_peak_lr_packed`, `AudioSnapshotRing::push_subframe`, and `ClockDriftResampler` core loops already runtime-dispatch AVX2/AVX-512 on portable x86_64 builds (`E-05`'s 2×–3.5× `x86-64-v3` rows measured forced-scalar fallbacks).
-- **Design:** Cached `DSP_CPU_AVX2_FMA` (`0x08`) in `dsp_cpu_flags()` (eliminating two uncached `is_x86_feature_detected!` checks in `interpolate_sinc_stereo`) and skipped the redundant serial `f64` `needed_input_frames_capped` recurrence in `ClockDriftResampler::process` when `!self.aa_active`.
-- **Measured Results:** `c9_bench resample_drift` scalar/AVX2 ratio improved from **`1.29×`** to **`1.52×–1.61×`**.
-- **Verification:** `82/82` DSP tests, `0` clippy warnings, `23/23` `ci_quality_gate`; `V-W3-04` `APPROVED`.
+- **Design:** Cached `DSP_CPU_AVX2_FMA` (`0x08`) in `dsp_cpu_flags()` and skipped redundant serial `f64` recurrence when `!self.aa_active`. `resample_drift` scalar/AVX2 ratio improved from **`1.29×` → `1.52×–1.61×`** (`V-W3-04` `APPROVED`).
 
 #### W3-05 — Adaptive 2–4 Subframe Bundling Module (`c3937f0`) — **KEPT (APPROVED)**
 - **Files:** `crates/protocol/src/bundle.rs` (new), `crates/protocol/src/lib.rs`
-- **Design:** Zero-copy, zero-`unsafe`, MTU-bounded (`MAX_BUNDLE_PAYLOAD = 1342 B`, exact match with `wire::MAX_ENCRYPTED_PAYLOAD_LEN`) `BundleMode::{Single, Dual, Quad}` packer/unpacker (`pack_bundle`, `unpack_bundle`) with strict header/length/trailing-byte validation.
-- **Measured Results (`4×64 B` Opus frames):**
-  - Pack + unpack: **15.2 ns**.
-  - Wire size: `408 → 304 B` (**-25.5%** total, **-68.4%** header+MAC overhead, **-75.0%** Wi-Fi radio wakeups).
-  - AEAD crypto cost: ChaCha20-Poly1305 `32,837.5 → 9,292.8 ns` (**3.53×, -71.7%**); AES-128-GCM `2,896.3 → 1,758.9 ns` (**1.65×, -39.3%**).
-- **Verification:** `7/7` `bundle` tests, `0` clippy warnings, `23/23` `ci_quality_gate`, and **3/3 non-vacuous Kani harnesses** independently re-verified by `V-W3-05` (`proof_bundle_mtu_bound` `0/160`, `proof_bundle_unpack_no_panic_arbitrary` `0/187`, `proof_bundle_roundtrip` `0/336`); `V-W3-05` `APPROVED`.
+- **Measured Results (`4×64 B` Opus frames):** Pack+unpack **15.2 ns**; wire size `408 → 304 B` (**-25.5%** total, **-68.4%** overhead, **-75.0%** Wi-Fi wakeups); ChaCha20 **3.53×**, AES-128-GCM **1.65×**; **3/3 Kani proofs** (`0/683` failed); `V-W3-05` `APPROVED`.
+
+---
+
+### Wave 4 — Live Wiring, ScanShield Breakthrough & PGO Automation
+
+#### W4-01 — `ASULCAP1` `AES-128-GCM` Capability Negotiation (`bdddaad`) — **KEPT (APPROVED)**
+- **Files:** `crates/protocol/src/{crypto.rs, wire.rs}`, `crates/host-engine/src/{control_plane.rs, tests.rs}`
+- **Design:** Added `CAP_CIPHER_AES128_GCM` (`1 << 4`), `platform_has_hw_aes()` (zero `unsafe`: checks `aes + pclmulqdq` on `x86_64`, `aes` on `aarch64`), `local_supported_caps()`, `negotiate_cipher_suite()`, and mixed-fleet-safe `effective_batch_cipher_suite()`.
+- **Verification:** `2/2` Kani proofs (`0/30` failed), `314` protocol + `272` host tests, `23/23` gate; `V-W4-01` `APPROVED`.
+
+#### W4-02 — Live `SO_TIMESTAMPNS` Wiring via `KernelRxClock` (`4b7f6ff`) — **KEPT (APPROVED)**
+- **Files:** `crates/client-engine/src/{udp_batch.rs, lib.rs}`
+- **Design:** Enabled kernel RX timestamps on UDP bind/rebind (skipping ADB TCP) and fed `packet_rx_timestamp_ns()` through zero-alloc `KernelRxClock` (`50 ms` NTP step guard + `2 ms` backward-jitter clamp + `reset()` on rebind preserving global monotonicity).
+- **Verification:** `2/2` Kani proofs (`0/317` failed across `prove_kernel_rx_clock_monotonic_and_bounded` and `prove_kernel_rx_clock_reset_preserves_monotonicity`), `6/6` Miri, `190` client tests, `23/23` gate; `V-W4-02` `APPROVED`.
+
+#### W4-03 — `ScanShield` RED-Active Burst `LiveJump` Fix (`f2584a7`) — **KEPT (APPROVED)**
+- **Files:** `crates/client-engine/src/{clock_sync.rs, rx_core.rs}`
+- **Design:** Closed the 90–120 ms (`36–47 sf`) blind spot on non-BT Wi-Fi with active loss/RED via `live_jump_scan_shield_span()`: promotes `stall_span` to `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (`48 sf` / 120 ms) only when `!bt_active && last_loss_permille > 0 && pre_batch_empty_ticks >= 16 && d_max >= 36`.
+- **Measured Impact on `wifi_harsh` (`smart_auto`):**
+  - `tracked_snr_db`: **`2.87 → 13.38 dB` (+10.51 dB)**
+  - `silence_gap_ms`: **`67.50 → 40.00 ms` (-41%)**
+  - `dropout_samples`: **`3,021 → 1,464` (-52%)**, `late_dropped`: **`190 → 92` (-52%)**, `plc`: **`276 → 201` (-27%)**
+  - `live_jumps`: **`3 → 1`**, `tgt_max_ms`: **`167.5 → 150.0 ms`**, `spectral_lsd_db`: **`17.379 → 13.717 dB`**
+  - **Zero regression:** All 5 other `sim_probe` scenarios stayed 100% bit-exact identical.
+- **Verification:** `185` client tests, Miri clean, `23/23` gate; `V-W4-03` `APPROVED`.
+
+#### W4-04 — Runtime `OpusComplexity` Wiring & Automated PGO Script (`765309e`) — **KEPT (APPROVED)**
+- **Files:** `crates/protocol/src/opus_codec.rs`, `crates/host-engine/src/lib.rs`, `scripts/build_pgo_release.sh`
+- **Design:** Exposed `OpusComplexity::{as_u8, try_from_u8, from_u8}` and atomic `HostEngine::{set_opus_complexity, opus_complexity}` (default `Balanced`, change-guarded zero-alloc TX loop). Added `scripts/build_pgo_release.sh` with `set -euo pipefail` and `trap cleanup EXIT`.
+- **Verification:** `bash -n`, `36` opus + `272` host tests, Miri clean, `23/23` gate; `V-W4-04` `APPROVED`.
+
+---
+
+### Wave 5 — Full Live Wiring, Platform RT, Zero-Alloc & Adaptive Bundling
+
+#### W5-05 — Cross-Platform WMM QoS / DSCP Socket Tagging (`1a36310`) — **KEPT (APPROVED)**
+- **Files:** `crates/protocol/src/{net_qos.rs, lib.rs}`, `crates/protocol/Cargo.toml`, `Cargo.lock`, `crates/host-engine/src/lib.rs`, `crates/client-engine/src/lib.rs`
+- **Design:** Unified DSCP socket tagging into `DscpClass` (`BestEffort`, `VideoAf41`, `MediaCs5` `0xA0` `#[default]` matching existing `AC_VI` contract, `VoiceEf`) with strict ECN-zero masking (`(dscp & 0x3F) << 2`) and best-effort `IP_TOS` / `IPV6_TCLASS`.
+- **Verification:** Loopback `getsockopt` readback, Miri clean, `23/23` gate; `V-W5-05` `APPROVED`.
+
+#### W5-01 — End-to-End Live `ASULCAP1` `AES-128-GCM` TX/RX Negotiation (`388802c`) — **KEPT (APPROVED)**
+- **Files:** `crates/host-engine/src/{lib.rs, tests.rs}`, `crates/client-engine/src/{lib.rs, tests.rs}`
+- **Design:** Added zero-alloc pre-keyed `SessionKeyPair` / `RxSessionKeyPair` (zeroized on swap/reload/exit), dual-tier fanout (`CleanWired` on `Aes128Gcm`, mixed tiers safely on `ChaCha20Poly1305`), and sticky `preferred_rx_suite` O(1) fast path with seamless fallback — **zero Wire v3 format changes**.
+- **Verification:** Verifier `V-W5-01` audited `chacha20poly1305-0.10.1` and `aes-gcm-0.10.3` crate sources directly to confirm both verify their 128-bit MAC/GHASH tag *before* modifying payload bytes; `273` host + `192` client + `23/23` gate; `V-W5-01` `APPROVED`.
+
+#### W5-04 — Android Dynamic API 33+ ADPF & JNI Zero-Alloc (`566e56c`) — **KEPT (APPROVED)**
+- **Files:** `crates/android-jni/src/{adpf.rs, lib.rs}`, `crates/client-engine/src/android_aaudio.rs`
+- **Design:** Dynamic `dlsym` `OnceLock` bindings for Android API 33+ `APerformanceHint_*` (`AdpfHintSession` RAII wrapper, `Send` + `!Sync`, graceful `None` on API < 33), lock-free `CachePadded<AtomicI32>` AAudio callback TID capture, pure `adpf.rs` budgeting/deadband policy, and zero-alloc stack `collect_unique_tids` replacing `Vec` in `nativeGetRealtimeTids`.
+- **Verification:** All 5 NDK C function pointer signatures verified against official `<android/performance_hint.h>` ABI; `91` JNI + `184` client + `5/5` Miri + `23/23` gate; `V-W5-04` `APPROVED`.
+
+#### W5-03 — Windows RAII Timer Guard & Desktop GUI Idle Repaint Throttling (`6b86b06`) — **KEPT (APPROVED)**
+- **Files:** `crates/host-engine/src/capture.rs`, `crates/desktop-gui/src/{state.rs, main.rs, tests.rs}`
+- **Design:** Added `WinTimerPeriodGuard` (`timeBeginPeriod(1)` / `timeEndPeriod(1)` paired strictly on `TIMERR_NOERROR`), pure `duration_to_win_relative_due_time_100ns`, unfocused GUI meter throttling (`60 ms → 250 ms`), minimized idle toast suppression (`0 Hz`), and accurate minimized footer status.
+- **Verification:** Miri (`3/3`), `112/112` GUI tests, `23/23` gate; `V-W5-03` `APPROVED`.
+
+#### W5-06 — Hoisted `UdpBatchTx<32>` & Host Zero-Alloc Hotpath Test (`b9b7353`) — **KEPT (APPROVED)**
+- **Files:** `crates/host-engine/src/{control_plane.rs, tests.rs}`, `crates/host-engine/tests/zero_alloc_hotpath.rs` (new)
+- **Design:** Hoisted ~6 KiB `UdpBatchTx<32>` into `THREAD_BATCH_TX` (`try_borrow_mut()` with safe fallback) + `pack_and_send_with_batch` for zero-TLS reuse; added dedicated `#[global_allocator]` `zero_alloc_hotpath` integration test proving `(0 allocs, 0 reallocs)` across plaintext, ChaCha20, AES-128-GCM, 2/4-subframe bundles, and loopback UDP.
+- **Verification:** Miri clean, `zero_alloc_hotpath` pass, `23/23` gate; `V-W5-06` `APPROVED`.
+
+#### W5-02 — Adaptive 2–4 Subframe Bundling Wiring (`cac6b50`) — **KEPT (APPROVED)**
+- **Files:** `crates/protocol/src/{wire.rs, bundle.rs}`, `crates/host-engine/src/{lib.rs, tests.rs}`, `crates/client-engine/src/{lib.rs, tests.rs}`
+- **Design:** Added `CAP_SUBFRAME_BUNDLE = 1 << 5`, stack-allocated `SubframeBundleAccumulator` (flushing on full, mode/seq discontinuity, MTU, or timeout), runtime `HostEngine::{set_bundle_depth, bundle_depth}` (`1 | 2 | 4`, default `1` = off) with mixed-fleet fallback, and zero-alloc `unpack_primary_subframes` on client RX (verified collision-free with legacy `[u16 BE len]` framing since `MAX_SAFE_UDP_PAYLOAD = 1380` restricts `prim[0]` to `0x00..=0x05`, never `0xB3`).
+- **Verification:** `2/2` Kani proofs (`0/522` failed), `320` protocol + `275` host + `193` client + `23/23` gate; `V-W5-02` `APPROVED`.
+
+---
+
+### Wave 6 — Live Lip-Sync Sync Endpoint, Formal Expansion & Client Zero-Alloc Proof
+
+#### W6-01 — Live Media Lip-Sync Localhost Endpoint & Player Bridges (`2fcaa54`) — **KEPT (APPROVED)**
+- **Files:** `crates/host-engine/src/{lipsync_sync.rs, lib.rs}`, `scripts/mpv-audioshare-sync.lua`, `scripts/vlc-audioshare-sync.sh`
+- **Design:** Built lock-free 59-bit `AtomicLipsyncState`, hysteretic `LipsyncSyncController` (12 ms deadband, 1.5 s hold, immediate snap on stream stop / BT flip / ScanShield arm), `CinemaSyncState` (65 ms buffer floor coupling when a player heartbeats within 5 s), and strict `127.0.0.1:19847` `LipsyncSyncServer` (`GET /v1/lipsync`, 200 ms slowloris read/write timeouts, 1024 B bounded stack read, RAII loopback-waker `Drop`). Added zero-Python `mpv` Lua script and VLC HTTP bridge script.
+- **Verification:** `bash -n`, `6/6` tests (incl. loopback HTTP + `Drop`), `5/5` Miri, Kani `kani_lipsync_controller_bounds_and_stop` (`0/227` failed), `23/23` gate; `V-W6-01` `APPROVED`.
+
+#### W6-02 — Formal Verification Expansion (`87f9fe7`) — **KEPT (APPROVED)**
+- **Files:** `crates/client-engine/src/clock_sync.rs`, `crates/protocol/src/net_qos.rs`
+- **Design:** Added 3 non-vacuous Kani harnesses with 10/10 `kani::cover!` witnesses: `kani_live_jump_scan_shield_span_safety_and_gating` (`0/28`), `kani_scan_shield_bounded_cushion` (`0/3`, verifying finite `[12.0, 110.0]` and NaN recovery), and `kani_dscp_to_tos_byte_ecn_zero_and_bijection` (`0/21`, all 64 RFC 2474 codepoints).
+- **Verification:** `3/3` Kani proofs (`0/52` failed, `10/10` cover satisfied), `23/23` gate; `V-W6-02` `APPROVED`.
+
+#### W6-03 — Client-Engine Thread-Scoped Zero-Alloc RX & DSP Proof (`e4acdb4`) — **KEPT (FIXED & APPROVED)**
+- **Files:** `crates/client-engine/tests/zero_alloc_rx_hotpath.rs` (new)
+- **Adversarial Audit Catch:** `V-W6-03` rejected both initial drafts (`60af34ce` and `54d381b`) after catching real cross-thread `libtest` runner allocation pollution (`2/5` release runs failed with `(4, 0)`). Fixed in `b4d5ec3` using a lock-free, TLS-free, allocation-free `TRACKED_THREAD` filter (`pthread_self()` on Unix / `GetCurrentThreadId()` on Windows) + non-vacuous `black_box(Box::new(1u64))` canary, then re-verified **10/10 consecutive release runs (`0.02s` each)**; `V-W6-03` `APPROVED`.
 
 ---
 
 ## Final Full-Workspace Verification (`exp/audio-peak` HEAD)
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (0 warnings, 0 errors)**
-- `cargo test -p audioshare-protocol --lib --release`: **313 passed, 0 failed** (20 ignored manual benches)
-- `cargo test -p audioshare-host-engine --lib --release`: **271 passed, 0 failed**
-- `cargo test -p audioshare-client-engine --lib --release`: **184 passed, 0 failed** (1 ignored manual bench)
-- `cargo test -p audioshare-sim-tests --test ci_quality_gate --release`: **23 passed, 0 failed**
-- **Formal Proofs:** **21/21 new Kani harnesses verified** (`T-02` 3, `T-04` 4, `E-04` 3, `E-06` 8, `W3-05` 3, plus `W3-02` cmsg alignment proof) + **Miri clean** across `CaptureWakeup`, `LipsyncCoalescer`, `sequencer`, `wire`, `latency`, `clock_sync`, `rebind`, and `udp_batch` (`timespec_to_ns` / `extract_scm_timestampns`).
-
-## Remaining Future Opportunities (Deferred)
-- **`W2-03`:** Wire `ASULCAP1` capability negotiation for `CipherSuite::Aes128Gcm` (keeping `ChaCha20Poly1305` default) + random Phone Mic `stream_epoch`.
-- **`W3-01b`:** Joint Sender RED `(3,6)` + Client `ScanShield` burst-vs-RED discrimination in `clock_sync.rs` / `rx_core.rs` (`wifi_harsh` `+12 dB` target).
-- **CI Release PGO (`E-05`):** Wire `-Cprofile-generate` / `-Cprofile-use` into desktop release builds for an additional **-27.6%** protocol CPU reduction.
+- `cargo test -p audioshare-protocol --lib --release`: **320 passed, 0 failed** (20 ignored manual benches)
+- `cargo test -p audioshare-host-engine --lib --release`: **285 passed, 0 failed**
+- `cargo test -p audioshare-host-engine --test zero_alloc_hotpath --release`: **1 passed, 0 failed** (`0.02s`)
+- `cargo test -p audioshare-client-engine --lib --release`: **193 passed, 0 failed** (1 ignored manual bench)
+- `cargo test -p audioshare-client-engine --test zero_alloc_rx_hotpath --release`: **1 passed, 0 failed** (`0.02s`)
+- `cargo test -p audioshare-android-jni --lib --release`: **91 passed, 0 failed**
+- `cargo test -p audioshare-desktop-gui --bins --release`: **112 passed, 0 failed**
+- `cargo test -p audioshare-sim-tests --test ci_quality_gate --release`: **23 passed, 0 failed** (`9.66s`)
+- **Total:** **1,026 passed, 0 failed, 0 clippy warnings**
+- **Formal Proofs:** **31/31 Kani formal verification harnesses verified (0 failures)** across `protocol`, `host-engine`, and `client-engine`, plus **Miri clean** across all pure and `unsafe` concurrency/FFI/DSP targets (zero Python anywhere).
