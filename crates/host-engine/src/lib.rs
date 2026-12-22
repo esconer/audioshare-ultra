@@ -36,6 +36,7 @@ mod control_plane;
 pub mod discovery_and_os;
 mod dual_tier;
 pub mod hal;
+pub mod lipsync_sync;
 pub mod media_metadata;
 mod telemetry;
 pub mod virtual_mic;
