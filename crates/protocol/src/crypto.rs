@@ -34,6 +34,7 @@
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use aes_gcm::{Aes128Gcm, Nonce as AesNonce, Tag as AesTag};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hmac::{Hmac, Mac};
@@ -48,6 +49,7 @@ const PIN_KDF_ROUNDS: u32 = 65_536;
 const FEEDBACK_MAC_DOMAIN: &[u8] = b"ASULCTR3-MAC";
 const HOST_STATE_MAC_DOMAIN: &[u8] = b"ASULHST3-MAC";
 const HANDSHAKE_MAC_DOMAIN: &[u8] = b"ASULHSK3-MAC";
+const AES128_GCM_KEY_DOMAIN: &[u8] = b"ASUL-AES128GCM-KEY-v1";
 
 /// Per-session nonce salt length (also transmitted in the AEAD trailer).
 pub const NONCE_SALT_LEN: usize = 4;
@@ -134,13 +136,63 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// (30 minutes), safely below the ~71.58-minute `u32` microsecond wrap.
 pub const RECOMMENDED_SALT_ROTATION_SECS: u64 = 30 * 60;
 
+/// Selectable AEAD cipher suite for AudioShare Ultra audio packets.
+///
+/// [`CipherSuite::ChaCha20Poly1305`] is the default for 100% v3 wire
+/// compatibility. [`CipherSuite::Aes128Gcm`] enables hardware-accelerated
+/// AES-NI + CLMUL authenticated encryption on x86_64 / ARMv8 Crypto hosts
+/// using a domain-separated 128-bit subkey derived from the session key.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CipherSuite {
+    /// RFC 8439 ChaCha20-Poly1305 (256-bit key, 96-bit nonce, 128-bit tag).
+    #[default]
+    ChaCha20Poly1305 = 0,
+    /// NIST SP 800-38D AES-128-GCM (128-bit domain-separated subkey, 96-bit nonce, 128-bit tag).
+    Aes128Gcm = 1,
+}
+
+impl CipherSuite {
+    /// Encode the cipher suite identifier as a wire byte.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire byte into a [`CipherSuite`], rejecting unknown values.
+    #[inline]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::ChaCha20Poly1305),
+            1 => Some(Self::Aes128Gcm),
+            _ => None,
+        }
+    }
+}
+
+/// Derive a domain-separated 128-bit AES-128-GCM subkey from the 256-bit
+/// PBKDF2 master session key so both cipher suites have independent keys.
+#[inline]
+fn derive_aes128_key(master_key: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(AES128_GCM_KEY_DOMAIN);
+    hasher.update(master_key);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
 /// 256-bit symmetric session key derived from a pairing PIN or QR token,
-/// caching pre-keyed AEAD and HMAC instances and zeroizing on `Drop`.
+/// caching pre-keyed AEAD (ChaCha20-Poly1305 and AES-128-GCM) and HMAC
+/// instances and zeroizing on `Drop`.
 #[derive(Clone)]
 pub struct SessionKey {
     key: [u8; 32],
     session_salt: [u8; NONCE_SALT_LEN],
+    cipher_suite: CipherSuite,
     cipher: ChaCha20Poly1305,
+    aes_cipher: Aes128Gcm,
     feedback_mac: Hmac<Sha256>,
 }
 
@@ -161,22 +213,54 @@ impl Eq for SessionKey {}
 
 impl SessionKey {
     /// Derive a 256-bit key with 65,536 PBKDF2-HMAC-SHA256 rounds and draw a
-    /// fresh OS-CPRNG 4-byte session nonce salt.
+    /// fresh OS-CPRNG 4-byte session nonce salt using the default
+    /// [`CipherSuite::ChaCha20Poly1305`] suite.
     pub fn from_pin(pin: &str) -> Self {
+        Self::from_pin_with_suite(pin, CipherSuite::ChaCha20Poly1305)
+    }
+
+    /// Derive a session key from `pin` configured with the specified
+    /// [`CipherSuite`] for audio packet encryption/decryption.
+    pub fn from_pin_with_suite(pin: &str, cipher_suite: CipherSuite) -> Self {
         let key = pbkdf2_hmac_array::<Sha256, 32>(pin.as_bytes(), PIN_KDF_SALT, PIN_KDF_ROUNDS);
         let mut session_salt = [0u8; NONCE_SALT_LEN];
         if getrandom::getrandom(&mut session_salt).is_err() {
             session_salt = Self::fallback_session_salt();
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
+        let aes_key = derive_aes128_key(&key);
+        let aes_cipher = Aes128Gcm::new_from_slice(&aes_key).expect("16-byte AES-128 key");
         let mut feedback_mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("32-byte key");
         feedback_mac.update(FEEDBACK_MAC_DOMAIN);
         Self {
             key,
             session_salt,
+            cipher_suite,
             cipher,
+            aes_cipher,
             feedback_mac,
         }
+    }
+
+    /// Return the active [`CipherSuite`] used by [`Self::encrypt_audio_in_place`]
+    /// and [`Self::decrypt_audio_in_place`].
+    #[inline]
+    pub fn cipher_suite(&self) -> CipherSuite {
+        self.cipher_suite
+    }
+
+    /// Switch the active [`CipherSuite`] in place without re-running PBKDF2.
+    #[inline]
+    pub fn set_cipher_suite(&mut self, suite: CipherSuite) {
+        self.cipher_suite = suite;
+    }
+
+    /// Return a clone of this key configured with the specified [`CipherSuite`].
+    #[inline]
+    pub fn with_cipher_suite(&self, suite: CipherSuite) -> Self {
+        let mut cloned = self.clone();
+        cloned.cipher_suite = suite;
+        cloned
     }
 
     /// Monotonic-counter + PID + nanosecond-clock fallback salt used only when
@@ -225,6 +309,7 @@ impl SessionKey {
         // Overwrite cached key schedules with an all-zero key so no live key
         // material remains in the pre-keyed cipher or HMAC state.
         self.cipher = ChaCha20Poly1305::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
+        self.aes_cipher = Aes128Gcm::new_from_slice(&[0u8; 16]).expect("16-byte zero key");
         let mut zero_mac =
             <Hmac<Sha256> as Mac>::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
         zero_mac.update(FEEDBACK_MAC_DOMAIN);
@@ -281,8 +366,24 @@ impl SessionKey {
         ]
     }
 
+    /// Build the 20-byte AAD (`header_16(16) | salt(4)`) authenticating the
+    /// packet header and per-session nonce salt for both AEAD cipher suites.
+    #[inline]
+    fn audio_aad(
+        header_16: &[u8; HEADER_AAD_LEN],
+        salt: &[u8; NONCE_SALT_LEN],
+    ) -> [u8; HEADER_AAD_LEN + NONCE_SALT_LEN] {
+        let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
+        aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
+        aad[HEADER_AAD_LEN..].copy_from_slice(salt);
+        aad
+    }
+
     /// Encrypt `payload` in place, authenticating the 16-byte wire header body
-    /// and the 4-byte session salt as AAD. Returns the salt and detached Poly1305 tag.
+    /// and the 4-byte session salt as AAD. Returns the salt and detached 16-byte tag.
+    ///
+    /// Dispatches to the active [`CipherSuite`] (ChaCha20-Poly1305 by default,
+    /// or hardware-accelerated AES-128-GCM when configured).
     ///
     /// Callers must never pass two different plaintexts with the same
     /// `(session_salt, header.tx_timestamp_us, header.sequence, header.stream_id)`;
@@ -294,19 +395,29 @@ impl SessionKey {
         header: &WireHeader,
         payload: &mut [u8],
     ) -> ([u8; NONCE_SALT_LEN], [u8; AEAD_TAG_LEN]) {
-        let nonce = Nonce::from(Self::audio_nonce(&self.session_salt, header));
-        let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
-        aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
-        aad[HEADER_AAD_LEN..].copy_from_slice(&self.session_salt);
-        let tag = self
-            .cipher
-            .encrypt_in_place_detached(&nonce, &aad, payload)
-            .expect("AEAD encrypt in place");
-        (self.session_salt, tag.into())
+        let nonce_bytes = Self::audio_nonce(&self.session_salt, header);
+        let aad = Self::audio_aad(header_16, &self.session_salt);
+        let tag: [u8; AEAD_TAG_LEN] = match self.cipher_suite {
+            CipherSuite::ChaCha20Poly1305 => {
+                let nonce = Nonce::from(nonce_bytes);
+                self.cipher
+                    .encrypt_in_place_detached(&nonce, &aad, payload)
+                    .expect("AEAD encrypt in place")
+                    .into()
+            }
+            CipherSuite::Aes128Gcm => {
+                let nonce = AesNonce::from(nonce_bytes);
+                self.aes_cipher
+                    .encrypt_in_place_detached(&nonce, &aad, payload)
+                    .expect("AES-128-GCM encrypt in place")
+                    .into()
+            }
+        };
+        (self.session_salt, tag)
     }
 
-    /// Constant-time verify + decrypt. Returns `false` on any tag mismatch
-    /// without decrypting into plaintext.
+    /// Constant-time verify + decrypt using the active [`CipherSuite`]. Returns
+    /// `false` on any tag mismatch without decrypting into plaintext.
     #[inline]
     pub fn decrypt_audio_in_place(
         &self,
@@ -316,14 +427,24 @@ impl SessionKey {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let nonce = Nonce::from(Self::audio_nonce(salt, header));
-        let mut aad = [0u8; HEADER_AAD_LEN + NONCE_SALT_LEN];
-        aad[..HEADER_AAD_LEN].copy_from_slice(header_16);
-        aad[HEADER_AAD_LEN..].copy_from_slice(salt);
-        let tag_arr = Tag::from(*tag);
-        self.cipher
-            .decrypt_in_place_detached(&nonce, &aad, payload, &tag_arr)
-            .is_ok()
+        let nonce_bytes = Self::audio_nonce(salt, header);
+        let aad = Self::audio_aad(header_16, salt);
+        match self.cipher_suite {
+            CipherSuite::ChaCha20Poly1305 => {
+                let nonce = Nonce::from(nonce_bytes);
+                let tag_arr = Tag::from(*tag);
+                self.cipher
+                    .decrypt_in_place_detached(&nonce, &aad, payload, &tag_arr)
+                    .is_ok()
+            }
+            CipherSuite::Aes128Gcm => {
+                let nonce = AesNonce::from(nonce_bytes);
+                let tag_arr = AesTag::from(*tag);
+                self.aes_cipher
+                    .decrypt_in_place_detached(&nonce, &aad, payload, &tag_arr)
+                    .is_ok()
+            }
+        }
     }
 
     /// Compute a 128-bit truncated HMAC-SHA256 tag over the 32-byte feedback
@@ -938,8 +1059,51 @@ mod tests {
         }
         let fb_verify_ns = median_of(s);
 
+        let aes_key = key.with_cipher_suite(CipherSuite::Aes128Gcm);
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                payload.copy_from_slice(&plaintext);
+                let (salt, tag) = black_box(&aes_key).encrypt_audio_in_place(
+                    black_box(&hdr_bytes),
+                    black_box(&hdr),
+                    black_box(&mut payload),
+                );
+                last_salt = salt;
+                last_tag = tag;
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box((last_salt, last_tag));
+        }
+        let aes_enc_ns = median_of(s);
+
+        let mut aes_ct = plaintext;
+        let (aes_salt, aes_tag) = aes_key.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut aes_ct);
+
+        let mut s = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            let mut ok_cnt = 0u32;
+            for _ in 0..ITERS {
+                payload.copy_from_slice(&aes_ct);
+                if black_box(&aes_key).decrypt_audio_in_place(
+                    black_box(&hdr_bytes),
+                    black_box(&hdr),
+                    black_box(&aes_salt),
+                    black_box(&mut payload),
+                    black_box(&aes_tag),
+                ) {
+                    ok_cnt += 1;
+                }
+            }
+            s.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            black_box(ok_cnt);
+        }
+        let aes_dec_ns = median_of(s);
+
         println!(
-            "[BENCH C8-CRYPTO] aead_enc_240b={enc_ns:.1} ns | aead_dec_240b={dec_ns:.1} ns | fb_sign={fb_sign_ns:.1} ns | fb_verify={fb_verify_ns:.1} ns"
+            "[BENCH C8-CRYPTO] aead_enc_240b={enc_ns:.1} ns | aead_dec_240b={dec_ns:.1} ns | aes128gcm_enc_240b={aes_enc_ns:.1} ns | aes128gcm_dec_240b={aes_dec_ns:.1} ns | fb_sign={fb_sign_ns:.1} ns | fb_verify={fb_verify_ns:.1} ns"
         );
     }
 
@@ -1062,5 +1226,166 @@ mod tests {
         let mut tampered = tag_42;
         tampered[0] ^= 0x80;
         assert!(!key.verify_bye(42, &tampered));
+    }
+
+    #[test]
+    fn test_cipher_suite_byte_encoding_and_default() {
+        assert_eq!(CipherSuite::default(), CipherSuite::ChaCha20Poly1305);
+        assert_eq!(CipherSuite::from_u8(0), Some(CipherSuite::ChaCha20Poly1305));
+        assert_eq!(CipherSuite::from_u8(1), Some(CipherSuite::Aes128Gcm));
+        assert_eq!(CipherSuite::from_u8(2), None);
+        assert_eq!(CipherSuite::from_u8(255), None);
+        assert_eq!(CipherSuite::ChaCha20Poly1305.as_u8(), 0);
+        assert_eq!(CipherSuite::Aes128Gcm.as_u8(), 1);
+    }
+
+    #[test]
+    fn test_aes128_gcm_roundtrip_tamper_cross_cipher_and_key_separation() {
+        let chacha = SessionKey::from_pin("4829");
+        assert_eq!(chacha.cipher_suite(), CipherSuite::ChaCha20Poly1305);
+
+        let aes = chacha.with_cipher_suite(CipherSuite::Aes128Gcm);
+        assert_eq!(aes.cipher_suite(), CipherSuite::Aes128Gcm);
+        let aes_peer = SessionKey::from_pin_with_suite("4829", CipherSuite::Aes128Gcm);
+        let aes_wrong = SessionKey::from_pin_with_suite("9999", CipherSuite::Aes128Gcm);
+
+        let hdr = header();
+        let hdr_bytes = header_16(&hdr);
+        let plaintext = [0xC3u8; 240];
+
+        // Roundtrip with AES-128-GCM.
+        let mut ct = plaintext;
+        let (salt, tag) = aes.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut ct);
+        assert_ne!(ct, plaintext, "AES-128-GCM must transform plaintext");
+        let mut dec = ct;
+        assert!(aes_peer.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut dec, &tag));
+        assert_eq!(dec, plaintext);
+
+        // Cross-cipher rejection: ChaCha20-Poly1305 must reject AES-128-GCM ciphertext/tag and vice versa.
+        let mut cross = ct;
+        assert!(!chacha.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut cross, &tag));
+        let mut chacha_ct = plaintext;
+        let (c_salt, c_tag) = chacha.encrypt_audio_in_place(&hdr_bytes, &hdr, &mut chacha_ct);
+        assert_ne!(chacha_ct, ct, "independent cipher suites must produce distinct ciphertexts");
+        let mut cross_aes = chacha_ct;
+        assert!(!aes.decrypt_audio_in_place(&hdr_bytes, &hdr, &c_salt, &mut cross_aes, &c_tag));
+
+        // Wrong PIN rejection.
+        let mut buf = ct;
+        assert!(!aes_wrong.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+
+        // 1-bit flip in ciphertext.
+        let mut bad_ct = ct;
+        bad_ct[120] ^= 0x01;
+        assert!(!aes.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut bad_ct, &tag));
+
+        // 1-bit flip in tag.
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0x80;
+        let mut buf = ct;
+        assert!(!aes.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &bad_tag));
+
+        // 1-bit flip in header AAD.
+        let mut bad_hdr = hdr_bytes;
+        bad_hdr[15] ^= 0x02;
+        let mut buf = ct;
+        assert!(!aes.decrypt_audio_in_place(&bad_hdr, &hdr, &salt, &mut buf, &tag));
+
+        // 1-bit flip in salt (nonce + AAD).
+        let mut bad_salt = salt;
+        bad_salt[3] ^= 0x01;
+        let mut buf = ct;
+        assert!(!aes.decrypt_audio_in_place(&hdr_bytes, &hdr, &bad_salt, &mut buf, &tag));
+
+        // 1-bit flip in nonce header field (sequence).
+        let mut bad_hdr_struct = hdr;
+        bad_hdr_struct.sequence = hdr.sequence.wrapping_add(1);
+        let mut buf = ct;
+        assert!(!aes.decrypt_audio_in_place(&hdr_bytes, &bad_hdr_struct, &salt, &mut buf, &tag));
+
+        // Key separation between master key and AES-128-GCM subkey.
+        let aes_subkey = derive_aes128_key(&chacha.key);
+        assert_ne!(&aes_subkey[..], &chacha.key[..16]);
+        assert_ne!(&aes_subkey[..], &chacha.key[16..]);
+
+        // Zeroizing wipes aes_cipher so it can no longer decrypt the original packet.
+        let mut z = aes.clone();
+        z.zeroize();
+        let mut buf = ct;
+        assert!(!z.decrypt_audio_in_place(&hdr_bytes, &hdr, &salt, &mut buf, &tag));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::wire::CodecMode;
+
+    #[kani::proof]
+    fn kani_audio_nonce_layout_and_injectivity() {
+        let salt1: [u8; NONCE_SALT_LEN] = kani::any();
+        let ts1: u32 = kani::any();
+        let seq1: u16 = kani::any();
+        let sid1: u8 = kani::any();
+
+        let h1 = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: seq1,
+            tx_timestamp_us: ts1,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: sid1,
+            header_crc16: 0,
+        };
+        let n1 = SessionKey::audio_nonce(&salt1, &h1);
+
+        // Exact layout invariants.
+        assert_eq!(&n1[0..4], &salt1);
+        assert_eq!(&n1[4..8], &ts1.to_be_bytes());
+        assert_eq!(&n1[8..10], &seq1.to_be_bytes());
+        assert_eq!(n1[10], sid1);
+        assert_eq!(n1[11], WIRE_MAGIC);
+
+        // Injectivity: identical nonces imply identical (salt, ts, seq, stream_id).
+        let salt2: [u8; NONCE_SALT_LEN] = kani::any();
+        let ts2: u32 = kani::any();
+        let seq2: u16 = kani::any();
+        let sid2: u8 = kani::any();
+        let h2 = WireHeader {
+            sequence: seq2,
+            tx_timestamp_us: ts2,
+            stream_id: sid2,
+            ..h1
+        };
+        let n2 = SessionKey::audio_nonce(&salt2, &h2);
+        if n1 == n2 {
+            assert_eq!(salt1, salt2);
+            assert_eq!(ts1, ts2);
+            assert_eq!(seq1, seq2);
+            assert_eq!(sid1, sid2);
+        }
+    }
+
+    #[kani::proof]
+    fn kani_audio_aad_binding_exact() {
+        let header_16: [u8; HEADER_AAD_LEN] = kani::any();
+        let salt: [u8; NONCE_SALT_LEN] = kani::any();
+        let aad = SessionKey::audio_aad(&header_16, &salt);
+        assert_eq!(aad.len(), HEADER_AAD_LEN + NONCE_SALT_LEN);
+        assert_eq!(&aad[..HEADER_AAD_LEN], &header_16);
+        assert_eq!(&aad[HEADER_AAD_LEN..], &salt);
+    }
+
+    #[kani::proof]
+    fn kani_cipher_suite_byte_roundtrip() {
+        let b: u8 = kani::any();
+        match CipherSuite::from_u8(b) {
+            Some(suite) => assert_eq!(suite.as_u8(), b),
+            None => assert!(b > 1),
+        }
     }
 }
