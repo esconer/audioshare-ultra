@@ -6267,4 +6267,111 @@ fn w4_01_aes128_gcm_capability_negotiation_and_mixed_fleet_fallback() {
     );
 }
 
+#[test]
+fn w5_01_host_tx_key_pair_and_batch_cipher_suites() {
+    use audioshare_protocol::crypto::{CipherSuite, SessionKey};
+    use audioshare_protocol::wire::{
+        pack_datagram_with_capabilities, ParsedPacket, CAP_CIPHER_AES128_GCM, CAP_EXT_NEGOTIATION,
+    };
 
+    let aes_caps = CAP_EXT_NEGOTIATION | CAP_CIPHER_AES128_GCM;
+    let peer_wired_aes: SocketAddr = "10.0.0.10:65530".parse().unwrap();
+    let peer_wifi_legacy: SocketAddr = "10.0.0.11:65530".parse().unwrap();
+
+    let make_peer = |addr: SocketAddr, negotiated_caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps,
+    };
+
+    let mut map: HashMap<SocketAddr, ConnectedClient> = HashMap::new();
+    map.insert(peer_wired_aes, make_peer(peer_wired_aes, aes_caps));
+    map.insert(peer_wifi_legacy, make_peer(peer_wifi_legacy, 0));
+
+    // Homogeneous AES fleet (only wired AES peer).
+    let (all_cs, cw_cs, aw_cs) =
+        batch_cipher_suites(aes_caps, &map, &[peer_wired_aes], &[peer_wired_aes], &[]);
+    assert_eq!(all_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(cw_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(aw_cs, CipherSuite::ChaCha20Poly1305);
+
+    // Mixed fleet under dual-tier fanout:
+    // - Combined batch safely downgrades to ChaCha20Poly1305.
+    // - CleanWired tier stays on Aes128Gcm.
+    // - AdaptiveWireless tier uses ChaCha20Poly1305.
+    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+        aes_caps,
+        &map,
+        &[peer_wired_aes, peer_wifi_legacy],
+        &[peer_wired_aes],
+        &[peer_wifi_legacy],
+    );
+    assert_eq!(all_cs, CipherSuite::ChaCha20Poly1305);
+    assert_eq!(cw_cs, CipherSuite::Aes128Gcm);
+    assert_eq!(aw_cs, CipherSuite::ChaCha20Poly1305);
+
+    // Verify SessionKeyPair selects distinct pre-keyed cipher suites without re-deriving.
+    let pair = SessionKeyPair::from_base(SessionKey::from_pin("5566"));
+    let rx_chacha = SessionKey::from_pin_with_suite("5566", CipherSuite::ChaCha20Poly1305);
+    let rx_aes = SessionKey::from_pin_with_suite("5566", CipherSuite::Aes128Gcm);
+    assert_eq!(pair.for_suite(CipherSuite::ChaCha20Poly1305).cipher_suite(), CipherSuite::ChaCha20Poly1305);
+    assert_eq!(pair.for_suite(CipherSuite::Aes128Gcm).cipher_suite(), CipherSuite::Aes128Gcm);
+
+    let hdr = WireHeader {
+        mode: CodecMode::StudioLosslessLpc,
+        subframe_count: 1,
+        encrypted: true,
+        sequence: 7,
+        tx_timestamp_us: 4200,
+        primary_len: 0,
+        fec_n1_len: 0,
+        fec_n2_len: 0,
+        host_volume: 100,
+        stream_id: 0,
+        header_crc16: 0,
+    };
+
+    let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let n_aes = pack_datagram_with_capabilities(
+        hdr,
+        true,
+        b"host-aes",
+        &[],
+        &[],
+        Some(pair.for_suite(cw_cs)),
+        &mut buf,
+    )
+    .expect("pack aes");
+    let mut aes_copy = buf;
+    let parsed_aes = ParsedPacket::parse_and_decrypt(&mut aes_copy[..n_aes], Some(&rx_aes))
+        .expect("AES peer decrypts Aes128Gcm");
+    assert_eq!(parsed_aes.primary_payload, b"host-aes");
+    assert!(ParsedPacket::parse_and_decrypt(&mut buf[..n_aes], Some(&rx_chacha)).is_err());
+
+    let n_cc = pack_datagram_with_capabilities(
+        hdr,
+        false,
+        b"host-cc",
+        &[],
+        &[],
+        Some(pair.for_suite(all_cs)),
+        &mut buf,
+    )
+    .expect("pack chacha");
+    let parsed_cc = ParsedPacket::parse_and_decrypt(&mut buf[..n_cc], Some(&rx_chacha))
+        .expect("legacy peer decrypts ChaCha20Poly1305");
+    assert_eq!(parsed_cc.primary_payload, b"host-cc");
+}

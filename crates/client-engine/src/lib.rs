@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audioshare_host_engine::{configure_realtime_udp_socket, RealtimeThreadGuard};
-use audioshare_protocol::crypto::SessionKey;
+use audioshare_protocol::crypto::{CipherSuite, SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
 use audioshare_protocol::dsp::{
     soft_limit_post_resample, unpack_vu_lr, vu_peak_lr_packed, AudioSnapshotRing,
     BurstDecouplerRing, ClockDriftResampler, TruePeakLimiter,
@@ -30,10 +30,11 @@ use audioshare_protocol::sequencer::{
 };
 pub use audioshare_protocol::StreamPreset;
 use audioshare_protocol::wire::{
-    is_legacy_v2_packet, negotiate_capabilities, CapabilityPacket, ClientFeedbackPacket, CodecMode,
-    HostStatePacket, ParsedPacket, WireError, CAPABILITY_LEN, CONTROL_FEEDBACK_LEN,
-    CONTROL_FEEDBACK_MAGIC, CONTROL_MAGIC_CAPABILITY, HOST_STATE_LEN, HOST_STATE_MAGIC,
-    LOCAL_SUPPORTED_CAPS,
+    is_legacy_v2_packet, local_supported_caps, negotiate_capabilities, CapabilityPacket,
+    ClientFeedbackPacket, CodecMode, HostStatePacket, ParsedPacket, WireError, WireHeader,
+    CAPABILITY_LEN, CAP_CIPHER_AES128_GCM, CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC,
+    CONTROL_MAGIC_CAPABILITY, HEADER_AAD_LEN, HEADER_LEN, HOST_STATE_LEN, HOST_STATE_MAGIC,
+    MAC_TAG_LEN,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -45,13 +46,140 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
 const CONTROL_MAGIC_BYE: &[u8; 8] = b"ASULBYE1";
 
+/// Pre-keyed ChaCha20-Poly1305 and AES-128-GCM decryptor pair created once at
+/// session key setup / swap so RX cipher switching has zero heap allocation and
+/// zero key-schedule work on the real-time audio path.
+pub(crate) struct RxSessionKeyPair {
+    chacha: SessionKey,
+    aes: SessionKey,
+}
+
+impl RxSessionKeyPair {
+    #[inline]
+    pub(crate) fn from_base(key: SessionKey) -> Self {
+        let chacha = key.with_cipher_suite(CipherSuite::ChaCha20Poly1305);
+        let aes = chacha.with_cipher_suite(CipherSuite::Aes128Gcm);
+        Self { chacha, aes }
+    }
+
+    #[inline]
+    pub(crate) fn for_suite(&self, suite: CipherSuite) -> &SessionKey {
+        match suite {
+            CipherSuite::ChaCha20Poly1305 => &self.chacha,
+            CipherSuite::Aes128Gcm => &self.aes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn zeroize(&mut self) {
+        self.chacha.zeroize();
+        self.aes.zeroize();
+    }
+}
+
+/// Parse and decrypt an incoming audio datagram using the pre-keyed cipher pair.
+///
+/// When `aes_negotiated` is `false` (legacy host or client lacking HW AES),
+/// strictly uses `ChaCha20Poly1305` (100% v3 wire behavior).
+///
+/// When `aes_negotiated` is `true`, tries `*preferred_suite` first (O(1)
+/// steady-state fast path) and seamlessly falls back to the alternate suite if
+/// authentication fails (e.g., mixed-fleet Party Mode join/leave or ACK race).
+/// Both AEADs verify the 128-bit tag before modifying the buffer, so a failed
+/// first attempt never corrupts ciphertext for the second attempt.
+#[inline]
+pub(crate) fn parse_and_decrypt_negotiated<'a>(
+    datagram: &'a mut [u8],
+    key_pair: Option<&RxSessionKeyPair>,
+    aes_negotiated: bool,
+    preferred_suite: &mut CipherSuite,
+) -> Result<ParsedPacket<'a>, WireError> {
+    let (header, has_capability_ext) = WireHeader::decode_with_capability_ext(datagram)?;
+    let Some(pair) = key_pair else {
+        if header.encrypted {
+            return Err(WireError::AuthenticationFailed);
+        }
+        return ParsedPacket::parse(datagram);
+    };
+    if !header.encrypted {
+        return Err(WireError::AuthenticationFailed);
+    }
+    let payload_len = (header.primary_len as usize)
+        + (header.fec_n1_len as usize)
+        + (header.fec_n2_len as usize);
+    let payload_end = HEADER_LEN + payload_len;
+    let header_16: [u8; HEADER_AAD_LEN] = datagram[..HEADER_AAD_LEN]
+        .try_into()
+        .map_err(|_| WireError::PacketTooShort)?;
+    let salt: [u8; NONCE_SALT_LEN] = datagram[payload_end..payload_end + NONCE_SALT_LEN]
+        .try_into()
+        .map_err(|_| WireError::PacketTooShort)?;
+    let tag: [u8; AEAD_TAG_LEN] = datagram[payload_end + NONCE_SALT_LEN..payload_end + MAC_TAG_LEN]
+        .try_into()
+        .map_err(|_| WireError::PacketTooShort)?;
+
+    let decrypted = if !aes_negotiated {
+        *preferred_suite = CipherSuite::ChaCha20Poly1305;
+        pair.chacha.decrypt_audio_in_place(
+            &header_16,
+            &header,
+            &salt,
+            &mut datagram[HEADER_LEN..payload_end],
+            &tag,
+        )
+    } else {
+        let first = *preferred_suite;
+        if pair.for_suite(first).decrypt_audio_in_place(
+            &header_16,
+            &header,
+            &salt,
+            &mut datagram[HEADER_LEN..payload_end],
+            &tag,
+        ) {
+            true
+        } else {
+            let fallback = match first {
+                CipherSuite::Aes128Gcm => CipherSuite::ChaCha20Poly1305,
+                CipherSuite::ChaCha20Poly1305 => CipherSuite::Aes128Gcm,
+            };
+            if pair.for_suite(fallback).decrypt_audio_in_place(
+                &header_16,
+                &header,
+                &salt,
+                &mut datagram[HEADER_LEN..payload_end],
+                &tag,
+            ) {
+                *preferred_suite = fallback;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if !decrypted {
+        return Err(WireError::AuthenticationFailed);
+    }
+
+    let p_start = HEADER_LEN;
+    let p_end = p_start + header.primary_len as usize;
+    let f1_end = p_end + header.fec_n1_len as usize;
+    let f2_end = f1_end + header.fec_n2_len as usize;
+    Ok(ParsedPacket {
+        header,
+        has_capability_ext,
+        primary_payload: &datagram[p_start..p_end],
+        fec_n1_payload: &datagram[p_end..f1_end],
+        fec_n2_payload: &datagram[f1_end..f2_end],
+    })
+}
+
 #[inline]
 pub(crate) fn send_capability_probe(
     socket: &UdpSocket,
     dst: SocketAddr,
     active_key: Option<&SessionKey>,
 ) {
-    let probe = CapabilityPacket::new(false, false, LOCAL_SUPPORTED_CAPS);
+    let probe = CapabilityPacket::new(false, false, local_supported_caps());
     let mut raw = [0u8; CAPABILITY_LEN];
     probe.encode_signed(active_key, &mut raw);
     let _ = socket.send_to(&raw, dst);
@@ -71,7 +199,7 @@ pub(crate) fn apply_capability_ack(
         telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    Some(negotiate_capabilities(LOCAL_SUPPORTED_CAPS, pkt.cap_bits))
+    Some(negotiate_capabilities(local_supported_caps(), pkt.cap_bits))
 }
 
 
@@ -1387,7 +1515,9 @@ impl ClientEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut active_key_pair = active_key.clone().map(RxSessionKeyPair::from_base);
         let mut negotiated_caps: u32 = 0;
+        let mut preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
         let mut work_tracker = QuantumWorkTracker::new();
 
         while running.load(Ordering::Relaxed) {
@@ -1398,11 +1528,16 @@ impl ClientEngine {
                 if let Some(ref mut old_key) = active_key {
                     old_key.zeroize();
                 }
+                if let Some(ref mut old_pair) = active_key_pair {
+                    old_pair.zeroize();
+                }
                 active_key = session_key
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                active_key_pair = active_key.clone().map(RxSessionKeyPair::from_base);
                 negotiated_caps = 0;
+                preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
                 last_host_state_seq = 0;
                 last_feedback = pass_now
                     .checked_sub(Duration::from_secs(1))
@@ -1484,6 +1619,9 @@ impl ClientEngine {
                                     &telemetry,
                                 ) {
                                     negotiated_caps = caps;
+                                    if (caps & CAP_CIPHER_AES128_GCM) == 0 {
+                                        preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
+                                    }
                                 }
                             }
                         }
@@ -1990,6 +2128,7 @@ impl ClientEngine {
                             );
                             consecutive_send_route_errors = 0;
                             negotiated_caps = 0;
+                            preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
                             cmd_state.on_socket_rebound(&telemetry, preset_now);
                             if matches!(fb.requested_mode, 20 | 21) {
                                 let _ = telemetry.pending_codec_backend_command.compare_exchange(
@@ -2260,6 +2399,9 @@ impl ClientEngine {
                         apply_capability_ack(&recv_buf[..len], active_key.as_ref(), &telemetry)
                     {
                         negotiated_caps = caps;
+                        if (caps & CAP_CIPHER_AES128_GCM) == 0 {
+                            preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
+                        }
                     }
                     continue;
                 }
@@ -2270,7 +2412,13 @@ impl ClientEngine {
                 {
                     continue;
                 }
-                match ParsedPacket::parse_and_decrypt(&mut recv_buf[..len], active_key.as_ref()) {
+                let aes_negotiated = (negotiated_caps & CAP_CIPHER_AES128_GCM) != 0;
+                match parse_and_decrypt_negotiated(
+                    &mut recv_buf[..len],
+                    active_key_pair.as_ref(),
+                    aes_negotiated,
+                    &mut preferred_rx_suite,
+                ) {
                     Ok(parsed) => {
                         let base_seq = parsed.header.sequence;
                         if is_stale_silence_heartbeat(
@@ -3156,6 +3304,9 @@ impl ClientEngine {
         telemetry.work_duration_p95_us.store(0, Ordering::Relaxed);
         if let Some(ref mut k) = active_key {
             k.zeroize();
+        }
+        if let Some(ref mut pair) = active_key_pair {
+            pair.zeroize();
         }
     }
 }

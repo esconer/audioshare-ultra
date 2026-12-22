@@ -6521,7 +6521,8 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
 #[test]
 fn t01_client_capability_probe_and_ack_auth() {
     use audioshare_protocol::wire::{
-        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+        local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,
+        LOCAL_SUPPORTED_CAPS,
     };
 
     let key = SessionKey::from_pin("4321");
@@ -6531,7 +6532,7 @@ fn t01_client_capability_probe_and_ack_auth() {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
 
-    // Probe emits valid signed 48-byte ASULCAP1 client frame.
+    // Probe emits valid signed 48-byte ASULCAP1 client frame advertising live local caps.
     send_capability_probe(&client, server.local_addr().unwrap(), Some(&key));
     let mut buf = [0u8; 64];
     let (n, _) = server.recv_from(&mut buf).unwrap();
@@ -6540,9 +6541,9 @@ fn t01_client_capability_probe_and_ack_auth() {
         .expect("probe must verify with session key");
     assert!(!probe.is_host);
     assert!(!probe.is_ack);
-    assert_eq!(probe.cap_bits, LOCAL_SUPPORTED_CAPS);
+    assert_eq!(probe.cap_bits, local_supported_caps());
 
-    // Valid host ACK is accepted and negotiated.
+    // Valid host ACK is accepted and negotiated (host without AES -> base ext cap only).
     let tel = ClientTelemetry::default();
     let ack = CapabilityPacket::new(true, true, CAP_EXT_NEGOTIATION | CAP_ASULVID1);
     let mut ack_buf = [0u8; CAPABILITY_LEN];
@@ -6567,6 +6568,94 @@ fn t01_client_capability_probe_and_ack_auth() {
         assert_eq!(apply_capability_ack(&wrong_buf, Some(&key), &tel), None);
     }
     assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn w5_01_client_rx_seamless_aes128_and_chacha20_switching() {
+    use audioshare_protocol::crypto::CipherSuite;
+    use audioshare_protocol::wire::{pack_datagram_with_capabilities, WireHeader};
+
+    let host_base = SessionKey::from_pin("8421");
+    let host_chacha = host_base.with_cipher_suite(CipherSuite::ChaCha20Poly1305);
+    let host_aes = host_base.with_cipher_suite(CipherSuite::Aes128Gcm);
+    let client_pair = RxSessionKeyPair::from_base(SessionKey::from_pin("8421"));
+
+    let make_pkt = |seq: u16, ts: u32, payload: &[u8], key: &SessionKey| {
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: true,
+            sequence: seq,
+            tx_timestamp_us: ts,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let n = pack_datagram_with_capabilities(hdr, true, payload, &[], &[], Some(key), &mut buf)
+            .expect("pack");
+        (buf, n)
+    };
+
+    // 1. Homogeneous HW-AES fleet: client accepts Aes128Gcm and pins preferred_suite.
+    let mut preferred = CipherSuite::ChaCha20Poly1305;
+    let payload_1 = b"aes-frame-one";
+    let (mut pkt1, n1) = make_pkt(1, 1000, payload_1, &host_aes);
+    let p1 = parse_and_decrypt_negotiated(&mut pkt1[..n1], Some(&client_pair), true, &mut preferred)
+        .expect("AES packet must decrypt when negotiated");
+    assert_eq!(p1.primary_payload, payload_1);
+    assert_eq!(preferred, CipherSuite::Aes128Gcm);
+
+    // 2. Mixed-fleet downgrade: host switches to ChaCha20Poly1305 without re-ACKing client.
+    let payload_2 = b"chacha-downgrade";
+    let (mut pkt2, n2) = make_pkt(2, 3500, payload_2, &host_chacha);
+    let p2 = parse_and_decrypt_negotiated(&mut pkt2[..n2], Some(&client_pair), true, &mut preferred)
+        .expect("ChaCha20 downgrade packet must decrypt seamlessly");
+    assert_eq!(p2.primary_payload, payload_2);
+    assert_eq!(preferred, CipherSuite::ChaCha20Poly1305);
+
+    // 3. Legacy peer leaves: host upgrades back to Aes128Gcm seamlessly.
+    let payload_3 = b"aes-upgrade-again";
+    let (mut pkt3, n3) = make_pkt(3, 6000, payload_3, &host_aes);
+    let p3 = parse_and_decrypt_negotiated(&mut pkt3[..n3], Some(&client_pair), true, &mut preferred)
+        .expect("AES re-upgrade packet must decrypt seamlessly");
+    assert_eq!(p3.primary_payload, payload_3);
+    assert_eq!(preferred, CipherSuite::Aes128Gcm);
+
+    // 4. Legacy client (aes_negotiated == false): strictly accepts ChaCha20, rejects AES.
+    let mut legacy_pref = CipherSuite::ChaCha20Poly1305;
+    let (mut pkt_chacha_ok, n_ok) = make_pkt(4, 8500, b"legacy-ok", &host_chacha);
+    let p4 = parse_and_decrypt_negotiated(
+        &mut pkt_chacha_ok[..n_ok],
+        Some(&client_pair),
+        false,
+        &mut legacy_pref,
+    )
+    .expect("legacy client must decrypt ChaCha20");
+    assert_eq!(p4.primary_payload, b"legacy-ok");
+    assert_eq!(legacy_pref, CipherSuite::ChaCha20Poly1305);
+
+    let (mut pkt_aes_rej, n_rej) = make_pkt(5, 11000, b"aes-blocked", &host_aes);
+    assert!(matches!(
+        parse_and_decrypt_negotiated(
+            &mut pkt_aes_rej[..n_rej],
+            Some(&client_pair),
+            false,
+            &mut legacy_pref
+        ),
+        Err(WireError::AuthenticationFailed)
+    ));
+
+    // 5. Tampered packet fails under both suites even when AES is negotiated.
+    let (mut tampered, n_t) = make_pkt(6, 13500, b"tamper-check", &host_aes);
+    tampered[n_t - 1] ^= 0xAA;
+    assert!(matches!(
+        parse_and_decrypt_negotiated(&mut tampered[..n_t], Some(&client_pair), true, &mut preferred),
+        Err(WireError::AuthenticationFailed)
+    ));
 }
 
 #[test]

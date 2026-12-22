@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use audioshare_protocol::crypto::{SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
+use audioshare_protocol::crypto::{CipherSuite, SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
 use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_pcm24_subframe, encode_lossless_subframe,
@@ -16,8 +16,8 @@ use audioshare_protocol::opus_codec::{
 };
 pub use audioshare_protocol::opus_codec::OpusComplexity;
 use audioshare_protocol::wire::{
-    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode,
-    FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
+    is_legacy_v2_feedback, is_legacy_v2_packet, local_supported_caps, ClientFeedbackPacket,
+    CodecMode, FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
     CONTROL_MAGIC_CAPABILITY,
 };
 use audioshare_protocol::{
@@ -73,6 +73,52 @@ pub const DEFAULT_PORT: u16 = 65530;
 pub const MANUAL_LIPSYNC_TRIM_MIN_MS: i16 = -200;
 /// Maximum manual video lip-sync trim offset in milliseconds.
 pub const MANUAL_LIPSYNC_TRIM_MAX_MS: i16 = 400;
+
+/// Pre-keyed ChaCha20-Poly1305 and AES-128-GCM session key pair created once at
+/// key derivation / rotation so TX cipher switching has zero heap allocation
+/// and zero key-schedule work on the real-time audio path.
+pub(crate) struct SessionKeyPair {
+    chacha: SessionKey,
+    aes: SessionKey,
+}
+
+impl SessionKeyPair {
+    #[inline]
+    pub(crate) fn from_base(key: SessionKey) -> Self {
+        let chacha = key.with_cipher_suite(CipherSuite::ChaCha20Poly1305);
+        let aes = chacha.with_cipher_suite(CipherSuite::Aes128Gcm);
+        Self { chacha, aes }
+    }
+
+    #[inline]
+    pub(crate) fn for_suite(&self, suite: CipherSuite) -> &SessionKey {
+        match suite {
+            CipherSuite::ChaCha20Poly1305 => &self.chacha,
+            CipherSuite::Aes128Gcm => &self.aes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn zeroize(&mut self) {
+        self.chacha.zeroize();
+        self.aes.zeroize();
+    }
+}
+
+#[inline]
+fn batch_cipher_suites(
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    all_targets: &[SocketAddr],
+    clean_wired_targets: &[SocketAddr],
+    adaptive_wireless_targets: &[SocketAddr],
+) -> (CipherSuite, CipherSuite, CipherSuite) {
+    (
+        effective_batch_cipher_suite(host_caps, map, all_targets),
+        effective_batch_cipher_suite(host_caps, map, clean_wired_targets),
+        effective_batch_cipher_suite(host_caps, map, adaptive_wireless_targets),
+    )
+}
 
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
 /// ICMP Port Unreachable from a momentarily restarting peer cannot make
@@ -1185,7 +1231,15 @@ impl HostEngine {
         let mut cached_clean_wired_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_adaptive_wireless_targets: Vec<SocketAddr> = Vec::with_capacity(8);
         let mut cached_all_usb = false;
-        let (mut cached_all_cap_ext, mut cached_clean_wired_cap_ext, mut cached_adaptive_wireless_cap_ext) = {
+        let host_caps = local_supported_caps();
+        let (
+            mut cached_all_cap_ext,
+            mut cached_clean_wired_cap_ext,
+            mut cached_adaptive_wireless_cap_ext,
+            mut cached_all_cipher_suite,
+            mut cached_clean_wired_cipher_suite,
+            mut cached_adaptive_wireless_cipher_suite,
+        ) = {
             let map = clients.lock().unwrap_or_else(|e| e.into_inner());
             Self::sync_targets_and_telemetry(
                 &map,
@@ -1196,10 +1250,20 @@ impl HostEngine {
                 &mut cached_adaptive_wireless_targets,
                 None,
             );
+            let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                host_caps,
+                &map,
+                &cached_targets,
+                &cached_clean_wired_targets,
+                &cached_adaptive_wireless_targets,
+            );
             (
                 batch_has_capability_ext(&map, &cached_targets),
                 batch_has_capability_ext(&map, &cached_clean_wired_targets),
                 batch_has_capability_ext(&map, &cached_adaptive_wireless_targets),
+                all_cs,
+                cw_cs,
+                aw_cs,
             )
         };
         // Cache the session key locally. The UI swaps it through
@@ -1207,6 +1271,7 @@ impl HostEngine {
         // loop only re-locks the key mutex when the version actually changes.
         let mut key_version_seen = key_version.load(Ordering::Acquire);
         let mut active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut active_key_pair = active_key_cache.clone().map(SessionKeyPair::from_base);
         let mut last_salt_rotation = Instant::now();
         const SALT_ROTATION_INTERVAL: Duration = Duration::from_secs(RECOMMENDED_SALT_ROTATION_SECS);
         let mut last_client_sweep = Instant::now();
@@ -1280,7 +1345,11 @@ impl HostEngine {
                 if let Some(ref mut old_key) = active_key_cache {
                     old_key.zeroize();
                 }
+                if let Some(ref mut old_pair) = active_key_pair {
+                    old_pair.zeroize();
+                }
                 active_key_cache = session_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                active_key_pair = active_key_cache.clone().map(SessionKeyPair::from_base);
                 key_version_seen = current_key_version;
                 client_last_feedback_seq.clear();
                 client_seen_cap_salts.clear();
@@ -1352,6 +1421,16 @@ impl HostEngine {
                     batch_has_capability_ext(&map, &cached_clean_wired_targets);
                 cached_adaptive_wireless_cap_ext =
                     batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                    host_caps,
+                    &map,
+                    &cached_targets,
+                    &cached_clean_wired_targets,
+                    &cached_adaptive_wireless_targets,
+                );
+                cached_all_cipher_suite = all_cs;
+                cached_clean_wired_cipher_suite = cw_cs;
+                cached_adaptive_wireless_cipher_suite = aw_cs;
                 if map.is_empty() {
                     loss_governor = LossGovernor::new(now_cv);
                     high_loss_gate = HighLossWindowGate::new();
@@ -1412,7 +1491,12 @@ impl HostEngine {
                 let mut guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(key) = guard.as_mut() {
                     key.rotate_session_salt();
-                    active_key_cache = Some(key.clone());
+                    let cloned = key.clone();
+                    if let Some(ref mut old_pair) = active_key_pair {
+                        old_pair.zeroize();
+                    }
+                    active_key_pair = Some(SessionKeyPair::from_base(cloned.clone()));
+                    active_key_cache = Some(cloned);
                 }
                 drop(guard);
                 // Advance `key_version_seen` past our own salt-rotation bump
@@ -1659,6 +1743,16 @@ impl HostEngine {
                         batch_has_capability_ext(&map, &cached_clean_wired_targets);
                     cached_adaptive_wireless_cap_ext =
                         batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                        host_caps,
+                        &map,
+                        &cached_targets,
+                        &cached_clean_wired_targets,
+                        &cached_adaptive_wireless_targets,
+                    );
+                    cached_all_cipher_suite = all_cs;
+                    cached_clean_wired_cipher_suite = cw_cs;
+                    cached_adaptive_wireless_cipher_suite = aw_cs;
                     if !cached_all_usb {
                         clean_link_promoter.update(
                             loss_governor.value,
@@ -1930,6 +2024,16 @@ impl HostEngine {
                             batch_has_capability_ext(&map, &cached_clean_wired_targets);
                         cached_adaptive_wireless_cap_ext =
                             batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                         let fb_profile = QualityProfile::from_u8(
                             telemetry.quality_profile.load(Ordering::Relaxed),
                         );
@@ -2141,6 +2245,16 @@ impl HostEngine {
                                     &map,
                                     &cached_adaptive_wireless_targets,
                                 );
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                                 Some(caps)
                             }
                             Ok(None) => None,
@@ -2197,6 +2311,16 @@ impl HostEngine {
                             batch_has_capability_ext(&map, &cached_clean_wired_targets);
                         cached_adaptive_wireless_cap_ext =
                             batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                         if map.is_empty() {
                             loss_governor = LossGovernor::new(now_bye);
                             high_loss_gate = HighLossWindowGate::new();
@@ -2272,6 +2396,16 @@ impl HostEngine {
                         batch_has_capability_ext(&map, &cached_clean_wired_targets);
                     cached_adaptive_wireless_cap_ext =
                         batch_has_capability_ext(&map, &cached_adaptive_wireless_targets);
+                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                        host_caps,
+                        &map,
+                        &cached_targets,
+                        &cached_clean_wired_targets,
+                        &cached_adaptive_wireless_targets,
+                    );
+                    cached_all_cipher_suite = all_cs;
+                    cached_clean_wired_cipher_suite = cw_cs;
+                    cached_adaptive_wireless_cipher_suite = aw_cs;
                     let raw_worst_for_promo = if map.is_empty() {
                         // Reset the loss governor once all clients have left so
                         // a new clean session never inherits a stale 12-90 s hold.
@@ -3094,6 +3228,9 @@ impl HostEngine {
                         },
                         header_crc16: 0,
                     };
+                    let dtx_key = active_key_pair
+                        .as_ref()
+                        .map(|p| p.for_suite(cached_all_cipher_suite));
                     sent_any = pack_and_send(
                         &socket,
                         &mut datagram,
@@ -3102,7 +3239,7 @@ impl HostEngine {
                         &[],
                         &[],
                         &[],
-                        active_key,
+                        dtx_key,
                         &cached_targets,
                         &telemetry,
                         any_peer_has_send_errors,
@@ -3125,6 +3262,17 @@ impl HostEngine {
                         cached_all_cap_ext = all_ce;
                         cached_clean_wired_cap_ext = cw_ce;
                         cached_adaptive_wireless_cap_ext = aw_ce;
+                        let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                        let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                            host_caps,
+                            &map,
+                            &cached_targets,
+                            &cached_clean_wired_targets,
+                            &cached_adaptive_wireless_targets,
+                        );
+                        cached_all_cipher_suite = all_cs;
+                        cached_clean_wired_cipher_suite = cw_cs;
+                        cached_adaptive_wireless_cipher_suite = aw_cs;
                     }
                 }
                 telemetry
@@ -3267,16 +3415,27 @@ impl HostEngine {
                     );
                     last_logged_dual_tier = dual_tier_active;
                 }
-                let (primary_targets, primary_cap_ext): (&[SocketAddr], bool) = if dual_tier_active {
-                    (&cached_adaptive_wireless_targets, cached_adaptive_wireless_cap_ext)
+                let (primary_targets, primary_cap_ext, primary_cipher_suite): (
+                    &[SocketAddr],
+                    bool,
+                    CipherSuite,
+                ) = if dual_tier_active {
+                    (
+                        &cached_adaptive_wireless_targets,
+                        cached_adaptive_wireless_cap_ext,
+                        cached_adaptive_wireless_cipher_suite,
+                    )
                 } else {
-                    (&cached_targets, cached_all_cap_ext)
+                    (&cached_targets, cached_all_cap_ext, cached_all_cipher_suite)
                 };
 
                 match plan {
                     DatagramPlan::Single { n1, n2 } => {
                         let f1_slice = if n1 { full_n1 } else { &[] };
                         let f2_slice = if n2 { full_n2 } else { &[] };
+                        let primary_key = active_key_pair
+                            .as_ref()
+                            .map(|p| p.for_suite(primary_cipher_suite));
                         sent_any = pack_and_send(
                             &socket,
                             &mut datagram,
@@ -3285,7 +3444,7 @@ impl HostEngine {
                             &primary_bundle[..primary_cursor],
                             f1_slice,
                             f2_slice,
-                            active_key,
+                            primary_key,
                             primary_targets,
                             &telemetry,
                             any_peer_has_send_errors,
@@ -3308,6 +3467,17 @@ impl HostEngine {
                             cached_all_cap_ext = all_ce;
                             cached_clean_wired_cap_ext = cw_ce;
                             cached_adaptive_wireless_cap_ext = aw_ce;
+                            let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                            let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                host_caps,
+                                &map,
+                                &cached_targets,
+                                &cached_clean_wired_targets,
+                                &cached_adaptive_wireless_targets,
+                            );
+                            cached_all_cipher_suite = all_cs;
+                            cached_clean_wired_cipher_suite = cw_cs;
+                            cached_adaptive_wireless_cipher_suite = aw_cs;
                         }
                     }
                     DatagramPlan::SplitPerSubframe => {
@@ -3385,18 +3555,25 @@ impl HostEngine {
                             };
                             let f1_slice = if n1 { cand_n1 } else { &[] };
                             let f2_slice = if n2 { cand_n2 } else { &[] };
-                            let (split_targets, split_cap_ext): (&[SocketAddr], bool) =
-                                if dual_tier_active {
-                                    (
-                                        &cached_adaptive_wireless_targets,
-                                        cached_adaptive_wireless_cap_ext,
-                                    )
-                                } else {
-                                    (&cached_targets, cached_all_cap_ext)
-                                };
+                            let (split_targets, split_cap_ext, split_cipher_suite): (
+                                &[SocketAddr],
+                                bool,
+                                CipherSuite,
+                            ) = if dual_tier_active {
+                                (
+                                    &cached_adaptive_wireless_targets,
+                                    cached_adaptive_wireless_cap_ext,
+                                    cached_adaptive_wireless_cipher_suite,
+                                )
+                            } else {
+                                (&cached_targets, cached_all_cap_ext, cached_all_cipher_suite)
+                            };
                             if split_targets.is_empty() {
                                 break;
                             }
+                            let split_key = active_key_pair
+                                .as_ref()
+                                .map(|p| p.for_suite(split_cipher_suite));
                             sent_any |= pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -3405,7 +3582,7 @@ impl HostEngine {
                                 &primary_bundle[start..end],
                                 f1_slice,
                                 f2_slice,
-                                active_key,
+                                split_key,
                                 split_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
@@ -3428,6 +3605,17 @@ impl HostEngine {
                                 cached_all_cap_ext = all_ce;
                                 cached_clean_wired_cap_ext = cw_ce;
                                 cached_adaptive_wireless_cap_ext = aw_ce;
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                             }
                             let active_split_empty = if dual_tier_active {
                                 cached_adaptive_wireless_targets.is_empty()
@@ -3487,6 +3675,9 @@ impl HostEngine {
                     };
                     match clean_plan {
                         DatagramPlan::Single { .. } => {
+                            let clean_key = active_key_pair
+                                .as_ref()
+                                .map(|p| p.for_suite(cached_clean_wired_cipher_suite));
                             clean_sent = pack_and_send(
                                 &socket,
                                 &mut datagram,
@@ -3495,7 +3686,7 @@ impl HostEngine {
                                 &dual_lossless_bundle[..clean_cursor],
                                 &[],
                                 &[],
-                                active_key,
+                                clean_key,
                                 &cached_clean_wired_targets,
                                 &telemetry,
                                 any_peer_has_send_errors,
@@ -3518,6 +3709,17 @@ impl HostEngine {
                                 cached_all_cap_ext = all_ce;
                                 cached_clean_wired_cap_ext = cw_ce;
                                 cached_adaptive_wireless_cap_ext = aw_ce;
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                    host_caps,
+                                    &map,
+                                    &cached_targets,
+                                    &cached_clean_wired_targets,
+                                    &cached_adaptive_wireless_targets,
+                                );
+                                cached_all_cipher_suite = all_cs;
+                                cached_clean_wired_cipher_suite = cw_cs;
+                                cached_adaptive_wireless_cipher_suite = aw_cs;
                             }
                         }
                         DatagramPlan::SplitPerSubframe => {
@@ -3536,6 +3738,9 @@ impl HostEngine {
                                     tx_timestamp_us,
                                     clean_wired_timestamp_offset_us + split_idx as u32,
                                 );
+                                let clean_key = active_key_pair
+                                    .as_ref()
+                                    .map(|p| p.for_suite(cached_clean_wired_cipher_suite));
                                 clean_sent |= pack_and_send(
                                     &socket,
                                     &mut datagram,
@@ -3544,7 +3749,7 @@ impl HostEngine {
                                     &dual_lossless_bundle[start..end],
                                     &[],
                                     &[],
-                                    active_key,
+                                    clean_key,
                                     &cached_clean_wired_targets,
                                     &telemetry,
                                     any_peer_has_send_errors,
@@ -3567,6 +3772,17 @@ impl HostEngine {
                                     cached_all_cap_ext = all_ce;
                                     cached_clean_wired_cap_ext = cw_ce;
                                     cached_adaptive_wireless_cap_ext = aw_ce;
+                                    let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                    let (all_cs, cw_cs, aw_cs) = batch_cipher_suites(
+                                        host_caps,
+                                        &map,
+                                        &cached_targets,
+                                        &cached_clean_wired_targets,
+                                        &cached_adaptive_wireless_targets,
+                                    );
+                                    cached_all_cipher_suite = all_cs;
+                                    cached_clean_wired_cipher_suite = cw_cs;
+                                    cached_adaptive_wireless_cipher_suite = aw_cs;
                                 }
                                 if cached_clean_wired_targets.is_empty() {
                                     break;
