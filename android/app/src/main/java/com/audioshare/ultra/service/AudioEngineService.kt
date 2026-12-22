@@ -1621,8 +1621,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     gen,
                     prevHostAddr,
                     prevIsUsb,
-                    prevActiveHostAddr,
-                    prevActiveStreamIsUsb
+                    prevActiveHostAddr
                 )
             }
         }
@@ -1636,8 +1635,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         gen: Long,
         prevHostAddr: String,
         prevIsUsb: Boolean,
-        prevActiveHostAddr: String,
-        prevActiveStreamIsUsb: Boolean
+        prevActiveHostAddr: String
     ) {
         // A teardown or a newer connect may have happened while JNI was blocking.
         if (serviceDestroyed || gen != connectGen.get()) return
@@ -1667,10 +1665,23 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 )
                 return
             }
-            currentHostAddr = prevHostAddr
-            currentIsUsb = prevIsUsb
-            activeHostAddr = prevActiveHostAddr
-            activeStreamIsUsb = prevActiveStreamIsUsb
+            // nativeStopClient() stopped any previously active PC stream, so
+            // activeHostAddr/activeStreamIsUsb stay cleared. Only restore
+            // currentHostAddr if it was not pointing at that stopped PC host.
+            if (prevActiveHostAddr.isEmpty()) {
+                currentHostAddr = prevHostAddr
+                currentIsUsb = prevIsUsb
+            } else if (prevHostAddr != prevActiveHostAddr) {
+                currentHostAddr = prevHostAddr
+                currentIsUsb = false
+            } else {
+                currentHostAddr = when {
+                    isPartyCasting -> "Party Audio Broadcast"
+                    micCaptureActive -> micTargetAddr
+                    else -> ""
+                }
+                currentIsUsb = false
+            }
             startForegroundNotification(currentHostAddr, currentIsUsb)
             broadcastStreamState(
                 false,

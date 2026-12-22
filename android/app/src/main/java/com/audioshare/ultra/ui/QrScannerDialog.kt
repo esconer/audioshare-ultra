@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import com.audioshare.ultra.MainActivity
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -51,8 +52,6 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-
-private val QR_HOST_REGEX = Regex("^[0-9a-fA-F.:\\[\\]]+$")
 
 /**
  * Fully open-source embedded QR scanner: CameraX + ZXing Core, with no Google
@@ -292,9 +291,7 @@ fun QrScannerDialog(
                                             ) {
                                                 val host = uri.getQueryParameter("host").orEmpty().trim()
                                                 val pin: String? = uri.getQueryParameter("pin")?.trim()?.takeIf { it.isNotEmpty() }
-                                                if (host.isNotBlank() &&
-                                                    host.length <= 64 &&
-                                                    host.matches(QR_HOST_REGEX) &&
+                                                if (MainActivity.isValidDeepLinkHostPort(host) &&
                                                     handled.compareAndSet(false, true)
                                                 ) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
