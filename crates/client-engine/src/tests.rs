@@ -6522,7 +6522,6 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
 fn t01_client_capability_probe_and_ack_auth() {
     use audioshare_protocol::wire::{
         local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,
-        LOCAL_SUPPORTED_CAPS,
     };
 
     let key = SessionKey::from_pin("4321");
@@ -6550,7 +6549,7 @@ fn t01_client_capability_probe_and_ack_auth() {
     ack.encode_signed(Some(&key), &mut ack_buf);
     assert_eq!(
         apply_capability_ack(&ack_buf, Some(&key), &tel),
-        Some(LOCAL_SUPPORTED_CAPS)
+        Some(CAP_EXT_NEGOTIATION)
     );
     assert_eq!(tel.auth_failures.load(Ordering::Relaxed), 0);
 
@@ -7246,6 +7245,58 @@ fn test_rx_core_opus_ring_wraparound_and_red_priority() {
 
     // Advance playhead across wraparound without dropping latest_rx_seq.
     assert_eq!(rx.latest_rx_seq, 2);
+}
+
+#[test]
+fn test_client_unpack_primary_subframes_bundled_and_legacy() {
+    use audioshare_protocol::bundle::{
+        pack_bundle, BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD, MAX_BUNDLE_SUBFRAMES,
+    };
+    use audioshare_protocol::wire::CAP_SUBFRAME_BUNDLE;
+
+    // Client advertises CAP_SUBFRAME_BUNDLE automatically via local_supported_caps().
+    assert_ne!(local_supported_caps() & CAP_SUBFRAME_BUNDLE, 0);
+
+    let f0: &[u8] = b"opus-a";
+    let f1: &[u8] = b"opus-b-123";
+    let f2: &[u8] = b"opus-c";
+    let f3: &[u8] = b"opus-d-end";
+    let frames = [f0, f1, f2, f3];
+
+    // 1. Legacy unbundled [u16 BE len][payload] path remains 100% intact.
+    let mut legacy = Vec::new();
+    for &f in &frames[..2] {
+        legacy.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        legacy.extend_from_slice(f);
+    }
+    let mut out: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let (n, bundled) = unpack_primary_subframes(&legacy, 2, &mut out);
+    assert!(!bundled);
+    assert_eq!(n, 2);
+    assert_eq!(&out[..n], &frames[..2]);
+
+    // 2. Bundled 0xB3 dual (2 subframes) round-trip.
+    let mut bundle_buf = [0u8; MAX_BUNDLE_PAYLOAD];
+    let blen2 = pack_bundle(&frames[..2], &mut bundle_buf).expect("pack 2");
+    assert_eq!(bundle_buf[0], BUNDLE_MAGIC);
+    let (n2, bundled2) = unpack_primary_subframes(&bundle_buf[..blen2], 2, &mut out);
+    assert!(bundled2);
+    assert_eq!(n2, 2);
+    assert_eq!(&out[..n2], &frames[..2]);
+
+    // 3. Bundled 0xB3 quad (4 subframes) round-trip.
+    let mut bundle_buf4 = [0u8; MAX_BUNDLE_PAYLOAD];
+    let blen4 = pack_bundle(&frames, &mut bundle_buf4).expect("pack 4");
+    let mut out4: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let (n4, bundled4) = unpack_primary_subframes(&bundle_buf4[..blen4], 4, &mut out4);
+    assert!(bundled4);
+    assert_eq!(n4, 4);
+    assert_eq!(&out4[..n4], &frames[..]);
+
+    // 4. Malformed 0xB3 bundle is rejected cleanly without panicking.
+    let (n_bad, bundled_bad) = unpack_primary_subframes(&[BUNDLE_MAGIC, 2, 10, 0], 2, &mut out);
+    assert!(bundled_bad);
+    assert_eq!(n_bad, 0);
 }
 
 

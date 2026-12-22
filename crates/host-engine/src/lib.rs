@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use audioshare_protocol::bundle::{
+    pack_bundle, BundleMode, MAX_BUNDLE_PAYLOAD, MAX_BUNDLE_SUBFRAMES,
+};
 use audioshare_protocol::crypto::{CipherSuite, SessionKey, RECOMMENDED_SALT_ROTATION_SECS};
 use audioshare_protocol::dsp::BurstDecouplerRing;
 use audioshare_protocol::lpc_lossless::{
@@ -16,9 +19,9 @@ use audioshare_protocol::opus_codec::{
 };
 pub use audioshare_protocol::opus_codec::OpusComplexity;
 use audioshare_protocol::wire::{
-    is_legacy_v2_feedback, is_legacy_v2_packet, local_supported_caps, ClientFeedbackPacket,
-    CodecMode, FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
-    CONTROL_MAGIC_CAPABILITY,
+    is_legacy_v2_feedback, is_legacy_v2_packet, local_supported_caps, negotiate_subframe_bundle,
+    ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, StreamPreset, WireHeader,
+    CONTROL_FEEDBACK_MAGIC, CONTROL_MAGIC_CAPABILITY,
 };
 use audioshare_protocol::{
     MAX_SAFE_UDP_PAYLOAD, SAMPLE_RATE, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES,
@@ -118,6 +121,67 @@ fn batch_cipher_suites(
         effective_batch_cipher_suite(host_caps, map, clean_wired_targets),
         effective_batch_cipher_suite(host_caps, map, adaptive_wireless_targets),
     )
+}
+
+/// Compute the effective subframe bundle depth (`1`, `2`, or `4`) for a target batch.
+///
+/// Mixed-fleet safe: returns `1` (unbundled legacy wire output) if `desired_depth <= 1`,
+/// `targets` is empty, the host lacks `CAP_SUBFRAME_BUNDLE`, or **any** target in
+/// `targets` is untracked or did not negotiate `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+#[inline]
+pub(crate) fn effective_batch_bundle_depth(
+    desired_depth: u8,
+    host_caps: u32,
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> u8 {
+    let clamped = BundleMode::clamp_u8(desired_depth).as_u8();
+    if clamped <= 1 || targets.is_empty() {
+        return 1;
+    }
+    let all_capable = targets.iter().all(|addr| {
+        map.get(addr)
+            .is_some_and(|c| negotiate_subframe_bundle(host_caps, c.negotiated_caps))
+    });
+    if all_capable {
+        clamped
+    } else {
+        1
+    }
+}
+
+/// Pack legacy `[u16 BE len][payload]` subframes into a `bundle.rs` (`0xB3`) payload
+/// with zero heap allocation when `effective_depth > 1`.
+///
+/// Returns `(written_bytes, true)` when `out_bundle` holds a valid packed `0xB3` bundle,
+/// or `(0, false)` when bundling is disabled (`effective_depth <= 1`) or packing fails
+/// (caller should send the original unbundled `raw_primary_bundle` unchanged).
+#[inline]
+pub(crate) fn pack_primary_with_bundle_policy(
+    raw_primary_bundle: &[u8],
+    subframe_ranges: &[(usize, usize)],
+    effective_depth: u8,
+    out_bundle: &mut [u8],
+) -> (usize, bool) {
+    if effective_depth <= 1
+        || subframe_ranges.is_empty()
+        || subframe_ranges.len() > MAX_BUNDLE_SUBFRAMES
+    {
+        return (0, false);
+    }
+    let mut slices: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+    let count = subframe_ranges.len();
+    for (i, &(start, end)) in subframe_ranges.iter().enumerate() {
+        let payload_start = match start.checked_add(2) {
+            Some(s) if s <= end && end <= raw_primary_bundle.len() => s,
+            _ => return (0, false),
+        };
+        slices[i] = &raw_primary_bundle[payload_start..end];
+    }
+    match pack_bundle(&slices[..count], out_bundle) {
+        Ok(n) => (n, true),
+        Err(_) => (0, false),
+    }
 }
 
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
@@ -403,6 +467,10 @@ pub struct HostEngine {
     /// Runtime Opus encoder complexity tier (`OpusComplexity::as_u8()`).
     /// Defaults to `OpusComplexity::Balanced` (8).
     opus_complexity: Arc<AtomicU8>,
+    /// Runtime subframe bundle depth (`1` = off/ultra-low-latency, `2` = 5 ms, `4` = 10 ms).
+    /// Bundling only activates when `bundle_depth > 1` AND every active target negotiated
+    /// `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+    bundle_depth: Arc<AtomicU8>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     volume_monitor: Option<HostVolumeMonitor>,
     web_listener: Arc<WebListenerHub>,
@@ -528,6 +596,7 @@ impl HostEngine {
         let session_key = Arc::new(Mutex::new(initial_key));
         let key_version = Arc::new(AtomicU64::new(0));
         let opus_complexity = Arc::new(AtomicU8::new(OpusComplexity::default().as_u8()));
+        let bundle_depth = Arc::new(AtomicU8::new(BundleMode::Single.as_u8()));
 
         // Poll the OS master sink volume/mute state on a dedicated, non-RT
         // thread so physical PC keyboard Vol+/Vol-/Mute keys propagate to the
@@ -556,6 +625,7 @@ impl HostEngine {
         let key_clone = Arc::clone(&session_key);
         let key_version_clone = Arc::clone(&key_version);
         let opus_complexity_clone = Arc::clone(&opus_complexity);
+        let bundle_depth_clone = Arc::clone(&bundle_depth);
         let web_listener = Arc::new(WebListenerHub::new());
         let web_listener_clone = Arc::clone(&web_listener);
 
@@ -577,6 +647,7 @@ impl HostEngine {
                     key_clone,
                     key_version_clone,
                     opus_complexity_clone,
+                    bundle_depth_clone,
                     web_listener_clone,
                 );
             })
@@ -603,6 +674,7 @@ impl HostEngine {
             session_key,
             key_version,
             opus_complexity,
+            bundle_depth,
             worker_handle: Some(worker_handle),
             volume_monitor,
             web_listener,
@@ -1058,6 +1130,24 @@ impl HostEngine {
         OpusComplexity::from_u8(self.opus_complexity.load(Ordering::Acquire))
     }
 
+    /// Set the runtime adaptive subframe bundle depth (`1` = unbundled
+    /// ultra-low-latency, `2` = 5 ms battery-saver, `4` = 10 ms max Wi-Fi/battery
+    /// efficiency). Arbitrary values are clamped to `1 | 2 | 4`.
+    ///
+    /// Bundling only activates on the wire when `depth > 1` **and** every active
+    /// target in the batch negotiated `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
+    #[inline]
+    pub fn set_bundle_depth(&self, depth: u8) {
+        self.bundle_depth
+            .store(BundleMode::clamp_u8(depth).as_u8(), Ordering::Release);
+    }
+
+    /// Return the currently configured runtime subframe bundle depth (`1`, `2`, or `4`).
+    #[inline]
+    pub fn bundle_depth(&self) -> u8 {
+        BundleMode::clamp_u8(self.bundle_depth.load(Ordering::Acquire)).as_u8()
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.web_listener.stop();
@@ -1098,6 +1188,7 @@ impl HostEngine {
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
         opus_complexity: Arc<AtomicU8>,
+        bundle_depth: Arc<AtomicU8>,
         web_listener: Arc<WebListenerHub>,
     ) {
         #[cfg(target_os = "android")]
@@ -1214,6 +1305,7 @@ impl HostEngine {
         // Other lossless profiles drop it so a later switch starts clean.
         let mut opus_encoder: Option<OpusStreamEncoder> = None;
         let mut applied_opus_complexity = OpusComplexity::default();
+        let mut wire_bundle_buf = [0u8; MAX_BUNDLE_PAYLOAD];
         let mut opus_last_active_at: Option<Instant> = None;
         let mut apply_overflow_fade_in = false;
         // Retain the most recently transmitted live f32 subframe so switching
@@ -3436,12 +3528,37 @@ impl HostEngine {
                         let primary_key = active_key_pair
                             .as_ref()
                             .map(|p| p.for_suite(primary_cipher_suite));
+                        let desired_depth = bundle_depth.load(Ordering::Acquire);
+                        let primary_payload_to_send: &[u8] = if desired_depth > 1 {
+                            let eff_depth = {
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                effective_batch_bundle_depth(
+                                    desired_depth,
+                                    host_caps,
+                                    &map,
+                                    primary_targets,
+                                )
+                            };
+                            let (n, packed) = pack_primary_with_bundle_policy(
+                                &primary_bundle[..primary_cursor],
+                                &subframe_ranges[..subframes_per_pkt],
+                                eff_depth,
+                                &mut wire_bundle_buf,
+                            );
+                            if packed {
+                                &wire_bundle_buf[..n]
+                            } else {
+                                &primary_bundle[..primary_cursor]
+                            }
+                        } else {
+                            &primary_bundle[..primary_cursor]
+                        };
                         sent_any = pack_and_send(
                             &socket,
                             &mut datagram,
                             hdr,
                             primary_cap_ext,
-                            &primary_bundle[..primary_cursor],
+                            primary_payload_to_send,
                             f1_slice,
                             f2_slice,
                             primary_key,

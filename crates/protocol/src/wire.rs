@@ -377,8 +377,10 @@ pub const CAP_SPAKE2: u32 = 1 << 2;
 pub const CAP_GOLOMB_RICE_LPC: u32 = 1 << 3;
 /// Capability bit 4: peer supports hardware-accelerated `AES-128-GCM` audio AEAD.
 pub const CAP_CIPHER_AES128_GCM: u32 = 1 << 4;
+/// Capability bit 5: peer supports adaptive 2–4 subframe bundling (`bundle.rs`).
+pub const CAP_SUBFRAME_BUNDLE: u32 = 1 << 5;
 /// Capability bits unconditionally advertised by this build.
-pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION;
+pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
 
 /// Capability bits advertised by this build on the current runtime platform.
 #[inline]
@@ -409,6 +411,16 @@ pub const fn negotiate_cipher_suite(host_caps: u32, peer_caps: u32) -> CipherSui
     } else {
         CipherSuite::ChaCha20Poly1305
     }
+}
+
+/// Negotiate adaptive 2–4 subframe bundling (`bundle.rs`) from host and peer
+/// `ASULCAP1` bitmasks.
+///
+/// Returns `true` **only** when both `host_caps` and `peer_caps` advertise
+/// [`CAP_SUBFRAME_BUNDLE`]. Legacy peers advertising `0` always fall back to `false`.
+#[inline]
+pub const fn negotiate_subframe_bundle(host_caps: u32, peer_caps: u32) -> bool {
+    (negotiate_capabilities(host_caps, peer_caps) & CAP_SUBFRAME_BUNDLE) != 0
 }
 
 /// 48-Byte Wire Extension Capability Negotiation Packet (`ASULCAP1`).
@@ -2261,7 +2273,10 @@ mod tests {
         assert_eq!(CAP_ASULVID1, 1 << 1);
         assert_eq!(CAP_SPAKE2, 1 << 2);
         assert_eq!(CAP_GOLOMB_RICE_LPC, 1 << 3);
-        assert_eq!(LOCAL_SUPPORTED_CAPS, CAP_EXT_NEGOTIATION);
+        assert_eq!(
+            LOCAL_SUPPORTED_CAPS,
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE
+        );
 
         // Capability negotiation truth table
         assert_eq!(negotiate_capabilities(0, 0), 0);
@@ -2301,6 +2316,19 @@ mod tests {
             ),
             CipherSuite::Aes128Gcm
         );
+        assert_eq!(CAP_SUBFRAME_BUNDLE, 1 << 5);
+        assert_ne!(local_supported_caps() & CAP_SUBFRAME_BUNDLE, 0);
+        assert!(!negotiate_subframe_bundle(0, 0));
+        assert!(!negotiate_subframe_bundle(CAP_SUBFRAME_BUNDLE, 0));
+        assert!(!negotiate_subframe_bundle(0, CAP_SUBFRAME_BUNDLE));
+        assert!(!negotiate_subframe_bundle(
+            CAP_EXT_NEGOTIATION,
+            CAP_EXT_NEGOTIATION
+        ));
+        assert!(negotiate_subframe_bundle(
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE,
+            CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE
+        ));
 
         let key = SessionKey::from_pin("8421");
         let wrong_key = SessionKey::from_pin("0000");
@@ -2756,6 +2784,19 @@ mod kani_proofs {
         } else {
             assert_eq!(suite, CipherSuite::ChaCha20Poly1305);
         }
+    }
+
+    #[kani::proof]
+    fn kani_negotiate_subframe_bundle_iff_both_set_bit() {
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        let enabled = negotiate_subframe_bundle(host_caps, peer_caps);
+        let both_have_bit = (host_caps & CAP_SUBFRAME_BUNDLE) != 0
+            && (peer_caps & CAP_SUBFRAME_BUNDLE) != 0;
+        assert_eq!(enabled, both_have_bit);
+        // Legacy peers advertising 0 always fall back to unbundled.
+        assert!(!negotiate_subframe_bundle(host_caps, 0));
+        assert!(!negotiate_subframe_bundle(0, peer_caps));
     }
 }
 

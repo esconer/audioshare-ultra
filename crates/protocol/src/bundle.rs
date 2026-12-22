@@ -85,7 +85,27 @@ impl BundleMode {
             Self::Quad => "Quad (10.0 ms)",
         }
     }
+
+    /// Clamp an arbitrary `u8` depth to a supported [`BundleMode`] (`1 | 2 | 4`).
+    /// `0 | 1 => Single`, `2 | 3 => Dual`, `4.. => Quad`.
+    #[inline]
+    pub const fn clamp_u8(val: u8) -> Self {
+        match val {
+            0 | 1 => Self::Single,
+            2 | 3 => Self::Dual,
+            _ => Self::Quad,
+        }
+    }
+
+    /// Numeric subframe count (`1`, `2`, or `4`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
 }
+
+/// Convenience alias matching the host runtime `bundle_depth` control naming.
+pub type BundleDepth = BundleMode;
 
 /// Error returned by [`encoded_len`], [`pack_bundle`], or [`unpack_bundle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +298,227 @@ pub fn unpack_bundle<'a>(buf: &'a [u8]) -> Result<UnpackedBundle<'a>, BundleErro
     })
 }
 
+/// Metadata describing a bundle serialized out of [`SubframeBundleAccumulator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushedBundle {
+    /// Sequence number of the first subframe contained in this bundle.
+    pub base_seq: u16,
+    /// Number of consecutive subframes serialized (`1..=MAX_BUNDLE_SUBFRAMES`).
+    pub count: u8,
+    /// Codec mode tag shared by every subframe in this bundle.
+    pub mode_tag: u8,
+    /// Exact number of bytes written to the caller's output slice.
+    pub bytes_len: usize,
+}
+
+/// Zero-allocation, stack-buffered accumulator for adaptive 2–4 subframe bundling.
+///
+/// Flushes automatically when:
+/// - the configured [`BundleMode`] target count is reached,
+/// - a codec `mode_tag` or `seq` discontinuity is observed,
+/// - appending the next subframe would exceed [`MAX_BUNDLE_PAYLOAD`], or
+/// - [`Self::flush_if_timed_out`] detects that the oldest buffered subframe has
+///   waited at least `max_wait_us` microseconds.
+pub struct SubframeBundleAccumulator {
+    target_mode: BundleMode,
+    count: usize,
+    base_seq: u16,
+    last_seq: u16,
+    mode_tag: u8,
+    first_push_us: u32,
+    used_bytes: usize,
+    offsets: [usize; MAX_BUNDLE_SUBFRAMES],
+    lengths: [usize; MAX_BUNDLE_SUBFRAMES],
+    storage: [u8; MAX_BUNDLE_PAYLOAD],
+}
+
+impl Default for SubframeBundleAccumulator {
+    fn default() -> Self {
+        Self::new(BundleMode::Single)
+    }
+}
+
+impl SubframeBundleAccumulator {
+    /// Construct an empty accumulator with the given target bundling mode.
+    #[inline]
+    pub const fn new(target_mode: BundleMode) -> Self {
+        Self {
+            target_mode,
+            count: 0,
+            base_seq: 0,
+            last_seq: 0,
+            mode_tag: 0,
+            first_push_us: 0,
+            used_bytes: 0,
+            offsets: [0; MAX_BUNDLE_SUBFRAMES],
+            lengths: [0; MAX_BUNDLE_SUBFRAMES],
+            storage: [0u8; MAX_BUNDLE_PAYLOAD],
+        }
+    }
+
+    /// Update the target bundling mode for subsequent flushes.
+    #[inline]
+    pub fn set_target_mode(&mut self, target_mode: BundleMode) {
+        self.target_mode = target_mode;
+    }
+
+    /// Current target bundling mode.
+    #[inline]
+    pub const fn target_mode(&self) -> BundleMode {
+        self.target_mode
+    }
+
+    /// Number of subframes currently buffered (`0..=MAX_BUNDLE_SUBFRAMES`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// `true` when no subframes are currently buffered.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Sequence number of the first buffered subframe (valid when `!is_empty()`).
+    #[inline]
+    pub const fn base_seq(&self) -> u16 {
+        self.base_seq
+    }
+
+    /// Codec mode tag of the buffered subframes (valid when `!is_empty()`).
+    #[inline]
+    pub const fn mode_tag(&self) -> u8 {
+        self.mode_tag
+    }
+
+    /// Discard any buffered subframes without serializing them.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.used_bytes = 0;
+    }
+
+    #[inline]
+    fn would_exceed_mtu(&self, incoming_len: usize) -> bool {
+        let next_count = self.count + 1;
+        let overhead = BUNDLE_HEADER_LEN + next_count * BUNDLE_LEN_FIELD_BYTES;
+        match self.used_bytes.checked_add(incoming_len) {
+            Some(payload_bytes) => match overhead.checked_add(payload_bytes) {
+                Some(total) => total > MAX_BUNDLE_PAYLOAD,
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn stage_subframe(&mut self, seq: u16, mode_tag: u8, payload: &[u8], now_us: u32) {
+        debug_assert!(self.count < MAX_BUNDLE_SUBFRAMES);
+        debug_assert!(self.used_bytes + payload.len() <= self.storage.len());
+        if self.count == 0 {
+            self.base_seq = seq;
+            self.mode_tag = mode_tag;
+            self.first_push_us = now_us;
+        }
+        let start = self.used_bytes;
+        let end = start + payload.len();
+        self.storage[start..end].copy_from_slice(payload);
+        self.offsets[self.count] = start;
+        self.lengths[self.count] = payload.len();
+        self.used_bytes = end;
+        self.last_seq = seq;
+        self.count += 1;
+    }
+
+    /// Serialize and clear all currently buffered subframes into `out`.
+    pub fn flush(&mut self, out: &mut [u8]) -> Result<Option<FlushedBundle>, BundleError> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let count = self.count;
+        let mut refs: [&[u8]; MAX_BUNDLE_SUBFRAMES] = [&[]; MAX_BUNDLE_SUBFRAMES];
+        for (i, slot) in refs.iter_mut().enumerate().take(count) {
+            let start = self.offsets[i];
+            let end = start + self.lengths[i];
+            *slot = &self.storage[start..end];
+        }
+        let bytes_len = pack_bundle(&refs[..count], out)?;
+        let meta = FlushedBundle {
+            base_seq: self.base_seq,
+            count: count as u8,
+            mode_tag: self.mode_tag,
+            bytes_len,
+        };
+        self.count = 0;
+        self.used_bytes = 0;
+        Ok(Some(meta))
+    }
+
+    /// Flush buffered subframes if the oldest subframe has waited at least
+    /// `max_wait_us` microseconds (wraparound-safe `u32` timestamp delta).
+    pub fn flush_if_timed_out(
+        &mut self,
+        now_us: u32,
+        max_wait_us: u32,
+        out: &mut [u8],
+    ) -> Result<Option<FlushedBundle>, BundleError> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        if now_us.wrapping_sub(self.first_push_us) >= max_wait_us {
+            self.flush(out)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Push one subframe into the accumulator.
+    ///
+    /// - If a buffered partial bundle exists and the new subframe introduces a
+    ///   `mode_tag` mismatch, a `seq` gap, or would exceed [`MAX_BUNDLE_PAYLOAD`],
+    ///   the existing bundle is flushed into `out` and the new subframe starts a
+    ///   fresh bundle (returned as `Ok(Some(flushed))`).
+    /// - If the new subframe fills the accumulator to `target_mode` (or
+    ///   [`MAX_BUNDLE_SUBFRAMES`]), the completed bundle is flushed into `out`
+    ///   and returned as `Ok(Some(flushed))`.
+    /// - Otherwise returns `Ok(None)`.
+    pub fn push(
+        &mut self,
+        seq: u16,
+        mode_tag: u8,
+        payload: &[u8],
+        now_us: u32,
+        out: &mut [u8],
+    ) -> Result<Option<FlushedBundle>, BundleError> {
+        let max_single_payload = MAX_BUNDLE_PAYLOAD - BundleMode::Single.framing_overhead();
+        if payload.len() > max_single_payload {
+            return Err(BundleError::ExceedsMtu);
+        }
+
+        if self.count > 0 {
+            let mode_changed = mode_tag != self.mode_tag;
+            let seq_discontinuous = seq != self.last_seq.wrapping_add(1);
+            let full_capacity = self.count >= MAX_BUNDLE_SUBFRAMES;
+            let would_overflow = self.would_exceed_mtu(payload.len());
+
+            if mode_changed || seq_discontinuous || full_capacity || would_overflow {
+                let flushed = self.flush(out)?;
+                self.stage_subframe(seq, mode_tag, payload, now_us);
+                return Ok(flushed);
+            }
+        }
+
+        self.stage_subframe(seq, mode_tag, payload, now_us);
+        let target_limit = self.target_mode.subframe_count().min(MAX_BUNDLE_SUBFRAMES);
+        if self.count >= target_limit {
+            self.flush(out)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +621,90 @@ mod tests {
             unpack_bundle(&[BUNDLE_MAGIC, 1, 0xFF, 0xFF]),
             Err(BundleError::TruncatedPayload)
         );
+    }
+
+    #[test]
+    fn accumulator_clamp_and_full_flushes() {
+        assert_eq!(BundleMode::clamp_u8(0), BundleMode::Single);
+        assert_eq!(BundleMode::clamp_u8(1), BundleMode::Single);
+        assert_eq!(BundleMode::clamp_u8(2), BundleMode::Dual);
+        assert_eq!(BundleMode::clamp_u8(3), BundleMode::Dual);
+        assert_eq!(BundleMode::clamp_u8(4), BundleMode::Quad);
+        assert_eq!(BundleMode::clamp_u8(99), BundleMode::Quad);
+
+        let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+
+        // Dual (2 subframes)
+        let mut acc = SubframeBundleAccumulator::new(BundleMode::Dual);
+        assert!(acc.is_empty());
+        assert_eq!(acc.push(10, 4, b"f10", 0, &mut out).unwrap(), None);
+        assert_eq!(acc.len(), 1);
+        let flushed = acc.push(11, 4, b"f11", 2_500, &mut out).unwrap().unwrap();
+        assert_eq!(flushed.base_seq, 10);
+        assert_eq!(flushed.count, 2);
+        assert_eq!(flushed.mode_tag, 4);
+        assert!(acc.is_empty());
+        let unpacked = unpack_bundle(&out[..flushed.bytes_len]).unwrap();
+        assert_eq!(unpacked.as_slice(), &[b"f10".as_slice(), b"f11".as_slice()]);
+
+        // Quad (4 subframes)
+        acc.set_target_mode(BundleMode::Quad);
+        for i in 0..3u16 {
+            assert_eq!(
+                acc.push(20 + i, 0, &[i as u8; 8], (i as u32) * 2_500, &mut out)
+                    .unwrap(),
+                None
+            );
+        }
+        let flushed = acc.push(23, 0, &[3u8; 8], 7_500, &mut out).unwrap().unwrap();
+        assert_eq!(flushed.base_seq, 20);
+        assert_eq!(flushed.count, 4);
+        assert_eq!(flushed.mode_tag, 0);
+        let unpacked = unpack_bundle(&out[..flushed.bytes_len]).unwrap();
+        assert_eq!(unpacked.count(), 4);
+        for i in 0..4usize {
+            assert_eq!(unpacked.as_slice()[i], &[i as u8; 8]);
+        }
+    }
+
+    #[test]
+    fn accumulator_flushes_on_mode_seq_discontinuity_and_timeout() {
+        let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+        let mut acc = SubframeBundleAccumulator::new(BundleMode::Quad);
+
+        // Mode discontinuity flushes existing partial bundle
+        assert_eq!(acc.push(100, 0, b"a", 1_000, &mut out).unwrap(), None);
+        let flushed = acc.push(101, 4, b"b", 3_500, &mut out).unwrap().unwrap();
+        assert_eq!(flushed.base_seq, 100);
+        assert_eq!(flushed.count, 1);
+        assert_eq!(flushed.mode_tag, 0);
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc.base_seq(), 101);
+        assert_eq!(acc.mode_tag(), 4);
+
+        // Sequence discontinuity flushes existing partial bundle
+        let flushed = acc.push(105, 4, b"c", 6_000, &mut out).unwrap().unwrap();
+        assert_eq!(flushed.base_seq, 101);
+        assert_eq!(flushed.count, 1);
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc.base_seq(), 105);
+
+        // Timeout flushes remaining buffered frame
+        assert_eq!(acc.flush_if_timed_out(8_000, 5_000, &mut out).unwrap(), None);
+        let flushed = acc
+            .flush_if_timed_out(11_000, 5_000, &mut out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(flushed.base_seq, 105);
+        assert_eq!(flushed.count, 1);
+        assert!(acc.is_empty());
+
+        // Sequence wraparound u16::MAX -> 0 stays contiguous
+        acc.set_target_mode(BundleMode::Dual);
+        assert_eq!(acc.push(u16::MAX, 4, b"w0", 0, &mut out).unwrap(), None);
+        let flushed = acc.push(0, 4, b"w1", 2_500, &mut out).unwrap().unwrap();
+        assert_eq!(flushed.base_seq, u16::MAX);
+        assert_eq!(flushed.count, 2);
     }
 
     #[test]
@@ -597,5 +922,54 @@ mod kani_proofs {
             assert!(written <= MAX_BUNDLE_PAYLOAD);
             assert!(written <= out_len);
         }
+    }
+
+    /// Verify `SubframeBundleAccumulator` enforces buffer bounds, never panics,
+    /// preserves sequence continuity, and flushes cleanly on mode/seq discontinuities.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn proof_bundle_accumulator_bounds_and_seq_continuity() {
+        let mode_raw: u8 = kani::any();
+        let clamped = BundleMode::clamp_u8(mode_raw);
+        assert!(matches!(clamped, BundleMode::Single | BundleMode::Dual | BundleMode::Quad));
+        assert!(clamped.as_u8() == 1 || clamped.as_u8() == 2 || clamped.as_u8() == 4);
+
+        let mut acc = SubframeBundleAccumulator::new(BundleMode::Dual);
+        let mut out = [0u8; 64];
+
+        let base_seq: u16 = kani::any();
+        let mode_a: u8 = kani::any();
+        let mode_b: u8 = kani::any();
+        let p0: [u8; 2] = [0x11, 0x22];
+        let p1: [u8; 3] = [0x33, 0x44, 0x55];
+
+        let gap: u16 = kani::any();
+        kani::assume(gap >= 1 && gap <= 4);
+        let seq1 = base_seq.wrapping_add(gap);
+
+        let r0 = acc.push(base_seq, mode_a, &p0, 0, &mut out);
+        assert!(matches!(r0, Ok(None)));
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc.base_seq(), base_seq);
+        assert_eq!(acc.mode_tag(), mode_a);
+
+        let r1 = acc.push(seq1, mode_b, &p1, 2_500, &mut out);
+        assert!(r1.is_ok());
+        if let Some(f) = r1.unwrap() {
+            assert!(f.count >= 1 && f.count <= MAX_BUNDLE_SUBFRAMES as u8);
+            assert!(f.bytes_len <= out.len());
+            assert_eq!(out[0], BUNDLE_MAGIC);
+            if mode_a != mode_b || gap != 1 {
+                assert_eq!(f.base_seq, base_seq);
+                assert_eq!(f.count, 1);
+                assert_eq!(acc.len(), 1);
+                assert_eq!(acc.base_seq(), seq1);
+            } else {
+                assert_eq!(f.base_seq, base_seq);
+                assert_eq!(f.count, 2);
+                assert!(acc.is_empty());
+            }
+        }
+        assert!(acc.len() <= MAX_BUNDLE_SUBFRAMES);
     }
 }

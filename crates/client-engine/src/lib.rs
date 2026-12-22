@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audioshare_host_engine::{configure_realtime_udp_socket, RealtimeThreadGuard};
+use audioshare_protocol::bundle::{unpack_bundle, BUNDLE_MAGIC, MAX_BUNDLE_SUBFRAMES};
 use audioshare_protocol::crypto::{CipherSuite, SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
 use audioshare_protocol::dsp::{
     soft_limit_post_resample, unpack_vu_lr, vu_peak_lr_packed, AudioSnapshotRing,
@@ -200,6 +201,50 @@ pub(crate) fn apply_capability_ack(
         return None;
     }
     Some(negotiate_capabilities(local_supported_caps(), pkt.cap_bits))
+}
+
+/// Zero-allocation extraction of subframe payload slices from a received packet's
+/// `primary_payload`.
+///
+/// - If `prim` starts with [`BUNDLE_MAGIC`] (`0xB3`), unpacks via
+///   [`unpack_bundle`] (zero-alloc, zero-copy) and returns `(count, true)`.
+///   Malformed bundles return `(0, true)` and are dropped cleanly.
+/// - Otherwise parses the legacy `[u16 BE len][payload]` sequence in-place and
+///   returns `(count, false)`, keeping unbundled packets 100% backward compatible.
+#[inline]
+pub(crate) fn unpack_primary_subframes<'a>(
+    prim: &'a [u8],
+    subframe_count: u8,
+    out: &mut [&'a [u8]; MAX_BUNDLE_SUBFRAMES],
+) -> (usize, bool) {
+    if prim.first() == Some(&BUNDLE_MAGIC) {
+        return match unpack_bundle(prim) {
+            Ok(unpacked) => {
+                let n = unpacked.count();
+                out[..n].copy_from_slice(unpacked.as_slice());
+                (n, true)
+            }
+            Err(_) => (0, true),
+        };
+    }
+
+    let limit = (subframe_count as usize).min(MAX_BUNDLE_SUBFRAMES);
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while count < limit {
+        if cursor + 2 > prim.len() {
+            break;
+        }
+        let sub_len = u16::from_be_bytes([prim[cursor], prim[cursor + 1]]) as usize;
+        cursor += 2;
+        if cursor + sub_len > prim.len() {
+            break;
+        }
+        out[count] = &prim[cursor..cursor + sub_len];
+        count += 1;
+        cursor += sub_len;
+    }
+    (count, false)
 }
 
 
@@ -2635,26 +2680,26 @@ impl ClientEngine {
                             );
                         }
 
-                        let mut cursor = 0usize;
                         let mut pkt_max_late_sf = 0u16;
                         let prim = parsed.primary_payload;
-                        for sub_idx in 0..(parsed.header.subframe_count as u16) {
-                            if cursor + 2 > prim.len() {
-                                break;
-                            }
-                            let sub_len =
-                                u16::from_be_bytes([prim[cursor], prim[cursor + 1]]) as usize;
-                            cursor += 2;
-                            if cursor + sub_len > prim.len() {
-                                break;
-                            }
+                        let mut subframe_slices: [&[u8]; MAX_BUNDLE_SUBFRAMES] =
+                            [&[]; MAX_BUNDLE_SUBFRAMES];
+                        let (subframe_slice_count, _was_bundled) = unpack_primary_subframes(
+                            prim,
+                            parsed.header.subframe_count,
+                            &mut subframe_slices,
+                        );
+                        for (sub_idx_usize, &payload) in
+                            subframe_slices[..subframe_slice_count].iter().enumerate()
+                        {
+                            let sub_idx = sub_idx_usize as u16;
+                            let sub_len = payload.len();
 
                             let s = base_seq.wrapping_add(sub_idx);
                             let seq_delta_to_playhead = s.wrapping_sub(rx.next_play_seq) as i16;
                             if seq_delta_to_playhead < 0 {
-                                let payload = &prim[cursor..cursor + sub_len];
                                 let native_opus_span = if sub_idx == 0
-                                    && cursor + sub_len == prim.len()
+                                    && subframe_slice_count == 1
                                     && parsed.header.subframe_count > 1
                                     && payload.first() == Some(&TAG_OPUS_RLD)
                                 {
@@ -2673,26 +2718,22 @@ impl ClientEngine {
                                     .late_subframes_dropped
                                     .fetch_add(dropped as u64, Ordering::Relaxed);
                                 pkt_max_late_sf = pkt_max_late_sf.max(late_sf);
-                                cursor += sub_len;
                                 continue;
                             }
                             if seq_delta_to_playhead >= RING_SLOTS as i16
                                 || rx.sequencer.has_primary(s)
                             {
-                                cursor += sub_len;
                                 continue;
                             }
 
-                            let payload = &prim[cursor..cursor + sub_len];
                             if payload.first() == Some(&TAG_OPUS_RLD)
                                 && sub_len > MAX_OPUS_NATIVE_FRAME_BYTES
                             {
-                                cursor += sub_len;
                                 continue;
                             }
                             if rx.is_valid_opus_payload(payload) {
                                 let single_native_span = sub_idx == 0
-                                    && cursor + sub_len == prim.len()
+                                    && subframe_slice_count == 1
                                     && parsed.header.subframe_count > 1;
                                 rx.store_opus_primary(
                                     s,
@@ -2700,10 +2741,8 @@ impl ClientEngine {
                                     parsed.header.subframe_count,
                                     single_native_span,
                                 );
-                                cursor += sub_len;
                                 continue;
                             }
-
                             let decoded_ok = if matches!(
                                 parsed.header.mode,
                                 CodecMode::CompressedLowDelay | CodecMode::OpusRld
@@ -2746,7 +2785,6 @@ impl ClientEngine {
                                     rx.latest_rx_seq = s;
                                 }
                             }
-                            cursor += sub_len;
                         }
 
                         if pkt_max_late_sf > 0 {

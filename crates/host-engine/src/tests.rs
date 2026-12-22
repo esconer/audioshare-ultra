@@ -5842,7 +5842,7 @@ fn test_p10_authenticated_bye_authorized_for_encrypted_non_loopback_peer() {
 #[test]
 fn t01_host_apply_capability_probe_admitted_only_and_auth() {
     use audioshare_protocol::wire::{
-        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION, LOCAL_SUPPORTED_CAPS,
+        CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,
     };
 
     let key = SessionKey::from_pin("6123");
@@ -5888,8 +5888,11 @@ fn t01_host_apply_capability_probe_admitted_only_and_auth() {
     let negotiated = apply_capability_probe(&probe_buf, admitted, Some(&key), &mut map)
         .expect("valid probe should succeed")
         .expect("admitted client should match");
-    assert_eq!(negotiated, LOCAL_SUPPORTED_CAPS);
-    assert_eq!(map.get(&admitted).unwrap().negotiated_caps, LOCAL_SUPPORTED_CAPS);
+    assert_eq!(negotiated, CAP_EXT_NEGOTIATION);
+    assert_eq!(
+        map.get(&admitted).unwrap().negotiated_caps,
+        CAP_EXT_NEGOTIATION
+    );
 
     // Unsigned probe rejected when PIN is set.
     let mut unsigned_buf = [0u8; CAPABILITY_LEN];
@@ -6237,7 +6240,7 @@ fn w4_01_aes128_gcm_capability_negotiation_and_mixed_fleet_fallback() {
         CAP_EXT_NEGOTIATION
     };
     assert_eq!(negotiated, expected_caps);
-    assert_eq!(negotiated, local_supported_caps());
+    assert_eq!(negotiated, local_supported_caps() & aes_caps);
 
     // Effective batch cipher suite checks with explicit host_caps.
     // Empty target list -> ChaCha20-Poly1305.
@@ -6460,4 +6463,114 @@ fn w5_06_hoisted_batch_tx_reuses_sender_across_multi_peer_sends() {
 
     assert_eq!(telemetry.packets_sent.load(Ordering::Relaxed), 12);
     assert_eq!(telemetry.tx_send_errors.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_effective_batch_bundle_depth_and_mixed_fleet_fallback() {
+    use audioshare_protocol::wire::{CAP_EXT_NEGOTIATION, CAP_SUBFRAME_BUNDLE};
+    let host_caps = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
+
+    let peer_a: SocketAddr = "192.168.1.50:40001".parse().unwrap();
+    let peer_b: SocketAddr = "192.168.1.51:40002".parse().unwrap();
+    let peer_legacy: SocketAddr = "192.168.1.52:40003".parse().unwrap();
+    let peer_untracked: SocketAddr = "192.168.1.53:40004".parse().unwrap();
+
+    let mut map = HashMap::new();
+    let make_client = |addr: SocketAddr, caps: u32| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms: 0,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: caps,
+    };
+    map.insert(peer_a, make_client(peer_a, host_caps));
+    map.insert(peer_b, make_client(peer_b, host_caps));
+    map.insert(peer_legacy, make_client(peer_legacy, CAP_EXT_NEGOTIATION));
+
+    // Default depth = 1 always stays unbundled.
+    assert_eq!(effective_batch_bundle_depth(1, host_caps, &map, &[peer_a]), 1);
+    assert_eq!(effective_batch_bundle_depth(0, host_caps, &map, &[peer_a]), 1);
+
+    // Empty targets or host lacking CAP_SUBFRAME_BUNDLE -> fallback to 1.
+    assert_eq!(effective_batch_bundle_depth(4, host_caps, &map, &[]), 1);
+    assert_eq!(
+        effective_batch_bundle_depth(4, CAP_EXT_NEGOTIATION, &map, &[peer_a]),
+        1
+    );
+
+    // Homogeneous capable fleet enables depth 2 and depth 4 (clamps 3 -> 2, 8 -> 4).
+    assert_eq!(
+        effective_batch_bundle_depth(2, host_caps, &map, &[peer_a, peer_b]),
+        2
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(3, host_caps, &map, &[peer_a, peer_b]),
+        2
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(4, host_caps, &map, &[peer_a, peer_b]),
+        4
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(8, host_caps, &map, &[peer_a, peer_b]),
+        4
+    );
+
+    // Mixed fleet: one legacy or untracked peer forces fallback to unbundled depth 1.
+    assert_eq!(
+        effective_batch_bundle_depth(4, host_caps, &map, &[peer_a, peer_legacy]),
+        1
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(2, host_caps, &map, &[peer_a, peer_untracked]),
+        1
+    );
+}
+
+#[test]
+fn test_pack_primary_with_bundle_policy_default_dual_quad() {
+    use audioshare_protocol::bundle::{unpack_bundle, BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD};
+
+    let frames: [&[u8]; 4] = [b"sf-0-data", b"sf-1-data-x", b"sf-2", b"sf-3-end"];
+    let mut raw_primary = Vec::new();
+    let mut ranges = [(0usize, 0usize); 4];
+    for (i, &f) in frames.iter().enumerate() {
+        let start = raw_primary.len();
+        raw_primary.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        raw_primary.extend_from_slice(f);
+        ranges[i] = (start, raw_primary.len());
+    }
+
+    let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+
+    // Depth 1 leaves wire output untouched (returns (0, false)).
+    assert_eq!(
+        pack_primary_with_bundle_policy(&raw_primary, &ranges[..2], 1, &mut out),
+        (0, false)
+    );
+
+    // Depth 2 packs 2 subframes cleanly with BUNDLE_MAGIC.
+    let (n2, packed2) = pack_primary_with_bundle_policy(&raw_primary, &ranges[..2], 2, &mut out);
+    assert!(packed2);
+    assert_eq!(out[0], BUNDLE_MAGIC);
+    let u2 = unpack_bundle(&out[..n2]).expect("unpack 2-sf bundle");
+    assert_eq!(u2.as_slice(), &frames[..2]);
+
+    // Depth 4 packs 4 subframes cleanly with BUNDLE_MAGIC.
+    let (n4, packed4) = pack_primary_with_bundle_policy(&raw_primary, &ranges[..4], 4, &mut out);
+    assert!(packed4);
+    assert_eq!(out[0], BUNDLE_MAGIC);
+    let u4 = unpack_bundle(&out[..n4]).expect("unpack 4-sf bundle");
+    assert_eq!(u4.as_slice(), &frames[..4]);
 }
