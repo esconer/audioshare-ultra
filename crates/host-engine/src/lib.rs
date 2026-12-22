@@ -910,9 +910,14 @@ impl HostEngine {
         self.web_listener.stop();
     }
 
-    /// Return the browser listener URL (`http://<host_ip>:<port>/`) if active.
+    /// Return the browser listener URL (`http://<host_ip>:<port>/?token=<hex>`) if active.
     pub fn web_listener_url(&self, host_ip: &str) -> Option<String> {
         self.web_listener.url(host_ip)
+    }
+
+    /// Return the active ephemeral QR pairing token for the WebAudio listener, if running.
+    pub fn web_listener_token(&self) -> Option<String> {
+        self.web_listener.token()
     }
 
     /// Return the number of currently connected browser WebAudio listeners.

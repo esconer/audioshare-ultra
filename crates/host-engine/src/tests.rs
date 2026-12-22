@@ -6020,23 +6020,40 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
 
     let hub = crate::web_listener::WebListenerHub::new();
     let port = hub.start(0).expect("bind ephemeral web listener port");
+    let token = hub.token().expect("ephemeral web listener token");
     assert_eq!(
         hub.url("127.0.0.1").as_deref(),
-        Some(format!("http://127.0.0.1:{}/", port).as_str())
+        Some(format!("http://127.0.0.1:{}/?token={}", port, token).as_str())
     );
 
-    // 1. GET / serves valid HTML5 WebAudio player page.
+    // 0. Unauthenticated GET / and GET /ws are rejected with 403 Forbidden.
+    let mut unauth = TcpStream::connect(("127.0.0.1", port)).expect("connect unauth GET /");
+    unauth.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    unauth
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut unauth_resp = String::new();
+    unauth.read_to_string(&mut unauth_resp).unwrap();
+    assert!(unauth_resp.starts_with("HTTP/1.1 403 Forbidden"), "resp={unauth_resp}");
+
+    // 1. GET /?token=<hex> serves valid HTML5 WebAudio player page.
     let mut http = TcpStream::connect(("127.0.0.1", port)).expect("connect GET /");
     http.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    http.write_all(
+        format!(
+            "GET /?token={} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
     let mut html_resp = String::new();
     http.read_to_string(&mut html_resp).unwrap();
     assert!(html_resp.starts_with("HTTP/1.1 200 OK"), "resp={html_resp}");
     assert!(html_resp.contains("AudioContext"));
     assert!(html_resp.contains("48000"));
 
-    // 2. GET /ws completes RFC 6455 handshake with valid Sec-WebSocket-Accept.
+    // 2. GET /ws?token=<hex> completes RFC 6455 handshake with valid Sec-WebSocket-Accept.
     let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
     let expected_accept = crate::web_listener::ws_accept_key(ws_key);
     assert_eq!(expected_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
@@ -6044,8 +6061,8 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
     let mut ws = TcpStream::connect(("127.0.0.1", port)).expect("connect GET /ws");
     ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let upgrade_req = format!(
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        ws_key
+        "GET /ws?token={} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        token, ws_key
     );
     ws.write_all(upgrade_req.as_bytes()).unwrap();
 

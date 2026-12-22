@@ -157,7 +157,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 ### Protocol & Security Upgrades (Next Wire Revision)
 - [ ] **Per-Connection Salt for `ASULBYE1`:** Bind `SessionKey::sign_bye` to a handshake-negotiated session nonce (complementing the Round 4 per-`SocketAddr` `consumed_byes` guard from `aaac816`) to close the residual cross-peer spoof window when two Party peers share the same `feedback_seq`.
 - [ ] **Random `stream_epoch` for Phone Mic (`virtual_mic.rs`):** Include a per-start random epoch in phone-mic headers so restarted phone streams starting at `seq = 0` work without resetting `ReplayWindow` after `1.5 s` idle gaps.
-- [ ] **Ephemeral QR Token for `WebListenerHub` (`web_listener.rs`):** Append a short random `?token=<hex>` to the browser QR URL to keep zero-install pairing frictionless while preventing unauthenticated LAN hosts from connecting to `/ws` on `0.0.0.0:<port>`.
+- [x] **Ephemeral QR Token for `WebListenerHub` (`web_listener.rs`):** Append a short random `?token=<hex>` to the browser QR URL to keep zero-install pairing frictionless while preventing unauthenticated LAN hosts from connecting to `/ws` on `0.0.0.0:<port>`.
 
 ### Cross-Platform CI & Quality Gates
 - [ ] **Android JVM & `aarch64` NEON CI Coverage:** Add Gradle JVM unit tests for `MainActivity.isValidDeepLinkHostPort`, `QrScannerDialog`, and `AudioEngineService` host-state transitions, plus an ARM64/NEON test job so Kotlin and NEON WSOLA/sinc paths are continuously verified alongside Linux `x86_64`.

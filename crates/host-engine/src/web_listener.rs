@@ -103,7 +103,9 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
       }
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const token = new URLSearchParams(location.search).get('token') || '';
+      const wsQuery = token ? `?token=${encodeURIComponent(token)}` : '';
+      ws = new WebSocket(`${proto}//${location.host}/ws${wsQuery}`);
       ws.binaryType = 'arraybuffer';
       toggle.textContent = 'Disconnect';
       toggle.classList.add('active');
@@ -394,8 +396,58 @@ impl Drop for ConnGuard {
 
 struct RunningWebListener {
     port: u16,
+    token: Arc<str>,
     running: Arc<AtomicBool>,
     accept_handle: Option<JoinHandle<()>>,
+}
+
+/// Generate a fresh 64-bit (16 lowercase hex char) ephemeral pairing token
+/// using the OS CSPRNG backing `SessionHandshakeSalt`.
+fn generate_ephemeral_token() -> String {
+    let salt = audioshare_protocol::crypto::SessionHandshakeSalt::generate();
+    let bytes = &salt.as_bytes()[..8];
+    let mut out = String::with_capacity(bytes.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Constant-time equality comparison for ASCII/UTF-8 token byte slices.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validate the `?token=<hex>` query parameter in constant time.
+/// Rejects missing, empty, or duplicated `token` parameters.
+fn is_valid_query_token(query: Option<&str>, expected_token: &str) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    if expected_token.is_empty() {
+        return false;
+    }
+    let mut found: Option<&str> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                if found.is_some() {
+                    return false;
+                }
+                found = Some(v);
+            }
+        }
+    }
+    found.is_some_and(|tok| !tok.is_empty() && constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
 }
 
 impl RunningWebListener {
@@ -459,14 +511,21 @@ impl WebListenerHub {
         self.client_count.load(Ordering::Relaxed)
     }
 
+    pub fn token(&self) -> Option<String> {
+        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|srv| srv.token.to_string())
+    }
+
     pub fn url(&self, host_ip: &str) -> Option<String> {
         let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        let port = guard.as_ref()?.port;
+        let srv = guard.as_ref()?;
+        let port = srv.port;
+        let token = &srv.token;
         let ip = host_ip.trim();
         if ip.contains(':') && !ip.starts_with('[') {
-            Some(format!("http://[{}]:{}/", ip, port))
+            Some(format!("http://[{}]:{}/?token={}", ip, port, token))
         } else {
-            Some(format!("http://{}:{}/", ip, port))
+            Some(format!("http://{}:{}/?token={}", ip, port, token))
         }
     }
 
@@ -478,6 +537,8 @@ impl WebListenerHub {
         let local_port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
 
+        let token: Arc<str> = Arc::from(generate_ephemeral_token());
+        let t_token = Arc::clone(&token);
         let running = Arc::new(AtomicBool::new(true));
         let t_running = Arc::clone(&running);
         let clients = Arc::clone(&self.clients);
@@ -512,13 +573,20 @@ impl WebListenerHub {
                             let t_has = Arc::clone(&has_clients);
                             let t_next_id = Arc::clone(&next_client_id);
                             let t_run = Arc::clone(&t_running);
+                            let t_conn_token = Arc::clone(&t_token);
                             let guard = ConnGuard(Arc::clone(&active_conns));
                             if std::thread::Builder::new()
                                 .name("as-ultra-web-client".into())
                                 .spawn(move || {
                                     let _guard = guard;
                                     handle_connection(
-                                        stream, t_run, t_clients, t_count, t_has, t_next_id,
+                                        stream,
+                                        t_run,
+                                        t_conn_token,
+                                        t_clients,
+                                        t_count,
+                                        t_has,
+                                        t_next_id,
                                     );
                                 })
                                 .is_err()
@@ -541,6 +609,7 @@ impl WebListenerHub {
 
         *self.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningWebListener {
             port: local_port,
+            token,
             running,
             accept_handle: Some(accept_handle),
         });
@@ -720,6 +789,7 @@ fn is_valid_ws_origin(req: &str) -> bool {
 fn handle_connection(
     mut stream: TcpStream,
     running: Arc<AtomicBool>,
+    expected_token: Arc<str>,
     clients: WsClientList,
     client_count: Arc<AtomicUsize>,
     has_clients: Arc<AtomicBool>,
@@ -734,7 +804,10 @@ fn handle_connection(
     let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
     let method = first_line.next().unwrap_or("");
     let path = first_line.next().unwrap_or("");
-    let route_path = path.split('?').next().unwrap_or(path);
+    let (route_path, query) = match path.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (path, None),
+    };
 
     if method != "GET" {
         let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
@@ -743,6 +816,10 @@ fn handle_connection(
 
     match route_path {
         "/" | "/index.html" => {
+            if !is_valid_query_token(query, &expected_token) {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
             let body = EMBEDDED_PLAYER_HTML.as_bytes();
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -752,6 +829,10 @@ fn handle_connection(
             let _ = stream.write_all(body);
         }
         "/ws" => {
+            if !is_valid_query_token(query, &expected_token) {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
             let is_upgrade = extract_header(&req, "upgrade")
                 .map(|v| v.eq_ignore_ascii_case("websocket"))
                 .unwrap_or(false);
@@ -1055,10 +1136,17 @@ mod tests {
         }
     }
 
+    const TEST_TOKEN: &str = "0123456789abcdef";
+
     fn send_http_request(req: &str) -> String {
+        send_http_request_with_token(req, TEST_TOKEN)
+    }
+
+    fn send_http_request_with_token(req: &str, expected_token: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let running = Arc::new(AtomicBool::new(true));
+        let token: Arc<str> = Arc::from(expected_token);
         let clients: WsClientList = Arc::new(Mutex::new(Vec::new()));
         let client_count = Arc::new(AtomicUsize::new(0));
         let has_clients = Arc::new(AtomicBool::new(false));
@@ -1067,7 +1155,15 @@ mod tests {
         let r = Arc::clone(&running);
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_connection(stream, r, clients, client_count, has_clients, next_client_id);
+            handle_connection(
+                stream,
+                r,
+                token,
+                clients,
+                client_count,
+                has_clients,
+                next_client_id,
+            );
         });
 
         let mut client = TcpStream::connect(addr).unwrap();
@@ -1093,14 +1189,14 @@ mod tests {
 
     #[test]
     fn ws_handshake_connection_header_validation() {
-        let missing = "GET /ws HTTP/1.1\r\n\
+        let missing = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             Sec-WebSocket-Version: 13\r\n\r\n";
         assert!(send_http_request(missing).starts_with("HTTP/1.1 400 Bad Request"));
 
-        let wrong = "GET /ws HTTP/1.1\r\n\
+        let wrong = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Connection: keep-alive\r\n\
@@ -1108,7 +1204,7 @@ mod tests {
             Sec-WebSocket-Version: 13\r\n\r\n";
         assert!(send_http_request(wrong).starts_with("HTTP/1.1 400 Bad Request"));
 
-        let multiline = "GET /ws HTTP/1.1\r\n\
+        let multiline = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Connection: keep-alive\r\n\
@@ -1121,7 +1217,7 @@ mod tests {
 
     #[test]
     fn ws_handshake_version_validation() {
-        let missing = "GET /ws HTTP/1.1\r\n\
+        let missing = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Connection: Upgrade\r\n\
@@ -1130,7 +1226,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 426 Upgrade Required"), "got: {resp}");
         assert!(resp.contains("Sec-WebSocket-Version: 13"), "got: {resp}");
 
-        let wrong = "GET /ws HTTP/1.1\r\n\
+        let wrong = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Connection: Upgrade\r\n\
@@ -1144,20 +1240,20 @@ mod tests {
     #[test]
     fn ws_handshake_origin_cswsh_validation() {
         let cases_403 = [
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: null\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1@evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: evil.example\r\nOrigin: http://127.0.0.1:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: null\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1@evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https:/é\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws?token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: evil.example\r\nOrigin: http://127.0.0.1:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         ];
         for req in cases_403 {
             let resp = send_http_request(req);
             assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "req={req:?} got={resp:?}");
         }
 
-        let same_ipv4 = "GET /ws HTTP/1.1\r\n\
+        let same_ipv4 = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Origin: http://127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
@@ -1166,7 +1262,7 @@ mod tests {
             Sec-WebSocket-Version: 13\r\n\r\n";
         assert!(send_http_request(same_ipv4).starts_with("HTTP/1.1 101 Switching Protocols"));
 
-        let same_ipv6 = "GET /ws HTTP/1.1\r\n\
+        let same_ipv6 = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
             Host: [::1]:8080\r\n\
             Origin: http://[::1]:8080\r\n\
             Upgrade: websocket\r\n\
@@ -1178,11 +1274,11 @@ mod tests {
 
     #[test]
     fn query_string_routes_cleanly() {
-        let html_req = "GET /?v=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        let html_req = "GET /?v=1&token=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
         let html_resp = send_http_request(html_req);
         assert!(html_resp.starts_with("HTTP/1.1 200 OK"), "got: {html_resp}");
 
-        let ws_req = "GET /ws?v=1 HTTP/1.1\r\n\
+        let ws_req = "GET /ws?v=1&token=0123456789abcdef HTTP/1.1\r\n\
             Host: 127.0.0.1:8080\r\n\
             Upgrade: websocket\r\n\
             Connection: Upgrade\r\n\
@@ -1200,6 +1296,91 @@ mod tests {
         assert!(EMBEDDED_PLAYER_HTML.contains("stop('Connection error');"));
         assert!(EMBEDDED_PLAYER_HTML.contains("hadError = true; setStatus('Connection error', 0);"));
         assert!(EMBEDDED_PLAYER_HTML.contains("if (ctx) stop(hadError ? 'Connection error' : 'Idle');"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("new URLSearchParams(location.search).get('token')"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("`${proto}//${location.host}/ws${wsQuery}`"));
+    }
+
+    #[test]
+    fn ephemeral_token_guard_rejects_missing_wrong_or_duplicate_tokens() {
+        assert!(!is_valid_query_token(None, TEST_TOKEN));
+        assert!(!is_valid_query_token(Some(""), TEST_TOKEN));
+        assert!(!is_valid_query_token(Some("token="), TEST_TOKEN));
+        assert!(!is_valid_query_token(Some("token=deadbeefdeadbeef"), TEST_TOKEN));
+        assert!(!is_valid_query_token(
+            Some("token=0123456789abcdef&token=0123456789abcdef"),
+            TEST_TOKEN
+        ));
+        assert!(is_valid_query_token(
+            Some("token=0123456789abcdef"),
+            TEST_TOKEN
+        ));
+        assert!(is_valid_query_token(
+            Some("v=1&token=0123456789abcdef"),
+            TEST_TOKEN
+        ));
+
+        let html_no_tok = "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        assert!(send_http_request(html_no_tok).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let html_bad_tok = "GET /?token=bad HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        assert!(send_http_request(html_bad_tok).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let ws_no_tok = "GET /ws HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(ws_no_tok).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let ws_bad_tok = "GET /ws?token=deadbeefdeadbeef HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(ws_bad_tok).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let ws_dup_tok = "GET /ws?token=0123456789abcdef&token=0123456789abcdef HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request(ws_dup_tok).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let ws_ok = "GET /ws?token=0123456789abcdef HTTP/1.1\r\n\
+            Host: 127.0.0.1:8080\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        assert!(send_http_request_with_token(ws_ok, TEST_TOKEN)
+            .starts_with("HTTP/1.1 101 Switching Protocols"));
+    }
+
+    #[test]
+    fn ephemeral_token_rotates_on_restart_and_formats_urls() {
+        let hub = WebListenerHub::new();
+        assert!(hub.token().is_none());
+        let p1 = hub.start(0).expect("first start");
+        let t1 = hub.token().expect("token after start");
+        assert_eq!(t1.len(), 16);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(
+            hub.url("127.0.0.1").as_deref(),
+            Some(format!("http://127.0.0.1:{p1}/?token={t1}").as_str())
+        );
+        assert_eq!(
+            hub.url("::1").as_deref(),
+            Some(format!("http://[::1]:{p1}/?token={t1}").as_str())
+        );
+
+        let _p2 = hub.start(0).expect("second start");
+        let t2 = hub.token().expect("token after restart");
+        assert_ne!(t1, t2, "token must rotate on every start()");
+        hub.stop();
+        assert!(hub.token().is_none());
     }
 
     #[test]
@@ -1228,8 +1409,9 @@ mod tests {
         let final_port = hub
             .url("127.0.0.1")
             .and_then(|u| {
-                u.rsplit(':')
+                u.split('?')
                     .next()
+                    .and_then(|base| base.rsplit(':').next())
                     .and_then(|s| s.trim_end_matches('/').parse::<u16>().ok())
             })
             .expect("final port present");
