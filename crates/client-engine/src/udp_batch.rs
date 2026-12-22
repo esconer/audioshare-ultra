@@ -21,12 +21,153 @@ pub(crate) fn clamp_packet_len(raw_len: usize, max_len: usize, trunc_flag: bool)
     (raw_len.min(max_len), truncated)
 }
 
+/// Maximum allowed divergence (microseconds) between a mapped kernel
+/// `SO_TIMESTAMPNS` (`CLOCK_REALTIME`) arrival timestamp and the userspace
+/// monotonic clock before the anchor is considered stepped (NTP/DST/user jump).
+pub const KERNEL_RX_STEP_THRESHOLD_US: u64 = 50_000;
+
+/// Backward jitter tolerance (microseconds) for minor out-of-order kernel
+/// timestamps before treating a backward jump as a clock step and re-anchoring.
+/// Even within this tolerance, [`KernelRxClock::resolve_us`] clamps output to
+/// preserve strict non-decreasing monotonicity.
+pub const KERNEL_RX_BACKWARD_JITTER_US: u64 = 2_000;
+
+/// Pure, zero-allocation monotonicizer and wall-clock step guard that converts
+/// kernel `SO_TIMESTAMPNS` (`CLOCK_REALTIME`, nanoseconds) RX timestamps into
+/// monotonic session-relative microseconds bounded against userspace `now`.
+///
+/// Guarantees for all `(kernel_rx_ns, userspace_mono_us)` inputs:
+/// 1. **Monotonicity**: output `t >= previous_output`.
+/// 2. **Boundedness**: whenever `userspace_mono_us >= previous_output`,
+///    `|t - userspace_mono_us| <= step_threshold_us`.
+/// 3. **Zero-overflow / zero-panic**: handles `0`, `u64::MAX`, backward steps,
+///    and multi-hour NTP/DST jumps safely without panicking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelRxClock {
+    anchor_kernel_ns: u64,
+    anchor_mono_us: u64,
+    has_anchor: bool,
+    last_output_us: Option<u64>,
+    step_threshold_us: u64,
+    backward_jitter_us: u64,
+}
+
+impl Default for KernelRxClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelRxClock {
+    /// Create a new guard using the default step and backward-jitter thresholds.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            anchor_kernel_ns: 0,
+            anchor_mono_us: 0,
+            has_anchor: false,
+            last_output_us: None,
+            step_threshold_us: KERNEL_RX_STEP_THRESHOLD_US,
+            backward_jitter_us: KERNEL_RX_BACKWARD_JITTER_US,
+        }
+    }
+
+    /// Create a guard with custom thresholds (for testing/tuning).
+    #[cfg(test)]
+    #[inline]
+    pub const fn with_thresholds(step_threshold_us: u64, backward_jitter_us: u64) -> Self {
+        Self {
+            anchor_kernel_ns: 0,
+            anchor_mono_us: 0,
+            has_anchor: false,
+            last_output_us: None,
+            step_threshold_us,
+            backward_jitter_us,
+        }
+    }
+
+    /// Clear the kernel-to-monotonic anchor (e.g. after UDP socket rebind).
+    /// Preserves `last_output_us` so timestamps remain globally monotonic
+    /// across rebinds.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.anchor_kernel_ns = 0;
+        self.anchor_mono_us = 0;
+        self.has_anchor = false;
+    }
+
+    /// Resolve a packet's arrival timestamp in monotonic microseconds.
+    ///
+    /// - When `kernel_rx_ns` is `None`, falls back to `userspace_mono_us`
+    ///   (clamped to `>= last_output_us`).
+    /// - When no anchor exists yet, anchors `(kernel_rx_ns, userspace_mono_us)`
+    ///   and returns `userspace_mono_us` (clamped to `>= last_output_us`).
+    /// - When a kernel timestamp steps forward/backward beyond
+    ///   `step_threshold_us` relative to `userspace_mono_us`, overflows `u64`,
+    ///   or regresses backwards past `backward_jitter_us`, re-anchors to
+    ///   `(kernel_rx_ns, userspace_mono_us)` and falls back to
+    ///   `userspace_mono_us` (clamped to `>= last_output_us`).
+    #[inline]
+    pub fn resolve_us(&mut self, kernel_rx_ns: Option<u64>, userspace_mono_us: u64) -> u64 {
+        let out = match kernel_rx_ns {
+            None => self.clamp_monotonic(userspace_mono_us),
+            Some(k_ns) => {
+                if !self.has_anchor {
+                    self.anchor_kernel_ns = k_ns;
+                    self.anchor_mono_us = userspace_mono_us;
+                    self.has_anchor = true;
+                    self.clamp_monotonic(userspace_mono_us)
+                } else {
+                    let forward = k_ns >= self.anchor_kernel_ns;
+                    let k_delta_us = if forward {
+                        (k_ns - self.anchor_kernel_ns) / 1_000
+                    } else {
+                        (self.anchor_kernel_ns - k_ns) / 1_000
+                    };
+                    let mapped_us = if forward {
+                        self.anchor_mono_us.checked_add(k_delta_us)
+                    } else {
+                        self.anchor_mono_us.checked_sub(k_delta_us)
+                    };
+                    let valid = match mapped_us {
+                        Some(mapped) => {
+                            let step_ok = mapped.abs_diff(userspace_mono_us) <= self.step_threshold_us;
+                            let back_ok = match self.last_output_us {
+                                Some(last) => last.saturating_sub(mapped) <= self.backward_jitter_us,
+                                None => true,
+                            };
+                            step_ok && back_ok
+                        }
+                        None => false,
+                    };
+                    if valid {
+                        let mapped = mapped_us.unwrap_or(userspace_mono_us);
+                        self.clamp_monotonic(mapped)
+                    } else {
+                        self.anchor_kernel_ns = k_ns;
+                        self.anchor_mono_us = userspace_mono_us;
+                        self.clamp_monotonic(userspace_mono_us)
+                    }
+                }
+            }
+        };
+        self.last_output_us = Some(out);
+        out
+    }
+
+    #[inline]
+    fn clamp_monotonic(&self, candidate: u64) -> u64 {
+        match self.last_output_us {
+            Some(last) => candidate.max(last),
+            None => candidate,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(unused_imports)]
 pub use linux::{enable_kernel_rx_timestamps, UdpBatchRx};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[allow(unused_imports)]
 pub use fallback::{enable_kernel_rx_timestamps, UdpBatchRx};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -49,7 +190,6 @@ mod linux {
     /// Best-effort enablement of kernel packet-arrival timestamps
     /// (`SOL_SOCKET` / `SO_TIMESTAMPNS`). Returns `true` if the kernel accepted
     /// the socket option and `false` otherwise without failing the caller.
-    #[allow(dead_code)]
     pub fn enable_kernel_rx_timestamps(socket: &UdpSocket) -> bool {
         let on: libc::c_int = 1;
         // SAFETY: `fd` is owned by the live `&UdpSocket`, and `on` is a valid
@@ -343,7 +483,6 @@ mod linux {
         /// Return the kernel arrival timestamp in nanoseconds (from
         /// `SCM_TIMESTAMPNS`) for slot `idx`, if available.
         #[inline]
-        #[allow(dead_code)]
         pub fn packet_rx_timestamp_ns(&self, idx: usize) -> Option<u64> {
             self.rx_timestamps_ns.get(idx).copied().flatten()
         }
@@ -362,7 +501,6 @@ mod fallback {
 
     /// Kernel arrival timestamps are unavailable on non-Linux/Android targets.
     #[inline]
-    #[allow(dead_code)]
     pub fn enable_kernel_rx_timestamps(_socket: &UdpSocket) -> bool {
         false
     }
@@ -401,7 +539,6 @@ mod fallback {
         }
 
         #[inline]
-        #[allow(dead_code)]
         pub fn packet_rx_timestamp_ns(&self, _idx: usize) -> Option<u64> {
             None
         }
@@ -999,5 +1136,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn kernel_rx_clock_tracks_relative_kernel_deltas() {
+        let mut clk = KernelRxClock::new();
+        // Anchor on first packet: kernel=1_000_000_000 ns, mono=100_000 us.
+        assert_eq!(clk.resolve_us(Some(1_000_000_000), 100_000), 100_000);
+        // Packet arrived in kernel 2.5 ms later, but userspace woke up 15 ms late
+        // (115_000 us). Kernel timestamp removes the scheduling delay!
+        assert_eq!(clk.resolve_us(Some(1_002_500_000), 115_000), 102_500);
+        // Next packet arrived 2.5 ms after that while userspace still drains
+        // the same batch (mono=115_000 us).
+        assert_eq!(clk.resolve_us(Some(1_005_000_000), 115_000), 105_000);
+    }
+
+    #[test]
+    fn kernel_rx_clock_none_falls_back_monotonically() {
+        let mut clk = KernelRxClock::new();
+        assert_eq!(clk.resolve_us(None, 50_000), 50_000);
+        // Even if caller passes a regressed userspace timestamp, output is monotonic.
+        assert_eq!(clk.resolve_us(None, 40_000), 50_000);
+        assert_eq!(clk.resolve_us(None, 60_000), 60_000);
+        // Anchor still establishes cleanly when kernel timestamps appear.
+        assert_eq!(clk.resolve_us(Some(10_000_000_000), 62_500), 62_500);
+        assert_eq!(clk.resolve_us(Some(10_002_500_000), 65_000), 65_000);
+    }
+
+    #[test]
+    fn kernel_rx_clock_guards_forward_and_backward_ntp_jumps() {
+        let mut clk = KernelRxClock::new();
+        let base_k = 1_766_400_000_000_000_000u64;
+        assert_eq!(clk.resolve_us(Some(base_k), 1_000_000), 1_000_000);
+        assert_eq!(
+            clk.resolve_us(Some(base_k + 2_500_000), 1_002_500),
+            1_002_500
+        );
+
+        // NTP forward jump of > 1 hour (3_600 s).
+        let fwd_k = base_k + 3_600_005_000_000;
+        assert_eq!(clk.resolve_us(Some(fwd_k), 1_005_000), 1_005_000);
+        // Subsequent packet tracks cleanly from the new anchor.
+        assert_eq!(
+            clk.resolve_us(Some(fwd_k + 2_500_000), 1_007_500),
+            1_007_500
+        );
+
+        // NTP backward jump of > 1 hour (3_600 s).
+        let bwd_k = base_k.saturating_sub(3_600_000_000_000);
+        assert_eq!(clk.resolve_us(Some(bwd_k), 1_010_000), 1_010_000);
+        // Subsequent packet tracks cleanly from the new anchor.
+        assert_eq!(
+            clk.resolve_us(Some(bwd_k + 2_500_000), 1_012_500),
+            1_012_500
+        );
+    }
+
+    #[test]
+    fn kernel_rx_clock_guards_extreme_u64_values_and_underflow() {
+        let mut clk = KernelRxClock::new();
+        // Start at 0 ns and mono 0 us.
+        assert_eq!(clk.resolve_us(Some(0), 0), 0);
+        // Jump straight to u64::MAX.
+        assert_eq!(clk.resolve_us(Some(u64::MAX), 2_500), 2_500);
+        // Jump back to 0 ns.
+        assert_eq!(clk.resolve_us(Some(0), 5_000), 5_000);
+
+        // Start near u64::MAX mono_us to test checked_add overflow guard.
+        let mut hi = KernelRxClock::new();
+        assert_eq!(hi.resolve_us(Some(1_000_000), u64::MAX - 10), u64::MAX - 10);
+        assert_eq!(hi.resolve_us(Some(1_020_000), u64::MAX - 5), u64::MAX - 5);
+
+        // Start at mono_us = 100 us and step kernel back by 500 us (underflow guard).
+        let mut lo = KernelRxClock::new();
+        assert_eq!(lo.resolve_us(Some(10_000_000), 100), 100);
+        assert_eq!(lo.resolve_us(Some(9_500_000), 102), 102);
+    }
+
+    #[test]
+    fn kernel_rx_clock_clamps_small_backward_jitter_and_resets_anchor() {
+        let mut clk = KernelRxClock::with_thresholds(50_000, 2_000);
+        assert_eq!(clk.resolve_us(Some(10_000_000_000), 100_000), 100_000);
+        assert_eq!(clk.resolve_us(Some(10_005_000_000), 105_000), 105_000);
+        // Small backward jitter of 500 us (<= 2_000 us) is clamped monotonically.
+        assert_eq!(clk.resolve_us(Some(10_004_500_000), 105_500), 105_500 - 500);
+        // Larger backward regression of 5 ms (> 2_000 us) re-anchors to userspace now.
+        assert_eq!(clk.resolve_us(Some(10_000_000_000), 106_000), 106_000);
+
+        // Reset clears kernel anchor but preserves last_output_us monotonicity.
+        clk.reset();
+        assert_eq!(clk.resolve_us(Some(50_000_000_000), 100_000), 106_000);
+        // Next packet maps to 102_500 (< 106_000 - 2_000), so it re-anchors to mono=108_500.
+        assert_eq!(clk.resolve_us(Some(50_002_500_000), 108_500), 108_500);
+    }
+
+    #[test]
+    fn kernel_rx_clock_step_threshold_boundary() {
+        let mut clk = KernelRxClock::new();
+        assert_eq!(clk.resolve_us(Some(1_000_000_000), 100_000), 100_000);
+        // Exactly at +50 ms divergence: accepted (kernel timestamp leads mono by 50 ms).
+        let exact_delta_ns = KERNEL_RX_STEP_THRESHOLD_US * 1_000;
+        assert_eq!(
+            clk.resolve_us(Some(1_000_000_000 + exact_delta_ns), 100_000),
+            100_000 + KERNEL_RX_STEP_THRESHOLD_US
+        );
+        // Just over 50 ms divergence: rejected and re-anchored to userspace now.
+        assert_eq!(
+            clk.resolve_us(
+                Some(1_000_000_000 + exact_delta_ns + 1_000),
+                100_000
+            ),
+            100_000 + KERNEL_RX_STEP_THRESHOLD_US
+        );
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    use super::*;
+
+    /// Prove that for arbitrary sequences of kernel timestamps (including 0,
+    /// u64::MAX, backward steps, and >1 hour NTP jumps) and non-decreasing
+    /// userspace monotonic timestamps, KernelRxClock::resolve_us:
+    /// 1. Never panics or overflows.
+    /// 2. Is strictly non-decreasing (monotonic).
+    /// 3. Always stays within `step_threshold_us` of `userspace_mono_us`.
+    #[cfg(kani)]
+    #[kani::proof]
+    fn prove_kernel_rx_clock_monotonic_and_bounded() {
+        let mut clk = KernelRxClock::new();
+        let mut prev_out: Option<u64> = None;
+        let mut mono_us: u64 = kani::any();
+
+        for _ in 0..3 {
+            let k_ns: Option<u64> = kani::any();
+            let out = clk.resolve_us(k_ns, mono_us);
+
+            if let Some(prev) = prev_out {
+                assert!(out >= prev, "KernelRxClock violated monotonicity");
+            }
+            assert!(
+                out.abs_diff(mono_us) <= KERNEL_RX_STEP_THRESHOLD_US,
+                "KernelRxClock exceeded step threshold bound"
+            );
+
+            prev_out = Some(out);
+            let step: u64 = kani::any();
+            mono_us = mono_us.saturating_add(step);
+        }
+    }
+
+    /// Prove that reset() preserves global monotonicity across socket rebinds.
+    #[cfg(kani)]
+    #[kani::proof]
+    fn prove_kernel_rx_clock_reset_preserves_monotonicity() {
+        let mut clk = KernelRxClock::new();
+        let k1: Option<u64> = kani::any();
+        let m1: u64 = kani::any();
+        let o1 = clk.resolve_us(k1, m1);
+
+        clk.reset();
+
+        let k2: Option<u64> = kani::any();
+        let m2: u64 = kani::any();
+        let o2 = clk.resolve_us(k2, m2);
+
+        assert!(o2 >= o1, "reset() must preserve global monotonicity");
     }
 }

@@ -676,6 +676,9 @@ impl ClientEngine {
         } else {
             None
         };
+        if adb_bridge.is_none() {
+            let _ = udp_batch::enable_kernel_rx_timestamps(&socket);
+        }
         let mut effective_config = config;
         if let Some(ref bridge) = adb_bridge {
             effective_config.server_addr = bridge.local_udp_addr;
@@ -1311,6 +1314,7 @@ impl ClientEngine {
         let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
         let mut batch_rx: udp_batch::UdpBatchRx<{ udp_batch::UDP_BATCH_SIZE }> =
             udp_batch::UdpBatchRx::new();
+        let mut kernel_rx_clock = udp_batch::KernelRxClock::new();
         let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1970,6 +1974,10 @@ impl ClientEngine {
                                 }
                             }
                             socket = new_socket;
+                            if !rx.usb_link {
+                                let _ = udp_batch::enable_kernel_rx_timestamps(&socket);
+                            }
+                            kernel_rx_clock.reset();
                             reset_rx_loss_window_on_rebind(&mut rx.loss_window);
                             reset_rx_owd_tracker_on_rebind(&mut rx.owd_tracker);
                             reset_rx_jitter_on_rebind(
@@ -2186,6 +2194,7 @@ impl ClientEngine {
                     break;
                 }
                 for batch_idx in 0..batch_len {
+                    let pkt_rx_ts_ns = batch_rx.packet_rx_timestamp_ns(batch_idx);
                     let (recv_buf, src_addr_opt, pkt_truncated) = batch_rx.packet_mut(batch_idx);
                     raw_rx_drained += 1;
                     if pkt_truncated {
@@ -2435,9 +2444,11 @@ impl ClientEngine {
 
                         if !pkt_is_late && !pkt_is_duplicate && !pkt_is_reordered_behind_head {
                             audio_packets_drained = audio_packets_drained.saturating_add(1);
-                            let rx_now_us = pkt_now
+                            let pkt_mono_us = pkt_now
                                 .saturating_duration_since(start_instant)
-                                .as_micros() as u32;
+                                .as_micros() as u64;
+                            let rx_now_us =
+                                kernel_rx_clock.resolve_us(pkt_rx_ts_ns, pkt_mono_us) as u32;
                             let bt_now = !rx.usb_link
                                 && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
                             let _ = rx.observe_packet_timing(
