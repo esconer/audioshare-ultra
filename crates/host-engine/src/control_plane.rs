@@ -23,6 +23,10 @@ use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 use crate::telemetry::HostTelemetry;
 use crate::HostEngine;
 
+#[path = "udp_batch_tx.rs"]
+pub(crate) mod udp_batch_tx;
+use udp_batch_tx::{send_single, UdpBatchTx};
+
 pub(crate) const CONTROL_MAGIC_HELLO: &[u8; 8] = b"ASULTRA1";
 /// Goodbye datagram emitted by a registered client or `AdbUsbWatcher` when
 /// disconnecting or switching transports (Wi-Fi <-> USB) so `HostEngine`
@@ -1556,37 +1560,36 @@ pub(crate) fn pack_and_send(
     ) else {
         return false;
     };
-    let mut sent_pkts: u64 = 0;
-    let mut send_errs: u64 = 0;
-    for &target_addr in targets {
-        match socket.send_to(&datagram[..pkt_len], target_addr) {
-            Ok(_) => {
-                sent_pkts += 1;
-                if any_peer_has_send_errors {
-                    outcomes.push((target_addr, PeerSendOutcome::Sent));
-                }
-            }
-            Err(err) => {
-                // Non-blocking UDP send failures are otherwise silent (the
-                // socket cannot report an ICMP error from `recv_from`). Count
-                // them so a saturating link is visible in diagnostics.
-                send_errs += 1;
-                if is_fatal_route_error(&err) {
-                    outcomes.push((target_addr, PeerSendOutcome::FatalRouteError));
-                }
-            }
-        }
-    }
-    if sent_pkts > 0 {
-        telemetry.packets_sent.fetch_add(sent_pkts, Ordering::Relaxed);
+    let stats = if targets.len() == 1 {
+        send_single(
+            socket,
+            &datagram[..pkt_len],
+            targets[0],
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    } else {
+        let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+        batch_tx.send_batch(
+            socket,
+            &datagram[..pkt_len],
+            targets,
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    };
+    if stats.sent_pkts > 0 {
+        telemetry
+            .packets_sent
+            .fetch_add(stats.sent_pkts, Ordering::Relaxed);
         telemetry
             .bytes_sent
-            .fetch_add(sent_pkts * pkt_len as u64, Ordering::Relaxed);
+            .fetch_add(stats.sent_pkts * pkt_len as u64, Ordering::Relaxed);
     }
-    if send_errs > 0 {
+    if stats.send_errs > 0 {
         telemetry
             .tx_send_errors
-            .fetch_add(send_errs, Ordering::Relaxed);
+            .fetch_add(stats.send_errs, Ordering::Relaxed);
     }
     true
 }
@@ -1679,8 +1682,12 @@ pub(crate) fn send_host_state_packet(
     };
     let mut raw = [0u8; HOST_STATE_LEN];
     pkt.encode_signed(active_key, &mut raw);
-    for &addr in targets {
-        let _ = socket.send_to(&raw, addr);
+    if targets.len() == 1 {
+        let _ = socket.send_to(&raw, targets[0]);
+    } else {
+        let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+        let mut ignored_outcomes = Vec::new();
+        let _ = batch_tx.send_batch(socket, &raw, targets, false, &mut ignored_outcomes);
     }
 }
 
