@@ -22,16 +22,144 @@ pub(crate) fn clamp_packet_len(raw_len: usize, max_len: usize, trunc_flag: bool)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::UdpBatchRx;
+#[allow(unused_imports)]
+pub use linux::{enable_kernel_rx_timestamps, UdpBatchRx};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub use fallback::UdpBatchRx;
+#[allow(unused_imports)]
+pub use fallback::{enable_kernel_rx_timestamps, UdpBatchRx};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
+
+    /// Fixed per-slot control-message buffer size for `SCM_TIMESTAMPNS`.
+    /// On 64-bit Linux/Android `CMSG_SPACE(sizeof(timespec))` is 32 bytes;
+    /// 64 bytes provides headroom across 32/64-bit glibc, bionic, and musl
+    /// ABIs while fitting cleanly in a single cache line.
+    pub(crate) const CMSG_BUF_LEN: usize = 64;
+
+    /// 16-byte-aligned backing buffer for kernel ancillary control messages.
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct CmsgBuf([u8; CMSG_BUF_LEN]);
+
+    /// Best-effort enablement of kernel packet-arrival timestamps
+    /// (`SOL_SOCKET` / `SO_TIMESTAMPNS`). Returns `true` if the kernel accepted
+    /// the socket option and `false` otherwise without failing the caller.
+    #[allow(dead_code)]
+    pub fn enable_kernel_rx_timestamps(socket: &UdpSocket) -> bool {
+        let on: libc::c_int = 1;
+        // SAFETY: `fd` is owned by the live `&UdpSocket`, and `on` is a valid
+        // initialized `c_int` whose byte length matches the `setsockopt` arg.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_TIMESTAMPNS,
+                (&on as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc == 0
+    }
+
+    /// Round `len` up to `size_of::<usize>()` alignment (matching POSIX/Linux
+    /// `CMSG_ALIGN`), returning `None` on overflow.
+    #[inline]
+    pub(crate) const fn cmsg_align_checked(len: usize) -> Option<usize> {
+        let align = std::mem::size_of::<usize>();
+        let mask = align - 1;
+        match len.checked_add(mask) {
+            Some(v) => Some(v & !mask),
+            None => None,
+        }
+    }
+
+    /// Convert a raw `(tv_sec, tv_nsec)` pair from `libc::timespec` into
+    /// nanoseconds since the Unix epoch, rejecting negative seconds,
+    /// out-of-range nanoseconds (`>= 1_000_000_000`), and `u64` overflow.
+    #[inline]
+    pub(crate) const fn timespec_to_ns(tv_sec: i64, tv_nsec: i64) -> Option<u64> {
+        if tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1_000_000_000 {
+            return None;
+        }
+        match (tv_sec as u64).checked_mul(1_000_000_000) {
+            Some(sec_ns) => sec_ns.checked_add(tv_nsec as u64),
+            None => None,
+        }
+    }
+
+    /// Extract the `SCM_TIMESTAMPNS` kernel receive timestamp (nanoseconds)
+    /// from a raw ancillary control-message buffer returned by `recvmmsg`.
+    ///
+    /// Performs strict slice-bounds checks on `control_len`, every
+    /// `cmsghdr::cmsg_len`, and the trailing `libc::timespec` payload, using
+    /// `ptr::read_unaligned` so truncated or malformed buffers cannot trigger
+    /// UB or panics across 32/64-bit glibc, bionic, or musl ABIs.
+    pub(crate) fn extract_scm_timestampns(cmsg_buf: &[u8], control_len: usize) -> Option<u64> {
+        let usable_len = control_len.min(cmsg_buf.len());
+        let hdr_len = cmsg_align_checked(std::mem::size_of::<libc::cmsghdr>())?;
+        let ts_size = std::mem::size_of::<libc::timespec>();
+        let ts_end_rel = hdr_len.checked_add(ts_size)?;
+
+        debug_assert_eq!(hdr_len, unsafe { libc::CMSG_LEN(0) } as usize);
+
+        if usable_len < hdr_len {
+            return None;
+        }
+
+        let base = cmsg_buf.as_ptr();
+        let mut offset = 0usize;
+
+        while let Some(hdr_end) = offset.checked_add(hdr_len) {
+            if hdr_end > usable_len {
+                break;
+            }
+            // SAFETY: `offset + size_of::<cmsghdr>() <= offset + hdr_len <= usable_len <= cmsg_buf.len()`.
+            // `read_unaligned` avoids any alignment requirement on `cmsg_buf`.
+            let hdr = unsafe { std::ptr::read_unaligned(base.add(offset).cast::<libc::cmsghdr>()) };
+            let cmsg_len = hdr.cmsg_len as usize;
+            if cmsg_len < hdr_len {
+                break;
+            }
+            let Some(cmsg_end) = offset.checked_add(cmsg_len) else {
+                break;
+            };
+            if cmsg_end > usable_len {
+                break;
+            }
+
+            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_TIMESTAMPNS {
+                if cmsg_len >= ts_end_rel {
+                    let data_offset = offset + hdr_len;
+                    // SAFETY: `cmsg_len >= hdr_len + ts_size` and
+                    // `offset + cmsg_len <= usable_len <= cmsg_buf.len()`, so
+                    // `[data_offset .. data_offset + ts_size]` is strictly in bounds.
+                    let ts = unsafe {
+                        std::ptr::read_unaligned(base.add(data_offset).cast::<libc::timespec>())
+                    };
+                    return timespec_to_ns(ts.tv_sec as i64, ts.tv_nsec as i64);
+                }
+                return None;
+            }
+
+            let Some(step) = cmsg_align_checked(cmsg_len) else {
+                break;
+            };
+            let Some(next) = offset.checked_add(step) else {
+                break;
+            };
+            if next <= offset {
+                break;
+            }
+            offset = next;
+        }
+
+        None
+    }
 
     /// Convert a raw `sockaddr_storage` populated by `recvmmsg` into a
     /// [`SocketAddr`], validating `addr_len` before reading unaligned fields.
@@ -88,17 +216,19 @@ mod linux {
     ///
     /// All backing storage is heap-allocated once in [`UdpBatchRx::new`] so
     /// the audio thread stack stays small and [`UdpBatchRx::recv_batch`]
-    /// performs zero heap allocations per call. `iovec` and `msghdr` pointers
-    /// are wired immediately before each syscall so the struct contains no
-    /// persistent self-references and can be freely moved.
+    /// performs zero heap allocations per call. `iovec`, `msghdr`, and
+    /// `msg_control` pointers are wired immediately before each syscall so the
+    /// struct contains no persistent self-references and can be freely moved.
     pub struct UdpBatchRx<const N: usize> {
         bufs: Box<[[u8; MAX_SAFE_UDP_PAYLOAD]; N]>,
         addrs: Box<[libc::sockaddr_storage; N]>,
+        cmsg_bufs: Box<[CmsgBuf; N]>,
         iovecs: Box<[libc::iovec; N]>,
         msgs: Box<[libc::mmsghdr; N]>,
         lens: [usize; N],
         sources: [Option<SocketAddr>; N],
         truncated: [bool; N],
+        rx_timestamps_ns: [Option<u64>; N],
     }
 
     impl<const N: usize> UdpBatchRx<N> {
@@ -113,11 +243,13 @@ mod linux {
             Self {
                 bufs: Box::new([[0u8; MAX_SAFE_UDP_PAYLOAD]; N]),
                 addrs,
+                cmsg_bufs: Box::new([CmsgBuf([0u8; CMSG_BUF_LEN]); N]),
                 iovecs,
                 msgs,
                 lens: [0; N],
                 sources: [None; N],
                 truncated: [false; N],
+                rx_timestamps_ns: [None; N],
             }
         }
 
@@ -142,8 +274,8 @@ mod linux {
                 hdr.msg_namelen = addr_cap;
                 hdr.msg_iov = &mut self.iovecs[i];
                 hdr.msg_iovlen = 1 as _;
-                hdr.msg_control = std::ptr::null_mut();
-                hdr.msg_controllen = 0;
+                hdr.msg_control = self.cmsg_bufs[i].0.as_mut_ptr().cast::<libc::c_void>();
+                hdr.msg_controllen = CMSG_BUF_LEN as _;
                 hdr.msg_flags = 0;
                 self.msgs[i].msg_len = 0;
             }
@@ -151,10 +283,11 @@ mod linux {
             let fd = socket.as_raw_fd();
             let received = loop {
                 // SAFETY: `self.msgs[..vlen]` references `self.iovecs[..vlen]`,
-                // `self.bufs[..vlen]`, and `self.addrs[..vlen]`, all of which
-                // remain uniquely borrowed and unmoved for the duration of this
-                // syscall. Passing `null` timeout with `MSG_DONTWAIT` makes
-                // the call non-blocking.
+                // `self.bufs[..vlen]`, `self.addrs[..vlen]`, and
+                // `self.cmsg_bufs[..vlen]`, all of which remain uniquely
+                // borrowed and unmoved for the duration of this syscall.
+                // Passing `null` timeout with `MSG_DONTWAIT` makes the call
+                // non-blocking.
                 let rc = unsafe {
                     libc::recvmmsg(
                         fd,
@@ -186,6 +319,10 @@ mod linux {
                     &self.addrs[i],
                     self.msgs[i].msg_hdr.msg_namelen,
                 );
+                #[allow(clippy::unnecessary_cast)]
+                let control_len = self.msgs[i].msg_hdr.msg_controllen as usize;
+                self.rx_timestamps_ns[i] =
+                    extract_scm_timestampns(&self.cmsg_bufs[i].0, control_len);
             }
 
             Ok(count)
@@ -202,6 +339,14 @@ mod linux {
                 self.truncated[idx],
             )
         }
+
+        /// Return the kernel arrival timestamp in nanoseconds (from
+        /// `SCM_TIMESTAMPNS`) for slot `idx`, if available.
+        #[inline]
+        #[allow(dead_code)]
+        pub fn packet_rx_timestamp_ns(&self, idx: usize) -> Option<u64> {
+            self.rx_timestamps_ns.get(idx).copied().flatten()
+        }
     }
 
     impl<const N: usize> Default for UdpBatchRx<N> {
@@ -214,6 +359,13 @@ mod linux {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod fallback {
     use super::*;
+
+    /// Kernel arrival timestamps are unavailable on non-Linux/Android targets.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn enable_kernel_rx_timestamps(_socket: &UdpSocket) -> bool {
+        false
+    }
 
     /// Portable single-packet fallback for non-Linux/Android targets.
     pub struct UdpBatchRx<const N: usize> {
@@ -246,6 +398,12 @@ mod fallback {
         pub fn packet_mut(&mut self, idx: usize) -> (&mut [u8], Option<SocketAddr>, bool) {
             debug_assert_eq!(idx, 0);
             (&mut self.buf[..self.len], self.source, false)
+        }
+
+        #[inline]
+        #[allow(dead_code)]
+        pub fn packet_rx_timestamp_ns(&self, _idx: usize) -> Option<u64> {
+            None
         }
     }
 
@@ -500,5 +658,346 @@ mod tests {
             ),
             Some("[::1]:5353".parse().unwrap())
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::unnecessary_cast)]
+    fn clock_realtime_ns() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_REALTIME) failed");
+        linux::timespec_to_ns(ts.tv_sec as i64, ts.tv_nsec as i64)
+            .expect("CLOCK_REALTIME must be representable in u64 ns")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn write_test_cmsg(
+        buf: &mut [u8],
+        offset: usize,
+        level: libc::c_int,
+        ty: libc::c_int,
+        payload: &[u8],
+    ) -> usize {
+        let hdr_len = linux::cmsg_align_checked(std::mem::size_of::<libc::cmsghdr>()).unwrap();
+        let cmsg_len = hdr_len + payload.len();
+        let mut hdr: libc::cmsghdr = unsafe { std::mem::zeroed() };
+        hdr.cmsg_len = cmsg_len as _;
+        hdr.cmsg_level = level;
+        hdr.cmsg_type = ty;
+        unsafe {
+            std::ptr::write_unaligned(buf.as_mut_ptr().add(offset).cast::<libc::cmsghdr>(), hdr);
+        }
+        buf[offset + hdr_len..offset + cmsg_len].copy_from_slice(payload);
+        linux::cmsg_align_checked(cmsg_len).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn cmsg_abi_matches_libc_macros() {
+        let hdr_len = linux::cmsg_align_checked(std::mem::size_of::<libc::cmsghdr>()).unwrap();
+        let libc_hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+        assert_eq!(hdr_len, libc_hdr_len);
+
+        let ts_space =
+            unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::timespec>() as _) } as usize;
+        assert!(
+            linux::CMSG_BUF_LEN >= ts_space,
+            "CMSG_BUF_LEN={} < CMSG_SPACE(timespec)={ts_space}",
+            linux::CMSG_BUF_LEN
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn timespec_to_ns_guards_bounds_and_overflow() {
+        use super::linux::timespec_to_ns;
+
+        assert_eq!(timespec_to_ns(0, 0), Some(0));
+        assert_eq!(timespec_to_ns(0, 999_999_999), Some(999_999_999));
+        assert_eq!(
+            timespec_to_ns(1_700_000_000, 123_456_789),
+            Some(1_700_000_000_123_456_789)
+        );
+        // Negative sec / nsec rejected
+        assert_eq!(timespec_to_ns(-1, 0), None);
+        assert_eq!(timespec_to_ns(0, -1), None);
+        assert_eq!(timespec_to_ns(i64::MIN, 0), None);
+        // nsec >= 1e9 rejected
+        assert_eq!(timespec_to_ns(0, 1_000_000_000), None);
+        assert_eq!(timespec_to_ns(1, 1_000_000_001), None);
+        assert_eq!(timespec_to_ns(1, i64::MAX), None);
+        // Exact u64::MAX boundary
+        let max_sec = (u64::MAX / 1_000_000_000) as i64;
+        let max_nsec = (u64::MAX % 1_000_000_000) as i64;
+        assert_eq!(timespec_to_ns(max_sec, max_nsec), Some(u64::MAX));
+        assert_eq!(timespec_to_ns(max_sec, max_nsec + 1), None);
+        assert_eq!(timespec_to_ns(max_sec + 1, 0), None);
+        assert_eq!(timespec_to_ns(i64::MAX, 0), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn extract_scm_timestampns_edge_cases() {
+        use super::linux::{cmsg_align_checked, extract_scm_timestampns};
+
+        let hdr_len = cmsg_align_checked(std::mem::size_of::<libc::cmsghdr>()).unwrap();
+        let ts_size = std::mem::size_of::<libc::timespec>();
+
+        // Empty and zero control_len -> None
+        let empty = [0u8; 64];
+        assert_eq!(extract_scm_timestampns(&[], 0), None);
+        assert_eq!(extract_scm_timestampns(&empty, 0), None);
+        // Truncated header -> None
+        assert_eq!(extract_scm_timestampns(&empty, hdr_len - 1), None);
+        // Zero cmsg_len (must not loop forever) -> None
+        assert_eq!(extract_scm_timestampns(&empty, empty.len()), None);
+
+        // cmsg_len smaller than hdr_len -> None
+        let mut bad = [0u8; 64];
+        let mut hdr: libc::cmsghdr = unsafe { std::mem::zeroed() };
+        hdr.cmsg_len = (hdr_len - 1) as _;
+        hdr.cmsg_level = libc::SOL_SOCKET;
+        hdr.cmsg_type = libc::SCM_TIMESTAMPNS;
+        unsafe {
+            std::ptr::write_unaligned(bad.as_mut_ptr().cast::<libc::cmsghdr>(), hdr);
+        }
+        assert_eq!(extract_scm_timestampns(&bad, bad.len()), None);
+
+        // Valid SCM_TIMESTAMPNS payload
+        let ts = libc::timespec {
+            tv_sec: 1_766_400_000 as _,
+            tv_nsec: 42_000_789 as _,
+        };
+        let ts_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts((&ts as *const libc::timespec).cast::<u8>(), ts_size) };
+
+        let mut buf = [0u8; 128];
+        let n1 = write_test_cmsg(&mut buf, 0, libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS, ts_bytes);
+        assert_eq!(
+            extract_scm_timestampns(&buf, n1),
+            Some(1_766_400_000_042_000_789)
+        );
+        // control_len > buf.len() safely clamped to buf.len()
+        assert_eq!(
+            extract_scm_timestampns(&buf, usize::MAX),
+            Some(1_766_400_000_042_000_789)
+        );
+        // Truncated timespec (control_len cuts 1 byte off) -> None
+        assert_eq!(extract_scm_timestampns(&buf, hdr_len + ts_size - 1), None);
+
+        // Non-matching cmsg followed by SCM_TIMESTAMPNS
+        let mut multi = [0u8; 128];
+        let dummy = [1u8, 2, 3, 4];
+        let off = write_test_cmsg(&mut multi, 0, libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS + 1, &dummy);
+        let n2 = write_test_cmsg(
+            &mut multi,
+            off,
+            libc::SOL_SOCKET,
+            libc::SCM_TIMESTAMPNS,
+            ts_bytes,
+        );
+        assert_eq!(
+            extract_scm_timestampns(&multi, off + n2),
+            Some(1_766_400_000_042_000_789)
+        );
+
+        // Unaligned slice start (offset 1 byte)
+        let mut unaligned = [0u8; 129];
+        let nu = write_test_cmsg(
+            &mut unaligned[1..],
+            0,
+            libc::SOL_SOCKET,
+            libc::SCM_TIMESTAMPNS,
+            ts_bytes,
+        );
+        assert_eq!(
+            extract_scm_timestampns(&unaligned[1..], nu),
+            Some(1_766_400_000_042_000_789)
+        );
+
+        // Non-matching cmsg only -> None
+        let mut other = [0u8; 64];
+        let no = write_test_cmsg(&mut other, 0, libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS + 1, &dummy);
+        assert_eq!(extract_scm_timestampns(&other, no), None);
+
+        // SCM_TIMESTAMPNS with negative tv_sec -> None
+        let bad_ts = libc::timespec {
+            tv_sec: -5 as _,
+            tv_nsec: 100 as _,
+        };
+        let bad_ts_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts((&bad_ts as *const libc::timespec).cast::<u8>(), ts_size)
+        };
+        let mut bad_ts_buf = [0u8; 64];
+        let nb = write_test_cmsg(
+            &mut bad_ts_buf,
+            0,
+            libc::SOL_SOCKET,
+            libc::SCM_TIMESTAMPNS,
+            bad_ts_bytes,
+        );
+        assert_eq!(extract_scm_timestampns(&bad_ts_buf, nb), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn enable_and_receive_kernel_rx_timestamps_on_loopback() {
+        let rx_sock = bind_loopback_v4();
+        let tx_sock = bind_loopback_v4();
+        let dst = rx_sock.local_addr().unwrap();
+
+        assert!(
+            enable_kernel_rx_timestamps(&rx_sock),
+            "SO_TIMESTAMPNS should be supported on Linux/Android UDP socket"
+        );
+
+        let before_ns = clock_realtime_ns();
+        let burst = 32usize;
+        for seq in 0..burst {
+            let payload = (seq as u64).to_be_bytes();
+            tx_sock.send_to(&payload, dst).expect("send datagram");
+        }
+
+        let mut batch: UdpBatchRx<UDP_BATCH_SIZE> = UdpBatchRx::new();
+        let mut timestamps = Vec::with_capacity(burst);
+        for _ in 0..16 {
+            match batch.recv_batch(&rx_sock, UDP_BATCH_SIZE) {
+                Ok(n) if n > 0 => {
+                    for i in 0..n {
+                        let ts = batch
+                            .packet_rx_timestamp_ns(i)
+                            .expect("expected SCM_TIMESTAMPNS when enabled");
+                        timestamps.push(ts);
+                    }
+                    if timestamps.len() >= burst {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if timestamps.len() >= burst {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("unexpected recv_batch error: {e}"),
+            }
+        }
+        let after_ns = clock_realtime_ns();
+
+        assert_eq!(timestamps.len(), burst);
+        // Out-of-bounds slot returns None safely without panicking.
+        assert_eq!(batch.packet_rx_timestamp_ns(UDP_BATCH_SIZE + 5), None);
+
+        // Allow 50ms slack for coarse timer / VM scheduling differences vs CLOCK_REALTIME.
+        let slack_ns = 50_000_000u64;
+        for (idx, &ts) in timestamps.iter().enumerate() {
+            assert!(
+                ts >= before_ns.saturating_sub(slack_ns) && ts <= after_ns.saturating_add(slack_ns),
+                "pkt {idx}: ts={ts} outside [{before_ns}, {after_ns}] +/- {slack_ns}"
+            );
+            if idx > 0 {
+                assert!(
+                    ts >= timestamps[idx - 1],
+                    "pkt {idx}: non-monotonic timestamp {ts} < {}",
+                    timestamps[idx - 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_so_timestampns_returns_none() {
+        let rx_sock = bind_loopback_v4();
+        let tx_sock = bind_loopback_v4();
+        let dst = rx_sock.local_addr().unwrap();
+
+        for seq in 0..8usize {
+            tx_sock.send_to(&(seq as u32).to_be_bytes(), dst).unwrap();
+        }
+
+        let mut batch: UdpBatchRx<UDP_BATCH_SIZE> = UdpBatchRx::new();
+        let mut received = 0usize;
+        for _ in 0..16 {
+            match batch.recv_batch(&rx_sock, UDP_BATCH_SIZE) {
+                Ok(n) if n > 0 => {
+                    for i in 0..n {
+                        assert_eq!(batch.packet_rx_timestamp_ns(i), None);
+                        received += 1;
+                    }
+                    if received >= 8 {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if received >= 8 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("unexpected recv_batch error: {e}"),
+            }
+        }
+        assert_eq!(received, 8);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[ignore = "manual benchmark: run with --release -- --ignored --nocapture"]
+    fn bench_recvmmsg_so_timestampns_overhead() {
+        use std::time::Instant;
+
+        let iterations = 5_000usize;
+        let payload = [0xABu8; 256];
+
+        for burst in [16usize, 32] {
+            for enabled in [false, true] {
+                let rx_sock = bind_loopback_v4();
+                let tx_sock = bind_loopback_v4();
+                let dst = rx_sock.local_addr().unwrap();
+                if enabled {
+                    assert!(enable_kernel_rx_timestamps(&rx_sock));
+                }
+                let mut batch: UdpBatchRx<UDP_BATCH_SIZE> = UdpBatchRx::new();
+
+                let mut total_rx = 0usize;
+                let mut total_ts_some = 0usize;
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    for _ in 0..burst {
+                        let _ = tx_sock.send_to(&payload, dst);
+                    }
+                    let mut got = 0usize;
+                    while got < burst {
+                        match batch.recv_batch(&rx_sock, UDP_BATCH_SIZE) {
+                            Ok(n) if n > 0 => {
+                                for i in 0..n {
+                                    if batch.packet_rx_timestamp_ns(i).is_some() {
+                                        total_ts_some += 1;
+                                    }
+                                }
+                                got += n;
+                                total_rx += n;
+                            }
+                            Ok(_) => break,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                std::thread::yield_now();
+                            }
+                            Err(e) => panic!("bench recv_batch error: {e}"),
+                        }
+                    }
+                }
+                let elapsed = start.elapsed();
+                let ns_per_pkt = elapsed.as_nanos() as f64 / total_rx.max(1) as f64;
+                let ns_per_batch = elapsed.as_nanos() as f64 / iterations as f64;
+                println!(
+                    "BENCH burst={burst:2} so_timestampns={enabled:<5} rx={total_rx} ts_some={total_ts_some} ns/batch={ns_per_batch:.1} ns/pkt={ns_per_pkt:.1}"
+                );
+            }
+        }
     }
 }
