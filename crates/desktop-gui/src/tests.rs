@@ -3288,3 +3288,70 @@ fn test_vbcable_onboarding_card_gating_and_dismiss() {
         true
     ));
 }
+
+#[test]
+fn test_cinematic_lipsync_opt_in_default_off_and_persistence_round_trip() {
+    let mut app = AudioShareApp::test_instance();
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+    assert!(!app.vlc_auto_sync);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+
+    // Legacy config without cinema keys keeps strict opt-in default OFF.
+    app.parse_config_string("dark_mode=true\n");
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+
+    // Safety invariant: cinematic_mode=true with enable_media_lipsync_server=false forces OFF.
+    app.parse_config_string("enable_media_lipsync_server=false\ncinematic_mode=true\n");
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+
+    // Full round-trip when opt-in is enabled.
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.vlc_auto_sync = true;
+    app.vlc_http_password = "cinema_pass".to_string();
+    let serialized = app.format_persistent_config();
+    let mut reloaded = AudioShareApp::test_instance();
+    reloaded.parse_config_string(&serialized);
+    assert!(reloaded.enable_media_lipsync_server);
+    assert!(reloaded.cinematic_mode);
+    assert!(reloaded.vlc_auto_sync);
+    assert_eq!(reloaded.vlc_http_password, "cinema_pass");
+}
+
+#[test]
+fn test_cinematic_mode_switching_preset_or_disabling_opt_in_resets_delay() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.lipsync_state.publish(LipsyncSnapshot {
+        total_latency_ms: 280,
+        rtt_half_ms: 15,
+        jitter_ms: 65,
+        hw_output_ms: 200,
+        bt_active: true,
+        scan_shield_active: false,
+        active_peers: 1,
+        streaming: true,
+    });
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), -280);
+
+    // Switching back to Balanced exits Cinematic Mode and resets published delay to 0.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+
+    // Disabling opt-in also guarantees cinematic_mode is cleared.
+    app.cinematic_mode = true;
+    app.set_media_lipsync_server_enabled(false);
+    assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+}

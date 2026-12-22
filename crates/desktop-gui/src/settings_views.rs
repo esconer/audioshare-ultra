@@ -611,6 +611,16 @@ impl AudioShareApp {
             if uw::setting_switch_row(
                 ui,
                 dark,
+                "Cinematic Media Lip-Sync (mpv / VLC)",
+                "Opt-in (off by default): unlocks Cinematic preset in Quality Engine for mpv & VLC auto lip-sync",
+                &mut self.enable_media_lipsync_server,
+            ) {
+                let enabled = self.enable_media_lipsync_server;
+                self.set_media_lipsync_server_enabled(enabled);
+            }
+            if uw::setting_switch_row(
+                ui,
+                dark,
                 "Carbon-Obsidian Dark Theme",
                 "Off = Braun Warm Aluminum daylight console with recessed dark instrument wells",
                 &mut self.dark_mode,

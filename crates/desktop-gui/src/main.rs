@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cinema_sync;
 mod client_views;
 mod host_views;
 mod os_worker;
@@ -20,6 +21,10 @@ use std::time::{Duration, Instant};
 
 use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions};
 use audioshare_host_engine::app_routing::{list_active_audio_apps, AudioAppEntry};
+use audioshare_host_engine::lipsync_sync::{
+    AtomicLipsyncState, LipsyncSyncServer, LipsyncSnapshot, LipsyncSyncController,
+    CINEMA_BUFFER_FLOOR_MS, DEFAULT_LIPSYNC_SYNC_PORT,
+};
 use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, LipsyncSessionTracker,
 };
@@ -358,6 +363,23 @@ struct AudioShareApp {
     enable_group_sync: bool,
     group_sync_trim_ms: u16,
     lipsync_tracker: LipsyncSessionTracker,
+    /// Opt-in (default false): unlocks Cinematic Mode in Quality Engine and
+    /// allows the loopback `127.0.0.1:19847` lip-sync server & VLC bridge.
+    enable_media_lipsync_server: bool,
+    /// Active Cinematic Mode state (requires `enable_media_lipsync_server`).
+    cinematic_mode: bool,
+    /// Built-in cross-platform VLC HTTP sync bridge toggle.
+    vlc_auto_sync: bool,
+    /// Password for VLC local HTTP interface (`127.0.0.1:8080`).
+    vlc_http_password: String,
+    /// Transient inline toggle for VLC setup instructions.
+    show_vlc_setup_help: bool,
+    /// Cached check of whether `mpv-audioshare-sync.lua` is installed.
+    mpv_script_installed_cache: bool,
+    lipsync_state: Arc<AtomicLipsyncState>,
+    lipsync_controller: LipsyncSyncController,
+    lipsync_server: Option<LipsyncSyncServer>,
+    vlc_bridge: Option<cinema_sync::VlcHttpBridge>,
     broadcast_zero_peers_since: Option<Instant>,
     listen_zero_hosts_since: Option<Instant>,
     host_master_volume: u8,
@@ -517,6 +539,16 @@ impl AudioShareApp {
             enable_group_sync: false,
             group_sync_trim_ms: DEFAULT_GROUP_SYNC_TRIM_MS,
             lipsync_tracker: LipsyncSessionTracker::new(),
+            enable_media_lipsync_server: false,
+            cinematic_mode: false,
+            vlc_auto_sync: false,
+            vlc_http_password: cinema_sync::DEFAULT_VLC_HTTP_PASSWORD.to_string(),
+            show_vlc_setup_help: false,
+            mpv_script_installed_cache: cinema_sync::is_mpv_script_installed(),
+            lipsync_state: Arc::new(AtomicLipsyncState::new()),
+            lipsync_controller: LipsyncSyncController::default(),
+            lipsync_server: None,
+            vlc_bridge: None,
             broadcast_zero_peers_since: None,
             listen_zero_hosts_since: None,
             host_master_volume: 100,
@@ -599,6 +631,7 @@ impl AudioShareApp {
         }
         if Self::config_file_path().exists() {
             app.load_persistent_config();
+            app.sync_cinema_lipsync_services();
         } else {
             app.pairing_pin = Self::generate_initial_pairing_pin();
         }
@@ -701,6 +734,7 @@ impl AudioShareApp {
             if self.lipsync_tracker.should_apply(0) {
                 apply_automatic_video_lipsync_offset_ms(0);
             }
+            self.reset_cinema_lipsync_output();
             self.broadcast_zero_peers_since = None;
             self.app_route_session_gen = self.app_route_session_gen.wrapping_add(1);
             if self.selected_app_idx.is_some() || self.app_route_task_in_flight {
@@ -1014,6 +1048,10 @@ impl AudioShareApp {
 
     /// Apply a 1-click [`StreamPreset`] across Host, Client, and persisted UI state.
     fn apply_stream_preset(&mut self, preset: StreamPreset) {
+        if self.cinematic_mode {
+            self.cinematic_mode = false;
+            self.sync_cinema_lipsync_services();
+        }
         self.stream_preset = preset;
         self.quality_profile = preset.default_quality_profile();
         self.gaming_hard_lock = preset.enables_gaming_lock();
@@ -1119,10 +1157,83 @@ impl AudioShareApp {
         }
     }
 
-    /// Render the compact 3-button Balanced / Gaming / Audiophile preset strip.
+    /// Reset published lip-sync delay to 0 ms (called on host stop or Cinema off).
+    pub(crate) fn reset_cinema_lipsync_output(&mut self) {
+        let now_ms = self.lipsync_state.elapsed_ms();
+        let stopped = LipsyncSnapshot::default();
+        self.lipsync_controller.update(stopped, now_ms);
+        self.lipsync_state.publish(stopped);
+        if let Some(ref mut vlc) = self.vlc_bridge {
+            vlc.set_delay_ms(0);
+        }
+    }
+
+    /// Start or stop the loopback lip-sync HTTP server & built-in VLC bridge
+    /// to match `enable_media_lipsync_server`, `cinematic_mode`, and `vlc_auto_sync`.
+    pub(crate) fn sync_cinema_lipsync_services(&mut self) {
+        if !self.enable_media_lipsync_server {
+            self.cinematic_mode = false;
+        }
+        if self.enable_media_lipsync_server && self.cinematic_mode {
+            if self.lipsync_server.is_none() {
+                match LipsyncSyncServer::bind(DEFAULT_LIPSYNC_SYNC_PORT, Arc::clone(&self.lipsync_state)) {
+                    Ok(srv) => self.lipsync_server = Some(srv),
+                    Err(e) => {
+                        self.show_toast(format!(
+                            "Lip-sync server port {DEFAULT_LIPSYNC_SYNC_PORT} unavailable: {e}"
+                        ));
+                    }
+                }
+            }
+            if self.vlc_auto_sync {
+                if self.vlc_bridge.is_none() {
+                    self.vlc_bridge = Some(cinema_sync::VlcHttpBridge::spawn(
+                        cinema_sync::DEFAULT_VLC_HTTP_PORT,
+                        self.vlc_http_password.clone(),
+                    ));
+                }
+            } else {
+                self.vlc_bridge = None;
+            }
+        } else {
+            self.reset_cinema_lipsync_output();
+            self.vlc_bridge = None;
+            self.lipsync_server = None;
+        }
+    }
+
+    pub(crate) fn set_media_lipsync_server_enabled(&mut self, enabled: bool) {
+        self.enable_media_lipsync_server = enabled;
+        if !enabled {
+            self.cinematic_mode = false;
+        }
+        self.sync_cinema_lipsync_services();
+        self.save_persistent_config();
+    }
+
+    pub(crate) fn activate_cinematic_mode(&mut self) {
+        if !self.enable_media_lipsync_server {
+            return;
+        }
+        // Keep wire preset on Balanced (Smart Auto) so Gaming 5 ms lock never fights
+        // the 65 ms Cinema stability floor.
+        self.apply_stream_preset(StreamPreset::Balanced);
+        self.cinematic_mode = true;
+        self.mpv_script_installed_cache = cinema_sync::is_mpv_script_installed();
+        self.sync_cinema_lipsync_services();
+        self.save_persistent_config();
+        self.show_toast(format!(
+            "Cinematic Mode active ({CINEMA_BUFFER_FLOOR_MS} ms floor · 127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT})"
+        ));
+    }
+
+    /// Render the compact Balanced / Gaming / Audiophile (+ opt-in Cinematic) preset strip.
     fn render_stream_preset_strip(&mut self, ui: &mut egui::Ui, id_salt: &str) {
         let dark = self.dark_mode;
         let p = uw::Palette::for_mode(dark);
+        let show_cinematic =
+            self.enable_media_lipsync_server && id_salt == "broadcast_stream_presets";
+
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Preset")
@@ -1130,34 +1241,259 @@ impl AudioShareApp {
                     .strong()
                     .color(p.muted_text),
             );
-            ui.label(
-                egui::RichText::new(match self.stream_preset {
+            let desc = if show_cinematic && self.cinematic_mode {
+                "Media Lip-Sync · 65 ms Dropout-Proof Floor"
+            } else {
+                match self.stream_preset {
                     StreamPreset::Balanced => "Adaptive Wi-Fi · Smart Auto",
                     StreamPreset::Gaming => "Ultra-Low Latency · 5 ms Lock",
                     StreamPreset::Audiophile => "Bit-Exact Studio Lossless",
-                })
-                .size(11.0)
-                .color(p.muted_text),
-            );
+                }
+            };
+            ui.label(egui::RichText::new(desc).size(11.0).color(p.muted_text));
         });
         ui.add_space(4.0);
-        let presets = [
-            ("Balanced", "Smart Auto"),
-            ("Gaming", "Low Latency"),
-            ("Audiophile", "Lossless"),
-        ];
-        if let Some(chosen) = uw::segmented_mode_bar(
-            ui,
-            dark,
-            usize::from(self.stream_preset.as_u8()),
-            &presets,
-            egui::Id::unique(id_salt),
-        ) {
-            let next = StreamPreset::from_u8(chosen as u8);
-            self.apply_stream_preset(next);
-            self.save_persistent_config();
-            self.show_toast(format!("Preset switched to {}", next.label()));
+
+        if show_cinematic {
+            let presets = [
+                ("Balanced", "Smart Auto"),
+                ("Gaming", "Low Latency"),
+                ("Audiophile", "Lossless"),
+                ("Cinematic", "Lip-Sync"),
+            ];
+            let active_idx = if self.cinematic_mode {
+                3
+            } else {
+                usize::from(self.stream_preset.as_u8())
+            };
+            if let Some(chosen) = uw::segmented_mode_bar(
+                ui,
+                dark,
+                active_idx,
+                &presets,
+                egui::Id::unique(id_salt),
+            ) {
+                if chosen == 3 {
+                    self.activate_cinematic_mode();
+                } else {
+                    let next = StreamPreset::from_u8(chosen as u8);
+                    self.apply_stream_preset(next);
+                    self.save_persistent_config();
+                    self.show_toast(format!("Preset switched to {}", next.label()));
+                }
+            }
+            if self.cinematic_mode {
+                self.render_cinematic_player_sync_panel(ui);
+            }
+        } else {
+            let presets = [
+                ("Balanced", "Smart Auto"),
+                ("Gaming", "Low Latency"),
+                ("Audiophile", "Lossless"),
+            ];
+            if let Some(chosen) = uw::segmented_mode_bar(
+                ui,
+                dark,
+                usize::from(self.stream_preset.as_u8()),
+                &presets,
+                egui::Id::unique(id_salt),
+            ) {
+                let next = StreamPreset::from_u8(chosen as u8);
+                self.apply_stream_preset(next);
+                self.save_persistent_config();
+                self.show_toast(format!("Preset switched to {}", next.label()));
+            }
         }
+    }
+
+    /// Compact inline mpv / VLC auto-sync controls shown under Quality Engine in Cinematic Mode.
+    fn render_cinematic_player_sync_panel(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark_mode;
+        let p = uw::Palette::for_mode(dark);
+
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(uw::with_alpha(p.ctrl_fill, 180))
+            .stroke(egui::Stroke::new(1.0, p.card_stroke))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                #[cfg(target_os = "linux")]
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "Linux note: PipeWire Auto Lip-Sync already syncs browsers & players. 
+                             PipeWire offset is auto-paused while Cinematic Mode is active to prevent double-sync.",
+                        )
+                        .size(10.5)
+                        .color(p.muted_text),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                let snap = self.lipsync_state.load();
+                let mpv_active = self.lipsync_state.cinema_sync_active();
+                let vlc_active = self
+                    .vlc_bridge
+                    .as_ref()
+                    .is_some_and(cinema_sync::VlcHttpBridge::is_connected);
+                let delay_ms = snap.recommended_audio_delay_ms();
+
+                ui.horizontal_wrapped(|ui| {
+                    if mpv_active || vlc_active {
+                        let who = match (mpv_active, vlc_active) {
+                            (true, true) => "mpv + VLC Synced",
+                            (true, false) => "mpv Synced",
+                            (false, true) => "VLC Synced",
+                            _ => "Synced",
+                        };
+                        uw::status_pill(
+                            ui,
+                            &format!("{who} · {delay_ms} ms"),
+                            p.ok_bg,
+                            p.ok_fg,
+                        );
+                    } else if snap.streaming {
+                        uw::status_pill(
+                            ui,
+                            &format!("Ready · {delay_ms} ms (waiting for player)"),
+                            uw::with_alpha(p.sig_cyan, 28),
+                            p.sig_cyan,
+                        );
+                    } else {
+                        uw::status_pill(
+                            ui,
+                            &format!("Idle · 127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT}"),
+                            p.ctrl_fill,
+                            p.muted_text,
+                        );
+                    }
+
+                    // 1-click mpv Auto-Sync installer
+                    if self.mpv_script_installed_cache {
+                        uw::status_pill(ui, "mpv Auto-Sync ✓", p.ok_bg, p.ok_fg);
+                        if ui
+                            .small_button("Remove mpv")
+                            .on_hover_text("Remove mpv-audioshare-sync.lua from mpv scripts folder")
+                            .clicked()
+                        {
+                            match cinema_sync::uninstall_mpv_script() {
+                                Ok(()) => {
+                                    self.mpv_script_installed_cache = false;
+                                    self.show_toast("Removed mpv Auto-Sync script");
+                                }
+                                Err(e) => self.show_toast(e),
+                            }
+                        }
+                    } else if ui
+                        .small_button("Install mpv Auto-Sync")
+                        .on_hover_text(
+                            "One-click install into mpv scripts folder (auto-syncs every time mpv opens)",
+                        )
+                        .clicked()
+                    {
+                        match cinema_sync::install_mpv_script() {
+                            Ok(path) => {
+                                self.mpv_script_installed_cache = true;
+                                self.show_toast(format!(
+                                    "Installed {} — restart mpv to auto-sync!",
+                                    path.display()
+                                ));
+                            }
+                            Err(e) => self.show_toast(e),
+                        }
+                    }
+
+                    // 1-click VLC launcher + built-in bridge toggle
+                    if ui
+                        .small_button("Launch VLC with Sync")
+                        .on_hover_text(
+                            "Starts VLC with its local HTTP interface enabled so AudioShare syncs it automatically",
+                        )
+                        .clicked()
+                    {
+                        if !self.vlc_auto_sync {
+                            self.vlc_auto_sync = true;
+                            self.sync_cinema_lipsync_services();
+                            self.save_persistent_config();
+                        }
+                        match cinema_sync::launch_vlc_with_sync(
+                            cinema_sync::DEFAULT_VLC_HTTP_PORT,
+                            &self.vlc_http_password,
+                        ) {
+                            Ok(()) => self.show_toast("Launched VLC with AudioShare Sync"),
+                            Err(e) => self.show_toast(e),
+                        }
+                    }
+
+                    let vlc_lbl = if self.vlc_auto_sync {
+                        "VLC Bridge: ON"
+                    } else {
+                        "VLC Bridge: OFF"
+                    };
+                    if uw::pill_choice(ui, dark, self.vlc_auto_sync, vlc_lbl) {
+                        self.vlc_auto_sync = !self.vlc_auto_sync;
+                        self.sync_cinema_lipsync_services();
+                        self.save_persistent_config();
+                    }
+
+                    let help_lbl = if self.show_vlc_setup_help {
+                        "VLC Setup ▴"
+                    } else {
+                        "VLC Setup ▾"
+                    };
+                    if ui.small_button(help_lbl).clicked() {
+                        self.show_vlc_setup_help = !self.show_vlc_setup_help;
+                    }
+                });
+
+                if self.show_vlc_setup_help {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Permanent VLC setup (once): Tools → Preferences → Show Settings: All → 
+                             Interface → Main interfaces → check Web, then Lua → Lua HTTP → set password below.",
+                        )
+                        .size(10.5)
+                        .color(p.muted_text),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("VLC HTTP Password:")
+                                .size(10.5)
+                                .color(p.muted_text),
+                        );
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.vlc_http_password)
+                                .desired_width(110.0)
+                                .password(true),
+                        );
+                        if resp.changed() {
+                            if let Some(ref mut vlc) = self.vlc_bridge {
+                                vlc.update_password(self.vlc_http_password.clone());
+                            }
+                            self.save_persistent_config();
+                        }
+                        if ui.small_button("Copy VLC Cmd").clicked() {
+                            let cmd = cinema_sync::vlc_launch_command(
+                                cinema_sync::DEFAULT_VLC_HTTP_PORT,
+                                &self.vlc_http_password,
+                            );
+                            ui.ctx().copy_text(cmd);
+                            self.show_toast("Copied VLC sync launch command");
+                        }
+                        if ui.small_button("Copy Endpoint URL").clicked() {
+                            ui.ctx().copy_text(format!(
+                                "http://127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT}/v1/lipsync"
+                            ));
+                            self.show_toast("Copied lip-sync endpoint URL");
+                        }
+                    });
+                }
+            });
     }
 
     // ---------------------------------------------------------------------
@@ -1431,13 +1767,34 @@ impl eframe::App for AudioShareApp {
                 self.broadcast_zero_peers_since = None;
             }
 
-            let target_lipsync = if self.auto_bt_video_lipsync {
+            let target_lipsync = if self.auto_bt_video_lipsync
+                && !cinema_sync::should_suppress_pipewire_lipsync(self.cinematic_mode)
+            {
                 total_lipsync_ms
             } else {
                 0
             };
             if self.lipsync_tracker.should_apply(target_lipsync) {
                 apply_automatic_video_lipsync_offset_ms(target_lipsync);
+            }
+            if self.enable_media_lipsync_server && self.cinematic_mode {
+                let raw_snap = cinema_sync::build_lipsync_snapshot(
+                    &host.telemetry,
+                    client_count,
+                    self.manual_lipsync_trim_ms,
+                    true,
+                    true,
+                );
+                let now_ms = self.lipsync_state.elapsed_ms();
+                let smoothed_ms = self.lipsync_controller.update(raw_snap, now_ms);
+                let published = LipsyncSnapshot {
+                    total_latency_ms: smoothed_ms,
+                    ..raw_snap
+                };
+                self.lipsync_state.publish(published);
+                if let Some(ref mut vlc) = self.vlc_bridge {
+                    vlc.set_delay_ms(published.recommended_audio_delay_ms());
+                }
             }
 
             if let Some(ref mut guard) = self.os_guard {

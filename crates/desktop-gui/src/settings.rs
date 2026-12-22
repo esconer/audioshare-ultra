@@ -80,7 +80,16 @@ impl AudioShareApp {
              phone_rx_rnnoise={}\n\
              phone_rx_ptt_mode={}\n\
              auto_check_updates={}\n\
-             last_update_check_epoch_secs={}\n",
+             last_update_check_epoch_secs={}
+
+             enable_media_lipsync_server={}
+
+             cinematic_mode={}
+
+             vlc_auto_sync={}
+
+             vlc_http_password={}
+",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,
@@ -116,6 +125,10 @@ impl AudioShareApp {
             self.phone_rx_ptt_mode,
             self.auto_check_updates,
             self.last_update_check_epoch_secs,
+            self.enable_media_lipsync_server,
+            self.cinematic_mode,
+            self.vlc_auto_sync,
+            self.vlc_http_password.replace(['\r', '\n'], ""),
         )
     }
 
@@ -274,9 +287,24 @@ impl AudioShareApp {
                             self.last_update_check_epoch_secs = n;
                         }
                     }
+                    "enable_media_lipsync_server" => {
+                        self.enable_media_lipsync_server = v.trim() == "true";
+                    }
+                    "cinematic_mode" => {
+                        self.cinematic_mode = v.trim() == "true";
+                    }
+                    "vlc_auto_sync" => {
+                        self.vlc_auto_sync = v.trim() == "true";
+                    }
+                    "vlc_http_password" => {
+                        self.vlc_http_password = v.trim().to_string();
+                    }
                     _ => {}
                 }
             }
+        }
+        if !self.enable_media_lipsync_server {
+            self.cinematic_mode = false;
         }
         if self.pairing_pin.trim().is_empty() {
             self.enable_pin_encryption = false;
