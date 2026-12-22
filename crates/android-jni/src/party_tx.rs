@@ -793,17 +793,17 @@ pub(crate) fn update_party_peer_feedback(
         // static targets and any active dynamic port): if any entry rejects
         // `feedback_seq` as a replay, reject immediately; otherwise seed the
         // new window from the entry that had the highest replay watermark.
-        // Fresh reconnects (`feedback_seq <= 8`) may bypass an entry only once
-        // that entry has expired (`>= PARTY_PEER_TIMEOUT`).
+        // Fresh reconnects (or post-expiry reconnects whose initial low seqs
+        // dropped) may bypass an entry once that entry has expired
+        // (`>= PARTY_PEER_TIMEOUT`).
         let mut best_window = FeedbackReplayWindow::default();
         for (addr, peer) in peers.iter() {
             if addr.ip() == src.ip() {
-                let expired = now.saturating_duration_since(peer.last_seen) >= PARTY_PEER_TIMEOUT;
-                if feedback_seq <= 8 {
-                    if !expired {
-                        return false;
-                    }
+                if now.saturating_duration_since(peer.last_seen) >= PARTY_PEER_TIMEOUT {
                     continue;
+                }
+                if feedback_seq <= 8 {
+                    return false;
                 }
                 let mut probe = peer.feedback_replay;
                 if !probe.check_and_accept(true, feedback_seq) {
@@ -846,6 +846,7 @@ pub(crate) fn expire_party_peers(
         {
             state.delay_ms = 0;
             state.fec_permille = 0;
+            state.feedback_replay = FeedbackReplayWindow::default();
         }
     }
     peers.retain(|addr, state| {
@@ -2559,6 +2560,146 @@ mod party_peer_bug_hunter_tests {
         let mut spoofed_probe = peers.get(&spoofed).unwrap().feedback_replay;
         assert!(!spoofed_probe.check_and_accept(true, 1));
         assert!(spoofed_probe.check_and_accept(true, 2));
+    }
+
+    #[test]
+    fn expired_static_target_reconnect_new_port_with_dropped_low_seq_is_accepted() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101));
+        let static_target = SocketAddr::new(ip, 65530);
+        let new_port = SocketAddr::new(ip, 45123);
+        let now = Instant::now();
+
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            static_target,
+            120,
+            10,
+            100,
+            true,
+            &[static_target],
+            now,
+        ));
+
+        // After PARTY_PEER_TIMEOUT (even before expire_party_peers runs),
+        // reconnecting on a new port with feedback_seq=9 (packets 1..=8 dropped)
+        // must not be blocked by the expired entry's stale watermark (100).
+        let after_expiry = now + PARTY_PEER_TIMEOUT;
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            new_port,
+            135,
+            15,
+            9,
+            true,
+            &[static_target],
+            after_expiry,
+        ));
+        let st = peers.get(&new_port).expect("reconnected peer present");
+        assert_eq!(st.delay_ms, 135);
+        assert_eq!(st.fec_permille, 15);
+    }
+
+    #[test]
+    fn expired_static_target_reconnect_same_port_after_expire_accepts_seq_9() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 102));
+        let static_target = SocketAddr::new(ip, 65530);
+        let now = Instant::now();
+
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            static_target,
+            120,
+            10,
+            100,
+            true,
+            &[static_target],
+            now,
+        ));
+
+        let after_expiry = now + PARTY_PEER_TIMEOUT;
+        expire_party_peers(&mut peers, &[static_target], after_expiry);
+        let expired = peers
+            .get(&static_target)
+            .expect("static target retained after expiry");
+        assert_eq!(expired.delay_ms, 0);
+        assert_eq!(expired.fec_permille, 0);
+
+        // Reconnecting on the same static port with feedback_seq=9 after expiry
+        // must be accepted because expire_party_peers reset feedback_replay.
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            static_target,
+            140,
+            20,
+            9,
+            true,
+            &[static_target],
+            after_expiry + Duration::from_secs(1),
+        ));
+        let st = peers.get(&static_target).expect("static target updated");
+        assert_eq!(st.delay_ms, 140);
+        assert_eq!(st.fec_permille, 20);
+    }
+
+    #[test]
+    fn non_expired_same_ip_peer_still_rejects_low_and_replayed_high_seq_on_new_port() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 103));
+        let active = SocketAddr::new(ip, 45001);
+        let spoofed = SocketAddr::new(ip, 45999);
+        let now = Instant::now();
+
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 50, true, &[], now));
+        assert!(update_party_peer_feedback(&mut peers, active, 120, 10, 100, true, &[], now));
+
+        let still_active = now + Duration::from_secs(1);
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            0,
+            0,
+            5,
+            true,
+            &[],
+            still_active,
+        ));
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            0,
+            0,
+            9,
+            true,
+            &[],
+            still_active,
+        ));
+        assert!(!update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            0,
+            0,
+            100,
+            true,
+            &[],
+            still_active,
+        ));
+        assert!(peers.contains_key(&active));
+        assert!(!peers.contains_key(&spoofed));
+
+        // Strictly newer seq on the new port still succeeds.
+        assert!(update_party_peer_feedback(
+            &mut peers,
+            spoofed,
+            125,
+            12,
+            101,
+            true,
+            &[],
+            still_active,
+        ));
+        assert!(peers.contains_key(&spoofed));
     }
 }
 
