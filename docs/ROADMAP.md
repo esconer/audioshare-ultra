@@ -139,6 +139,32 @@ Focused structural cleanup and remaining `v1.2` items to keep the codebase modul
   - **Android Install (`DownloadManager` — Zero Extra Permissions):** Enqueues the release APK in Android's native `DownloadManager` (`DIRECTORY_DOWNLOADS`, `VISIBILITY_VISIBLE_NOTIFY_COMPLETED`)—no `REQUEST_INSTALL_PACKAGES` and no storage permission on API 29–37 (browser fallback on API 26–28). User taps the completed notification and Android's Package Installer upgrades while enforcing release-keystore signature parity.
 - **Verification & Bug-Hunt Rollup (`5b1926c`):** Completed 3-pass (30-shard) bug hunt fixing `34` confirmed defects across protocol, host/client/JNI engines, WebAudio WebSocket framing, Android Compose/Service lifecycle, and Desktop GUI; verified `1,033` default workspace tests + `2` long `#[ignore]` stress sims (`1,035/1,035` passing, `1,053` total including `18` `#[ignore]` codec microbenches), `0` `clippy --all-targets -- -D warnings` warnings, bit-exact 20-scenario `sim_probe` parity across `main` / `v1.2-dev` / `v1.3-refactor`, and `1.86x` faster LPC Lossless+FEC / `1.75x` faster `BauerCrossfeedFilter` vs `v1.1.1`.
 
+## Future Audio, Performance & Hardening Backlog *(Planned — Post-`25fefa9`)*
+
+Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/regression audit on `v1.3-dev` (`25fefa9`).
+
+### Harsh Wi-Fi & AP Clumping (Quality & Tail-Latency)
+- [ ] **Faster `SmartAuto` Step-Down to Opus RLD + RED (`wifi_harsh`):** In `sim_probe`, manual `Opus 128k` outperformed `SmartAuto` by **47.5 ms** on p95 latency (`87.73 ms` vs `135.19 ms`), cut cumulative silence gaps **3.4×** (`20.0 ms` vs `67.5 ms`), and healed **338** vs **210** FEC frames. Tighten the joint burst-loss + jitter step-down trigger so `SmartAuto` matches or beats manual `Opus 128k` under harsh loss.
+- [ ] **AP Clump Onset Handling (`wifi_ap_clump_184`):** Clumped APs delay packets in `184 ms` bursts rather than dropping them, yielding `fec_healed = 0`, `1,580 ms` silence gaps, and `302.52 ms` p95 latency. Expand the jitter cushion on the first `> 120 ms` clump arrival and pair it with smoother WSOLA time-scale catch-up.
+- [ ] **3-Copy Adaptive Opus RED Tier (`wifi_loss_30pct`):** At 30% Gilbert-Elliott loss (`239.83 ms` p50, `732` PLC frames, `537.5 ms` silence gaps), evaluate a low-bitrate (`64–96 kbps`) primary + wider redundancy stride (`[N-2, N-4]` or `[N-3, N-6]`) tier to convert multi-packet bursts into FEC recoveries *(respecting the rejected `> 2–4` packet block RS / NACK boundaries below)*.
+
+### CPU & Battery Hotpath Optimizations
+- [ ] **Hardware-Accelerated AEAD (`AES-128-GCM` Negotiation):** Current `ChaCha20-Poly1305` baseline is `1,651.3 ns` enc / `1,621.3 ns` dec per `240 B` packet. Negotiate `AES-128-GCM` (AES-NI / ARMv8-CE) via capability negotiation when both peers support it, keeping `ChaCha20-Poly1305` as fallback (target `~250–350 ns/pkt`, `4–6×` faster).
+- [ ] **Opus RLD Battery / Multi-Peer Complexity Tier:** Current `256 kbps` Enc+Dec is `29.59 µs/frame`. Add a configurable complexity tier (e.g., complexity `5` vs `10`) for mobile and Party Mode sessions to cut CPU `30–50%` with negligible perceptual impact.
+- [ ] **Polyphase Sinc Resampler Table:** Current SIMD sinc resampler runs at `1,192.6 ns/sf` (`1,449.0 ns/sf` for `48 → 44.1 kHz`). Pre-compute polyphase tables (`256–512` phases × `16` taps) for common rational ratios with AVX-512/NEON 4-frame unrolling (target `~400–600 ns/sf`, `2–3×` faster).
+- [ ] **Vectorized `NightModeCompressor` & Branchless Stereo `NSQ`:** Current baselines are `528.3 ns/sf` and `558.9 ns/sf`. Vectorize envelope smoothing and remove branches in stereo noise-shaped quantization to save `~200–300 ns/sf` when Studio DSP is enabled.
+
+### Protocol & Security Upgrades (Next Wire Revision)
+- [ ] **Per-Connection Salt for `ASULBYE1`:** Bind `SessionKey::sign_bye` to a handshake-negotiated session nonce (complementing the Round 4 per-`SocketAddr` `consumed_byes` guard from `aaac816`) to close the residual cross-peer spoof window when two Party peers share the same `feedback_seq`.
+- [ ] **Random `stream_epoch` for Phone Mic (`virtual_mic.rs`):** Include a per-start random epoch in phone-mic headers so restarted phone streams starting at `seq = 0` work without resetting `ReplayWindow` after `1.5 s` idle gaps.
+- [ ] **Ephemeral QR Token for `WebListenerHub` (`web_listener.rs`):** Append a short random `?token=<hex>` to the browser QR URL to keep zero-install pairing frictionless while preventing unauthenticated LAN hosts from connecting to `/ws` on `0.0.0.0:<port>`.
+
+### Cross-Platform CI & Quality Gates
+- [ ] **Android JVM & `aarch64` NEON CI Coverage:** Add Gradle JVM unit tests for `MainActivity.isValidDeepLinkHostPort`, `QrScannerDialog`, and `AudioEngineService` host-state transitions, plus an ARM64/NEON test job so Kotlin and NEON WSOLA/sinc paths are continuously verified alongside Linux `x86_64`.
+- [ ] **Automated Benchmark & `sim_probe` CI Thresholds:** Wire `as-ultra benchmark --json` and `sim_probe --csv` into CI to assert CPU `µs/frame`, `click_major == 0`, `xruns == 0`, and p95 latency ceilings against silent regressions.
+
+---
+
 ## `v2.0` — Virtual Camera (`ASULVID1`) + Audio-Video Fusion *(Planned)*
 
 - **Isolated `crates/video-engine` + Camera Live Space:** Native Android `CameraX` + `MediaCodec` H.264 Baseline over `UDP 65531` / ADB `tcp:65531` (payloads strictly `<= 1,380 B` MTU) with a strict **`500 ms` audio-health circuit breaker** (audio always wins), unlocking the 3rd Live Space (**Camera**) in the Android UI.
