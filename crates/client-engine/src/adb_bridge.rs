@@ -268,10 +268,11 @@ impl AdbTcpClientBridge {
         };
         let udp_base = UdpSocket::bind(SocketAddr::new(loopback_ip, 0)).ok()?;
         let local_udp_addr = udp_base.local_addr().ok()?;
-        // Apply DSCP/WMM marking, then tighten the bridge loopback receive
-        // buffer to 64 KB so stale feedback/media commands cannot queue up.
+        // Apply DSCP/WMM marking and keep the full 1 MiB SO_RCVBUF/SO_SNDBUF
+        // headroom on the bridge loopback socket (`udp_tx` forwards audio to
+        // ClientEngine; `udp_rx` forwards feedback/commands to TCP and drains
+        // stale datagrams on reconnect below).
         let _ = configure_realtime_udp_socket(&udp_base);
-        let _ = socket2::SockRef::from(&udp_base).set_recv_buffer_size(65_536);
         let wake_udp = udp_base.try_clone().ok();
         // A bounded read lets the supervisor join the per-session out thread
         // promptly on yank/shutdown instead of blocking forever in recv().

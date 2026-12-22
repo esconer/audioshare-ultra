@@ -81,6 +81,7 @@ mod codec_dsp;
 mod rebind;
 mod rx_core;
 mod telemetry;
+mod udp_batch;
 
 /// Direct Zero-Dependency Android NDK `libaaudio.so` Hardware MMAP Binding
 #[cfg(target_os = "android")]
@@ -418,7 +419,8 @@ type DesktopStreamHandle = (
 );
 
 /// Wait up to `timeout` for `socket` to become readable without busy-spinning.
-/// Uses `poll` on Linux/Android/macOS/Unix and Winsock `select` on Windows.
+/// Uses nanosecond `ppoll` on Linux/Android, `poll` on other Unix, and
+/// Winsock `select` on Windows.
 #[inline]
 fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
     if timeout.is_zero() {
@@ -427,13 +429,16 @@ fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
-        let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut pfd = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let _ = unsafe { libc::poll(&mut pfd, 1, ms) };
+        let ts = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        let _ = unsafe { libc::ppoll(&mut pfd, 1, &ts, core::ptr::null()) };
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
@@ -1304,6 +1309,8 @@ impl ClientEngine {
         let mut last_pushed_sample: [f32; 2] = [0.0, 0.0];
 
         let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let mut batch_rx: udp_batch::UdpBatchRx<{ udp_batch::UDP_BATCH_SIZE }> =
+            udp_batch::UdpBatchRx::new();
         let mut pcm_f32 = [0.0f32; SUBFRAME_STEREO_SAMPLES];
         let mut pcm_i16 = [0i16; SUBFRAME_STEREO_SAMPLES];
         let mut raw_subframe = [0.0f32; SUBFRAME_STEREO_SAMPLES];
@@ -1348,10 +1355,9 @@ impl ClientEngine {
         // Keep the RX socket permanently non-blocking. Toggling O_NONBLOCK
         // per packet required an fcntl pair on every pass and, more importantly,
         // made the first `recv_from` of a pass block for up to 1 ms before the
-        // decoupler could be refilled. A short `poll` below provides the wait
-        // when the pipeline is idle instead.
+        // decoupler could be refilled. A short `ppoll` below provides the wait
+        // when the pipeline is idle instead, so `set_read_timeout` is omitted.
         let _ = socket.set_nonblocking(true);
-        let _ = socket.set_read_timeout(Some(Duration::from_micros(1000)));
         // Send the current gaming-lock state on the first pass, then refresh it
         // every two seconds so a restarted host converges even if the client
         // never toggles again.
@@ -2169,18 +2175,33 @@ impl ClientEngine {
             let mut batch_min_seq: u16 = 0;
             let mut batch_max_end_seq: u16 = 0;
 
-            while raw_rx_drained < 256 {
-                let Ok((len, src_addr)) = socket.recv_from(&mut recv_buf) else {
+            'drain: while raw_rx_drained < 256 && packets_drained < 128 {
+                let batch_cap = (256u16 - raw_rx_drained)
+                    .min((128u8 - packets_drained) as u16)
+                    .min(udp_batch::UDP_BATCH_SIZE as u16) as usize;
+                let Ok(batch_len) = batch_rx.recv_batch(&socket, batch_cap) else {
                     break;
                 };
-                raw_rx_drained += 1;
-                // Accept audio only from the effective server. In ADB USB mode
-                // that is the bridge's loopback UDP endpoint, not the raw
-                // `config.server_addr`; filtering against the latter would drop
-                // every tunneled packet.
-                if src_addr != effective_server_addr {
-                    continue;
+                if batch_len == 0 {
+                    break;
                 }
+                for batch_idx in 0..batch_len {
+                    let (recv_buf, src_addr_opt, pkt_truncated) = batch_rx.packet_mut(batch_idx);
+                    raw_rx_drained += 1;
+                    if pkt_truncated {
+                        continue;
+                    }
+                    let Some(src_addr) = src_addr_opt else {
+                        continue;
+                    };
+                    let len = recv_buf.len();
+                    // Accept audio only from the effective server. In ADB USB mode
+                    // that is the bridge's loopback UDP endpoint, not the raw
+                    // `config.server_addr`; filtering against the latter would drop
+                    // every tunneled packet.
+                    if src_addr != effective_server_addr {
+                        continue;
+                    }
                 packets_drained = packets_drained.saturating_add(1);
 
                 // Handle authenticated Host -> Client Stream Feel / Quality Profile sync (`ASULHST3`)
@@ -2624,7 +2645,8 @@ impl ClientEngine {
                     Err(_) => {}
                 }
                 if packets_drained >= 128 {
-                    break;
+                    break 'drain;
+                }
                 }
             }
             // Recover from a >= 40 ms live-edge blackout AFTER draining the
