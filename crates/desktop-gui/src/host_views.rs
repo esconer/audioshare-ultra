@@ -15,7 +15,11 @@ use audioshare_protocol::sync_and_eq::build_qr_connect_uri;
 use eframe::egui;
 
 #[cfg(target_os = "windows")]
-use super::state::{format_windows_bt_lipsync_hint, should_show_vbcable_fallback_banner};
+use super::state::{
+    format_windows_bt_lipsync_hint, format_windows_bt_vlc_sync_steps,
+    should_show_vbcable_fallback_banner, should_show_vbcable_onboarding_card,
+    should_show_windows_bt_sync_card,
+};
 use super::state::{
     format_client_v3_telemetry, format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
@@ -301,6 +305,56 @@ impl AudioShareApp {
             });
         }
 
+        #[cfg(target_os = "windows")]
+        if bt_delay <= 40 {
+            self.bt_lipsync_card_dismissed = false;
+        }
+        #[cfg(target_os = "windows")]
+        if should_show_windows_bt_sync_card(bt_delay, self.bt_lipsync_card_dismissed) {
+            let offset_ms = u32::from(if total_lipsync > 0 {
+                total_lipsync
+            } else {
+                bt_delay
+            });
+            ui.add_space(6.0);
+            uw::studio_card(ui, dark, |ui| {
+                ui.horizontal(|ui| {
+                    uw::status_pill(
+                        ui,
+                        &format!(
+                            "Bluetooth headset delay ({bt_delay} ms — no auto audio sync on Windows)"
+                        ),
+                        p.warn_bg,
+                        p.warn_fg,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Dismiss Bluetooth sync warning")
+                            .clicked()
+                        {
+                            self.bt_lipsync_card_dismissed = true;
+                        }
+                    });
+                });
+                if let Some(steps) = format_windows_bt_vlc_sync_steps(offset_ms) {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(steps)
+                            .size(11.5)
+                            .color(p.ink_primary),
+                    );
+                }
+                if let Some(hint) = format_windows_bt_lipsync_hint(offset_ms) {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(hint)
+                            .size(11.0)
+                            .color(p.muted_text),
+                    );
+                }
+            });
+        }
         if let Some(hw_banner) = format_host_hardware_delay_banner(
             bt_delay,
             downstream_delay,
@@ -308,34 +362,24 @@ impl AudioShareApp {
             self.auto_bt_video_lipsync,
             cfg!(target_os = "linux"),
         ) {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                uw::status_pill(ui, &hw_banner, p.warn_bg, p.warn_fg);
-                #[cfg(target_os = "linux")]
-                if bt_delay > 40
-                    && !self.auto_bt_video_lipsync
-                    && ui.small_button("Enable Video Lip-Sync").clicked()
-                {
-                    self.auto_bt_video_lipsync = true;
-                    self.save_persistent_config();
-                }
-                #[cfg(target_os = "windows")]
-                if bt_delay > 40 {
-                    if let Some(hint) = format_windows_bt_lipsync_hint(u32::from(
-                        if total_lipsync > 0 {
-                            total_lipsync
-                        } else {
-                            bt_delay
-                        },
-                    )) {
-                        ui.label(
-                            egui::RichText::new(hint)
-                                .size(11.0)
-                                .color(p.muted_text),
-                        );
+            #[cfg(target_os = "windows")]
+            let show_hw_pill = bt_delay <= 40;
+            #[cfg(not(target_os = "windows"))]
+            let show_hw_pill = true;
+            if show_hw_pill {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    uw::status_pill(ui, &hw_banner, p.warn_bg, p.warn_fg);
+                    #[cfg(target_os = "linux")]
+                    if bt_delay > 40
+                        && !self.auto_bt_video_lipsync
+                        && ui.small_button("Enable Video Lip-Sync").clicked()
+                    {
+                        self.auto_bt_video_lipsync = true;
+                        self.save_persistent_config();
                     }
-                }
-            });
+                });
+            }
         }
 
         // Windows Firewall & Virtual Speaker banners
@@ -364,7 +408,6 @@ impl AudioShareApp {
                     }
                 });
             }
-            self.render_vbcable_onboarding_card(ui, WorkspaceTab::Broadcast);
         }
 
         // Rejected Handshakes & Legacy v2 mismatch banner
@@ -1372,9 +1415,13 @@ impl AudioShareApp {
             ui.add_space(6.0);
         }
 
-        // Windows VB-Cable status & onboarding helper
+        // Windows VB-Cable status & onboarding helper (only when trying Virtual Mic)
         #[cfg(target_os = "windows")]
-        {
+        if should_show_vbcable_onboarding_card(
+            self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls,
+            &self.phone_rx_status,
+            self.vbcable_card_dismissed,
+        ) {
             self.render_vbcable_onboarding_card(ui, WorkspaceTab::PhoneToPc);
             ui.add_space(6.0);
         }

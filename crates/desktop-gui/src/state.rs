@@ -227,6 +227,37 @@ pub(crate) fn format_windows_bt_lipsync_hint(offset_ms: u32) -> Option<String> {
     ))
 }
 
+/// Step-by-step VLC audio track synchronization instructions for Windows hosts
+/// when a connected phone is outputting over Bluetooth.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn format_windows_bt_vlc_sync_steps(offset_ms: u32) -> Option<String> {
+    if offset_ms == 0 {
+        return None;
+    }
+    Some(format!(
+        "Windows does not support automatic system-wide audio sync like Linux/PipeWire. In VLC: Tools → Track Synchronization → Audio track synchronization → set to -{offset_ms} ms (if phone latency shows {offset_ms} ms, enter -{offset_ms})."
+    ))
+}
+
+/// Show the closeable Windows Bluetooth sync card when a phone reports > 40 ms
+/// Bluetooth delay and the user has not dismissed it for this connection.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_show_windows_bt_sync_card(bt_delay_ms: u16, dismissed: bool) -> bool {
+    bt_delay_ms > 40 && !dismissed
+}
+
+/// Show the closeable Windows VB-Cable onboarding card only when the user is
+/// trying to use Virtual Microphone with the phone (or hit a VB-Cable error)
+/// and has not dismissed the card.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_show_vbcable_onboarding_card(
+    virtual_mic_mode: bool,
+    phone_rx_status: &str,
+    dismissed: bool,
+) -> bool {
+    !dismissed && (virtual_mic_mode || is_vbcable_missing_or_open_error(phone_rx_status))
+}
+
 /// Plain-English host banner distinguishing physical Bluetooth radio or phone
 /// Dolby/hardware DSP delay from Wi-Fi network latency.
 pub(crate) fn format_host_hardware_delay_banner(

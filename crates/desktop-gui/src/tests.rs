@@ -3200,3 +3200,49 @@ fn test_updater_create_exclusive_temp_file_rejects_existing_path() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_windows_bt_vlc_sync_card_helpers() {
+    assert_eq!(format_windows_bt_vlc_sync_steps(0), None);
+    let steps = format_windows_bt_vlc_sync_steps(300).expect("non-zero delay produces steps");
+    assert!(steps.contains("VLC"), "missing VLC mention: {steps}");
+    assert!(
+        steps.contains("Tools → Track Synchronization → Audio track synchronization"),
+        "missing VLC menu path: {steps}"
+    );
+    assert!(steps.contains("-300 ms"), "missing negative offset: {steps}");
+
+    assert!(!should_show_windows_bt_sync_card(0, false));
+    assert!(!should_show_windows_bt_sync_card(40, false));
+    assert!(should_show_windows_bt_sync_card(41, false));
+    assert!(should_show_windows_bt_sync_card(300, false));
+    assert!(!should_show_windows_bt_sync_card(300, true));
+}
+
+#[test]
+fn test_vbcable_onboarding_card_gating_and_dismiss() {
+    // Hidden on unrelated mode with no VB-Cable error.
+    assert!(!should_show_vbcable_onboarding_card(
+        false,
+        "Idle — ready",
+        false
+    ));
+    // Shown when user is trying Virtual Mic mode.
+    assert!(should_show_vbcable_onboarding_card(
+        true,
+        "Idle — ready",
+        false
+    ));
+    // Shown on VB-Cable missing/open error even outside Virtual Mic mode.
+    assert!(should_show_vbcable_onboarding_card(
+        false,
+        "Error: VB-Cable output device not found",
+        false
+    ));
+    // Always hidden once user clicks close/dismiss.
+    assert!(!should_show_vbcable_onboarding_card(
+        true,
+        "Error: VB-Cable output device not found",
+        true
+    ));
+}

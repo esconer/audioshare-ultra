@@ -105,20 +105,40 @@ impl AudioShareApp {
                         {
                             self.dispatch_vbcable_scan(&ctx);
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Dismiss VB-Cable card")
+                                .clicked()
+                            {
+                                self.vbcable_card_dismissed = true;
+                            }
+                        });
                     });
                 });
             }
             VbCableOnboardingState::NotDetected => {
                 uw::studio_card(ui, dark, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        uw::status_pill(ui, &pill_label, p.warn_bg, p.warn_fg);
-                        ui.label(
-                            egui::RichText::new(
-                                "Install free VB-Cable to mute PC speakers automatically or enable Phone Virtual Mic.",
-                            )
-                            .size(11.5)
-                            .color(p.muted_text),
-                        );
+                    ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            uw::status_pill(ui, &pill_label, p.warn_bg, p.warn_fg);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Install free VB-Cable to mute PC speakers automatically or enable Phone Virtual Mic.",
+                                )
+                                .size(11.5)
+                                .color(p.muted_text),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Dismiss VB-Cable card")
+                                .clicked()
+                            {
+                                self.vbcable_card_dismissed = true;
+                            }
+                        });
                     });
                     ui.add_space(4.0);
                     for step in VbCableStatus::onboarding_steps() {

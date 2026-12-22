@@ -305,6 +305,10 @@ struct AudioShareApp {
     vbcable_scan_in_flight: bool,
     vbcable_detected_device: Option<String>,
     selected_vbcable_output: Option<String>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    vbcable_card_dismissed: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    bt_lipsync_card_dismissed: bool,
     tray: TrayController,
     window_visible: bool,
     pre_mute_host_volume: u8,
@@ -472,6 +476,8 @@ impl AudioShareApp {
             vbcable_scan_in_flight: false,
             vbcable_detected_device: None,
             selected_vbcable_output: None,
+            vbcable_card_dismissed: false,
+            bt_lipsync_card_dismissed: false,
             tray: TrayController::noop(),
             window_visible: true,
             pre_mute_host_volume: 100,
@@ -1967,6 +1973,9 @@ impl AudioShareApp {
             self.flush_pin_if_dirty();
             let prev = self.phone_rx_mode;
             self.phone_rx_mode = target;
+            if target == PhoneRxRoutingMode::VirtualMicForCalls {
+                self.vbcable_card_dismissed = false;
+            }
             let existing = self.phone_mic_receiver.take();
             self.dispatch_phone_mic_start(target, prev, existing, ctx);
         }
