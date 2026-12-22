@@ -2015,6 +2015,11 @@ impl PhoneMicReceiver {
                             let is_heartbeat = parsed.header.mode == CodecMode::SilenceHeartbeat;
                             let accepted = if is_heartbeat {
                                 replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
+                            } else if dtx_silent
+                                && replay_window.initialized
+                                && (base_seq.wrapping_sub(replay_window.max_seq) as i16) < 0
+                            {
+                                false
                             } else {
                                 replay_window.check_and_record(base_seq)
                             };

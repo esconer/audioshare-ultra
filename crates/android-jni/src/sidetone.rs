@@ -678,7 +678,7 @@ mod android_aaudio_sidetone {
             (*ctx_ptr).actual_channels.store(actual_channels, Ordering::Release);
 
             let burst = AAudioStream_getFramesPerBurst(stream).max(64);
-            let target_buf = (burst * 2).min(SIDETONE_MAX_FRAMES as i32);
+            let target_buf = burst.saturating_mul(2).min(SIDETONE_MAX_FRAMES as i32);
             let _ = AAudioStream_setBufferSizeInFrames(stream, target_buf);
 
             if AAudioStream_requestStart(stream) != 0 {

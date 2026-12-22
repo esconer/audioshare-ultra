@@ -618,16 +618,19 @@ impl AudioShareApp {
                         if offer.capability.can_self_install() {
                             if let Some(asset) = &offer.asset {
                                 let stream_active = self.any_stream_active();
+                                let start_in_flight = self.phone_mic_task_in_flight
+                                    || self.hotspot_task_in_flight
+                                    || self.app_route_task_in_flight;
                                 let btn = ui
                                     .add_enabled(
-                                        !busy && !stream_active,
+                                        !busy && !stream_active && !start_in_flight,
                                         egui::Button::new(
                                             egui::RichText::new("Install & Restart")
                                                 .strong()
                                                 .color(p.ink_primary),
                                         ),
                                     )
-                                    .on_disabled_hover_text(if stream_active {
+                                    .on_disabled_hover_text(if stream_active || start_in_flight {
                                         "Stop active stream before installing update"
                                     } else {
                                         "Update operation in progress"

@@ -47,6 +47,8 @@ object UpdateChecker {
         "https://github.com/esconer/audioshare-ultra/releases/latest/download/latest.json"
     const val PINNED_RELEASE_PREFIX =
         "https://github.com/esconer/audioshare-ultra/releases/"
+    const val PINNED_RELEASE_DOWNLOAD_PREFIX =
+        "https://github.com/esconer/audioshare-ultra/releases/download/"
     const val CHECK_INTERVAL_MS = 86_400_000L // 24 hours
 
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -54,21 +56,38 @@ object UpdateChecker {
     private const val MAX_MANIFEST_BYTES = 65_536 // 64 KiB
     private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
     private const val DOWNLOADS_PROVIDER_PACKAGE = "com.android.providers.downloads"
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val SAFE_URL_ASCII_REGEX = Regex("^[A-Za-z0-9._~:/\\-+]+$")
 
     /**
      * Validates that [url] strictly uses the pinned GitHub Releases HTTPS prefix
-     * and contains no path traversal (`..`), whitespace, or control characters.
+     * and contains no path traversal (`..`), percent-encoded separators/dots,
+     * userinfo, query/fragment, whitespace, or control characters.
      */
     fun isPinnedReleaseUrl(url: String): Boolean {
         if (!url.startsWith(PINNED_RELEASE_PREFIX)) return false
-        if (url.contains("..")) return false
-        if (url.contains('\\')) return false
-        for (ch in url) {
-            if (ch.isWhitespace() || ch.code < 0x21 || ch.code == 0x7F) {
-                return false
-            }
+        return isStrictPinnedPath(url)
+    }
+
+    /**
+     * Stricter check for downloadable APK assets: requires `/releases/download/`.
+     */
+    fun isPinnedReleaseDownloadUrl(url: String): Boolean {
+        if (!url.startsWith(PINNED_RELEASE_DOWNLOAD_PREFIX)) return false
+        return isStrictPinnedPath(url)
+    }
+
+    private fun isStrictPinnedPath(url: String): Boolean {
+        if (url.contains("..") || url.contains('\\') || url.contains('%') || url.contains('@')) {
+            return false
         }
-        return true
+        if (!SAFE_URL_ASCII_REGEX.matches(url)) return false
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.host.equals("github.com", ignoreCase = true)) return false
+        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return false
+        val normalized = uri.normalize().toString()
+        return normalized == url
     }
 
     private data class SemVer(
@@ -253,8 +272,8 @@ object UpdateChecker {
                 return UpdateUiState.Error("Unsupported update manifest schema.")
             }
             val version = json.optNonNullString("version")
-            if (version.isEmpty()) {
-                return UpdateUiState.Error("Update manifest is missing version.")
+            if (version.isEmpty() || parseSemver(version) == null) {
+                return UpdateUiState.Error("Update manifest has an invalid version.")
             }
             val tag = json.optNonNullString("tag").ifEmpty { "v$version" }
             val releaseUrl = json.optNonNullString("release_url")
@@ -262,9 +281,15 @@ object UpdateChecker {
                 return UpdateUiState.Error("Update manifest release URL failed pinning check.")
             }
 
+            // Note: Play-safe DownloadManager mode omits REQUEST_INSTALL_PACKAGES;
+            // Android PackageInstaller enforces APK signing-key continuity on upgrade.
+            // We still require a pinned /releases/download/ URL, valid 64-hex sha256,
+            // and positive size before offering direct APK download.
             val apkAsset = json.optJSONObject("assets")?.optJSONObject("android_apk")?.let { obj ->
                 val assetUrl = obj.optNonNullString("url")
-                if (!isPinnedReleaseUrl(assetUrl)) {
+                val sha256 = obj.optNonNullString("sha256").lowercase()
+                val size = obj.optLong("size", 0L)
+                if (!isPinnedReleaseDownloadUrl(assetUrl) || !SHA256_HEX_REGEX.matches(sha256) || size <= 0L) {
                     null
                 } else {
                     val rawName = obj.optNonNullString("name")
@@ -272,8 +297,8 @@ object UpdateChecker {
                     UpdateAsset(
                         name = rawName,
                         url = assetUrl,
-                        sha256 = obj.optNonNullString("sha256"),
-                        size = obj.optLong("size", 0L).coerceAtLeast(0L)
+                        sha256 = sha256,
+                        size = size
                     )
                 }
             }
@@ -302,13 +327,24 @@ object UpdateChecker {
     private fun sanitizeFilename(rawName: String, version: String): String {
         val base = rawName.substringAfterLast('/').substringAfterLast('\\')
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .trim('_')
-        val candidate = if (base.isBlank() || base == "." || base == "..") {
-            "AudioShareUltra-v${version.replace(Regex("[^A-Za-z0-9._-]"), "_")}.apk"
+            .replace(Regex("\\.{2,}"), ".")
+            .trimStart('.', '_')
+            .trimEnd('_')
+        val rawStem = if (base.endsWith(".apk", ignoreCase = true)) {
+            base.dropLast(4)
         } else {
             base
+        }.trimStart('.', '_').trimEnd('.').take(100)
+        val stem = if (rawStem.isBlank()) {
+            val safeVer = version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .replace(Regex("\\.{2,}"), ".")
+                .trimStart('.', '_')
+                .take(48)
+            "AudioShareUltra-v${safeVer.ifBlank { "update" }}"
+        } else {
+            rawStem
         }
-        return if (candidate.endsWith(".apk", ignoreCase = true)) candidate else "$candidate.apk"
+        return "$stem.apk"
     }
 
     private fun isDownloadManagerEnabled(context: Context): Boolean = runCatching {
@@ -318,7 +354,7 @@ object UpdateChecker {
             state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
     }.getOrDefault(true)
 
-    private fun openInBrowser(context: Context, url: String): Result<Boolean> {
+    fun openInBrowser(context: Context, url: String): Result<Boolean> {
         if (!isPinnedReleaseUrl(url)) {
             return Result.failure(IllegalArgumentException("Release URL failed pinning check."))
         }
@@ -335,17 +371,20 @@ object UpdateChecker {
         }
     }
 
+    sealed class DownloadStartResult {
+        data object EnqueuedInDownloadManager : DownloadStartResult()
+        data class OpenBrowserUrl(val url: String) : DownloadStartResult()
+    }
+
     /**
      * Enqueues the verified pinned APK download via [DownloadManager] on API 29+
-     * with zero storage permissions, or falls back to opening the pinned URL in
-     * the system browser (`ACTION_VIEW`) on API 26–28 or when DownloadManager is
-     * unavailable/disabled.
-     *
-     * Returns `Result.success(false)` when queued in [DownloadManager], and
-     * `Result.success(true)` when opened in the browser.
+     * with zero storage permissions, or returns [DownloadStartResult.OpenBrowserUrl]
+     * so the caller can launch the browser on `Dispatchers.Main`.
      */
-    fun enqueueApkDownload(context: Context, offer: UpdateOffer): Result<Boolean> {
-        val validApk = offer.apkAsset?.takeIf { isPinnedReleaseUrl(it.url) }
+    fun enqueueApkDownloadOrBrowserUrl(context: Context, offer: UpdateOffer): Result<DownloadStartResult> {
+        val validApk = offer.apkAsset?.takeIf {
+            isPinnedReleaseDownloadUrl(it.url) && SHA256_HEX_REGEX.matches(it.sha256) && it.size > 0L
+        }
         val fallbackUrl = validApk?.url ?: offer.releaseUrl
         if (!isPinnedReleaseUrl(fallbackUrl)) {
             return Result.failure(IllegalArgumentException("Update URL failed pinning check."))
@@ -369,7 +408,7 @@ object UpdateChecker {
                     }
                     val downloadId = dm.enqueue(request)
                     if (downloadId >= 0L) {
-                        return Result.success(false)
+                        return Result.success(DownloadStartResult.EnqueuedInDownloadManager)
                     }
                 } catch (_: SecurityException) {
                     // Fall back to browser below.
@@ -381,7 +420,7 @@ object UpdateChecker {
             }
         }
 
-        return openInBrowser(context, fallbackUrl)
+        return Result.success(DownloadStartResult.OpenBrowserUrl(fallbackUrl))
     }
 
     /** Reads a JSON string without org.json's quirk of coercing JSON null to "null". */

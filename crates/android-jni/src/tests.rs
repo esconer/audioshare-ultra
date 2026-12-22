@@ -2109,3 +2109,44 @@ fn test_apply_party_peer_trims_resets_removed_peer_to_neutral() {
     assert_eq!(updated.gain_db, 0.0);
     assert_eq!(updated.delay_trim_ms, 0);
 }
+
+#[test]
+fn test_uncontacted_static_target_allows_initial_low_feedback_seq() {
+    let now = Instant::now();
+    let static_addr: SocketAddr = "192.168.1.50:65530".parse().unwrap();
+    let dynamic_addr: SocketAddr = "192.168.1.50:54321".parse().unwrap();
+    let static_targets = [static_addr];
+    let mut peers = initial_party_peers(&static_targets, now);
+
+    // Uncontacted static target (empty replay window) must not block initial seq 1..=8.
+    assert!(
+        update_party_peer_feedback(
+            &mut peers,
+            dynamic_addr,
+            0,
+            0,
+            1,
+            true,
+            &static_targets,
+            now,
+        ),
+        "initial authenticated feedback from uncontacted static-target IP must be accepted"
+    );
+
+    // Once a dynamic/static entry on that IP has accepted feedback and is still
+    // active, a spoofed/stale seq <= 8 on a different port must be rejected.
+    let other_port: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+    assert!(
+        !update_party_peer_feedback(
+            &mut peers,
+            other_port,
+            0,
+            0,
+            2,
+            true,
+            &static_targets,
+            now,
+        ),
+        "low feedback_seq on new port must be rejected while an active contacted peer exists"
+    );
+}

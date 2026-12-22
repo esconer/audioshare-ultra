@@ -1497,6 +1497,15 @@ impl HostEngine {
                         }
                     }
                     let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                    for stale in &evicted_stale {
+                        client_last_feedback_seq.remove(stale);
+                        client_seen_cap_salts.remove(stale);
+                    }
+                    if !Self::can_admit_client(&map, src_addr) {
+                        // At capacity: drop the new join rather than evicting
+                        // an existing client mid-stream.
+                        continue;
+                    }
                     let post_count = map.len() + usize::from(!map.contains_key(&src_addr));
                     for stale in evicted_stale {
                         audioshare_protocol::diagnostics::info(
@@ -1506,11 +1515,6 @@ impl HostEngine {
                                 stale, src_addr, post_count
                             ),
                         );
-                    }
-                    if !Self::can_admit_client(&map, src_addr) {
-                        // At capacity: drop the new join rather than evicting
-                        // an existing client mid-stream.
-                        continue;
                     }
                     let newly_joined = !map.contains_key(&src_addr);
                     let had_other_active = newly_joined
@@ -1691,6 +1695,15 @@ impl HostEngine {
                                 }
                             }
                             let evicted_stale = Self::evict_same_ip_stale_ports(&mut map, src_addr);
+                            for stale in &evicted_stale {
+                                client_last_feedback_seq.remove(stale);
+                                client_seen_cap_salts.remove(stale);
+                            }
+                            if !Self::can_admit_client(&map, src_addr) {
+                                // At capacity: feedback from an unknown peer must not
+                                // grow the map, clear kick cooldowns, or execute remote commands.
+                                continue;
+                            }
                             let post_count = map.len() + usize::from(!map.contains_key(&src_addr));
                             for stale in evicted_stale {
                                 audioshare_protocol::diagnostics::info(
@@ -1700,11 +1713,6 @@ impl HostEngine {
                                         stale, src_addr, post_count
                                     ),
                                 );
-                            }
-                            if !Self::can_admit_client(&map, src_addr) {
-                                // At capacity: feedback from an unknown peer must not
-                                // grow the map, clear kick cooldowns, or execute remote commands.
-                                continue;
                             }
                             if fb.feedback_seq <= 8 {
                                 let mut kicked =

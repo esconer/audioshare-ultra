@@ -848,13 +848,25 @@ private fun MainScreenContent(
     }
 
     // Queue incoming QR/BROWSABLE deep links for explicit user confirmation
-    var pendingDeepLinkConfirm by remember { mutableStateOf<MainActivity.PendingDeepLink?>(null) }
+    var pendingDeepLinkHost by rememberSaveable { mutableStateOf("") }
+    var pendingDeepLinkPin by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeepLinkId by rememberSaveable { mutableStateOf(0L) }
+    val pendingDeepLinkConfirm: MainActivity.Companion.PendingDeepLink? =
+        pendingDeepLinkHost.takeIf { it.isNotEmpty() }?.let {
+            MainActivity.Companion.PendingDeepLink(
+                host = it,
+                pin = pendingDeepLinkPin,
+                id = pendingDeepLinkId
+            )
+        }
     val pendingDeepLink by MainActivity.pendingDeepLink.collectAsState()
     LaunchedEffect(pendingDeepLink) {
         val link = pendingDeepLink ?: return@LaunchedEffect
         MainActivity.clearPendingDeepLink(link)
         if (link.host.isNotEmpty()) {
-            pendingDeepLinkConfirm = link
+            pendingDeepLinkHost = link.host
+            pendingDeepLinkPin = link.pin
+            pendingDeepLinkId = link.id
         }
     }
 
@@ -1947,8 +1959,13 @@ private fun MainScreenContent(
     }
 
     pendingDeepLinkConfirm?.let { link ->
+        val clearPendingDeepLinkConfirm = {
+            pendingDeepLinkHost = ""
+            pendingDeepLinkPin = null
+            pendingDeepLinkId = 0L
+        }
         AlertDialog(
-            onDismissRequest = { pendingDeepLinkConfirm = null },
+            onDismissRequest = clearPendingDeepLinkConfirm,
             containerColor = tokens.surface1,
             titleContentColor = tokens.textPrimary,
             textContentColor = tokens.textSecondary,
@@ -1968,7 +1985,7 @@ private fun MainScreenContent(
             confirmButton = {
                 FlagshipPrimaryButton(
                     onClick = {
-                        pendingDeepLinkConfirm = null
+                        clearPendingDeepLinkConfirm()
                         val effectivePin = link.pin?.trim()?.takeIf { it.isNotEmpty() }
                             ?: HostPinStore.getPin(prefs, link.host)
                         connectToHost(link.host, null, effectivePin)
@@ -1979,7 +1996,7 @@ private fun MainScreenContent(
             },
             dismissButton = {
                 FlagshipSecondaryButton(
-                    onClick = { pendingDeepLinkConfirm = null }
+                    onClick = clearPendingDeepLinkConfirm
                 ) {
                     Text("Cancel", fontWeight = FontWeight.SemiBold)
                 }

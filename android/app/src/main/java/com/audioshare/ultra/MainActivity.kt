@@ -31,6 +31,77 @@ class MainActivity : ComponentActivity() {
 
         data class PendingDeepLink(val host: String, val pin: String?, val id: Long = 0L)
 
+        /**
+         * Pure in-memory RFC 4291 IPv6 literal validator (handles `::` compression
+         * and optional trailing dotted-quad IPv4 suffix) with zero DNS lookups so
+         * calling it on the main thread or CameraX analyzer never blocks.
+         */
+        private fun isValidIpv6Literal(raw: String): Boolean {
+            if (raw.isEmpty() || !raw.contains(':') || !raw.matches(DEEP_LINK_IPV6_CHARS_REGEX)) {
+                return false
+            }
+            val doubleColonIdx = raw.indexOf("::")
+            if (doubleColonIdx >= 0 && raw.indexOf("::", doubleColonIdx + 2) >= 0) {
+                return false
+            }
+            val leftParts: List<String>
+            val rightParts: List<String>
+            if (doubleColonIdx >= 0) {
+                val left = raw.substring(0, doubleColonIdx)
+                val right = raw.substring(doubleColonIdx + 2)
+                leftParts = if (left.isEmpty()) emptyList() else left.split(':')
+                rightParts = if (right.isEmpty()) emptyList() else right.split(':')
+            } else {
+                leftParts = raw.split(':')
+                rightParts = emptyList()
+            }
+
+            fun isValidIpv4Suffix(s: String): Boolean {
+                val m = DEEP_LINK_IPV4_REGEX.matchEntire(s) ?: return false
+                for (i in 1..4) {
+                    val oct = m.groupValues[i]
+                    if (oct.length > 1 && oct.startsWith('0')) return false
+                    if ((oct.toIntOrNull() ?: return false) !in 0..255) return false
+                }
+                return true
+            }
+
+            fun isValidHextet(s: String): Boolean =
+                s.length in 1..4 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+            var groups = 0
+            val allParts = if (rightParts.isNotEmpty()) {
+                Pair(leftParts, rightParts)
+            } else {
+                Pair(leftParts, emptyList())
+            }
+            for ((idx, p) in allParts.first.withIndex()) {
+                if (p.contains('.')) {
+                    if (doubleColonIdx >= 0 || idx != allParts.first.lastIndex || !isValidIpv4Suffix(p)) {
+                        return false
+                    }
+                    groups += 2
+                } else if (isValidHextet(p)) {
+                    groups += 1
+                } else {
+                    return false
+                }
+            }
+            for ((idx, p) in allParts.second.withIndex()) {
+                if (p.contains('.')) {
+                    if (idx != allParts.second.lastIndex || !isValidIpv4Suffix(p)) {
+                        return false
+                    }
+                    groups += 2
+                } else if (isValidHextet(p)) {
+                    groups += 1
+                } else {
+                    return false
+                }
+            }
+            return if (doubleColonIdx >= 0) groups < 8 else groups == 8
+        }
+
         fun isValidDeepLinkHostPort(raw: String): Boolean {
             if (raw.isEmpty() || raw.length > 64 || !raw.matches(DEEP_LINK_HOST_REGEX)) return false
             val hostPart: String
@@ -39,7 +110,7 @@ class MainActivity : ComponentActivity() {
                 val closeIdx = raw.indexOf(']')
                 if (closeIdx <= 1) return false
                 hostPart = raw.substring(1, closeIdx)
-                if (!hostPart.contains(':') || !hostPart.matches(DEEP_LINK_IPV6_CHARS_REGEX)) return false
+                if (!isValidIpv6Literal(hostPart)) return false
                 val rest = raw.substring(closeIdx + 1)
                 portPart = if (rest.isEmpty()) {
                     null
@@ -48,18 +119,11 @@ class MainActivity : ComponentActivity() {
                 } else {
                     return false
                 }
-                val isValidV6 = runCatching {
-                    java.net.InetAddress.getByName(hostPart) is java.net.Inet6Address
-                }.getOrDefault(false)
-                if (!isValidV6) return false
             } else {
                 val colonIdx = raw.indexOf(':')
                 if (colonIdx >= 0 && raw.indexOf(':', colonIdx + 1) >= 0) {
                     // Unbracketed IPv6 literal without port
-                    if (!raw.matches(DEEP_LINK_IPV6_CHARS_REGEX)) return false
-                    return runCatching {
-                        java.net.InetAddress.getByName(raw) is java.net.Inet6Address
-                    }.getOrDefault(false)
+                    return isValidIpv6Literal(raw)
                 }
                 hostPart = if (colonIdx >= 0) raw.substring(0, colonIdx) else raw
                 portPart = if (colonIdx >= 0) raw.substring(colonIdx + 1) else null

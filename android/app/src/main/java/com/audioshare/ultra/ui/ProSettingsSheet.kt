@@ -612,7 +612,11 @@ fun ProSettingsSheet(
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Download APK (v${updateUiState.offer.version})",
+                                text = if (updateUiState.offer.apkAsset != null) {
+                                    "Download APK (v${updateUiState.offer.version})"
+                                } else {
+                                    "Open Release Page (v${updateUiState.offer.version})"
+                                },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,

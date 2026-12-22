@@ -4231,6 +4231,7 @@ unsafe fn eval_4_lags_full_avx2_fma(
     t: &[core::arch::x86_64::__m256; 8],
     lags: [usize; 4],
 ) -> [f32; 4] {
+    debug_assert_eq!(lags, [lags[0], lags[0] + 1, lags[0] + 2, lags[0] + 3]);
     unsafe {
         use core::arch::x86_64::*;
         let p0 = h_ptr.add((template_start - lags[0]) * 2);
@@ -5634,6 +5635,7 @@ unsafe fn eval_4_lags_full_neon(
     t: &[core::arch::aarch64::float32x4_t; 16],
     lags: [usize; 4],
 ) -> [f32; 4] {
+    debug_assert_eq!(lags, [lags[0], lags[0] + 1, lags[0] + 2, lags[0] + 3]);
     unsafe {
         use core::arch::aarch64::*;
         let p0 = h_ptr.add((template_start - lags[0]) * 2);

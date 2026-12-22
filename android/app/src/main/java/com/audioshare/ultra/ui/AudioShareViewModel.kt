@@ -603,8 +603,21 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val appContext = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val result = UpdateChecker.enqueueApkDownload(appContext, offer)
-                result.fold(
+                val result = UpdateChecker.enqueueApkDownloadOrBrowserUrl(appContext, offer)
+                val browserOutcome = result.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            UpdateChecker.DownloadStartResult.EnqueuedInDownloadManager -> Result.success(false)
+                            is UpdateChecker.DownloadStartResult.OpenBrowserUrl -> {
+                                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                    UpdateChecker.openInBrowser(appContext, outcome.url)
+                                }
+                            }
+                        }
+                    },
+                    onFailure = { err -> Result.failure(err) }
+                )
+                browserOutcome.fold(
                     onSuccess = { viaBrowser ->
                         _uiState.update {
                             it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))

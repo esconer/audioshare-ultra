@@ -139,12 +139,15 @@ class QuickConnectWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == ACTION_TOGGLE_CONNECT) {
-            if (!isValidWidgetToken(context, intent.getStringExtra(EXTRA_WIDGET_TOKEN))) {
-                return
+        when (intent.action) {
+            Intent.ACTION_MY_PACKAGE_REPLACED -> requestWidgetUpdate(context)
+            ACTION_TOGGLE_CONNECT -> {
+                if (!isValidWidgetToken(context, intent.getStringExtra(EXTRA_WIDGET_TOKEN))) {
+                    return
+                }
+                handleToggleConnect(context)
+                requestWidgetUpdate(context)
             }
-            handleToggleConnect(context)
-            requestWidgetUpdate(context)
         }
     }
 

@@ -10,10 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const LATEST_MANIFEST_URL: &str =
     "https://github.com/esconer/audioshare-ultra/releases/latest/download/latest.json";
@@ -866,56 +866,185 @@ fn select_asset_for_current_platform(
     }
 }
 
-fn curl_command() -> Command {
+#[cfg(target_os = "windows")]
+fn windows_system32_binary(name: &str) -> Result<PathBuf, String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .ok_or_else(|| "SystemRoot environment variable is unset.".to_string())?;
+    let path = PathBuf::from(sys_root).join("System32").join(name);
+    if !path.is_file() {
+        return Err(format!("System binary not found: {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn curl_command() -> Result<Command, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("curl.exe");
+        let curl_path = windows_system32_binary("curl.exe")?;
+        let mut cmd = Command::new(curl_path);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        Ok(cmd)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Command::new("curl")
+        Ok(Command::new("curl"))
     }
+}
+
+fn run_curl_streaming<W: Write + Send + 'static>(
+    mut cmd: Command,
+    mut writer: W,
+    max_bytes: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(W, u64), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut child: Child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture curl stdout.".to_string())?;
+    let mut stderr = child.stderr.take();
+
+    let cap_exceeded = Arc::new(AtomicBool::new(false));
+    let cap_flag = Arc::clone(&cap_exceeded);
+    let stdout_handle = std::thread::spawn(move || -> (W, u64, Option<String>) {
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => return (writer, total, None),
+                Ok(n) => {
+                    let next = total.saturating_add(n as u64);
+                    if next > max_bytes {
+                        cap_flag.store(true, Ordering::Release);
+                        return (writer, total, None);
+                    }
+                    if let Err(e) = writer.write_all(&buf[..n]) {
+                        cap_flag.store(true, Ordering::Release);
+                        return (writer, total, Some(format!("Failed writing download: {e}")));
+                    }
+                    total = next;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return (writer, total, Some(format!("Failed reading curl output: {e}")));
+                }
+            }
+        }
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err.take(4096).read_to_end(&mut out);
+        }
+        out
+    });
+
+    let mut cancelled = false;
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
+            let _ = child.kill();
+            break child.wait();
+        }
+        if cap_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            break child.wait();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Failed waiting for curl: {e}"));
+            }
+        }
+    };
+
+    let (writer, total, write_err) = stdout_handle
+        .join()
+        .map_err(|_| "Download reader thread panicked.".to_string())?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if cancelled {
+        return Err("Update cancelled during shutdown.".into());
+    }
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    if cap_exceeded.load(Ordering::Acquire) {
+        return Err("Response exceeds maximum allowed size.".into());
+    }
+
+    let status = status.map_err(|e| format!("Failed waiting for curl: {e}"))?;
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        let detail = stderr_str.trim();
+        return Err(if detail.is_empty() {
+            format!("curl failed (exit {status}).")
+        } else {
+            format!("curl failed: {detail}")
+        });
+    }
+    Ok((writer, total))
+}
+
+fn create_exclusive_temp_file(path: &Path) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| format!("Failed to create temporary update file: {e}"))
+}
+
+#[cfg(test)]
+pub(crate) fn create_exclusive_temp_file_for_test(path: &Path) -> Result<File, String> {
+    create_exclusive_temp_file(path)
 }
 
 pub(crate) fn fetch_latest_manifest(current_version: &str) -> Result<UpdateCheckOutcome, String> {
     if !is_pinned_release_url(LATEST_MANIFEST_URL) {
         return Err("Manifest URL failed pinning check.".into());
     }
-    let output = curl_command()
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            &MAX_MANIFEST_BYTES.to_string(),
-            LATEST_MANIFEST_URL,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to invoke curl for update check: {e}"))?;
+    let mut cmd = curl_command()?;
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        &MAX_MANIFEST_BYTES.to_string(),
+        LATEST_MANIFEST_URL,
+    ]);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return if detail.is_empty() {
-            Err(format!("Update check failed (curl exit {}).", output.status))
-        } else {
-            Err(format!("Update check failed: {detail}"))
-        };
-    }
-    if output.stdout.len() > MAX_MANIFEST_BYTES {
+    let (bytes, _) = run_curl_streaming(cmd, Vec::new(), MAX_MANIFEST_BYTES as u64, None)
+        .map_err(|e| format!("Update check failed: {e}"))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
         return Err("Update manifest exceeds maximum allowed size.".into());
     }
-    let body = String::from_utf8(output.stdout)
-        .map_err(|_| "Update manifest is not valid UTF-8.".to_string())?;
+    let body =
+        String::from_utf8(bytes).map_err(|_| "Update manifest is not valid UTF-8.".to_string())?;
     let manifest = parse_latest_manifest(&body)?;
     if is_newer_version(&manifest.version, current_version) {
         let capability = detect_install_capability();
@@ -968,8 +1097,8 @@ pub(crate) fn download_and_apply_update(
     if !is_valid_sha256_hex(&asset.sha256) {
         return Err("Asset manifest is missing a valid SHA-256 digest.".into());
     }
-    if asset.size > MAX_BINARY_BYTES {
-        return Err("Update binary exceeds maximum allowed size (128 MiB).".into());
+    if asset.size == 0 || asset.size > MAX_BINARY_BYTES {
+        return Err("Update binary has invalid or oversized manifest size (max 128 MiB).".into());
     }
 
     let target = match cap {
@@ -994,51 +1123,59 @@ pub(crate) fn download_and_apply_update(
         ".{file_name}.update.{}.{nonce}.tmp",
         std::process::id()
     ));
-    let _ = fs::remove_file(&tmp_path);
 
-    let output = curl_command()
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "--max-time",
-            "120",
-            "--max-filesize",
-            &MAX_BINARY_BYTES.to_string(),
-            "-o",
-        ])
-        .arg(&tmp_path)
-        .arg(&asset.url)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
+    let tmp_file = create_exclusive_temp_file(&tmp_path)?;
+
+    let mut cmd = match curl_command() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(tmp_file);
             let _ = fs::remove_file(&tmp_path);
-            format!("Failed to invoke curl for update download: {e}")
-        })?;
+            return Err(e);
+        }
+    };
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        &MAX_BINARY_BYTES.to_string(),
+    ])
+    .arg(&asset.url);
 
-    if !output.status.success() {
+    let (mut tmp_file, written) =
+        match run_curl_streaming(cmd, tmp_file, MAX_BINARY_BYTES, Some(cancel)) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Download failed: {e}"));
+            }
+        };
+    if let Err(e) = tmp_file.flush() {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            format!("Download failed (curl exit {}).", output.status)
-        } else {
-            format!("Download failed: {detail}")
-        });
+        return Err(format!("Failed flushing downloaded update: {e}"));
     }
+    drop(tmp_file);
 
-    let meta = fs::metadata(&tmp_path).map_err(|e| {
+    let meta = fs::symlink_metadata(&tmp_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Failed to stat downloaded update: {e}")
     })?;
-    if meta.len() == 0 || meta.len() > MAX_BINARY_BYTES {
+    if !meta.file_type().is_file() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Downloaded update temp path is not a regular file.".into());
+    }
+    if written == 0 || meta.len() == 0 || meta.len() > MAX_BINARY_BYTES {
         let _ = fs::remove_file(&tmp_path);
         return Err("Downloaded update has invalid file size.".into());
     }
-    if asset.size > 0 && meta.len() != asset.size {
+    if meta.len() != asset.size {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "Downloaded size mismatch (expected {} bytes, got {} bytes).",
@@ -1085,6 +1222,14 @@ pub(crate) fn download_and_apply_update(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                let check = fs::symlink_metadata(&tmp_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("Failed to verify temporary AppImage before chmod: {e}")
+                })?;
+                if !check.file_type().is_file() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err("Temporary AppImage path is not a regular file.".into());
+                }
                 if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!("Failed to mark updated AppImage executable: {e}"));
@@ -1122,7 +1267,8 @@ pub(crate) fn open_release_page(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        Command::new("cmd")
+        let cmd_path = windows_system32_binary("cmd.exe")?;
+        Command::new(cmd_path)
             .args(["/C", "start", "", url])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

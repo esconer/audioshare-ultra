@@ -232,10 +232,17 @@ impl AudioShareApp {
         cap: InstallCapability,
         ctx: &egui::Context,
     ) {
-        if self.update_install_in_flight || self.update_check_in_flight {
+        if self.update_install_in_flight
+            || self.update_check_in_flight
+            || self.update_blocks_new_starts()
+        {
             return;
         }
-        if self.any_stream_active() {
+        if self.any_stream_active()
+            || self.phone_mic_task_in_flight
+            || self.hotspot_task_in_flight
+            || self.app_route_task_in_flight
+        {
             self.show_toast("Stop active stream before installing an update.");
             return;
         }
@@ -244,7 +251,7 @@ impl AudioShareApp {
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         let cancel = std::sync::Arc::clone(&self.shutdown_requested);
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             struct PanicGuard {
                 tx: std::sync::mpsc::Sender<BgTaskResult>,
                 ctx: egui::Context,
@@ -270,6 +277,7 @@ impl AudioShareApp {
             guard.sent = true;
             guard.ctx.request_repaint();
         });
+        self.update_install_handle = Some(handle);
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -652,6 +660,16 @@ impl AudioShareApp {
             }
             BgTaskResult::HotspotStart { result } => {
                 self.hotspot_task_in_flight = false;
+                if self.shutdown_requested.load(Ordering::Acquire) || self.update_blocks_new_starts()
+                {
+                    if result.is_ok() {
+                        std::thread::spawn(|| {
+                            DirectHotspotController::stop_direct_hotspot();
+                        });
+                    }
+                    self.direct_hotspot_active = false;
+                    return false;
+                }
                 match result {
                     Ok(msg) => {
                         self.direct_hotspot_active = true;
@@ -743,7 +761,8 @@ impl AudioShareApp {
                 result,
             } => {
                 self.phone_mic_task_in_flight = false;
-                if self.shutdown_requested.load(Ordering::Acquire) {
+                if self.shutdown_requested.load(Ordering::Acquire) || self.update_blocks_new_starts()
+                {
                     if let Ok(mut rx) = result {
                         rx.stop();
                     }
@@ -783,7 +802,8 @@ impl AudioShareApp {
                 msg,
             } => {
                 self.phone_mic_task_in_flight = false;
-                if self.shutdown_requested.load(Ordering::Acquire) {
+                if self.shutdown_requested.load(Ordering::Acquire) || self.update_blocks_new_starts()
+                {
                     receiver.stop();
                     return false;
                 }
@@ -937,6 +957,9 @@ impl AudioShareApp {
         self.vbcable_scan_in_flight = false;
         self.update_check_in_flight = false;
         self.update_install_in_flight = false;
+        if let Some(handle) = self.update_install_handle.take() {
+            let _ = handle.join();
+        }
         self.tray.shutdown();
 
         if self.lipsync_tracker.needs_shutdown_reset() {

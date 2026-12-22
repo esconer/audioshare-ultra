@@ -1319,6 +1319,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                         if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
                             stopStreamAndService()
                         } else {
+                            if (!isStreaming && !isClientConnecting) {
+                                unregisterRouteAndNoisyMonitoring()
+                            }
                             releaseWifiLockIfUnused()
                             startForegroundNotification(
                                 currentHostAddr,
@@ -1512,6 +1515,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         val prevIsUsb = currentIsUsb
         val prevActiveHostAddr = activeHostAddr
         val prevActiveStreamIsUsb = activeStreamIsUsb
+        val prevDolbyEffects = dolbyEffects
+        val prevGainDb = currentGainDb
+        val prevLocallyMuted = isLocallyMuted
+        val prevLostAudioFocus = lostAudioFocus
+        val prevFocusAttenuated = focusAttenuated
         dolbyEffects = prefs.getBoolean("dolby_fx", false)
         currentGainDb = gainDb
         currentHostAddr = hostAddr
@@ -1538,10 +1546,15 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 broadcastStreamState(false, errMsg)
                 return START_NOT_STICKY
             }
+            dolbyEffects = prevDolbyEffects
+            currentGainDb = prevGainDb
             currentHostAddr = prevHostAddr
             currentIsUsb = prevIsUsb
             activeHostAddr = prevActiveHostAddr
             activeStreamIsUsb = prevActiveStreamIsUsb
+            isLocallyMuted = prevLocallyMuted
+            lostAudioFocus = prevLostAudioFocus
+            focusAttenuated = prevFocusAttenuated
             startForegroundNotification(currentHostAddr, currentIsUsb)
             broadcastStreamState(false, errMsg)
             return START_STICKY
@@ -1680,7 +1693,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     micCaptureActive -> micTargetAddr
                     else -> ""
                 }
-                currentIsUsb = false
+                currentIsUsb = if (!isPartyCasting && micCaptureActive) micIsUsb else false
             }
             startForegroundNotification(currentHostAddr, currentIsUsb)
             broadcastStreamState(

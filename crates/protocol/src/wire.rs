@@ -615,6 +615,12 @@ impl FeedbackReplayWindow {
         false
     }
 
+    /// Returns `true` when no authenticated feedback sequence has been accepted yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bitmap == 0
+    }
+
     /// Returns `true` when `self` has a strictly higher replay watermark than `other`.
     /// Any active window (`bitmap != 0`) is ahead of an empty default window (`bitmap == 0`).
     #[inline]

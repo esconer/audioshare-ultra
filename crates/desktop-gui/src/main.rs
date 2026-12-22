@@ -323,6 +323,7 @@ struct AudioShareApp {
     update_status: updater::UpdateUiStatus,
     update_check_in_flight: bool,
     update_install_in_flight: bool,
+    update_install_handle: Option<std::thread::JoinHandle<()>>,
     force_quit: bool,
     #[cfg(test)]
     config_save_count: std::cell::Cell<usize>,
@@ -486,6 +487,7 @@ impl AudioShareApp {
             update_status: updater::UpdateUiStatus::Idle,
             update_check_in_flight: false,
             update_install_in_flight: false,
+            update_install_handle: None,
             force_quit: false,
             #[cfg(test)]
             config_save_count: std::cell::Cell::new(0),

@@ -3126,3 +3126,77 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     app.pairing_pin = "   ".into();
     assert!(app.current_phone_mic_session_key().is_none());
 }
+
+#[test]
+fn test_update_install_blocked_by_in_flight_start_tasks_and_guards_hotspot() {
+    let ctx = egui::Context::default();
+    let offer_asset = updater::UpdateAsset {
+        name: "audioshare-ultra-gui-linux-x86_64.AppImage".into(),
+        url: "https://github.com/esconer/audioshare-ultra/releases/download/v9.9.9/app.AppImage"
+            .into(),
+        sha256: "0".repeat(64),
+        size: 1024,
+    };
+    let cap = updater::InstallCapability::LinuxAppImage(std::path::PathBuf::from(
+        "/tmp/does-not-exist.AppImage",
+    ));
+
+    for flag in 0..3 {
+        let mut app = AudioShareApp::test_instance();
+        match flag {
+            0 => app.phone_mic_task_in_flight = true,
+            1 => app.hotspot_task_in_flight = true,
+            _ => app.app_route_task_in_flight = true,
+        }
+        app.dispatch_update_install(offer_asset.clone(), cap.clone(), &ctx);
+        assert!(
+            !app.update_install_in_flight,
+            "dispatch_update_install must stay blocked for in-flight flag {flag}"
+        );
+        assert!(app.update_install_handle.is_none());
+    }
+
+    // HotspotStart completing after InstalledManualRestartRequired must be discarded.
+    let mut app = AudioShareApp::test_instance();
+    app.hotspot_task_in_flight = true;
+    app.direct_hotspot_active = true;
+    app.hotspot_status = "unchanged".into();
+    app.update_status =
+        updater::UpdateUiStatus::InstalledManualRestartRequired("relaunch failed".into());
+    app.apply_bg_task_result(os_worker::BgTaskResult::HotspotStart {
+        result: Err("late failure".into()),
+    });
+    assert!(!app.hotspot_task_in_flight);
+    assert!(!app.direct_hotspot_active);
+    assert_eq!(app.hotspot_status, "unchanged");
+
+    // HotspotStart completing after shutdown_requested must be discarded.
+    let mut app2 = AudioShareApp::test_instance();
+    app2.hotspot_task_in_flight = true;
+    app2.direct_hotspot_active = true;
+    app2.hotspot_status = "unchanged".into();
+    app2.shutdown_requested.store(true, Ordering::Release);
+    app2.apply_bg_task_result(os_worker::BgTaskResult::HotspotStart {
+        result: Err("late failure".into()),
+    });
+    assert!(!app2.hotspot_task_in_flight);
+    assert!(!app2.direct_hotspot_active);
+    assert_eq!(app2.hotspot_status, "unchanged");
+}
+
+#[test]
+fn test_updater_create_exclusive_temp_file_rejects_existing_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "audioshare_updater_excl_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("update.tmp");
+    std::fs::write(&path, b"preexisting").unwrap();
+    assert!(
+        updater::create_exclusive_temp_file_for_test(&path).is_err(),
+        "exclusive temp file creation must refuse pre-existing paths"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

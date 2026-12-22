@@ -784,22 +784,24 @@ pub(crate) fn update_party_peer_feedback(
     // When an authenticated peer migrates to a new ephemeral port on the same
     // IP with a continuing sequence (`feedback_seq > 8`), inherit its existing
     // replay window so a replayed old feedback packet on a spoofed port cannot
-    // evict the active peer, while fresh reconnects (`feedback_seq <= 8`) still
-    // start clean.
+    // evict the active peer. Reject `feedback_seq <= 8` against an active
+    // contacted same-IP entry (`!is_empty()` and `< PARTY_PEER_TIMEOUT`) so a
+    // spoofed/stale reconnect cannot hijack an active session, while fresh
+    // uncontacted static targets or post-expiry reconnects still start clean.
     let mut feedback_replay = if let Some(existing) = peers.get(&src) {
         existing.feedback_replay
     } else if authenticated {
         // Deterministically check EVERY existing entry on `src.ip()` (both
-        // static targets and any active dynamic port): if any entry rejects
-        // `feedback_seq` as a replay, reject immediately; otherwise seed the
-        // new window from the entry that had the highest replay watermark.
-        // Fresh reconnects (or post-expiry reconnects whose initial low seqs
-        // dropped) may bypass an entry once that entry has expired
-        // (`>= PARTY_PEER_TIMEOUT`).
+        // static targets and any active dynamic port): if any active contacted
+        // entry rejects `feedback_seq` as a replay, reject immediately;
+        // otherwise seed the new window from the entry that had the highest
+        // replay watermark.
         let mut best_window = FeedbackReplayWindow::default();
         for (addr, peer) in peers.iter() {
             if addr.ip() == src.ip() {
-                if now.saturating_duration_since(peer.last_seen) >= PARTY_PEER_TIMEOUT {
+                if peer.feedback_replay.is_empty()
+                    || now.saturating_duration_since(peer.last_seen) >= PARTY_PEER_TIMEOUT
+                {
                     continue;
                 }
                 if feedback_seq <= 8 {
@@ -1813,6 +1815,7 @@ impl PhoneMicTransmitter {
                     // while nobody is listening.
                     if peers.is_empty() {
                         if use_hardware_mic {
+                            sidetone_proc.reset();
                             sidetone_queue.request_clear();
                             #[cfg(target_os = "android")]
                             if let Some(ref ctl) = sidetone_ctl {
@@ -1902,22 +1905,23 @@ impl PhoneMicTransmitter {
                                 frame.fill(0.0);
                             }
                             if use_hardware_mic {
-                                let n = sidetone_proc.process_frame(
-                                    frame,
-                                    &mut sidetone_buf,
-                                    &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
-                                    muted,
-                                );
                                 let want_sidetone =
                                     !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
+                                if want_sidetone {
+                                    let n = sidetone_proc.process_frame(
+                                        frame,
+                                        &mut sidetone_buf,
+                                        &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
+                                        false,
+                                    );
+                                    sidetone_queue.push_stereo(&sidetone_buf[..n]);
+                                } else {
+                                    sidetone_proc.reset();
+                                    sidetone_queue.request_clear();
+                                }
                                 #[cfg(target_os = "android")]
                                 if let Some(ref ctl) = sidetone_ctl {
                                     ctl.set_active(want_sidetone);
-                                }
-                                if want_sidetone {
-                                    sidetone_queue.push_stereo(&sidetone_buf[..n]);
-                                } else {
-                                    sidetone_queue.request_clear();
                                 }
                             }
                             let mut sf_peak = 0.0f32;
@@ -2222,6 +2226,7 @@ impl PhoneMicTransmitter {
                                 .capture_vu_peak_pct
                                 .store(0, Ordering::Relaxed);
                             if use_hardware_mic {
+                                sidetone_proc.reset();
                                 sidetone_queue.request_clear();
                                 #[cfg(target_os = "android")]
                                 if let Some(ref ctl) = sidetone_ctl {
