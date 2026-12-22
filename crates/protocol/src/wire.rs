@@ -2567,4 +2567,102 @@ mod kani_proofs {
             assert_eq!(pkt.fec_n2_payload.len(), pkt.header.fec_n2_len as usize);
         }
     }
+
+    #[kani::proof]
+    fn kani_client_feedback_roundtrip_bijection() {
+        let pkt = ClientFeedbackPacket {
+            fec_rate_permille: kani::any(),
+            bluetooth_delay_ms: kani::any(),
+            client_volume: kani::any(),
+            requested_mode: kani::any(),
+            hardware_delay_ms: kani::any(),
+            feedback_seq: kani::any(),
+            true_loss_permille: kani::any(),
+            late_drop_permille: kani::any(),
+            jitter_p95_us: kani::any(),
+            owd_gradient_ms_x10: kani::any(),
+            echo_tx_timestamp_us: kani::any(),
+            auth_tag: kani::any(),
+        };
+        let mut buf = [0u8; CONTROL_FEEDBACK_LEN];
+        pkt.encode(&mut buf);
+        let decoded = ClientFeedbackPacket::decode(&buf).expect("valid feedback must decode");
+        assert_eq!(decoded, pkt);
+    }
+
+    #[kani::proof]
+    fn kani_client_feedback_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 56] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = ClientFeedbackPacket::decode(&buf[..len]);
+        if len != CONTROL_FEEDBACK_LEN {
+            assert!(res.is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn kani_host_state_roundtrip_bijection() {
+        let pkt = HostStatePacket {
+            stream_preset: kani::any(),
+            quality_profile: kani::any(),
+            gaming_lock: kani::any(),
+            state_seq: kani::any(),
+            auth_tag: kani::any(),
+        };
+        let mut buf = [0u8; HOST_STATE_LEN];
+        pkt.encode(&mut buf);
+        assert_eq!(buf[11], 0);
+        let decoded = HostStatePacket::decode(&buf).expect("valid host state must decode");
+        assert_eq!(decoded, pkt);
+    }
+
+    #[kani::proof]
+    fn kani_host_state_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = HostStatePacket::decode(&buf[..len]);
+        if len != HOST_STATE_LEN {
+            assert!(res.is_none());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_wire_header_capability_ext_and_heartbeat_roundtrip() {
+        let mode_raw: u8 = kani::any();
+        let Some(mode) = CodecMode::from_u8(mode_raw) else {
+            return;
+        };
+        let subframe_count: u8 = kani::any();
+        let cap_ext: bool = kani::any();
+        let hdr = WireHeader {
+            mode,
+            subframe_count,
+            encrypted: false,
+            sequence: kani::any(),
+            tx_timestamp_us: kani::any(),
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: kani::any(),
+            stream_id: kani::any(),
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN];
+        hdr.encode_with_capability_ext(cap_ext, &mut raw);
+        let res = WireHeader::decode_with_capability_ext(&raw);
+        let valid_sf = (subframe_count & 0x07) <= 4
+            && (mode == CodecMode::SilenceHeartbeat || (subframe_count & 0x07) != 0);
+        if valid_sf {
+            let (decoded, decoded_cap) = res.expect("valid header must decode");
+            assert_eq!(decoded_cap, cap_ext);
+            assert_eq!(decoded.mode, mode);
+            assert_eq!(decoded.subframe_count, subframe_count & 0x07);
+        } else {
+            assert_eq!(res.err(), Some(WireError::InvalidSubframeCount));
+        }
+    }
 }
+
