@@ -14,6 +14,7 @@ use audioshare_protocol::lpc_lossless::{
 use audioshare_protocol::opus_codec::{
     OpusRedHistory, OpusStreamEncoder, OPUS_FRAME_10MS_STEREO_SAMPLES,
 };
+pub use audioshare_protocol::opus_codec::OpusComplexity;
 use audioshare_protocol::wire::{
     is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode,
     FeedbackReplayWindow, StreamPreset, WireHeader, CONTROL_FEEDBACK_MAGIC,
@@ -353,6 +354,9 @@ pub struct HostEngine {
     /// Bumped whenever `session_key` is swapped (or its nonce salt rotated).
     /// The real-time TX loop only re-locks the key mutex when this changes.
     key_version: Arc<AtomicU64>,
+    /// Runtime Opus encoder complexity tier (`OpusComplexity::as_u8()`).
+    /// Defaults to `OpusComplexity::Balanced` (8).
+    opus_complexity: Arc<AtomicU8>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     volume_monitor: Option<HostVolumeMonitor>,
     web_listener: Arc<WebListenerHub>,
@@ -477,6 +481,7 @@ impl HostEngine {
         let clients_version = Arc::new(AtomicU64::new(0));
         let session_key = Arc::new(Mutex::new(initial_key));
         let key_version = Arc::new(AtomicU64::new(0));
+        let opus_complexity = Arc::new(AtomicU8::new(OpusComplexity::default().as_u8()));
 
         // Poll the OS master sink volume/mute state on a dedicated, non-RT
         // thread so physical PC keyboard Vol+/Vol-/Mute keys propagate to the
@@ -504,6 +509,7 @@ impl HostEngine {
         let clients_version_clone = Arc::clone(&clients_version);
         let key_clone = Arc::clone(&session_key);
         let key_version_clone = Arc::clone(&key_version);
+        let opus_complexity_clone = Arc::clone(&opus_complexity);
         let web_listener = Arc::new(WebListenerHub::new());
         let web_listener_clone = Arc::clone(&web_listener);
 
@@ -524,6 +530,7 @@ impl HostEngine {
                     clients_version_clone,
                     key_clone,
                     key_version_clone,
+                    opus_complexity_clone,
                     web_listener_clone,
                 );
             })
@@ -549,6 +556,7 @@ impl HostEngine {
             clients_version,
             session_key,
             key_version,
+            opus_complexity,
             worker_handle: Some(worker_handle),
             volume_monitor,
             web_listener,
@@ -990,6 +998,20 @@ impl HostEngine {
         self.web_listener.client_count()
     }
 
+    /// Set the runtime Opus encoder complexity tier (`LowPower(5)`,
+    /// `Balanced(8)`, or `HighQuality(10)`). Changes take effect on the next
+    /// TX tick without reallocating the encoder.
+    #[inline]
+    pub fn set_opus_complexity(&self, tier: OpusComplexity) {
+        self.opus_complexity.store(tier.as_u8(), Ordering::Release);
+    }
+
+    /// Return the currently configured runtime Opus encoder complexity tier.
+    #[inline]
+    pub fn opus_complexity(&self) -> OpusComplexity {
+        OpusComplexity::from_u8(self.opus_complexity.load(Ordering::Acquire))
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.web_listener.stop();
@@ -1029,6 +1051,7 @@ impl HostEngine {
         clients_version: Arc<AtomicU64>,
         session_key: Arc<Mutex<Option<SessionKey>>>,
         key_version: Arc<AtomicU64>,
+        opus_complexity: Arc<AtomicU8>,
         web_listener: Arc<WebListenerHub>,
     ) {
         #[cfg(target_os = "android")]
@@ -1144,6 +1167,7 @@ impl HostEngine {
         // entering the compressed tier does not emit lookahead silence.
         // Other lossless profiles drop it so a later switch starts clean.
         let mut opus_encoder: Option<OpusStreamEncoder> = None;
+        let mut applied_opus_complexity = OpusComplexity::default();
         let mut opus_last_active_at: Option<Instant> = None;
         let mut apply_overflow_fade_in = false;
         // Retain the most recently transmitted live f32 subframe so switching
@@ -2690,7 +2714,11 @@ impl HostEngine {
                 telemetry
                     .opus_encoder_allocs
                     .fetch_add(1, Ordering::Relaxed);
-                opus_encoder = OpusStreamEncoder::new(tx_bitrate_kbps);
+                let desired_complexity =
+                    OpusComplexity::from_u8(opus_complexity.load(Ordering::Acquire));
+                opus_encoder =
+                    OpusStreamEncoder::new_with_complexity(tx_bitrate_kbps, desired_complexity);
+                applied_opus_complexity = desired_complexity;
                 if opus_encoder.is_none() {
                     opus_retry.note_failure(tick_now);
                     opus_last_active_at = None;
@@ -2738,6 +2766,14 @@ impl HostEngine {
             // every 2.5 ms idle or silent tick).
             if has_targets && !is_dtx_active {
                 if dynamic_codec_mode == CodecMode::OpusRld {
+                    if let Some(encoder) = opus_encoder.as_mut() {
+                        let desired_complexity =
+                            OpusComplexity::from_u8(opus_complexity.load(Ordering::Acquire));
+                        if desired_complexity != applied_opus_complexity {
+                            encoder.set_complexity_tier(desired_complexity);
+                            applied_opus_complexity = desired_complexity;
+                        }
+                    }
                     let mut opus_ok = true;
                     if let Some(frame_size) = opus_frame_size_for_subframes(subframes_per_pkt) {
                         let opus_in: &[f32] = if subframes_per_pkt == 1 {

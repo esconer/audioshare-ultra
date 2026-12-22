@@ -504,6 +504,34 @@ impl OpusComplexity {
     pub const fn as_i32(self) -> i32 {
         self as i32
     }
+
+    /// Return the compact wire/atomic byte representation (`5`, `8`, or `10`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as i32 as u8
+    }
+
+    /// Decode a raw byte into an [`OpusComplexity`] tier, returning `None`
+    /// for unrecognized values.
+    #[inline]
+    pub const fn try_from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            5 => Some(Self::LowPower),
+            8 => Some(Self::Balanced),
+            10 => Some(Self::HighQuality),
+            _ => None,
+        }
+    }
+
+    /// Decode a raw byte into an [`OpusComplexity`] tier, falling back to
+    /// [`OpusComplexity::Balanced`] for unrecognized values.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match Self::try_from_u8(raw) {
+            Some(tier) => tier,
+            None => Self::Balanced,
+        }
+    }
 }
 
 /// Minimum/maximum target bitrates accepted by the compressed-mode UI and
@@ -2774,6 +2802,61 @@ mod tests {
         assert_eq!(lp_enc.complexity(), 10);
         assert!(lp_enc.reset_state());
         assert_eq!(lp_enc.complexity(), 10);
+    }
+
+    #[test]
+    fn test_opus_complexity_u8_roundtrip_and_atomic_transitions() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // Exhaustive check of all 256 byte values.
+        for raw in 0u8..=u8::MAX {
+            let expected = match raw {
+                5 => Some(OpusComplexity::LowPower),
+                8 => Some(OpusComplexity::Balanced),
+                10 => Some(OpusComplexity::HighQuality),
+                _ => None,
+            };
+            assert_eq!(OpusComplexity::try_from_u8(raw), expected);
+            let lossy = OpusComplexity::from_u8(raw);
+            assert_eq!(lossy, expected.unwrap_or(OpusComplexity::Balanced));
+            if let Some(tier) = expected {
+                assert_eq!(tier.as_u8(), raw);
+                assert_eq!(i32::from(tier.as_u8()), tier.as_i32());
+            }
+        }
+
+        // Atomic Release/Acquire transitions (pure, Miri-safe).
+        let slot = AtomicU8::new(OpusComplexity::default().as_u8());
+        let mut applied = OpusComplexity::Balanced;
+        let mut updates = 0usize;
+
+        assert_eq!(OpusComplexity::from_u8(slot.load(Ordering::Acquire)), OpusComplexity::Balanced);
+
+        let sequence = [
+            OpusComplexity::Balanced,    // no-op
+            OpusComplexity::LowPower,    // change 1
+            OpusComplexity::LowPower,    // no-op
+            OpusComplexity::HighQuality, // change 2
+            OpusComplexity::Balanced,    // change 3
+            OpusComplexity::Balanced,    // no-op
+        ];
+        for tier in sequence {
+            slot.store(tier.as_u8(), Ordering::Release);
+            let desired = OpusComplexity::from_u8(slot.load(Ordering::Acquire));
+            if desired != applied {
+                applied = desired;
+                updates += 1;
+            }
+            assert_eq!(applied, tier);
+        }
+        assert_eq!(updates, 3);
+
+        // Unrecognized raw bytes fall back safely to Balanced.
+        slot.store(255, Ordering::Release);
+        assert_eq!(
+            OpusComplexity::from_u8(slot.load(Ordering::Acquire)),
+            OpusComplexity::Balanced
+        );
     }
 
     #[test]
