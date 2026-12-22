@@ -14,7 +14,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-2ea44f)](docs/quick-start.md)
 [![Tests](https://img.shields.io/badge/Tests-1%2C106%20Passing%20%7C%2023%20CI%20Gates%20%7C%2011%20Kani%20Proofs-brightgreen)](crates/sim-tests/README.md)
 
-AudioShare Ultra (`1.2.0` (`v1.2.0` / `v1.3-dev`)) is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone, browser, or secondary PC into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
+AudioShare Ultra is a real-time wireless and wired audio bridge written in pure Rust. Turn any Android phone, browser, or secondary PC into a **low-latency wireless PC speaker** or a **wireless/USB PC microphone** over Wi-Fi, USB ADB, or USB Tethering—an open-source alternative to SoundWire, AudioRelay, and WO Mic with **no accounts, no ads, no cloud servers, and no kernel drivers**.
 
 > Inspired by the original [audio-share](https://github.com/mkckr0/audio-share) project, AudioShare Ultra is an independent Rust implementation engineered for deterministic low latency, congested 2.4 GHz Wi-Fi & Bluetooth coexistence, studio 16/24-bit lossless audio, Studio DSP, and cross-platform reliability.
 
@@ -27,7 +27,7 @@ AudioShare Ultra (`1.2.0` (`v1.2.0` / `v1.3-dev`)) is a real-time wireless and w
    - **USB Tethering (easiest wired, zero ADB / Developer Options):** Plug in a USB cable, enable **USB Tethering** in Android Settings (grant Local Network access on Android 17 if prompted), and tap your discovered PC or enter the PC's USB tether IP from the Desktop **Network** tab.
    - **USB ADB (`127.0.0.1`):** Enable **USB Debugging** on Android, plug in over USB, and enable **USB Mode** on the PC host (works without Android 17 Local Network access).
 
-> **Protocol Compatibility (`wire v3`):** `v1.1+`, `v1.2`, and `v1.3-dev` (`1.2.0`) all share **`wire v3`** (`0xA5` / `ASULCTR3`) with forward-compatible `ASULCAP1` capability negotiation on `v1.3-dev`. Mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
+> **Protocol Compatibility (`wire v3`):** All `v1.1+` and `v1.2+` releases share **`wire v3`** (`0xA5` / `ASULCTR3`) with forward-compatible `ASULCAP1` capability negotiation (`v1.2+`). Mixing with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`) peers triggers an automatic protocol-mismatch banner.
 
 Need step-by-step setup for **Windows VB-Cable**, **Linux PipeWire**, **USB ADB / Tethering**, **Browser WebAudio Listener**, or **Per-App Audio Isolation**? Read the [Quick Start Guide](docs/quick-start.md) or browse the [Documentation Hub](docs/README.md).
 
@@ -147,7 +147,7 @@ Every release artifact (Linux, Windows, Android, and `SHA256SUMS.txt`) is crypto
   </tr>
 </table>
 
-## Key Features (`1.2.0` (`v1.2.0` / `v1.3-dev`))
+## Key Features
 
 - **1-Click `StreamPreset` Modes & Dual-Tier Per-Transport TX** — Unified **Balanced** (adaptive Wi-Fi / Smart Auto), **Gaming** (ultra-low latency with 5 ms lock and USB low-latency pacing), and **Audiophile** (bit-exact 16/24-bit Studio Lossless) presets synchronized host-to-client via **`ASULHST3`**, with Dual-Tier TX keeping wired USB / clean 5 GHz peers lossless even while lossy wireless peers use Opus RLD.
 - **Bit-Perfect Lossless + Native 2.5 / 5.0 / 10.0 ms Opus RLD** — Zero-lookahead reversible Mid-Side + adaptive `0/1/2`-order causal LPC (16-bit and true 24-bit studio master) with stateless **LPC-RED** lossless packet recovery, plus bundled pure-Rust **Opus RLD** (`opus-rs` `0.1.42`, native `2.5 ms`, `5.0 ms`, and `10.0 ms` stereo frames preserving 2.5 ms CELT lookahead, up to **510 kbps**, with MTU-aware RED) and automatic zero-lookahead VBR fallback.
@@ -172,7 +172,7 @@ Every release artifact (Linux, Windows, Android, and `SHA256SUMS.txt`) is crypto
 
 ### AudioShare Ultra vs. Typical Wireless Audio Apps
 
-| Capability | AudioShare Ultra (`v1.3-dev`) | Typical Closed-Source Wireless Audio Apps |
+| Capability | AudioShare Ultra | Typical Closed-Source Wireless Audio Apps |
 | --- | --- | --- |
 | **License & Pricing** | 100% Open Source (`GPL-3.0-only`), no ads, no paywalls | Freemium tiers, ads, time/quality limits, or paid unlocks |
 | **Privacy & Drivers** | Local-only LAN/USB, zero accounts, zero kernel drivers, opt-in updates OFF by default | Often require accounts, telemetry, or custom virtual drivers |
@@ -187,7 +187,7 @@ Browse the [Documentation Hub](docs/README.md) or jump straight to a guide:
 
 | Guide | What It Covers |
 | --- | --- |
-| [Documentation Hub](docs/README.md) | Overview of all `v1.3-dev` guides, `wire v3` + `ASULCAP1` highlights, and release compatibility |
+| [Documentation Hub](docs/README.md) | Overview of all guides, `wire v3` + `ASULCAP1` highlights, and release compatibility |
 | [Quick Start Guide](docs/quick-start.md) | Windows, Linux, and Android 8.0–17 setup, presets, QR/PIN pairing, Browser WebAudio Listener, Virtual Mic, Per-App Isolation, and USB modes |
 | [Architecture & Audio Engine](docs/architecture.md) | `wire v3` (`0xA5` / `ASULCTR3` / `ASULCAP1`), unified `RxCore`, Dual-Tier TX, NEON/AVX SIMD, Studio DSP, `web_listener`, AEAD security, and `11` Kani proofs |
 | [CLI & Diagnostics Reference](docs/cli-and-diagnostics.md) | `clap` 4 `as-ultra` commands (`--preset`, `--web-listener`, `benchmark --opus`, `soak`, `discover`, `sonar`, `--json`), telemetry counters, and Kani/test commands |

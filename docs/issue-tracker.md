@@ -1,6 +1,6 @@
-# AudioShare Ultra Known Issues & Platform Constraints (`wire v3` / `v1.3-dev`)
+# AudioShare Ultra Known Issues & Platform Constraints (`wire v3`)
 
-This tracker logs verified user-reported issues, platform limitations, and intentional design constraints—including the technical root cause, current behavior or workaround, and status on `v1.3-dev` (`1.2.0`).
+This tracker logs verified user-reported issues, platform limitations, and intentional design constraints—including the technical root cause, current behavior or workaround, and status.
 
 For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshooting.md). For planned releases, see the [Roadmap](ROADMAP.md).
 
@@ -10,7 +10,7 @@ For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshoo
 
 ### `ISS-001` — Windows OS Volume Mirroring Is Opt-In & Gated on Virtual Speaker
 
-- **Status:** Resolved via Opt-In Gate (`v1.2+` / `v1.3-dev` — Disabled by Default on Windows)
+- **Status:** Resolved via Opt-In Gate (Disabled by Default on Windows)
 - **Affected Platforms:** Windows Host → Android Client (Linux hosts mirror OS volume automatically via `pactl subscribe`)
 - **Reported Symptom:** By default on Windows, changing the Windows taskbar volume slider or pressing PC keyboard volume keys keeps the Android `Vol 100%` readout pinned at `100%`.
 
@@ -18,7 +18,7 @@ For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshoo
 - **Prevents WASAPI Loopback Double-Attenuation:** On many Windows playback drivers, WASAPI Loopback captures audio *after* system mixer/endpoint scaling has already attenuated the PCM samples. Mirroring Windows OS volume unconditionally into `wire v3` (`header.host_volume`) causes the Android client's `apply_host_volume()` to scale the audio a *second* time (for example, `50%` Windows volume becomes `25%` / `-12 dB` on the phone).
 - **Hardware/Software Driver Variance:** Whether a Windows audio endpoint applies master volume in hardware (post-loopback) or software (pre-loopback) varies across Realtek, USB DAC, HDMI, and virtual cable drivers.
 
-#### Current Behavior (`v1.2+` / `v1.3-dev`)
+#### Current Behavior
 - In `crates/host-engine/src/discovery_and_os.rs`, `HostVolumeMonitor` runs the Windows COM `IAudioEndpointVolume` poller (`run_windows_volume_monitor`) only when **`should_mirror_windows_volume(opt_in, virtual_speaker_active)`** is `true`:
   1. Enable **Virtual Speaker** on the Windows host, **and**
   2. Enable the opt-in toggle in the Desktop **TX** (Broadcast) workspace: **`Opt-in: mirror Windows master volume slider to receivers while Virtual Speaker is active`** (`enable_volume_mirror`, default `false`).

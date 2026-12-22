@@ -1,12 +1,12 @@
 # System Architecture & Wire v3 Protocol
 
-Architecture overview of **AudioShare Ultra** on `v1.3-dev` (`1.2.0`, Android `versionCode 31` · `wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
+Architecture overview of **AudioShare Ultra** (`wire v3` / `0xA5` + `ASULCAP1` capability negotiation).
 
 ---
 
 ## 1. Workspace Layout (`7` Rust Crates + Android App)
 
-| Crate / Module | Responsibility | Key Modules (`v1.3-dev`) |
+| Crate / Module | Responsibility | Key Modules |
 | --- | --- | --- |
 | `crates/protocol` | Zero-allocation wire format, codecs, crypto, sequencer, DSP (`x86_64` AVX2/AVX-512 & `aarch64` NEON SIMD), transport, sonar & Kani formal proofs | `wire.rs` (`0xA5` / `ASULCTR3` / `ASULCAP1` + 7 `#[kani::proof]` harnesses), `lpc_lossless.rs` (+ 4 `#[kani::proof]` harnesses), `opus_codec.rs`, `crypto.rs` (ChaCha20-Poly1305 & `ct_eq_bytes` via `subtle::ConstantTimeEq`), `sequencer.rs` (`ZeroJitterSequencer`), `dsp.rs` (`ClockDriftResampler`, `BurstDecouplerRing`, `TruePeakLimiter`, `BauerCrossfeedFilter`, 3-band EQ, Night DRC), `sync_and_eq.rs` (`GroupSyncEstimator`, `LatencySonar`, `SonarCalibrationSession`), `transport.rs` (`PacketTransport`), `latency.rs`, `diagnostics.rs` |
 | `crates/host-engine` | Desktop audio capture, Dual-Tier TX pacing, SmartAuto codec control, discovery, virtual mic (RNNoise + PTT) & WebAudio bridge | `capture.rs` (WASAPI loopback / Process Loopback / PipeWire-PulseAudio), `control_plane.rs`, `dual_tier.rs`, `bt_optimization.rs`, `app_routing.rs`, `discovery_and_os.rs` (opt-in Virtual-Speaker-gated Windows volume mirror + Linux `pactl subscribe`), `hal.rs` (Audio/OS HAL traits), `media_metadata.rs` (SMTC/MPRIS2 now-playing + `|np_rgb=RRGGBB`), `virtual_mic.rs`, `web_listener.rs` (pure-Rust HTTP + RFC 6455 WebSocket with ephemeral `?token=` guard), `telemetry.rs` |

@@ -1,6 +1,6 @@
 # AudioShare Ultra Roadmap (`v1.0.0` → `v2.0`)
 
-Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), completed `v1.2` (`0c17fa6`), `v1.3` (`5b1926c`), and `v1.4` milestones, planned `v2.0` releases, and explicitly rejected designs.
+Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-ultra`), tracking shipped baselines (`v1.0.0` → `v1.1.1`), **stable `v1.2.0` (`87aa453`, Android `versionCode 31` — released on `main`, incorporating all `v1.2-dev`, `v1.3-dev`, and completed `v1.4` prep work below)**, planned future backlog items, `v2.0`, and explicitly rejected designs.
 
 ---
 
@@ -92,9 +92,9 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 (**Implemented on `v1.2-dev` through `0c17fa6`**)
+## `v1.2` — Studio Ecosystem, Pro Audio & Party 2.0 (**Released on `main` as `v1.2.0`**)
 
-**Branch:** `v1.2-dev` (`v1.2.0`, `versionCode 29`), hardened through a 10-pass bug-hunt, optimization, and verification campaign (`d13b413` → `0c17fa6`).
+**Branch:** `main` (`v1.2.0`, `versionCode 31`, merge `87aa453`; originally built on `v1.2-dev` through `0c17fa6` and hardened through a 10-pass bug-hunt, optimization, and verification campaign `d13b413` → `0c17fa6`).
 
 - **PC ↔ Phone Synergy:**
   - **[Done — Text Metadata + Lock-Screen Controls]** **SMTC / MPRIS2 Metadata Beacons & Android `MediaStyle` (`00c1ae8`, `22aee6f`, `26581e6`):** Host SMTC/MPRIS2 text metadata beacons (capped `<= 255 B` for `v1.1.1` compatibility) and Android `MediaStyle` lock-screen transport controls. *Scope note: album-art ambient aura in the Listen Halo and Android 16/17 Promoted Live Update pill remain planned for `v1.3`.*
@@ -116,9 +116,9 @@ Consolidated engineering roadmap for **AudioShare Ultra** (`esconer/audioshare-u
 
 ---
 
-## `v1.3` — Architectural Prep & Deferred `v1.2` Polish *(Implemented on `v1.3-dev` · `1.2.0`, Android `versionCode 31` — Prerequisite for `v2.0`)*
+## `v1.3` — Architectural Prep, Hardening & Deferred `v1.2` Polish *(Released on `main` in `v1.2.0`, `87aa453`, Android `versionCode 31`)*
 
-Focused structural cleanup and remaining `v1.2` items to keep the codebase modular before adding `crates/video-engine`:
+Everything in this section (including the completed `v1.4` NEON SIMD & opt-in updater milestones, formal verification harnesses, ephemeral QR token guard, and closeable Windows UI cards) shipped together in stable **`v1.2.0`** on `main` (`87aa453`):
 
 - [x] **Monolith Decomposition (`cff54b6`):** Split all 6 monoliths (4 Rust crates: `client-engine`, `host-engine`, `desktop-gui`, `android-jni` + 2 Android Kotlin files: `AudioEngineService.kt`, `LiveStageScreen.kt`) into cohesive feature modules, extracted inline Rust tests to `tests.rs`, and hardened across 3 bug-hunt passes.
 - [x] **Wire Extension Negotiation (`0x80`, `7bb5e72`):** Added fixed 48 B `ASULCAP1` `CapabilityPacket` (`CAPABILITY_PROTOCOL_VERSION = 1`, `ASULHSK3-MAC` auth with non-zero `SessionHandshakeSalt`), host admitted-only/kick-cooldown negotiation with batch-level `0x80` gating (preventing mixed-fleet nonce reuse), and dual-site/keepalive-retry client negotiation with legacy `v1.1`/`v1.2` fallback.
@@ -212,7 +212,7 @@ Derived from the full 3-branch `--release` benchmark sweep and Round 4 security/
 
 ## Related Documentation
 
-- **[Changelog](../CHANGELOG.md)** — Verified release notes for `v1.3-dev` (`1.2.0`), `v1.2.0` (`v1.2-dev`), and `v1.1.1`.
+- **[Changelog](../CHANGELOG.md)** — Verified release notes for **`v1.2.0` (released on `main`, `87aa453`)**, prior `v1.2.0-beta.1`/`beta.2` pre-releases, and `v1.1.1`.
 - **[Architecture & Audio Engine](architecture.md)** — `wire v3`, Dual-Tier TX, resilience engines, Studio DSP, and security model.
 - **[CLI & Diagnostics Reference](cli-and-diagnostics.md)** — `as-ultra` flags, telemetry summaries, and CI gates.
 - **[v1.1-exp Experiments Log](v1.1-exp-experiments.md)** — Verified Cycles 1–12 benchmarks, sim gates, and reverted hypotheses.
