@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::media_metadata::NowPlayingMetadata;
 use crate::HostTelemetry;
 
 pub const DISCOVERY_PORT: u16 = 65531;
@@ -27,6 +28,18 @@ const MAX_DISCOVERED_HOSTS: usize = 64;
 /// Refresh cached broadcast targets at most once every 5 s instead of walking
 /// the OS interface table on every 250 ms beacon tick.
 const BEACON_IFACE_REFRESH: Duration = Duration::from_secs(5);
+/// Hard UTF-8 byte ceiling for UDP discovery beacons so every v1.2 beacon fits
+/// cleanly inside v1.1.1's 256-byte `DiscoveryScanner` receive buffer (preventing
+/// Windows `WSAEMSGSIZE` drops and POSIX mid-codepoint UTF-8 truncation).
+pub(crate) const MAX_BEACON_PAYLOAD_BYTES: usize = 255;
+/// Fallback host label used when a caller supplies an empty or control/delimiter-only label.
+const DEFAULT_BEACON_HOST_LABEL: &str = "AudioShare-Host";
+/// Maximum UTF-8 bytes permitted for `host_label` so `base + |mac=...` always
+/// fits within `MAX_BEACON_PAYLOAD_BYTES` (45 B fixed overhead + 210 B = 255 B).
+const MAX_BEACON_HOST_LABEL_BYTES: usize = 210;
+/// Low-frequency cadence for refreshing OS "Now Playing" metadata on the
+/// background `DiscoveryBeacon` thread (never on the real-time audio thread).
+const BEACON_NOW_PLAYING_REFRESH: Duration = Duration::from_secs(2);
 /// Ports advertised by a discovery beacon. Port 0 is not connectable, so a
 /// malformed or truncated beacon must not add a host at `IP:0`.
 fn beacon_port(raw: &str) -> u16 {
@@ -36,25 +49,474 @@ fn beacon_port(raw: &str) -> u16 {
         .unwrap_or(crate::DEFAULT_PORT)
 }
 
+/// Validate and normalize a 6-octet IEEE 802 MAC address into uppercase
+/// `AA:BB:CC:DD:EE:FF` form.
+///
+/// Accepts `:` or `-` as a consistent separator (with optional surrounding
+/// whitespace) and rejects all-zeros (`00:00:00:00:00:00`), broadcast
+/// (`FF:FF:FF:FF:FF:FF`), multicast (LSB of first octet set), and malformed
+/// inputs.
+pub fn parse_and_validate_mac(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let sep = if trimmed.contains(':') && !trimmed.contains('-') {
+        ':'
+    } else if trimmed.contains('-') && !trimmed.contains(':') {
+        '-'
+    } else {
+        return None;
+    };
+
+    let mut octets = [0u8; 6];
+    let mut count = 0usize;
+    for part in trimmed.split(sep) {
+        if count >= 6 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        octets[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count != 6 {
+        return None;
+    }
+
+    // Reject all-zeros, broadcast (FF:FF:FF:FF:FF:FF), and any multicast MAC
+    // (I/G bit 0 of the first octet set).
+    if octets == [0u8; 6] || octets == [0xFFu8; 6] || (octets[0] & 0x01) != 0 {
+        return None;
+    }
+
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Parse `getmac /fo csv /nh` stdout on Windows and return the first valid
+/// connected unicast MAC address.
+#[allow(dead_code)]
+fn parse_windows_getmac_csv(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split(',');
+        let raw_mac = fields.next()?.trim().trim_matches('"');
+        let transport = fields.next().unwrap_or("").trim().trim_matches('"');
+        let transport_lower = transport.to_ascii_lowercase();
+        // Windows `getmac /fo csv /nh` localizes "Media disconnected" across OS
+        // languages ("Medien getrennt", "Média déconnecté", etc.), whereas active
+        // TCP/IP-bound adapters always carry the locale-independent NT device
+        // prefix `\Device\Tcpip_...`.
+        if !transport_lower.starts_with("\\device\\tcpip_")
+            || raw_mac.eq_ignore_ascii_case("n/a")
+        {
+            continue;
+        }
+        if let Some(valid) = parse_and_validate_mac(raw_mac) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Split a single RFC-4180 quoted CSV row emitted by Windows `getmac /v /fo csv /nh`.
+#[allow(dead_code)]
+fn parse_windows_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
+#[allow(dead_code)]
+const WINDOWS_EXCLUDED_ADAPTER_TOKENS: &[&str] = &[
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "tap",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "bluetooth",
+    "rndis",
+    "remote ndis",
+    "loopback",
+    "tunnel",
+    "wan miniport",
+];
+
+#[allow(dead_code)]
+fn is_windows_excluded_adapter(conn_lower: &str, adapter_lower: &str) -> bool {
+    WINDOWS_EXCLUDED_ADAPTER_TOKENS
+        .iter()
+        .any(|tok| conn_lower.contains(tok) || adapter_lower.contains(tok))
+}
+
+#[allow(dead_code)]
+fn is_windows_preferred_lan_adapter(conn_lower: &str, adapter_lower: &str) -> bool {
+    const PREFERRED: &[&str] = &[
+        "ethernet",
+        "wi-fi",
+        "wifi",
+        "wlan",
+        "wireless",
+        "802.11",
+        "gbe",
+        "gigabit",
+        "pcie",
+    ];
+    PREFERRED
+        .iter()
+        .any(|tok| conn_lower.contains(tok) || adapter_lower.contains(tok))
+}
+
+/// Parse `getmac /v /fo csv /nh` stdout on Windows (`Connection Name`,
+/// `Network Adapter`, `Physical Address`, `Transport Name`), excluding
+/// virtual/VPN/USB adapters and preferring active physical Ethernet/Wi-Fi
+/// adapters bound to `\Device\Tcpip_`.
+#[allow(dead_code)]
+fn parse_windows_getmac_verbose_csv(output: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = parse_windows_csv_row(trimmed);
+        if fields.len() < 4 {
+            continue;
+        }
+        let conn_lower = fields[0].to_ascii_lowercase();
+        let adapter_lower = fields[1].to_ascii_lowercase();
+        let raw_mac = fields[2].as_str();
+        let transport_lower = fields[3].to_ascii_lowercase();
+        if !transport_lower.starts_with("\\device\\tcpip_")
+            || raw_mac.eq_ignore_ascii_case("n/a")
+        {
+            continue;
+        }
+        if is_windows_excluded_adapter(&conn_lower, &adapter_lower) {
+            continue;
+        }
+        let Some(valid) = parse_and_validate_mac(raw_mac) else {
+            continue;
+        };
+        if is_windows_preferred_lan_adapter(&conn_lower, &adapter_lower) {
+            return Some(valid);
+        }
+        if fallback.is_none() {
+            fallback = Some(valid);
+        }
+    }
+    fallback
+}
+
+/// Detect the host's primary active LAN NIC MAC address (`AA:BB:CC:DD:EE:FF`)
+/// for Wake-on-LAN advertisement.
+///
+/// Prefers real (non-loopback, non-virtual, non-USB) private IPv4 LAN
+/// interfaces and gracefully returns `None` when unavailable.
+pub fn detect_primary_mac_address() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let ifaces = if_addrs::get_if_addrs().ok()?;
+        let mut ipv4_candidates: Vec<(bool, bool, String)> = Vec::new();
+        let mut fallback_names: Vec<String> = Vec::new();
+
+        for iface in ifaces {
+            if iface.is_loopback()
+                || iface.name == "lo"
+                || is_virtual_interface_name(&iface.name)
+            {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if !v4.ip.is_link_local() && !v4.ip.is_unspecified() {
+                    let is_usb = crate::is_usb_interface_name(&iface.name);
+                    let is_private = v4.ip.is_private();
+                    ipv4_candidates.push((is_usb, !is_private, iface.name.clone()));
+                }
+            }
+            if !fallback_names.contains(&iface.name) {
+                fallback_names.push(iface.name);
+            }
+        }
+
+        // Prefer non-USB, private RFC 1918 LAN interfaces, deterministic by name.
+        ipv4_candidates.sort();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, _, name) in ipv4_candidates {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let sysfs_path = format!("/sys/class/net/{}/address", name);
+            if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
+                if let Some(mac) = parse_and_validate_mac(&raw) {
+                    return Some(mac);
+                }
+            }
+        }
+
+        fallback_names.sort();
+        for name in fallback_names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let sysfs_path = format!("/sys/class/net/{}/address", name);
+            if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
+                if let Some(mac) = parse_and_validate_mac(&raw) {
+                    return Some(mac);
+                }
+            }
+        }
+
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let output = silent_command("getmac")
+            .args(["/v", "/fo", "csv", "/nh"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_windows_getmac_verbose_csv(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a clean Unicode
+/// scalar value boundary, trimming any trailing whitespace left by the cut.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s[..end].trim_end()
+}
+
+/// Sanitize a discovery beacon `host_label` by stripping the `|` field
+/// delimiter and control characters (`\r`, `\n`, `\0`, etc.), trimming
+/// whitespace, bounding its UTF-8 byte length, and falling back to
+/// [`DEFAULT_BEACON_HOST_LABEL`] if empty.
+fn sanitize_beacon_host_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '|')
+        .collect();
+    let bounded = truncate_utf8_bytes(cleaned.trim(), MAX_BEACON_HOST_LABEL_BYTES);
+    if bounded.is_empty() {
+        DEFAULT_BEACON_HOST_LABEL.to_string()
+    } else {
+        bounded.to_string()
+    }
+}
+
 /// Build a discovery beacon payload. The trailing `enc` field is backward
 /// compatible: legacy clients still read the first two fields and ignore it.
 fn beacon_payload(host_label: &str, stream_port: u16, encrypted: bool) -> String {
+    let safe_label = sanitize_beacon_host_label(host_label);
     format!(
         "{}{}|{}|{}",
         BEACON_PREFIX,
-        host_label,
+        safe_label,
         stream_port,
         u8::from(encrypted)
     )
 }
 
-/// Parse the `[hostname]|[port]|[enc]` body of a discovery beacon.
-fn parse_beacon_fields(rest: &str) -> Option<(&str, u16, bool)> {
+/// Build a discovery beacon payload with an optional trailing Wake-on-LAN MAC
+/// attribute (`|mac=AA:BB:CC:DD:EE:FF`).
+///
+/// Backward-compatible with v1.1.x clients, which only read the first three
+/// `|`-delimited fields (`hostname|port|enc`) and ignore trailing attributes.
+fn beacon_payload_with_mac(
+    host_label: &str,
+    stream_port: u16,
+    encrypted: bool,
+    mac: Option<&str>,
+) -> String {
+    let base = beacon_payload(host_label, stream_port, encrypted);
+    match mac.and_then(parse_and_validate_mac) {
+        Some(valid_mac) => format!("{}|mac={}", base, valid_mac),
+        None => base,
+    }
+}
+
+/// Build a discovery beacon payload with optional trailing Wake-on-LAN MAC
+/// (`|mac=...`) and optional text-only "Now Playing" metadata
+/// (`|np_state=...|np_title=...|np_artist=...`).
+///
+/// Enforces a hard `<= 255` UTF-8 byte cap (truncating `np_artist`, then
+/// `np_title`, cleanly on UTF-8 char boundaries, or omitting `np_*` when base +
+/// MAC leaves insufficient room) so every v1.2 beacon fits inside v1.1.x's
+/// 256-byte UDP receive buffer without `WSAEMSGSIZE` or mid-codepoint splits.
+pub fn beacon_payload_with_metadata(
+    host_label: &str,
+    stream_port: u16,
+    encrypted: bool,
+    mac: Option<&str>,
+    now_playing: Option<&NowPlayingMetadata>,
+) -> String {
+    let mut payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
+    let Some(meta) = now_playing else {
+        return payload;
+    };
+    let sanitized = NowPlayingMetadata::sanitized(&meta.title, &meta.artist, meta.is_playing);
+    if sanitized.is_empty() {
+        return payload;
+    }
+
+    const TITLE_KEY: &str = "|np_title=";
+    const ARTIST_KEY: &str = "|np_artist=";
+    let state_field = format!("|np_state={}", u8::from(sanitized.is_playing));
+
+    let Some(mut remaining) = MAX_BEACON_PAYLOAD_BYTES.checked_sub(payload.len()) else {
+        return payload;
+    };
+    if remaining <= state_field.len() {
+        return payload;
+    }
+    remaining -= state_field.len();
+
+    let (fit_title, fit_artist) = match (!sanitized.title.is_empty(), !sanitized.artist.is_empty()) {
+        (true, true) => {
+            let full_title_len = TITLE_KEY.len() + sanitized.title.len();
+            if full_title_len <= remaining {
+                let artist_budget = remaining - full_title_len;
+                let artist_slice = if artist_budget > ARTIST_KEY.len() {
+                    truncate_utf8_bytes(&sanitized.artist, artist_budget - ARTIST_KEY.len())
+                } else {
+                    ""
+                };
+                (sanitized.title.as_str(), artist_slice)
+            } else if remaining > TITLE_KEY.len() {
+                (
+                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
+                    "",
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (true, false) => {
+            if remaining > TITLE_KEY.len() {
+                (
+                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
+                    "",
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (false, true) => {
+            if remaining > ARTIST_KEY.len() {
+                (
+                    "",
+                    truncate_utf8_bytes(&sanitized.artist, remaining - ARTIST_KEY.len()),
+                )
+            } else {
+                ("", "")
+            }
+        }
+        (false, false) => ("", ""),
+    };
+
+    if fit_title.is_empty() && fit_artist.is_empty() {
+        return payload;
+    }
+
+    payload.push_str(&state_field);
+    if !fit_title.is_empty() {
+        payload.push_str(TITLE_KEY);
+        payload.push_str(fit_title);
+    }
+    if !fit_artist.is_empty() {
+        payload.push_str(ARTIST_KEY);
+        payload.push_str(fit_artist);
+    }
+    if let Some(rgb) = meta.aura_rgb {
+        let rgb_field = format!("|np_rgb={}", crate::media_metadata::format_aura_rgb_hex(rgb));
+        if payload.len() + rgb_field.len() <= MAX_BEACON_PAYLOAD_BYTES {
+            payload.push_str(&rgb_field);
+        }
+    }
+    debug_assert!(payload.len() <= MAX_BEACON_PAYLOAD_BYTES);
+    payload
+}
+
+/// Parse the `[hostname]|[port]|[enc][|mac=AA:BB:CC:DD:EE:FF]` body of a
+/// discovery beacon.
+fn parse_beacon_fields_with_mac(rest: &str) -> Option<(&str, u16, bool, Option<String>)> {
     let mut parts = rest.split('|');
     let hostname = parts.next()?;
     let port = beacon_port(parts.next()?);
     let encrypted = parts.next() == Some("1");
-    Some((hostname, port, encrypted))
+    let mut mac = None;
+    for extra in parts {
+        if let Some(raw_mac) = extra.strip_prefix("mac=") {
+            if let Some(valid) = parse_and_validate_mac(raw_mac) {
+                mac = Some(valid);
+                break;
+            }
+        }
+    }
+    Some((hostname, port, encrypted, mac))
+}
+
+/// Parse the `[hostname]|[port]|[enc]` body of a discovery beacon.
+#[allow(dead_code)]
+fn parse_beacon_fields(rest: &str) -> Option<(&str, u16, bool)> {
+    parse_beacon_fields_with_mac(rest).map(|(hostname, port, encrypted, _)| (hostname, port, encrypted))
+}
+
+/// Parsed fields from a discovery beacon body:
+/// `(hostname, stream_port, encrypted, optional_mac, optional_now_playing)`.
+pub type ParsedBeaconFields<'a> = (&'a str, u16, bool, Option<String>, Option<NowPlayingMetadata>);
+
+/// Parse a discovery beacon body including optional MAC and text-only
+/// "Now Playing" metadata attributes.
+pub fn parse_beacon_fields_with_metadata(rest: &str) -> Option<ParsedBeaconFields<'_>> {
+    let (hostname, port, encrypted, mac) = parse_beacon_fields_with_mac(rest)?;
+    let now_playing = NowPlayingMetadata::from_beacon_fields(rest);
+    Some((hostname, port, encrypted, mac, now_playing))
 }
 
 /// Docker/WSL/VMware/VirtualBox, VPN/tunnel, and bridge interfaces are not real
@@ -186,15 +648,58 @@ impl DiscoveryBeacon {
         Self::start_with_encryption_flag(stream_port, host_label, Arc::new(AtomicBool::new(false)))
     }
 
-    /// Advertise whether this host has a PIN configured so the phone can hide
-    /// the PIN box for open hosts and prompt cleanly for encrypted ones.
+    /// Advertise whether this host has a PIN configured (and its primary LAN
+    /// MAC address for Wake-on-LAN, when detected) so the phone can hide the
+    /// PIN box for open hosts and store WoL metadata automatically.
     pub fn start_with_encryption_flag(
         stream_port: u16,
         host_label: String,
         encrypted: Arc<AtomicBool>,
     ) -> Self {
+        Self::start_with_encryption_and_mac(
+            stream_port,
+            host_label,
+            encrypted,
+            detect_primary_mac_address(),
+        )
+    }
+
+    /// Start a discovery beacon bound to [`HostTelemetry`] so optional
+    /// Wake-on-LAN MAC and text-only "Now Playing" metadata are advertised
+    /// automatically in a backward-compatible way.
+    pub fn start_with_telemetry(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        telemetry: Arc<HostTelemetry>,
+    ) -> Self {
+        let host_mac = telemetry
+            .host_mac_address()
+            .or_else(detect_primary_mac_address);
+        Self::start_inner(stream_port, host_label, encrypted, host_mac, Some(telemetry))
+    }
+
+    /// Start a discovery beacon with an explicit optional Wake-on-LAN MAC
+    /// address (validated and normalized before transmission).
+    pub fn start_with_encryption_and_mac(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        host_mac: Option<String>,
+    ) -> Self {
+        Self::start_inner(stream_port, host_label, encrypted, host_mac, None)
+    }
+
+    fn start_inner(
+        stream_port: u16,
+        host_label: String,
+        encrypted: Arc<AtomicBool>,
+        host_mac: Option<String>,
+        telemetry: Option<Arc<HostTelemetry>>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let run_clone = Arc::clone(&running);
+        let fallback_mac = host_mac.as_deref().and_then(parse_and_validate_mac);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-beacon".into())
@@ -209,13 +714,40 @@ impl DiscoveryBeacon {
                 // per-interface (local_ip, broadcast_addr) pairs and refresh only every 5 s.
                 let mut iface_targets: Vec<(Ipv4Addr, SocketAddr)> = Vec::new();
                 let mut last_iface_scan: Option<Instant> = None;
+                let mut last_np_poll: Option<Instant> = None;
+                let mut last_polled_np: Option<NowPlayingMetadata> = None;
                 let mut last_encrypted: Option<bool> = None;
+                let mut last_mac: Option<String> = None;
+                let mut last_now_playing: Option<NowPlayingMetadata> = None;
                 let mut cached_payload = String::new();
                 while run_clone.load(Ordering::Relaxed) {
+                    if let Some(ref t) = telemetry {
+                        refresh_beacon_now_playing_if_due(
+                            t,
+                            &mut last_np_poll,
+                            &mut last_polled_np,
+                            Instant::now(),
+                            crate::media_metadata::read_current_now_playing,
+                        );
+                    }
                     let enc = encrypted.load(Ordering::Relaxed);
-                    if last_encrypted != Some(enc) {
-                        cached_payload = beacon_payload(&host_label, stream_port, enc);
+                    let current_mac =
+                        effective_beacon_mac(telemetry.as_deref(), fallback_mac.as_deref());
+                    let current_np = telemetry.as_ref().and_then(|t| t.now_playing());
+                    if last_encrypted != Some(enc)
+                        || last_mac != current_mac
+                        || last_now_playing != current_np
+                    {
+                        cached_payload = beacon_payload_with_metadata(
+                            &host_label,
+                            stream_port,
+                            enc,
+                            current_mac.as_deref(),
+                            current_np.as_ref(),
+                        );
                         last_encrypted = Some(enc);
+                        last_mac = current_mac;
+                        last_now_playing = current_np;
                     }
                     let payload = cached_payload.as_str();
                     let _ = sock.send_to(
@@ -281,6 +813,49 @@ impl DiscoveryBeacon {
     }
 }
 
+/// Resolve the MAC address to advertise on the current beacon broadcast tick.
+/// Re-reads [`HostTelemetry::host_mac_address`] on every tick so runtime
+/// `set_host_mac_address(...)` updates take effect live, falling back to the
+/// startup-detected MAC when `telemetry` has no explicit MAC set.
+fn effective_beacon_mac(
+    telemetry: Option<&HostTelemetry>,
+    fallback_mac: Option<&str>,
+) -> Option<String> {
+    telemetry
+        .and_then(HostTelemetry::host_mac_address)
+        .or_else(|| fallback_mac.map(str::to_string))
+}
+
+/// Poll OS "Now Playing" metadata at most once per [`BEACON_NOW_PLAYING_REFRESH`]
+/// on the background beacon thread and push changes into [`HostTelemetry`].
+///
+/// Only writes to `telemetry` when the polled OS metadata actually transitions
+/// (e.g. `None -> Some`, `Some(A) -> Some(B)`, or `Some(B) -> None`), so an
+/// inactive OS media reader returning `None` never clobbers manually injected
+/// `telemetry.set_now_playing(...)` values.
+fn refresh_beacon_now_playing_if_due<F>(
+    telemetry: &HostTelemetry,
+    last_poll: &mut Option<Instant>,
+    last_polled_np: &mut Option<NowPlayingMetadata>,
+    now: Instant,
+    poll_now_playing: F,
+) where
+    F: FnOnce() -> Option<NowPlayingMetadata>,
+{
+    let due = last_poll
+        .map(|at| now.saturating_duration_since(at) >= BEACON_NOW_PLAYING_REFRESH)
+        .unwrap_or(true);
+    if !due {
+        return;
+    }
+    *last_poll = Some(now);
+    let polled = poll_now_playing();
+    if polled != *last_polled_np {
+        telemetry.set_now_playing(polled.clone());
+        *last_polled_np = polled;
+    }
+}
+
 impl Drop for DiscoveryBeacon {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
@@ -294,6 +869,8 @@ pub struct DiscoveryScanner {
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     hosts: Arc<Mutex<HashMap<SocketAddr, DiscoveredHost>>>,
+    host_macs: Arc<Mutex<HashMap<SocketAddr, String>>>,
+    host_now_playing: Arc<Mutex<HashMap<SocketAddr, NowPlayingMetadata>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -302,9 +879,13 @@ impl DiscoveryScanner {
         let running = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(false));
         let hosts = Arc::new(Mutex::new(HashMap::<SocketAddr, DiscoveredHost>::new()));
+        let host_macs = Arc::new(Mutex::new(HashMap::<SocketAddr, String>::new()));
+        let host_now_playing = Arc::new(Mutex::new(HashMap::<SocketAddr, NowPlayingMetadata>::new()));
         let run_clone = Arc::clone(&running);
         let paused_clone = Arc::clone(&paused);
         let hosts_clone = Arc::clone(&hosts);
+        let host_macs_clone = Arc::clone(&host_macs);
+        let host_now_playing_clone = Arc::clone(&host_now_playing);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-scanner".into())
@@ -339,7 +920,7 @@ impl DiscoveryScanner {
                     }
                 }
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-                let mut buf = [0u8; 256];
+                let mut buf = [0u8; 1024];
                 let mut last_mcast_refresh = Instant::now();
                 let mut last_prune = Instant::now();
 
@@ -388,12 +969,17 @@ impl DiscoveryScanner {
                         }
                         if let Ok(msg) = std::str::from_utf8(&buf[..len]) {
                             if let Some(rest) = msg.strip_prefix(BEACON_PREFIX) {
-                                if let Some((hostname, port, encrypted)) = parse_beacon_fields(rest)
+                                if let Some((hostname, port, encrypted, mac, now_playing)) =
+                                    parse_beacon_fields_with_metadata(rest)
                                 {
                                     let host_addr = SocketAddr::new(src.ip(), port);
                                     let is_usb = crate::is_usb_subnet_ip(src.ip());
 
                                     let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut macs = host_macs_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut np_map = host_now_playing_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     // Bound the map against beacon floods /
                                     // stale entries: evict the least recently
                                     // seen host before adding a new one.
@@ -406,22 +992,42 @@ impl DiscoveryScanner {
                                             .map(|(addr, _)| *addr)
                                         {
                                             hosts.remove(&oldest);
+                                            macs.remove(&oldest);
+                                            np_map.remove(&oldest);
                                         }
                                     }
                                     hosts.insert(
                                         host_addr,
                                         DiscoveredHost {
-                                            hostname: hostname.to_string(),
+                                            hostname: sanitize_beacon_host_label(hostname),
                                             addr: host_addr,
                                             is_usb,
                                             encrypted,
                                             last_seen: Instant::now(),
                                         },
                                     );
+                                    match mac {
+                                        Some(valid_mac) => {
+                                            macs.insert(host_addr, valid_mac);
+                                        }
+                                        None => {
+                                            macs.remove(&host_addr);
+                                        }
+                                    }
+                                    match now_playing {
+                                        Some(meta) => {
+                                            np_map.insert(host_addr, meta);
+                                        }
+                                        None => {
+                                            np_map.remove(&host_addr);
+                                        }
+                                    }
                                     if last_prune.elapsed() >= Duration::from_secs(1) {
                                         hosts.retain(|_, v| {
                                             v.last_seen.elapsed() < Duration::from_secs(4)
                                         });
+                                        macs.retain(|addr, _| hosts.contains_key(addr));
+                                        np_map.retain(|addr, _| hosts.contains_key(addr));
                                         last_prune = Instant::now();
                                         pruned_in_insert = true;
                                     }
@@ -430,10 +1036,16 @@ impl DiscoveryScanner {
                         }
                     }
                     if !pruned_in_insert && last_prune.elapsed() >= Duration::from_secs(1) {
-                        hosts_clone
+                        let mut hosts = hosts_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        hosts.retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                        host_macs_clone
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .retain(|_, v| v.last_seen.elapsed() < Duration::from_secs(4));
+                            .retain(|addr, _| hosts.contains_key(addr));
+                        host_now_playing_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|addr, _| hosts.contains_key(addr));
                         last_prune = Instant::now();
                     }
                 }
@@ -444,6 +1056,8 @@ impl DiscoveryScanner {
             running,
             paused,
             hosts,
+            host_macs,
+            host_now_playing,
             handle,
         }
     }
@@ -466,6 +1080,46 @@ impl DiscoveryScanner {
             .collect();
         list.sort_by_key(|h| (!h.is_usb, h.hostname.to_ascii_lowercase(), h.addr));
         list
+    }
+
+    /// Return the validated Wake-on-LAN MAC address (`AA:BB:CC:DD:EE:FF`)
+    /// advertised by a recently discovered host, if present.
+    pub fn discovered_host_mac(&self, addr: SocketAddr) -> Option<String> {
+        let is_fresh = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .map(|h| h.last_seen.elapsed() < Duration::from_secs(4))
+            .unwrap_or(false);
+        if !is_fresh {
+            return None;
+        }
+        self.host_macs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .cloned()
+    }
+
+    /// Return the sanitized text-only "Now Playing" metadata advertised by a
+    /// recently discovered host, if present.
+    pub fn discovered_host_now_playing(&self, addr: SocketAddr) -> Option<NowPlayingMetadata> {
+        let is_fresh = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .map(|h| h.last_seen.elapsed() < Duration::from_secs(4))
+            .unwrap_or(false);
+        if !is_fresh {
+            return None;
+        }
+        self.host_now_playing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .cloned()
     }
 }
 
@@ -740,6 +1394,7 @@ const MAX_ADB_TCP_SESSIONS: usize = 8;
 /// The socket's 200 ms read timeout still unblocks the worker sooner on
 /// shutdown; this is only a safety net against a stalled peer.
 const ADB_TCP_READ_DEADLINE: Duration = Duration::from_secs(2);
+const ADB_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded outbound ADB audio queue ceiling in 2.5 ms subframes (~35 ms).
 /// When USB stalls briefly, whole oldest UDP datagrams are shed before
@@ -759,17 +1414,28 @@ impl Drop for AdbSessionSlot {
     }
 }
 
-/// Read a 2-byte big-endian frame length prefix while allowing the connection
-/// to remain idle between frames (`filled == 0`) as long as `alive` and
-/// `running` hold. Once the first byte of a frame arrives (`filled == 1`),
-/// enforces `ADB_TCP_READ_DEADLINE` so a half-open stalled peer still times out.
+/// Read a 2-byte big-endian frame length prefix with a bounded idle deadline
+/// (`ADB_TCP_IDLE_TIMEOUT`) when `filled == 0` so silent/stalled peers cannot
+/// pin an [`AdbSessionSlot`] indefinitely. Once the first byte of a frame
+/// arrives (`filled == 1`), enforces `ADB_TCP_READ_DEADLINE` so a half-open
+/// stalled peer times out promptly.
 fn read_frame_len_interruptible<T: Read>(
     reader: &mut T,
     alive: &AtomicBool,
     running: &AtomicBool,
 ) -> std::io::Result<u16> {
+    read_frame_len_interruptible_with_idle(reader, alive, running, ADB_TCP_IDLE_TIMEOUT)
+}
+
+fn read_frame_len_interruptible_with_idle<T: Read>(
+    reader: &mut T,
+    alive: &AtomicBool,
+    running: &AtomicBool,
+    idle_timeout: Duration,
+) -> std::io::Result<u16> {
     let mut len_buf = [0u8; 2];
     let mut filled = 0usize;
+    let idle_deadline = Instant::now() + idle_timeout;
     let mut partial_deadline: Option<Instant> = None;
     while filled < 2 {
         if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
@@ -785,6 +1451,11 @@ fn read_frame_len_interruptible<T: Read>(
                     "ADB TCP length prefix read deadline exceeded",
                 ));
             }
+        } else if Instant::now() >= idle_deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ADB TCP idle read deadline exceeded",
+            ));
         }
         match reader.read(&mut len_buf[filled..]) {
             Ok(0) => {
@@ -817,9 +1488,17 @@ fn read_exact_interruptible<T: Read>(
     reader: &mut T,
     buf: &mut [u8],
     deadline: Instant,
+    alive: &AtomicBool,
+    running: &AtomicBool,
 ) -> std::io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "ADB TCP bridge stopped",
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1255,6 +1934,8 @@ fn spawn_host_adb_tcp_session(
                     &mut tcp_reader,
                     &mut pkt[..len],
                     Instant::now() + ADB_TCP_READ_DEADLINE,
+                    &alive_in,
+                    &run_in,
                 )
                 .is_err()
                 {
@@ -1426,8 +2107,8 @@ fn validate_windows_softap_credentials(ssid: &str, password: &str) -> Result<(),
 /// process crashes or is killed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_windows_softap_script(ssid: &str, password: &str, parent_pid: u32) -> String {
-    let safe_ssid = ssid.replace('\'', "''");
-    let safe_pass = password.replace('\'', "''");
+    let safe_ssid = escape_powershell_single_quoted(ssid);
+    let safe_pass = escape_powershell_single_quoted(password);
     format!(
         "$ErrorActionPreference = 'Stop';          $pub = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime]::new();          $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Intensive;          $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true;          $legacy = $pub.Advertisement.LegacySettings;          $legacy.IsEnabled = $true;          $legacy.Ssid = '{}';          $cred = [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime]::new();          $cred.Password = '{}';          $legacy.Passphrase = $cred;          $pub.Start();          for ($i = 0; $i -lt 40; $i++) {{              $st = $pub.Status.ToString();              if ($st -eq 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_READY'); [Console]::Out.Flush(); break }}              if ($st -eq 'Aborted' -or $st -eq 'Stopped') {{ [Console]::Out.WriteLine(\"ASULTRA_SOFTAP_FAILED:$st\"); [Console]::Out.Flush(); exit 1 }}              Start-Sleep -Milliseconds 100          }};          if ($pub.Status.ToString() -ne 'Started') {{ [Console]::Out.WriteLine('ASULTRA_SOFTAP_FAILED:Timeout'); [Console]::Out.Flush(); exit 1 }};          while (Get-Process -Id {} -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 5 }}",
         safe_ssid, safe_pass, parent_pid
@@ -1441,6 +2122,28 @@ pub struct DirectHotspotController;
 fn windows_hotspot_holder() -> &'static Mutex<Option<Child>> {
     static HOLDER: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
     HOLDER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_HOTSPOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn stop_windows_hotspot_and_bump_gen() -> u64 {
+    let (gen, prev_child) = {
+        let mut holder = windows_hotspot_holder()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen = WINDOWS_HOTSPOT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        (gen, holder.take())
+    };
+    if let Some(mut child) = prev_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = silent_command("netsh")
+        .args(["wlan", "stop", "hostednetwork"])
+        .output();
+    gen
 }
 
 impl DirectHotspotController {
@@ -1478,7 +2181,7 @@ impl DirectHotspotController {
         #[cfg(target_os = "windows")]
         {
             validate_windows_softap_credentials(ssid, password)?;
-            Self::stop_direct_hotspot();
+            let my_gen = stop_windows_hotspot_and_bump_gen();
             // Modern Windows 10/11 Wi-Fi Direct Legacy SoftAP (works without
             // an internet connection and on WDI Wi-Fi 6/6E/7 drivers where
             // `netsh wlan start hostednetwork` was removed). The SoftAP stays
@@ -1503,6 +2206,15 @@ impl DirectHotspotController {
                 let mut holder = windows_hotspot_holder()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if WINDOWS_HOTSPOT_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    drop(holder);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Wi-Fi Direct SoftAP '{}' startup was cancelled",
+                        ssid
+                    ));
+                }
                 if let Some(mut prev) = holder.take() {
                     let _ = prev.kill();
                     let _ = prev.wait();
@@ -1575,13 +2287,7 @@ impl DirectHotspotController {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some(mut child) = windows_hotspot_holder().lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            let _ = silent_command("netsh")
-                .args(["wlan", "stop", "hostednetwork"])
-                .output();
+            let _ = stop_windows_hotspot_and_bump_gen();
         }
     }
 }
@@ -1625,76 +2331,330 @@ fn normalize_windows_exe_path(raw: &str) -> String {
 }
 
 /// Escape a string for safe embedding inside a PowerShell single-quoted literal.
+/// PowerShell treats ASCII `'` plus Unicode single-quote delimiters
+/// (`\u{2018}`, `\u{2019}`, `\u{201A}`, `\u{201B}`) as string terminators;
+/// doubling all five prevents quote breakout in embedded literals.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn escape_powershell_single_quoted(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Sanitize a Windows path for embedding inside a double-quoted argument in a
+/// `.cmd` batch script: strips `"`, CR, LF, and NUL (all illegal in Windows
+/// paths) and doubles `%` so `cmd.exe` does not expand environment variables.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sanitize_windows_cmd_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' | '\r' | '\n' | '\0' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Resolve a tool inside `%SystemRoot%\System32\<rel_path>` on Windows so
+/// firewall operations do not fail if `PATH` is truncated or overridden.
+#[cfg(target_os = "windows")]
+fn windows_system32_tool(rel_path: &str, fallback: &str) -> String {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let p = std::path::PathBuf::from(root)
+            .join("System32")
+            .join(rel_path);
+        if p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    fallback.to_string()
 }
 
 /// Build the PowerShell probe script that verifies:
-/// 1. The inbound `AudioShare_Ultra_UDP` Allow rule is enabled and covers
-///    `Any` or `Public` profiles (not `Private`-only), AND
-/// 2. No enabled inbound `Block` rule exists for the current executable
+/// 1. The `NetSecurity` CIM/WMI provider is operational (otherwise emits
+///    `PS_ERR` so callers fall through to `netsh` instead of treating a
+///    swallowed error as "blocked"),
+/// 2. Either the inbound `AudioShare_Ultra_UDP` Allow rule OR an inbound
+///    per-executable Allow rule for `current_exe()` (e.g., created via Windows
+///    Security Alert with Public + Private checked) is enabled and covers
+///    `Any` or `Public` profiles, AND
+/// 3. No enabled inbound `Block` rule exists for the current executable
 ///    (Windows Firewall always evaluates explicit per-executable Block rules
-///    before port Allow rules — e.g. when `audioshare-gui.exe` was dismissed
-///    in the Windows Security Alert while `as-ultra.exe` was allowed).
+///    before port Allow rules).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_windows_firewall_probe_script(exe_path: &str) -> String {
     let norm = normalize_windows_exe_path(exe_path);
     let mut script = String::from(
-        "$udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
+        "try {\n\
+         Get-NetFirewallProfile -ErrorAction Stop | Out-Null\n\
+         $udpOk = [bool](Get-NetFirewallRule -DisplayName 'AudioShare_Ultra_UDP' -ErrorAction SilentlyContinue | \
          Where-Object { $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') } | \
          Select-Object -First 1)\n\
-         $exeBlocked = $false\n",
+         $exeBlocked = $false\n\
+         $exeAllowed = $false\n",
     );
     if !norm.is_empty() {
         let escaped = escape_powershell_single_quoted(&norm);
         script.push_str(&format!(
             "$exe = '{escaped}'\n\
-             $exeBlocked = [bool](Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
+             $exeRules = @(Get-NetFirewallApplicationFilter -ErrorAction Stop | \
              Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
              Get-NetFirewallRule -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' -and $_.Action.ToString() -eq 'Block' }} | \
-             Select-Object -First 1)\n"
-        ));
-    }
-    script.push_str("if ($udpOk -and -not $exeBlocked) { 'OK' }\n");
-    script
-}
-
-/// Build the elevated PowerShell script that:
-/// 1. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
-/// 2. Purges any Windows auto-generated inbound `Block` rules bound to the
-///    current executable (since Block overrides Allow in Windows Firewall), and
-/// 3. Adds inbound `Allow` rules for UDP 65530-65532 and `current_exe()` across
-///    `profile=any` (Private + Public/Hotspot + Domain).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_windows_firewall_open_script(exe_path: &str) -> String {
-    let norm = normalize_windows_exe_path(exe_path);
-    let mut script = String::from(
-        "netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" | Out-Null\n\
-         netsh advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" | Out-Null\n",
-    );
-    if !norm.is_empty() {
-        let escaped = escape_powershell_single_quoted(&norm);
-        script.push_str(&format!(
-            "$exe = '{escaped}'\n\
-             Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | \
-             Where-Object {{ -not [string]::IsNullOrEmpty($_.Program) -and ([Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\\') -ieq $exe) }} | \
-             Get-NetFirewallRule -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block' }} | \
-             Remove-NetFirewallRule -ErrorAction SilentlyContinue\n\
-             netsh advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"$exe\" profile=any | Out-Null\n"
+             Where-Object {{ $_.Direction.ToString() -eq 'Inbound' -and $_.Enabled.ToString() -eq 'True' }})\n\
+             $exeBlocked = [bool]($exeRules | Where-Object {{ $_.Action.ToString() -eq 'Block' }} | Select-Object -First 1)\n\
+             $exeAllowed = [bool]($exeRules | Where-Object {{ $_.Action.ToString() -eq 'Allow' -and ($_.Profile.ToString() -match 'Any|Public') }} | Select-Object -First 1)\n"
         ));
     }
     script.push_str(
-        "netsh advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any | Out-Null\n",
+        "if (($udpOk -or $exeAllowed) -and -not $exeBlocked) { 'OK' } else { 'BLOCKED' }\n\
+         } catch { 'PS_ERR' }\n",
     );
     script
 }
 
+/// Parse the structured stdout emitted by `build_windows_firewall_probe_script`:
+/// - `Some(true)`  -> probe confirmed firewall is open (`OK`)
+/// - `Some(false)` -> probe confirmed firewall is blocked (`BLOCKED`)
+/// - `None`        -> PowerShell / `NetSecurity` CIM errored (`PS_ERR` or empty),
+///   so the caller must fall back to `netsh`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_firewall_probe_stdout(stdout: &str) -> Option<bool> {
+    match stdout.trim() {
+        "OK" => Some(true),
+        "BLOCKED" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `netsh advfirewall firewall show rule name=AudioShare_Ultra_UDP`
+/// output as a locale-tolerant fallback when PowerShell `NetSecurity` fails.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_netsh_udp_rule_output(stdout: &str) -> bool {
+    let out = stdout.to_ascii_lowercase();
+    let explicitly_disabled = out.lines().any(|l| {
+        let trimmed = l.trim();
+        trimmed.starts_with("enabled:") && trimmed.ends_with("no")
+    });
+    let explicitly_block = out.lines().any(|l| {
+        let trimmed = l.trim();
+        trimmed.starts_with("action:") && trimmed.contains("block")
+    });
+    !explicitly_disabled && !explicitly_block && out.contains("65530")
+}
+
+/// Format `cmd.exe` parameters to execute a `.cmd` script safely even when
+/// `%TEMP%` (e.g., a Windows username) contains spaces or shell metacharacters
+/// like `&`, `^`, `(`, or `)`. Under `cmd.exe /c` quoting rules, wrapping the
+/// quoted path in an outer pair of quotes (`""...""`) ensures `cmd.exe` strips
+/// only the outer pair and preserves the inner quotes around the path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_windows_cmd_exec_params(script_path: &str) -> String {
+    let cleaned: String = script_path
+        .chars()
+        .filter(|&c| !matches!(c, '"' | '\r' | '\n' | '\0'))
+        .collect();
+    format!("/d /c \"\"{cleaned}\"\"")
+}
+
+/// Build the native Windows `.cmd` batch script executed elevated via
+/// `ShellExecuteExW("runas", ...)` (no PowerShell, no `-EncodedCommand`, and
+/// no `NetSecurity` WMI/CIM dependency, avoiding Windows 10/11 AV/AMSI false
+/// positives and old Win 10 CIM failures):
+/// 1. Switches console codepage to UTF-8 (`chcp 65001`) for Unicode paths,
+/// 2. Removes stale `AudioShare_Ultra_UDP` / `AudioShare_Ultra_App` rules,
+/// 3. Purges ALL inbound rules (including Windows Security Alert auto-generated
+///    `Block` rules) bound to `current_exe()` via native `netsh.exe`,
+/// 4. Adds inbound `Allow` rules for `current_exe()` and UDP `65530-65532`
+///    across `profile=any` (Private + Public/Hotspot + Domain), and
+/// 5. Propagates the final `netsh.exe` exit code via `exit /b %ERRORLEVEL%`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_firewall_open_cmd(exe_path: &str) -> String {
+    let norm = normalize_windows_exe_path(exe_path);
+    let mut script = String::from(
+        "@echo off\r\n\
+         chcp 65001 >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_UDP\" >nul 2>&1\r\n\
+         \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=\"AudioShare_Ultra_App\" >nul 2>&1\r\n",
+    );
+    if !norm.is_empty() {
+        let safe_exe = sanitize_windows_cmd_double_quoted(&norm);
+        script.push_str(&format!(
+            "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall delete rule name=all dir=in program=\"{safe_exe}\" >nul 2>&1\r\n\
+             \"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_App\" dir=in action=allow program=\"{safe_exe}\" profile=any >nul 2>&1\r\n"
+        ));
+    }
+    script.push_str(
+        "\"%SystemRoot%\\System32\\netsh.exe\" advfirewall firewall add rule name=\"AudioShare_Ultra_UDP\" dir=in action=allow protocol=UDP localport=65530-65532 profile=any >nul 2>&1\r\n\
+         exit /b %ERRORLEVEL%\r\n",
+    );
+    script
+}
+
+/// Outcome of an elevated Windows UAC command executed via `ShellExecuteExW`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsElevationOutcome {
+    /// Elevated process ran to completion with the given Win32 exit code.
+    Exited(u32),
+    /// User cancelled the UAC prompt (`ERROR_CANCELLED = 1223`).
+    Cancelled,
+    /// `ShellExecuteExW` or process wait failed with a Win32 error code.
+    LaunchFailed(u32),
+}
+
+/// Format the user-facing status message and `firewall_ok` flag from the
+/// elevation outcome and post-elevation verification probe.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_windows_firewall_result(
+    outcome: WindowsElevationOutcome,
+    configured_after: bool,
+) -> (String, bool) {
+    if configured_after {
+        return (
+            "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
+            true,
+        );
+    }
+    match outcome {
+        WindowsElevationOutcome::Cancelled => (
+            "UAC prompt was cancelled — click Allow on UAC or allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
+            false,
+        ),
+        WindowsElevationOutcome::Exited(0) => (
+            "Firewall command ran, but rule verification failed — check if Windows Defender Firewall service is running or if a third-party firewall is active.".into(),
+            false,
+        ),
+        WindowsElevationOutcome::Exited(code) => (
+            format!(
+                "Windows Firewall rejected the rule update (exit code {code}) — check Windows Defender Firewall service, Group Policy, or third-party firewall."
+            ),
+            false,
+        ),
+        WindowsElevationOutcome::LaunchFailed(err) => (
+            format!(
+                "Could not launch elevated firewall helper (Windows error {err}) — allow UDP 65530-65532 (Private + Public) manually in Windows Firewall."
+            ),
+            false,
+        ),
+    }
+}
+
+/// Execute `cmd.exe /d /c "<script_path>"` elevated via Win32 `ShellExecuteExW`
+/// (`"runas"`, `SW_HIDE`, `SEE_MASK_NOCLOSEPROCESS`) and return the real child
+/// exit code or UAC cancellation status without spawning PowerShell.
+#[cfg(target_os = "windows")]
+fn run_elevated_windows_cmd(script_path: &std::path::Path) -> WindowsElevationOutcome {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct SHELLEXECUTEINFOW {
+        cbSize: u32,
+        fMask: u32,
+        hwnd: *mut std::ffi::c_void,
+        lpVerb: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShow: i32,
+        hInstApp: *mut std::ffi::c_void,
+        lpIDList: *mut std::ffi::c_void,
+        lpClass: *const u16,
+        hkeyClass: *mut std::ffi::c_void,
+        dwHotKey: u32,
+        hIconOrMonitor: *mut std::ffi::c_void,
+        hProcess: *mut std::ffi::c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+        fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = to_wide_null(OsStr::new("runas"));
+    let cmd_exe = windows_system32_tool("cmd.exe", "cmd.exe");
+    let file = to_wide_null(OsStr::new(&cmd_exe));
+    let params_str = format_windows_cmd_exec_params(&script_path.to_string_lossy());
+    let params = to_wide_null(OsStr::new(&params_str));
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: ptr::null(),
+        nShow: SW_HIDE,
+        hInstApp: ptr::null_mut(),
+        lpIDList: ptr::null_mut(),
+        lpClass: ptr::null(),
+        hkeyClass: ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: ptr::null_mut(),
+        hProcess: ptr::null_mut(),
+    };
+
+    // SAFETY: All wide string pointers remain live for the duration of
+    // `ShellExecuteExW`, and `cbSize` matches `SHELLEXECUTEINFOW`.
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_CANCELLED {
+            WindowsElevationOutcome::Cancelled
+        } else {
+            WindowsElevationOutcome::LaunchFailed(err)
+        };
+    }
+
+    if sei.hProcess.is_null() {
+        return WindowsElevationOutcome::Exited(0);
+    }
+
+    // SAFETY: `sei.hProcess` is a valid process handle returned by
+    // `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`; we wait and close it.
+    let mut exit_code: u32 = 1;
+    unsafe {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        CloseHandle(sei.hProcess);
+    }
+    WindowsElevationOutcome::Exited(exit_code)
+}
+
 /// Returns `true` if Windows Defender Firewall has the inbound
-/// `AudioShare_Ultra_UDP` allow rule AND no enabled inbound `Block` rule on
-/// the current executable (does not require Administrator rights).
+/// `AudioShare_Ultra_UDP` allow rule (or an enabled inbound `Any|Public` allow
+/// rule for `current_exe()`) AND no enabled inbound `Block` rule on the current
+/// executable (does not require Administrator rights).
 /// Always returns `true` on non-Windows platforms.
 pub fn is_windows_firewall_configured() -> bool {
     #[cfg(target_os = "windows")]
@@ -1704,10 +2664,17 @@ pub fn is_windows_firewall_configured() -> bool {
             .unwrap_or_default();
         let probe_script = build_windows_firewall_probe_script(&exe_path);
         let encoded = encode_powershell_utf16le_base64(&probe_script);
+        let ps_exe = windows_system32_tool(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+            "powershell",
+        );
         // Prefer structured PowerShell NetSecurity properties (`Enabled == True`,
         // `Action == Allow`) because `netsh advfirewall` localizes field names
-        // and values on non-English Windows installs.
-        if let Ok(o) = silent_command("powershell")
+        // and values on non-English Windows installs. Only short-circuit when
+        // PowerShell returns an explicit `OK` or `BLOCKED` verdict; if
+        // `NetSecurity`/CIM fails (`PS_ERR` or empty stdout), fall through to
+        // `netsh`.
+        if let Ok(o) = silent_command(&ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1717,10 +2684,15 @@ pub fn is_windows_firewall_configured() -> bool {
             .output()
         {
             if o.status.success() {
-                return String::from_utf8_lossy(&o.stdout).trim() == "OK";
+                if let Some(verdict) =
+                    parse_windows_firewall_probe_stdout(&String::from_utf8_lossy(&o.stdout))
+                {
+                    return verdict;
+                }
             }
         }
-        silent_command("netsh")
+        let netsh_exe = windows_system32_tool("netsh.exe", "netsh");
+        silent_command(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -1730,21 +2702,8 @@ pub fn is_windows_firewall_configured() -> bool {
             ])
             .output()
             .map(|o| {
-                if !o.status.success() {
-                    return false;
-                }
-                let out = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                // Reject disabled or block rules; accept locale-agnostic
-                // non-"no" enabled rules that cover port 65530-65532.
-                let explicitly_disabled = out.lines().any(|l| {
-                    let trimmed = l.trim();
-                    trimmed.starts_with("enabled:") && trimmed.ends_with("no")
-                });
-                let explicitly_block = out.lines().any(|l| {
-                    let trimmed = l.trim();
-                    trimmed.starts_with("action:") && trimmed.contains("block")
-                });
-                !explicitly_disabled && !explicitly_block && out.contains("65530")
+                o.status.success()
+                    && parse_netsh_udp_rule_output(&String::from_utf8_lossy(&o.stdout))
             })
             .unwrap_or(false)
     }
@@ -1754,22 +2713,56 @@ pub fn is_windows_firewall_configured() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE: i32 = 42;
+
+#[cfg(target_os = "linux")]
+fn classify_linux_firewall_exit_status(code: Option<i32>) -> (String, bool) {
+    match code {
+        Some(0) => (
+            "Firewall ports 65530-65532/UDP opened successfully!".into(),
+            true,
+        ),
+        Some(LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE) => (
+            "No active firewall detected; no rule required.".into(),
+            true,
+        ),
+        Some(126) => ("Firewall authorization cancelled by user.".into(), false),
+        Some(127) => (
+            "pkexec unavailable; configure UDP ports 65530-65532 manually.".into(),
+            false,
+        ),
+        Some(c) => (
+            format!("Firewall configuration failed (exit code {}).", c),
+            false,
+        ),
+        None => (
+            "Firewall configuration terminated unexpectedly.".into(),
+            false,
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_firewall_open_cmd() -> &'static str {
+    "if command -v ufw >/dev/null 2>&1 && LC_ALL=C LANG=C ufw status | grep -qi 'Status: active'; then ufw allow 65530:65532/udp; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent; else exit 42; fi"
+}
+
 /// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender
 /// Firewall and returns `(status_message, firewall_configured)` so callers can
-/// reuse the post-UAC verification result without running PowerShell twice.
+/// reuse the post-UAC verification result without running the probe twice.
 pub fn open_os_firewall_ports_with_status() -> (String, bool) {
     #[cfg(target_os = "linux")]
     {
-        let cmd = "ufw allow 65530:65532/udp || (firewall-cmd --add-port=65530-65532/udp && firewall-cmd --runtime-to-permanent)";
-        match Command::new("pkexec").args(["sh", "-c", cmd]).status() {
-            Ok(s) if s.success() => (
-                "Firewall ports 65530-65532/UDP opened successfully!".into(),
-                true,
-            ),
-            _ => (
-                "Firewall rule skipped or no active firewall detected.".into(),
-                true,
-            ),
+        let cmd = build_linux_firewall_open_cmd();
+        match Command::new("pkexec")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["sh", "-c", cmd])
+            .status()
+        {
+            Ok(s) => classify_linux_firewall_exit_status(s.code()),
+            Err(e) => (format!("Failed to launch pkexec: {}", e), false),
         }
     }
     #[cfg(target_os = "windows")]
@@ -1777,36 +2770,36 @@ pub fn open_os_firewall_ports_with_status() -> (String, bool) {
         let exe_path = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Add BOTH a port rule AND a program allow rule across `profile=any`
-        // (Public/Hotspot + Private + Domain), deleting any duplicate rules
-        // AND any Windows auto-generated inbound Block rules for `current_exe()`
-        // first. Uses `Start-Process -Verb RunAs` to trigger a standard Windows
-        // UAC prompt instead of failing silently as a standard user.
-        let script = build_windows_firewall_open_script(&exe_path);
-        let encoded = encode_powershell_utf16le_base64(&script);
-        let elevated = silent_command("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Start-Process -FilePath 'powershell' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'"
+        let script = build_windows_firewall_open_cmd(&exe_path);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!(
+            "audioshare_fw_{}_{}.cmd",
+            std::process::id(),
+            nonce
+        ));
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, script.as_bytes()));
+        if let Err(e) = write_res {
+            return (
+                format!(
+                    "Could not prepare firewall helper script ({e}) — allow UDP 65530-65532 (Private + Public) manually in Windows Firewall."
                 ),
-            ])
-            .status();
-        let configured =
-            elevated.map(|s| s.success()).unwrap_or(false) && is_windows_firewall_configured();
-        if configured {
-            (
-                "Windows Firewall opened (Private + Public/Hotspot UDP 65530-65532)!".into(),
-                true,
-            )
-        } else {
-            (
-                "UAC declined or blocked — allow UDP 65530-65532 (Private + Public) in Windows Firewall.".into(),
                 false,
-            )
+            );
         }
+        let outcome = run_elevated_windows_cmd(&temp_path);
+        let _ = std::fs::remove_file(&temp_path);
+        let configured_after = match outcome {
+            WindowsElevationOutcome::Cancelled | WindowsElevationOutcome::LaunchFailed(_) => false,
+            WindowsElevationOutcome::Exited(_) => is_windows_firewall_configured(),
+        };
+        classify_windows_firewall_result(outcome, configured_after)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -1817,6 +2810,28 @@ pub fn open_os_firewall_ports_with_status() -> (String, bool) {
 /// Opens UDP ports 65530..65532 in Linux (ufw / firewalld) or Windows Defender Firewall
 pub fn open_os_firewall_ports() -> String {
     open_os_firewall_ports_with_status().0
+}
+
+/// Escapes an argument placed inside double quotes in a Linux XDG Desktop Entry `Exec=` value.
+/// Strips line breaks and NUL bytes to prevent entry/key injection, doubles `%` to prevent field
+/// code expansion, and applies two-level escaping per XDG Desktop Entry Spec 1.5:
+/// Pass 1 (`string` key unescaping, e.g. `g_key_file_get_string`): `\\` -> `\`.
+/// Pass 2 (`Exec=` quoted-arg unescaping): `\\` -> `\`, `\"` -> `"`, `` \` `` -> `` ` ``, `\$` -> `$`.
+#[cfg(any(target_os = "linux", test))]
+fn escape_xdg_desktop_exec_arg(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len());
+    for ch in arg.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => escaped.push_str(r"\\\\"),
+            '"' => escaped.push_str(r#"\\""#),
+            '`' => escaped.push_str(r"\\`"),
+            '$' => escaped.push_str(r"\\$"),
+            '%' => escaped.push_str("%%"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 /// Configures or removes OS Boot Auto-Start (Solves Issue #170 on Linux XDG & Windows Registry)
@@ -1835,7 +2850,7 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
             let _ = std::fs::create_dir_all(&autostart_dir);
             let content = format!(
                 "[Desktop Entry]\nType=Application\nName=AudioShare Ultra\nExec=\"{}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-                exe_str
+                escape_xdg_desktop_exec_arg(&exe_str)
             );
             match std::fs::write(&desktop_file, content) {
                 Ok(_) => "Enabled Linux Boot Auto-Start (~/.config/autostart)".into(),
@@ -1892,6 +2907,84 @@ pub fn set_os_boot_autostart(enable: bool) -> String {
     }
 }
 
+/// Neutral digital unity gain (`100` = `1.0` / `0 dB`) for `HostTelemetry::host_volume`.
+pub const UNITY_HOST_VOLUME: u8 = 100;
+
+/// Gating policy for Windows OS master volume mirroring (`ISS-001` / B3).
+///
+/// Windows endpoint volume/mute is only mirrored into `HostTelemetry::host_volume`
+/// when the user has explicitly opted in (`opt_in == true`) AND Virtual Speaker
+/// routing is active (`virtual_speaker_active == true`). Otherwise the stream
+/// stays at unity gain so physical-speaker loopback capture is never double-attenuated
+/// or silently muted.
+#[inline]
+pub fn should_mirror_windows_volume(opt_in: bool, virtual_speaker_active: bool) -> bool {
+    opt_in && virtual_speaker_active
+}
+
+/// Apply one Windows volume-mirror tick against `HostTelemetry`.
+///
+/// - When [`should_mirror_windows_volume`] is `false`, `read_os_volume` is not
+///   invoked; if mirroring was previously active, `host_volume` is restored to
+///   [`UNITY_HOST_VOLUME`] (`100` / `0 dB`) and `last_os_volume` is cleared so
+///   disabling mirroring never leaves the stream stuck attenuated or muted.
+/// - When `true`, `read_os_volume` is queried and `host_volume` is updated only
+///   when the OS endpoint value actually changes.
+#[allow(dead_code)]
+pub(crate) fn apply_windows_volume_mirror_step<F>(
+    telemetry: &HostTelemetry,
+    was_mirroring: &mut bool,
+    last_os_volume: &mut Option<u8>,
+    read_os_volume: F,
+) where
+    F: FnOnce() -> Option<u8>,
+{
+    let should_mirror = should_mirror_windows_volume(
+        telemetry.is_volume_mirror_enabled(),
+        telemetry.is_virtual_speaker_active(),
+    );
+    if !should_mirror {
+        if *was_mirroring {
+            telemetry
+                .host_volume
+                .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+            *last_os_volume = None;
+            *was_mirroring = false;
+        }
+        return;
+    }
+
+    if telemetry
+        .volume_mirror_resync_needed
+        .swap(false, Ordering::AcqRel)
+    {
+        *last_os_volume = None;
+    }
+    *was_mirroring = true;
+    let polled = read_os_volume();
+    // Re-check immediately before storing: if mirroring or Virtual Speaker was
+    // disabled while `read_os_volume()` was in flight, preserve unity volume
+    // and never overwrite it with the stale OS reading.
+    if !should_mirror_windows_volume(
+        telemetry.is_volume_mirror_enabled(),
+        telemetry.is_virtual_speaker_active(),
+    ) {
+        telemetry
+            .host_volume
+            .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+        *last_os_volume = None;
+        *was_mirroring = false;
+        return;
+    }
+    if let Some(volume) = polled {
+        let clamped = volume.min(UNITY_HOST_VOLUME);
+        if *last_os_volume != Some(clamped) {
+            telemetry.host_volume.store(clamped, Ordering::Relaxed);
+            *last_os_volume = Some(clamped);
+        }
+    }
+}
+
 /// Polls the OS master output volume/mute on a dedicated thread and mirrors it
 /// into `HostTelemetry::host_volume`. This lets physical PC keyboard media
 /// keys propagate to connected phones without ever invoking `pactl` from the
@@ -1909,14 +3002,18 @@ impl HostVolumeMonitor {
 
         #[cfg(target_os = "windows")]
         {
-            // On Windows, keep `host_volume` at full 100% digital unity
-            // (0 dBFS) unless the user adjusts the AudioShare Ultra Master
-            // Volume slider. Skip spawning a dead-end monitor thread.
-            let _ = telemetry;
-            return Self {
-                running,
-                handle: None,
-            };
+            // On Windows, OS master volume mirroring is strictly opt-in AND
+            // gated on Virtual Speaker being active (`should_mirror_windows_volume`).
+            // The monitor stays idle at zero COM cost until opted in and restores
+            // unity gain (`100`) immediately whenever mirroring turns off.
+            let run_clone = Arc::clone(&running);
+            let handle = std::thread::Builder::new()
+                .name("as-ultra-volume-monitor".into())
+                .spawn(move || {
+                    run_windows_volume_monitor(&telemetry, &run_clone);
+                })
+                .ok();
+            return Self { running, handle };
         }
 
         #[cfg(target_os = "linux")]
@@ -2052,9 +3149,7 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
                                 if !running.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if line.contains("Event 'change' on sink")
-                                    || line.contains("server")
-                                {
+                                if crate::hal::classify_pactl_subscribe_event(&line) {
                                     sync_volume();
                                 }
                             }
@@ -2112,11 +3207,12 @@ fn read_linux_master_volume() -> Option<u8> {
 
 /// Zero-dependency Windows CoreAudio COM monitor for master speaker volume.
 ///
-/// COM initialization and the `IMMDeviceEnumerator` are created once and kept
-/// for the whole monitor thread lifetime. Rebuilding them on every 500 ms poll
-/// repeatedly tore down COM apartment state and cost far more than the read.
+/// Opt-in and gated on [`should_mirror_windows_volume`]: COM and the
+/// `IMMDeviceEnumerator` are initialized lazily only once mirroring is enabled
+/// with an active Virtual Speaker, and kept for the monitor thread lifetime.
+/// Whenever mirroring is disabled or Virtual Speaker deactivates,
+/// `telemetry.host_volume` is restored to [`UNITY_HOST_VOLUME`] (`100` / `0 dB`).
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
     use core::ffi::c_void;
 
@@ -2231,40 +3327,68 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
         data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
     };
 
-    unsafe {
-        let _com_init = ComInit::new();
-        let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
-        if CoCreateInstance(
-            &CLSID_MMDEVICE_ENUMERATOR,
-            core::ptr::null_mut(),
-            1, // CLSCTX_INPROC_SERVER
-            &IID_IMMDEVICE_ENUMERATOR,
-            &mut enumerator as *mut _ as *mut *mut c_void,
-        ) < 0
-            || enumerator.is_null()
-        {
-            return;
+    let sleep_interruptible = |dur: Duration| {
+        let slice = Duration::from_millis(50);
+        let mut remaining = dur;
+        while !remaining.is_zero() && running.load(Ordering::Relaxed) {
+            let step = remaining.min(slice);
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
         }
+    };
+
+    unsafe {
+        let mut com_init: Option<ComInit> = None;
+        let mut enumerator: *mut IMMDeviceEnumerator = core::ptr::null_mut();
+        let mut was_mirroring = false;
         let mut last_os_volume: Option<u8> = None;
+
         while running.load(Ordering::Relaxed) {
-            let mut device: *mut IMMDevice = core::ptr::null_mut();
-            let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
-                enumerator,
-                0, // eRender
-                0, // eConsole
-                &mut device,
-            );
-            if hr_dev >= 0 && !device.is_null() {
-                let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
-                let hr_act = ((*(*device).lp_vtbl).activate)(
-                    device,
-                    &IID_IAUDIO_ENDPOINT_VOLUME,
-                    1,
-                    core::ptr::null(),
-                    &mut ep_vol,
-                );
-                ((*(*device).lp_vtbl).release)(device);
-                if hr_act >= 0 && !ep_vol.is_null() {
+            apply_windows_volume_mirror_step(
+                telemetry,
+                &mut was_mirroring,
+                &mut last_os_volume,
+                || {
+                    if com_init.is_none() {
+                        com_init = Some(ComInit::new());
+                    }
+                    if enumerator.is_null() {
+                        if CoCreateInstance(
+                            &CLSID_MMDEVICE_ENUMERATOR,
+                            core::ptr::null_mut(),
+                            1, // CLSCTX_INPROC_SERVER
+                            &IID_IMMDEVICE_ENUMERATOR,
+                            &mut enumerator as *mut _ as *mut *mut c_void,
+                        ) < 0
+                            || enumerator.is_null()
+                        {
+                            enumerator = core::ptr::null_mut();
+                            return None;
+                        }
+                    }
+
+                    let mut device: *mut IMMDevice = core::ptr::null_mut();
+                    let hr_dev = ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
+                        enumerator,
+                        0, // eRender
+                        0, // eConsole
+                        &mut device,
+                    );
+                    if hr_dev < 0 || device.is_null() {
+                        return None;
+                    }
+                    let mut ep_vol: *mut IAudioEndpointVolume = core::ptr::null_mut();
+                    let hr_act = ((*(*device).lp_vtbl).activate)(
+                        device,
+                        &IID_IAUDIO_ENDPOINT_VOLUME,
+                        1,
+                        core::ptr::null(),
+                        &mut ep_vol,
+                    );
+                    ((*(*device).lp_vtbl).release)(device);
+                    if hr_act < 0 || ep_vol.is_null() {
+                        return None;
+                    }
                     let mut muted: i32 = 0;
                     let mut scalar: f32 = 1.0;
                     let ok_mute = ((*(*ep_vol).lp_vtbl).get_mute)(ep_vol, &mut muted) >= 0;
@@ -2272,24 +3396,27 @@ fn run_windows_volume_monitor(telemetry: &HostTelemetry, running: &AtomicBool) {
                         ((*(*ep_vol).lp_vtbl).get_master_volume_level_scalar)(ep_vol, &mut scalar)
                             >= 0;
                     ((*(*ep_vol).lp_vtbl).release)(ep_vol);
-                    let volume = if ok_mute && muted != 0 {
+                    if ok_mute && muted != 0 {
                         Some(0u8)
-                    } else if ok_vol {
+                    } else if ok_vol && scalar.is_finite() {
                         Some((scalar.clamp(0.0, 1.0) * 100.0).round() as u8)
                     } else {
                         None
-                    };
-                    if let Some(volume) = volume {
-                        if last_os_volume != Some(volume) {
-                            telemetry.host_volume.store(volume, Ordering::Relaxed);
-                            last_os_volume = Some(volume);
-                        }
                     }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(500));
+                },
+            );
+            sleep_interruptible(Duration::from_millis(500));
         }
-        ((*(*enumerator).lp_vtbl).release)(enumerator);
+
+        if was_mirroring {
+            telemetry
+                .host_volume
+                .store(UNITY_HOST_VOLUME, Ordering::Relaxed);
+        }
+        if !enumerator.is_null() {
+            ((*(*enumerator).lp_vtbl).release)(enumerator);
+        }
+        drop(com_init);
     }
 }
 
@@ -2366,9 +3493,13 @@ fn pactl_get_default(kind: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn pactl_set_default(kind: &str, value: &str) {
+fn pactl_set_default(kind: &str, value: &str) -> bool {
     let arg = format!("set-default-{}", kind);
-    let _ = pactl_command().args([arg.as_str(), value]).output();
+    pactl_command()
+        .args([arg.as_str(), value])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// True when a PulseAudio sink with this exact name is already registered.
@@ -2529,9 +3660,13 @@ impl VirtualSpeakerAndRadioGuard {
             {
                 self.prev_default_source = Some(source);
             }
-            pactl_set_default("sink", "AudioShare_Ultra");
-            pactl_set_default("source", "AudioShare_Ultra.monitor");
-            self.active = true;
+            if pactl_set_default("sink", "AudioShare_Ultra") {
+                if pactl_set_default("source", "AudioShare_Ultra.monitor") {
+                    self.active = true;
+                } else if let Some(ref sink) = self.prev_default_sink {
+                    let _ = pactl_set_default("sink", sink);
+                }
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -2655,6 +3790,15 @@ impl VirtualSpeakerAndRadioGuard {
             }
         } else {
             let detached = self.disable_virtual_speaker_deferred_unload();
+            #[cfg(target_os = "linux")]
+            if let Some(id) = detached {
+                if crate::app_routing::has_isolated_linux_apps() {
+                    crate::app_routing::restore_created_sink_module_id(id);
+                } else {
+                    Self::unload_detached_virtual_speaker_module(Some(id));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             Self::unload_detached_virtual_speaker_module(detached);
         }
     }
@@ -2702,8 +3846,12 @@ impl Drop for VirtualSpeakerAndRadioGuard {
         self.deactivate();
 
         #[cfg(target_os = "linux")]
-        if let Some(ref id) = self.pactl_module_id {
-            let _ = pactl_command().args(["unload-module", id]).output();
+        if let Some(id) = self.pactl_module_id.take() {
+            if crate::app_routing::has_isolated_linux_apps() {
+                crate::app_routing::restore_created_sink_module_id(id);
+            } else {
+                let _ = pactl_command().args(["unload-module", &id]).output();
+            }
         }
 
         // `_radio_guard` drops automatically right after `Drop::drop` returns.
@@ -3036,13 +4184,14 @@ mod tests {
 
     #[test]
     fn test_windows_firewall_scripts_handle_per_exe_block_rules_and_quoting() {
-        let exe = r"\\?\C:\Users\O'Brien\AudioShare/audioshare-gui.exe";
+        let exe = r"\\?\C:\Users\O'Brien\100% Audio & Share/audioshare-gui.exe";
         assert_eq!(
             normalize_windows_exe_path(exe),
-            r"C:\Users\O'Brien\AudioShare\audioshare-gui.exe"
+            r"C:\Users\O'Brien\100% Audio & Share\audioshare-gui.exe"
         );
 
         let probe = build_windows_firewall_probe_script(exe);
+        assert!(probe.contains("Get-NetFirewallProfile -ErrorAction Stop"));
         assert!(probe.contains("AudioShare_Ultra_UDP"));
         assert!(probe.contains("O''Brien"));
         assert!(!probe.contains(r"\\?\"));
@@ -3050,17 +4199,61 @@ mod tests {
         assert!(probe.contains("-not [string]::IsNullOrEmpty($_.Program)"));
         assert!(probe.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
         assert!(probe.contains("$_.Action.ToString() -eq 'Block'"));
-        assert!(probe.contains("if ($udpOk -and -not $exeBlocked) { 'OK' }"));
+        assert!(probe.contains("$exeAllowed"));
+        assert!(probe.contains("if (($udpOk -or $exeAllowed) -and -not $exeBlocked) { 'OK' } else { 'BLOCKED' }"));
+        assert!(probe.contains("catch { 'PS_ERR' }"));
 
-        let open = build_windows_firewall_open_script(exe);
-        assert!(open.contains("O''Brien"));
-        assert!(open.contains("-not [string]::IsNullOrEmpty($_.Program)"));
-        assert!(open.contains(r"[Environment]::ExpandEnvironmentVariables($_.Program).Replace('/', '\') -ieq $exe"));
-        assert!(open.contains("Remove-NetFirewallRule"));
-        assert!(open.contains("$_.Direction.ToString() -eq 'Inbound' -and $_.Action.ToString() -eq 'Block'"));
+        let open = build_windows_firewall_open_cmd(exe);
+        assert!(open.contains("chcp 65001"));
+        assert!(open.contains(r"%SystemRoot%\System32\netsh.exe"));
+        assert!(open.contains(r"100%% Audio & Share\audioshare-gui.exe"));
+        assert!(open.contains("delete rule name=all dir=in program="));
         assert!(open.contains("AudioShare_Ultra_App"));
         assert!(open.contains("AudioShare_Ultra_UDP"));
         assert!(open.contains("profile=any"));
+        assert!(open.contains("exit /b %ERRORLEVEL%"));
+        assert!(!open.contains("Remove-NetFirewallRule"));
+        assert!(!open.contains("-EncodedCommand"));
+
+        // Verify tri-state probe stdout parser falls through to netsh on PS_ERR / empty
+        assert_eq!(parse_windows_firewall_probe_stdout("OK\r\n"), Some(true));
+        assert_eq!(parse_windows_firewall_probe_stdout("BLOCKED\n"), Some(false));
+        assert_eq!(parse_windows_firewall_probe_stdout("PS_ERR\r\n"), None);
+        assert_eq!(parse_windows_firewall_probe_stdout(""), None);
+
+        // Verify netsh fallback parser
+        assert!(parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: Yes\nAction: Allow\nLocalPort: 65530-65532\n"
+        ));
+        assert!(!parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: No\nAction: Allow\nLocalPort: 65530-65532\n"
+        ));
+        assert!(!parse_netsh_udp_rule_output(
+            "Rule Name: AudioShare_Ultra_UDP\nEnabled: Yes\nAction: Block\nLocalPort: 65530-65532\n"
+        ));
+
+        // Verify elevation outcome classification
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(0), true);
+        assert!(ok);
+        assert!(msg.contains("opened"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Cancelled, false);
+        assert!(!ok);
+        assert!(msg.contains("cancelled"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(5), false);
+        assert!(!ok);
+        assert!(msg.contains("exit code 5"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::Exited(0), false);
+        assert!(!ok);
+        assert!(msg.contains("third-party firewall"));
+        let (msg, ok) = classify_windows_firewall_result(WindowsElevationOutcome::LaunchFailed(2), false);
+        assert!(!ok);
+        assert!(msg.contains("Windows error 2"));
+
+        // Verify cmd.exe /c double-outer-quote wrapping survives spaces & `&` in %TEMP%
+        assert_eq!(
+            format_windows_cmd_exec_params(r"C:\Users\A & B\AppData\Local\Temp\fw.cmd"),
+            r#"/d /c ""C:\Users\A & B\AppData\Local\Temp\fw.cmd"""#
+        );
     }
 
     #[test]
@@ -3542,6 +4735,798 @@ mod tests {
             sync_count.load(Ordering::SeqCst) >= 4,
             "Expected volume syncs across reconnects (got {})",
             sync_count.load(Ordering::SeqCst)
+        );
+    }
+    #[test]
+    fn test_parse_and_validate_mac_normalization_and_rejections() {
+        // Valid colon and hyphen formats normalize to uppercase colon-separated.
+        assert_eq!(
+            parse_and_validate_mac("aa-bb-cc-dd-ee-ff"),
+            Some("AA:BB:CC:DD:EE:FF".to_string())
+        );
+        assert_eq!(
+            parse_and_validate_mac("  02:1a:2b:3c:4d:5e\n"),
+            Some("02:1A:2B:3C:4D:5E".to_string())
+        );
+        assert_eq!(
+            parse_and_validate_mac("FC:34:97:10:20:30"),
+            Some("FC:34:97:10:20:30".to_string())
+        );
+
+        // Reject all-zeros, broadcast, and multicast (LSB of first octet = 1).
+        assert_eq!(parse_and_validate_mac("00:00:00:00:00:00"), None);
+        assert_eq!(parse_and_validate_mac("00-00-00-00-00-00"), None);
+        assert_eq!(parse_and_validate_mac("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(parse_and_validate_mac("FF-FF-FF-FF-FF-FF"), None);
+        assert_eq!(parse_and_validate_mac("01:00:5e:00:00:01"), None);
+        assert_eq!(parse_and_validate_mac("33:33:00:00:00:01"), None);
+
+        // Reject short, long, mixed-separator, and non-hex strings.
+        assert_eq!(parse_and_validate_mac(""), None);
+        assert_eq!(parse_and_validate_mac("AA:BB:CC:DD:EE"), None);
+        assert_eq!(parse_and_validate_mac("AA:BB:CC:DD:EE:FF:00"), None);
+        assert_eq!(parse_and_validate_mac("AA:BB-CC:DD:EE:FF"), None);
+        assert_eq!(parse_and_validate_mac("AABBCCDDEEFF"), None);
+        assert_eq!(parse_and_validate_mac("AA:B:CC:DD:EE:FF"), None);
+        assert_eq!(parse_and_validate_mac("GG:BB:CC:DD:EE:FF"), None);
+    }
+
+    #[test]
+    fn test_parse_windows_getmac_csv_skips_disconnected_and_na() {
+        let sample = concat!(
+            "\"00-00-00-00-00-00\",\"N/A\"\r\n",
+            "\"10-20-30-40-50-60\",\"Media disconnected\"\r\n",
+            "\"N/A\",\"Hardware not present\"\r\n",
+            "\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{12345678-1234-1234-1234-1234567890AB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_csv(sample),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        let none_connected = "\"10-20-30-40-50-60\",\"Media disconnected\"\r\n";
+        assert_eq!(parse_windows_getmac_csv(none_connected), None);
+    }
+
+    #[test]
+    fn test_beacon_mac_advertisement_is_backward_compatible() {
+        let payload = beacon_payload_with_mac(
+            "Studio-PC",
+            65530,
+            true,
+            Some("d4-5d-64-11-22-33"),
+        );
+        assert_eq!(
+            payload,
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33"
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+
+        // v1.1.x legacy 3-field parser ignores the trailing |mac=... field cleanly.
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
+
+        // v1.2 parser extracts both legacy fields and normalized MAC.
+        assert_eq!(
+            parse_beacon_fields_with_mac(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string())
+            ))
+        );
+
+        // Invalid or all-zero MACs are omitted rather than polluting the beacon.
+        let omitted = beacon_payload_with_mac("Open-PC", 65530, false, Some("00:00:00:00:00:00"));
+        assert_eq!(omitted, "ASULTRA_BEACON|Open-PC|65530|0");
+        assert_eq!(
+            parse_beacon_fields_with_mac(omitted.strip_prefix(BEACON_PREFIX).unwrap()),
+            Some(("Open-PC", 65530, false, None))
+        );
+    }
+
+    #[test]
+    fn test_should_mirror_windows_volume_truth_table() {
+        assert!(!should_mirror_windows_volume(false, false));
+        assert!(!should_mirror_windows_volume(false, true));
+        assert!(!should_mirror_windows_volume(true, false));
+        assert!(should_mirror_windows_volume(true, true));
+    }
+
+    #[test]
+    fn test_windows_volume_mirror_step_gates_and_restores_unity_on_disable() {
+        let telemetry = HostTelemetry::new();
+        assert!(!telemetry.is_volume_mirror_enabled());
+        assert!(!telemetry.is_virtual_speaker_active());
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+        let mut polls = 0usize;
+
+        // Default off: never polls OS volume and keeps unity.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(25)
+        });
+        assert_eq!(polls, 0);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Opted in, but Virtual Speaker inactive: still must not poll or attenuate.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(25)
+        });
+        assert_eq!(polls, 0);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Opted in AND Virtual Speaker active: mirrors OS volume (including mute = 0).
+        telemetry.set_virtual_speaker_active(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(35)
+        });
+        assert_eq!(polls, 1);
+        assert!(was_mirroring);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(0)
+        });
+        assert_eq!(polls, 2);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 0);
+
+        // Disabling volume mirror via setter immediately restores unity (100 / 0 dB).
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Monitor step clears internal mirroring state cleanly.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(10)
+        });
+        assert_eq!(polls, 2);
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Re-enable mirroring, attenuate via OS, then toggle raw atomic off without
+        // going through setter: monitor step itself must still restore unity.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(42)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 42);
+        telemetry.volume_mirror_enabled.store(false, Ordering::Release);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            polls += 1;
+            Some(42)
+        });
+        assert!(!was_mirroring);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+
+        // Deactivating Virtual Speaker while opted-in also restores unity immediately.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(15)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 15);
+        telemetry.set_virtual_speaker_active(false);
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), UNITY_HOST_VOLUME);
+    }
+
+    #[test]
+    fn test_host_telemetry_mac_address_accessor_validates_and_normalizes() {
+        let telemetry = HostTelemetry::new();
+        assert_eq!(telemetry.host_mac_address(), None);
+
+        telemetry.set_host_mac_address(Some("aa-bb-cc-11-22-33"));
+        assert_eq!(
+            telemetry.host_mac_address(),
+            Some("AA:BB:CC:11:22:33".to_string())
+        );
+
+        telemetry.set_host_mac_address(Some("ff:ff:ff:ff:ff:ff"));
+        assert_eq!(telemetry.host_mac_address(), None);
+    }
+
+    #[test]
+    fn test_beacon_now_playing_metadata_is_backward_compatible() {
+        let meta = NowPlayingMetadata::sanitized(
+            "Instant Crush | Live\n",
+            "Daft Punk",
+            true,
+        );
+        let payload = beacon_payload_with_metadata(
+            "Studio-PC",
+            65530,
+            true,
+            Some("d4-5d-64-11-22-33"),
+            Some(&meta),
+        );
+        assert_eq!(
+            payload,
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33|np_state=1|np_title=Instant Crush  Live|np_artist=Daft Punk"
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+
+        // v1.1.x legacy 3-field parser ignores trailing mac & np_* attributes.
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
+        // MAC-only parser ignores trailing np_* attributes.
+        assert_eq!(
+            parse_beacon_fields_with_mac(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string())
+            ))
+        );
+        // Full v1.2 parser extracts all fields cleanly.
+        assert_eq!(
+            parse_beacon_fields_with_metadata(rest),
+            Some((
+                "Studio-PC",
+                65530,
+                true,
+                Some("D4:5D:64:11:22:33".to_string()),
+                Some(meta),
+            ))
+        );
+
+        // When metadata is absent or blank, payload is byte-identical to legacy format.
+        let without_np = beacon_payload_with_metadata("Open-PC", 65530, false, None, None);
+        assert_eq!(without_np, "ASULTRA_BEACON|Open-PC|65530|0");
+    }
+
+    #[test]
+    fn test_host_telemetry_now_playing_sanitizes_and_clears() {
+        let telemetry = HostTelemetry::new();
+        assert_eq!(telemetry.now_playing(), None);
+
+        telemetry.set_now_playing(Some(NowPlayingMetadata {
+            title: "Song | Name\r\n".to_string(),
+            artist: "Artist\x00".to_string(),
+            is_playing: true,
+            aura_rgb: None,
+        }));
+        assert_eq!(
+            telemetry.now_playing(),
+            Some(NowPlayingMetadata {
+                title: "Song  Name".to_string(),
+                artist: "Artist".to_string(),
+                is_playing: true,
+                aura_rgb: None,
+            })
+        );
+
+        // Empty/control-only metadata clears the slot to None.
+        telemetry.set_now_playing(Some(NowPlayingMetadata {
+            title: "|||".to_string(),
+            artist: "\n\r".to_string(),
+            is_playing: false,
+            aura_rgb: None,
+        }));
+        assert_eq!(telemetry.now_playing(), None);
+    }
+
+    #[test]
+    fn test_bh_he_01_beacon_payload_capped_to_255_utf8_bytes_for_v111_compat() {
+        // Pure-ASCII max-length title + artist + MAC must stay <= 255 bytes.
+        let ascii_meta = NowPlayingMetadata::sanitized(&"A".repeat(80), &"B".repeat(80), true);
+        let ascii_payload = beacon_payload_with_metadata(
+            "Studio-Workstation-Main",
+            65530,
+            true,
+            Some("AA:BB:CC:11:22:33"),
+            Some(&ascii_meta),
+        );
+        assert!(
+            ascii_payload.len() <= 255,
+            "ASCII beacon exceeded 255 bytes: {} bytes",
+            ascii_payload.len()
+        );
+        let mut v111_buf = [0u8; 256];
+        v111_buf[..ascii_payload.len()].copy_from_slice(ascii_payload.as_bytes());
+        let decoded = std::str::from_utf8(&v111_buf[..ascii_payload.len()]).unwrap();
+        let rest = decoded.strip_prefix(BEACON_PREFIX).unwrap();
+        assert_eq!(parse_beacon_fields(rest), Some(("Studio-Workstation-Main", 65530, true)));
+        let (_, _, _, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
+        assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
+        assert!(np.is_some());
+
+        // Multi-byte UTF-8 (CJK + 4-byte emoji) must stay <= 255 bytes on clean char boundaries.
+        let cjk_title = "夜に駆ける東京サウンドテスト🎵🎧".repeat(5);
+        let cjk_artist = "アーティスト名🚀✨音楽テスト".repeat(5);
+        let utf8_meta = NowPlayingMetadata::sanitized(&cjk_title, &cjk_artist, true);
+        let utf8_payload = beacon_payload_with_metadata(
+            "Studio-PC",
+            65530,
+            true,
+            Some("D4:5D:64:AA:BB:CC"),
+            Some(&utf8_meta),
+        );
+        assert!(
+            utf8_payload.len() <= 255,
+            "UTF-8 beacon exceeded 255 bytes: {} bytes",
+            utf8_payload.len()
+        );
+        v111_buf[..utf8_payload.len()].copy_from_slice(utf8_payload.as_bytes());
+        let decoded_utf8 = std::str::from_utf8(&v111_buf[..utf8_payload.len()]).unwrap();
+        let rest_utf8 = decoded_utf8.strip_prefix(BEACON_PREFIX).unwrap();
+        assert_eq!(parse_beacon_fields(rest_utf8), Some(("Studio-PC", 65530, true)));
+        let (_, _, _, mac_utf8, np_utf8) = parse_beacon_fields_with_metadata(rest_utf8).unwrap();
+        assert_eq!(mac_utf8, Some("D4:5D:64:AA:BB:CC".to_string()));
+        assert!(np_utf8.is_some());
+
+        // When host_label + MAC leaves insufficient room for np_*, np_* must be omitted cleanly.
+        let huge_label = "H".repeat(220);
+        let tight_payload = beacon_payload_with_metadata(
+            &huge_label,
+            65530,
+            true,
+            Some("D4:5D:64:AA:BB:CC"),
+            Some(&ascii_meta),
+        );
+        assert!(
+            tight_payload.len() <= 255,
+            "Tight beacon exceeded 255 bytes: {} bytes",
+            tight_payload.len()
+        );
+        assert!(
+            !tight_payload.contains("|np_state="),
+            "Should omit np_* cleanly when base + MAC leaves insufficient room"
+        );
+    }
+
+    #[test]
+    fn test_bh_he_06_beacon_payload_sanitizes_host_label_delimiters_and_controls() {
+        let payload = beacon_payload_with_metadata(
+            "  Studio | Main\r\n\0  ",
+            41234,
+            true,
+            Some("AA:BB:CC:11:22:33"),
+            None,
+        );
+        let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
+        let (host, port, encrypted, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
+        assert_eq!(host, "Studio  Main");
+        assert_eq!(port, 41234);
+        assert!(encrypted);
+        assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
+        assert_eq!(np, None);
+
+        // Delimiter/control-only label falls back to AudioShare-Host.
+        let fallback = beacon_payload("|||\r\n\0", 65530, false);
+        let (fb_host, fb_port, fb_enc) =
+            parse_beacon_fields(fallback.strip_prefix(BEACON_PREFIX).unwrap()).unwrap();
+        assert_eq!(fb_host, "AudioShare-Host");
+        assert_eq!(fb_port, 65530);
+        assert!(!fb_enc);
+    }
+
+    #[test]
+    fn test_bh_he_04_parse_windows_getmac_csv_skips_non_english_disconnected_locales() {
+        let localized = concat!(
+            "\"Physical Address\",\"Transport Name\"\r\n",
+            "\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"12-22-32-42-52-62\",\"Média déconnecté\"\r\n",
+            "\"14-24-34-44-54-64\",\"Medios desconectados\"\r\n",
+            "\"16-26-36-46-56-66\",\"メディアは切断されています\"\r\n",
+            "\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{12345678-1234-1234-1234-1234567890AB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_csv(localized),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        let all_disconnected = concat!(
+            "\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"12-22-32-42-52-62\",\"Média déconnecté\"\r\n",
+        );
+        assert_eq!(parse_windows_getmac_csv(all_disconnected), None);
+    }
+
+    #[test]
+    fn test_stab1_parse_windows_getmac_verbose_csv_excludes_virtual_vpn_usb_and_prefers_physical() {
+        let sample = concat!(
+            "\"vEthernet (WSL)\",\"Hyper-V Virtual Ethernet Adapter\",\"00-15-5D-11-22-33\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"VMware Network Adapter VMnet8\",\"VMware Virtual Ethernet Adapter\",\"00-50-56-AA-BB-CC\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+            "\"VirtualBox Host-Only Network\",\"VirtualBox Host-Only Ethernet Adapter\",\"0A-00-27-11-22-33\",\"\\Device\\Tcpip_{33333333-3333-3333-3333-333333333333}\"\r\n",
+            "\"Tailscale\",\"WireGuard Tunnel\",\"02-00-4C-4F-4F-50\",\"\\Device\\Tcpip_{44444444-4444-4444-4444-444444444444}\"\r\n",
+            "\"OpenVPN\",\"TAP-Windows Adapter V9\",\"00-FF-12-34-56-78\",\"\\Device\\Tcpip_{55555555-5555-5555-5555-555555555555}\"\r\n",
+            "\"ZeroTier One\",\"ZeroTier Virtual Port\",\"12-34-56-78-9A-BC\",\"\\Device\\Tcpip_{66666666-6666-6666-6666-666666666666}\"\r\n",
+            "\"Bluetooth Network Connection\",\"Bluetooth Device (Personal Area Network)\",\"B0-12-34-56-78-90\",\"\\Device\\Tcpip_{77777777-7777-7777-7777-777777777777}\"\r\n",
+            "\"Ethernet 2\",\"Remote NDIS based Internet Sharing Device\",\"A2-BB-CC-DD-EE-FF\",\"\\Device\\Tcpip_{88888888-8888-8888-8888-888888888888}\"\r\n",
+            "\"Loopback\",\"Microsoft KM-TEST Loopback Adapter\",\"02-00-4C-4F-4F-51\",\"\\Device\\Tcpip_{99999999-9999-9999-9999-999999999999}\"\r\n",
+            "\"WAN\",\"WAN Miniport (IP)\",\"02-11-22-33-44-55\",\"\\Device\\Tcpip_{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\"\r\n",
+            "\"Ethernet\",\"Intel(R) Ethernet Connection (7) I219-V\",\"10-20-30-40-50-60\",\"Medien getrennt\"\r\n",
+            "\"Wi-Fi\",\"Intel(R) Wi-Fi 6 AX201 160MHz, #2\",\"d4-5d-64-aa-bb-cc\",\"\\Device\\Tcpip_{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_verbose_csv(sample),
+            Some("D4:5D:64:AA:BB:CC".to_string())
+        );
+
+        // When only virtual/VPN/USB adapters are connected, return None.
+        let only_virtual = concat!(
+            "\"vEthernet (Default Switch)\",\"Hyper-V Virtual Ethernet Adapter\",\"00-15-5D-11-22-33\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"USB Tethering\",\"Remote NDIS Compatible Device\",\"A2-BB-CC-DD-EE-FF\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+            "\"Ethernet\",\"Realtek PCIe GbE Family Controller\",\"10-20-30-40-50-60\",\"Media disconnected\"\r\n",
+        );
+        assert_eq!(parse_windows_getmac_verbose_csv(only_virtual), None);
+
+        // Prefers physical Ethernet/Wi-Fi over an unnamed non-excluded physical adapter.
+        let prefer_lan = concat!(
+            "\"Custom Link\",\"Generic NIC Adapter\",\"10-11-12-13-14-15\",\"\\Device\\Tcpip_{11111111-1111-1111-1111-111111111111}\"\r\n",
+            "\"Ethernet\",\"Realtek PCIe GbE Family Controller\",\"A4-B1-C2-D3-E4-F5\",\"\\Device\\Tcpip_{22222222-2222-2222-2222-222222222222}\"\r\n",
+        );
+        assert_eq!(
+            parse_windows_getmac_verbose_csv(prefer_lan),
+            Some("A4:B1:C2:D3:E4:F5".to_string())
+        );
+    }
+
+    #[test]
+    fn test_bh_he_05_windows_volume_mirror_step_rechecks_after_read_os_volume_toctou() {
+        let telemetry = HostTelemetry::new();
+        telemetry.set_virtual_speaker_active(true);
+        telemetry.set_volume_mirror_enabled(true);
+
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+
+        // Simulate user disabling volume mirroring while read_os_volume() is in flight.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            telemetry.set_volume_mirror_enabled(false);
+            Some(0)
+        });
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME,
+            "Stale OS volume must not clobber restored unity volume after mirroring disable"
+        );
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+
+        // Simulate Virtual Speaker deactivating while read_os_volume() is in flight.
+        telemetry.set_volume_mirror_enabled(true);
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            telemetry.set_virtual_speaker_active(false);
+            Some(12)
+        });
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME,
+            "Stale OS volume must not clobber restored unity volume after Virtual Speaker disable"
+        );
+        assert!(!was_mirroring);
+        assert_eq!(last_os_volume, None);
+    }
+
+    #[test]
+    fn test_bh_he_07_effective_beacon_mac_tracks_live_telemetry_updates() {
+        let telemetry = HostTelemetry::new();
+        let fallback = Some("AA:BB:CC:00:00:01");
+
+        // Before telemetry has a MAC, falls back to startup-detected MAC.
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("AA:BB:CC:00:00:01".to_string())
+        );
+
+        // Runtime update via HostTelemetry::set_host_mac_address takes effect immediately.
+        telemetry.set_host_mac_address(Some("d4-5d-64-11-22-33"));
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("D4:5D:64:11:22:33".to_string())
+        );
+
+        // Subsequent update replaces the previous MAC on the next tick.
+        telemetry.set_host_mac_address(Some("10:20:30:40:50:60"));
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("10:20:30:40:50:60".to_string())
+        );
+
+        // Clearing telemetry MAC falls back cleanly to the startup-detected MAC.
+        telemetry.set_host_mac_address(None);
+        assert_eq!(
+            effective_beacon_mac(Some(&telemetry), fallback),
+            Some("AA:BB:CC:00:00:01".to_string())
+        );
+    }
+
+    #[test]
+    fn test_bh_he_02_beacon_now_playing_refresh_cadence_and_non_clobber() {
+        let telemetry = HostTelemetry::new();
+        let mut last_poll: Option<Instant> = None;
+        let mut last_polled_np: Option<NowPlayingMetadata> = None;
+        let t0 = Instant::now();
+
+        // Manually populated metadata must not be wiped when OS poller returns None.
+        let manual = NowPlayingMetadata::sanitized("Manual Track", "Manual Artist", true);
+        telemetry.set_now_playing(Some(manual.clone()));
+        let mut poll_calls = 0usize;
+        refresh_beacon_now_playing_if_due(&telemetry, &mut last_poll, &mut last_polled_np, t0, || {
+            poll_calls += 1;
+            None
+        });
+        assert_eq!(poll_calls, 1);
+        assert_eq!(telemetry.now_playing(), Some(manual));
+
+        // Within BEACON_NOW_PLAYING_REFRESH (< 2s), poller must not be invoked again.
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + Duration::from_secs(1),
+            || {
+                poll_calls += 1;
+                Some(NowPlayingMetadata::sanitized("Ignored", "Early", true))
+            },
+        );
+        assert_eq!(poll_calls, 1);
+
+        // After >= 2s, live MPRIS2 metadata populates telemetry.
+        let track_a = NowPlayingMetadata::sanitized("Instant Crush", "Daft Punk", true);
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + BEACON_NOW_PLAYING_REFRESH,
+            || {
+                poll_calls += 1;
+                Some(track_a.clone())
+            },
+        );
+        assert_eq!(poll_calls, 2);
+        assert_eq!(telemetry.now_playing(), Some(track_a));
+
+        // When playback stops (Some -> None), telemetry is cleared cleanly.
+        refresh_beacon_now_playing_if_due(
+            &telemetry,
+            &mut last_poll,
+            &mut last_polled_np,
+            t0 + BEACON_NOW_PLAYING_REFRESH * 2,
+            || {
+                poll_calls += 1;
+                None
+            },
+        );
+        assert_eq!(poll_calls, 3);
+        assert_eq!(telemetry.now_playing(), None);
+    }
+
+    #[test]
+    fn test_p8_sec01_powershell_single_quote_escapes_unicode_quotes() {
+        let input = "a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f";
+        let escaped = escape_powershell_single_quoted(input);
+        assert_eq!(
+            escaped,
+            "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f"
+        );
+        let script = build_windows_softap_script("Net\u{2019};calc", "Pass\u{2018}1234", 999);
+        assert!(script.contains("$legacy.Ssid = 'Net\u{2019}\u{2019};calc';"));
+        assert!(script.contains("$cred.Password = 'Pass\u{2018}\u{2018}1234';"));
+    }
+
+    #[test]
+    fn test_p8_sec02_discovery_scanner_sanitizes_rx_beacon_hostname() {
+        let raw_hostname = "Evil\r\nHost\x1b[31m\0Name";
+        let sanitized = sanitize_beacon_host_label(raw_hostname);
+        assert!(!sanitized.chars().any(|c| c.is_control()));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\0'));
+        assert_eq!(sanitized, "EvilHost[31mName");
+
+        // Verify parse_beacon_fields_with_metadata + RX ingest sanitization end-to-end.
+        let crafted = "Bad\r\n\x07Host|48200|1";
+        let (parsed_host, port, encrypted, _mac, _np) =
+            parse_beacon_fields_with_metadata(crafted).expect("crafted beacon should parse");
+        assert_eq!(port, 48200);
+        assert!(encrypted);
+        let stored_hostname = sanitize_beacon_host_label(parsed_host);
+        assert_eq!(stored_hostname, "BadHost");
+    }
+
+    #[test]
+    fn test_p8_sec03_adb_tcp_idle_reader_times_out_and_releases_slot() {
+        struct AlwaysWouldBlock;
+        impl Read for AlwaysWouldBlock {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "idle",
+                ))
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(1));
+        let slot = AdbSessionSlot(Arc::clone(&active));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let alive = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+        let mut reader = AlwaysWouldBlock;
+        let started = Instant::now();
+        let err = read_frame_len_interruptible_with_idle(
+            &mut reader,
+            &alive,
+            &running,
+            Duration::from_millis(60),
+        )
+        .expect_err("idle reader with filled == 0 must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle timeout should fire promptly"
+        );
+
+        drop(slot);
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            0,
+            "AdbSessionSlot must be released after idle timeout"
+        );
+    }
+
+    #[test]
+    fn test_bh2_escape_xdg_desktop_exec_arg() {
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/usr/bin/audioshare-ultra"),
+            "/usr/bin/audioshare-ultra"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/home/user/My Apps/AudioShare Ultra"),
+            "/home/user/My Apps/AudioShare Ultra"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/app%f/100%/bin%U"),
+            "/opt/app%%f/100%%/bin%%U"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg(r#"/opt/"quoted"\path"#),
+            r#"/opt/\\"quoted\\"\\\\path"#
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/$HOME/`id`/app"),
+            r"/opt/\\$HOME/\\`id\\`/app"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/app\nExec=evil\r\n\0"),
+            "/opt/appExec=evil"
+        );
+        assert_eq!(
+            escape_xdg_desktop_exec_arg("/opt/\"$a`b\"\\c%d\r\n"),
+            r#"/opt/\\"\\$a\\`b\\"\\\\c%%d"#
+        );
+
+        // XDG Desktop Entry Spec 1.5 two-pass unescape oracle.
+        fn xdg_two_pass_unescape_quoted_arg(raw: &str) -> String {
+            // Pass 1: desktop entry `string` value unescaping (g_key_file_get_string rules).
+            let mut pass1 = String::with_capacity(raw.len());
+            let mut chars = raw.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next().expect("dangling backslash in pass 1") {
+                        's' => pass1.push(' '),
+                        'n' => pass1.push('\n'),
+                        't' => pass1.push('\t'),
+                        'r' => pass1.push('\r'),
+                        '\\' => pass1.push('\\'),
+                        other => panic!("invalid Desktop Entry string escape \\{other}"),
+                    }
+                } else {
+                    pass1.push(ch);
+                }
+            }
+            // Pass 2: Exec= double-quoted argument unescaping + field code `%%` -> `%`.
+            let mut pass2 = String::with_capacity(pass1.len());
+            let mut chars = pass1.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next().expect("dangling backslash in pass 2") {
+                        '\\' => pass2.push('\\'),
+                        '"' => pass2.push('"'),
+                        '`' => pass2.push('`'),
+                        '$' => pass2.push('$'),
+                        other => panic!("invalid Exec= quoted-arg escape \\{other}"),
+                    }
+                } else if ch == '%' {
+                    match chars.next().expect("dangling percent in pass 2") {
+                        '%' => pass2.push('%'),
+                        other => panic!("unexpanded Exec= field code %{other}"),
+                    }
+                } else {
+                    assert_ne!(ch, '"', "unescaped quote terminates Exec= argument");
+                    assert_ne!(ch, '`', "unescaped backtick in Exec= argument");
+                    assert_ne!(ch, '$', "unescaped dollar sign in Exec= argument");
+                    pass2.push(ch);
+                }
+            }
+            pass2
+        }
+
+        for sample in [
+            "/usr/bin/audioshare-ultra",
+            "/home/user/My Apps/AudioShare Ultra",
+            "/opt/app%f/100%/bin%U",
+            r#"/opt/"quoted"\path"#,
+            "/opt/$HOME/`id`/app",
+            "/opt/\"$a`b\"\\c%d\r\n",
+        ] {
+            let escaped = escape_xdg_desktop_exec_arg(sample);
+            let expected: String = sample
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            assert_eq!(xdg_two_pass_unescape_quoted_arg(&escaped), expected);
+        }
+    }
+
+    #[test]
+    fn test_windows_volume_mirror_rapid_toggle_resyncs_os_volume() {
+        let telemetry = HostTelemetry::new();
+        telemetry.set_volume_mirror_enabled(true);
+        telemetry.set_virtual_speaker_active(true);
+        let mut was_mirroring = false;
+        let mut last_os_volume = None;
+
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(35)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+
+        // Rapid disable + re-enable within the 500 ms sleep resets host_volume to unity.
+        telemetry.set_volume_mirror_enabled(false);
+        assert_eq!(
+            telemetry.host_volume.load(Ordering::Relaxed),
+            UNITY_HOST_VOLUME
+        );
+        telemetry.set_volume_mirror_enabled(true);
+
+        // Next poll sees the same OS volume (35) and must re-apply it instead of staying stuck at 100.
+        apply_windows_volume_mirror_step(&telemetry, &mut was_mirroring, &mut last_os_volume, || {
+            Some(35)
+        });
+        assert_eq!(telemetry.host_volume.load(Ordering::Relaxed), 35);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_firewall_exit_status_distinguishes_no_firewall_from_cancel_or_failure() {
+        let (_, ok_zero) = classify_linux_firewall_exit_status(Some(0));
+        assert!(ok_zero);
+
+        let (_, ok_no_fw) = classify_linux_firewall_exit_status(Some(LINUX_NO_ACTIVE_FIREWALL_EXIT_CODE));
+        assert!(ok_no_fw);
+
+        let (msg_cancel, ok_cancel) = classify_linux_firewall_exit_status(Some(126));
+        assert!(!ok_cancel);
+        assert!(msg_cancel.contains("cancelled"));
+
+        let (_, ok_missing) = classify_linux_firewall_exit_status(Some(127));
+        assert!(!ok_missing);
+
+        let (_, ok_err) = classify_linux_firewall_exit_status(Some(1));
+        assert!(!ok_err);
+
+        let (_, ok_sig) = classify_linux_firewall_exit_status(None);
+        assert!(!ok_sig);
+    }
+
+    #[test]
+    fn linux_firewall_open_cmd_forces_c_locale_for_ufw_status() {
+        let cmd = build_linux_firewall_open_cmd();
+        assert!(
+            cmd.contains("LC_ALL=C LANG=C ufw status | grep -qi 'Status: active'"),
+            "ufw status check must force LC_ALL=C LANG=C inside sh -c because pkexec strips env: {cmd}"
         );
     }
 }

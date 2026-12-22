@@ -175,6 +175,46 @@ fn media_command_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|prev| now.saturating_duration_since(prev) >= MEDIA_CMD_MIN_INTERVAL)
 }
 
+#[cfg(target_os = "linux")]
+const MAX_LIPSYNC_HISTORY_TARGETS: usize = 16;
+
+#[cfg(target_os = "linux")]
+fn lipsync_reset_cleared(
+    pw_ok: Option<bool>,
+    pa_ok: Option<bool>,
+    still_present: bool,
+) -> bool {
+    if !still_present {
+        return true;
+    }
+    matches!((pw_ok, pa_ok), (Some(true), _) | (_, Some(true)) | (None, None))
+}
+
+#[cfg(target_os = "linux")]
+fn push_lipsync_target_capped<T: Clone + PartialEq>(history: &mut Vec<T>, target: &T) {
+    if history.contains(target) {
+        return;
+    }
+    if history.len() >= MAX_LIPSYNC_HISTORY_TARGETS {
+        history.remove(0);
+    }
+    history.push(target.clone());
+}
+
+#[cfg(target_os = "linux")]
+fn retain_failed_lipsync_targets<T: Clone + PartialEq>(
+    history: &mut Vec<T>,
+    reset_results: &[(T, bool)],
+) {
+    for (target, succeeded) in reset_results {
+        if *succeeded {
+            history.retain(|h| h != target);
+        } else {
+            push_lipsync_target_capped(history, target);
+        }
+    }
+}
+
 /// Apply the offset synchronously. Used by both the async normal path and the
 /// exit-time synchronous reset (which must finish before the process dies).
 #[cfg(target_os = "linux")]
@@ -185,25 +225,26 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
     }
     let offset_us = (bt_delay_ms as u64) * 1_000;
     let offset_ns = offset_us * 1_000;
-    let mut targets = resolve_linux_lipsync_targets();
+    let live_targets = resolve_linux_lipsync_targets();
+    let mut targets = live_targets.clone();
     let history = LIPSYNC_APPLIED_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
     if bt_delay_ms == 0 {
-        // Reset any sink we previously offset even if the default sink changed.
-        for old in history.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            if !targets.contains(&old) {
-                targets.push(old);
+        // Reset any sink we previously offset even if the default sink changed,
+        // without draining live sinks until at least one backend reset succeeds.
+        for old in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !targets.contains(old) {
+                targets.push(old.clone());
             }
         }
     } else {
         let mut hist = history.lock().unwrap_or_else(|e| e.into_inner());
         for t in &targets {
-            if !hist.contains(t) {
-                hist.push(t.clone());
-            }
+            push_lipsync_target_capped(&mut hist, t);
         }
     }
     let prop = format!("{{ ns = {} }}", offset_ns);
     let us_str = offset_us.to_string();
+    let mut reset_results = Vec::new();
     for sink in &targets {
         // Apply EITHER native PipeWire node ProcessLatency OR PulseAudio port
         // offset — never both sequentially, because PipeWire-Pulse exposes both
@@ -211,20 +252,36 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
         // into a 2x video lip-sync offset. On reset (`bt_delay_ms == 0`), clear
         // both defensively to recover from any prior session.
         let mut pw_applied = false;
+        let mut pw_ok: Option<bool> = None;
         if let Some(ref node_id) = sink.node_id {
-            pw_applied = Command::new("pw-cli")
+            let ok = Command::new("pw-cli")
                 .args(["s", node_id, "ProcessLatency", &prop])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
+            pw_applied = ok;
+            pw_ok = Some(ok);
         }
+        let mut pa_ok: Option<bool> = None;
         if !pw_applied || bt_delay_ms == 0 {
             if let (Some(ref card), Some(ref port)) = (&sink.card_idx, &sink.active_port) {
-                let _ = crate::discovery_and_os::pactl_command()
+                let ok = crate::discovery_and_os::pactl_command()
                     .args(["set-port-latency-offset", card, port, &us_str])
-                    .output();
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                pa_ok = Some(ok);
             }
         }
+        if bt_delay_ms == 0 {
+            let still_present = live_targets.contains(sink);
+            let succeeded = lipsync_reset_cleared(pw_ok, pa_ok, still_present);
+            reset_results.push((sink.clone(), succeeded));
+        }
+    }
+    if bt_delay_ms == 0 {
+        let mut hist = history.lock().unwrap_or_else(|e| e.into_inner());
+        retain_failed_lipsync_targets(&mut hist, &reset_results);
     }
 }
 
@@ -471,6 +528,40 @@ fn invoke_mpris_method(backend: DbusMprisBackend, bus_name: &str, method: &str) 
     run_dbus_call(backend, bus_name, "/org/mpris/MediaPlayer2", &member, &[], &[]).is_some()
 }
 
+/// Probe MPRIS2 player properties with short-circuiting:
+/// 1. Check `CanControl` first and skip `PlaybackStatus` for uncontrollable players.
+/// 2. Break immediately on the first `CanControl && Playing` player, since
+///    `select_best_mpris_player` always prefers the first `Playing` controllable
+///    player (matching `Iterator::min_by_key` tie-breaking).
+#[cfg(target_os = "linux")]
+fn probe_mpris_candidates(
+    names: Vec<String>,
+    mut query_prop: impl FnMut(&str, &str) -> Option<String>,
+) -> Vec<MprisPlayerCandidate> {
+    let mut candidates = Vec::with_capacity(names.len());
+    for bus_name in names {
+        let can_control = query_prop(&bus_name, "CanControl")
+            .map(|s| parse_mpris_can_control(&s))
+            .unwrap_or(false);
+        if !can_control {
+            continue;
+        }
+        let status = query_prop(&bus_name, "PlaybackStatus")
+            .map(|s| parse_mpris_playback_status(&s))
+            .unwrap_or(MprisPlaybackStatus::Unknown);
+        let is_playing = status == MprisPlaybackStatus::Playing;
+        candidates.push(MprisPlayerCandidate {
+            bus_name,
+            status,
+            can_control,
+        });
+        if is_playing {
+            break;
+        }
+    }
+    candidates
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_mpris_via_backend(backend: DbusMprisBackend, method: &str) -> Result<bool, ()> {
     let Some(list_out) = run_dbus_list_names(backend) else {
@@ -480,20 +571,9 @@ fn dispatch_mpris_via_backend(backend: DbusMprisBackend, method: &str) -> Result
     if names.is_empty() {
         return Ok(false);
     }
-    let mut candidates = Vec::with_capacity(names.len());
-    for bus_name in names {
-        let status = query_mpris_property(backend, &bus_name, "PlaybackStatus")
-            .map(|s| parse_mpris_playback_status(&s))
-            .unwrap_or(MprisPlaybackStatus::Unknown);
-        let can_control = query_mpris_property(backend, &bus_name, "CanControl")
-            .map(|s| parse_mpris_can_control(&s))
-            .unwrap_or(false);
-        candidates.push(MprisPlayerCandidate {
-            bus_name,
-            status,
-            can_control,
-        });
-    }
+    let candidates = probe_mpris_candidates(names, |bus_name, prop| {
+        query_mpris_property(backend, bus_name, prop)
+    });
     let Some(target) = select_best_mpris_player(&candidates) else {
         return Ok(false);
     };
@@ -886,5 +966,97 @@ method return time=1795773705.870623 sender=org.freedesktop.DBus
         assert_eq!(tracker.last_applied_ms(), 0);
         assert!(tracker.needs_shutdown_reset());
         assert!(!tracker.should_apply(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_p6_mpris_probe_checks_can_control_first_and_short_circuits_on_playing() {
+        let names = vec![
+            "org.mpris.MediaPlayer2.uncontrollable".to_string(),
+            "org.mpris.MediaPlayer2.paused".to_string(),
+            "org.mpris.MediaPlayer2.playing".to_string(),
+            "org.mpris.MediaPlayer2.never_probed".to_string(),
+        ];
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let candidates = probe_mpris_candidates(names, |bus, prop| {
+            calls.push((bus.to_string(), prop.to_string()));
+            match (bus, prop) {
+                ("org.mpris.MediaPlayer2.uncontrollable", "CanControl") => Some("(<false>,)".into()),
+                ("org.mpris.MediaPlayer2.paused", "CanControl") => Some("(<true>,)".into()),
+                ("org.mpris.MediaPlayer2.paused", "PlaybackStatus") => Some("(<'Paused'>,)".into()),
+                ("org.mpris.MediaPlayer2.playing", "CanControl") => Some("(<true>,)".into()),
+                ("org.mpris.MediaPlayer2.playing", "PlaybackStatus") => Some("(<'Playing'>,)".into()),
+                _ => panic!("unexpected D-Bus probe for ({bus}, {prop})"),
+            }
+        });
+
+        assert_eq!(
+            calls,
+            vec![
+                ("org.mpris.MediaPlayer2.uncontrollable".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.paused".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.paused".into(), "PlaybackStatus".into()),
+                ("org.mpris.MediaPlayer2.playing".into(), "CanControl".into()),
+                ("org.mpris.MediaPlayer2.playing".into(), "PlaybackStatus".into()),
+            ],
+            "must check CanControl first, skip PlaybackStatus on uncontrollable players, and break on first Playing"
+        );
+        assert_eq!(
+            select_best_mpris_player(&candidates),
+            Some("org.mpris.MediaPlayer2.playing")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_target_retention_keeps_failed_resets_and_drops_succeeded() {
+        let mut history = vec!["sink_a".to_string(), "sink_b".to_string(), "sink_c".to_string()];
+        let results = vec![
+            ("sink_a".to_string(), true),
+            ("sink_b".to_string(), false),
+            ("sink_d".to_string(), false),
+        ];
+        retain_failed_lipsync_targets(&mut history, &results);
+        assert_eq!(
+            history,
+            vec!["sink_b".to_string(), "sink_c".to_string(), "sink_d".to_string()]
+        );
+
+        // Retrying sink_b successfully drops it while sink_d stays retained.
+        retain_failed_lipsync_targets(&mut history, &[("sink_b".to_string(), true)]);
+        assert_eq!(history, vec!["sink_c".to_string(), "sink_d".to_string()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_reset_clears_on_single_backend_success_or_unplugged_sink() {
+        // Unplugged sink (not in live target list) is pruned even if both backends fail.
+        assert!(lipsync_reset_cleared(Some(false), Some(false), false));
+        // Live sink clears as soon as any backend that ran succeeds.
+        assert!(lipsync_reset_cleared(Some(true), Some(false), true));
+        assert!(lipsync_reset_cleared(Some(false), Some(true), true));
+        assert!(lipsync_reset_cleared(Some(true), None, true));
+        assert!(lipsync_reset_cleared(None, Some(true), true));
+        // Neither backend ran -> nothing to retry.
+        assert!(lipsync_reset_cleared(None, None, true));
+        // Live sink where every backend that ran failed stays retained.
+        assert!(!lipsync_reset_cleared(Some(false), Some(false), true));
+        assert!(!lipsync_reset_cleared(Some(false), None, true));
+        assert!(!lipsync_reset_cleared(None, Some(false), true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lipsync_history_is_capped_at_max_entries() {
+        let mut history = Vec::new();
+        for i in 0..(MAX_LIPSYNC_HISTORY_TARGETS + 5) {
+            push_lipsync_target_capped(&mut history, &format!("sink_{i}"));
+        }
+        assert_eq!(history.len(), MAX_LIPSYNC_HISTORY_TARGETS);
+        assert_eq!(history.first().map(String::as_str), Some("sink_5"));
+        assert_eq!(
+            history.last().map(String::as_str),
+            Some(&format!("sink_{}", MAX_LIPSYNC_HISTORY_TARGETS + 4)[..])
+        );
     }
 }

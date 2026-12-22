@@ -38,7 +38,7 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac_array;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::wire::{WireHeader, CONTROL_FEEDBACK_BODY_LEN, HEADER_AAD_LEN, HOST_STATE_BODY_LEN, WIRE_MAGIC};
@@ -47,12 +47,89 @@ const PIN_KDF_SALT: &[u8] = b"AudioShareUltra-v2-PBKDF2-SHA256";
 const PIN_KDF_ROUNDS: u32 = 65_536;
 const FEEDBACK_MAC_DOMAIN: &[u8] = b"ASULCTR3-MAC";
 const HOST_STATE_MAC_DOMAIN: &[u8] = b"ASULHST3-MAC";
+const HANDSHAKE_MAC_DOMAIN: &[u8] = b"ASULHSK3-MAC";
 
 /// Per-session nonce salt length (also transmitted in the AEAD trailer).
 pub const NONCE_SALT_LEN: usize = 4;
 /// Tag length: Poly1305 for audio, truncated HMAC-SHA256 for feedback.
 /// The full wire trailer is salt + tag = 20 bytes.
 pub const AEAD_TAG_LEN: usize = 16;
+/// Length in bytes of a per-session handshake salt (128-bit session binding).
+pub const HANDSHAKE_SALT_LEN: usize = 16;
+/// Length in bytes of a truncated HMAC-SHA256 session handshake digest.
+pub const HANDSHAKE_MAC_LEN: usize = AEAD_TAG_LEN;
+
+/// 128-bit per-session handshake salt binding session handshakes to a specific
+/// connection instance so peers sharing a static PIN cannot replay handshake
+/// authentication digests across sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionHandshakeSalt([u8; HANDSHAKE_SALT_LEN]);
+
+impl SessionHandshakeSalt {
+    /// Draw a fresh 128-bit per-session handshake salt from the OS CSPRNG,
+    /// falling back to a monotonic-counter + PID + timestamp SHA-256 mix if
+    /// `getrandom` is unavailable.
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; HANDSHAKE_SALT_LEN];
+        if getrandom::getrandom(&mut bytes).is_err() || bytes == [0u8; HANDSHAKE_SALT_LEN] {
+            bytes = Self::fallback_salt();
+        }
+        Self(bytes)
+    }
+
+    fn fallback_salt() -> [u8; HANDSHAKE_SALT_LEN] {
+        static HANDSHAKE_FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = HANDSHAKE_FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut hasher = Sha256::new();
+        hasher.update(HANDSHAKE_MAC_DOMAIN);
+        hasher.update(seq.to_be_bytes());
+        hasher.update(std::process::id().to_be_bytes());
+        hasher.update(nanos.to_be_bytes());
+        let digest = hasher.finalize();
+        let mut out = [0u8; HANDSHAKE_SALT_LEN];
+        out.copy_from_slice(&digest[..HANDSHAKE_SALT_LEN]);
+        if out == [0u8; HANDSHAKE_SALT_LEN] {
+            out[0] = 1;
+        }
+        out
+    }
+
+    /// Construct a handshake salt from an exact 16-byte wire representation.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; HANDSHAKE_SALT_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw 16-byte handshake salt.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; HANDSHAKE_SALT_LEN] {
+        &self.0
+    }
+
+    /// Returns `true` when all 16 salt bytes are zero (uninitialized).
+    #[inline]
+    pub const fn is_zero(&self) -> bool {
+        let mut i = 0;
+        while i < HANDSHAKE_SALT_LEN {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+/// Constant-time byte-slice equality backed by `subtle::ConstantTimeEq`.
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
 /// Recommended upper bound between [`SessionKey::rotate_session_salt`] calls
 /// (30 minutes), safely below the ~71.58-minute `u32` microsecond wrap.
 pub const RECOMMENDED_SALT_ROTATION_SECS: u64 = 30 * 60;
@@ -312,6 +389,93 @@ impl SessionKey {
         let expected = self.sign_host_state(body_16, state_seq);
         bool::from(expected.ct_eq(tag))
     }
+
+    /// Compute a domain-separated 128-bit truncated HMAC-SHA256 tag over a
+    /// `CONTROL_MAGIC_BYE` (`ASULBYE1`) packet bound to `bye_seq` so
+    /// PIN-encrypted non-loopback peers can authenticate graceful departure
+    /// (e.g. Wi-Fi -> USB handoff) with replay resistance.
+    #[inline]
+    pub fn sign_bye(&self, bye_seq: u32) -> [u8; AEAD_TAG_LEN] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
+        mac.update(b"ASULBYE1-MAC");
+        mac.update(b"ASULBYE1");
+        mac.update(&bye_seq.to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; AEAD_TAG_LEN];
+        out.copy_from_slice(&digest[..AEAD_TAG_LEN]);
+        out
+    }
+
+    /// Constant-time 128-bit HMAC-SHA256 verification for authenticated
+    /// `ASULBYE1`, rejecting `bye_seq == 0`.
+    #[inline]
+    pub fn verify_bye(&self, bye_seq: u32, tag: &[u8; AEAD_TAG_LEN]) -> bool {
+        if bye_seq == 0 {
+            return false;
+        }
+        let expected = self.sign_bye(bye_seq);
+        bool::from(expected.ct_eq(tag))
+    }
+
+    /// Derive a domain-separated 128-bit truncated HMAC-SHA256 handshake digest
+    /// bound to a per-session [`SessionHandshakeSalt`] and arbitrary handshake
+    /// `context` bytes (`ASULHSK3-MAC`). Existing v3 audio/feedback/host-state
+    /// authentication paths remain unaffected and 100% wire-compatible.
+    #[inline]
+    pub fn derive_handshake_mac(
+        &self,
+        salt: &SessionHandshakeSalt,
+        context: &[u8],
+    ) -> [u8; HANDSHAKE_MAC_LEN] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
+        mac.update(HANDSHAKE_MAC_DOMAIN);
+        mac.update(salt.as_bytes());
+        mac.update(&(context.len() as u32).to_be_bytes());
+        mac.update(context);
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; HANDSHAKE_MAC_LEN];
+        out.copy_from_slice(&digest[..HANDSHAKE_MAC_LEN]);
+        out
+    }
+
+    /// Constant-time verification of a per-session handshake digest derived via
+    /// [`Self::derive_handshake_mac`].
+    ///
+    /// Rejects all-zero [`SessionHandshakeSalt`] values (uninitialized salts).
+    #[inline]
+    pub fn verify_handshake_mac(
+        &self,
+        salt: &SessionHandshakeSalt,
+        context: &[u8],
+        tag: &[u8; HANDSHAKE_MAC_LEN],
+    ) -> bool {
+        if salt.is_zero() {
+            return false;
+        }
+        let expected = self.derive_handshake_mac(salt, context);
+        bool::from(expected.ct_eq(tag))
+    }
+}
+
+/// Derive a per-session handshake authentication digest for `(key, salt, context)`.
+#[inline]
+pub fn derive_session_handshake_mac(
+    key: &SessionKey,
+    salt: &SessionHandshakeSalt,
+    context: &[u8],
+) -> [u8; HANDSHAKE_MAC_LEN] {
+    key.derive_handshake_mac(salt, context)
+}
+
+/// Constant-time verification of a per-session handshake authentication digest.
+#[inline]
+pub fn verify_session_handshake_mac(
+    key: &SessionKey,
+    salt: &SessionHandshakeSalt,
+    context: &[u8],
+    tag: &[u8; HANDSHAKE_MAC_LEN],
+) -> bool {
+    key.verify_handshake_mac(salt, context, tag)
 }
 
 impl Drop for SessionKey {
@@ -375,6 +539,14 @@ impl Drop for ZeroizingSessionKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ct_eq_bytes_matches_and_rejects_mismatches() {
+        assert!(ct_eq_bytes(b"0123456789abcdef", b"0123456789abcdef"));
+        assert!(!ct_eq_bytes(b"0123456789abcdef", b"0123456789abcde0"));
+        assert!(!ct_eq_bytes(b"0123456789abcdef", b"0123456789abcde"));
+        assert!(ct_eq_bytes(b"", b""));
+    }
     use crate::wire::{CodecMode, HEADER_LEN};
 
     fn header() -> WireHeader {
@@ -769,5 +941,126 @@ mod tests {
         println!(
             "[BENCH C8-CRYPTO] aead_enc_240b={enc_ns:.1} ns | aead_dec_240b={dec_ns:.1} ns | fb_sign={fb_sign_ns:.1} ns | fb_verify={fb_verify_ns:.1} ns"
         );
+    }
+
+    #[test]
+    fn test_session_handshake_salt_and_mac_deterministic_and_v3_compat() {
+        assert_eq!(HANDSHAKE_SALT_LEN, 16);
+        assert_eq!(HANDSHAKE_MAC_LEN, AEAD_TAG_LEN);
+
+        let key_a = SessionKey::from_pin("4829");
+        let key_b = SessionKey::from_pin("4829");
+        let wrong_key = SessionKey::from_pin("9999");
+
+        let salt_1 = SessionHandshakeSalt::from_bytes([
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED,
+            0xFE, 0x0F,
+        ]);
+        let salt_2 = SessionHandshakeSalt::from_bytes([
+            0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D,
+            0x1E, 0x0F,
+        ]);
+        assert!(!salt_1.is_zero());
+        assert!(SessionHandshakeSalt::from_bytes([0u8; HANDSHAKE_SALT_LEN]).is_zero());
+
+        let ctx = b"audioshare-v3-cap-handshake";
+        let mac_1a = derive_session_handshake_mac(&key_a, &salt_1, ctx);
+        let mac_1b = derive_session_handshake_mac(&key_b, &salt_1, ctx);
+        let mac_2 = derive_session_handshake_mac(&key_a, &salt_2, ctx);
+
+        // Deterministic across peers sharing the same PIN (even with distinct random audio salts)
+        assert_eq!(mac_1a, mac_1b);
+        assert_eq!(mac_1a, key_a.derive_handshake_mac(&salt_1, ctx));
+        assert!(verify_session_handshake_mac(&key_b, &salt_1, ctx, &mac_1a));
+        assert!(key_b.verify_handshake_mac(&salt_1, ctx, &mac_1a));
+
+        // Distinct session salts must produce distinct digests
+        assert_ne!(mac_1a, mac_2);
+        assert!(!verify_session_handshake_mac(&key_a, &salt_2, ctx, &mac_1a));
+
+        // Distinct context and distinct key must produce distinct digests and fail verify
+        let mac_other_ctx = derive_session_handshake_mac(&key_a, &salt_1, b"other-context");
+        assert_ne!(mac_1a, mac_other_ctx);
+        assert!(!verify_session_handshake_mac(
+            &key_a,
+            &salt_1,
+            b"other-context",
+            &mac_1a
+        ));
+        assert!(!verify_session_handshake_mac(&wrong_key, &salt_1, ctx, &mac_1a));
+
+        // Flipping any single bit in the MAC must fail verification
+        for byte_idx in 0..HANDSHAKE_MAC_LEN {
+            let mut tampered = mac_1a;
+            tampered[byte_idx] ^= 0x01;
+            assert!(
+                !verify_session_handshake_mac(&key_a, &salt_1, ctx, &tampered),
+                "tampered handshake MAC byte {byte_idx} must fail verification"
+            );
+        }
+
+        // Generated salts must be non-zero and unique across rapid calls
+        let mut seen = std::collections::HashSet::with_capacity(64);
+        for _ in 0..64 {
+            let s = SessionHandshakeSalt::generate();
+            assert!(!s.is_zero(), "generated handshake salt must be non-zero");
+            assert!(seen.insert(*s.as_bytes()), "generated handshake salt collided");
+        }
+
+        // Existing v3 session auth (audio AEAD + feedback HMAC + host-state HMAC) remains 100% compatible
+        let fb_body = [0x2Au8; CONTROL_FEEDBACK_BODY_LEN];
+        let fb_tag = key_a.sign_feedback(&fb_body, 11);
+        assert!(key_b.verify_feedback(&fb_body, 11, &fb_tag));
+        let hs_body = [0x4Bu8; HOST_STATE_BODY_LEN];
+        let hs_tag = key_a.sign_host_state(&hs_body, 3);
+        assert!(key_b.verify_host_state(&hs_body, 3, &hs_tag));
+    }
+
+    #[test]
+    fn test_bh_pc_h1_verify_handshake_mac_rejects_all_zero_salt() {
+        let key = SessionKey::from_pin("4829");
+        let zero_salt = SessionHandshakeSalt::from_bytes([0u8; HANDSHAKE_SALT_LEN]);
+        assert!(zero_salt.is_zero());
+
+        let ctx = b"audioshare-v3-cap-handshake";
+        let tag_for_zero = key.derive_handshake_mac(&zero_salt, ctx);
+        assert!(
+            !key.verify_handshake_mac(&zero_salt, ctx, &tag_for_zero),
+            "verify_handshake_mac must reject all-zero SessionHandshakeSalt"
+        );
+        assert!(
+            !verify_session_handshake_mac(&key, &zero_salt, ctx, &tag_for_zero),
+            "verify_session_handshake_mac must reject all-zero SessionHandshakeSalt"
+        );
+
+        let mut minimal_nonzero = [0u8; HANDSHAKE_SALT_LEN];
+        minimal_nonzero[HANDSHAKE_SALT_LEN - 1] = 0x01;
+        let nonzero_salt = SessionHandshakeSalt::from_bytes(minimal_nonzero);
+        assert!(!nonzero_salt.is_zero());
+        let tag_nonzero = key.derive_handshake_mac(&nonzero_salt, ctx);
+        assert!(key.verify_handshake_mac(&nonzero_salt, ctx, &tag_nonzero));
+        assert!(verify_session_handshake_mac(&key, &nonzero_salt, ctx, &tag_nonzero));
+    }
+
+    #[test]
+    fn test_stab1_sign_and_verify_bye_seq_bound_and_rejects_zero() {
+        let key = SessionKey::from_pin("4829");
+        let wrong_key = SessionKey::from_pin("9999");
+
+        // bye_seq == 0 is always rejected even with a matching tag.
+        let zero_tag = key.sign_bye(0);
+        assert!(!key.verify_bye(0, &zero_tag));
+
+        // Non-zero bye_seq verifies under the matching key and fails under wrong seq / key / tampered tag.
+        let tag_42 = key.sign_bye(42);
+        let tag_43 = key.sign_bye(43);
+        assert_ne!(tag_42, tag_43);
+        assert!(key.verify_bye(42, &tag_42));
+        assert!(!key.verify_bye(43, &tag_42));
+        assert!(!wrong_key.verify_bye(42, &tag_42));
+
+        let mut tampered = tag_42;
+        tampered[0] ^= 0x80;
+        assert!(!key.verify_bye(42, &tampered));
     }
 }

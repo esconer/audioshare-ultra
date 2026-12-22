@@ -1,4 +1,6 @@
-use crate::crypto::{SessionKey, AEAD_TAG_LEN, NONCE_SALT_LEN};
+use crate::crypto::{
+    SessionHandshakeSalt, SessionKey, AEAD_TAG_LEN, HANDSHAKE_SALT_LEN, NONCE_SALT_LEN,
+};
 use crate::lpc_lossless::QualityProfile;
 use crate::MAX_SAFE_UDP_PAYLOAD;
 
@@ -9,6 +11,11 @@ pub const WIRE_MAGIC: u8 = 0xA5;
 pub const WIRE_MAGIC_V2: u8 = 0xA4;
 /// Wire v3 header length: 16-byte AAD-protected body + 2-byte CRC-16-CCITT.
 pub const HEADER_LEN: usize = 18;
+/// `WireHeader` flags bit 6: payload is encrypted with ChaCha20-Poly1305 AEAD.
+pub const WIRE_FLAG_ENCRYPTED: u8 = 0x40;
+/// `WireHeader` flags bit 7: peer advertises protocol capability extensions
+/// (reserved in v3 `0xA5` headers; backward-compatible with legacy v3 decoders).
+pub const WIRE_FLAG_CAPABILITY_EXT: u8 = 0x80;
 /// Length of the AAD-protected prefix of [`WireHeader`] (bytes `0..16`).
 pub const HEADER_AAD_LEN: usize = 16;
 /// Encrypted trailer: 4-byte per-session salt + 16-byte Poly1305 tag.
@@ -346,6 +353,169 @@ impl HostStatePacket {
     }
 }
 
+/// Wire extension capability negotiation magic (`ASULCAP1`).
+pub const CONTROL_MAGIC_CAPABILITY: &[u8; 8] = b"ASULCAP1";
+/// Current `ASULCAP1` capability negotiation protocol version.
+pub const CAPABILITY_PROTOCOL_VERSION: u8 = 1;
+/// Length of the authenticated `ASULCAP1` body prefix before `session_salt` and `auth_tag`.
+pub const CAPABILITY_BODY_LEN: usize = 16;
+/// Total fixed length of an `ASULCAP1` [`CapabilityPacket`] (16 B body + 16 B salt + 16 B tag).
+pub const CAPABILITY_LEN: usize = CAPABILITY_BODY_LEN + HANDSHAKE_SALT_LEN + AEAD_TAG_LEN;
+/// `CapabilityPacket` `role_flags` bit 0: packet originated from the host.
+pub const CAPABILITY_ROLE_HOST: u8 = 0x01;
+/// `CapabilityPacket` `role_flags` bit 1: packet is an acknowledgment reply.
+pub const CAPABILITY_ROLE_ACK: u8 = 0x02;
+const CAPABILITY_ROLE_KNOWN_MASK: u8 = CAPABILITY_ROLE_HOST | CAPABILITY_ROLE_ACK;
+
+/// Capability bit 0: peer supports `ASULCAP1` wire extension negotiation (`0x80`).
+pub const CAP_EXT_NEGOTIATION: u32 = 1 << 0;
+/// Capability bit 1: reserved for future `ASULVID1` video extension.
+pub const CAP_ASULVID1: u32 = 1 << 1;
+/// Capability bit 2: reserved for future SPAKE2 key exchange.
+pub const CAP_SPAKE2: u32 = 1 << 2;
+/// Capability bit 3: reserved for future Golomb-Rice LPC coding.
+pub const CAP_GOLOMB_RICE_LPC: u32 = 1 << 3;
+/// Capability bits advertised by this build.
+pub const LOCAL_SUPPORTED_CAPS: u32 = CAP_EXT_NEGOTIATION;
+
+/// Compute the mutually supported capability bitmask between local and peer.
+#[inline]
+pub const fn negotiate_capabilities(local: u32, peer: u32) -> u32 {
+    local & peer
+}
+
+/// 48-Byte Wire Extension Capability Negotiation Packet (`ASULCAP1`).
+///
+/// Layout:
+/// `[magic: 8B | cap_version: u8 | role_flags: u8 | reserved: u16 (0) | cap_bits: u32 BE | session_salt: 16B | auth_tag: 16B]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityPacket {
+    /// Protocol version (must be non-zero).
+    pub cap_version: u8,
+    /// `true` when sent by the host (`role_flags` bit 0).
+    pub is_host: bool,
+    /// `true` when sent as an acknowledgment reply (`role_flags` bit 1).
+    pub is_ack: bool,
+    /// Bitmask of advertised or negotiated `CAP_*` flags.
+    pub cap_bits: u32,
+    /// Per-message 16-byte handshake salt (must be non-zero when authenticated).
+    pub session_salt: [u8; HANDSHAKE_SALT_LEN],
+    /// 128-bit truncated `ASULHSK3-MAC` tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl CapabilityPacket {
+    /// Construct a new capability packet with zeroed salt and tag.
+    #[inline]
+    pub const fn new(is_host: bool, is_ack: bool, cap_bits: u32) -> Self {
+        Self {
+            cap_version: CAPABILITY_PROTOCOL_VERSION,
+            is_host,
+            is_ack,
+            cap_bits,
+            session_salt: [0u8; HANDSHAKE_SALT_LEN],
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        }
+    }
+
+    #[inline]
+    pub const fn role_flags(&self) -> u8 {
+        (if self.is_host {
+            CAPABILITY_ROLE_HOST
+        } else {
+            0
+        }) | (if self.is_ack { CAPABILITY_ROLE_ACK } else { 0 })
+    }
+
+    /// Serialize this packet into a fixed 48-byte buffer without modifying `session_salt` or `auth_tag`.
+    pub fn encode(&self, out: &mut [u8; CAPABILITY_LEN]) {
+        out[0..8].copy_from_slice(CONTROL_MAGIC_CAPABILITY);
+        out[8] = self.cap_version;
+        out[9] = self.role_flags();
+        out[10] = 0;
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.cap_bits.to_be_bytes());
+        out[16..32].copy_from_slice(&self.session_salt);
+        out[32..48].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Serialize and optionally authenticate this packet using `ASULHSK3-MAC`.
+    ///
+    /// When `session_key` is `Some(k)`, a non-zero `SessionHandshakeSalt` is guaranteed
+    /// (generating a fresh CSPRNG salt if `self.session_salt` is all zeros) and bytes
+    /// `0..16` are authenticated with `k.derive_handshake_mac`. When `None`, `auth_tag`
+    /// is explicitly zeroed.
+    pub fn encode_signed(&self, session_key: Option<&SessionKey>, out: &mut [u8; CAPABILITY_LEN]) {
+        self.encode(out);
+        if let Some(key) = session_key {
+            let salt = if self.session_salt == [0u8; HANDSHAKE_SALT_LEN] {
+                SessionHandshakeSalt::generate()
+            } else {
+                SessionHandshakeSalt::from_bytes(self.session_salt)
+            };
+            out[16..32].copy_from_slice(salt.as_bytes());
+            let tag = key.derive_handshake_mac(&salt, &out[..CAPABILITY_BODY_LEN]);
+            out[32..48].copy_from_slice(&tag);
+        } else {
+            out[32..48].copy_from_slice(&[0u8; AEAD_TAG_LEN]);
+        }
+    }
+
+    /// Decode an `ASULCAP1` frame without cryptographic verification.
+    ///
+    /// Rejects wrong length, unknown magic, `cap_version == 0`, unknown `role_flags`
+    /// bits (`> 0x03`), and non-zero `reserved` bytes.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != CAPABILITY_LEN || &buf[0..8] != CONTROL_MAGIC_CAPABILITY {
+            return None;
+        }
+        let cap_version = buf[8];
+        if cap_version == 0 {
+            return None;
+        }
+        let role_flags = buf[9];
+        if (role_flags & !CAPABILITY_ROLE_KNOWN_MASK) != 0 {
+            return None;
+        }
+        if buf[10] != 0 || buf[11] != 0 {
+            return None;
+        }
+        let cap_bits = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let mut session_salt = [0u8; HANDSHAKE_SALT_LEN];
+        session_salt.copy_from_slice(&buf[16..32]);
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[32..48]);
+        Some(Self {
+            cap_version,
+            is_host: (role_flags & CAPABILITY_ROLE_HOST) != 0,
+            is_ack: (role_flags & CAPABILITY_ROLE_ACK) != 0,
+            cap_bits,
+            session_salt,
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify an `ASULCAP1` frame against `session_key`.
+    ///
+    /// When `session_key` is `Some(k)`, requires a non-zero `session_salt` and a valid
+    /// `ASULHSK3-MAC` tag over bytes `0..16`. When `None`, requires an all-zero `auth_tag`.
+    pub fn decode_verified(buf: &[u8], session_key: Option<&SessionKey>) -> Option<Self> {
+        let pkt = Self::decode(buf)?;
+        if let Some(key) = session_key {
+            let salt = SessionHandshakeSalt::from_bytes(pkt.session_salt);
+            if salt.is_zero() {
+                return None;
+            }
+            if !key.verify_handshake_mac(&salt, &buf[..CAPABILITY_BODY_LEN], &pkt.auth_tag) {
+                return None;
+            }
+        } else if pkt.auth_tag != [0u8; AEAD_TAG_LEN] {
+            return None;
+        }
+        Some(pkt)
+    }
+}
+
 /// Detect a legacy protocol v2 (`ASULCTR2`, >= 36 B) feedback packet so hosts
 /// can surface an "Update app to v1.1" version-mismatch banner instead of
 /// silently dropping control traffic.
@@ -443,6 +613,49 @@ impl FeedbackReplayWindow {
         }
         // Older than the window.
         false
+    }
+
+    /// Returns `true` when no authenticated feedback sequence has been accepted yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bitmap == 0
+    }
+
+    /// Returns `true` when `self` has a strictly higher replay watermark than `other`.
+    /// Any active window (`bitmap != 0`) is ahead of an empty default window (`bitmap == 0`).
+    #[inline]
+    pub fn is_ahead_of(&self, other: &Self) -> bool {
+        if self.bitmap == 0 {
+            return false;
+        }
+        if other.bitmap == 0 {
+            return true;
+        }
+        (self.max_seq.wrapping_sub(other.max_seq) as i32) > 0
+    }
+
+    /// Merges another replay window into `self`, keeping the highest watermark
+    /// and unioning seen bitmaps across overlapping sequence windows.
+    #[inline]
+    pub fn merge_watermark(&mut self, other: Self) {
+        if other.bitmap == 0 {
+            return;
+        }
+        if self.bitmap == 0 {
+            *self = other;
+            return;
+        }
+        if other.is_ahead_of(self) {
+            let delta = other.max_seq.wrapping_sub(self.max_seq);
+            let shifted_self = if delta < 64 { self.bitmap << delta } else { 0 };
+            self.max_seq = other.max_seq;
+            self.bitmap = other.bitmap | shifted_self;
+        } else {
+            let delta = self.max_seq.wrapping_sub(other.max_seq);
+            if delta < 64 {
+                self.bitmap |= other.bitmap << delta;
+            }
+        }
     }
 }
 
@@ -617,11 +830,34 @@ impl WireHeader {
         Self::compute_crc16_lut(bytes_16)
     }
 
+    /// Compute the serialized v3 `flags` byte (`hdr[1]`), optionally setting
+    /// [`WIRE_FLAG_CAPABILITY_EXT`] (bit 7 / `0x80`).
+    #[inline]
+    pub const fn flags_byte(&self, has_capability_ext: bool) -> u8 {
+        ((self.mode as u8) & 0x07)
+            | ((self.subframe_count & 0x07) << 3)
+            | if self.encrypted {
+                WIRE_FLAG_ENCRYPTED
+            } else {
+                0
+            }
+            | if has_capability_ext {
+                WIRE_FLAG_CAPABILITY_EXT
+            } else {
+                0
+            }
+    }
+
     #[inline]
     pub fn encode(&self, out: &mut [u8; HEADER_LEN]) {
-        let flags = ((self.mode as u8) & 0x07)
-            | ((self.subframe_count & 0x07) << 3)
-            | ((self.encrypted as u8) << 6);
+        self.encode_with_capability_ext(false, out);
+    }
+
+    /// Encode this header with explicit control over bit 7
+    /// ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`).
+    #[inline]
+    pub fn encode_with_capability_ext(&self, has_capability_ext: bool, out: &mut [u8; HEADER_LEN]) {
+        let flags = self.flags_byte(has_capability_ext);
 
         // Build the 16-byte AAD header as a single u128 so CRC-16's 16-byte SIMD load
         // avoids a store-to-load forwarding stall from split 8-byte stores.
@@ -644,6 +880,13 @@ impl WireHeader {
 
     #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with_capability_ext(buf).map(|(header, _)| header)
+    }
+
+    /// Decode a v3 wire header and return `(header, has_capability_ext)` where
+    /// `has_capability_ext` reflects `flags & WIRE_FLAG_CAPABILITY_EXT != 0`.
+    #[inline]
+    pub fn decode_with_capability_ext(buf: &[u8]) -> Result<(Self, bool), WireError> {
         if buf.len() < HEADER_LEN {
             return Err(WireError::PacketTooShort);
         }
@@ -671,7 +914,8 @@ impl WireHeader {
         if subframe_count > 4 || (mode != CodecMode::SilenceHeartbeat && subframe_count == 0) {
             return Err(WireError::InvalidSubframeCount);
         }
-        let encrypted = (flags & 0x40) != 0;
+        let encrypted = (flags & WIRE_FLAG_ENCRYPTED) != 0;
+        let has_capability_ext = (flags & WIRE_FLAG_CAPABILITY_EXT) != 0;
 
         let w0 = u64::from_be_bytes([
             hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
@@ -701,24 +945,37 @@ impl WireHeader {
             return Err(WireError::PayloadLengthMismatch);
         }
 
-        Ok(Self {
-            mode,
-            subframe_count,
-            encrypted,
-            sequence,
-            tx_timestamp_us,
-            primary_len,
-            fec_n1_len,
-            fec_n2_len,
-            host_volume,
-            stream_id,
-            header_crc16: actual_crc,
-        })
+        Ok((
+            Self {
+                mode,
+                subframe_count,
+                encrypted,
+                sequence,
+                tx_timestamp_us,
+                primary_len,
+                fec_n1_len,
+                fec_n2_len,
+                host_volume,
+                stream_id,
+                header_crc16: actual_crc,
+            },
+            has_capability_ext,
+        ))
+    }
+
+    /// Validate a v3 datagram header and return whether bit 7
+    /// ([`WIRE_FLAG_CAPABILITY_EXT`]) is set.
+    #[inline]
+    pub fn has_capability_ext(buf: &[u8]) -> Result<bool, WireError> {
+        Self::decode_with_capability_ext(buf).map(|(_, cap)| cap)
     }
 }
 
 pub struct ParsedPacket<'a> {
     pub header: WireHeader,
+    /// Whether bit 7 ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`) was set in the
+    /// authenticated v3 wire header flags byte.
+    pub has_capability_ext: bool,
     pub primary_payload: &'a [u8],
     pub fec_n1_payload: &'a [u8],
     pub fec_n2_payload: &'a [u8],
@@ -727,7 +984,7 @@ pub struct ParsedPacket<'a> {
 impl<'a> ParsedPacket<'a> {
     #[inline]
     pub fn parse(datagram: &'a [u8]) -> Result<Self, WireError> {
-        let header = WireHeader::decode(datagram)?;
+        let (header, has_capability_ext) = WireHeader::decode_with_capability_ext(datagram)?;
         if header.encrypted {
             return Err(WireError::AuthenticationFailed);
         }
@@ -738,6 +995,7 @@ impl<'a> ParsedPacket<'a> {
 
         Ok(Self {
             header,
+            has_capability_ext,
             primary_payload: &datagram[p_start..p_end],
             fec_n1_payload: &datagram[p_end..f1_end],
             fec_n2_payload: &datagram[f1_end..f2_end],
@@ -750,7 +1008,7 @@ impl<'a> ParsedPacket<'a> {
         datagram: &'a mut [u8],
         session_key: Option<&SessionKey>,
     ) -> Result<Self, WireError> {
-        let header = WireHeader::decode(datagram)?;
+        let (header, has_capability_ext) = WireHeader::decode_with_capability_ext(datagram)?;
         let payload_len = (header.primary_len as usize)
             + (header.fec_n1_len as usize)
             + (header.fec_n2_len as usize);
@@ -788,6 +1046,7 @@ impl<'a> ParsedPacket<'a> {
 
         Ok(Self {
             header,
+            has_capability_ext,
             primary_payload: &datagram[p_start..p_end],
             fec_n1_payload: &datagram[p_end..f1_end],
             fec_n2_payload: &datagram[f1_end..f2_end],
@@ -806,7 +1065,21 @@ pub fn pack_datagram(
 }
 
 pub fn pack_datagram_with_key(
+    header: WireHeader,
+    primary: &[u8],
+    fec_n1: &[u8],
+    fec_n2: &[u8],
+    session_key: Option<&SessionKey>,
+    out_buf: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+) -> Result<usize, WireError> {
+    pack_datagram_with_capabilities(header, false, primary, fec_n1, fec_n2, session_key, out_buf)
+}
+
+/// Pack and optionally AEAD-encrypt a v3 datagram while controlling bit 7
+/// ([`WIRE_FLAG_CAPABILITY_EXT`], `0x80`) in the authenticated header flags byte.
+pub fn pack_datagram_with_capabilities(
     mut header: WireHeader,
+    has_capability_ext: bool,
     primary: &[u8],
     fec_n1: &[u8],
     fec_n2: &[u8],
@@ -820,7 +1093,11 @@ pub fn pack_datagram_with_key(
     }
     header.encrypted = session_key.is_some();
     let mac_extra = if header.encrypted { MAC_TAG_LEN } else { 0 };
-    let total_len = HEADER_LEN + primary.len() + fec_n1.len() + fec_n2.len() + mac_extra;
+    let total_len = HEADER_LEN
+        .saturating_add(primary.len())
+        .saturating_add(fec_n1.len())
+        .saturating_add(fec_n2.len())
+        .saturating_add(mac_extra);
 
     if total_len > MAX_SAFE_UDP_PAYLOAD {
         return Err(WireError::PacketExceedsMtu);
@@ -832,7 +1109,7 @@ pub fn pack_datagram_with_key(
 
     {
         let hdr_slot: &mut [u8; HEADER_LEN] = (&mut out_buf[..HEADER_LEN]).try_into().unwrap();
-        header.encode(hdr_slot);
+        header.encode_with_capability_ext(has_capability_ext, hdr_slot);
     }
 
     let mut cursor = HEADER_LEN;
@@ -1819,5 +2096,475 @@ mod tests {
         tampered[8] = StreamPreset::Audiophile.as_u8();
         assert!(HostStatePacket::decode_verified(&tampered, Some(&key)).is_none());
         assert!(HostStatePacket::decode_verified(&signed[..HOST_STATE_LEN - 1], Some(&key)).is_none());
+    }
+
+    #[test]
+    fn bug_proto_02_wire_header_capability_ext_bit_roundtrip_and_v3_compat() {
+        assert_eq!(WIRE_FLAG_ENCRYPTED, 0x40);
+        assert_eq!(WIRE_FLAG_CAPABILITY_EXT, 0x80);
+
+        let key = SessionKey::from_pin("7419");
+        let primary = [0x3Cu8; 120];
+        let fec1 = [0x5Au8; 45];
+        let fec2 = [0xA5u8; 30];
+
+        for &encrypted in &[false, true] {
+            for &cap_ext in &[false, true] {
+                let hdr = WireHeader {
+                    mode: CodecMode::OpusRld,
+                    subframe_count: 3,
+                    encrypted,
+                    sequence: 0xBEEF,
+                    tx_timestamp_us: 0x1234_5678,
+                    primary_len: primary.len() as u16,
+                    fec_n1_len: fec1.len() as u16,
+                    fec_n2_len: fec2.len() as u16,
+                    host_volume: 87,
+                    stream_id: 19,
+                    header_crc16: 0,
+                };
+
+                let mut raw_hdr = [0u8; HEADER_LEN];
+                hdr.encode_with_capability_ext(cap_ext, &mut raw_hdr);
+                assert_eq!(
+                    (raw_hdr[1] & WIRE_FLAG_CAPABILITY_EXT) != 0,
+                    cap_ext,
+                    "bit 7 (0x80) must reflect cap_ext={cap_ext}"
+                );
+                assert_eq!(
+                    (raw_hdr[1] & WIRE_FLAG_ENCRYPTED) != 0,
+                    encrypted,
+                    "bit 6 (0x40) must reflect encrypted={encrypted}"
+                );
+                assert_eq!(raw_hdr[1], hdr.flags_byte(cap_ext));
+
+                let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let active_key = encrypted.then_some(&key);
+                let len = pack_datagram_with_capabilities(
+                    hdr,
+                    cap_ext,
+                    &primary,
+                    &fec1,
+                    &fec2,
+                    active_key,
+                    &mut dgram,
+                )
+                .expect("pack_datagram_with_capabilities");
+
+                // Header-level decode_with_capability_ext & has_capability_ext
+                let (decoded_hdr, decoded_cap) =
+                    WireHeader::decode_with_capability_ext(&dgram[..len])
+                        .expect("decode_with_capability_ext");
+                assert_eq!(decoded_cap, cap_ext);
+                assert_eq!(
+                    WireHeader::has_capability_ext(&dgram[..len]),
+                    Ok(cap_ext)
+                );
+                assert_eq!(decoded_hdr.mode, CodecMode::OpusRld);
+                assert_eq!(decoded_hdr.subframe_count, 3);
+                assert_eq!(decoded_hdr.encrypted, encrypted);
+                assert_eq!(decoded_hdr.sequence, 0xBEEF);
+                assert_eq!(decoded_hdr.tx_timestamp_us, 0x1234_5678);
+                assert_eq!(decoded_hdr.host_volume, 87);
+                assert_eq!(decoded_hdr.stream_id, 19);
+
+                // Backward compatibility: legacy v3 WireHeader::decode still succeeds
+                let legacy_decoded =
+                    WireHeader::decode(&dgram[..len]).expect("legacy v3 decode must accept 0x80");
+                assert_eq!(legacy_decoded, decoded_hdr);
+
+                // Full ParsedPacket round-trip
+                let mut rx = dgram;
+                let parsed = if encrypted {
+                    ParsedPacket::parse_and_decrypt(&mut rx[..len], Some(&key))
+                        .expect("decrypt with cap_ext")
+                } else {
+                    ParsedPacket::parse(&rx[..len]).expect("parse with cap_ext")
+                };
+                assert_eq!(parsed.has_capability_ext, cap_ext);
+                assert_eq!(parsed.primary_payload, &primary);
+                assert_eq!(parsed.fec_n1_payload, &fec1);
+                assert_eq!(parsed.fec_n2_payload, &fec2);
+
+                // AEAD must authenticate bit 7 (0x80) even if CRC-16 is repaired
+                if encrypted {
+                    let mut tampered = dgram;
+                    tampered[1] ^= WIRE_FLAG_CAPABILITY_EXT;
+                    let repaired_crc = WireHeader::compute_crc16(
+                        tampered[..HEADER_AAD_LEN].try_into().unwrap(),
+                    )
+                    .to_be_bytes();
+                    tampered[16] = repaired_crc[0];
+                    tampered[17] = repaired_crc[1];
+                    assert_eq!(
+                        ParsedPacket::parse_and_decrypt(&mut tampered[..len], Some(&key)).err(),
+                        Some(WireError::AuthenticationFailed),
+                        "flipping capability bit 0x80 must fail AEAD auth"
+                    );
+                }
+            }
+        }
+
+        // Legacy WireHeader::encode must always keep bit 7 cleared (0x00)
+        let mut legacy_hdr_buf = [0u8; HEADER_LEN];
+        let h = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 2,
+            encrypted: false,
+            sequence: 7,
+            tx_timestamp_us: 99,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        h.encode(&mut legacy_hdr_buf);
+        assert_eq!(legacy_hdr_buf[1] & WIRE_FLAG_CAPABILITY_EXT, 0);
+    }
+
+    #[test]
+    fn t01_capability_packet_roundtrip_auth_and_malformed_rejection() {
+        assert_eq!(CONTROL_MAGIC_CAPABILITY, b"ASULCAP1");
+        assert_eq!(CAPABILITY_PROTOCOL_VERSION, 1);
+        assert_eq!(CAPABILITY_BODY_LEN, 16);
+        assert_eq!(CAPABILITY_LEN, 48);
+        assert_eq!(CAP_EXT_NEGOTIATION, 1 << 0);
+        assert_eq!(CAP_ASULVID1, 1 << 1);
+        assert_eq!(CAP_SPAKE2, 1 << 2);
+        assert_eq!(CAP_GOLOMB_RICE_LPC, 1 << 3);
+        assert_eq!(LOCAL_SUPPORTED_CAPS, CAP_EXT_NEGOTIATION);
+
+        // Capability negotiation truth table
+        assert_eq!(negotiate_capabilities(0, 0), 0);
+        assert_eq!(negotiate_capabilities(CAP_EXT_NEGOTIATION, 0), 0);
+        assert_eq!(
+            negotiate_capabilities(CAP_EXT_NEGOTIATION, CAP_EXT_NEGOTIATION | CAP_ASULVID1),
+            CAP_EXT_NEGOTIATION
+        );
+        assert_eq!(
+            negotiate_capabilities(
+                CAP_EXT_NEGOTIATION | CAP_SPAKE2,
+                CAP_ASULVID1 | CAP_SPAKE2 | CAP_GOLOMB_RICE_LPC
+            ),
+            CAP_SPAKE2
+        );
+
+        let key = SessionKey::from_pin("8421");
+        let wrong_key = SessionKey::from_pin("0000");
+
+        // Signed roundtrip across all 4 valid role combinations
+        for &(is_host, is_ack) in &[(false, false), (true, false), (false, true), (true, true)] {
+            let pkt = CapabilityPacket::new(
+                is_host,
+                is_ack,
+                CAP_EXT_NEGOTIATION | CAP_ASULVID1 | CAP_GOLOMB_RICE_LPC,
+            );
+            let mut buf = [0u8; CAPABILITY_LEN];
+            pkt.encode_signed(Some(&key), &mut buf);
+            // Auto-generated salt must be non-zero
+            assert_ne!(&buf[16..32], &[0u8; HANDSHAKE_SALT_LEN]);
+            assert_eq!(&buf[10..12], &[0, 0]);
+
+            let decoded = CapabilityPacket::decode_verified(&buf, Some(&key))
+                .expect("valid signed ASULCAP1 must decode");
+            assert_eq!(decoded.cap_version, CAPABILITY_PROTOCOL_VERSION);
+            assert_eq!(decoded.is_host, is_host);
+            assert_eq!(decoded.is_ack, is_ack);
+            assert_eq!(
+                decoded.cap_bits,
+                CAP_EXT_NEGOTIATION | CAP_ASULVID1 | CAP_GOLOMB_RICE_LPC
+            );
+            assert_eq!(decoded.session_salt, buf[16..32]);
+
+            // Wrong key must reject
+            assert!(CapabilityPacket::decode_verified(&buf, Some(&wrong_key)).is_none());
+            // Unencrypted verifier must reject non-zero MAC
+            assert!(CapabilityPacket::decode_verified(&buf, None).is_none());
+        }
+
+        // Single-bit flip in ANY of the 48 bytes must fail verified decode
+        let pkt = CapabilityPacket::new(false, false, LOCAL_SUPPORTED_CAPS);
+        let mut signed = [0u8; CAPABILITY_LEN];
+        pkt.encode_signed(Some(&key), &mut signed);
+        for idx in 0..CAPABILITY_LEN {
+            let mut tampered = signed;
+            tampered[idx] ^= 0x01;
+            assert!(
+                CapabilityPacket::decode_verified(&tampered, Some(&key)).is_none(),
+                "flipping byte {idx} of signed ASULCAP1 must fail verification"
+            );
+        }
+
+        // Zero salt must be rejected even if MAC was computed over zero salt
+        let zero_salt = SessionHandshakeSalt::from_bytes([0u8; HANDSHAKE_SALT_LEN]);
+        let mut zero_salt_buf = signed;
+        zero_salt_buf[16..32].copy_from_slice(&[0u8; HANDSHAKE_SALT_LEN]);
+        let forged_tag = key.derive_handshake_mac(&zero_salt, &zero_salt_buf[..CAPABILITY_BODY_LEN]);
+        zero_salt_buf[32..48].copy_from_slice(&forged_tag);
+        assert!(CapabilityPacket::decode_verified(&zero_salt_buf, Some(&key)).is_none());
+
+        // Unsigned roundtrip requires all-zero auth_tag
+        let mut unsigned = [0u8; CAPABILITY_LEN];
+        pkt.encode_signed(None, &mut unsigned);
+        assert_eq!(&unsigned[32..48], &[0u8; AEAD_TAG_LEN]);
+        let dec_unsigned = CapabilityPacket::decode_verified(&unsigned, None)
+            .expect("unsigned ASULCAP1 must decode when no key is set");
+        assert_eq!(dec_unsigned.cap_bits, LOCAL_SUPPORTED_CAPS);
+        // Keyed receiver must reject unsigned packet
+        assert!(CapabilityPacket::decode_verified(&unsigned, Some(&key)).is_none());
+
+        // Malformed lengths
+        assert!(CapabilityPacket::decode(&unsigned[..CAPABILITY_LEN - 1]).is_none());
+        let mut too_long = [0u8; CAPABILITY_LEN + 1];
+        too_long[..CAPABILITY_LEN].copy_from_slice(&unsigned);
+        assert!(CapabilityPacket::decode(&too_long).is_none());
+
+        // Bad magic
+        let mut bad_magic = unsigned;
+        bad_magic[7] = b'2';
+        assert!(CapabilityPacket::decode(&bad_magic).is_none());
+
+        // cap_version == 0
+        let mut zero_ver = unsigned;
+        zero_ver[8] = 0;
+        assert!(CapabilityPacket::decode(&zero_ver).is_none());
+
+        // Unknown role_flags bits (> 0x03)
+        for bad_role in [0x04u8, 0x08, 0x80, 0xFF] {
+            let mut bad = unsigned;
+            bad[9] = bad_role;
+            assert!(CapabilityPacket::decode(&bad).is_none());
+        }
+
+        // Non-zero reserved bytes
+        let mut bad_res_lo = unsigned;
+        bad_res_lo[10] = 1;
+        assert!(CapabilityPacket::decode(&bad_res_lo).is_none());
+        let mut bad_res_hi = unsigned;
+        bad_res_hi[11] = 1;
+        assert!(CapabilityPacket::decode(&bad_res_hi).is_none());
+
+        // Non-zero auth_tag rejected when session_key is None
+        let mut bad_tag_unsigned = unsigned;
+        bad_tag_unsigned[47] = 1;
+        assert!(CapabilityPacket::decode_verified(&bad_tag_unsigned, None).is_none());
+    }
+
+    #[test]
+    fn feedback_replay_window_merge_watermark_preserves_overlapping_bits() {
+        // Ahead window {20} merged with behind window {18, 15} in both directions
+        // must preserve all three seen sequence numbers.
+        let mut ahead = FeedbackReplayWindow::default();
+        assert!(ahead.check_and_accept(true, 20));
+
+        let mut behind = FeedbackReplayWindow::default();
+        assert!(behind.check_and_accept(true, 18));
+        assert!(behind.check_and_accept(true, 15));
+
+        let mut a_into_b = behind;
+        a_into_b.merge_watermark(ahead);
+        assert!(!a_into_b.check_and_accept(true, 20), "seq 20 must be rejected after merge");
+        assert!(!a_into_b.check_and_accept(true, 18), "seq 18 must be preserved after merge");
+        assert!(!a_into_b.check_and_accept(true, 15), "seq 15 must be preserved after merge");
+        assert!(a_into_b.check_and_accept(true, 19), "unseen seq 19 must still be accepted");
+
+        let mut b_into_a = ahead;
+        b_into_a.merge_watermark(behind);
+        assert!(!b_into_a.check_and_accept(true, 20), "seq 20 must be rejected after reverse merge");
+        assert!(!b_into_a.check_and_accept(true, 18), "seq 18 must be preserved after reverse merge");
+        assert!(!b_into_a.check_and_accept(true, 15), "seq 15 must be preserved after reverse merge");
+        assert!(b_into_a.check_and_accept(true, 19), "unseen seq 19 must still be accepted");
+    }
+
+    #[test]
+    fn pack_datagram_with_capabilities_rejects_oversized_slices() {
+        let mut out_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+        let hdr = WireHeader {
+            mode: CodecMode::StudioLosslessLpc,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: 1,
+            tx_timestamp_us: 0,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 1,
+            header_crc16: 0,
+        };
+        let oversized = vec![0u8; MAX_SAFE_UDP_PAYLOAD];
+        assert_eq!(
+            pack_datagram_with_capabilities(hdr, false, &oversized, &[], &[], None, &mut out_buf),
+            Err(WireError::PacketExceedsMtu)
+        );
+        let key = SessionKey::from_pin("4829");
+        let max_plain = vec![0u8; MAX_SAFE_UDP_PAYLOAD - HEADER_LEN];
+        assert_eq!(
+            pack_datagram_with_capabilities(
+                hdr,
+                true,
+                &max_plain,
+                &[],
+                &[],
+                Some(&key),
+                &mut out_buf
+            ),
+            Err(WireError::PacketExceedsMtu)
+        );
+        // Split across primary, fec_n1, and fec_n2 to exercise all saturating additions.
+        assert_eq!(
+            pack_datagram_with_capabilities(
+                hdr,
+                false,
+                &max_plain,
+                &[1u8],
+                &[2u8],
+                None,
+                &mut out_buf
+            ),
+            Err(WireError::PacketExceedsMtu)
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_feedback_seq_zero_rejected() {
+        let mut w = FeedbackReplayWindow::default();
+        assert!(w.is_empty());
+        assert!(!w.check_and_accept(true, 0));
+        assert!(w.is_empty());
+    }
+
+    #[kani::proof]
+    fn kani_feedback_replay_rejected() {
+        let mut w = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        kani::assume(s1 != 0);
+        assert!(w.check_and_accept(true, s1));
+        assert!(!w.is_empty());
+        assert!(!w.check_and_accept(true, s1));
+
+        let delta: u32 = kani::any();
+        kani::assume(delta >= 1 && delta < 64);
+        let s2 = s1.wrapping_add(delta);
+        kani::assume(s2 != 0);
+        assert!(w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s1));
+        assert!(!w.check_and_accept(true, s2));
+    }
+
+    #[kani::proof]
+    fn kani_feedback_jump_resets_bitmap() {
+        let mut w = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        kani::assume(s1 != 0);
+        assert!(w.check_and_accept(true, s1));
+
+        let jump: u32 = kani::any();
+        kani::assume(jump >= 64 && jump <= i32::MAX as u32);
+        let s2 = s1.wrapping_add(jump);
+        kani::assume(s2 != 0);
+        assert!(w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s1));
+    }
+
+    #[kani::proof]
+    fn kani_feedback_merge_watermark() {
+        let mut a = FeedbackReplayWindow::default();
+        let mut b = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        let off: u32 = kani::any();
+        kani::assume(s1 != 0 && off >= 1 && off < 32);
+        let s2 = s1.wrapping_add(off);
+        kani::assume(s2 != 0);
+        assert!(a.check_and_accept(true, s1));
+        assert!(b.check_and_accept(true, s2));
+        a.merge_watermark(b);
+        assert!(!a.check_and_accept(true, s1));
+        assert!(!a.check_and_accept(true, s2));
+    }
+
+    #[kani::proof]
+    fn kani_dtx_silent_pre_dtx_guard_partition() {
+        let max_seq: u16 = kani::any();
+        let base_seq: u16 = kani::any();
+        let is_pre_dtx = (base_seq.wrapping_sub(max_seq) as i16) < 0;
+        let dist = base_seq.wrapping_sub(max_seq);
+        if dist == 0 || dist <= 32767 {
+            assert!(!is_pre_dtx);
+        } else {
+            assert!(is_pre_dtx);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_wire_header_roundtrip() {
+        let mode_raw: u8 = kani::any();
+        let Some(mode) = CodecMode::from_u8(mode_raw) else {
+            return;
+        };
+        let subframe_count: u8 = kani::any();
+        kani::assume((1..=4).contains(&subframe_count));
+        let primary_len: u16 = kani::any();
+        let fec_n1_len: u16 = kani::any();
+        let fec_n2_len: u16 = kani::any();
+        let encrypted: bool = kani::any();
+        kani::assume(
+            (primary_len as usize) + (fec_n1_len as usize) + (fec_n2_len as usize) <= 16
+        );
+        let hdr = WireHeader {
+            mode,
+            subframe_count,
+            encrypted,
+            sequence: kani::any(),
+            tx_timestamp_us: kani::any(),
+            primary_len,
+            fec_n1_len,
+            fec_n2_len,
+            host_volume: kani::any(),
+            stream_id: kani::any(),
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN];
+        hdr.encode(&mut raw);
+        let total = HEADER_LEN
+            + (primary_len as usize)
+            + (fec_n1_len as usize)
+            + (fec_n2_len as usize)
+            + if encrypted { crate::crypto::AEAD_TAG_LEN } else { 0 };
+        let mut pkt = [0u8; HEADER_LEN + 16 + crate::crypto::AEAD_TAG_LEN];
+        pkt[..HEADER_LEN].copy_from_slice(&raw);
+        let decoded = WireHeader::decode(&pkt[..total]).expect("valid encoded header must decode");
+        assert_eq!(decoded.mode, hdr.mode);
+        assert_eq!(decoded.subframe_count, hdr.subframe_count);
+        assert_eq!(decoded.encrypted, hdr.encrypted);
+        assert_eq!(decoded.sequence, hdr.sequence);
+        assert_eq!(decoded.tx_timestamp_us, hdr.tx_timestamp_us);
+        assert_eq!(decoded.primary_len, hdr.primary_len);
+        assert_eq!(decoded.fec_n1_len, hdr.fec_n1_len);
+        assert_eq!(decoded.fec_n2_len, hdr.fec_n2_len);
+        assert_eq!(decoded.host_volume, hdr.host_volume);
+        assert_eq!(decoded.stream_id, hdr.stream_id);
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_parsed_packet_parse_arbitrary_bytes() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(pkt) = ParsedPacket::parse(&buf[..len]) {
+            assert_eq!(pkt.primary_payload.len(), pkt.header.primary_len as usize);
+            assert_eq!(pkt.fec_n1_payload.len(), pkt.header.fec_n1_len as usize);
+            assert_eq!(pkt.fec_n2_payload.len(), pkt.header.fec_n2_len as usize);
+        }
     }
 }

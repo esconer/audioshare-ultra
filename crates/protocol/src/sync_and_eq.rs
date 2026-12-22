@@ -83,48 +83,43 @@ impl ChannelRole {
 
     #[inline]
     pub fn apply_in_place(self, stereo_samples: &mut [f32]) {
-        if self == Self::Stereo {
-            for s in stereo_samples.iter_mut() {
-                *s = sanitize_audio_sample(*s);
+        // Hoisted 4x-unrolled read-only peak scan: zero memory writes on clean
+        // `Stereo` audio, and guarantees every sample (including any trailing
+        // odd element) is sanitized before the branchless role loops below.
+        StereoBiquad::sanitize_slice_hoisted_scalar(stereo_samples);
+        match self {
+            Self::Stereo => {}
+            Self::LeftMono => {
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    frame[1] = frame[0];
+                }
             }
-            return;
-        }
-        for frame in stereo_samples.as_chunks_mut::<2>().0 {
-            let l = sanitize_audio_sample(frame[0]);
-            let r = sanitize_audio_sample(frame[1]);
-            match self {
-                Self::Stereo => {}
-                Self::LeftMono => {
-                    frame[0] = l;
-                    frame[1] = l;
+            Self::RightMono => {
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    frame[0] = frame[1];
                 }
-                Self::RightMono => {
-                    frame[0] = r;
-                    frame[1] = r;
-                }
-                Self::CenterDialogue => {
-                    // -6 dB center law. A coherent center (L == R == 1.0)
-                    // previously became 1.414 on both speakers because the
-                    // 0.7071 constant-power factor doubled the sum. 0.5 keeps
-                    // full-scale center content at full scale.
-                    let mid = (l + r) * 0.5;
+            }
+            Self::CenterDialogue => {
+                // -6 dB center law. A coherent center (L == R == 1.0)
+                // previously became 1.414 on both speakers because the
+                // 0.7071 constant-power factor doubled the sum. 0.5 keeps
+                // full-scale center content at full scale.
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    let mid = (frame[0] + frame[1]) * 0.5;
                     frame[0] = mid;
                     frame[1] = mid;
                 }
-                Self::SurroundAmbient => {
-                    // Also -6 dB: anti-phase input (L = -R = 1.0) produced
-                    // +/-1.414 and clipped. Side extraction remains exactly
-                    // anti-phase between the ears by design; scaling it down
-                    // only fixes the overload.
-                    let side = (l - r) * 0.5;
+            }
+            Self::SurroundAmbient => {
+                // Also -6 dB: anti-phase input (L = -R = 1.0) produced
+                // +/-1.414 and clipped. Side extraction remains exactly
+                // anti-phase between the ears by design; scaling it down
+                // only fixes the overload.
+                for frame in stereo_samples.as_chunks_mut::<2>().0 {
+                    let side = (frame[0] - frame[1]) * 0.5;
                     frame[0] = side;
                     frame[1] = -side;
                 }
-            }
-        }
-        if stereo_samples.len() % 2 == 1 {
-            if let Some(last) = stereo_samples.last_mut() {
-                *last = sanitize_audio_sample(*last);
             }
         }
     }
@@ -214,10 +209,12 @@ pub struct BauerCrossfeedFilter {
     lp_l: f32,
     lp_r: f32,
     wet_mix: f32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl BauerCrossfeedFilter {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             delay_l: [0.0; 16],
             delay_r: [0.0; 16],
@@ -225,6 +222,9 @@ impl BauerCrossfeedFilter {
             lp_l: 0.0,
             lp_r: 0.0,
             wet_mix: 0.0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -267,17 +267,16 @@ impl BauerCrossfeedFilter {
 
         // Steady-state fast path: fully wet and enabled (no per-sample ramp/branch).
         if enabled && self.wet_mix >= 1.0 {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 8
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
             {
-                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 8 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_steady_scalar(stereo);
             return;
@@ -324,6 +323,13 @@ impl BauerCrossfeedFilter {
 
             self.idx = (self.idx + 1) & 15;
         }
+        if !enabled && self.wet_mix <= 1.0e-5 {
+            self.wet_mix = 0.0;
+            self.delay_l = [0.0; 16];
+            self.delay_r = [0.0; 16];
+            self.lp_l = 0.0;
+            self.lp_r = 0.0;
+        }
     }
     #[inline]
     fn process_steady_scalar(&mut self, stereo: &mut [f32]) {
@@ -366,7 +372,6 @@ impl BauerCrossfeedFilter {
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn process_steady_avx2_fma(&mut self, stereo: &mut [f32]) {
         unsafe {
-            use core::arch::x86_64::*;
             const ANTI_DENORMAL: f32 = 1.0e-25;
             const ALPHA_700HZ: f32 = 0.0875;
             const ONE_MINUS_ALPHA: f32 = 1.0 - ALPHA_700HZ;
@@ -375,39 +380,42 @@ impl BauerCrossfeedFilter {
 
             sanitize_audio_slice_avx2(stereo, ANTI_DENORMAL);
 
-            let v_alpha = _mm_set1_ps(ALPHA_700HZ);
-            let v_oma = _mm_set1_ps(ONE_MINUS_ALPHA);
-            let v_cross = _mm_set1_ps(CROSS_GAIN);
-
-            let mut v_lp = _mm_set_ps(0.0, 0.0, self.lp_r, self.lp_l);
-            let mut idx = self.idx;
             let n_frames = stereo.len() / 2;
             let ptr = stereo.as_mut_ptr();
             let dl_ptr = self.delay_l.as_mut_ptr();
             let dr_ptr = self.delay_r.as_mut_ptr();
 
+            let mut lp_l = self.lp_l;
+            let mut lp_r = self.lp_r;
+            let mut idx = self.idx;
+
             for k in 0..n_frames {
                 let fp = ptr.add(k * 2);
-                let v_in = _mm_castpd_ps(_mm_load_sd(fp as *const f64));
-                // lp = alpha * in + (1 - alpha) * lp
-                v_lp = _mm_fmadd_ps(v_alpha, v_in, _mm_mul_ps(v_oma, v_lp));
+                let in_l = *fp;
+                let in_r = *fp.add(1);
 
-                let lp_l = _mm_cvtss_f32(v_lp);
-                let lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
+                let cross_from_l = *dl_ptr.add(delayed_idx);
+                let cross_from_r = *dr_ptr.add(delayed_idx);
+
+                // Single-FMA loop-carried recurrence: (alpha * in) is loop-independent,
+                // halving critical-path latency vs (oma * lp) + (alpha * in) via mul+fma.
+                let a_in_l = in_l * ALPHA_700HZ;
+                let a_in_r = in_r * ALPHA_700HZ;
+                lp_l = ONE_MINUS_ALPHA.mul_add(lp_l, a_in_l);
+                lp_r = ONE_MINUS_ALPHA.mul_add(lp_r, a_in_r);
+
                 *dl_ptr.add(idx) = lp_l;
                 *dr_ptr.add(idx) = lp_r;
 
-                let delayed_idx = (idx + 16 - ITD_SAMPLES) & 15;
-                // cross_swapped = [delay_r[delayed], delay_l[delayed], 0, 0]
-                let v_cross_in = _mm_set_ps(0.0, 0.0, *dl_ptr.add(delayed_idx), *dr_ptr.add(delayed_idx));
                 // in * 0.78 + ((in - lp) + cross_swapped) * 0.22 == in + (cross_swapped - lp) * 0.22
-                let v_out = _mm_fmadd_ps(_mm_sub_ps(v_cross_in, v_lp), v_cross, v_in);
-                _mm_store_sd(fp as *mut f64, _mm_castps_pd(v_out));
+                *fp = (cross_from_r - lp_l).mul_add(CROSS_GAIN, in_l);
+                *fp.add(1) = (cross_from_l - lp_r).mul_add(CROSS_GAIN, in_r);
 
                 idx = (idx + 1) & 15;
             }
-            self.lp_l = _mm_cvtss_f32(v_lp);
-            self.lp_r = _mm_cvtss_f32(_mm_movehdup_ps(v_lp));
+            self.lp_l = lp_l;
+            self.lp_r = lp_r;
             self.idx = idx;
         }
     }
@@ -516,10 +524,12 @@ pub struct StereoBiquad {
     wet_mix: f32,
     target_flat: bool,
     slewing: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl StereoBiquad {
-    pub const fn passthrough() -> Self {
+    pub fn passthrough() -> Self {
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -538,6 +548,9 @@ impl StereoBiquad {
             wet_mix: 0.0,
             target_flat: true,
             slewing: false,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -665,17 +678,19 @@ impl StereoBiquad {
 
         // Steady-state fast path: settled coefficients and fully wet (99.9% of audio).
         if !self.slewing && !self.target_flat && self.wet_mix >= 1.0 {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 8
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
             {
-                // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 8 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` is in-bounds and gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    if stereo.len() > n_frames * 2 {
+                        Self::sanitize_slice_hoisted_scalar(&mut stereo[n_frames * 2..]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_steady_scalar(stereo);
             return;
@@ -846,10 +861,12 @@ pub struct StudioEqualizer {
     last_bass_tenths: i32,
     last_pres_tenths: i32,
     last_treb_tenths: i32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl StudioEqualizer {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             bass: StereoBiquad::passthrough(),
             presence: StereoBiquad::passthrough(),
@@ -857,6 +874,9 @@ impl StudioEqualizer {
             last_bass_tenths: 0,
             last_pres_tenths: 0,
             last_treb_tenths: 0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -901,17 +921,19 @@ impl StudioEqualizer {
             && !self.treble.target_flat
             && self.treble.wet_mix >= 1.0
         {
-            let n_frames = stereo.len() / 2;
             #[cfg(target_arch = "x86_64")]
-            if n_frames >= 4
-                && std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
             {
-                // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
-                unsafe {
-                    self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+                let n_frames = stereo.len() / 2;
+                if n_frames >= 4 && self.has_avx2_fma {
+                    // SAFETY: `stereo[..n_frames * 2]` has >= 4 stereo frames and is gated 1-to-1 by AVX2+FMA detection.
+                    unsafe {
+                        self.process_3band_pipelined_avx2_fma(&mut stereo[..n_frames * 2]);
+                    }
+                    if stereo.len() > n_frames * 2 {
+                        StereoBiquad::sanitize_slice_hoisted_scalar(&mut stereo[n_frames * 2..]);
+                    }
+                    return;
                 }
-                return;
             }
             self.process_3band_scalar(stereo);
             return;
@@ -1260,13 +1282,18 @@ pub struct NightModeCompressor {
     /// Smoothed gain actually applied to the samples. Reductions move quickly
     /// so a transient cannot overshoot; recovery is slow to avoid pumping.
     gain_env: f32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl NightModeCompressor {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             env: 0.0,
             gain_env: 1.0,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -1502,31 +1529,30 @@ impl NightModeCompressor {
 
     #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        let n_frames = stereo.len() / 2;
         #[cfg(target_arch = "x86_64")]
-        if n_frames >= 8
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
         {
-            let mut env = self.env;
-            let mut gain_env = self.gain_env;
-            let mut offset = 0usize;
-            while offset < n_frames {
-                let n = (n_frames - offset).min(128);
-                // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated by AVX2+FMA detection.
-                unsafe {
-                    Self::process_chunk_avx2_fma(
-                        &mut stereo[offset * 2..(offset + n) * 2],
-                        n,
-                        &mut env,
-                        &mut gain_env,
-                    );
+            let n_frames = stereo.len() / 2;
+            if n_frames >= 8 && self.has_avx2_fma {
+                let mut env = self.env;
+                let mut gain_env = self.gain_env;
+                let mut offset = 0usize;
+                while offset < n_frames {
+                    let n = (n_frames - offset).min(128);
+                    // SAFETY: slice covers `n * 2` floats, `n <= 128`, gated by AVX2+FMA detection.
+                    unsafe {
+                        Self::process_chunk_avx2_fma(
+                            &mut stereo[offset * 2..(offset + n) * 2],
+                            n,
+                            &mut env,
+                            &mut gain_env,
+                        );
+                    }
+                    offset += n;
                 }
-                offset += n;
+                self.env = env;
+                self.gain_env = gain_env;
+                return;
             }
-            self.env = env;
-            self.gain_env = gain_env;
-            return;
         }
         self.process_in_place_scalar(stereo);
     }
@@ -1646,17 +1672,33 @@ impl LatencySonar {
 }
 
     #[inline]
-    fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    fn has_avx2_fma() -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx2")
+            std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
-            {
-                // SAFETY: Bounds checked (`a.len().min(b.len())`) and gated by AVX2+FMA detection.
-                return unsafe { Self::dot_product_f32_avx2_fma(a, b) };
-            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn dot_product_f32_with_flag(a: &[f32], b: &[f32], use_avx2_fma: bool) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_fma {
+            // SAFETY: Bounds checked (`a.len().min(b.len())`) and caller verified AVX2+FMA.
+            return unsafe { Self::dot_product_f32_avx2_fma(a, b) };
+        }
+        let _ = use_avx2_fma;
         Self::dot_product_f32_scalar(a, b)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+        Self::dot_product_f32_with_flag(a, b, Self::has_avx2_fma())
     }
 
     /// Detects the returning high-frequency sonar chirp in a captured microphone/loopback subframe
@@ -1664,7 +1706,8 @@ impl LatencySonar {
     pub fn detect_chirp_return(stereo_subframe: &[f32; 240]) -> bool {
         let mut mono = [0.0f32; 120];
         for (i, slot) in mono.iter_mut().enumerate() {
-            *slot = (stereo_subframe[i * 2] + stereo_subframe[i * 2 + 1]) * 0.5;
+            let s = (stereo_subframe[i * 2] + stereo_subframe[i * 2 + 1]) * 0.5;
+            *slot = if s.is_finite() { s } else { 0.0 };
         }
         let mut zero_crossings = 0u32;
         let mut prev = mono[0];
@@ -1680,7 +1723,11 @@ impl LatencySonar {
             }
             prev = cur;
         }
-        if max_peak <= 0.12 || !(12..=48).contains(&zero_crossings) || sig_energy <= 1e-6 {
+        if max_peak <= 0.12
+            || !(12..=48).contains(&zero_crossings)
+            || sig_energy <= 1e-6
+            || !sig_energy.is_finite()
+        {
             return false;
         }
 
@@ -1690,6 +1737,7 @@ impl LatencySonar {
         let tmpl = Self::chirp_template();
         let shift_energies = Self::chirp_shift_energies();
         let threshold_sq = 0.75f32 * 0.75f32 * sig_energy;
+        let use_avx2_fma = Self::has_avx2_fma();
 
         for shift in -80i32..=80i32 {
             let tmpl_e = shift_energies[(shift + 80) as usize];
@@ -1699,15 +1747,491 @@ impl LatencySonar {
             let m_start = shift.max(0) as usize;
             let t_start = (-shift).max(0) as usize;
             let overlap = 120 - shift.unsigned_abs() as usize;
-            let dot = Self::dot_product_f32(
+            let dot = Self::dot_product_f32_with_flag(
                 &mono[m_start..m_start + overlap],
                 &tmpl[t_start..t_start + overlap],
+                use_avx2_fma,
             );
             if dot * dot >= threshold_sq * tmpl_e {
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    fn normalized_corr_at(
+        window: &[f32; 120],
+        tmpl: &[f32; 120],
+        tmpl_energy: f32,
+        use_avx2_fma: bool,
+    ) -> f32 {
+        let mut sum = 0.0f64;
+        let mut energy = 0.0f64;
+        for &s in window {
+            let x = s as f64;
+            sum += x;
+            energy += x * x;
+        }
+        let variance = (energy - (sum * sum) * (1.0 / 120.0)) as f32;
+        // Reject silence / pure DC (handles attenuated 0.05x room returns cleanly).
+        if variance <= 1e-7 || !variance.is_finite() {
+            return 0.0;
+        }
+        let dot = Self::dot_product_f32_with_flag(window, tmpl, use_avx2_fma);
+        let denom = (variance * tmpl_energy).sqrt();
+        if denom <= 1e-9 || !denom.is_finite() {
+            return 0.0;
+        }
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+
+    #[inline]
+    fn finalize_lag_estimate(
+        best_lag: usize,
+        corrs: (f32, f32, f32),
+        noise_sum_sq: f32,
+        noise_count: usize,
+        max_lag: usize,
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        let (prev_corr, best_corr, next_corr) = corrs;
+        let min_conf = min_confidence.clamp(0.0, 1.0);
+        if best_corr < min_conf || !best_corr.is_finite() {
+            return None;
+        }
+
+        let snr_ratio = if noise_count > 0 {
+            let noise_rms = (noise_sum_sq / noise_count as f32).sqrt().max(1e-4);
+            best_corr / noise_rms
+        } else {
+            best_corr / 1e-4
+        };
+        if noise_count > 0 && snr_ratio < 2.0 {
+            return None;
+        }
+
+        let offset = if best_lag > 0 && best_lag < max_lag {
+            let denom = prev_corr - 2.0 * best_corr + next_corr;
+            if denom.abs() > 1e-6 && denom.is_finite() {
+                (0.5 * (prev_corr - next_corr) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let refined_lag = (best_lag as f32 + offset).max(0.0);
+        let lag_ms = refined_lag * 1000.0 / sample_rate_hz as f32;
+
+        Some(SonarLagEstimate {
+            lag_samples: best_lag,
+            lag_ms,
+            confidence: best_corr,
+            snr_ratio,
+        })
+    }
+
+    /// Zero-allocation matched-filter lag estimator over a mono capture buffer.
+    ///
+    /// Uses normalized cross-correlation (variance-normalized to reject silence and DC),
+    /// parabolic sub-sample refinement, and an excluded-neighborhood noise-floor SNR check.
+    pub fn estimate_chirp_lag_mono(
+        mono: &[f32],
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        const WIN: usize = 120;
+        if sample_rate_hz == 0 || mono.len() < WIN || !min_confidence.is_finite() {
+            return None;
+        }
+        let tmpl = Self::chirp_template();
+        let tmpl_energy = Self::chirp_shift_energies()[80];
+        if tmpl_energy <= 1e-6 {
+            return None;
+        }
+        let use_avx2_fma = Self::has_avx2_fma();
+        let max_lag = mono.len() - WIN;
+
+        let mut win_sum = 0.0f64;
+        let clean = |x: f32| {
+            if x.is_finite() {
+                x.clamp(-1.0e6, 1.0e6)
+            } else {
+                0.0
+            }
+        };
+        let dot_sanitized = |slice: &[f32]| -> f32 {
+            let mut buf = [0.0f32; WIN];
+            for (dst, &raw) in buf.iter_mut().zip(slice.iter()) {
+                *dst = clean(raw);
+            }
+            Self::dot_product_f32_with_flag(&buf, tmpl, use_avx2_fma)
+        };
+        let mut win_e = 0.0f64;
+        for &raw in &mono[..WIN] {
+            let s = clean(raw) as f64;
+            win_sum += s;
+            win_e += s * s;
+        }
+
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0f32;
+        let corr_at = |lag: usize, sum: f64, energy: f64| -> f32 {
+            let variance = (energy - (sum * sum) * (1.0 / WIN as f64)) as f32;
+            if variance <= 1e-7 || !variance.is_finite() {
+                return 0.0;
+            }
+            let dot = dot_sanitized(&mono[lag..lag + WIN]);
+            let denom = (variance * tmpl_energy).sqrt();
+            if denom <= 1e-9 || !denom.is_finite() {
+                return 0.0;
+            }
+            (dot / denom).clamp(-1.0, 1.0)
+        };
+
+        for lag in 0..=max_lag {
+            if lag > 0 {
+                let leaving = clean(mono[lag - 1]) as f64;
+                let entering = clean(mono[lag + WIN - 1]) as f64;
+                if lag & 255 == 0
+                    || leaving.abs() > 16.0
+                    || !win_e.is_finite()
+                    || !win_sum.is_finite()
+                {
+                    win_sum = 0.0;
+                    win_e = 0.0;
+                    for &raw in &mono[lag..lag + WIN] {
+                        let s = clean(raw) as f64;
+                        win_sum += s;
+                        win_e += s * s;
+                    }
+                } else {
+                    win_sum += entering - leaving;
+                    win_e += entering * entering - leaving * leaving;
+                }
+            }
+            let corr = corr_at(lag, win_sum, win_e);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+
+        let min_conf = min_confidence.clamp(0.0, 1.0);
+        if best_corr < min_conf {
+            return None;
+        }
+
+        // Compute neighbor correlations for parabolic sub-sample refinement.
+        let neighbor_corr = |lag: usize| -> f32 {
+            let mut s = 0.0f64;
+            let mut e = 0.0f64;
+            for &raw in &mono[lag..lag + WIN] {
+                let x = clean(raw) as f64;
+                s += x;
+                e += x * x;
+            }
+            let variance = (e - (s * s) * (1.0 / WIN as f64)) as f32;
+            if variance <= 1e-7 || !variance.is_finite() {
+                return 0.0;
+            }
+            let dot = dot_sanitized(&mono[lag..lag + WIN]);
+            let denom = (variance * tmpl_energy).sqrt();
+            if denom <= 1e-9 || !denom.is_finite() {
+                0.0
+            } else {
+                (dot / denom).clamp(-1.0, 1.0)
+            }
+        };
+        let prev_corr = if best_lag > 0 {
+            neighbor_corr(best_lag - 1)
+        } else {
+            best_corr
+        };
+        let next_corr = if best_lag < max_lag {
+            neighbor_corr(best_lag + 1)
+        } else {
+            best_corr
+        };
+
+        // Pass 2 (zero-alloc): excluded-neighborhood noise floor outside |lag - best_lag| <= 120.
+        let mut noise_sum_sq = 0.0f32;
+        let mut noise_count = 0usize;
+        win_sum = 0.0;
+        win_e = 0.0;
+        for &raw in &mono[..WIN] {
+            let s = clean(raw) as f64;
+            win_sum += s;
+            win_e += s * s;
+        }
+        for lag in 0..=max_lag {
+            if lag > 0 {
+                let leaving = clean(mono[lag - 1]) as f64;
+                let entering = clean(mono[lag + WIN - 1]) as f64;
+                if lag & 255 == 0
+                    || leaving.abs() > 16.0
+                    || !win_e.is_finite()
+                    || !win_sum.is_finite()
+                {
+                    win_sum = 0.0;
+                    win_e = 0.0;
+                    for &raw in &mono[lag..lag + WIN] {
+                        let s = clean(raw) as f64;
+                        win_sum += s;
+                        win_e += s * s;
+                    }
+                } else {
+                    win_sum += entering - leaving;
+                    win_e += entering * entering - leaving * leaving;
+                }
+            }
+            if lag.abs_diff(best_lag) <= WIN {
+                continue;
+            }
+            let variance = (win_e - (win_sum * win_sum) * (1.0 / WIN as f64)) as f32;
+            let c = if variance <= 1e-7 || !variance.is_finite() {
+                0.0
+            } else {
+                let dot = dot_sanitized(&mono[lag..lag + WIN]);
+                let denom = (variance * tmpl_energy).sqrt();
+                if denom <= 1e-9 || !denom.is_finite() {
+                    0.0
+                } else {
+                    (dot / denom).clamp(-1.0, 1.0)
+                }
+            };
+            noise_sum_sq += c * c;
+            noise_count += 1;
+        }
+
+        Self::finalize_lag_estimate(
+            best_lag,
+            (prev_corr, best_corr, next_corr),
+            noise_sum_sq,
+            noise_count,
+            max_lag,
+            sample_rate_hz,
+            min_confidence,
+        )
+    }
+
+    /// Zero-allocation matched-filter lag estimator over an interleaved stereo buffer.
+    pub fn estimate_chirp_lag_stereo(
+        stereo_interleaved: &[f32],
+        sample_rate_hz: u32,
+        min_confidence: f32,
+    ) -> Option<SonarLagEstimate> {
+        const WIN: usize = 120;
+        let frames = stereo_interleaved.len() / 2;
+        if sample_rate_hz == 0 || frames < WIN || !min_confidence.is_finite() {
+            return None;
+        }
+        let tmpl = Self::chirp_template();
+        let tmpl_energy = Self::chirp_shift_energies()[80];
+        if tmpl_energy <= 1e-6 {
+            return None;
+        }
+        let use_avx2_fma = Self::has_avx2_fma();
+        let max_lag = frames - WIN;
+        let mut window = [0.0f32; WIN];
+
+        let clean = |x: f32| {
+            if x.is_finite() {
+                x.clamp(-1.0e6, 1.0e6)
+            } else {
+                0.0
+            }
+        };
+        let fill_window = |start_frame: usize, dst: &mut [f32; WIN]| {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let base = (start_frame + i) * 2;
+                *slot = (clean(stereo_interleaved[base]) + clean(stereo_interleaved[base + 1])) * 0.5;
+            }
+        };
+
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0f32;
+        for lag in 0..=max_lag {
+            fill_window(lag, &mut window);
+            let corr = Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+
+        if best_corr < min_confidence.clamp(0.0, 1.0) {
+            return None;
+        }
+
+        let prev_corr = if best_lag > 0 {
+            fill_window(best_lag - 1, &mut window);
+            Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma)
+        } else {
+            best_corr
+        };
+        let next_corr = if best_lag < max_lag {
+            fill_window(best_lag + 1, &mut window);
+            Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma)
+        } else {
+            best_corr
+        };
+
+        let mut noise_sum_sq = 0.0f32;
+        let mut noise_count = 0usize;
+        for lag in 0..=max_lag {
+            if lag.abs_diff(best_lag) <= WIN {
+                continue;
+            }
+            fill_window(lag, &mut window);
+            let c = Self::normalized_corr_at(&window, tmpl, tmpl_energy, use_avx2_fma);
+            noise_sum_sq += c * c;
+            noise_count += 1;
+        }
+
+        Self::finalize_lag_estimate(
+            best_lag,
+            (prev_corr, best_corr, next_corr),
+            noise_sum_sq,
+            noise_count,
+            max_lag,
+            sample_rate_hz,
+            min_confidence,
+        )
+    }
+}
+
+/// Result of an automated [`LatencySonar`] matched-filter lag measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SonarLagEstimate {
+    /// Integer lag offset of the best chirp correlation peak in samples.
+    pub lag_samples: usize,
+    /// Sub-sample refined acoustic lag in milliseconds.
+    pub lag_ms: f32,
+    /// Normalized correlation peak in `[0.0, 1.0]`.
+    pub confidence: f32,
+    /// Peak-to-noise-floor RMS ratio excluding the mainlobe neighborhood.
+    pub snr_ratio: f32,
+}
+
+/// Zero-allocation multi-ping acoustic sonar calibration session using MAD/median
+/// outlier rejection.
+#[derive(Debug, Clone)]
+pub struct SonarCalibrationSession {
+    min_confidence: f32,
+    samples: [f32; 32],
+    count: usize,
+}
+
+impl SonarCalibrationSession {
+    pub fn new(min_confidence: f32) -> Self {
+        Self {
+            min_confidence: if min_confidence.is_finite() {
+                min_confidence.clamp(0.0, 1.0)
+            } else {
+                0.35
+            },
+            samples: [0.0; 32],
+            count: 0,
+        }
+    }
+
+    /// Records a single sonar lag estimate if it meets confidence, SNR, and finiteness checks.
+    pub fn record_estimate(&mut self, est: SonarLagEstimate) -> bool {
+        if !est.lag_ms.is_finite()
+            || !est.confidence.is_finite()
+            || !est.snr_ratio.is_finite()
+            || est.confidence < self.min_confidence
+            || est.snr_ratio < 2.0
+        {
+            return false;
+        }
+        if self.count < self.samples.len() {
+            self.samples[self.count] = est.lag_ms;
+            self.count += 1;
+        } else {
+            self.samples.rotate_left(1);
+            self.samples[self.samples.len() - 1] = est.lag_ms;
+        }
+        true
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    #[inline]
+    fn median_of(slice: &mut [f32]) -> Option<f32> {
+        let len = slice.len();
+        if len == 0 {
+            return None;
+        }
+        slice.sort_unstable_by(|a, b| a.total_cmp(b));
+        let mid = len / 2;
+        if len % 2 == 1 {
+            Some(slice[mid])
+        } else {
+            Some((slice[mid - 1] + slice[mid]) * 0.5)
+        }
+    }
+
+    /// Returns the MAD-filtered median acoustic lag in milliseconds, if any valid pings exist.
+    pub fn calibrated_lag_ms(&self) -> Option<f32> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut work = [0.0f32; 32];
+        work[..self.count].copy_from_slice(&self.samples[..self.count]);
+        let med = Self::median_of(&mut work[..self.count])?;
+        if self.count < 3 {
+            return Some(med);
+        }
+
+        let mut devs = [0.0f32; 32];
+        for i in 0..self.count {
+            devs[i] = (self.samples[i] - med).abs();
+        }
+        let mad = Self::median_of(&mut devs[..self.count]).unwrap_or(0.0) * 1.4826;
+        let max_dev = (mad * 3.0).max(1.0);
+
+        let mut inliers = [0.0f32; 32];
+        let mut inlier_count = 0usize;
+        for &s in &self.samples[..self.count] {
+            if (s - med).abs() <= max_dev {
+                inliers[inlier_count] = s;
+                inlier_count += 1;
+            }
+        }
+        if inlier_count == 0 {
+            Some(med)
+        } else {
+            Self::median_of(&mut inliers[..inlier_count])
+        }
+    }
+
+    /// Returns the recommended integer delay trim in milliseconds relative to `baseline_ms`,
+    /// clamped to `[-50, 50]` (matching Party Mode / Room 2D trim range).
+    pub fn recommended_delay_trim_ms(&self, baseline_ms: f32) -> Option<i32> {
+        let cal = self.calibrated_lag_ms()?;
+        let base = if baseline_ms.is_finite() {
+            baseline_ms
+        } else {
+            0.0
+        };
+        Some(((cal - base).round() as i32).clamp(-50, 50))
+    }
+}
+
+impl Default for SonarCalibrationSession {
+    fn default() -> Self {
+        Self::new(0.35)
     }
 }
 
@@ -1719,15 +2243,20 @@ pub struct NoiseShapedQuantizer {
     err_r: f32,
     prev_diff_abs: f32,
     rng: u32,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2_fma: bool,
 }
 
 impl NoiseShapedQuantizer {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             err_l: 0.0,
             err_r: 0.0,
             prev_diff_abs: 0.0,
             rng: 0x2468_ACE1,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2_fma: std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -1763,8 +2292,8 @@ impl NoiseShapedQuantizer {
             &clean_buf
         };
 
-        let mut err_l = self.err_l;
-        let mut err_r = self.err_r;
+        let mut err_l = if self.err_l.is_finite() { self.err_l } else { 0.0 };
+        let mut err_r = if self.err_r.is_finite() { self.err_r } else { 0.0 };
         let mut prev_diff_abs = self.prev_diff_abs;
         let mut rng = self.rng;
         let mut max_abs: i16 = 0;
@@ -1975,7 +2504,15 @@ impl NoiseShapedQuantizer {
             }
 
             let fast_flags = _mm256_movemask_ps(_mm256_or_ps(acc_gt_safe, _mm256_or_ps(acc_sil, acc_mono)));
-            if fast_flags != 0 || self.err_l.abs() > 2.0 || self.err_r.abs() > 2.0 {
+            // Negated `<=` intentionally catches NaN so non-finite error state enters the fallback.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if fast_flags != 0 || !(self.err_l.abs() <= 2.0) || !(self.err_r.abs() <= 2.0) {
+                if !self.err_l.is_finite() {
+                    self.err_l = 0.0;
+                }
+                if !self.err_r.is_finite() {
+                    self.err_r = 0.0;
+                }
                 return self.quantize_stereo_subframe_avx2_fma_fallback(
                     src_f32,
                     dst_i16,
@@ -2099,9 +2636,7 @@ impl NoiseShapedQuantizer {
         dst_i16: &mut [i16; 240],
     ) -> i16 {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if self.has_avx2_fma {
             // SAFETY: Fixed 240-element arrays and gated 1-to-1 by AVX2+FMA detection.
             return unsafe { self.quantize_stereo_subframe_avx2_fma(src_f32, dst_i16) };
         }
@@ -2143,36 +2678,48 @@ impl MicRumbleAndNoiseGate {
         const R: f32 = 0.98958;
         const GATE_THRESH: f32 = 0.0056; // -45 dBFS noise gate threshold
 
+        let mut hp_x1_l = self.hp_x1_l;
+        let mut hp_y1_l = self.hp_y1_l;
+        let mut hp_x1_r = self.hp_x1_r;
+        let mut hp_y1_r = self.hp_y1_r;
+        let mut gate_env = self.gate_env;
+
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]);
             let in_r = sanitize_audio_sample(frame[1]);
-            let mut hp_l = R * (self.hp_y1_l + in_l - self.hp_x1_l);
-            let mut hp_r = R * (self.hp_y1_r + in_r - self.hp_x1_r);
+            let mut hp_l = R * (hp_y1_l + in_l - hp_x1_l);
+            let mut hp_r = R * (hp_y1_r + in_r - hp_x1_r);
             if hp_l.abs() < 1.0e-15 {
                 hp_l = 0.0;
             }
             if hp_r.abs() < 1.0e-15 {
                 hp_r = 0.0;
             }
-            self.hp_x1_l = in_l;
-            self.hp_y1_l = hp_l;
-            self.hp_x1_r = in_r;
-            self.hp_y1_r = hp_r;
+            hp_x1_l = in_l;
+            hp_y1_l = hp_l;
+            hp_x1_r = in_r;
+            hp_y1_r = hp_r;
 
             let peak = hp_l.abs().max(hp_r.abs());
             // Fast attack opens the gate on speech transients; the much slower
             // release (0.00025 ~= 80 ms at 48 kHz) keeps it open across natural
             // pauses instead of gating each syllable and pumping the noise floor.
-            let coeff = if peak > self.gate_env { 0.25 } else { 0.00025 };
-            self.gate_env += coeff * (peak - self.gate_env);
-            if self.gate_env < 1.0e-15 {
-                self.gate_env = 0.0;
+            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
+            gate_env += coeff * (peak - gate_env);
+            if gate_env < 1.0e-15 {
+                gate_env = 0.0;
             }
 
-            let gate_gain = (self.gate_env / GATE_THRESH).clamp(0.05, 1.0);
+            let gate_gain = (gate_env / GATE_THRESH).clamp(0.05, 1.0);
             frame[0] = hp_l * gate_gain;
             frame[1] = hp_r * gate_gain;
         }
+
+        self.hp_x1_l = hp_x1_l;
+        self.hp_y1_l = hp_y1_l;
+        self.hp_x1_r = hp_x1_r;
+        self.hp_y1_r = hp_y1_r;
+        self.gate_env = gate_env;
     }
 }
 
@@ -2265,6 +2812,7 @@ pub const PING_CHIME_DURATION_MS: usize = 180;
 pub const PING_CHIME_FRAMES: usize =
     (crate::SAMPLE_RATE as usize * PING_CHIME_DURATION_MS) / 1_000;
 
+#[cfg(target_arch = "x86_64")]
 struct PingChimeTables {
     osc_cos: [f32; 128],
     osc_sin: [f32; 128],
@@ -2280,6 +2828,7 @@ struct PingChimeTables {
     canonical_stereo_f16: Box<[[u16; crate::SUBFRAME_STEREO_SAMPLES]; PING_CHIME_FRAMES / crate::SUBFRAME_FRAMES]>,
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn ping_chime_tables() -> &'static PingChimeTables {
     static TABLES: std::sync::OnceLock<PingChimeTables> = std::sync::OnceLock::new();
@@ -2704,6 +3253,7 @@ pub struct PingChimeGenerator {
     canonical_subframe: u8,
     canonical_neg: bool,
     role: ChannelRole,
+    #[cfg(target_arch = "x86_64")]
     tbl: &'static PingChimeTables,
     #[cfg(target_arch = "x86_64")]
     has_avx512f_dq: bool,
@@ -2715,6 +3265,7 @@ impl PingChimeGenerator {
     pub fn new() -> Self {
         let w_osc = std::f64::consts::TAU * PING_CHIME_FREQ_HZ / (crate::SAMPLE_RATE as f64);
         let w_env = std::f64::consts::TAU / ((PING_CHIME_FRAMES - 1) as f64);
+        #[cfg(target_arch = "x86_64")]
         let tbl = ping_chime_tables();
         Self {
             osc_re: 1.0,
@@ -2729,6 +3280,7 @@ impl PingChimeGenerator {
             canonical_subframe: u8::MAX,
             canonical_neg: false,
             role: ChannelRole::Stereo,
+            #[cfg(target_arch = "x86_64")]
             tbl,
             #[cfg(target_arch = "x86_64")]
             has_avx512f_dq: std::arch::is_x86_feature_detected!("avx512f")
@@ -2942,6 +3494,325 @@ impl PingChimeGenerator {
 }
 
 impl Default for PingChimeGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Peak amplitude ceiling enforced by [`ChannelCheckGenerator`] on mixed output.
+pub const CHANNEL_CHECK_PEAK_CEILING: f32 = 0.95;
+
+#[derive(Debug, Clone, Copy)]
+struct CadenceSegment {
+    frames: usize,
+    start_freq_hz: f64,
+    end_freq_hz: f64,
+    gain_l: f32,
+    gain_r: f32,
+}
+
+impl CadenceSegment {
+    const EMPTY: Self = Self {
+        frames: 0,
+        start_freq_hz: 0.0,
+        end_freq_hz: 0.0,
+        gain_l: 0.0,
+        gain_r: 0.0,
+    };
+}
+
+const CHANNEL_CHECK_MAX_SEGMENTS: usize = 5;
+
+/// Zero-allocation per-role room calibration tonal cadence generator.
+///
+/// Produces unmistakable, phase-continuous, raised-cosine-enveloped multi-pulse
+/// cadences identifying each [`ChannelRole`] during multi-phone room setup:
+/// - [`ChannelRole::Stereo`]: warm dual-pulse 660 Hz -> 880 Hz on L & R.
+/// - [`ChannelRole::LeftMono`]: crisp single-pulse 523.25 Hz (C5) isolated to Left (`R = 0.0`).
+/// - [`ChannelRole::RightMono`]: crisp double-pulse 659.25 Hz (E5) isolated to Right (`L = 0.0`).
+/// - [`ChannelRole::CenterDialogue`]: centered triple-pulse 783.99 Hz (G5) equal on L & R.
+/// - [`ChannelRole::SurroundAmbient`]: gentle alternating L/R 440 Hz -> 554.37 Hz sweep.
+pub struct ChannelCheckGenerator {
+    segments: [CadenceSegment; CHANNEL_CHECK_MAX_SEGMENTS],
+    segment_count: usize,
+    seg_idx: usize,
+    seg_frame: usize,
+    phase: f64,
+    role: ChannelRole,
+    active: bool,
+}
+
+impl ChannelCheckGenerator {
+    /// Construct an idle `ChannelCheckGenerator` (zero heap allocation).
+    pub const fn new() -> Self {
+        Self {
+            segments: [CadenceSegment::EMPTY; CHANNEL_CHECK_MAX_SEGMENTS],
+            segment_count: 0,
+            seg_idx: 0,
+            seg_frame: 0,
+            phase: 0.0,
+            role: ChannelRole::Stereo,
+            active: false,
+        }
+    }
+
+    #[inline]
+    const fn cadence_for_role(role: ChannelRole) -> ([CadenceSegment; CHANNEL_CHECK_MAX_SEGMENTS], usize) {
+        // All durations are exact multiples of SUBFRAME_FRAMES (120 frames = 2.5 ms @ 48 kHz).
+        match role {
+            // Warm dual-pulse 660 Hz -> 880 Hz on both L & R (120 ms + 60 ms gap + 140 ms = 320 ms)
+            ChannelRole::Stereo => (
+                [
+                    CadenceSegment {
+                        frames: 5_760,
+                        start_freq_hz: 660.0,
+                        end_freq_hz: 660.0,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_880,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 880.0,
+                        end_freq_hz: 880.0,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+            // Crisp single-pulse 523.25 Hz (C5) isolated to Left channel (160 ms)
+            ChannelRole::LeftMono => (
+                [
+                    CadenceSegment {
+                        frames: 7_680,
+                        start_freq_hz: 523.25,
+                        end_freq_hz: 523.25,
+                        gain_l: 1.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                1,
+            ),
+            // Crisp double-pulse 659.25 Hz (E5) isolated to Right channel (100 ms + 60 ms + 100 ms = 260 ms)
+            ChannelRole::RightMono => (
+                [
+                    CadenceSegment {
+                        frames: 4_800,
+                        start_freq_hz: 659.25,
+                        end_freq_hz: 659.25,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_880,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 4_800,
+                        start_freq_hz: 659.25,
+                        end_freq_hz: 659.25,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+            // Centered triple-pulse 783.99 Hz (G5) equal on L & R (80 + 50 + 80 + 50 + 80 = 340 ms)
+            ChannelRole::CenterDialogue => (
+                [
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 3_840,
+                        start_freq_hz: 783.99,
+                        end_freq_hz: 783.99,
+                        gain_l: 1.0,
+                        gain_r: 1.0,
+                    },
+                ],
+                5,
+            ),
+            // Gentle alternating L/R 440 Hz -> 554.37 Hz sweep (140 ms L + 50 ms gap + 140 ms R = 330 ms)
+            ChannelRole::SurroundAmbient => (
+                [
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 440.0,
+                        end_freq_hz: 497.185,
+                        gain_l: 1.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 2_400,
+                        start_freq_hz: 0.0,
+                        end_freq_hz: 0.0,
+                        gain_l: 0.0,
+                        gain_r: 0.0,
+                    },
+                    CadenceSegment {
+                        frames: 6_720,
+                        start_freq_hz: 497.185,
+                        end_freq_hz: 554.37,
+                        gain_l: 0.0,
+                        gain_r: 1.0,
+                    },
+                    CadenceSegment::EMPTY,
+                    CadenceSegment::EMPTY,
+                ],
+                3,
+            ),
+        }
+    }
+
+    /// Total duration in 48 kHz frames for `role`'s calibration cadence.
+    #[inline]
+    pub const fn total_frames_for_role(role: ChannelRole) -> usize {
+        let (segs, count) = Self::cadence_for_role(role);
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < count {
+            total += segs[i].frames;
+            i += 1;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn active_role(&self) -> ChannelRole {
+        self.role
+    }
+
+    /// Trigger (or re-trigger) the calibration cadence for `role`.
+    /// Preserves continuous oscillator phase when re-triggered mid-cadence.
+    #[inline]
+    pub fn trigger(&mut self, role: ChannelRole) {
+        let (segs, count) = Self::cadence_for_role(role);
+        self.segments = segs;
+        self.segment_count = count;
+        self.seg_idx = 0;
+        self.seg_frame = 0;
+        self.role = role;
+        if !self.active || !self.phase.is_finite() {
+            self.phase = 0.0;
+        }
+        self.active = count > 0;
+    }
+
+    /// Mix the active calibration cadence into one 2.5 ms interleaved stereo subframe.
+    /// Zero-allocation, strict no-op when inactive, sanitizes non-finite input, and
+    /// enforces a peak ceiling of `<= 0.95`.
+    #[inline]
+    pub fn mix_into_subframe(&mut self, out: &mut [f32; crate::SUBFRAME_STEREO_SAMPLES]) {
+        if !self.active {
+            return;
+        }
+
+        const TONE_PEAK: f64 = 0.45;
+        const INV_SR: f64 = 1.0 / (crate::SAMPLE_RATE as f64);
+        const TAU: f64 = std::f64::consts::TAU;
+        const CEIL: f32 = CHANNEL_CHECK_PEAK_CEILING;
+
+        for frame in out.as_chunks_mut::<2>().0.iter_mut() {
+            if !self.active {
+                break;
+            }
+            let seg = self.segments[self.seg_idx];
+            let s0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let s1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+
+            let tone = if seg.start_freq_hz > 0.0 && seg.frames > 1 {
+                let denom = (seg.frames - 1) as f64;
+                let frac = (self.seg_frame as f64) / denom;
+                let env = (0.5 * (1.0 - (TAU * frac).cos())).clamp(0.0, 1.0);
+                let freq = seg.start_freq_hz + (seg.end_freq_hz - seg.start_freq_hz) * frac;
+                let sample = (self.phase.sin() * env * TONE_PEAK).clamp(-TONE_PEAK, TONE_PEAK);
+                self.phase += TAU * freq * INV_SR;
+                if self.phase >= TAU {
+                    self.phase -= TAU;
+                }
+                sample as f32
+            } else {
+                0.0
+            };
+
+            frame[0] = if seg.gain_l != 0.0 {
+                (s0 + tone * seg.gain_l).clamp(-CEIL, CEIL)
+            } else {
+                s0.clamp(-CEIL, CEIL)
+            };
+            frame[1] = if seg.gain_r != 0.0 {
+                (s1 + tone * seg.gain_r).clamp(-CEIL, CEIL)
+            } else {
+                s1.clamp(-CEIL, CEIL)
+            };
+
+            self.seg_frame += 1;
+            if self.seg_frame >= seg.frames {
+                self.seg_frame = 0;
+                self.seg_idx += 1;
+                while self.seg_idx < self.segment_count
+                    && self.segments[self.seg_idx].frames == 0
+                {
+                    self.seg_idx += 1;
+                }
+                if self.seg_idx >= self.segment_count {
+                    self.active = false;
+                }
+            }
+        }
+    }
+}
+
+impl Default for ChannelCheckGenerator {
     fn default() -> Self {
         Self::new()
     }
@@ -3958,6 +4829,201 @@ mod tests {
     }
 
     #[test]
+    fn test_channel_check_generator_roles_isolation_pulses_and_deactivation() {
+        let mut gen = ChannelCheckGenerator::new();
+        assert!(!gen.is_active());
+
+        // Idle mix must be a strict no-op (zero cost when inactive).
+        let mut idle_buf = [0.321f32; crate::SUBFRAME_STEREO_SAMPLES];
+        gen.mix_into_subframe(&mut idle_buf);
+        assert!(idle_buf.iter().all(|&s| s == 0.321));
+
+        let roles = [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ];
+
+        // Helper: count distinct envelope pulses in a mono trace using a 10 ms RMS window.
+        let count_pulses = |trace: &[f32]| -> usize {
+            let win = 480; // 10 ms @ 48 kHz
+            let mut in_pulse = false;
+            let mut pulses = 0usize;
+            for chunk in trace.chunks(win) {
+                let peak = chunk.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+                if !in_pulse && peak > 0.15 {
+                    in_pulse = true;
+                    pulses += 1;
+                } else if in_pulse && peak < 0.02 {
+                    in_pulse = false;
+                }
+            }
+            pulses
+        };
+
+        for role in roles {
+            let total_frames = ChannelCheckGenerator::total_frames_for_role(role);
+            assert_eq!(total_frames % crate::SUBFRAME_FRAMES, 0);
+            let subframes = total_frames / crate::SUBFRAME_FRAMES;
+
+            gen.trigger(role);
+            assert!(gen.is_active());
+            assert_eq!(gen.active_role(), role);
+
+            let mut left = Vec::with_capacity(total_frames);
+            let mut right = Vec::with_capacity(total_frames);
+            let mut max_l = 0.0f32;
+            let mut max_r = 0.0f32;
+            let mut max_step_l = 0.0f32;
+            let mut max_step_r = 0.0f32;
+            let mut prev_l = 0.0f32;
+            let mut prev_r = 0.0f32;
+
+            for sf in 0..subframes {
+                assert!(gen.is_active(), "role {role:?} deactivated early at sf {sf}/{subframes}");
+                let mut buf = [0.0f32; crate::SUBFRAME_STEREO_SAMPLES];
+                gen.mix_into_subframe(&mut buf);
+                for frame in buf.as_chunks::<2>().0 {
+                    assert!(frame[0].is_finite() && frame[1].is_finite());
+                    max_l = max_l.max(frame[0].abs());
+                    max_r = max_r.max(frame[1].abs());
+                    max_step_l = max_step_l.max((frame[0] - prev_l).abs());
+                    max_step_r = max_step_r.max((frame[1] - prev_r).abs());
+                    prev_l = frame[0];
+                    prev_r = frame[1];
+                    left.push(frame[0]);
+                    right.push(frame[1]);
+                }
+            }
+
+            assert!(
+                !gen.is_active(),
+                "role {role:?} must deactivate cleanly after {subframes} subframes"
+            );
+            assert!(
+                max_l <= CHANNEL_CHECK_PEAK_CEILING + 1e-6
+                    && max_r <= CHANNEL_CHECK_PEAK_CEILING + 1e-6,
+                "role {role:?} exceeded peak ceiling: L={max_l}, R={max_r}"
+            );
+            // Raised-cosine envelope + phase continuity keeps max sample-to-sample step small
+            // (max derivative at 880 Hz * 0.45 peak is 2*pi*880/48000*0.45 ~= 0.052).
+            assert!(
+                max_step_l < 0.07 && max_step_r < 0.07,
+                "role {role:?} discontinuity: step_l={max_step_l:.4}, step_r={max_step_r:.4}"
+            );
+
+            match role {
+                ChannelRole::Stereo => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l - r).abs() < 1e-6));
+                    assert_eq!(count_pulses(&left), 2, "Stereo must produce 2 pulses");
+                    let p1 = &left[..5_760];
+                    let p2 = &left[8_640..];
+                    assert!(
+                        tone_amplitude(p1, 660.0) > tone_amplitude(p1, 880.0) * 10.0,
+                        "Stereo pulse 1 must be 660 Hz"
+                    );
+                    assert!(
+                        tone_amplitude(p2, 880.0) > tone_amplitude(p2, 660.0) * 10.0,
+                        "Stereo pulse 2 must be 880 Hz"
+                    );
+                }
+                ChannelRole::LeftMono => {
+                    assert!(max_l > 0.40);
+                    assert_eq!(max_r, 0.0, "LeftMono must be strictly isolated to Left (R == 0.0)");
+                    assert_eq!(count_pulses(&left), 1, "LeftMono must produce 1 pulse");
+                    assert!(
+                        tone_amplitude(&left, 523.25) > tone_amplitude(&left, 659.25) * 10.0,
+                        "LeftMono must be 523.25 Hz (C5)"
+                    );
+                }
+                ChannelRole::RightMono => {
+                    assert_eq!(max_l, 0.0, "RightMono must be strictly isolated to Right (L == 0.0)");
+                    assert!(max_r > 0.40);
+                    assert_eq!(count_pulses(&right), 2, "RightMono must produce 2 pulses");
+                    assert!(
+                        tone_amplitude(&right, 659.25) > tone_amplitude(&right, 523.25) * 10.0,
+                        "RightMono must be 659.25 Hz (E5)"
+                    );
+                }
+                ChannelRole::CenterDialogue => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert!(left.iter().zip(&right).all(|(l, r)| (l - r).abs() < 1e-6));
+                    assert_eq!(count_pulses(&left), 3, "CenterDialogue must produce 3 pulses");
+                    assert!(
+                        tone_amplitude(&left, 783.99) > tone_amplitude(&left, 523.25) * 10.0,
+                        "CenterDialogue must be 783.99 Hz (G5)"
+                    );
+                }
+                ChannelRole::SurroundAmbient => {
+                    assert!(max_l > 0.40 && max_r > 0.40);
+                    assert_eq!(count_pulses(&left), 1, "SurroundAmbient must pulse Left first");
+                    assert_eq!(count_pulses(&right), 1, "SurroundAmbient must pulse Right second");
+                    // First segment is Left-only (R == 0.0), third segment is Right-only (L == 0.0).
+                    assert!(right[..6_720].iter().all(|&s| s == 0.0));
+                    assert!(left[9_120..].iter().all(|&s| s == 0.0));
+                    // Verify upward frequency sweep: pulse 1 energy centers near 440..497 Hz,
+                    // pulse 2 energy centers near 497..554 Hz.
+                    let seg1 = &left[..6_720];
+                    let seg2 = &right[9_120..];
+                    let s1_low = tone_amplitude(seg1, 468.0);
+                    let s1_hi = tone_amplitude(seg1, 783.99);
+                    let s2_hi = tone_amplitude(seg2, 525.0);
+                    let s2_off = tone_amplitude(seg2, 783.99);
+                    assert!(s1_low > s1_hi * 5.0, "Surround seg1 sweep mismatch");
+                    assert!(s2_hi > s2_off * 5.0, "Surround seg2 sweep mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_channel_check_generator_peak_ceiling_and_nan_sanitization() {
+        let mut gen = ChannelCheckGenerator::new();
+
+        // Additive mix over hot full-scale audio must stay <= 0.95.
+        gen.trigger(ChannelRole::Stereo);
+        let subframes =
+            ChannelCheckGenerator::total_frames_for_role(ChannelRole::Stereo) / crate::SUBFRAME_FRAMES;
+        for _ in 0..subframes {
+            let mut hot = [0.92f32; crate::SUBFRAME_STEREO_SAMPLES];
+            gen.mix_into_subframe(&mut hot);
+            assert!(
+                hot.iter()
+                    .all(|&s| s.is_finite() && (-CHANNEL_CHECK_PEAK_CEILING..=CHANNEL_CHECK_PEAK_CEILING).contains(&s)),
+                "hot mix exceeded 0.95 peak ceiling"
+            );
+        }
+        assert!(!gen.is_active());
+
+        // Non-finite input sanitization across every role.
+        for role in [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ] {
+            gen.trigger(role);
+            let mut poisoned = [f32::NAN; crate::SUBFRAME_STEREO_SAMPLES];
+            poisoned[0] = f32::NAN;
+            poisoned[1] = f32::INFINITY;
+            poisoned[2] = f32::NEG_INFINITY;
+            poisoned[3] = 2.5;
+            gen.mix_into_subframe(&mut poisoned);
+            assert!(
+                poisoned.iter().all(|&s| {
+                    s.is_finite()
+                        && (-CHANNEL_CHECK_PEAK_CEILING..=CHANNEL_CHECK_PEAK_CEILING).contains(&s)
+                }),
+                "role {role:?} leaked non-finite or out-of-range sample"
+            );
+        }
+    }
+
+    #[test]
     fn test_ping_chime_sanitizes_non_finite_input() {
         let mut chime = PingChimeGenerator::new();
         for role in [
@@ -4790,6 +5856,348 @@ mod tests {
                     out_a2[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_p3_channel_role_and_mic_gate_bit_exact_parity() {
+        let roles = [
+            ChannelRole::Stereo,
+            ChannelRole::LeftMono,
+            ChannelRole::RightMono,
+            ChannelRole::CenterDialogue,
+            ChannelRole::SurroundAmbient,
+        ];
+        let base_inputs: &[&[f32]] = &[
+            &[],
+            &[0.5],
+            &[f32::NAN],
+            &[1.0, -1.0, 0.25, -0.75, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0e6, -2.0e6],
+            &[0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8],
+        ];
+
+        for &role in &roles {
+            for &input in base_inputs {
+                let mut fast = input.to_vec();
+                role.apply_in_place(&mut fast);
+
+                // Reference implementation
+                let mut expected = input.to_vec();
+                if role == ChannelRole::Stereo {
+                    for s in &mut expected {
+                        *s = sanitize_audio_sample(*s);
+                    }
+                } else {
+                    for frame in expected.as_chunks_mut::<2>().0 {
+                        let l = sanitize_audio_sample(frame[0]);
+                        let r = sanitize_audio_sample(frame[1]);
+                        match role {
+                            ChannelRole::Stereo => {}
+                            ChannelRole::LeftMono => {
+                                frame[0] = l;
+                                frame[1] = l;
+                            }
+                            ChannelRole::RightMono => {
+                                frame[0] = r;
+                                frame[1] = r;
+                            }
+                            ChannelRole::CenterDialogue => {
+                                let mid = (l + r) * 0.5;
+                                frame[0] = mid;
+                                frame[1] = mid;
+                            }
+                            ChannelRole::SurroundAmbient => {
+                                let side = (l - r) * 0.5;
+                                frame[0] = side;
+                                frame[1] = -side;
+                            }
+                        }
+                    }
+                    if expected.len() % 2 == 1 {
+                        if let Some(last) = expected.last_mut() {
+                            *last = sanitize_audio_sample(*last);
+                        }
+                    }
+                }
+
+                assert_eq!(fast.len(), expected.len());
+                for (i, (a, b)) in fast.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "ChannelRole::{role:?} mismatch at i={i} for len={}: fast={a} expected={b}",
+                        input.len()
+                    );
+                }
+            }
+        }
+
+        // Verify MicRumbleAndNoiseGate handles empty, odd, and NaN/Inf cleanly.
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut empty: [f32; 0] = [];
+        gate.process_in_place(&mut empty);
+
+        let mut samples = [f32::NAN, f32::INFINITY, 0.5, -0.5, 0.25, -0.25, 0.1];
+        gate.process_in_place(&mut samples);
+        for (i, &s) in samples.iter().enumerate() {
+            assert!(s.is_finite(), "MicRumbleAndNoiseGate emitted non-finite at i={i}: {s}");
+        }
+    }
+
+    #[test]
+    fn test_bh1_quantize_stereo_subframe_scalar_nonfinite_err_sanitized() {
+        let mut nsq = NoiseShapedQuantizer::new();
+        nsq.err_l = f32::NAN;
+        nsq.err_r = f32::INFINITY;
+        let src = [0.25f32; 240];
+        let mut dst = [0i16; 240];
+        let peak = nsq.quantize_stereo_subframe_scalar(&src, &mut dst);
+        assert!(peak > 0, "scalar quantizer should produce non-zero output");
+        assert!(nsq.err_l.is_finite(), "scalar err_l must be finite after NaN input");
+        assert!(nsq.err_r.is_finite(), "scalar err_r must be finite after Inf input");
+    }
+
+    #[test]
+    fn test_bh1_quantize_stereo_subframe_nan_err_sanitized() {
+        let mut src = [0.0f32; 240];
+        for i in 0..120 {
+            src[i * 2] = 0.25;
+            src[i * 2 + 1] = -0.25;
+        }
+        let mut q_ref = NoiseShapedQuantizer::new();
+        let mut ref_out = [0i16; 240];
+        let _ = q_ref.quantize_stereo_subframe(&src, &mut ref_out);
+
+        for (label, err_l, err_r) in [
+            ("nan_l", f32::NAN, 0.0),
+            ("nan_r", 0.0, f32::NAN),
+            ("nan_both", f32::NAN, f32::NAN),
+            ("inf_l", f32::INFINITY, 0.0),
+        ] {
+            let mut q = NoiseShapedQuantizer::new();
+            q.err_l = err_l;
+            q.err_r = err_r;
+            let mut out = [0i16; 240];
+            let peak = q.quantize_stereo_subframe(&src, &mut out);
+            assert!(
+                q.err_l.is_finite() && q.err_r.is_finite(),
+                "{label}: non-finite error state persisted: err_l={}, err_r={}",
+                q.err_l,
+                q.err_r
+            );
+            assert!(
+                peak < 16_000,
+                "{label}: unexpected rail/clamp peak={peak}"
+            );
+            for (i, &s) in out.iter().enumerate() {
+                assert!(
+                    s.saturating_abs() < 16_000,
+                    "{label}: unexpected sample out[{i}]={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_estimate_chirp_lag_mono_recovers_after_prior_nan() {
+        let mut mono = vec![0.0f32; 600];
+        let tmpl = LatencySonar::chirp_template();
+        let true_lag = 200usize;
+        mono[true_lag..true_lag + tmpl.len()].copy_from_slice(tmpl);
+        // Inject a single NaN well before `true_lag` (and before lag 256 resync).
+        mono[50] = f32::NAN;
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.7)
+            .expect("chirp after an earlier NaN must still be detected");
+        assert_eq!(est.lag_samples, true_lag);
+        assert!(est.confidence > 0.9, "expected high confidence, got {}", est.confidence);
+    }
+
+
+    #[test]
+    fn estimate_chirp_lag_mono_sanitizes_nan_in_noise_and_neighbor_windows() {
+        let tmpl = LatencySonar::chirp_template();
+        // Place a chirp at lag 0 plus repeating template copies in the excluded
+        // noise region so the clean noise floor has finite, substantial RMS.
+        let mut mono = vec![0.0f32; 600];
+        for i in 0..120 {
+            mono[i] = tmpl[i] * 0.5;
+        }
+        for i in 240..600 {
+            mono[i] = tmpl[(i - 240) % 120] * 0.4;
+        }
+        let clean_res = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("clean chirp should be detected");
+        // Inject a single NaN into a noise window: previously this poisoned
+        // noise_sum_sq to NaN -> noise_rms = 1e-4 -> bogus SNR ~10_000.
+        mono[300] = f32::NAN;
+        let nan_res = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("chirp with isolated NaN in noise window should still be detected cleanly");
+        assert!(
+            nan_res.snr_ratio.is_finite() && nan_res.snr_ratio < 50.0,
+            "single NaN in noise window must not collapse noise_rms to 1e-4 (got snr={})",
+            nan_res.snr_ratio
+        );
+        assert!(
+            (nan_res.snr_ratio - clean_res.snr_ratio).abs() < 2.0,
+            "isolated NaN should not drastically distort SNR (clean={}, nan={})",
+            clean_res.snr_ratio,
+            nan_res.snr_ratio
+        );
+    }
+
+    #[test]
+    fn detect_chirp_return_rejects_infinity_in_non_chirp_frame() {
+        let mut stereo = [0.0f32; 240];
+        stereo[0] = f32::INFINITY;
+        stereo[1] = f32::INFINITY;
+        // Alternating +/-0.2 produces >12 zero crossings without any chirp.
+        for i in 1..120 {
+            let v = if (i / 3) % 2 == 0 { 0.2 } else { -0.2 };
+            stereo[i * 2] = v;
+            stereo[i * 2 + 1] = v;
+        }
+        assert!(
+            !LatencySonar::detect_chirp_return(&stereo),
+            "+Inf sample must not cause false-positive chirp detection"
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_mono_survives_finite_f32_max_spike() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut mono = vec![0.0f32; 400];
+        // Finite extreme right before the chirp previously overflowed `s * s` to +Inf
+        // and poisoned the sliding energy accumulator until the next 256-sample resync.
+        mono[5] = f32::MAX;
+        let expected_lag = 140usize;
+        for i in 0..120 {
+            mono[expected_lag + i] = chirp_stereo[i * 2];
+        }
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("clean chirp after f32::MAX spike must still be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_mono_no_blind_spot_immediately_after_spike_exits_window() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut mono = vec![0.0f32; 300];
+        // Spike at index 0 exits the 120-sample window at lag == 1; chirp at lag == 2
+        // previously fell into the f32 catastrophic-cancellation blind spot until lag 256.
+        mono[0] = f32::MAX;
+        let expected_lag = 2usize;
+        for i in 0..120 {
+            mono[expected_lag + i] = chirp_stereo[i * 2];
+        }
+        let est = LatencySonar::estimate_chirp_lag_mono(&mono, 48_000, 0.5)
+            .expect("chirp immediately after spike exit must be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
+
+    #[test]
+    fn estimate_chirp_lag_stereo_survives_f32_max_spike() {
+        let mut chirp_stereo = [0.0f32; 240];
+        LatencySonar::inject_chirp(&mut chirp_stereo);
+        let mut stereo = vec![0.0f32; 800];
+        // Both channels at f32::MAX previously overflowed (L + R) * 0.5 to +Inf.
+        stereo[0] = f32::MAX;
+        stereo[1] = f32::MAX;
+        let expected_lag = 140usize;
+        stereo[expected_lag * 2..expected_lag * 2 + 240].copy_from_slice(&chirp_stereo);
+        let est = LatencySonar::estimate_chirp_lag_stereo(&stereo, 48_000, 0.5)
+            .expect("clean stereo chirp after f32::MAX spike must still be detected");
+        assert!(
+            est.lag_samples.abs_diff(expected_lag) <= 1,
+            "expected lag ~{expected_lag}, got {}",
+            est.lag_samples
+        );
+    }
+
+    #[test]
+    fn bauer_crossfeed_clears_state_after_full_ramp_down() {
+        let mut filter = BauerCrossfeedFilter::new();
+        // Populate delay lines and LP state with 384+ enabled frames of loud signal.
+        let mut loud = vec![0.8f32; 400 * 2];
+        filter.process_with_enable(&mut loud, true);
+
+        // Ramp down with 384+ disabled frames so wet_mix hits exact 0.0 inside the loop.
+        let mut ramp_down = vec![0.8f32; 400 * 2];
+        filter.process_with_enable(&mut ramp_down, false);
+
+        // Call bypassed once more (would skip cleanup if guarded by `wet_mix > 0.0`).
+        let mut bypassed = vec![0.0f32; 16 * 2];
+        filter.process_with_enable(&mut bypassed, false);
+
+        // Re-enable with silence: stale delay/LP energy must be completely cleared.
+        let mut silence = vec![0.0f32; 16 * 2];
+        filter.process_with_enable(&mut silence, true);
+        for (i, &s) in silence.iter().enumerate() {
+            assert!(
+                s.abs() < 1.0e-20,
+                "stale crossfeed energy leaked at sample {i}: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_biquad_avx2_odd_tail_sanitization_parity() {
+        for &(bad, expected) in &[
+            (f32::NAN, 0.0f32),
+            (f32::INFINITY, 0.0f32),
+            (f32::NEG_INFINITY, 0.0f32),
+            (2.0e6f32, 1.0e6f32),
+        ] {
+            let mut bq = StereoBiquad::passthrough();
+            bq.set_peaking_eq(1000.0, 1.0, 6.0);
+            // Settle into steady-state fast path (slewing = false, wet_mix = 1.0).
+            let mut warmup = vec![0.0f32; 1024 * 2];
+            bq.process_stereo_in_place(&mut warmup);
+
+            // Odd length >= 17 hits the AVX2+FMA fast path on x86_64.
+            let mut buf = vec![0.0f32; 17];
+            buf[16] = bad;
+            bq.process_stereo_in_place(&mut buf);
+            assert_eq!(
+                buf[16].to_bits(),
+                expected.to_bits(),
+                "StereoBiquad odd tail mismatch for input {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_equalizer_avx2_odd_tail_sanitization_parity() {
+        for &(bad, expected) in &[
+            (f32::NAN, 0.0f32),
+            (f32::INFINITY, 0.0f32),
+            (f32::NEG_INFINITY, 0.0f32),
+            (2.0e6f32, 1.0e6f32),
+        ] {
+            let mut eq = StudioEqualizer::new();
+            eq.update_if_changed(30, 30, 30);
+            // Settle all 3 bands into the fused steady-state fast path.
+            let mut warmup = vec![0.0f32; 1024 * 2];
+            eq.process(&mut warmup);
+
+            // Odd length >= 9 hits the AVX2+FMA fused 3-band fast path on x86_64.
+            let mut buf = vec![0.0f32; 9];
+            buf[8] = bad;
+            eq.process(&mut buf);
+            assert_eq!(
+                buf[8].to_bits(),
+                expected.to_bits(),
+                "StudioEqualizer odd tail mismatch for input {bad}"
+            );
         }
     }
 }

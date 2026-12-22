@@ -31,16 +31,72 @@ pub(crate) fn take_created_sink_module_id() -> Option<String> {
         .take()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_created_sink_module_id(module_id: String) {
+    let mut slot = CREATED_APP_ROUTING_SINK_MODULE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(module_id);
+    }
+}
+
 /// True while one or more Linux applications are actively isolated onto
 /// `AudioShare_Ultra`. Used by `VirtualSpeakerAndRadioGuard::deactivate` so
 /// deactivating Virtual Speaker never clobbers `@DEFAULT_SOURCE@` while
 /// per-app isolation owns `AudioShare_Ultra.monitor`.
 #[cfg(target_os = "linux")]
+static LINUX_ROUTE_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+struct LinuxRouteInFlightGuard;
+
+#[cfg(target_os = "linux")]
+impl LinuxRouteInFlightGuard {
+    fn enter() -> Self {
+        LINUX_ROUTE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRouteInFlightGuard {
+    fn drop(&mut self) {
+        LINUX_ROUTE_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn has_isolated_linux_apps() -> bool {
+    if LINUX_ROUTE_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        return true;
+    }
     !ROUTED_SINK_INPUTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_empty()
+}
+
+/// Drain tracked `ROUTED_SINK_INPUTS` and drop the lock before running
+/// `fetch_live_inputs` (which invokes blocking `pactl` subprocess I/O),
+/// merging any live sink-inputs found on `AudioShare_Ultra`.
+#[cfg(target_os = "linux")]
+fn take_routed_sink_inputs_merged_with(
+    fetch_live_inputs: impl FnOnce() -> Vec<u32>,
+) -> Vec<u32> {
+    let mut ids = {
+        let mut routed = ROUTED_SINK_INPUTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *routed)
+    };
+    for id in fetch_live_inputs() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Seed `PREV_DEFAULT_SOURCE` from `VirtualSpeakerAndRadioGuard` when handing
@@ -1037,8 +1093,10 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
             .unwrap_or_else(|e| e.into_inner());
         // Ensure the sink that the host captures exists. Do not make it the
         // default output, so only explicitly routed apps are streamed.
+        let mut created_module_id: Option<String> = None;
         if !crate::discovery_and_os::pactl_sink_exists("AudioShare_Ultra") {
             if let Some(id) = crate::discovery_and_os::load_audioshare_null_sink_module() {
+                created_module_id = Some(id.clone());
                 *CREATED_APP_ROUTING_SINK_MODULE
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(id);
@@ -1053,6 +1111,17 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         let (current_default_sink, fallback_sink) = resolve_non_virtual_fallback_sink();
         let restore_target = if current_default_sink.as_deref() == Some("AudioShare_Ultra") {
             let Some(real_sink) = fallback_sink else {
+                if let Some(id) = created_module_id {
+                    let _ = crate::discovery_and_os::pactl_command()
+                        .args(["unload-module", &id])
+                        .output();
+                    let mut slot = CREATED_APP_ROUTING_SINK_MODULE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.as_deref() == Some(id.as_str()) {
+                        *slot = None;
+                    }
+                }
                 return Err(
                     "Refusing per-app isolation while @DEFAULT_SINK@ is AudioShare_Ultra and no physical fallback sink is available"
                         .into(),
@@ -1069,18 +1138,9 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         // Return any previously isolated apps back to the physical sink before
         // isolating the newly selected app so switching App A -> App B never
         // leaves App A muted on the null sink.
-        let prev_routed: Vec<u32> = {
-            let mut routed = ROUTED_SINK_INPUTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut prev = std::mem::take(&mut *routed);
-            for id in sink_inputs_on_sink("AudioShare_Ultra") {
-                if !prev.contains(&id) {
-                    prev.push(id);
-                }
-            }
-            prev
-        };
+        let _in_flight_guard = LinuxRouteInFlightGuard::enter();
+        let prev_routed: Vec<u32> =
+            take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         for id in prev_routed {
             if id != app.id {
                 let _ = crate::discovery_and_os::pactl_command()
@@ -1181,18 +1241,8 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         // Restore only what this host moved, plus any live input still parked
         // on AudioShare_Ultra (e.g. after a host restart lost the in-memory
         // record). Applications on their own output are left untouched.
-        let recorded: Vec<u32> = {
-            let mut routed = ROUTED_SINK_INPUTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *routed)
-        };
-        let mut to_restore = recorded;
-        for id in sink_inputs_on_sink("AudioShare_Ultra") {
-            if !to_restore.contains(&id) {
-                to_restore.push(id);
-            }
-        }
+        let to_restore =
+            take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         let (_, fallback_sink) = resolve_non_virtual_fallback_sink();
         let restore_target = fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
         for id in &to_restore {
@@ -1203,34 +1253,54 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         let prev_source = PREV_DEFAULT_SOURCE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .clone();
         // Always restore `@DEFAULT_SOURCE@` to the previously snapshotted real
         // microphone if it is still pointing at `AudioShare_Ultra.monitor`, even
         // if the isolated app already exited (`to_restore.is_empty()`).
-        let current_source = crate::discovery_and_os::pactl_command()
+        let current_source_out = crate::discovery_and_os::pactl_command()
             .arg("get-default-source")
             .output()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if !to_restore.is_empty() || current_source == "AudioShare_Ultra.monitor" {
-            if let Some(prev) =
-                prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
-            {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["set-default-source", &prev])
-                    .output();
-            } else if let Ok(out) = crate::discovery_and_os::pactl_command()
-                .arg("get-default-sink")
-                .output()
-            {
-                let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !sink.is_empty() && sink != "AudioShare_Ultra" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &format!("{}.monitor", sink)])
-                        .output();
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let mut clear_prev_source = false;
+        if let Some(current_source) = current_source_out {
+            if current_source == "AudioShare_Ultra.monitor" {
+                if let Some(prev) =
+                    prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
+                {
+                    if crate::discovery_and_os::pactl_command()
+                        .args(["set-default-source", &prev])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        clear_prev_source = true;
+                    }
+                } else if let Ok(out) = crate::discovery_and_os::pactl_command()
+                    .arg("get-default-sink")
+                    .output()
+                {
+                    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !sink.is_empty()
+                        && sink != "AudioShare_Ultra"
+                        && crate::discovery_and_os::pactl_command()
+                            .args(["set-default-source", &format!("{}.monitor", sink)])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    {
+                        clear_prev_source = true;
+                    }
                 }
+            } else {
+                clear_prev_source = true;
             }
+        }
+        if clear_prev_source {
+            *PREV_DEFAULT_SOURCE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         if let Some(module_id) = take_created_sink_module_id() {
             let _ = crate::discovery_and_os::pactl_command()
@@ -1402,5 +1472,29 @@ Sink Input #13
         *PREV_DEFAULT_SOURCE
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_host_bug5_routed_sink_inputs_lock_dropped_before_live_query() {
+        let _op_guard = LINUX_APP_ROUTE_OP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let mut routed = ROUTED_SINK_INPUTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *routed = vec![101, 102];
+        }
+        let merged = take_routed_sink_inputs_merged_with(|| {
+            // ROUTED_SINK_INPUTS must already be unlocked while external pactl I/O runs.
+            assert!(
+                ROUTED_SINK_INPUTS.try_lock().is_ok(),
+                "ROUTED_SINK_INPUTS must not be held during live sink-input query"
+            );
+            assert!(!has_isolated_linux_apps());
+            vec![102, 103]
+        });
+        assert_eq!(merged, vec![101, 102, 103]);
     }
 }

@@ -1,18 +1,19 @@
 # Quick Start Guide
 
-Set up **AudioShare Ultra** (`v1.1.1`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
+Set up **AudioShare Ultra** (`1.2.0` (`v1.2.0` / `v1.3-dev`) · `wire v3`) to stream PC audio to Android, use your Android phone as a wireless or USB PC microphone, and sync multi-device Party Mode across **Windows**, **Linux**, and **Android**.
 
-> **Version Compatibility (`wire v2` vs `wire v3`):** `v1.1` uses the **`wire v3`** protocol (`0xA5` / `ASULCTR3`), which is not wire-compatible with `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`). Install matching **`v1.1`** builds on both Desktop and Android—mixing versions triggers an automatic protocol mismatch banner. See [Troubleshooting](troubleshooting.md#1-protocol-version-mismatch-wire-v2-vs-wire-v3) if you see that warning.
+> **Version Compatibility (`wire v2` vs `wire v3`):** `v1.1+`, `v1.2`, and `v1.3-dev` all share the **`wire v3`** protocol (`0xA5` / `ASULCTR3`, with forward-compatible `ASULCAP1` capability negotiation on `v1.3-dev`), which is not wire-compatible with legacy `v1.0.x` (`wire v2`, `0xA4` / `ASULCTR2`). Mixing with `v1.0.x` triggers an automatic protocol mismatch banner. See [Troubleshooting](troubleshooting.md#1-protocol-version-mismatch-wire-v2-vs-wire-v3) if you see that warning.
 
 ---
 
 ## 1. Install the Matching Binaries
 
-Download matching `v1.1` release artifacts from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases):
+Download matching desktop and Android release artifacts from [GitHub Releases](https://github.com/esconer/audioshare-ultra/releases):
 
-- **Windows (x64):** Extract `audioshare-gui.exe` (and optional `as-ultra.exe` CLI). No extra runtime dependencies are needed.
-- **Linux (x64):** Extract `audioshare-gui` (and `as-ultra`). Requires PipeWire (with `pipewire-pulse`) or PulseAudio.
-- **Android 8.0–17 (API 26–37):** Install the signed `.apk` (`minSdk = 26`, `targetSdk = 37`). Streaming PC audio or using Phone Mic requires the free Windows/Linux PC host app above (you can also open the **Get PC App** or **USB Setup** bottom sheets inside the Android app for quick download links and wired setup steps).
+- **Windows (x64):** Run standalone `audioshare-ultra-gui-windows-x86_64.exe` directly (or extract `audioshare-ultra-windows-x86_64-bundle.zip` for both GUI and `as-ultra.exe` CLI). No extra runtime dependencies are needed.
+- **Linux (x64):** Install the `.deb` or `.rpm` package, run the portable `.AppImage` (`chmod +x`), or extract the `.tar.gz` bundle. Requires PipeWire (with `pipewire-pulse`) or PulseAudio.
+- **Android 8.0–17 (API 26–37):** Install the signed `audioshare-ultra-android.apk` (`minSdk = 26`, `targetSdk = 37`). Streaming PC audio or using Phone Mic requires the free Windows/Linux PC host app above (you can also open the **Get PC App** or **USB Setup** bottom sheets inside the Android app for quick download links and wired setup steps).
+- **Opt-In Auto-Updates (Default OFF):** Both Desktop (Preferences → **`Check for updates automatically`**) and Android (Pro Settings) support optional release update checks against `latest.json`. When OFF, zero outbound update requests are made; when ON, checks run at most once per 24 hours while idle (never during active streaming).
 
 ---
 
@@ -20,22 +21,24 @@ Download matching `v1.1` release artifacts from [GitHub Releases](https://github
 
 1. Open **AudioShare Ultra** on your PC and click **Start Host** in the **TX** (`Broadcast Host`, `Ctrl+1`) workspace.
 2. Allow **UDP ports `65530–65532`** in your firewall if prompted:
-   - **Windows Defender Firewall:** Click **Open Firewall** in the desktop GUI (adds the `AudioShare_Ultra_UDP` inbound allow rule for Private and Public profiles and purges any Windows auto-generated per-executable inbound `Block` rules).
+   - **Windows Defender Firewall:** Click **Open Firewall** in the desktop GUI (adds the `AudioShare_Ultra_UDP` inbound allow rule for Private and Public profiles and purges any Windows auto-generated per-executable inbound `Block` rules) or use the 1-click **Check Firewall** status pill in Network settings.
    - **Linux (`ufw`):** `sudo ufw allow 65530:65532/udp`
    - **Linux (`firewalld`):** `sudo firewall-cmd --add-port=65530-65532/udp --permanent && sudo firewall-cmd --reload`
 3. Open **AudioShare Ultra** on Android (on the same Wi-Fi network).
    - **Android 17 (`targetSdk = 37`) Local Network Permission:** When prompted, tap **Allow Local Network** to grant the **`ACCESS_LOCAL_NETWORK`** runtime permission so the app can discover PCs (`65531/UDP`) and exchange UDP audio/mic packets (`65530/UDP`, `65532/UDP`) with **LAN Wi-Fi** and **USB Tethering** RFC1918 peers. If you previously denied it, enable **Local Network** under **Android Settings → Apps → AudioShare Ultra → Permissions**. (Wired **USB ADB** loopback mode on `127.0.0.1` works without Local Network access.)
-4. Tap your auto-discovered PC in the host list, or tap **Scan QR** and scan the QR code from the desktop GUI. You can also save sleeping PCs in Android's **Wake-on-LAN (WoL)** list to wake them over your subnet.
+4. Tap your auto-discovered PC in the host list, or tap **Scan QR** and scan the QR code from the desktop GUI. You can also save sleeping PCs in Android's **Wake-on-LAN (WoL)** list (MACs are advertised automatically by the host) to wake them over your subnet.
 
 ### Optional Pairing PIN Encryption
 
-Enable **Require Pairing PIN** on the desktop host to encrypt all audio, control, and phone-mic UDP traffic with **ChaCha20-Poly1305** AEAD. Scanning the host QR code embeds both the host address and PIN (`asultra://connect?host=<ip>:65530&pin=<pin>`), and Android's `HostPinStore` remembers each host's PIN independently.
+Enable **Require Pairing PIN** on the desktop host to encrypt all audio, control, and phone-mic UDP traffic with **ChaCha20-Poly1305** AEAD. Scanning the host QR code embeds both the host address and PIN (`asultra://connect?host=<ip>:65530&pin=<pin>`), and Android's Keystore-backed `HostPinStore` remembers each host's PIN independently.
 
 ---
 
 ## 3. Wired USB Audio Streaming (Lowest Latency)
 
 Use either wired USB transport for `< 17 ms` lossless playback on the 1-subframe (`2.5 ms`) USB fast path with zero Wi-Fi interference. You can also tap **USB Setup** in the Android app at any time for an in-app quick-reference sheet.
+
+- **USB-C Fast-Rebind & Warm-Standby Cord-Pull Failover:** Plugging in USB can promote an active Wi-Fi session to USB without tearing down audio playback, and unplugging a wired USB cable seamlessly fails back over to Wi-Fi without dropping playback.
 
 ### Option A: USB Tethering (Zero-ADB, `< 17 ms` 1-Subframe Fast Path)
 
@@ -59,7 +62,7 @@ Recommended for most users—requires **no Developer Options and no ADB**:
 
 ### 1-Click `StreamPreset` (Desktop, Android, and CLI)
 
-`v1.1` provides three synchronized 1-click presets across the Desktop Studio Console, Android Live Stage, and CLI (`as-ultra host --preset <balanced|gaming|audiophile>` / `as-ultra client --preset ...`):
+Three synchronized 1-click presets work identically across the Desktop Studio Console, Android Live Stage, and CLI (`as-ultra host --preset <balanced|gaming|audiophile>` / `as-ultra client --preset ...`):
 
 | Preset | Label / Goal | What It Configures |
 | --- | --- | --- |
@@ -83,7 +86,7 @@ Need manual control beyond the three presets? Select a specific `QualityProfile`
 
 ## 5. Use Android Phone as a PC Microphone (Phone → PC)
 
-Use your Android phone as a wireless or USB PC microphone in Discord, Zoom, OBS, Google Meet, or Teams over UDP port `65532`.
+Use your Android phone as a wireless or USB PC microphone in Discord, Zoom, OBS, Google Meet, or Teams over UDP port `65532`, with built-in **RNNoise** (`nnnoiseless`) denoising, click-free **Push-to-Talk (PTT)**, and **`<10 ms` Android mic sidetone** (local voice monitoring with mandatory headset feedback lockout).
 
 The Desktop Studio Console top bar provides split 1-click inbound controls—**`Phone Mic`** (routes to a PC Virtual Mic for calls) and **`Phone → Spk`** (plays inbound phone audio on your PC speakers)—alongside the dedicated **Mic** (`Phone → PC Inbound`, `Ctrl+3`) workspace.
 
@@ -96,7 +99,7 @@ The Desktop Studio Console top bar provides split 1-click inbound controls—**`
 ### Windows (VB-Cable Virtual Mic)
 
 1. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free) once.
-2. Click **`Phone Mic`** in the desktop top bar (or **Phone Mic (Calls)** in the **Mic** workspace). AudioShare Ultra automatically detects renamed Windows 11 endpoints (`Speakers (VB-Audio Virtual Cable)`, `CABLE Input`, `CABLE In 16 Ch`) and reopens the sink if it is temporarily disabled.
+2. Click **`Phone Mic`** in the desktop top bar (or **Phone Mic (Calls)** in the **Mic** workspace). AudioShare Ultra automatically detects renamed Windows 11 endpoints (`Speakers (VB-Audio Virtual Cable)`, `CABLE Input`, `CABLE In 16 Ch`) and reopens the sink if it is temporarily disabled. The VB-Cable onboarding/status card appears on the `Phone -> PC` workspace only when actively running `VirtualMicForCalls` or on a VB-Cable error and can be dismissed with `×`.
 3. On Android, enable **Wireless PC Mic**, then select **CABLE Output** as your microphone in Discord, Zoom, or OBS.
 
 > **Play Phone Audio on PC Speakers:** Click **`Phone → Spk`** in the desktop top bar to monitor inbound phone audio directly on your PC speakers instead of routing it to a virtual call microphone.
@@ -109,7 +112,8 @@ The Desktop Studio Console top bar provides split 1-click inbound controls—**`
 
 - **Themes (`Ctrl+,` Preferences):** Toggle **Carbon-Obsidian Dark Theme** (default) on or off (off switches to the **Braun Warm Aluminum** daylight console).
 - **Double-Click Slider Reset:** **Double-click** any slider, machined fader, or parametric EQ node to reset it to its default value (`0.0 dB` / default). Hold **Shift + drag** for `0.1` fine trim.
-- **Separated Quit Button:** The bottom-left sidebar rail places a dedicated **Quit AudioShare Ultra** power button below **Preferences**. If any stream is active, it opens a confirmation modal (**Stop Streams & Quit**) so you never accidentally drop a live session.
+- **Separated Quit Button & System Tray:** The bottom-left sidebar rail places a dedicated **Quit AudioShare Ultra** power button below **Preferences** (with a **Stop Streams & Quit** confirmation modal when streaming), and native system tray controls keep the host tucked away cleanly.
+- **Windows Bluetooth VLC Sync Card:** When a Windows host detects a connected Bluetooth receiver (`> 40 ms` BT hardware delay), the Broadcast tab shows a closeable VLC audio-track sync hint (`-<offset> ms`) so video playback stays lip-synced.
 - **Studio DSP (`RX` / Listen workspace, `Ctrl+2`):**
   - **3-Band Parametric EQ** (`Sub-Bass 90 Hz`, `Vocal Presence 2.5 kHz`, `Treble Air 10 kHz`) with **DSP Bypass**, **Reset Flat**, and 1-click **Sound Profiles** (`Flat (Studio)`, `Bass Boost`, `Vocal / Podcast`, `FPS Footsteps`, `Harman Target`).
   - **Pre-Amp Gain** with an automatic **True-Peak Limiter** (engages above `+6 dB` to prevent digital clipping).
@@ -120,10 +124,10 @@ The Desktop Studio Console top bar provides split 1-click inbound controls—**`
 
 ### Android Flagship Compose UI
 
-- **Themes:** Runs **Studio Obsidian** by default, or enable **Material You Dynamic Color** in Pro Settings (supports Android 12+ System Wallpaper colors plus 4 curated M3 seeds).
+- **Themes & Ambient Aura:** Runs **Studio Obsidian** by default (or enable **Material You Dynamic Color** in Pro Settings) and tints the Listen Halo from the host's SMTC/MPRIS2 album-art color (`|np_rgb=RRGGBB`), alongside lock-screen `MediaStyle` transport controls, Quick Settings Tile live latency subtitle, and a **Home Screen Quick-Connect Widget** (`API 26–37`).
 - **Hero Halo VU Ring:** Live stereo VU ring around the main transport button (double-tap to mute).
 - **Double-Tap Slider Reset:** **Double-tap** any `StudioSlider` (volume, Pre-Amp, EQ bands, or Bluetooth lip-sync offset) to snap it back to its default value.
-- **Tune & Direct-Drag EQ:** Direct-drag 3-band EQ (`90 Hz`, `2.5 kHz`, `10 kHz`), **Studio Pre-Amp (True-Peak Limited)**, **Night Mode DRC** compressor, **3D Crossfeed**, and **Dolby / Shared** mixer toggle.
+- **Tune & Direct-Drag EQ:** Direct-drag 3-band EQ (`90 Hz`, `2.5 kHz`, `10 kHz`), **Studio Pre-Amp (True-Peak Limited)**, **Night Mode DRC** compressor, **3D Crossfeed**, per-route audio profile memory (Wired DAC / BT / Speaker), and **Dolby / Shared** mixer toggle.
 - **2D Spatial Room Stage & Ping:** Tap or drag your phone's role (`Stereo`, `Left Speaker`, `Right Speaker`, `Center Vocal`, `Rear Surround`) and tap **Ping Speaker (1 kHz)** to verify channel placement.
 - **30-Second WAV Snapshot Export:** Export the last 30 seconds of received audio directly to Android MediaStore for offline inspection.
 
@@ -139,10 +143,11 @@ Stream audio from a single game, browser, or media player instead of all system 
 
 ---
 
-## 8. Party Mode & Multi-Device Sync
+## 8. Party Mode, Multi-Device Sync & Browser WebAudio Listener
 
-- **PC to Multiple Phones:** Connect multiple Android devices to the same PC host at once; `GroupSyncEstimator` aligns heterogeneous device latencies for synchronized multi-room playback.
-- **Phone-to-Phone Party Mode:** Enable **Phone Media & Party Mode** on Android to broadcast internal Android playback audio to nearby phones (via **Share Party Join QR**) or forward it to a PC (**Forward → PC**) without needing a desktop host.
+- **PC to Multiple Phones (Dual-Tier TX + Group Sync):** Connect multiple Android devices to the same PC host at once; Dual-Tier TX keeps wired USB / clean 5 GHz peers on lossless while lossy wireless peers use Opus RLD, and `GroupSyncEstimator` aligns heterogeneous device latencies for synchronized multi-room playback.
+- **Phone-to-Phone Party Mode:** Enable **Phone Media & Party Mode** on Android to broadcast internal Android playback audio to nearby phones (via **Share Party Join QR**) with per-peer gain and `±50 ms` delay trim, or forward it to a PC (**Forward → PC**) without needing a desktop host.
+- **Zero-Install Browser WebAudio Party Listener:** Enable the **Web Listener** card in the Desktop GUI (or pass `as-ultra host --web-listener <PORT>`, `0` for an ephemeral port) so friends on any phone or laptop browser can join by scanning the QR code or opening the printed authenticated URL (`http://<host-ip>:<port>/?token=<hex>`) over 48 kHz stereo WebSockets without installing an app (up to 16 concurrent browser listeners). The 16-hex-char CSPRNG token rotates every time the listener restarts.
 
 ---
 

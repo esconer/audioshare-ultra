@@ -1,6 +1,7 @@
 package com.audioshare.ultra.service
 
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -8,8 +9,46 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.ui.HostPinStore
+import java.util.concurrent.atomic.AtomicReference
 
 class QuickConnectTileService : TileService() {
+
+    companion object {
+        private data class TileStateKey(
+            val isStreaming: Boolean,
+            val isClientConnecting: Boolean,
+            val isUsb: Boolean,
+            val hostAddr: String
+        )
+
+        private val lastRequestedState = AtomicReference<TileStateKey?>(null)
+
+        /**
+         * Requests a Quick Settings tile refresh on API 24+ only when discrete
+         * stream state changes (connected/disconnected, connecting, transport
+         * mode, or host address). Live latency is read on-demand in
+         * [onStartListening] when the user opens the Quick Settings shade.
+         */
+        @Suppress("UNUSED_PARAMETER")
+        fun requestTileUpdate(context: Context, immediate: Boolean = false) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val nextState = TileStateKey(
+                isStreaming = AudioEngineService.isStreaming,
+                isClientConnecting = AudioEngineService.isClientConnecting,
+                isUsb = AudioEngineService.activeStreamIsUsb,
+                hostAddr = AudioEngineService.activeHostAddr
+            )
+            val prevState = lastRequestedState.getAndSet(nextState)
+            if (prevState == nextState) return
+            val appCtx = context.applicationContext ?: context
+            runCatching {
+                TileService.requestListeningState(
+                    appCtx,
+                    ComponentName(appCtx, QuickConnectTileService::class.java)
+                )
+            }
+        }
+    }
 
     override fun onStartListening() {
         super.onStartListening()
@@ -75,9 +114,36 @@ class QuickConnectTileService : TileService() {
         if (streaming) {
             tile.state = Tile.STATE_ACTIVE
             tile.label = "PC Audio: ON"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val isConnected = AudioEngineService.isStreaming
+                val latencyMs = if (isConnected) {
+                    val cached = AudioEngineService.latestLatencyMs
+                    if (cached > 0) {
+                        cached
+                    } else {
+                        runCatching { AudioEngineService.nativeGetTelemetry() }
+                            .getOrNull()
+                            ?.let { AudioEngineService.updateLiveLatencyFromTelemetry(it) }
+                            ?: 0
+                    }
+                } else {
+                    0
+                }
+                tile.subtitle = when {
+                    !isConnected -> "Connecting…"
+                    latencyMs > 0 -> {
+                        val transport = if (AudioEngineService.activeStreamIsUsb) "USB" else "Wi-Fi"
+                        "$latencyMs ms • $transport"
+                    }
+                    else -> "Streaming"
+                }
+            }
         } else {
             tile.state = Tile.STATE_INACTIVE
             tile.label = "PC Audio"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                tile.subtitle = "Tap to connect"
+            }
         }
         tile.updateTile()
     }

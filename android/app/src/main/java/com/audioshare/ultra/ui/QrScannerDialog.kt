@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import com.audioshare.ultra.MainActivity
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -60,13 +61,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Composable
 fun QrScannerDialog(
     onDismiss: () -> Unit,
-    onScanned: (host: String, pin: String) -> Unit,
-    onEnterManually: () -> Unit = onDismiss
+    onScanned: (host: String, pin: String?) -> Unit,
+    onEnterManually: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val handled = remember { AtomicBoolean(false) }
     val disposed = remember { AtomicBoolean(false) }
+    val unrecognizedHintPosted = remember { AtomicBoolean(false) }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var boundPreview by remember { mutableStateOf<Preview?>(null) }
@@ -284,12 +286,12 @@ fun QrScannerDialog(
                                                 BinaryBitmap(HybridBinarizer(src))
                                             ).text
                                             val uri = Uri.parse(text)
-                                            if (uri.scheme == "asultra" && uri.host == "connect") {
+                                            if (uri.scheme.equals("asultra", ignoreCase = true) &&
+                                                uri.host.equals("connect", ignoreCase = true)
+                                            ) {
                                                 val host = uri.getQueryParameter("host").orEmpty().trim()
-                                                val pin = uri.getQueryParameter("pin").orEmpty().trim()
-                                                if (host.isNotBlank() &&
-                                                    host.length <= 64 &&
-                                                    host.matches(Regex("^[0-9a-fA-F.:\\[\\]]+$")) &&
+                                                val pin: String? = uri.getQueryParameter("pin")?.trim()?.takeIf { it.isNotEmpty() }
+                                                if (MainActivity.isValidDeepLinkHostPort(host) &&
                                                     handled.compareAndSet(false, true)
                                                 ) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
@@ -299,8 +301,10 @@ fun QrScannerDialog(
                                                     }
                                                 }
                                             } else {
-                                                ContextCompat.getMainExecutor(ctx).execute {
-                                                    if (!disposed.get()) unrecognizedHint = true
+                                                if (!unrecognizedHintPosted.getAndSet(true)) {
+                                                    ContextCompat.getMainExecutor(ctx).execute {
+                                                        if (!disposed.get()) unrecognizedHint = true
+                                                    }
                                                 }
                                             }
                                         } catch (_: Exception) {

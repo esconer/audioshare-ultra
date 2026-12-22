@@ -174,6 +174,11 @@ fn trace_file_roundtrip_and_wav_dump_outputs_valid_headers() {
         },
     );
     assert!(out.report.snr_db >= 45.0, "clean trace SNR {:.2} dB", out.report.snr_db);
+    assert!(
+        out.report.counters.cushion_headroom_min_ms > 0.0,
+        "clean trace must report positive cushion_headroom_min_ms, got {:.3}",
+        out.report.counters.cushion_headroom_min_ms
+    );
     let bufs = out.wavs.expect("captured WAV buffers");
     assert!(!bufs.ref_stereo.is_empty());
     assert_eq!(bufs.ref_stereo.len(), bufs.out_stereo.len());
@@ -310,5 +315,97 @@ fn real_wifi_clumpy_ap_and_scan_trace_avoids_starvation_and_ppm_runaway() {
         c.final_locked_ppm.abs() <= 60,
         "clumpy AP must not wind up clock drift on a 0 ppm stream, got {} ppm",
         c.final_locked_ppm
+    );
+}
+
+#[test]
+fn trace_replay_handles_mtu_split_for_raw_pcm16_4sf_and_lossless24_3sf() {
+    // 4-subframe RawPcm16 (~1928 bytes) and 3-subframe Lossless24 (~2175 bytes max)
+    // exceed MAX_SAFE_UDP_PAYLOAD and must trigger DatagramPlan::SplitPerSubframe
+    // rather than silently dropping packets.
+    let mut raw_records = Vec::with_capacity(400);
+    for i in 0..400usize {
+        let send_ms = (i as f64) * 10.0;
+        raw_records.push(TracePacketRecord {
+            seq: (i * 4) as u16,
+            send_ms,
+            arrival_ms: send_ms + 2.0,
+            lost: false,
+            subframes: 4,
+            codec_mode: TraceCodecMode::RawPcm16,
+        });
+    }
+    let raw_out = replay_trace(
+        &raw_records,
+        &ReplayConfig {
+            signal: SignalKind::Sine1k,
+            hal_period_ms: 5.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(raw_out.report.counters.xruns, 0, "4-sf raw_pcm16 xruns");
+    assert_eq!(
+        raw_out.report.counters.resync_stops, 0,
+        "4-sf raw_pcm16 resyncs"
+    );
+    assert_eq!(
+        raw_out.report.counters.mtu_splits,
+        raw_records.len() as u64,
+        "every 4-sf raw_pcm16 packet must MTU-split"
+    );
+    assert!(
+        raw_out.report.snr_db >= 45.0,
+        "4-sf raw_pcm16 SNR {:.2} dB",
+        raw_out.report.snr_db
+    );
+    assert!(
+        raw_out.report.counters.cushion_headroom_min_ms > 0.0,
+        "4-sf raw_pcm16 cushion_headroom_min_ms {:.3}",
+        raw_out.report.counters.cushion_headroom_min_ms
+    );
+
+    let mut l24_records = Vec::with_capacity(500);
+    for i in 0..500usize {
+        let send_ms = (i as f64) * 7.5;
+        l24_records.push(TracePacketRecord {
+            seq: (i * 3) as u16,
+            send_ms,
+            arrival_ms: send_ms + 2.0,
+            lost: false,
+            subframes: 3,
+            codec_mode: TraceCodecMode::Lossless24,
+        });
+    }
+    let l24_out = replay_trace(
+        &l24_records,
+        &ReplayConfig {
+            signal: SignalKind::MusicLike,
+            hal_period_ms: 5.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(l24_out.report.counters.xruns, 0, "3-sf lossless_24 xruns");
+    assert_eq!(
+        l24_out.report.counters.resync_stops, 0,
+        "3-sf lossless_24 resyncs"
+    );
+    assert!(
+        l24_out.report.counters.mtu_splits > 0,
+        "expected 3-sf lossless_24 on ComplexMusic to trigger MTU splits"
+    );
+    assert_eq!(
+        l24_out.report.counters.plc_frames, 0,
+        "3-sf lossless_24 must decode all split subframes without PLC"
+    );
+    assert!(
+        l24_out.report.tracked_snr_db >= 20.0,
+        "3-sf lossless_24 tracked SNR {:.2} dB (raw SNR {:.2} dB)",
+        l24_out.report.tracked_snr_db,
+        l24_out.report.snr_db
+    );
+    assert!(
+        l24_out.report.counters.cushion_headroom_min_ms > 0.0,
+        "3-sf lossless_24 cushion_headroom_min_ms {:.3}",
+        l24_out.report.counters.cushion_headroom_min_ms
     );
 }

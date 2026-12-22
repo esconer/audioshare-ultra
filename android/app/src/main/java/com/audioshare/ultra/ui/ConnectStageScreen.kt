@@ -80,6 +80,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,6 +91,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.service.UsbHandoffCandidate
+import com.audioshare.ultra.service.UsbHandoffMonitor
 
 private const val PC_APP_RELEASES_URL = "https://github.com/esconer/audioshare-ultra/releases"
 
@@ -120,6 +126,8 @@ fun ConnectStageScreen(
     onScanQr: () -> Unit,
     onOpenManualPin: () -> Unit,
     onOpenProSettings: () -> Unit,
+    usbHandoffCandidate: UsbHandoffCandidate? = null,
+    onTriggerUsbFastHandoff: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = LocalStudioTokens.current
@@ -285,6 +293,18 @@ fun ConnectStageScreen(
                 isBatteryUnrestricted = isBatteryUnrestricted,
                 onRequestBatteryExemption = onRequestBatteryExemption
             )
+
+            // Compact USB-C Fast-Handoff Pill (shown when USB-C is ready while on Wi-Fi)
+            val activeUsbHandoff = UsbHandoffMonitor.planWifiToUsbHandoff(
+                currentHostAddress = lastHostAddress,
+                candidate = usbHandoffCandidate
+            )
+            if (activeUsbHandoff != null && !awaitingConnectResult) {
+                UsbFastHandoffBanner(
+                    candidate = activeUsbHandoff,
+                    onTriggerHandoff = onTriggerUsbFastHandoff
+                )
+            }
 
             if (isTablet) {
                 Row(
@@ -476,6 +496,81 @@ private fun RadarStatusBanner(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsbFastHandoffBanner(
+    candidate: UsbHandoffCandidate,
+    onTriggerHandoff: () -> Unit
+) {
+    val tokens = LocalStudioTokens.current
+    val accessibilityLabel =
+        "USB-C fast handoff available. Switch from Wi-Fi to ${candidate.displayLabel} at ${candidate.hostIp}."
+
+    FlagshipCard(
+        borderColor = tokens.accent.copy(alpha = 0.45f),
+        contentPadding = 12.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = accessibilityLabel
+                }
+                .clickable(onClick = onTriggerHandoff),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(tokens.accentSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Usb,
+                    contentDescription = null,
+                    tint = tokens.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "USB-C Ready · Fast Handoff",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${candidate.displayLabel} · ${candidate.hostIp}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = tokens.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = tokens.accentSoft,
+                border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.4f))
+            ) {
+                Text(
+                    text = "Switch",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.accent,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
             }
         }
     }

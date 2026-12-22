@@ -1,38 +1,35 @@
-# AudioShare Ultra Known Issues & Intentional Deferrals (`v1.1.1`)
+# AudioShare Ultra Known Issues & Platform Constraints (`wire v3` / `v1.3-dev`)
 
-This tracker logs verified user-reported issues, platform limitations, and intentional `v1.1` deferrals—including the technical root cause, current workaround, and what would be needed to revisit each item safely.
+This tracker logs verified user-reported issues, platform limitations, and intentional design constraints—including the technical root cause, current behavior or workaround, and status on `v1.3-dev` (`1.2.0`).
 
 For immediate setup or network fixes, see [Troubleshooting & Tuning](troubleshooting.md). For planned releases, see the [Roadmap](ROADMAP.md).
 
 ---
 
-## Active / Deferred Issues
+## Tracked Issues & Platform Constraints
 
-### `ISS-001` — Windows OS Volume Changes Do Not Update `Vol XX%` on Android
+### `ISS-001` — Windows OS Volume Mirroring Is Opt-In & Gated on Virtual Speaker
 
-- **Status:** Intentionally Deferred (`v1.1` — By Design on Windows)
-- **Affected Platforms:** Windows Host → Android Client (Linux hosts *do* mirror OS volume via `pactl subscribe`)
-- **Reported Symptom:** Changing the Windows taskbar volume slider or pressing PC keyboard volume keys does not change the `Vol 100%` readout shown on the Android Live Stage or Telemetry Sheet.
+- **Status:** Resolved via Opt-In Gate (`v1.2+` / `v1.3-dev` — Disabled by Default on Windows)
+- **Affected Platforms:** Windows Host → Android Client (Linux hosts mirror OS volume automatically via `pactl subscribe`)
+- **Reported Symptom:** By default on Windows, changing the Windows taskbar volume slider or pressing PC keyboard volume keys keeps the Android `Vol 100%` readout pinned at `100%`.
 
-#### Root Cause
-In `crates/host-engine/src/discovery_and_os.rs` (`HostVolumeMonitor::start`), the Windows branch intentionally returns early without spawning the OS volume monitor thread, keeping `HostTelemetry::host_volume` pinned at `100` (`0 dBFS` digital unity). The Windows COM `IAudioEndpointVolume` poller (`run_windows_volume_monitor`) is present in the same file (`#[allow(dead_code)]`) but is intentionally not started.
+#### Root Cause & Safety Gate
+- **Prevents WASAPI Loopback Double-Attenuation:** On many Windows playback drivers, WASAPI Loopback captures audio *after* system mixer/endpoint scaling has already attenuated the PCM samples. Mirroring Windows OS volume unconditionally into `wire v3` (`header.host_volume`) causes the Android client's `apply_host_volume()` to scale the audio a *second* time (for example, `50%` Windows volume becomes `25%` / `-12 dB` on the phone).
+- **Hardware/Software Driver Variance:** Whether a Windows audio endpoint applies master volume in hardware (post-loopback) or software (pre-loopback) varies across Realtek, USB DAC, HDMI, and virtual cable drivers.
 
-#### Why It Is Left As-Is for `v1.1`
-- **Prevents WASAPI Loopback Double-Attenuation:** On many Windows playback drivers, WASAPI Loopback captures audio *after* system mixer/endpoint scaling has already attenuated the PCM samples. If `HostVolumeMonitor` also mirrored the Windows OS volume percentage into the `wire v3` header (`header.host_volume`), the Android client's `apply_host_volume()` (`crates/client-engine/src/lib.rs`) would scale the audio a *second* time—causing severe double-attenuation (for example, `50%` Windows volume becomes `25%` / `-12 dB` on the phone).
-- **Avoids Hardware/Software Driver Variance:** Whether a Windows audio endpoint applies master volume in hardware (post-loopback) or software (pre-loopback) varies across Realtek, USB DAC, HDMI, and virtual cable drivers, making unconditional OS volume mirroring unreliable without per-driver heuristics.
-
-#### Current Workaround
-- Use the **Master Volume** slider inside the **AudioShare Ultra Desktop app** (`crates/desktop-gui/src/main.rs`) to adjust stream gain—this updates `telemetry.host_volume` directly and immediately reflects in the Android `Vol XX%` indicator without double-attenuation.
-- Or adjust volume directly on the Android device.
-
-#### Future Path (Post-`v1.1`)
-- Consider exposing an opt-in **Mirror Windows System Volume** toggle in Desktop Preferences (or enabling `run_windows_volume_monitor` only when a dedicated Virtual Speaker endpoint is active and confirmed pre-attenuation), clearly warning users about potential double-attenuation on software-mixed playback devices.
+#### Current Behavior (`v1.2+` / `v1.3-dev`)
+- In `crates/host-engine/src/discovery_and_os.rs`, `HostVolumeMonitor` runs the Windows COM `IAudioEndpointVolume` poller (`run_windows_volume_monitor`) only when **`should_mirror_windows_volume(opt_in, virtual_speaker_active)`** is `true`:
+  1. Enable **Virtual Speaker** on the Windows host, **and**
+  2. Enable the opt-in toggle in the Desktop **TX** (Broadcast) workspace: **`Opt-in: mirror Windows master volume slider to receivers while Virtual Speaker is active`** (`enable_volume_mirror`, default `false`).
+- Disabling the toggle or turning off Virtual Speaker immediately restores `HostTelemetry::host_volume` to unity (`100%`) so manual volume control never double-attenuates.
+- Without Virtual Speaker active, use the **Master Volume** slider inside the **AudioShare Ultra Desktop app** or adjust volume directly on the Android device.
 
 ---
 
 ### `ISS-002` — Party Mode Host Phone Plays Ahead of Synced Listener Phones
 
-- **Status:** Platform Limitation (`v1.1` — Android OS Constraint)
+- **Status:** Platform Limitation (Android OS Constraint)
 - **Affected Platforms:** Android Party Mode Host → Multiple Connected Android Listener Phones
 - **Reported Symptom:** When broadcasting Phone-to-Phones in Party Mode with the host phone's speaker unmuted, all connected listener phones play in tight sync with each other, but the host phone plays slightly ahead (creating an audible echo).
 
@@ -52,4 +49,4 @@ In `crates/host-engine/src/discovery_and_os.rs` (`HostVolumeMonitor::start`), th
 
 - **[Documentation Index](README.md)** — Full documentation hub.
 - **[Troubleshooting & Tuning](troubleshooting.md)** — Firewall, Wi-Fi/BT coexistence, and audio recovery workflows.
-- **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** — Shipped milestones and `v1.2`/`v2.0` trade-off evaluations.
+- **[Roadmap (`v1.0.0` → `v2.0`)](ROADMAP.md)** — Shipped milestones and `v2.0` trade-off evaluations.

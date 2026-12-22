@@ -2,14 +2,23 @@ package com.audioshare.ultra.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.audioshare.ultra.service.AudioEngineService
 import com.audioshare.ultra.service.SnapshotExportResult
+import com.audioshare.ultra.service.UsbHandoffCandidate
+import com.audioshare.ultra.service.UsbHandoffMonitor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class DiscoveredHostItem(
@@ -20,11 +29,101 @@ data class DiscoveredHostItem(
 )
 
 @Immutable
+data class PartyPeerUiState(
+    val ip: String,
+    val delayMs: Int,
+    val gainDb: Float = 0f,
+    val delayTrimMs: Int = 0,
+    val fecPermille: Int = 0
+)
+
+enum class AudioOutputRoute(val displayLabel: String) {
+    SPEAKER("Speaker"),
+    WIRED("Wired DAC"),
+    BLUETOOTH("Bluetooth");
+
+    companion object {
+        fun fromRouteLabel(label: String): AudioOutputRoute = when (label.trim().lowercase()) {
+            "bluetooth", "bt" -> BLUETOOTH
+            "wired", "usb", "wired dac" -> WIRED
+            else -> SPEAKER
+        }
+    }
+}
+
+@Immutable
+data class RouteAudioProfile(
+    val bassDb: Float = 0f,
+    val midDb: Float = 0f,
+    val trebleDb: Float = 0f,
+    val preampDb: Float = 0f,
+    val crossfeed: Boolean = false,
+    val nightMode: Boolean = false
+) {
+    fun serialize(): String =
+        "$bassDb|$midDb|$trebleDb|$preampDb|${if (crossfeed) 1 else 0}|${if (nightMode) 1 else 0}"
+
+    companion object {
+        fun deserialize(raw: String?): RouteAudioProfile? {
+            if (raw.isNullOrBlank()) return null
+            val parts = raw.split('|')
+            if (parts.size < 6) return null
+            val bass = parts[0].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val mid = parts[1].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val treble = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: return null
+            val preamp = parts[3].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-12f, 24f) ?: return null
+            val crossfeed = parts[4] == "1" || parts[4].equals("true", ignoreCase = true)
+            val nightMode = parts[5] == "1" || parts[5].equals("true", ignoreCase = true)
+            return RouteAudioProfile(
+                bassDb = bass,
+                midDb = mid,
+                trebleDb = treble,
+                preampDb = preamp,
+                crossfeed = crossfeed,
+                nightMode = nightMode
+            )
+        }
+
+        fun legacyRouteKeys(route: AudioOutputRoute): List<String> = when (route) {
+            AudioOutputRoute.BLUETOOTH -> listOf("Bluetooth")
+            AudioOutputRoute.WIRED -> listOf("Wired", "USB")
+            AudioOutputRoute.SPEAKER -> listOf("Speaker")
+        }
+
+        fun loadFromPrefs(
+            prefs: android.content.SharedPreferences,
+            route: AudioOutputRoute
+        ): RouteAudioProfile? {
+            deserialize(prefs.getString("route_profile_${route.name}", null))?.let { return it }
+            for (legacyKey in legacyRouteKeys(route)) {
+                if (prefs.getBoolean("route_prof_${legacyKey}_saved", false)) {
+                    return RouteAudioProfile(
+                        bassDb = prefs.getFloat("route_prof_${legacyKey}_bass", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        midDb = prefs.getFloat("route_prof_${legacyKey}_vocal", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        trebleDb = prefs.getFloat("route_prof_${legacyKey}_treble", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
+                        preampDb = prefs.getFloat("route_prof_${legacyKey}_preamp", 0f)
+                            .let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
+                        crossfeed = false,
+                        nightMode = false
+                    )
+                }
+            }
+            return null
+        }
+    }
+}
+
+@Immutable
 data class RouteDspProfile(
     val preampGainDb: Float,
     val bassDb: Float,
     val vocalDb: Float,
-    val trebleDb: Float
+    val trebleDb: Float,
+    val crossfeed: Boolean = false,
+    val nightMode: Boolean = false
 )
 
 enum class ActiveSheet {
@@ -168,6 +267,9 @@ data class AudioShareUiState(
     val pinCode: String = "",
     val isConnected: Boolean = false,
     val sharePhoneMic: Boolean = false,
+    val sidetoneEnabled: Boolean = false,
+    val sidetoneGainPct: Int = 50,
+    val headsetConnected: Boolean = false,
     val castPhoneInternalAudio: Boolean = false,
     val sleepRemainingMins: Int = 0,
     val preampGainDb: Float = 0f,
@@ -194,8 +296,9 @@ data class AudioShareUiState(
     val exclusiveAudioFocus: Boolean = true,
     val stopOnDisconnect: Boolean = true,
     val mediaStyleNotification: Boolean = true,
-    val perRouteProfilesEnabled: Boolean = true,
+    val perRouteProfilesEnabled: Boolean = false,
     val activeOutputRoute: String = "Speaker",
+    val activeAudioOutputRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
     val showLiveStageOverride: Boolean = false,
     val wireProtocolMismatch: Boolean = false,
     val savedWolHosts: List<WolHostEntry> = emptyList(),
@@ -216,12 +319,22 @@ data class AudioShareUiState(
     val manualPinUserEdited: Boolean = false,
     val protocolMismatchDismissed: Boolean = false,
     val pendingLocalNetworkAction: PendingLocalNetworkAction? = null,
-    val lastObservedRoute: String? = null
+    val lastObservedRoute: String? = null,
+    val autoCheckUpdates: Boolean = false,
+    val updateUiState: UpdateUiState = UpdateUiState.Idle
 )
 
 /** Rotation-safe state holder for the modular Compose UI. */
 class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
+    companion object {
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    }
+
     private val prefs = app.getSharedPreferences("audioshare_ultra_prefs", Context.MODE_PRIVATE)
+    private var autoCheckAttempted = false
+    private val updateCheckInFlight = AtomicBoolean(false)
+    private val updateDownloadInFlight = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(loadInitial())
     val uiState: StateFlow<AudioShareUiState> = _uiState.asStateFlow()
@@ -231,14 +344,131 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _latencyHistory = MutableStateFlow<List<Float>>(emptyList())
     val latencyHistory: StateFlow<List<Float>> = _latencyHistory.asStateFlow()
+
+    private val _partyPeers = MutableStateFlow<List<PartyPeerUiState>>(emptyList())
+    val partyPeers: StateFlow<List<PartyPeerUiState>> = _partyPeers.asStateFlow()
     private var tickCounter = 0
+
+    private val usbHandoffMonitor = UsbHandoffMonitor(
+        context = app,
+        initialAutoEnabled = prefs.getBoolean("auto_usb_handoff_enabled", true)
+    )
+    val usbHandoffAvailable: StateFlow<UsbHandoffCandidate?> = usbHandoffMonitor.availableCandidate
+    val autoUsbHandoffEnabled: StateFlow<Boolean> = usbHandoffMonitor.autoUsbHandoffEnabled
+
+    init {
+        usbHandoffMonitor.start(
+            scope = viewModelScope,
+            portProvider = { UsbHandoffMonitor.extractPort(_uiState.value.hostAddress) },
+            discoveredUsbHostIpProvider = {
+                _uiState.value.discoveredHosts.firstOrNull { it.isUsb }?.addr
+            },
+            shouldProbeAdb = {
+                val snap = _uiState.value
+                !(snap.isConnected &&
+                    (AudioEngineService.activeStreamIsUsb ||
+                        AudioEngineService.isLoopbackHost(snap.hostAddress)))
+            },
+            isConnectedProvider = { _uiState.value.isConnected },
+            isAlreadyOnUsbProvider = {
+                val snap = _uiState.value
+                snap.isConnected &&
+                    (AudioEngineService.activeStreamIsUsb ||
+                        AudioEngineService.isLoopbackHost(snap.hostAddress))
+            }
+        )
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        usbHandoffMonitor.setUiVisible(visible)
+    }
+
+    fun setAutoUsbHandoffEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_usb_handoff_enabled", enabled).apply()
+        usbHandoffMonitor.setAutoUsbHandoffEnabled(enabled)
+    }
+
+    /**
+     * Switches from the current Wi-Fi host to the detected USB-C endpoint
+     * (`127.0.0.1` ADB reverse or USB tethering gateway) while preserving
+     * pairing PIN, gain, and stream preset, and nudging fast socket rebind.
+     */
+    fun triggerUsbFastHandoff(context: Context = getApplication()): Boolean {
+        val state = _uiState.value
+        val candidate = UsbHandoffMonitor.planWifiToUsbHandoff(
+            currentHostAddress = state.hostAddress,
+            candidate = usbHandoffAvailable.value
+        ) ?: return false
+
+        val port = UsbHandoffMonitor.extractPort(state.hostAddress)
+        val targetAddr = candidate.toHostAddress(port)
+        val cleanPin = state.pinCode.trim().ifEmpty {
+            HostPinStore.getPin(prefs, targetAddr).trim()
+        }
+
+        prefs.edit().putString("last_host_addr", targetAddr).apply()
+        HostPinStore.savePin(prefs, targetAddr, cleanPin)
+
+        runCatching {
+            AudioEngineService.nativeSetStartupPreferences(
+                state.streamPreset,
+                AudioEngineService.qualityModeToMediaCmd(state.qualityMode),
+                AudioEngineService.bitrateKbpsToMediaCmd(state.compressedBitrateKbps)
+            )
+        }
+
+        _uiState.update {
+            it.copy(
+                hostAddress = targetAddr,
+                pinCode = cleanPin,
+                selectedTab = 0,
+                awaitingConnectResult = true,
+                connectAttemptId = it.connectAttemptId + 1,
+                lastHandledAuthFailures = 0L,
+                manualAuthError = null,
+                manualAuthInfo = null,
+                pendingAuthFailureAbort = false,
+                manualPinTargetOnly = false,
+                protocolMismatchDismissed = false
+            )
+        }
+        AudioEngineService.resetProtocolMismatchState()
+        resetTelemetry()
+
+        val intent = Intent(context, AudioEngineService::class.java).apply {
+            putExtra("HOST_ADDR", targetAddr)
+            putExtra("IS_USB", true)
+            putExtra("GAIN_DB", state.preampGainDb)
+            putExtra("PIN", cleanPin)
+            putExtra(AudioEngineService.EXTRA_PRESERVE_STARTUP_PREFS, true)
+        }
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            _uiState.update { it.copy(awaitingConnectResult = false) }
+            return false
+        }
+        usbHandoffMonitor.clearAvailableCandidate()
+        return true
+    }
+
+    override fun onCleared() {
+        usbHandoffMonitor.stop()
+        super.onCleared()
+    }
 
     private fun loadInitial(): AudioShareUiState {
         val savedBitrate = prefs.getInt("target_bitrate_kbps", 256).let {
             if (it == 96 || it == 160 || it == 256 || it == 320 || it == 510) it else 256
         }
         val savedPartyCodec = prefs.getInt("party_codec_profile", 0).let {
-            if (it in 0..2) it else 0
+            if (it in 0..3) it else 0
         }
         val savedPartyBitrate = prefs.getInt("party_bitrate_kbps", 256).let {
             if (it == 96 || it == 160 || it == 256 || it == 320) it else 256
@@ -253,6 +483,13 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             pinCode = HostPinStore.getPin(prefs, savedHost),
             isConnected = AudioEngineService.isStreaming,
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
+            sidetoneEnabled = prefs.getBoolean("sidetone_enabled", false),
+            sidetoneGainPct = prefs.getInt("sidetone_gain_pct", 50).coerceIn(0, 100),
+            headsetConnected = run {
+                val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
+                    as? android.media.AudioManager
+                am != null && AudioEngineService.hasHeadsetOutput(am)
+            },
             castPhoneInternalAudio = AudioEngineService.isPartyCasting || AudioEngineService.isPartyCastStarting,
             sleepRemainingMins = AudioEngineService.sleepRemainingMinutes,
             preampGainDb = prefs.getFloat("gain_db", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
@@ -279,8 +516,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             exclusiveAudioFocus = prefs.getBoolean("exclusive_audio_focus", true),
             stopOnDisconnect = prefs.getBoolean("stop_on_disconnect", true),
             mediaStyleNotification = prefs.getBoolean("media_style_notification", true),
-            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", true),
-            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs)
+            perRouteProfilesEnabled = prefs.getBoolean("per_route_profiles_enabled", false),
+            savedWolHosts = WakeOnLanHelper.loadSavedHosts(prefs),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, false)
         )
     }
 
@@ -313,53 +551,211 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update { it.copy(mediaStyleNotification = enabled) }
     }
 
-    fun setPerRouteProfilesEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
-        _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, enabled).apply()
+        _uiState.update { it.copy(autoCheckUpdates = enabled) }
     }
 
-    fun setActiveOutputRoute(route: String) {
-        if (_uiState.value.activeOutputRoute != route) {
-            _uiState.update { it.copy(activeOutputRoute = route) }
+    fun maybeAutoCheckForUpdates() {
+        if (autoCheckAttempted) return
+        val snap = _uiState.value
+        if (!snap.autoCheckUpdates) return
+        val isIdle = !snap.isConnected &&
+            !snap.castPhoneInternalAudio &&
+            !snap.sharePhoneMic &&
+            !AudioEngineService.isClientConnecting
+        if (!isIdle) return
+        autoCheckAttempted = true
+        val lastCheckMs = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+        val nowMs = System.currentTimeMillis()
+        if (nowMs >= lastCheckMs && nowMs - lastCheckMs < UpdateChecker.CHECK_INTERVAL_MS) return
+        checkForUpdatesNow()
+    }
+
+    fun checkForUpdatesNow() {
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
+        _uiState.update { it.copy(updateUiState = UpdateUiState.Checking) }
+        val appContext = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val installedVersion = UpdateChecker.getInstalledVersionName(appContext)
+                val result = UpdateChecker.fetchLatestUpdate(installedVersion)
+                if (result is UpdateUiState.UpToDate || result is UpdateUiState.Available) {
+                    prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+                }
+                _uiState.update { it.copy(updateUiState = result) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Update check failed."
+                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+            } finally {
+                updateCheckInFlight.set(false)
+            }
         }
     }
 
-    private fun routeKey(route: String): String = when (route) {
-        "Wired", "USB", "Bluetooth", "Speaker" -> route
-        else -> "Speaker"
+    fun downloadPendingUpdate() {
+        val current = _uiState.value.updateUiState
+        if (current !is UpdateUiState.Available) return
+        if (!updateDownloadInFlight.compareAndSet(false, true)) return
+        val offer = current.offer
+        val appContext = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = UpdateChecker.enqueueApkDownloadOrBrowserUrl(appContext, offer)
+                val browserOutcome = result.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            UpdateChecker.DownloadStartResult.EnqueuedInDownloadManager -> Result.success(false)
+                            is UpdateChecker.DownloadStartResult.OpenBrowserUrl -> {
+                                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                    UpdateChecker.openInBrowser(appContext, outcome.url)
+                                }
+                            }
+                        }
+                    },
+                    onFailure = { err -> Result.failure(err) }
+                )
+                browserOutcome.fold(
+                    onSuccess = { viaBrowser ->
+                        _uiState.update {
+                            it.copy(updateUiState = UpdateUiState.DownloadEnqueued(offer.version, viaBrowser))
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                        _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to start update download."
+                _uiState.update { it.copy(updateUiState = UpdateUiState.Error(msg)) }
+            } finally {
+                updateDownloadInFlight.set(false)
+            }
+        }
     }
 
-    fun loadRouteProfile(route: String): RouteDspProfile? {
-        val key = routeKey(route)
-        if (!prefs.getBoolean("route_prof_${key}_saved", false)) return null
-        return RouteDspProfile(
-            preampGainDb = prefs.getFloat("route_prof_${key}_preamp", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 24f) else 0f },
-            bassDb = prefs.getFloat("route_prof_${key}_bass", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-            vocalDb = prefs.getFloat("route_prof_${key}_vocal", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f },
-            trebleDb = prefs.getFloat("route_prof_${key}_treble", 0f).let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f }
+    fun refreshHeadsetConnected(): Boolean {
+        val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager
+        val connected = am != null && AudioEngineService.hasHeadsetOutput(am)
+        if (_uiState.value.headsetConnected != connected) {
+            _uiState.update { it.copy(headsetConnected = connected) }
+        }
+        return connected
+    }
+
+    fun setSidetoneEnabled(enabled: Boolean) {
+        val gainPct = _uiState.value.sidetoneGainPct.coerceIn(0, 100)
+        prefs.edit().putBoolean("sidetone_enabled", enabled).apply()
+        val headset = AudioEngineService.syncSidetoneConfig(getApplication(), enabled, gainPct)
+        _uiState.update { it.copy(sidetoneEnabled = enabled, headsetConnected = headset) }
+    }
+
+    fun setSidetoneGainPct(gainPct: Int) {
+        val clamped = gainPct.coerceIn(0, 100)
+        val enabled = _uiState.value.sidetoneEnabled
+        prefs.edit().putInt("sidetone_gain_pct", clamped).apply()
+        val headset = AudioEngineService.syncSidetoneConfig(getApplication(), enabled, clamped)
+        _uiState.update { it.copy(sidetoneGainPct = clamped, headsetConnected = headset) }
+    }
+
+    fun setPerRouteProfilesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("per_route_profiles_enabled", enabled).apply()
+        _uiState.update { it.copy(perRouteProfilesEnabled = enabled) }
+        if (enabled && loadRouteAudioProfile(_uiState.value.activeAudioOutputRoute) == null) {
+            saveCurrentDspToActiveRoute()
+        }
+    }
+
+    fun setActiveOutputRoute(route: String) {
+        val mapped = AudioOutputRoute.fromRouteLabel(route)
+        val cur = _uiState.value
+        if (cur.activeOutputRoute != route || cur.activeAudioOutputRoute != mapped) {
+            _uiState.update { it.copy(activeOutputRoute = route, activeAudioOutputRoute = mapped) }
+        }
+    }
+
+    private fun routeProfilePrefKey(route: AudioOutputRoute): String = "route_profile_${route.name}"
+
+    private fun legacyRouteKeys(route: AudioOutputRoute): List<String> =
+        RouteAudioProfile.legacyRouteKeys(route)
+
+    fun loadRouteAudioProfile(route: AudioOutputRoute): RouteAudioProfile? =
+        RouteAudioProfile.loadFromPrefs(prefs, route)
+
+    fun saveRouteAudioProfile(route: AudioOutputRoute, profile: RouteAudioProfile) {
+        prefs.edit().putString(routeProfilePrefKey(route), profile.serialize()).apply()
+    }
+
+    fun saveCurrentDspToActiveRoute() {
+        val snap = _uiState.value
+        saveRouteAudioProfile(
+            snap.activeAudioOutputRoute,
+            RouteAudioProfile(
+                bassDb = snap.bassDb,
+                midDb = snap.vocalDb,
+                trebleDb = snap.trebleDb,
+                preampDb = snap.preampGainDb,
+                crossfeed = snap.crossfeed,
+                nightMode = snap.nightMode
+            )
         )
     }
 
-    fun saveRouteProfile(route: String, preamp: Float, bass: Float, vocal: Float, treble: Float) {
-        val key = routeKey(route)
-        prefs.edit()
-            .putBoolean("route_prof_${key}_saved", true)
-            .putFloat("route_prof_${key}_preamp", preamp)
-            .putFloat("route_prof_${key}_bass", bass)
-            .putFloat("route_prof_${key}_vocal", vocal)
-            .putFloat("route_prof_${key}_treble", treble)
-            .apply()
+    fun resetRouteAudioProfile(route: AudioOutputRoute) {
+        prefs.edit().apply {
+            remove(routeProfilePrefKey(route))
+            for (legacyKey in legacyRouteKeys(route)) {
+                remove("route_prof_${legacyKey}_saved")
+                remove("route_prof_${legacyKey}_preamp")
+                remove("route_prof_${legacyKey}_bass")
+                remove("route_prof_${legacyKey}_vocal")
+                remove("route_prof_${legacyKey}_treble")
+            }
+        }.apply()
+    }
+
+    fun loadRouteProfile(route: String): RouteDspProfile? {
+        val prof = loadRouteAudioProfile(AudioOutputRoute.fromRouteLabel(route)) ?: return null
+        return RouteDspProfile(
+            preampGainDb = prof.preampDb,
+            bassDb = prof.bassDb,
+            vocalDb = prof.midDb,
+            trebleDb = prof.trebleDb,
+            crossfeed = prof.crossfeed,
+            nightMode = prof.nightMode
+        )
+    }
+
+    fun saveRouteProfile(
+        route: String,
+        preamp: Float,
+        bass: Float,
+        vocal: Float,
+        treble: Float,
+        crossfeed: Boolean = _uiState.value.crossfeed,
+        nightMode: Boolean = _uiState.value.nightMode
+    ) {
+        saveRouteAudioProfile(
+            AudioOutputRoute.fromRouteLabel(route),
+            RouteAudioProfile(
+                bassDb = bass,
+                midDb = vocal,
+                trebleDb = treble,
+                preampDb = preamp,
+                crossfeed = crossfeed,
+                nightMode = nightMode
+            )
+        )
     }
 
     fun resetRouteProfile(route: String) {
-        val key = routeKey(route)
-        prefs.edit()
-            .remove("route_prof_${key}_saved")
-            .remove("route_prof_${key}_preamp")
-            .remove("route_prof_${key}_bass")
-            .remove("route_prof_${key}_vocal")
-            .remove("route_prof_${key}_treble")
-            .apply()
+        resetRouteAudioProfile(AudioOutputRoute.fromRouteLabel(route))
     }
 
     fun saveWolHost(name: String, mac: String, lastIp: String = ""): Boolean {
@@ -371,6 +767,24 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeWolHost(mac: String) {
         val updated = WakeOnLanHelper.removeHost(prefs, mac)
+        _uiState.update { it.copy(savedWolHosts = updated) }
+    }
+
+    /**
+     * Auto-captures a Wake-on-LAN MAC address advertised by a discovered PC
+     * host when not already saved (or when its LAN IP changed).
+     */
+    fun autoCaptureDiscoveredWolMac(name: String, hostAddr: String, mac: String) {
+        val normalizedMac = WakeOnLanHelper.normalizeMac(mac) ?: return
+        val cleanIp = AudioEngineService.extractHostAddress(hostAddr)
+        if (cleanIp.isBlank() || AudioEngineService.isLoopbackHost(cleanIp)) return
+        val existing = _uiState.value.savedWolHosts.firstOrNull {
+            it.mac.equals(normalizedMac, ignoreCase = true)
+        }
+        if (existing != null && existing.lastIp == cleanIp && existing.name == name.trim()) {
+            return
+        }
+        val updated = WakeOnLanHelper.saveHost(prefs, name, normalizedMac, cleanIp)
         _uiState.update { it.copy(savedWolHosts = updated) }
     }
 
@@ -400,6 +814,79 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             val enc = parts.getOrNull(3) == "1"
             DiscoveredHostItem(name, addr, isUsb, enc)
         }
+
+    /**
+     * Parses pipe-delimited rows from [AudioEngineService.getPartyPeersSnapshot]:
+     * `ip|delay_ms|gain_db|delay_trim_ms|fec_permille`.
+     */
+    fun parsePartyPeersSnapshot(snapshot: String): List<PartyPeerUiState> =
+        snapshot.lines().filter { it.isNotBlank() }.mapNotNull { line ->
+            val parts = line.split("|")
+            val ip = parts.getOrNull(0)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val delayMs = parts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceIn(0, 2000) ?: 0
+            val gainDb = parts.getOrNull(2)?.trim()?.toFloatOrNull()?.let {
+                if (it.isFinite()) {
+                    it.coerceIn(
+                        AudioEngineService.PARTY_PEER_GAIN_MIN_DB,
+                        AudioEngineService.PARTY_PEER_GAIN_MAX_DB
+                    )
+                } else {
+                    0f
+                }
+            } ?: 0f
+            val delayTrimMs = parts.getOrNull(3)?.trim()?.toIntOrNull()?.coerceIn(
+                AudioEngineService.PARTY_PEER_DELAY_TRIM_MIN_MS,
+                AudioEngineService.PARTY_PEER_DELAY_TRIM_MAX_MS
+            ) ?: 0
+            val fecPermille = parts.getOrNull(4)?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            PartyPeerUiState(
+                ip = ip,
+                delayMs = delayMs,
+                gainDb = gainDb,
+                delayTrimMs = delayTrimMs,
+                fecPermille = fecPermille
+            )
+        }
+
+    fun refreshPartyPeers() {
+        val parsed = parsePartyPeersSnapshot(AudioEngineService.getPartyPeersSnapshot())
+        if (_partyPeers.value != parsed) {
+            _partyPeers.value = parsed
+        }
+    }
+
+    fun clearPartyPeers() {
+        if (_partyPeers.value.isNotEmpty()) {
+            _partyPeers.value = emptyList()
+        }
+    }
+
+    fun updatePartyPeerTrim(peerIp: String, gainDb: Float, delayTrimMs: Int) {
+        val cleanIp = peerIp.trim()
+        if (cleanIp.isEmpty()) return
+        val safeGain = if (gainDb.isFinite()) {
+            gainDb.coerceIn(
+                AudioEngineService.PARTY_PEER_GAIN_MIN_DB,
+                AudioEngineService.PARTY_PEER_GAIN_MAX_DB
+            )
+        } else {
+            0f
+        }
+        val safeDelay = delayTrimMs.coerceIn(
+            AudioEngineService.PARTY_PEER_DELAY_TRIM_MIN_MS,
+            AudioEngineService.PARTY_PEER_DELAY_TRIM_MAX_MS
+        )
+        AudioEngineService.setPartyPeerTrim(cleanIp, safeGain, safeDelay)
+        _partyPeers.update { list ->
+            list.map { peer ->
+                if (peer.ip == cleanIp) {
+                    peer.copy(gainDb = safeGain, delayTrimMs = safeDelay)
+                } else {
+                    peer
+                }
+            }
+        }
+    }
 
     fun resetTelemetry() {
         _telemetry.value = TelemetrySnapshot()

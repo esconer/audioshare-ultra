@@ -8,9 +8,17 @@ pub mod lpc_lossless;
 pub mod opus_codec;
 pub mod sequencer;
 pub mod sync_and_eq;
+pub mod transport;
 pub mod wire;
 
-pub use wire::{HostStatePacket, StreamPreset, HOST_STATE_LEN, HOST_STATE_MAGIC};
+pub use sync_and_eq::{SonarCalibrationSession, SonarLagEstimate};
+pub use transport::{MockPacketTransport, PacketTransport};
+pub use wire::{
+    negotiate_capabilities, CapabilityPacket, HostStatePacket, StreamPreset, CAPABILITY_BODY_LEN,
+    CAPABILITY_LEN, CAPABILITY_PROTOCOL_VERSION, CAPABILITY_ROLE_ACK, CAPABILITY_ROLE_HOST,
+    CAP_ASULVID1, CAP_EXT_NEGOTIATION, CAP_GOLOMB_RICE_LPC, CAP_SPAKE2, CONTROL_MAGIC_CAPABILITY,
+    HOST_STATE_LEN, HOST_STATE_MAGIC, LOCAL_SUPPORTED_CAPS,
+};
 
 /// Standard real-time operating sample rate (48,000 Hz)
 pub const SAMPLE_RATE: u32 = 48_000;

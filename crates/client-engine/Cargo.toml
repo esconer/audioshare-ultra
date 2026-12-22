@@ -14,5 +14,5 @@ socket2 = { version = "0.5", features = ["all"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = "0.15"
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

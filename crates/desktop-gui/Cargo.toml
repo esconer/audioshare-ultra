@@ -7,9 +7,19 @@ edition.workspace = true
 name = "audioshare-gui"
 path = "src/main.rs"
 
+[features]
+default = []
+linux-tray = ["dep:tray-icon"]
+
 [dependencies]
 audioshare-protocol = { path = "../protocol" }
 audioshare-host-engine = { path = "../host-engine" }
 audioshare-client-engine = { path = "../client-engine" }
 eframe = "0.37"
 qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.21", optional = true }

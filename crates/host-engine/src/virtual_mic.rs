@@ -164,6 +164,111 @@ impl SinkReopenState {
     }
 }
 
+/// Record a live sink failure (`sink_failed` or `pacat_dead`), arming reopen
+/// backoff and immediately clearing `pull_sink_active` even if the 500 ms
+/// backoff window has not elapsed yet.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+fn on_sink_failure(sink_reopen: &mut SinkReopenState, pull_sink_active: &mut bool) {
+    sink_reopen.mark_failed();
+    *pull_sink_active = false;
+}
+
+/// Reset both the clock-drift controller and the sinc/anti-aliasing filter
+/// state when an audio sink reopens so stale pre-reopen audio never leaks
+/// into the post-reopen stream.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+fn reset_resampler_on_sink_reopen(resampler: &mut ClockDriftResampler) {
+    resampler.reset_clock_controller();
+    resampler.reset_filter_state();
+}
+
+/// Unload PulseAudio/PipeWire virtual-mic modules and restore `@DEFAULT_SOURCE@`
+/// if startup aborts after creating them.
+#[cfg(target_os = "linux")]
+fn cleanup_linux_virtual_mic_setup(
+    prev_src: Option<String>,
+    src_mod: Option<String>,
+    sink_mod: Option<String>,
+) {
+    if let Some(prev) = prev_src {
+        let cur = crate::discovery_and_os::pactl_command()
+            .arg("get-default-source")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
+            let _ = crate::discovery_and_os::pactl_command()
+                .args(["set-default-source", &prev])
+                .output();
+        }
+    }
+    if let Some(id) = src_mod {
+        let _ = crate::discovery_and_os::pactl_command()
+            .args(["unload-module", &id])
+            .output();
+    }
+    if let Some(id) = sink_mod {
+        let _ = crate::discovery_and_os::pactl_command()
+            .args(["unload-module", &id])
+            .output();
+    }
+}
+
+/// RAII guard for Linux virtual-mic PulseAudio/PipeWire setup. Unless
+/// `.disarm()` is called once startup completes, dropping the guard on any
+/// early `?` error unloads the created modules and restores `@DEFAULT_SOURCE@`.
+#[cfg(target_os = "linux")]
+struct LinuxVirtualMicSetupGuard<F: FnOnce(Option<String>, Option<String>, Option<String>)> {
+    prev_default_source: Option<String>,
+    source_module_id: Option<String>,
+    sink_module_id: Option<String>,
+    cleanup: Option<F>,
+}
+
+#[cfg(target_os = "linux")]
+impl<F: FnOnce(Option<String>, Option<String>, Option<String>)> LinuxVirtualMicSetupGuard<F> {
+    fn new(
+        prev_default_source: Option<String>,
+        source_module_id: Option<String>,
+        sink_module_id: Option<String>,
+        cleanup: F,
+    ) -> Self {
+        Self {
+            prev_default_source,
+            source_module_id,
+            sink_module_id,
+            cleanup: Some(cleanup),
+        }
+    }
+
+    fn disarm(mut self) -> (Option<String>, Option<String>, Option<String>) {
+        self.cleanup = None;
+        (
+            self.sink_module_id.take(),
+            self.source_module_id.take(),
+            self.prev_default_source.take(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<F: FnOnce(Option<String>, Option<String>, Option<String>)> Drop
+    for LinuxVirtualMicSetupGuard<F>
+{
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(
+                self.prev_default_source.take(),
+                self.source_module_id.take(),
+                self.sink_module_id.take(),
+            );
+        }
+    }
+}
+
 /// Phone-mic playhead rule: advance only when the slot contained audio or a
 /// newer packet is already buffered.
 ///
@@ -569,6 +674,282 @@ fn decode_primary_bundle(
     decoded
 }
 
+/// RNNoise frame size (480 samples = 10 ms @ 48 kHz).
+const RNNOISE_FRAME_SIZE: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+/// Click-free Push-To-Talk ramp length: 5 ms @ 48 kHz = 240 frames.
+const PTT_RAMP_FRAMES: u16 = 240;
+/// Standard RNNoise float PCM16 scale (`[-32768.0, 32767.0]`).
+const RNNOISE_PCM_SCALE: f32 = 32768.0;
+const RNNOISE_PCM_INV_SCALE: f32 = 1.0 / 32768.0;
+
+#[inline]
+fn sanitize_audio_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn to_rnnoise_pcm(s: f32) -> f32 {
+    (sanitize_audio_sample(s) * RNNOISE_PCM_SCALE).clamp(-32768.0, 32767.0)
+}
+
+#[inline]
+fn from_rnnoise_pcm(y: f32) -> f32 {
+    if y.is_finite() {
+        (y * RNNOISE_PCM_INV_SCALE).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn ptt_half_cosine_gain(ramp_pos: u16) -> f32 {
+    if ramp_pos == 0 {
+        0.0
+    } else if ramp_pos >= PTT_RAMP_FRAMES {
+        1.0
+    } else {
+        let phase = ramp_pos as f32 / PTT_RAMP_FRAMES as f32;
+        0.5 * (1.0 - (core::f32::consts::PI * phase).cos())
+    }
+}
+
+/// Pure-Rust RNNoise denoiser (`nnnoiseless::DenoiseState`) + click-free
+/// host-side Push-To-Talk (PTT) gate for `PhoneMicReceiver`.
+///
+/// - When both RNNoise and PTT mode are disabled (default), processing is a
+///   zero-latency, bit-exact passthrough with zero heap allocation.
+/// - When RNNoise is enabled, incoming 48 kHz mono or stereo frames are
+///   buffered into 480-sample (10 ms) blocks, sanitized against non-finite
+///   values, scaled to RNNoise's `[-32768.0, 32767.0]` range, denoised via
+///   `nnnoiseless::DenoiseState`, and converted back to clamped `[-1.0, 1.0]`
+///   finite floats. Toggling RNNoise off resets internal state and buffers so
+///   stale audio never leaks when re-enabled.
+/// - When PTT mode is enabled, gain smoothly ramps over 5 ms (240 frames @
+///   48 kHz) via a half-cosine envelope between exact `0.0` (inactive) and
+///   `1.0` (active).
+pub(crate) struct PhoneMicVoiceProcessor {
+    denoise_l: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    denoise_r: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    in_l: [f32; RNNOISE_FRAME_SIZE],
+    in_r: [f32; RNNOISE_FRAME_SIZE],
+    out_l: [f32; RNNOISE_FRAME_SIZE],
+    out_r: [f32; RNNOISE_FRAME_SIZE],
+    scratch: [f32; RNNOISE_FRAME_SIZE],
+    frame_pos: usize,
+    rnnoise_was_enabled: bool,
+    ptt_ramp_pos: u16,
+    last_vad_prob: f32,
+}
+
+impl PhoneMicVoiceProcessor {
+    pub(crate) fn new() -> Self {
+        Self {
+            denoise_l: None,
+            denoise_r: None,
+            in_l: [0.0; RNNOISE_FRAME_SIZE],
+            in_r: [0.0; RNNOISE_FRAME_SIZE],
+            out_l: [0.0; RNNOISE_FRAME_SIZE],
+            out_r: [0.0; RNNOISE_FRAME_SIZE],
+            scratch: [0.0; RNNOISE_FRAME_SIZE],
+            frame_pos: 0,
+            rnnoise_was_enabled: false,
+            ptt_ramp_pos: PTT_RAMP_FRAMES,
+            last_vad_prob: 0.0,
+        }
+    }
+
+    /// Clear RNNoise state and ring buffers without disturbing PTT gate state.
+    pub(crate) fn reset_denoiser(&mut self) {
+        self.denoise_l = None;
+        self.denoise_r = None;
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.scratch.fill(0.0);
+        self.frame_pos = 0;
+        self.rnnoise_was_enabled = false;
+        self.last_vad_prob = 0.0;
+    }
+
+    /// Process interleaved 48 kHz stereo (`[L, R, ...]`) audio in place.
+    pub(crate) fn process_stereo_in_place(
+        &mut self,
+        samples: &mut [f32],
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        self.process_interleaved_in_place(samples, 2, rnnoise_enabled, ptt_mode_enabled, ptt_active);
+    }
+
+    /// Process 48 kHz mono audio in place.
+    #[cfg(test)]
+    pub(crate) fn process_mono_in_place(
+        &mut self,
+        samples: &mut [f32],
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        self.process_interleaved_in_place(samples, 1, rnnoise_enabled, ptt_mode_enabled, ptt_active);
+    }
+
+    fn process_interleaved_in_place(
+        &mut self,
+        samples: &mut [f32],
+        channels: usize,
+        rnnoise_enabled: bool,
+        ptt_mode_enabled: bool,
+        ptt_active: bool,
+    ) {
+        if !rnnoise_enabled && self.rnnoise_was_enabled {
+            self.reset_denoiser();
+        }
+
+        // Zero-overhead, zero-latency bit-exact passthrough when both features
+        // are disabled and any previous PTT fade-in has completed.
+        if !rnnoise_enabled && !ptt_mode_enabled && self.ptt_ramp_pos >= PTT_RAMP_FRAMES {
+            return;
+        }
+
+        if rnnoise_enabled {
+            if !self.rnnoise_was_enabled {
+                self.reset_denoiser();
+                self.rnnoise_was_enabled = true;
+            }
+            match channels {
+                1 => {
+                    let state_l = self
+                        .denoise_l
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    for sample in samples.iter_mut() {
+                        let pos = self.frame_pos;
+                        self.in_l[pos] = to_rnnoise_pcm(*sample);
+                        *sample = self.out_l[pos];
+                        self.frame_pos = pos + 1;
+                        if self.frame_pos == RNNOISE_FRAME_SIZE {
+                            let vad = state_l.process_frame(&mut self.scratch, &self.in_l);
+                            self.last_vad_prob = if vad.is_finite() {
+                                vad.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            for (dst, &src) in self.out_l.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            self.frame_pos = 0;
+                        }
+                    }
+                }
+                2 => {
+                    let state_l = self
+                        .denoise_l
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    let state_r = self
+                        .denoise_r
+                        .get_or_insert_with(nnnoiseless::DenoiseState::new);
+                    for frame in samples.as_chunks_mut::<2>().0 {
+                        let pos = self.frame_pos;
+                        self.in_l[pos] = to_rnnoise_pcm(frame[0]);
+                        self.in_r[pos] = to_rnnoise_pcm(frame[1]);
+                        frame[0] = self.out_l[pos];
+                        frame[1] = self.out_r[pos];
+                        self.frame_pos = pos + 1;
+                        if self.frame_pos == RNNOISE_FRAME_SIZE {
+                            let vad_l = state_l.process_frame(&mut self.scratch, &self.in_l);
+                            for (dst, &src) in self.out_l.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            let vad_r = state_r.process_frame(&mut self.scratch, &self.in_r);
+                            for (dst, &src) in self.out_r.iter_mut().zip(self.scratch.iter()) {
+                                *dst = from_rnnoise_pcm(src);
+                            }
+                            let vad = vad_l.max(vad_r);
+                            self.last_vad_prob = if vad.is_finite() {
+                                vad.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            self.frame_pos = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ptt_open = !ptt_mode_enabled || ptt_active;
+        if ptt_mode_enabled || self.ptt_ramp_pos < PTT_RAMP_FRAMES {
+            match channels {
+                1 => {
+                    for sample in samples.iter_mut() {
+                        if ptt_open {
+                            self.ptt_ramp_pos =
+                                self.ptt_ramp_pos.saturating_add(1).min(PTT_RAMP_FRAMES);
+                        } else {
+                            self.ptt_ramp_pos = self.ptt_ramp_pos.saturating_sub(1);
+                        }
+                        let gain = ptt_half_cosine_gain(self.ptt_ramp_pos);
+                        if gain == 0.0 {
+                            *sample = 0.0;
+                        } else if gain == 1.0 {
+                            if !sample.is_finite() {
+                                *sample = 0.0;
+                            }
+                        } else {
+                            let s = if sample.is_finite() { *sample } else { 0.0 };
+                            *sample = s * gain;
+                        }
+                    }
+                }
+                2 => {
+                    for frame in samples.as_chunks_mut::<2>().0 {
+                        if ptt_open {
+                            self.ptt_ramp_pos =
+                                self.ptt_ramp_pos.saturating_add(1).min(PTT_RAMP_FRAMES);
+                        } else {
+                            self.ptt_ramp_pos = self.ptt_ramp_pos.saturating_sub(1);
+                        }
+                        let gain = ptt_half_cosine_gain(self.ptt_ramp_pos);
+                        if gain == 0.0 {
+                            frame[0] = 0.0;
+                            frame[1] = 0.0;
+                        } else if gain == 1.0 {
+                            if !frame[0].is_finite() {
+                                frame[0] = 0.0;
+                            }
+                            if !frame[1].is_finite() {
+                                frame[1] = 0.0;
+                            }
+                        } else {
+                            let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                            let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                            frame[0] = l * gain;
+                            frame[1] = r * gain;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptt_gain(&self) -> f32 {
+        ptt_half_cosine_gain(self.ptt_ramp_pos)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_vad_prob(&self) -> f32 {
+        self.last_vad_prob
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_one_subframe(
     next_seq: &mut u16,
@@ -576,6 +957,10 @@ fn push_one_subframe(
     mode: PhoneRxRoutingMode,
     sequencer: &mut ZeroJitterSequencer,
     mic_gate: &mut audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate,
+    voice_processor: &mut PhoneMicVoiceProcessor,
+    rnnoise_enabled: bool,
+    ptt_mode_enabled: bool,
+    ptt_active: bool,
     limiter: &mut TruePeakLimiter,
     resampler: &mut ClockDriftResampler,
     resampled_out: &mut [f32],
@@ -721,6 +1106,12 @@ fn push_one_subframe(
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
         mic_gate.process_in_place(&mut frame);
     }
+    voice_processor.process_stereo_in_place(
+        &mut frame,
+        rnnoise_enabled,
+        ptt_mode_enabled,
+        ptt_active,
+    );
     limiter.process_in_place(&mut frame);
 
     let frames = resampler.process(&frame, resampled_out);
@@ -965,6 +1356,9 @@ pub struct PhoneMicReceiver {
     /// arrives on the phone-mic receiver so Desktop GUI can render the v2/v3
     /// version-mismatch banner.
     pub legacy_v2_mismatch_packets: Arc<AtomicU64>,
+    rnnoise_enabled: Arc<AtomicBool>,
+    ptt_mode_enabled: Arc<AtomicBool>,
+    ptt_active: Arc<AtomicBool>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -1080,6 +1474,78 @@ pub fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: 
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
 /// initialization and 1.5 s idle standby always clear stale loss counters and
 /// restart the 500 ms window cleanly.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReplayWindow {
+    initialized: bool,
+    max_seq: u16,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    /// Checks and records an audio packet sequence number in a 64-packet
+    /// sliding window using signed 16-bit modular arithmetic.
+    /// Returns `true` if accepted, `false` if duplicate or older than 63 packets.
+    fn check_and_record(&mut self, seq: u16) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let delta = seq.wrapping_sub(self.max_seq) as i16;
+        if delta > 0 {
+            let shift = delta as u32;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.max_seq = seq;
+            true
+        } else if delta >= -63 {
+            let shift = (-delta) as u32;
+            let bit = 1u64 << shift;
+            if (self.bitmap & bit) != 0 {
+                false
+            } else {
+                self.bitmap |= bit;
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Checks a `SilenceHeartbeat` sequence number.
+    /// Strictly older heartbeats (`delta < 0`) are always rejected, even during
+    /// `dtx_silent`. Equal `seq` (`delta == 0`) is permitted while `dtx_silent`
+    /// is already true so repeated DTX keepalive heartbeats stay alive.
+    /// Strictly newer heartbeats (`delta > 0`) advance the window.
+    fn check_and_record_heartbeat(&mut self, seq: u16, dtx_silent: bool) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let delta = seq.wrapping_sub(self.max_seq) as i16;
+        if delta < 0 {
+            return false;
+        }
+        if delta == 0 {
+            return dtx_silent;
+        }
+        let shift = delta as u32;
+        self.bitmap = if shift >= 64 {
+            1
+        } else {
+            (self.bitmap << shift) | 1
+        };
+        self.max_seq = seq;
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PcFeedbackWindow {
     primary_frames: u32,
@@ -1246,6 +1712,13 @@ impl PhoneMicReceiver {
             } else {
                 (None, None, None)
             };
+        #[cfg(target_os = "linux")]
+        let linux_setup_guard = LinuxVirtualMicSetupGuard::new(
+            prev_default_source,
+            pactl_mic_source_module_id,
+            pactl_mic_module_id,
+            cleanup_linux_virtual_mic_setup,
+        );
 
         let running = Arc::new(AtomicBool::new(true));
         let mic_packets_received = Arc::new(AtomicU64::new(0));
@@ -1253,6 +1726,9 @@ impl PhoneMicReceiver {
         let last_chirp_rx_timestamp_us = Arc::new(AtomicU64::new(0));
         let auth_failures = Arc::new(AtomicU64::new(0));
         let legacy_v2_mismatch_packets = Arc::new(AtomicU64::new(0));
+        let rnnoise_enabled = Arc::new(AtomicBool::new(false));
+        let ptt_mode_enabled = Arc::new(AtomicBool::new(false));
+        let ptt_active = Arc::new(AtomicBool::new(false));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -1267,6 +1743,9 @@ impl PhoneMicReceiver {
         let chirp_clone = Arc::clone(&last_chirp_rx_timestamp_us);
         let auth_fail_clone = Arc::clone(&auth_failures);
         let v2_mismatch_clone = Arc::clone(&legacy_v2_mismatch_packets);
+        let rnnoise_thread = Arc::clone(&rnnoise_enabled);
+        let ptt_mode_thread = Arc::clone(&ptt_mode_enabled);
+        let ptt_active_thread = Arc::clone(&ptt_active);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -1286,6 +1765,7 @@ impl PhoneMicReceiver {
                 };
                 let mut limiter = TruePeakLimiter::new(preamp_db);
                 let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+                let mut voice_processor = PhoneMicVoiceProcessor::new();
 
                 // Helper to open (and reopen on hotplug/sleep-resume error) the
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
@@ -1427,6 +1907,7 @@ impl PhoneMicReceiver {
 
                 let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
                 let mut initialized = false;
+                let mut replay_window = ReplayWindow::default();
                 let mut prebuffer_ready = false;
                 let mut dtx_silent = false;
                 let mut next_seq: u16 = 0;
@@ -1478,6 +1959,7 @@ impl PhoneMicReceiver {
                             .unwrap_or_else(|poison| poison.into_inner())
                             .clone();
                         key_version_seen = current_key_version;
+                        replay_window = ReplayWindow::default();
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network
@@ -1529,6 +2011,23 @@ impl PhoneMicReceiver {
                                 }
                             };
                         {
+                            let base_seq = parsed.header.sequence;
+                            let is_heartbeat = parsed.header.mode == CodecMode::SilenceHeartbeat;
+                            let accepted = if is_heartbeat {
+                                replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
+                            } else if dtx_silent
+                                && replay_window.initialized
+                                && (base_seq.wrapping_sub(replay_window.max_seq) as i16) < 0
+                            {
+                                false
+                            } else {
+                                replay_window.check_and_record(base_seq)
+                            };
+                            if !accepted {
+                                // Reject duplicate/replayed/too-old packets before
+                                // mutating sender, delay, telemetry, or receiver state.
+                                continue;
+                            }
                             last_sender_addr = Some(src_addr);
                             max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
                             // PC speakers phase-align with the slowest peer phone;
@@ -1542,7 +2041,6 @@ impl PhoneMicReceiver {
                             let target_depth = target_subframes.ceil() as i16;
                             pkts_clone.fetch_add(1, Ordering::Relaxed);
                             last_packet_arrival = Instant::now();
-                            let base_seq = parsed.header.sequence;
                             if !initialized {
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
@@ -1552,30 +2050,25 @@ impl PhoneMicReceiver {
 
                             // DTX heartbeat: the host stopped sending audio
                             // but kept the NAT mapping and clock alive. Drop
-                            // every held slot and park the playhead here, so
-                            // the next real packet starts a fresh cushion
-                            // instead of replaying stale concealment.
-                            if parsed.header.mode == CodecMode::SilenceHeartbeat {
-                                // Ignore stale/reordered DTX heartbeats from before
-                                // already-received audio so a late heartbeat never
-                                // wipes active playback (mirrors ClientEngine).
-                                if initialized
-                                    && !dtx_silent
-                                    && (base_seq.wrapping_sub(latest_seq) as i16) < 0
-                                {
-                                    continue;
+                            // every held slot and park the playhead here on
+                            // entry (`!dtx_silent -> dtx_silent`), so repeated
+                            // keepalives don't churn decoder/feedback state.
+                            if is_heartbeat {
+                                if !dtx_silent {
+                                    sequencer.reset();
+                                    voice_processor.reset_denoiser();
+                                    opus_decoder = None;
+                                    for slot in &mut opus_ring {
+                                        slot.clear();
+                                    }
+                                    opus_stream_active = false;
+                                    peak_clone.store(0, Ordering::Relaxed);
+                                    prebuffer_ready = false;
+                                    dtx_silent = true;
+                                    feedback_window.reset(last_packet_arrival);
                                 }
-                                sequencer.reset();
-                                opus_decoder = None;
-                                for slot in &mut opus_ring {
-                                    slot.clear();
-                                }
-                                opus_stream_active = false;
-                                peak_clone.store(0, Ordering::Relaxed);
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
-                                prebuffer_ready = false;
-                                dtx_silent = true;
                                 continue;
                             }
 
@@ -1602,6 +2095,7 @@ impl PhoneMicReceiver {
                                 dtx_silent = false;
                                 sequencer.reset();
                                 resampler.reset_clock_window();
+                                voice_processor.reset_denoiser();
                                 opus_decoder = None;
                                 for slot in &mut opus_ring {
                                     slot.clear();
@@ -1609,6 +2103,7 @@ impl PhoneMicReceiver {
                                 next_seq = base_seq;
                                 latest_seq = base_seq;
                                 prebuffer_ready = false;
+                                feedback_window.reset(last_packet_arrival);
                             }
 
                             // Opus carries its own lookahead/PLC state; an
@@ -1685,7 +2180,9 @@ impl PhoneMicReceiver {
                                     // continuation slots so playhead advance,
                                     // buffer depth, and RED healing stay aligned.
                                     let span = opus_tagged_subframe_span(payload);
-                                    if (s.wrapping_sub(next_seq) as i16) >= 0
+                                    let delta = s.wrapping_sub(next_seq) as i16;
+                                    if delta >= 0
+                                        && i32::from(delta) + i32::from(span) <= RING_SLOTS as i32
                                         && payload.len() <= MAX_OPUS_NATIVE_FRAME_BYTES
                                     {
                                         let head_idx = (s as usize) & (RING_SLOTS - 1);
@@ -1757,7 +2254,7 @@ impl PhoneMicReceiver {
                             // jitter margin) if a burst pushed the backlog far
                             // past it, then start playback once that cushion is
                             // actually buffered.
-                            let buf_depth = buffered_subframes(latest_seq, next_seq);
+                            let mut buf_depth = buffered_subframes(latest_seq, next_seq);
                             // Only the base cushion is held in the sequencer;
                             // the BT group-sync extra is padded into the FIFO
                             // after prebuffer so the seq_delta resync window is
@@ -1777,6 +2274,7 @@ impl PhoneMicReceiver {
                                     s = s.wrapping_add(1);
                                 }
                                 next_seq = new_next_seq;
+                                buf_depth = base_depth;
                                 sequencer.arm_declick();
                             }
                             let target_jumped = target_depth >= last_target_depth + 4;
@@ -1888,6 +2386,7 @@ impl PhoneMicReceiver {
                         last_sender_addr = None;
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
+                        reset_replay_window_on_idle_standby(&mut replay_window);
                         sequencer.reset();
                         opus_decoder = None;
                         opus_stream_active = false;
@@ -1895,6 +2394,7 @@ impl PhoneMicReceiver {
                             slot.clear();
                         }
                         resampler = ClockDriftResampler::new();
+                        voice_processor.reset_denoiser();
                         feedback_window.reset(Instant::now());
                     }
 
@@ -1909,7 +2409,7 @@ impl PhoneMicReceiver {
                             .unwrap_or(false);
                         if sink_failed {
                             mic_out = None;
-                            sink_reopen.mark_failed();
+                            on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
                         }
                         #[cfg(target_os = "linux")]
                         {
@@ -1920,7 +2420,7 @@ impl PhoneMicReceiver {
                             if pacat_dead {
                                 linux_output = None;
                                 linux_output_active = false;
-                                sink_reopen.mark_failed();
+                                on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
                             }
                         }
                         // `now` is defined below; use a distinct name.
@@ -1957,6 +2457,9 @@ impl PhoneMicReceiver {
                                     let sink_live = mic_out.is_some() || linux_output_active;
                                     #[cfg(not(target_os = "linux"))]
                                     let sink_live = mic_out.is_some();
+                                    if sink_live {
+                                        reset_resampler_on_sink_reopen(&mut resampler);
+                                    }
                                     // PlayOnPcSpeakers maps transient open failures to Ok(None);
                                     // stay armed with 500 ms backoff until a real sink opens.
                                     sink_reopen.record_attempt(reopen_now, sink_live);
@@ -2026,6 +2529,10 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                &mut voice_processor,
+                                rnnoise_thread.load(Ordering::Relaxed),
+                                ptt_mode_thread.load(Ordering::Relaxed),
+                                ptt_active_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2083,6 +2590,10 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                &mut voice_processor,
+                                rnnoise_thread.load(Ordering::Relaxed),
+                                ptt_mode_thread.load(Ordering::Relaxed),
+                                ptt_active_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2119,53 +2630,13 @@ impl PhoneMicReceiver {
             })
             .map_err(|e| format!("Failed to spawn PhoneMicReceiver thread: {}", e))?;
 
-        #[cfg(target_os = "linux")]
-        let cleanup_linux_on_err = |prev_src: Option<String>,
-                                    src_mod: Option<String>,
-                                    sink_mod: Option<String>| {
-            if let Some(prev) = prev_src {
-                let cur = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-source")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                if cur.is_empty() || cur == "AudioShare_Phone_Mic" {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &prev])
-                        .output();
-                }
-            }
-            if let Some(id) = src_mod {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["unload-module", &id])
-                    .output();
-            }
-            if let Some(id) = sink_mod {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["unload-module", &id])
-                    .output();
-            }
-        };
-
-        let handle = match await_sink_ready_or_abort(
+        let handle = await_sink_ready_or_abort(
             &sink_ready_rx,
             &running,
             handle,
             Duration::from_secs(4),
             &output_device_name,
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                #[cfg(target_os = "linux")]
-                cleanup_linux_on_err(
-                    prev_default_source,
-                    pactl_mic_source_module_id,
-                    pactl_mic_module_id,
-                );
-                return Err(err);
-            }
-        };
+        )?;
 
         #[cfg(not(target_os = "android"))]
         let adb_usb_watcher = if port == PHONE_MIC_PORT {
@@ -2176,6 +2647,10 @@ impl PhoneMicReceiver {
         #[cfg(target_os = "android")]
         let adb_usb_watcher = None;
 
+        #[cfg(target_os = "linux")]
+        let (pactl_mic_module_id, pactl_mic_source_module_id, prev_default_source) =
+            linux_setup_guard.disarm();
+
         Ok(Self {
             running,
             session_key,
@@ -2185,6 +2660,9 @@ impl PhoneMicReceiver {
             last_chirp_rx_timestamp_us,
             auth_failures,
             legacy_v2_mismatch_packets,
+            rnnoise_enabled,
+            ptt_mode_enabled,
+            ptt_active,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -2209,6 +2687,39 @@ impl PhoneMicReceiver {
     /// True once at least one legacy protocol v2 packet has been detected.
     pub fn has_legacy_v2_mismatch(&self) -> bool {
         self.legacy_v2_mismatch_count() > 0
+    }
+
+    /// Enable or disable pure-Rust RNNoise (`nnnoiseless`) voice denoising.
+    /// Defaults to `false` (0 ms added latency, bit-exact passthrough).
+    pub fn set_rnnoise_enabled(&self, enabled: bool) {
+        self.rnnoise_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether RNNoise voice denoising is currently enabled.
+    pub fn is_rnnoise_enabled(&self) -> bool {
+        self.rnnoise_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable host-side Push-To-Talk (PTT) gating.
+    /// Defaults to `false` (unity-gain passthrough).
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        self.ptt_mode_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether host-side Push-To-Talk (PTT) mode is currently enabled.
+    pub fn is_ptt_mode(&self) -> bool {
+        self.ptt_mode_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Set whether Push-To-Talk is currently active (transmitting).
+    /// Only gates audio when `is_ptt_mode()` is `true`.
+    pub fn set_ptt_active(&self, active: bool) {
+        self.ptt_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Returns whether Push-To-Talk is currently active.
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active.load(Ordering::Relaxed)
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -2275,6 +2786,11 @@ impl Drop for PhoneMicReceiver {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[inline]
+fn reset_replay_window_on_idle_standby(replay_window: &mut ReplayWindow) {
+    *replay_window = ReplayWindow::default();
 }
 
 #[cfg(test)]
@@ -3353,6 +3869,7 @@ mod tests {
             // opus_decoder stays alive across all continuation slots, packet 0
             // reports STATUS_PRIMARY_LOSSLESS and packet 1 reports STATUS_HEALED_BY_FEC.
             let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+            let mut voice_processor = PhoneMicVoiceProcessor::new();
             let mut limiter = TruePeakLimiter::new(0.0);
             let mut resampler = ClockDriftResampler::new();
             let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
@@ -3369,6 +3886,10 @@ mod tests {
                     PhoneRxRoutingMode::PlayOnPcSpeakers,
                     &mut sequencer,
                     &mut mic_gate,
+                    &mut voice_processor,
+                    false,
+                    false,
+                    false,
                     &mut limiter,
                     &mut resampler,
                     &mut resampled_out,
@@ -3585,5 +4106,421 @@ mod tests {
             short_sinks,
             "AudioShare_Phone_Mic_Sink.2"
         ));
+    }
+
+    #[test]
+    fn test_w1_rnnoise_and_ptt_disabled_is_bit_exact_zero_latency_passthrough() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+        let mut stereo = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for (i, s) in stereo.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.137).sin()) * 0.75;
+        }
+        let expected = stereo;
+        proc.process_stereo_in_place(&mut stereo, false, false, false);
+        for (a, b) in stereo.iter().zip(expected.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "disabled stereo must be bit-identical");
+        }
+
+        let mut mono = [0.0f32; SUBFRAME_FRAMES];
+        for (i, s) in mono.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.211).cos()) * 0.5;
+        }
+        let expected_mono = mono;
+        proc.process_mono_in_place(&mut mono, false, false, false);
+        for (a, b) in mono.iter().zip(expected_mono.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "disabled mono must be bit-identical");
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_w1_rnnoise_attenuates_broadband_noise_and_preserves_voice_band_tone() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+        // Deterministic LCG stationary broadband noise at ~-39 dBFS (typical mic room/fan floor).
+        let mut rng = 0x1234_5678u32;
+        let mut next_noise = || -> f32 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = ((rng >> 8) as f32) * (1.0 / 16_777_216.0);
+            (u * 2.0 - 1.0) * 0.02
+        };
+
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut counted = 0usize;
+        // 240 subframes = 600 ms (60 RNNoise frames of 10 ms) so RNNoise's GRU
+        // noise-floor tracker converges past fricative-like transients; measure
+        // the steady-state tail (last 200 ms).
+        for sf in 0..240 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let n = next_noise();
+                ch[0] = n;
+                ch[1] = n;
+            }
+            let raw = frame;
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+            for &s in &frame {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+            }
+            if sf >= 160 {
+                for (&r, &o) in raw.iter().zip(frame.iter()) {
+                    in_sq += f64::from(r) * f64::from(r);
+                    out_sq += f64::from(o) * f64::from(o);
+                    counted += 1;
+                }
+            }
+        }
+        let in_rms = (in_sq / counted as f64).sqrt();
+        let out_rms = (out_sq / counted as f64).sqrt();
+        assert!(
+            out_rms < in_rms * 0.5,
+            "RNNoise must meaningfully attenuate stationary broadband noise: in_rms={in_rms:.5}, out_rms={out_rms:.5}, vad={:.3}",
+            proc.last_vad_prob()
+        );
+
+        // Toggle off -> on resets state cleanly, then feed a clean 1 kHz voice-band
+        // tone and verify output remains finite, clamped, and clearly preserved.
+        let mut dummy = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        proc.process_stereo_in_place(&mut dummy, false, false, false);
+
+        let mut tone_out_sq = 0.0f64;
+        let mut tone_count = 0usize;
+        let mut sample_idx = 0usize;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * 0.35;
+                ch[0] = v;
+                ch[1] = v;
+                sample_idx += 1;
+            }
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+            for &s in &frame {
+                assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+            }
+            if sf >= 20 {
+                for &o in &frame {
+                    tone_out_sq += f64::from(o) * f64::from(o);
+                    tone_count += 1;
+                }
+            }
+        }
+        let tone_rms = (tone_out_sq / tone_count as f64).sqrt();
+        assert!(
+            tone_rms > 0.12,
+            "1 kHz voice-band tone should be preserved after RNNoise: tone_rms={tone_rms:.5}, vad={:.3}",
+            proc.last_vad_prob()
+        );
+    }
+
+    #[test]
+    fn test_w1_ptt_gate_ramps_smoothly_to_exact_silence_and_back_to_unity() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Constant DC 0.8 input makes envelope discontinuities directly measurable.
+        // 4 subframes = 480 frames = 10 ms (> 5 ms / 240-frame ramp).
+        let mut close_l = Vec::new();
+        for _ in 0..4 {
+            let mut frame = [0.8f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, false, true, false);
+            for ch in frame.as_chunks::<2>().0 {
+                assert_eq!(ch[0].to_bits(), ch[1].to_bits());
+                close_l.push(ch[0]);
+            }
+        }
+        // Max single-sample step during half-cosine ramp on 0.8 amplitude:
+        // 0.8 * (pi / 2) / 240 ~= 0.00524 -> bounded well below 0.01.
+        for w in close_l.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.01,
+                "PTT close ramp must be click-free, got step {delta:.6} ({} -> {})",
+                w[0],
+                w[1]
+            );
+        }
+        // After 240 frames, output must be exact +0.0.
+        for &s in &close_l[PTT_RAMP_FRAMES as usize..] {
+            assert_eq!(s.to_bits(), 0.0f32.to_bits(), "closed PTT must emit exact 0.0");
+        }
+        assert_eq!(proc.ptt_gain(), 0.0);
+
+        // Now press PTT (active = true) and verify smooth ramp back to exact unity.
+        let mut open_l = Vec::new();
+        for _ in 0..4 {
+            let mut frame = [0.8f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, false, true, true);
+            for ch in frame.as_chunks::<2>().0 {
+                assert_eq!(ch[0].to_bits(), ch[1].to_bits());
+                open_l.push(ch[0]);
+            }
+        }
+        // Boundary from last closed sample (0.0) into first open sample must also be smooth.
+        assert!(open_l[0].abs() < 0.01);
+        for w in open_l.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.01,
+                "PTT open ramp must be click-free, got step {delta:.6} ({} -> {})",
+                w[0],
+                w[1]
+            );
+        }
+        for &s in &open_l[PTT_RAMP_FRAMES as usize..] {
+            assert_eq!(s.to_bits(), 0.8f32.to_bits(), "open PTT must return to unity gain");
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_w1_non_finite_samples_sanitized_without_poisoning_rnnoise_or_ptt() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Feed NaN, +Inf, -Inf while both RNNoise and PTT (closing then opening) are active.
+        for sf in 0..12 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for (i, s) in frame.iter_mut().enumerate() {
+                *s = match i % 4 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    _ => 0.25,
+                };
+            }
+            let ptt_active = sf >= 6;
+            proc.process_stereo_in_place(&mut frame, true, true, ptt_active);
+            for &s in &frame {
+                assert!(
+                    s.is_finite() && (-1.0..=1.0).contains(&s),
+                    "non-finite output detected at sf={sf}: {s}"
+                );
+            }
+        }
+
+        // Subsequent clean frames must remain finite and valid (neither RNNoise
+        // nor PTT state was poisoned).
+        for sf in 0..12 {
+            let mut frame = [0.2f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut frame, true, true, true);
+            for &s in &frame {
+                assert!(
+                    s.is_finite() && (-1.0..=1.0).contains(&s),
+                    "post-recovery output poisoned at sf={sf}: {s}"
+                );
+            }
+        }
+        assert_eq!(proc.ptt_gain(), 1.0);
+    }
+
+    #[test]
+    fn test_p5_host_01_sink_failure_immediately_clears_pull_sink_active_during_backoff() {
+        let mut sink_reopen = SinkReopenState::default();
+        let t0 = Instant::now();
+        // Simulate a prior reopen attempt so the 500 ms backoff window is active.
+        sink_reopen.record_attempt(t0, true);
+        let mut pull_sink_active = true;
+
+        let during_backoff = t0 + Duration::from_millis(100);
+        on_sink_failure(&mut sink_reopen, &mut pull_sink_active);
+
+        assert!(
+            !sink_reopen.due(during_backoff),
+            "reopen must still be inside the 500 ms backoff window"
+        );
+        assert!(
+            !pull_sink_active,
+            "pull_sink_active must clear immediately on failure even while backoff suppresses reopen"
+        );
+        assert!(
+            sink_reopen.due(t0 + Duration::from_millis(500)),
+            "reopen must become due once the 500 ms backoff elapses"
+        );
+    }
+
+    #[test]
+    fn test_p5_host_02_resampler_reset_on_sink_reopen_clears_ratio_and_filter_history() {
+        let mut resampler = ClockDriftResampler::new();
+        let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+
+        // Push non-zero signal and drive the clock controller past 2 full 200-tick windows.
+        let loud = [0.75f32; SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..400 {
+            let _ = resampler.process(&loud, &mut out);
+            resampler.update_clock_loop(24.0, 4.0);
+        }
+        assert!(
+            (resampler.ratio - 1.0).abs() > 1e-5,
+            "expected clock controller ratio to drift away from 1.0 before reopen, got {}",
+            resampler.ratio
+        );
+
+        reset_resampler_on_sink_reopen(&mut resampler);
+        assert!(
+            (resampler.ratio - 1.0).abs() < 1e-12,
+            "reopen reset must restore resampler ratio to 1.0, got {}",
+            resampler.ratio
+        );
+
+        // Feeding silence immediately after reopen must emit zero pre-reopen filter energy.
+        let silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        let written = resampler.process(&silence, &mut out);
+        assert!(written > 0);
+        let max_energy = out[..written]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert_eq!(
+            max_energy, 0.0,
+            "filter history must emit zero pre-reopen energy after reset, got {max_energy}"
+        );
+    }
+
+    #[test]
+    fn test_p5_host_04_reset_denoiser_clears_pre_reset_audio_tail() {
+        let mut proc = PhoneMicVoiceProcessor::new();
+
+        // Feed > 1 full RNNoise frame (480 stereo frames = 4 subframes of 120 frames)
+        // of loud speech-like sine audio so internal RNNoise I/O ring buffers and
+        // recurrent state hold non-zero energy.
+        for sf in 0..8 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for f in 0..SUBFRAME_FRAMES {
+                let t = (sf * SUBFRAME_FRAMES + f) as f32 / SAMPLE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.8;
+                frame[f * 2] = s;
+                frame[f * 2 + 1] = s;
+            }
+            proc.process_stereo_in_place(&mut frame, true, false, false);
+        }
+
+        // Reset denoiser (as done on SilenceHeartbeat / stream-rebase).
+        proc.reset_denoiser();
+
+        // Next silent subframes processed with RNNoise enabled must emit zero
+        // leaked pre-reset audio tail.
+        for sf in 0..5 {
+            let mut silence = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            proc.process_stereo_in_place(&mut silence, true, false, false);
+            let peak = silence.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            assert!(
+                peak < 1e-5,
+                "leaked pre-reset RNNoise tail at subframe {sf}: peak={peak}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_p5_host_05_linux_virtual_mic_setup_guard_cleans_up_on_drop_and_skips_when_disarmed() {
+        use std::cell::RefCell;
+
+        let cleaned = RefCell::new(Vec::new());
+        {
+            let _guard = LinuxVirtualMicSetupGuard::new(
+                Some("alsa_input.usb-mic".into()),
+                Some("42".into()),
+                Some("41".into()),
+                |prev, src_mod, sink_mod| {
+                    cleaned.borrow_mut().push((prev, src_mod, sink_mod));
+                },
+            );
+            // Drop without disarming (simulates early `?` on spawn or sink-ready error).
+        }
+        assert_eq!(
+            cleaned.borrow().as_slice(),
+            &[(
+                Some("alsa_input.usb-mic".to_string()),
+                Some("42".to_string()),
+                Some("41".to_string()),
+            )],
+            "dropping armed guard must invoke cleanup with exact module IDs and previous source"
+        );
+
+        let disarmed_cleaned = RefCell::new(false);
+        let (sink_id, src_id, prev_src) = {
+            let guard = LinuxVirtualMicSetupGuard::new(
+                Some("alsa_input.usb-mic".into()),
+                Some("42".into()),
+                Some("41".into()),
+                |_, _, _| {
+                    *disarmed_cleaned.borrow_mut() = true;
+                },
+            );
+            guard.disarm()
+        };
+        assert!(
+            !*disarmed_cleaned.borrow(),
+            "disarmed guard must not run cleanup on drop"
+        );
+        assert_eq!(sink_id.as_deref(), Some("41"));
+        assert_eq!(src_id.as_deref(), Some("42"));
+        assert_eq!(prev_src.as_deref(), Some("alsa_input.usb-mic"));
+    }
+
+    #[test]
+    fn replay_window_accepts_normal_and_ooo_and_rejects_duplicates_and_old() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(10));
+        assert!(rw.check_and_record(11));
+        assert!(rw.check_and_record(15));
+        // Out-of-order within 64-packet window accepted once.
+        assert!(rw.check_and_record(13));
+        assert!(rw.check_and_record(12));
+        // Exact duplicates rejected.
+        assert!(!rw.check_and_record(15));
+        assert!(!rw.check_and_record(13));
+        assert!(!rw.check_and_record(10));
+
+        // Boundary: max_seq = 100 -> delta = -63 (seq 37) accepted, delta = -64 (seq 36) rejected.
+        assert!(rw.check_and_record(100));
+        assert!(rw.check_and_record(37));
+        assert!(!rw.check_and_record(37)); // duplicate at boundary
+        assert!(!rw.check_and_record(36)); // too old (delta = -64)
+    }
+
+    #[test]
+    fn replay_window_handles_u16_wrap_around() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(65530));
+        assert!(rw.check_and_record(65535));
+        assert!(rw.check_and_record(0));
+        assert!(rw.check_and_record(5));
+        // Out-of-order across wrap-around boundary accepted once.
+        assert!(rw.check_and_record(65532));
+        assert!(rw.check_and_record(3));
+        // Replays across wrap-around rejected.
+        assert!(!rw.check_and_record(65532));
+        assert!(!rw.check_and_record(65530));
+        assert!(!rw.check_and_record(5));
+    }
+
+    #[test]
+    fn replay_window_silence_heartbeat_allows_repeat_only_in_dtx_and_rejects_older() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(100));
+        // Strictly older heartbeat rejected whether active or in DTX silence.
+        assert!(!rw.check_and_record_heartbeat(99, false));
+        assert!(!rw.check_and_record_heartbeat(99, true));
+        // Same seq heartbeat rejected while active audio, accepted as keepalive when already dtx_silent.
+        assert!(!rw.check_and_record_heartbeat(100, false));
+        assert!(rw.check_and_record_heartbeat(100, true));
+        // Newer heartbeat advances high-water mark so previous seq becomes stale.
+        assert!(rw.check_and_record_heartbeat(104, false));
+        assert!(!rw.check_and_record_heartbeat(100, true));
+        assert!(rw.check_and_record_heartbeat(104, true));
+    }
+
+    #[test]
+    fn replay_window_resets_on_idle_standby_and_accepts_seq_zero() {
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(1000));
+        // Before idle standby reset, seq=0 is far behind the high-water mark and rejected.
+        assert!(!rw.check_and_record(0));
+        reset_replay_window_on_idle_standby(&mut rw);
+        // After idle standby reset, a restarted phone stream at seq=0 is accepted immediately.
+        assert!(rw.check_and_record(0));
+        assert!(rw.check_and_record(1));
+        assert!(!rw.check_and_record(0));
     }
 }
