@@ -4,8 +4,6 @@ use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1132,12 +1130,12 @@ struct LinuxVirtualMicOutput {
     writer: Option<std::thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
-    wakeup: Arc<(Mutex<u64>, Condvar)>,
+    wakeup: Arc<crate::CaptureWakeup>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxVirtualMicOutput {
-    fn start(fifo: Arc<BurstDecouplerRing>, wakeup: Arc<(Mutex<u64>, Condvar)>) -> Option<Self> {
+    fn start(fifo: Arc<BurstDecouplerRing>, wakeup: Arc<crate::CaptureWakeup>) -> Option<Self> {
         let mut child = Command::new("pacat")
             .args([
                 "--playback",
@@ -1182,7 +1180,6 @@ impl LinuxVirtualMicOutput {
                 let mut rng = 0x2468_ACE0u32;
                 let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
                 let mut bytes = [0u8; SUBFRAME_STEREO_SAMPLES * 4];
-                let mut last_seq = 0u64;
                 while writer_running.load(Ordering::Relaxed) {
                     if fifo.available_samples() >= SUBFRAME_STEREO_SAMPLES {
                         fifo.pop_exact_or_dither(&mut frame, &mut rng);
@@ -1193,18 +1190,11 @@ impl LinuxVirtualMicOutput {
                             break;
                         }
                     } else {
-                        let (lock, cvar) = &*writer_wakeup;
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard == last_seq
-                            && writer_running.load(Ordering::Relaxed)
+                        let seen = writer_wakeup.current_seq();
+                        if writer_running.load(Ordering::Relaxed)
                             && fifo.available_samples() < SUBFRAME_STEREO_SAMPLES
                         {
-                            let (new_guard, _) = cvar
-                                .wait_timeout(guard, Duration::from_millis(10))
-                                .unwrap_or_else(|e| e.into_inner());
-                            last_seq = *new_guard;
-                        } else {
-                            last_seq = *guard;
+                            writer_wakeup.wait_bounded(seen, Duration::from_millis(10));
                         }
                     }
                 }
@@ -1237,12 +1227,7 @@ impl LinuxVirtualMicOutput {
 impl Drop for LinuxVirtualMicOutput {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        {
-            let (lock, cvar) = &*self.wakeup;
-            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *seq = seq.wrapping_add(1);
-            cvar.notify_one();
-        }
+        self.wakeup.notify();
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(handle) = self.writer.take() {
@@ -1771,14 +1756,11 @@ impl PhoneMicReceiver {
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
                 // so it NEVER silently falls back to PC Speakers and howls.
                 #[cfg(target_os = "linux")]
-                let linux_mic_wakeup = Arc::new((Mutex::new(0u64), Condvar::new()));
+                let linux_mic_wakeup = Arc::new(crate::CaptureWakeup::new());
                 #[cfg(target_os = "linux")]
                 let notify_linux_mic = |active: bool| {
                     if active {
-                        let (lock, cvar) = &*linux_mic_wakeup;
-                        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        *seq = seq.wrapping_add(1);
-                        cvar.notify_one();
+                        linux_mic_wakeup.notify();
                     }
                 };
                 #[cfg(target_os = "linux")]

@@ -1,13 +1,15 @@
 //! Loopback audio capture, preview sink, wakeup signaling, and capture pacing/DSP helpers.
 
+use std::cell::UnsafeCell;
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
@@ -25,51 +27,129 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::promote_thread_realtime;
 use crate::HostEngine;
 
-/// Wait-free producer wakeup from OS audio capture callbacks to `realtime_tx_loop`.
-/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with an
-/// atomic sequence counter and `RwLock<Option<Thread>>` consumer registration:
-/// `notify()` never blocks the RT capture callback and cannot lose a wakeup.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+/// Bit 0 marks an active consumer thread registration writing `waiter`.
+const WAITER_WRITING: usize = 1;
+/// Bits `1..` count active `notify()` / check readers holding shared access to `waiter`.
+const WAITER_READER_INC: usize = 2;
+
+/// Wait-free producer wakeup from OS audio capture callbacks to consumer RT loops.
+/// Uses a token-based `Thread::unpark` / `park_timeout` primitive paired with a
+/// cache-line-isolated atomic sequence counter and an atomic reader-count /
+/// writer-bit slot for consumer registration:
+/// - `notify()` is strictly wait-free (bounded O(1) atomic ops, zero locks,
+///   zero retry loops, zero heap allocations).
+/// - `seq` and `waiter_state` sit on separate 64-byte cache lines to eliminate
+///   false sharing between the RT callback producer and consumer thread.
+/// - `SeqCst` ordering across `seq.fetch_add` / `waiter_state.fetch_add` in
+///   `notify()` and `waiter_state.fetch_sub` / `seq.load` after registration in
+///   `wait_bounded()` guarantees zero lost wakeups even when consumer
+///   re-registration collides directly with `notify()`.
 pub(crate) struct CaptureWakeup {
-    pub(crate) seq: AtomicU64,
-    pub(crate) waiter: RwLock<Option<std::thread::Thread>>,
+    pub(crate) seq: CachePadded<AtomicU64>,
+    waiter_state: CachePadded<AtomicUsize>,
+    waiter: UnsafeCell<Option<std::thread::Thread>>,
 }
+
+// SAFETY: Access to `waiter` is synchronized by `waiter_state`:
+// - Readers increment `waiter_state` by `WAITER_READER_INC` with `SeqCst` and
+//   only read `&*self.waiter.get()` when `WAITER_WRITING` is clear.
+// - Writers only set `WAITER_WRITING` via CAS from `0` (zero readers, zero
+//   other writers), write `*self.waiter.get()`, and clear `WAITER_WRITING` with
+//   `SeqCst`.
+unsafe impl Send for CaptureWakeup {}
+unsafe impl Sync for CaptureWakeup {}
 
 impl CaptureWakeup {
     pub fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            waiter: RwLock::new(None),
+            seq: CachePadded(AtomicU64::new(0)),
+            waiter_state: CachePadded(AtomicUsize::new(0)),
+            waiter: UnsafeCell::new(None),
         }
     }
 
     #[inline]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn notify(&self) {
-        self.seq.fetch_add(1, Ordering::SeqCst);
-        if let Ok(guard) = self.waiter.try_read() {
-            if let Some(ref waiter) = *guard {
-                waiter.unpark();
+        // N1: Bump sequence before reading the waiter slot.
+        self.seq.0.fetch_add(1, Ordering::SeqCst);
+        // N2: Wait-free reader entry (single atomic fetch_add, never spins).
+        // Pairs in SeqCst total order with W3 (fetch_sub(WAITER_WRITING)) so
+        // if we observe WAITER_WRITING != 0 and skip unpark(), the registering
+        // consumer's W4 (seq.load(SeqCst)) is guaranteed to observe N1.
+        let prev = self
+            .waiter_state
+            .0
+            .fetch_add(WAITER_READER_INC, Ordering::SeqCst);
+        if prev & WAITER_WRITING == 0 {
+            // SAFETY: WAITER_WRITING was 0 when we entered as a reader; any
+            // writer must CAS from 0 to WAITER_WRITING so it cannot run while
+            // our reader count is non-zero.
+            let waiter = unsafe { &*self.waiter.get() };
+            if let Some(ref thread) = *waiter {
+                thread.unpark();
             }
+        }
+        self.waiter_state
+            .0
+            .fetch_sub(WAITER_READER_INC, Ordering::Release);
+    }
+
+    #[inline]
+    fn ensure_waiter_registered(&self) {
+        let current_id = std::thread::current().id();
+        let prev = self
+            .waiter_state
+            .0
+            .fetch_add(WAITER_READER_INC, Ordering::Acquire);
+        let matches = if prev & WAITER_WRITING == 0 {
+            // SAFETY: WAITER_WRITING was 0 on entry; reader count prevents writers.
+            let waiter = unsafe { &*self.waiter.get() };
+            waiter.as_ref().map(|t| t.id()) == Some(current_id)
+        } else {
+            false
+        };
+        self.waiter_state
+            .0
+            .fetch_sub(WAITER_READER_INC, Ordering::Release);
+        if matches {
+            return;
+        }
+        // Slow path: runs only on the first wait of a new consumer thread.
+        loop {
+            if self
+                .waiter_state
+                .0
+                .compare_exchange_weak(0, WAITER_WRITING, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                // SAFETY: CAS succeeded from 0, so we have exclusive access.
+                unsafe {
+                    *self.waiter.get() = Some(std::thread::current());
+                }
+                // W3: Release write and establish SeqCst order with N2 in notify().
+                self.waiter_state
+                    .0
+                    .fetch_sub(WAITER_WRITING, Ordering::SeqCst);
+                return;
+            }
+            std::hint::spin_loop();
         }
     }
 
     #[inline]
     pub fn wait_bounded(&self, seen_seq: u64, max_wait: Duration) {
-        if self.seq.load(Ordering::Acquire) != seen_seq {
+        if self.seq.0.load(Ordering::Acquire) != seen_seq {
             return;
         }
-        let current_id = std::thread::current().id();
-        let needs_register = {
-            let guard = self.waiter.read().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|t| t.id()) != Some(current_id)
-        };
-        if needs_register {
-            let mut guard = self.waiter.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(std::thread::current());
-        }
+        self.ensure_waiter_registered();
         let deadline = Instant::now() + max_wait;
         loop {
-            if self.seq.load(Ordering::SeqCst) != seen_seq {
+            // W4: SeqCst load paired with N1/N2/W3 guarantees no lost wakeup.
+            if self.seq.0.load(Ordering::SeqCst) != seen_seq {
                 return;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -84,7 +164,7 @@ impl CaptureWakeup {
 
     #[inline]
     pub fn current_seq(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
+        self.seq.0.load(Ordering::Acquire)
     }
 }
 

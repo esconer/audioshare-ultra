@@ -140,6 +140,18 @@ pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> 
             &prio as *const _ as *const libc::c_void,
             std::mem::size_of_val(&prio) as libc::socklen_t,
         );
+        // Set DF (Don't Fragment) on IPv4 sockets so Path MTU violations
+        // surface as EMSGSIZE rather than silent kernel IP fragmentation.
+        if socket.local_addr().is_ok_and(|a| a.is_ipv4()) {
+            let pmtu: libc::c_int = libc::IP_PMTUDISC_DO;
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                &pmtu as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&pmtu) as libc::socklen_t,
+            );
+        }
     }
     Ok(())
 }
@@ -263,6 +275,59 @@ pub fn promote_thread_realtime() {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        #[repr(C)]
+        struct MachTimebaseInfo {
+            numer: u32,
+            denom: u32,
+        }
+        #[repr(C)]
+        struct ThreadTimeConstraintPolicy {
+            period: u32,
+            computation: u32,
+            constraint: u32,
+            preemptible: i32, // boolean_t (c_int)
+        }
+        const THREAD_TIME_CONSTRAINT_POLICY: i32 = 2;
+        const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 =
+            (core::mem::size_of::<ThreadTimeConstraintPolicy>() / core::mem::size_of::<i32>())
+                as u32;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            fn mach_thread_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+            fn thread_policy_set(
+                thread: u32,
+                flavor: i32,
+                policy_info: *const ThreadTimeConstraintPolicy,
+                count: u32,
+            ) -> i32;
+        }
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        if mach_timebase_info(&mut info) == 0 && info.numer > 0 && info.denom > 0 {
+            let ns_to_ticks = |ns: u64| -> u32 {
+                ((ns as u128 * info.denom as u128) / info.numer as u128)
+                    .min(u32::MAX as u128) as u32
+            };
+            let policy = ThreadTimeConstraintPolicy {
+                period: ns_to_ticks(2_500_000),      // 2.5 ms subframe cadence
+                computation: ns_to_ticks(1_000_000), // 1.0 ms work budget
+                constraint: ns_to_ticks(2_000_000),  // 2.0 ms deadline
+                preemptible: 1,
+            };
+            let thread = mach_thread_self();
+            let _ = thread_policy_set(
+                thread,
+                THREAD_TIME_CONSTRAINT_POLICY,
+                &policy,
+                THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+            );
+            let _ = mach_port_deallocate(mach_task_self_, thread);
         }
     }
 

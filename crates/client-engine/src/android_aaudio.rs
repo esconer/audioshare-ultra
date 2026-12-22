@@ -181,18 +181,23 @@ extern "C" {
     fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct CallbackContext {
     fifo: Arc<BurstDecouplerRing>,
     // The AAudio data callback and the RX/error threads share this
     // context. A `&mut CallbackContext` in the callback would alias the
     // `&CallbackContext` used by `needs_reopen()`/the error callback, so
     // the RNG state is atomic and every access uses a shared reference.
-    dither_rng: AtomicU32,
-    disconnected: AtomicBool,
+    // Each cross-thread or frequently-mutated atomic sits on its own
+    // 64-byte cache line to prevent false sharing on ARM big.LITTLE.
+    dither_rng: CachePadded<AtomicU32>,
+    disconnected: CachePadded<AtomicBool>,
     /// Incremented whenever `pop_exact_or_dither` returns `false` (partial
     /// or empty ring read) so the RX loop can arm a fade-in and widen the
     /// jitter cushion instead of letting silent underruns click.
-    ring_underruns: AtomicU32,
+    ring_underruns: CachePadded<AtomicU32>,
     /// Actual AAudio output format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`) stored before `requestStart` so the RT
     /// callback safely matches the HAL buffer layout.
@@ -220,14 +225,14 @@ extern "C" fn aaudio_output_callback(
         let format = ctx.actual_format.load(Ordering::Acquire);
         let channels = ctx.actual_channels.load(Ordering::Acquire);
         let frames = num_frames as usize;
-        let mut rng = ctx.dither_rng.load(Ordering::Relaxed);
+        let mut rng = ctx.dither_rng.0.load(Ordering::Relaxed);
         if format == AAUDIO_FORMAT_PCM_FLOAT && channels == 2 {
             // Zero-copy fast path for standard stereo f32 AAudio streams.
             let total_samples = frames * 2;
             let out_slice =
                 core::slice::from_raw_parts_mut(audio_data as *mut f32, total_samples);
             if !ctx.fifo.pop_exact_or_dither(out_slice, &mut rng) {
-                ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);
+                ctx.ring_underruns.0.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             // Chunked zero-allocation conversion path for PCM_I16 or mono HALs.
@@ -273,10 +278,10 @@ extern "C" fn aaudio_output_callback(
                 _ => {}
             }
             if had_underrun {
-                ctx.ring_underruns.fetch_add(1, Ordering::Relaxed);
+                ctx.ring_underruns.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        ctx.dither_rng.store(rng, Ordering::Relaxed);
+        ctx.dither_rng.0.store(rng, Ordering::Relaxed);
     }
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
@@ -289,7 +294,7 @@ extern "C" fn aaudio_error_callback(
     if !user_data.is_null() {
         unsafe {
             let ctx = &*(user_data as *const CallbackContext);
-            ctx.disconnected.store(true, Ordering::Release);
+            ctx.disconnected.0.store(true, Ordering::Release);
         }
     }
 }
@@ -303,7 +308,7 @@ pub struct AAudioOutputGuard {
     /// one counter jump cannot re-trigger growth on subsequent polls.
     last_xrun_count: u32,
     /// Timestamp of the last observed XRun (or stream open / last shrink)
-    /// enforcing the 60 s XRun-free cooldown before stepping down.
+    /// enforcing the 20 s XRun-free cooldown before stepping down.
     last_xrun_at: Instant,
     /// Initial buffer size AAudio granted at open; shrink-back never goes
     /// below this floor.
@@ -343,7 +348,7 @@ impl AAudioOutputGuard {
         if self.ctx_ptr.is_null() {
             return true;
         }
-        unsafe { (*self.ctx_ptr).disconnected.load(Ordering::Acquire) }
+        unsafe { (*self.ctx_ptr).disconnected.0.load(Ordering::Acquire) }
     }
 
     /// Number of `BurstDecouplerRing` partial/empty reads observed by the
@@ -353,7 +358,7 @@ impl AAudioOutputGuard {
         if self.ctx_ptr.is_null() {
             return 0;
         }
-        unsafe { (*self.ctx_ptr).ring_underruns.load(Ordering::Relaxed) }
+        unsafe { (*self.ctx_ptr).ring_underruns.0.load(Ordering::Relaxed) }
     }
 
     /// The rate AAudio actually opened, which may be 44.1 kHz on an A2DP
@@ -486,8 +491,8 @@ impl AAudioOutputGuard {
 
     /// Open the output stream in one of two deliberately different modes:
     ///
-    /// * `enable_dolby_effects = false`: exclusive MMAP first, game /
-    ///   sonification attributes, spatialization never. This is the
+    /// * `enable_dolby_effects = false`: exclusive MMAP first, MEDIA /
+    ///   MUSIC attributes, spatialization never. This is the
     ///   lowest-latency path and bypasses AudioFlinger effects.
     /// * `enable_dolby_effects = true`: shared mixer with media / music
     ///   attributes and automatic spatialization so OEM Dolby Atmos,
@@ -560,9 +565,9 @@ impl AAudioOutputGuard {
 
             let ctx = Box::new(CallbackContext {
                 fifo,
-                dither_rng: AtomicU32::new(0x1357_9BDF),
-                disconnected: AtomicBool::new(false),
-                ring_underruns: AtomicU32::new(0),
+                dither_rng: CachePadded(AtomicU32::new(0x1357_9BDF)),
+                disconnected: CachePadded(AtomicBool::new(false)),
+                ring_underruns: CachePadded(AtomicU32::new(0)),
                 actual_format: AtomicI32::new(requested_format),
                 actual_channels: AtomicI32::new(2),
                 scratch: core::cell::UnsafeCell::new([0.0f32; 512]),
@@ -764,7 +769,7 @@ struct InputContext {
     fifo: Arc<BurstDecouplerRing>,
     wake_thread: Option<std::thread::Thread>,
     wake_threshold_samples: usize,
-    disconnected: AtomicBool,
+    disconnected: CachePadded<AtomicBool>,
     /// Granted AAudio sample format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`). Many Android capture HALs only grant I16.
     actual_format: i32,
@@ -859,7 +864,7 @@ extern "C" fn aaudio_input_error_callback(
     if !user_data.is_null() {
         unsafe {
             let ctx = &*(user_data as *const InputContext);
-            ctx.disconnected.store(true, Ordering::Release);
+            ctx.disconnected.0.store(true, Ordering::Release);
         }
     }
 }
@@ -877,7 +882,7 @@ impl AAudioInputGuard {
         if self.ctx_ptr.is_null() {
             return true;
         }
-        unsafe { (*self.ctx_ptr).disconnected.load(Ordering::Acquire) }
+        unsafe { (*self.ctx_ptr).disconnected.0.load(Ordering::Acquire) }
     }
 
     /// Open a low-latency microphone stream and expand it to the stereo
@@ -975,7 +980,7 @@ impl AAudioInputGuard {
                 fifo,
                 wake_thread,
                 wake_threshold_samples,
-                disconnected: AtomicBool::new(false),
+                disconnected: CachePadded(AtomicBool::new(false)),
                 actual_format: format,
                 actual_channels: 1,
                 needs_resample: false,
