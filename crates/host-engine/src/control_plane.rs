@@ -1694,8 +1694,8 @@ pub(crate) fn bare_bye_allowed(src_addr: SocketAddr, encrypted: bool) -> bool {
     !encrypted || src_addr.ip().is_loopback()
 }
 
-/// Maximum number of consumed authenticated `(bye_seq, tag)` pairs retained
-/// per active session key to block cross-client `ASULBYE1` replay.
+/// Maximum number of consumed authenticated `(src_addr, bye_seq, tag)` tuples
+/// retained per active session key to block `ASULBYE1` replay per peer.
 pub(crate) const MAX_CONSUMED_BYES: usize = 64;
 
 /// Maximum forward distance allowed between a peer's `last_feedback_seq` and
@@ -1707,10 +1707,11 @@ pub(crate) const MAX_BYE_SEQ_FORWARD_DELTA: u32 = 64;
 /// Under PIN encryption, non-loopback peers must send a 28-byte replay-resistant
 /// authenticated BYE `[ASULBYE1 (8B) | bye_seq (4B BE) | tag (16B)]` whose
 /// `bye_seq` is non-zero and strictly newer than the registered client's
-/// `last_feedback_seq` (within [`MAX_BYE_SEQ_FORWARD_DELTA`]), whose `(bye_seq, tag)`
-/// pair has not already been consumed in the current session, and whose HMAC tag
-/// verifies under `active_key`. Bare loopback BYE remains allowed for local ADB
-/// bridges; bare non-loopback BYE is rejected.
+/// `last_feedback_seq` (within [`MAX_BYE_SEQ_FORWARD_DELTA`]), whose
+/// `(src_addr, bye_seq, tag)` tuple has not already been consumed in the
+/// current session, and whose HMAC tag verifies under `active_key`. Bare
+/// loopback BYE remains allowed for local ADB bridges; bare non-loopback BYE
+/// is rejected.
 #[cfg(test)]
 pub(crate) fn bye_packet_authorized(
     src_addr: SocketAddr,
@@ -1728,15 +1729,20 @@ pub(crate) fn bye_packet_authorized(
     )
 }
 
-/// Replay-guarded `ASULBYE1` authorization tracking consumed `(bye_seq, tag)`
-/// pairs across the session so Client A's authenticated BYE can never be
-/// replayed with Client B's `src_addr` to evict Client B.
+/// Replay-guarded `ASULBYE1` authorization tracking consumed
+/// `(src_addr, bye_seq, tag)` tuples so a replayed BYE from the same peer is
+/// rejected while distinct peers (or a client reconnecting on a new ephemeral
+/// port) with matching `bye_seq` remain allowed.
 pub(crate) fn bye_packet_authorized_with_replay_guard(
     src_addr: SocketAddr,
     ctrl_buf: &[u8],
     active_key: Option<&SessionKey>,
     last_feedback_seq: Option<u32>,
-    consumed_byes: &mut VecDeque<(u32, [u8; audioshare_protocol::crypto::AEAD_TAG_LEN])>,
+    consumed_byes: &mut VecDeque<(
+        SocketAddr,
+        u32,
+        [u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
+    )>,
 ) -> bool {
     match active_key {
         None => true,
@@ -1756,13 +1762,15 @@ pub(crate) fn bye_packet_authorized_with_replay_guard(
                             delta > 0 && delta <= MAX_BYE_SEQ_FORWARD_DELTA as i32
                         };
                     if seq_ok
-                        && !consumed_byes.iter().any(|&(s, t)| s == bye_seq && t == tag)
+                        && !consumed_byes
+                            .iter()
+                            .any(|&(addr, s, t)| addr == src_addr && s == bye_seq && t == tag)
                         && key.verify_bye(bye_seq, &tag)
                     {
                         if consumed_byes.len() >= MAX_CONSUMED_BYES {
                             consumed_byes.pop_front();
                         }
-                        consumed_byes.push_back((bye_seq, tag));
+                        consumed_byes.push_back((src_addr, bye_seq, tag));
                         return true;
                     }
                 }
@@ -1811,15 +1819,17 @@ mod replay_guard_tests {
         ));
         assert_eq!(consumed.len(), 1);
 
-        // Replaying Client A's consumed BYE from Client B's address must be rejected,
-        // even if Client B is at seq 500 or seq 0.
+        // Replaying Client A's consumed BYE from Client A's own address must be rejected.
         assert!(!bye_packet_authorized_with_replay_guard(
-            client_b,
+            client_a,
             &bye_a,
             Some(&key),
             Some(500),
             &mut consumed,
         ));
+
+        // Replaying Client A's consumed BYE from Client B while Client B is at seq 0
+        // is still rejected by the MAX_BYE_SEQ_FORWARD_DELTA check.
         assert!(!bye_packet_authorized_with_replay_guard(
             client_b,
             &bye_a,
@@ -1837,13 +1847,75 @@ mod replay_guard_tests {
             Some(10),
             &mut consumed,
         ));
-        // Clearing consumed set (e.g., on SessionKey change) allows fresh session BYE.
-        consumed.clear();
+
+        // Client B legitimately at last_feedback_seq = 500 sending bye_seq = 501 is accepted
+        // because replay tracking is scoped per peer SocketAddr.
         assert!(bye_packet_authorized_with_replay_guard(
             client_b,
             &bye_a,
             Some(&key),
             Some(500),
+            &mut consumed,
+        ));
+        // Clearing consumed set (e.g., on SessionKey change) allows fresh session BYE.
+        consumed.clear();
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_a,
+            &bye_a,
+            Some(&key),
+            Some(500),
+            &mut consumed,
+        ));
+    }
+
+    #[test]
+    fn bye_replay_guard_is_scoped_per_peer_addr() {
+        let key = SessionKey::from_pin("4829");
+        let client_a: SocketAddr = "192.168.1.10:50001".parse().unwrap();
+        let client_b: SocketAddr = "192.168.1.20:50002".parse().unwrap();
+        let client_a_reconnected: SocketAddr = "192.168.1.10:50099".parse().unwrap();
+        let mut consumed = VecDeque::new();
+
+        // Both clients start at feedback_seq = 0 and emit deterministic bye_seq = 1.
+        let bye_1 = make_auth_bye(&key, 1);
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_a,
+            &bye_1,
+            Some(&key),
+            Some(0),
+            &mut consumed,
+        ));
+        // Replaying the same BYE from the SAME src_addr must still be rejected.
+        assert!(!bye_packet_authorized_with_replay_guard(
+            client_a,
+            &bye_1,
+            Some(&key),
+            Some(0),
+            &mut consumed,
+        ));
+        // A different peer (Party Mode) with the same bye_seq must be accepted.
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_b,
+            &bye_1,
+            Some(&key),
+            Some(0),
+            &mut consumed,
+        ));
+        // The same IP reconnecting on a new ephemeral port must also be accepted.
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_a_reconnected,
+            &bye_1,
+            Some(&key),
+            Some(0),
+            &mut consumed,
+        ));
+        // Key rotation clearing allows client_a to reuse bye_seq = 1 in a new session.
+        consumed.clear();
+        assert!(bye_packet_authorized_with_replay_guard(
+            client_a,
+            &bye_1,
+            Some(&key),
+            Some(0),
             &mut consumed,
         ));
     }

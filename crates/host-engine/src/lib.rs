@@ -1130,6 +1130,7 @@ impl HostEngine {
         let mut client_seen_cap_salts: HashMap<SocketAddr, std::collections::VecDeque<[u8; 16]>> =
             HashMap::new();
         let mut consumed_byes: std::collections::VecDeque<(
+            SocketAddr,
             u32,
             [u8; audioshare_protocol::crypto::AEAD_TAG_LEN],
         )> = std::collections::VecDeque::new();
