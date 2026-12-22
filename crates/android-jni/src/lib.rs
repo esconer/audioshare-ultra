@@ -1,3 +1,4 @@
+pub mod adpf;
 mod discovery_bridge;
 mod party_tx;
 pub mod sidetone;
@@ -16,6 +17,10 @@ use audioshare_protocol::diagnostics;
 use audioshare_protocol::dsp::unpack_vu_lr;
 use audioshare_protocol::latency::codec_mode_name;
 
+pub use adpf::{
+    adpf_sanitize_actual_duration_us, adpf_target_work_duration_ns, collect_unique_tids,
+    AdpfReportPolicy,
+};
 pub use discovery_bridge::{
     android_get_discovered_host_metadata, android_get_discovered_hosts_csv,
     android_set_scanner_paused, get_or_start_scanner,
@@ -925,20 +930,16 @@ pub mod android_native {
         env: JNIEnv,
         _class: JClass,
     ) -> jintArray {
-        let mut tids: Vec<jint> = Vec::with_capacity(2);
-        for tid in [
+        let candidates = [
             with_client(|c| c.telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
             with_mic_tx(|tx| tx.party_telemetry.rt_thread_tid.load(Ordering::Relaxed)).unwrap_or(0),
-        ] {
-            if tid > 0 && !tids.contains(&tid) {
-                tids.push(tid);
-            }
-        }
-        let Ok(arr) = env.new_int_array(tids.len() as i32) else {
+        ];
+        let (tids, count) = collect_unique_tids(&candidates);
+        let Ok(arr) = env.new_int_array(count as i32) else {
             let _ = env.exception_clear();
             return std::ptr::null_mut();
         };
-        if !tids.is_empty() && env.set_int_array_region(&arr, 0, &tids).is_err() {
+        if count > 0 && env.set_int_array_region(&arr, 0, &tids[..count]).is_err() {
             let _ = env.exception_clear();
             return std::ptr::null_mut();
         }

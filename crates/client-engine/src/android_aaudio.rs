@@ -119,6 +119,134 @@ unsafe fn apply_aaudio_profile(builder: *mut AAudioStreamBuilder, profile: AAudi
     }
 }
 
+#[repr(C)]
+struct APerformanceHintManager(c_void);
+#[repr(C)]
+struct APerformanceHintSession(c_void);
+
+type AdpfGetManagerFn = unsafe extern "C" fn() -> *mut APerformanceHintManager;
+type AdpfCreateSessionFn = unsafe extern "C" fn(
+    *mut APerformanceHintManager,
+    *const i32,
+    usize,
+    i64,
+) -> *mut APerformanceHintSession;
+type AdpfUpdateTargetFn = unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> i32;
+type AdpfReportActualFn = unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> i32;
+type AdpfCloseSessionFn = unsafe extern "C" fn(*mut APerformanceHintSession);
+
+struct AdpfSymbols {
+    get_manager: AdpfGetManagerFn,
+    create_session: AdpfCreateSessionFn,
+    update_target: AdpfUpdateTargetFn,
+    report_actual: AdpfReportActualFn,
+    close_session: AdpfCloseSessionFn,
+}
+
+static ADPF_SYMBOLS: std::sync::OnceLock<Option<AdpfSymbols>> = std::sync::OnceLock::new();
+
+/// Resolve Android API 33+ ADPF (`<android/performance_hint.h>`) symbols from
+/// `libandroid.so` via `dlsym` once per process. Returns `None` cleanly on older
+/// Android releases without introducing any link-time dependency.
+#[inline]
+fn adpf_symbols() -> Option<&'static AdpfSymbols> {
+    ADPF_SYMBOLS
+        .get_or_init(|| unsafe {
+            let handle = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let get_manager = libc::dlsym(handle, c"APerformanceHint_getManager".as_ptr());
+            let create_session = libc::dlsym(handle, c"APerformanceHint_createSession".as_ptr());
+            let update_target =
+                libc::dlsym(handle, c"APerformanceHint_updateTargetWorkDuration".as_ptr());
+            let report_actual =
+                libc::dlsym(handle, c"APerformanceHint_reportActualWorkDuration".as_ptr());
+            let close_session = libc::dlsym(handle, c"APerformanceHint_closeSession".as_ptr());
+            if get_manager.is_null()
+                || create_session.is_null()
+                || update_target.is_null()
+                || report_actual.is_null()
+                || close_session.is_null()
+            {
+                return None;
+            }
+            Some(AdpfSymbols {
+                get_manager: core::mem::transmute(get_manager),
+                create_session: core::mem::transmute(create_session),
+                update_target: core::mem::transmute(update_target),
+                report_actual: core::mem::transmute(report_actual),
+                close_session: core::mem::transmute(close_session),
+            })
+        })
+        .as_ref()
+}
+
+/// RAII wrapper around an Android API 33+ `APerformanceHintSession`.
+/// Never invoked inside the AAudio RT callback itself (binder IPC must stay
+/// on the control/RX management path).
+pub struct AdpfHintSession {
+    session: *mut APerformanceHintSession,
+    syms: &'static AdpfSymbols,
+}
+
+unsafe impl Send for AdpfHintSession {}
+
+impl AdpfHintSession {
+    /// Create a hint session covering `tids` with `initial_target_duration_ns`.
+    /// Returns `None` on Android API < 33, invalid TIDs/durations, or when the
+    /// HAL declines to create a session.
+    pub fn create(tids: &[i32], initial_target_duration_ns: i64) -> Option<Self> {
+        if tids.is_empty() || initial_target_duration_ns <= 0 {
+            return None;
+        }
+        let syms = adpf_symbols()?;
+        unsafe {
+            let mgr = (syms.get_manager)();
+            if mgr.is_null() {
+                return None;
+            }
+            let session = (syms.create_session)(
+                mgr,
+                tids.as_ptr(),
+                tids.len(),
+                initial_target_duration_ns,
+            );
+            if session.is_null() {
+                return None;
+            }
+            Some(Self { session, syms })
+        }
+    }
+
+    #[inline]
+    pub fn update_target_work_duration(&self, target_duration_ns: i64) -> bool {
+        if target_duration_ns <= 0 {
+            return false;
+        }
+        unsafe { (self.syms.update_target)(self.session, target_duration_ns) == 0 }
+    }
+
+    #[inline]
+    pub fn report_actual_work_duration(&self, actual_duration_ns: i64) -> bool {
+        if actual_duration_ns <= 0 {
+            return false;
+        }
+        unsafe { (self.syms.report_actual)(self.session, actual_duration_ns) == 0 }
+    }
+}
+
+impl Drop for AdpfHintSession {
+    fn drop(&mut self) {
+        if !self.session.is_null() {
+            unsafe {
+                (self.syms.close_session)(self.session);
+            }
+            self.session = core::ptr::null_mut();
+        }
+    }
+}
+
 type AAudioDataCallback = extern "C" fn(
     stream: *mut AAudioStream,
     user_data: *mut c_void,
@@ -198,6 +326,10 @@ struct CallbackContext {
     /// or empty ring read) so the RX loop can arm a fade-in and widen the
     /// jitter cushion instead of letting silent underruns click.
     ring_underruns: CachePadded<AtomicU32>,
+    /// Linux/Android kernel TID of the AAudio output callback thread, captured
+    /// once on the first callback so ADPF hint sessions can pin/boost the RT
+    /// callback thread on big cores without ongoing syscall overhead.
+    callback_tid: CachePadded<AtomicI32>,
     /// Actual AAudio output format (`AAUDIO_FORMAT_PCM_FLOAT` or
     /// `AAUDIO_FORMAT_PCM_I16`) stored before `requestStart` so the RT
     /// callback safely matches the HAL buffer layout.
@@ -222,6 +354,9 @@ extern "C" fn aaudio_output_callback(
     }
     unsafe {
         let ctx = &*(user_data as *const CallbackContext);
+        if ctx.callback_tid.0.load(Ordering::Relaxed) == 0 {
+            ctx.callback_tid.0.store(libc::gettid(), Ordering::Relaxed);
+        }
         let format = ctx.actual_format.load(Ordering::Acquire);
         let channels = ctx.actual_channels.load(Ordering::Acquire);
         let frames = num_frames as usize;
@@ -361,6 +496,16 @@ impl AAudioOutputGuard {
         unsafe { (*self.ctx_ptr).ring_underruns.0.load(Ordering::Relaxed) }
     }
 
+    /// Kernel TID of the AAudio output callback thread (`0` until the first
+    /// callback runs), for Android API 33+ ADPF hint session registration.
+    #[inline]
+    pub fn callback_tid(&self) -> i32 {
+        if self.ctx_ptr.is_null() {
+            return 0;
+        }
+        unsafe { (*self.ctx_ptr).callback_tid.0.load(Ordering::Relaxed) }
+    }
+
     /// The rate AAudio actually opened, which may be 44.1 kHz on an A2DP
     /// route even though the network stream is 48 kHz. The resampler must
     /// convert to this rate; assuming 48 kHz lets the DAC run dry.
@@ -471,7 +616,9 @@ impl AAudioOutputGuard {
                 return None;
             }
             #[allow(clippy::unnecessary_cast)]
-            let now_ns = (now_ts.tv_sec as i64) * 1_000_000_000 + (now_ts.tv_nsec as i64);
+            let now_ns = (now_ts.tv_sec as i64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(now_ts.tv_nsec as i64);
             let written = AAudioStream_getFramesWritten(self.stream);
             pending_hardware_delay_ms(
                 frame_position,
@@ -568,6 +715,7 @@ impl AAudioOutputGuard {
                 dither_rng: CachePadded(AtomicU32::new(0x1357_9BDF)),
                 disconnected: CachePadded(AtomicBool::new(false)),
                 ring_underruns: CachePadded(AtomicU32::new(0)),
+                callback_tid: CachePadded(AtomicI32::new(0)),
                 actual_format: AtomicI32::new(requested_format),
                 actual_channels: AtomicI32::new(2),
                 scratch: core::cell::UnsafeCell::new([0.0f32; 512]),
@@ -717,7 +865,7 @@ impl AAudioOutputGuard {
                     "output started: rate={}Hz burst={} buf={}/{} sharing={} perf={} mmap={}",
                     actual_sample_rate,
                     raw_burst,
-                    AAudioStream_getBufferSizeInFrames(stream),
+                    current_buf_frames,
                     cap_for_burst,
                     granted_sharing_mode,
                     granted_performance_mode,
