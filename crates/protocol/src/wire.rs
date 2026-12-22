@@ -2428,3 +2428,143 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_feedback_seq_zero_rejected() {
+        let mut w = FeedbackReplayWindow::default();
+        assert!(w.is_empty());
+        assert!(!w.check_and_accept(true, 0));
+        assert!(w.is_empty());
+    }
+
+    #[kani::proof]
+    fn kani_feedback_replay_rejected() {
+        let mut w = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        kani::assume(s1 != 0);
+        assert!(w.check_and_accept(true, s1));
+        assert!(!w.is_empty());
+        assert!(!w.check_and_accept(true, s1));
+
+        let delta: u32 = kani::any();
+        kani::assume(delta >= 1 && delta < 64);
+        let s2 = s1.wrapping_add(delta);
+        kani::assume(s2 != 0);
+        assert!(w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s1));
+        assert!(!w.check_and_accept(true, s2));
+    }
+
+    #[kani::proof]
+    fn kani_feedback_jump_resets_bitmap() {
+        let mut w = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        kani::assume(s1 != 0);
+        assert!(w.check_and_accept(true, s1));
+
+        let jump: u32 = kani::any();
+        kani::assume(jump >= 64 && jump <= i32::MAX as u32);
+        let s2 = s1.wrapping_add(jump);
+        kani::assume(s2 != 0);
+        assert!(w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s2));
+        assert!(!w.check_and_accept(true, s1));
+    }
+
+    #[kani::proof]
+    fn kani_feedback_merge_watermark() {
+        let mut a = FeedbackReplayWindow::default();
+        let mut b = FeedbackReplayWindow::default();
+        let s1: u32 = kani::any();
+        let off: u32 = kani::any();
+        kani::assume(s1 != 0 && off >= 1 && off < 32);
+        let s2 = s1.wrapping_add(off);
+        kani::assume(s2 != 0);
+        assert!(a.check_and_accept(true, s1));
+        assert!(b.check_and_accept(true, s2));
+        a.merge_watermark(b);
+        assert!(!a.check_and_accept(true, s1));
+        assert!(!a.check_and_accept(true, s2));
+    }
+
+    #[kani::proof]
+    fn kani_dtx_silent_pre_dtx_guard_partition() {
+        let max_seq: u16 = kani::any();
+        let base_seq: u16 = kani::any();
+        let is_pre_dtx = (base_seq.wrapping_sub(max_seq) as i16) < 0;
+        let dist = base_seq.wrapping_sub(max_seq);
+        if dist == 0 || dist <= 32767 {
+            assert!(!is_pre_dtx);
+        } else {
+            assert!(is_pre_dtx);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_wire_header_roundtrip() {
+        let mode_raw: u8 = kani::any();
+        let Some(mode) = CodecMode::from_u8(mode_raw) else {
+            return;
+        };
+        let subframe_count: u8 = kani::any();
+        kani::assume((1..=4).contains(&subframe_count));
+        let primary_len: u16 = kani::any();
+        let fec_n1_len: u16 = kani::any();
+        let fec_n2_len: u16 = kani::any();
+        let encrypted: bool = kani::any();
+        kani::assume(
+            (primary_len as usize) + (fec_n1_len as usize) + (fec_n2_len as usize) <= 16
+        );
+        let hdr = WireHeader {
+            mode,
+            subframe_count,
+            encrypted,
+            sequence: kani::any(),
+            tx_timestamp_us: kani::any(),
+            primary_len,
+            fec_n1_len,
+            fec_n2_len,
+            host_volume: kani::any(),
+            stream_id: kani::any(),
+            header_crc16: 0,
+        };
+        let mut raw = [0u8; HEADER_LEN];
+        hdr.encode(&mut raw);
+        let total = HEADER_LEN
+            + (primary_len as usize)
+            + (fec_n1_len as usize)
+            + (fec_n2_len as usize)
+            + if encrypted { crate::crypto::AEAD_TAG_LEN } else { 0 };
+        let mut pkt = [0u8; HEADER_LEN + 16 + crate::crypto::AEAD_TAG_LEN];
+        pkt[..HEADER_LEN].copy_from_slice(&raw);
+        let decoded = WireHeader::decode(&pkt[..total]).expect("valid encoded header must decode");
+        assert_eq!(decoded.mode, hdr.mode);
+        assert_eq!(decoded.subframe_count, hdr.subframe_count);
+        assert_eq!(decoded.encrypted, hdr.encrypted);
+        assert_eq!(decoded.sequence, hdr.sequence);
+        assert_eq!(decoded.tx_timestamp_us, hdr.tx_timestamp_us);
+        assert_eq!(decoded.primary_len, hdr.primary_len);
+        assert_eq!(decoded.fec_n1_len, hdr.fec_n1_len);
+        assert_eq!(decoded.fec_n2_len, hdr.fec_n2_len);
+        assert_eq!(decoded.host_volume, hdr.host_volume);
+        assert_eq!(decoded.stream_id, hdr.stream_id);
+    }
+
+    #[kani::proof]
+    #[kani::stub(WireHeader::compute_crc16, WireHeader::compute_crc16_lut)]
+    fn kani_parsed_packet_parse_arbitrary_bytes() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(pkt) = ParsedPacket::parse(&buf[..len]) {
+            assert_eq!(pkt.primary_payload.len(), pkt.header.primary_len as usize);
+            assert_eq!(pkt.fec_n1_payload.len(), pkt.header.fec_n1_len as usize);
+            assert_eq!(pkt.fec_n2_payload.len(), pkt.header.fec_n2_len as usize);
+        }
+    }
+}

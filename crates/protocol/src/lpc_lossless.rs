@@ -8219,3 +8219,89 @@ mod tests {
         assert_eq!(res, Err("Corrupt LPC residual out of i16 range"));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_adpcm_step_fast_matches_scalar() {
+        let sample: i16 = kani::any();
+        let pred_init: i32 = kani::any();
+        let idx_init: usize = kani::any();
+        kani::assume((-32768..=32767).contains(&pred_init));
+        kani::assume(idx_init <= 88);
+
+        let mut pred_fast = pred_init;
+        let mut idx_fast = idx_init;
+        let mut step_fast = IMA_STEP_TABLE[idx_init];
+        let nib_fast = encode_adpcm_step_fast(sample, &mut pred_fast, &mut idx_fast, &mut step_fast);
+
+        let mut pred_scalar = pred_init;
+        let mut idx_scalar = idx_init as i8;
+        let nib_scalar = encode_adpcm_sample(sample, &mut pred_scalar, &mut idx_scalar, 0, false);
+        let step_scalar = IMA_STEP_TABLE[idx_scalar as usize];
+
+        assert_eq!(nib_fast, nib_scalar);
+        assert_eq!(pred_fast, pred_scalar);
+        assert_eq!(idx_fast, idx_scalar as usize);
+        assert_eq!(step_fast, step_scalar);
+    }
+
+    #[kani::proof]
+    fn verify_adpcm_step_invariants() {
+        let sample: i16 = kani::any();
+        let mut pred: i32 = kani::any();
+        let mut idx: usize = kani::any();
+        kani::assume((-32768..=32767).contains(&pred));
+        kani::assume(idx <= 88);
+        let mut step = IMA_STEP_TABLE[idx];
+
+        let nib = encode_adpcm_step_fast(sample, &mut pred, &mut idx, &mut step);
+        assert!(nib <= 15);
+        assert!(idx <= 88);
+        assert_eq!(step, IMA_STEP_TABLE[idx]);
+        assert!((-32768..=32767).contains(&pred));
+    }
+
+    #[kani::proof]
+    fn verify_vbr_enc_step_w3_matches_scalar() {
+        let sample: i16 = kani::any();
+        let prev_init: i32 = kani::any();
+        let step_init: i32 = kani::any();
+        kani::assume((-32768..=32767).contains(&prev_init));
+        kani::assume((VBR_MIN_STEP..=8192).contains(&step_init));
+
+        let mut prev_fast = prev_init;
+        let mut step_fast = step_init;
+        let code_fast = vbr_enc_step_w3(sample as i32, &mut prev_fast, &mut step_fast);
+
+        let residual = (sample as i32) - prev_init;
+        let s2 = step_init << 1;
+        let code_sc: u32 = if residual >= 0 {
+            if residual >= s2 {
+                6 + u32::from(residual >= s2 + step_init)
+            } else {
+                4 + u32::from(residual >= step_init)
+            }
+        } else if residual >= -s2 {
+            2 + u32::from(residual >= -step_init)
+        } else {
+            u32::from(residual >= -(s2 + step_init))
+        };
+        let dequant = ((2 * code_sc as i32 + 1 - 8) * step_init) >> 1;
+        let prev_sc = (prev_init + dequant).clamp(-32_768, 32_767);
+        let mut prev_bit = 0u8;
+        let step_sc = adapt_vbr_step(step_init, code_sc, 3, &mut prev_bit, VBR_MIN_STEP);
+
+        assert_eq!(code_fast, code_sc as u64);
+        assert_eq!(prev_fast, prev_sc);
+        assert_eq!(step_fast, step_sc);
+    }
+
+    #[kani::proof]
+    fn verify_zigzag_roundtrip() {
+        let v: i32 = kani::any();
+        assert_eq!(zigzag_decode(zigzag_encode(v)), v);
+    }
+}
