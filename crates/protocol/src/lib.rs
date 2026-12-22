@@ -6,12 +6,14 @@ pub mod diagnostics;
 pub mod dsp;
 pub mod latency;
 pub mod lpc_lossless;
+pub mod net_qos;
 pub mod opus_codec;
 pub mod sequencer;
 pub mod sync_and_eq;
 pub mod transport;
 pub mod wire;
 
+pub use net_qos::{apply_udp_dscp, DscpClass};
 pub use sync_and_eq::{SonarCalibrationSession, SonarLagEstimate};
 pub use transport::{MockPacketTransport, PacketTransport};
 pub use wire::{

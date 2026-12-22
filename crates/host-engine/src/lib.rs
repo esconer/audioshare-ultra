@@ -116,12 +116,12 @@ pub(crate) fn disable_windows_udp_connreset(socket: &UdpSocket) {
 
 pub fn configure_realtime_udp_socket(socket: &UdpSocket) -> std::io::Result<()> {
     let sock_ref = socket2::SockRef::from(socket);
-    // DSCP CS5 (0xA0) -> 802.11e WMM AC_VI (High-Priority Media Queue with full 802.11n/ax MCS & Block-ACK on 2.4GHz!)
-    let _ = sock_ref.set_tos(0xA0);
-    #[cfg(not(target_os = "windows"))]
-    if socket.local_addr().is_ok_and(|a| a.is_ipv6()) {
-        let _ = sock_ref.set_tclass_v6(0xA0);
-    }
+    // Best-effort DSCP / 802.11e WMM tagging (default CS5 = 0xA0 -> AC_VI with
+    // full 802.11n/ax MCS & Block-ACK on 2.4 GHz; IP_TOS / IPV6_TCLASS).
+    let _ = audioshare_protocol::net_qos::apply_udp_dscp(
+        socket,
+        audioshare_protocol::net_qos::DscpClass::default(),
+    );
     // 1 MB send & receive buffers absorb 5+ Mbps 24-bit Master bursts and
     // 250-350 ms Wi-Fi driver TXOP/A-MPDU aggregation stalls without silent
     // non-blocking `send_to` drops or kernel RX queue overflows.

@@ -15,5 +15,8 @@ sha2 = "0.10"
 subtle = "2.6"
 getrandom = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

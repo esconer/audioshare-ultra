@@ -678,6 +678,10 @@ impl ClientEngine {
         };
         if adb_bridge.is_none() {
             let _ = udp_batch::enable_kernel_rx_timestamps(&socket);
+            let _ = audioshare_protocol::net_qos::apply_udp_dscp(
+                &socket,
+                audioshare_protocol::net_qos::DscpClass::default(),
+            );
         }
         let mut effective_config = config;
         if let Some(ref bridge) = adb_bridge {
