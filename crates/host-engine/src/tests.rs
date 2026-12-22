@@ -6375,3 +6375,89 @@ fn w5_01_host_tx_key_pair_and_batch_cipher_suites() {
         .expect("legacy peer decrypts ChaCha20Poly1305");
     assert_eq!(parsed_cc.primary_payload, b"host-cc");
 }
+
+#[test]
+fn w5_06_hoisted_batch_tx_reuses_sender_across_multi_peer_sends() {
+    use crate::control_plane::{pack_and_send_with_batch, udp_batch_tx::UdpBatchTx, MAX_CONNECTED_CLIENTS};
+
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    tx_sock.set_nonblocking(true).expect("set_nonblocking");
+    let mut rxs = Vec::new();
+    let mut targets = Vec::new();
+    for _ in 0..3 {
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set_read_timeout");
+        targets.push(rx.local_addr().expect("local_addr"));
+        rxs.push(rx);
+    }
+
+    let telemetry = HostTelemetry::new();
+    let mut datagram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let mut outcomes = Vec::with_capacity(MAX_CONNECTED_CLIENTS);
+    let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+    let payload = [0x5Au8; 64];
+
+    for seq in 0u16..4 {
+        let header = WireHeader {
+            mode: CodecMode::OpusRld,
+            subframe_count: 1,
+            encrypted: false,
+            sequence: seq,
+            tx_timestamp_us: u32::from(seq) * 2500,
+            primary_len: 0,
+            fec_n1_len: 0,
+            fec_n2_len: 0,
+            host_volume: 100,
+            stream_id: 0,
+            header_crc16: 0,
+        };
+        let ok = if seq % 2 == 0 {
+            pack_and_send(
+                &tx_sock,
+                &mut datagram,
+                header,
+                false,
+                &payload,
+                &[],
+                &[],
+                None,
+                &targets,
+                &telemetry,
+                false,
+                &mut outcomes,
+            )
+        } else {
+            pack_and_send_with_batch(
+                &tx_sock,
+                &mut datagram,
+                header,
+                false,
+                &payload,
+                &[],
+                &[],
+                None,
+                &targets,
+                &telemetry,
+                false,
+                &mut outcomes,
+                &mut batch_tx,
+            )
+        };
+        assert!(ok, "send failed on seq={seq}");
+        for rx in &rxs {
+            let mut buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+            let (n, _) = rx.recv_from(&mut buf).expect("recv");
+            let parsed = audioshare_protocol::wire::ParsedPacket::parse_and_decrypt(
+                &mut buf[..n],
+                None,
+            )
+            .expect("parse packet");
+            assert_eq!(parsed.header.sequence, seq);
+            assert_eq!(parsed.primary_payload, &payload);
+        }
+    }
+
+    assert_eq!(telemetry.packets_sent.load(Ordering::Relaxed), 12);
+    assert_eq!(telemetry.tx_send_errors.load(Ordering::Relaxed), 0);
+}

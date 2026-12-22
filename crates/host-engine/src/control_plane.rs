@@ -1,6 +1,7 @@
 //! Host control plane: client registry, loss/probe/BT governors, FEC & datagram planning,
 //! and `ASULCTR3`/`ASULHST3`/`ASULBYE1` packet helpers.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
@@ -1561,6 +1562,113 @@ pub(crate) fn send_capability_ack(
     let _ = socket.send_to(&raw, dst);
 }
 
+thread_local! {
+    /// Thread-local reusable batch transmitter for multi-peer UDP fan-out.
+    ///
+    /// Hoisting `UdpBatchTx<MAX_CONNECTED_CLIENTS>` (~6 KiB on Linux/Android)
+    /// out of `pack_and_send` and `send_host_state_packet` eliminates per-call
+    /// stack zero-initialization while keeping zero steady-state heap
+    /// allocations and preserving the existing `pack_and_send` signature.
+    static THREAD_BATCH_TX: RefCell<UdpBatchTx<MAX_CONNECTED_CLIENTS>> =
+        RefCell::new(UdpBatchTx::new());
+}
+
+#[inline]
+fn send_batch_with_thread_local(
+    socket: &UdpSocket,
+    payload: &[u8],
+    targets: &[SocketAddr],
+    any_peer_has_send_errors: bool,
+    outcomes: &mut Vec<(SocketAddr, PeerSendOutcome)>,
+) -> udp_batch_tx::BatchSendStats {
+    THREAD_BATCH_TX.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut batch_tx) => {
+            batch_tx.send_batch(socket, payload, targets, any_peer_has_send_errors, outcomes)
+        }
+        Err(_) => {
+            // Re-entrant fallback: should never happen on the TX thread.
+            let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
+            batch_tx.send_batch(socket, payload, targets, any_peer_has_send_errors, outcomes)
+        }
+    })
+}
+
+#[inline]
+fn record_tx_stats(
+    telemetry: &HostTelemetry,
+    pkt_len: usize,
+    stats: udp_batch_tx::BatchSendStats,
+) {
+    if stats.sent_pkts > 0 {
+        telemetry
+            .packets_sent
+            .fetch_add(stats.sent_pkts, Ordering::Relaxed);
+        telemetry
+            .bytes_sent
+            .fetch_add(stats.sent_pkts * pkt_len as u64, Ordering::Relaxed);
+    }
+    if stats.send_errs > 0 {
+        telemetry
+            .tx_send_errors
+            .fetch_add(stats.send_errs, Ordering::Relaxed);
+    }
+}
+
+/// Packs and sends a datagram using a caller-owned reusable [`UdpBatchTx`]
+/// to eliminate both per-call stack zeroing and TLS borrow overhead on the
+/// hot audio TX path.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn pack_and_send_with_batch(
+    socket: &UdpSocket,
+    datagram: &mut [u8; MAX_SAFE_UDP_PAYLOAD],
+    header: WireHeader,
+    has_capability_ext: bool,
+    primary: &[u8],
+    fec_n1: &[u8],
+    fec_n2: &[u8],
+    session_key: Option<&SessionKey>,
+    targets: &[SocketAddr],
+    telemetry: &HostTelemetry,
+    any_peer_has_send_errors: bool,
+    outcomes: &mut Vec<(SocketAddr, PeerSendOutcome)>,
+    batch_tx: &mut UdpBatchTx<MAX_CONNECTED_CLIENTS>,
+) -> bool {
+    outcomes.clear();
+    if targets.is_empty() {
+        return false;
+    }
+    let Ok(pkt_len) = pack_datagram_with_capabilities(
+        header,
+        has_capability_ext,
+        primary,
+        fec_n1,
+        fec_n2,
+        session_key,
+        datagram,
+    ) else {
+        return false;
+    };
+    let stats = if targets.len() == 1 {
+        send_single(
+            socket,
+            &datagram[..pkt_len],
+            targets[0],
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    } else {
+        batch_tx.send_batch(
+            socket,
+            &datagram[..pkt_len],
+            targets,
+            any_peer_has_send_errors,
+            outcomes,
+        )
+    };
+    record_tx_stats(telemetry, pkt_len, stats);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_and_send(
     socket: &UdpSocket,
@@ -1600,8 +1708,7 @@ pub(crate) fn pack_and_send(
             outcomes,
         )
     } else {
-        let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
-        batch_tx.send_batch(
+        send_batch_with_thread_local(
             socket,
             &datagram[..pkt_len],
             targets,
@@ -1609,19 +1716,7 @@ pub(crate) fn pack_and_send(
             outcomes,
         )
     };
-    if stats.sent_pkts > 0 {
-        telemetry
-            .packets_sent
-            .fetch_add(stats.sent_pkts, Ordering::Relaxed);
-        telemetry
-            .bytes_sent
-            .fetch_add(stats.sent_pkts * pkt_len as u64, Ordering::Relaxed);
-    }
-    if stats.send_errs > 0 {
-        telemetry
-            .tx_send_errors
-            .fetch_add(stats.send_errs, Ordering::Relaxed);
-    }
+    record_tx_stats(telemetry, pkt_len, stats);
     true
 }
 
@@ -1716,9 +1811,8 @@ pub(crate) fn send_host_state_packet(
     if targets.len() == 1 {
         let _ = socket.send_to(&raw, targets[0]);
     } else {
-        let mut batch_tx = UdpBatchTx::<MAX_CONNECTED_CLIENTS>::new();
         let mut ignored_outcomes = Vec::new();
-        let _ = batch_tx.send_batch(socket, &raw, targets, false, &mut ignored_outcomes);
+        let _ = send_batch_with_thread_local(socket, &raw, targets, false, &mut ignored_outcomes);
     }
 }
 
