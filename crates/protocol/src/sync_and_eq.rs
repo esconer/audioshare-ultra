@@ -1355,6 +1355,7 @@ impl NightModeCompressor {
             let sign_bit = _mm256_set1_ps(-0.0);
             let v_inf = _mm256_set1_ps(f32::INFINITY);
             let v_eps4 = _mm_set1_ps(1.0e-25);
+
             let v_ea4 = _mm_set1_ps(ENV_ATT);
             let v_er4 = _mm_set1_ps(ENV_REL);
 
@@ -2328,15 +2329,17 @@ impl NoiseShapedQuantizer {
             };
 
             // Dual-channel L+R ILP + shortened error recurrence matching AVX2 path:
-            // `base` is independent of `err`, and `round_ties_even` lowers to single-cycle hardware rounding.
-            let base_l = in_l * 32766.0 + dither_l;
-            let base_r = in_r * 32766.0 + dither_r;
-            let sum_l = base_l - 0.85 * err_l;
-            let sum_r = base_r - 0.85 * err_r;
+            // err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
+            let scaled_l = in_l * 32766.0;
+            let scaled_r = in_r * 32766.0;
+            let base_l = scaled_l + dither_l;
+            let base_r = scaled_r + dither_r;
+            let sum_l = (-0.85f32).mul_add(err_l, base_l);
+            let sum_r = (-0.85f32).mul_add(err_r, base_r);
             let q_l = sum_l.round_ties_even().clamp(-32767.0, 32767.0);
             let q_r = sum_r.round_ties_even().clamp(-32767.0, 32767.0);
-            err_l = (q_l - sum_l) + dither_l;
-            err_r = (q_r - sum_r) + dither_r;
+            err_l = q_l + 0.85f32.mul_add(err_l, -scaled_l);
+            err_r = q_r + 0.85f32.mul_add(err_r, -scaled_r);
 
             let out_l = q_l as i16;
             let out_r = q_r as i16;
@@ -2475,11 +2478,9 @@ impl NoiseShapedQuantizer {
             // so clamp(-32767, 32767) is provably a no-op (saves 8 cycles/frame on critical path!).
             let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
             let v_safe_lim = _mm256_set1_ps(0.999);
-            let v_one = _mm256_set1_ps(1.0);
             let v_sil = _mm256_set1_ps(1.0e-7);
             let v_mono = _mm256_set1_ps(1.0e-5);
             let mut acc_gt_safe = _mm256_setzero_ps();
-            let mut acc_bad = _mm256_setzero_ps();
             let mut acc_sil = _mm256_setzero_ps();
             let mut acc_mono = _mm256_setzero_ps();
             let mut k = 0usize;
@@ -2490,8 +2491,6 @@ impl NoiseShapedQuantizer {
                 let a1 = _mm256_and_ps(x1, v_abs_mask);
                 acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a0, v_safe_lim, _CMP_NLE_UQ));
                 acc_gt_safe = _mm256_or_ps(acc_gt_safe, _mm256_cmp_ps(a1, v_safe_lim, _CMP_NLE_UQ));
-                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a0, v_one, _CMP_NLE_UQ));
-                acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a1, v_one, _CMP_NLE_UQ));
                 let s0 = _mm256_cmp_ps(a0, v_sil, _CMP_LT_OQ);
                 let s1 = _mm256_cmp_ps(a1, v_sil, _CMP_LT_OQ);
                 acc_sil = _mm256_or_ps(acc_sil, _mm256_and_ps(s0, _mm256_permute_ps::<0xB1>(s0)));
@@ -2513,6 +2512,16 @@ impl NoiseShapedQuantizer {
                 if !self.err_r.is_finite() {
                     self.err_r = 0.0;
                 }
+                let v_one = _mm256_set1_ps(1.0);
+                let mut acc_bad = _mm256_setzero_ps();
+                let mut kb = 0usize;
+                while kb < 240 {
+                    let a0 = _mm256_and_ps(_mm256_loadu_ps(sp.add(kb)), v_abs_mask);
+                    let a1 = _mm256_and_ps(_mm256_loadu_ps(sp.add(kb + 8)), v_abs_mask);
+                    acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a0, v_one, _CMP_NLE_UQ));
+                    acc_bad = _mm256_or_ps(acc_bad, _mm256_cmp_ps(a1, v_one, _CMP_NLE_UQ));
+                    kb += 16;
+                }
                 return self.quantize_stereo_subframe_avx2_fma_fallback(
                     src_f32,
                     dst_i16,
@@ -2521,6 +2530,8 @@ impl NoiseShapedQuantizer {
             }
 
             // Zero-copy, branchless, clamp-free 8-frame-batched AVX2 dither/base + unrolled SSE feedback.
+            // Uses algebraic identity: err' = (q - (scaled + d - 0.85*err)) + d = q + (0.85*err - scaled)
+            // so `0.85*err - scaled` runs in parallel with `v_sum` and `round_ps` removes the int round-trip.
             let v_mask_ffff = _mm256_set1_epi32(0xFFFF);
             let v_inv = _mm256_set1_ps(INV_65535);
             let v_half = _mm256_set1_ps(0.5);
@@ -2540,12 +2551,12 @@ impl NoiseShapedQuantizer {
             }
 
             macro_rules! step_frame_unclamped {
-                ($vb:expr, $vd:expr) => {{
+                ($vb:expr, $vs:expr) => {{
                     let v_sum = _mm_fnmadd_ps(v_fb, v_err, $vb);
-                    let v_i32 = _mm_cvtps_epi32(v_sum);
-                    let v_q = _mm_cvtepi32_ps(v_i32);
-                    v_err = _mm_add_ps(_mm_sub_ps(v_q, v_sum), $vd);
-                    v_i32
+                    let v_err_p = _mm_fmsub_ps(v_fb, v_err, $vs);
+                    let v_q = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v_sum);
+                    v_err = _mm_add_ps(v_q, v_err_p);
+                    _mm_cvttps_epi32(v_q)
                 }};
             }
 
@@ -2574,19 +2585,21 @@ impl NoiseShapedQuantizer {
 
                 let in0 = _mm256_loadu_ps(sp.add(off));
                 let in1 = _mm256_loadu_ps(sp.add(off + 8));
-                let base0 = _mm256_add_ps(_mm256_mul_ps(in0, v_scale8), dith0);
-                let base1 = _mm256_add_ps(_mm256_mul_ps(in1, v_scale8), dith1);
+                let scaled0 = _mm256_mul_ps(in0, v_scale8);
+                let scaled1 = _mm256_mul_ps(in1, v_scale8);
+                let base0 = _mm256_add_ps(scaled0, dith0);
+                let base1 = _mm256_add_ps(scaled1, dith1);
 
                 // Frames 0..4
                 let b01 = _mm256_castps256_ps128(base0);
-                let d01 = _mm256_castps256_ps128(dith0);
+                let s01 = _mm256_castps256_ps128(scaled0);
                 let b23 = _mm256_extractf128_ps(base0, 1);
-                let d23 = _mm256_extractf128_ps(dith0, 1);
+                let s23 = _mm256_extractf128_ps(scaled0, 1);
 
-                let q0 = step_frame_unclamped!(b01, d01);
-                let q1 = step_frame_unclamped!(_mm_movehl_ps(b01, b01), _mm_movehl_ps(d01, d01));
-                let q2 = step_frame_unclamped!(b23, d23);
-                let q3 = step_frame_unclamped!(_mm_movehl_ps(b23, b23), _mm_movehl_ps(d23, d23));
+                let q0 = step_frame_unclamped!(b01, s01);
+                let q1 = step_frame_unclamped!(_mm_movehl_ps(b01, b01), _mm_movehl_ps(s01, s01));
+                let q2 = step_frame_unclamped!(b23, s23);
+                let q3 = step_frame_unclamped!(_mm_movehl_ps(b23, b23), _mm_movehl_ps(s23, s23));
 
                 let q01 = _mm_unpacklo_epi64(q0, q1);
                 let q23 = _mm_unpacklo_epi64(q2, q3);
@@ -2596,14 +2609,14 @@ impl NoiseShapedQuantizer {
 
                 // Frames 4..8
                 let b45 = _mm256_castps256_ps128(base1);
-                let d45 = _mm256_castps256_ps128(dith1);
+                let s45 = _mm256_castps256_ps128(scaled1);
                 let b67 = _mm256_extractf128_ps(base1, 1);
-                let d67 = _mm256_extractf128_ps(dith1, 1);
+                let s67 = _mm256_extractf128_ps(scaled1, 1);
 
-                let q4 = step_frame_unclamped!(b45, d45);
-                let q5 = step_frame_unclamped!(_mm_movehl_ps(b45, b45), _mm_movehl_ps(d45, d45));
-                let q6 = step_frame_unclamped!(b67, d67);
-                let q7 = step_frame_unclamped!(_mm_movehl_ps(b67, b67), _mm_movehl_ps(d67, d67));
+                let q4 = step_frame_unclamped!(b45, s45);
+                let q5 = step_frame_unclamped!(_mm_movehl_ps(b45, b45), _mm_movehl_ps(s45, s45));
+                let q6 = step_frame_unclamped!(b67, s67);
+                let q7 = step_frame_unclamped!(_mm_movehl_ps(b67, b67), _mm_movehl_ps(s67, s67));
 
                 let q45 = _mm_unpacklo_epi64(q4, q5);
                 let q67 = _mm_unpacklo_epi64(q6, q7);
