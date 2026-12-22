@@ -7123,5 +7123,42 @@ fn test_apply_dtx_heartbeat_telemetry_gates_stale_heartbeat() {
     assert_eq!(rx.last_observed_ring_underruns, 7);
 }
 
+#[test]
+fn test_rx_core_opus_ring_wraparound_and_red_priority() {
+    let now = Instant::now();
+    let mut rx = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, now);
+    rx.stream_initialized = true;
+    rx.next_play_seq = 65_530;
+    rx.latest_rx_seq = 65_530;
+
+    let red_payload = [audioshare_protocol::opus_codec::TAG_OPUS_RLD, 1, 2, 3];
+    let pri_payload = [audioshare_protocol::opus_codec::TAG_OPUS_RLD, 9, 8, 7, 6];
+
+    // Store RED across u16 wraparound (seq 2 == 65530 + 8).
+    rx.store_opus_red(2, &red_payload);
+    let idx = 2usize & (RING_SLOTS - 1);
+    assert_eq!(rx.opus_ring[idx].seq, Some(2));
+    assert!(rx.opus_ring[idx].from_red);
+
+    // Primary must overwrite RED at the same wrapped sequence number.
+    rx.store_opus_primary(2, &pri_payload, 1, false);
+    assert_eq!(rx.opus_ring[idx].seq, Some(2));
+    assert!(!rx.opus_ring[idx].from_red);
+    assert_eq!(rx.opus_ring[idx].len as usize, pri_payload.len());
+
+    // Subsequent RED must NOT overwrite primary.
+    rx.store_opus_red(2, &red_payload);
+    assert!(!rx.opus_ring[idx].from_red);
+    assert_eq!(rx.opus_ring[idx].len as usize, pri_payload.len());
+
+    // Late packet behind next_play_seq across wraparound must be ignored.
+    rx.store_opus_red(65_529, &red_payload);
+    assert_ne!(rx.opus_ring[65_529 & (RING_SLOTS - 1)].seq, Some(65_529));
+
+    // Advance playhead across wraparound without dropping latest_rx_seq.
+    assert_eq!(rx.latest_rx_seq, 2);
+}
+
+
 
 

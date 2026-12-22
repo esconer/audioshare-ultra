@@ -445,9 +445,17 @@ fn sanitize_copy_f32(
 
 #[inline(always)]
 fn parabolic_sub_sample_free(s_m: f32, best_score: f32, s_p: f32) -> f32 {
+    if !(s_m.is_finite() && best_score.is_finite() && s_p.is_finite()) {
+        return 0.0;
+    }
     let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
-    if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
-        ((s_m - s_p) / denom).clamp(-0.5, 0.5)
+    if denom.is_finite() && denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
+        let raw = (s_m - s_p) / denom;
+        if raw.is_finite() {
+            raw.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
     } else {
         0.0
     }
@@ -10224,4 +10232,48 @@ mod tests {
     }
 
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_seq_slot_index_in_bounds() {
+        let seq: u16 = kani::any();
+        assert!(RING_SLOTS.is_power_of_two());
+        assert_eq!(RING_MASK, RING_SLOTS - 1);
+        let idx = (seq as usize) & RING_MASK;
+        assert!(idx < RING_SLOTS);
+    }
+
+    #[kani::proof]
+    fn verify_sanitize_sample_finite_and_bounded() {
+        let x: f32 = kani::any();
+        let y = ZeroJitterSequencer::sanitize_sample(x);
+        assert!(y.is_finite());
+        assert!(y >= -1.0e6 && y <= 1.0e6);
+    }
+
+    #[kani::proof]
+    fn verify_parabolic_sub_sample_clamped() {
+        let s_m: f32 = kani::any();
+        let best_score: f32 = kani::any();
+        let s_p: f32 = kani::any();
+        let frac = parabolic_sub_sample_free(s_m, best_score, s_p);
+        assert!(frac.is_finite());
+        assert!(frac >= -0.5 && frac <= 0.5);
+    }
+
+    #[kani::proof]
+    fn verify_wraparound_slot_alias_guard() {
+        let seq_a: u16 = kani::any();
+        let step: u16 = kani::any();
+        kani::assume(step > 0 && step < RING_SLOTS as u16);
+        let seq_b = seq_a.wrapping_add(step);
+        let idx_a = (seq_a as usize) & RING_MASK;
+        let idx_b = (seq_b as usize) & RING_MASK;
+        assert_ne!(idx_a, idx_b);
+    }
+}
+
 
