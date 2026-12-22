@@ -1284,10 +1284,20 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
         }
 
         let b0 = _mm_setr_ps(s1.b0, s1.b0, s2.b0, s2.b0);
-        let b1 = _mm_setr_ps(s1.b1, s1.b1, s2.b1, s2.b1);
-        let b2 = _mm_setr_ps(s1.b2, s1.b2, s2.b2, s2.b2);
-        let a1 = _mm_setr_ps(s1.a1, s1.a1, s2.a1, s2.a1);
-        let a2 = _mm_setr_ps(s1.a2, s1.a2, s2.a2, s2.a2);
+        let c1 = _mm_setr_ps(
+            s1.b1 - s1.a1 * s1.b0,
+            s1.b1 - s1.a1 * s1.b0,
+            s2.b1 - s2.a1 * s2.b0,
+            s2.b1 - s2.a1 * s2.b0,
+        );
+        let c2 = _mm_setr_ps(
+            s1.b2 - s1.a2 * s1.b0,
+            s1.b2 - s1.a2 * s1.b0,
+            s2.b2 - s2.a2 * s2.b0,
+            s2.b2 - s2.a2 * s2.b0,
+        );
+        let neg_a1 = _mm_setr_ps(-s1.a1, -s1.a1, -s2.a1, -s2.a1);
+        let neg_a2 = _mm_setr_ps(-s1.a2, -s1.a2, -s2.a2, -s2.a2);
         let mut z1 = _mm_setr_ps(s1.z1_l, s1.z1_r, s2.z1_l, s2.z1_r);
         let mut z2 = _mm_setr_ps(s1.z2_l, s1.z2_r, s2.z2_l, s2.z2_r);
         let mut y1_prev = _mm_setr_ps(y1_0_l, y1_0_r, 0.0, 0.0);
@@ -1296,8 +1306,11 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
             let in_k = _mm_castpd_ps(_mm_load_sd(in_ptr.add(k * 2) as *const f64));
             let x = _mm_movelh_ps(in_k, y1_prev);
             let y = _mm_fmadd_ps(b0, x, z1);
-            z1 = _mm_fnmadd_ps(a1, y, _mm_fmadd_ps(b1, x, z2));
-            z2 = _mm_fnmadd_ps(a2, y, _mm_mul_ps(b2, x));
+            let t1 = _mm_fmadd_ps(c1, x, z2);
+            let t2 = _mm_mul_ps(c2, x);
+            let next_z1 = _mm_fmadd_ps(neg_a1, z1, t1);
+            z2 = _mm_fmadd_ps(neg_a2, z1, t2);
+            z1 = next_z1;
 
             let hi = _mm_movehl_ps(y, y);
             _mm_store_ss(l_ptr.add(k - 1), hi);
@@ -1328,13 +1341,13 @@ unsafe fn aa_biquad_cascaded_pipelined_fma(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512dq")]
-unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [f32]) {
+unsafe fn sanitize_add_antidenormal_avx512(src: &[f32], dst: &mut [core::mem::MaybeUninit<f32>]) {
     unsafe {
         use core::arch::x86_64::*;
         const ANTI_DENORMAL: f32 = 1.0e-25;
         let len = src.len().min(dst.len());
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr() as *mut f32;
         let neg_lim = _mm512_set1_ps(-1.0e6);
         let pos_lim = _mm512_set1_ps(1.0e6);
         let ad = _mm512_set1_ps(ANTI_DENORMAL);
@@ -1396,13 +1409,13 @@ unsafe fn sanitize_deinterleave_stereo_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sanitize_add_antidenormal_avx2(src: &[f32], dst: &mut [f32]) {
+unsafe fn sanitize_add_antidenormal_avx2(src: &[f32], dst: &mut [core::mem::MaybeUninit<f32>]) {
     unsafe {
         use core::arch::x86_64::*;
         const ANTI_DENORMAL: f32 = 1.0e-25;
         let len = src.len().min(dst.len());
         let s_ptr = src.as_ptr();
-        let d_ptr = dst.as_mut_ptr();
+        let d_ptr = dst.as_mut_ptr() as *mut f32;
         let neg_lim = _mm256_set1_ps(-1.0e6);
         let pos_lim = _mm256_set1_ps(1.0e6);
         let sign_mask = _mm256_set1_ps(-0.0);
@@ -1659,32 +1672,37 @@ impl ClockDriftResampler {
         if self.has_fma {
             const MAX_BATCH: usize = 256;
             let mut offset = 0usize;
-            let mut san = [0.0f32; MAX_BATCH * 2];
+            let mut san = [core::mem::MaybeUninit::<f32>::uninit(); MAX_BATCH * 2];
             while offset < frames {
                 let n = (frames - offset).min(MAX_BATCH);
+                let n2 = n * 2;
                 let src_slice = &in_stereo[offset * 2..(offset + n) * 2];
+                // SAFETY: Each branch initializes every element of `san[..n2]` via
+                // `MaybeUninit::write` or raw SIMD stores without ever creating `&mut [f32]`
+                // over uninitialized bytes.
                 if self.has_avx512f_dq {
-                    // SAFETY: `san[..n*2]` matches `src_slice`, gated 1-to-1 by AVX-512F+DQ.
                     unsafe {
-                        sanitize_add_antidenormal_avx512(src_slice, &mut san[..n * 2]);
+                        sanitize_add_antidenormal_avx512(src_slice, &mut san[..n2]);
                     }
                 } else if self.has_avx2 {
-                    // SAFETY: `san[..n*2]` matches `src_slice`, gated 1-to-1 by AVX2.
                     unsafe {
-                        sanitize_add_antidenormal_avx2(src_slice, &mut san[..n * 2]);
+                        sanitize_add_antidenormal_avx2(src_slice, &mut san[..n2]);
                     }
                 } else {
                     const ANTI_DENORMAL: f32 = 1.0e-25;
-                    for i in 0..n * 2 {
-                        san[i] = sanitize_f32_scalar(src_slice[i]) + ANTI_DENORMAL;
+                    for i in 0..n2 {
+                        san[i].write(sanitize_f32_scalar(src_slice[i]) + ANTI_DENORMAL);
                     }
                 }
-                // SAFETY: `san`, `dst_l`, `dst_r` all cover `n` frames; gated 1-to-1 by FMA.
+                // SAFETY: All `n2` elements in `san[..n2]` have been initialized above.
+                let san_slice =
+                    unsafe { core::slice::from_raw_parts(san.as_ptr() as *const f32, n2) };
+                // SAFETY: `san_slice`, `dst_l`, `dst_r` all cover `n` frames; gated 1-to-1 by FMA.
                 unsafe {
                     aa_biquad_cascaded_pipelined_fma(
                         &mut self.aa_stage1,
                         &mut self.aa_stage2,
-                        &san[..n * 2],
+                        san_slice,
                         dst_l.add(offset),
                         dst_r.add(offset),
                         n,
