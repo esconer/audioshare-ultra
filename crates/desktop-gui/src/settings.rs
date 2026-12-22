@@ -80,16 +80,11 @@ impl AudioShareApp {
              phone_rx_rnnoise={}\n\
              phone_rx_ptt_mode={}\n\
              auto_check_updates={}\n\
-             last_update_check_epoch_secs={}
-
-             enable_media_lipsync_server={}
-
-             cinematic_mode={}
-
-             vlc_auto_sync={}
-
-             vlc_http_password={}
-",
+             last_update_check_epoch_secs={}\n\
+             enable_media_lipsync_server={}\n\
+             cinematic_mode={}\n\
+             vlc_auto_sync={}\n\
+             vlc_http_password={}\n",
             self.dark_mode,
             self.minimize_on_close,
             self.autostart_stream_on_launch,

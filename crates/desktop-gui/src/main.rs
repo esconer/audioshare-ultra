@@ -23,7 +23,7 @@ use audioshare_client_engine::{ClientConfig, ClientEngine, ClientStartupOptions}
 use audioshare_host_engine::app_routing::{list_active_audio_apps, AudioAppEntry};
 use audioshare_host_engine::lipsync_sync::{
     AtomicLipsyncState, LipsyncSyncServer, LipsyncSnapshot, LipsyncSyncController,
-    CINEMA_BUFFER_FLOOR_MS, DEFAULT_LIPSYNC_SYNC_PORT,
+    DEFAULT_LIPSYNC_SYNC_PORT,
 };
 use audioshare_host_engine::bt_optimization::{
     apply_automatic_video_lipsync_offset_ms, LipsyncSessionTracker,
@@ -1098,6 +1098,10 @@ impl AudioShareApp {
             }
         };
         self.stream_preset = next;
+        if self.cinematic_mode && next != StreamPreset::Balanced {
+            self.cinematic_mode = false;
+            self.sync_cinema_lipsync_services();
+        }
         if prev == StreamPreset::Gaming && next != StreamPreset::Gaming {
             self.gaming_hard_lock = false;
             self.usb_low_latency_pacing = false;
@@ -1216,14 +1220,14 @@ impl AudioShareApp {
             return;
         }
         // Keep wire preset on Balanced (Smart Auto) so Gaming 5 ms lock never fights
-        // the 65 ms Cinema stability floor.
+        // adaptive media lip-sync stability.
         self.apply_stream_preset(StreamPreset::Balanced);
         self.cinematic_mode = true;
         self.mpv_script_installed_cache = cinema_sync::is_mpv_script_installed();
         self.sync_cinema_lipsync_services();
         self.save_persistent_config();
         self.show_toast(format!(
-            "Cinematic Mode active ({CINEMA_BUFFER_FLOOR_MS} ms floor · 127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT})"
+            "Cinematic Mode active (127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT})"
         ));
     }
 
@@ -1242,7 +1246,7 @@ impl AudioShareApp {
                     .color(p.muted_text),
             );
             let desc = if show_cinematic && self.cinematic_mode {
-                "Media Lip-Sync · 65 ms Dropout-Proof Floor"
+                "Media Lip-Sync · Auto Delay Compensation"
             } else {
                 match self.stream_preset {
                     StreamPreset::Balanced => "Adaptive Wi-Fi · Smart Auto",
@@ -1471,7 +1475,7 @@ impl AudioShareApp {
                                 .desired_width(110.0)
                                 .password(true),
                         );
-                        if resp.changed() {
+                        if resp.lost_focus() {
                             if let Some(ref mut vlc) = self.vlc_bridge {
                                 vlc.update_password(self.vlc_http_password.clone());
                             }
@@ -1782,7 +1786,6 @@ impl eframe::App for AudioShareApp {
                     &host.telemetry,
                     client_count,
                     self.manual_lipsync_trim_ms,
-                    true,
                     true,
                 );
                 let now_ms = self.lipsync_state.elapsed_ms();

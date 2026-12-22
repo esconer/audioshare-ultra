@@ -1508,6 +1508,10 @@ fn test_latency_debug_modal_flag_not_restored_from_config() {
     app.latency_debug = true;
     let serialized = app.format_persistent_config();
     assert!(
+        !serialized.contains("\n\n"),
+        "serialized config must not contain blank lines: {serialized}"
+    );
+    assert!(
         !serialized.contains("latency_debug="),
         "transient latency_debug modal flag must not be persisted to config"
     );
@@ -3350,6 +3354,31 @@ fn test_cinematic_mode_switching_preset_or_disabling_opt_in_resets_delay() {
     app.cinematic_mode = true;
     app.set_media_lipsync_server_enabled(false);
     assert!(!app.enable_media_lipsync_server);
+    assert!(!app.cinematic_mode);
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+}
+
+#[test]
+fn test_quality_profile_change_to_lossless_exits_cinematic_mode() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.cinematic_mode = true;
+    app.lipsync_state.publish(LipsyncSnapshot {
+        total_latency_ms: 210,
+        rtt_half_ms: 10,
+        jitter_ms: 20,
+        hw_output_ms: 180,
+        bt_active: true,
+        scan_shield_active: false,
+        active_peers: 1,
+        streaming: true,
+    });
+    assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), -210);
+
+    app.sync_stream_preset_from_quality_profile(QualityProfile::StudioLossless);
+    assert_eq!(app.stream_preset, StreamPreset::Audiophile);
     assert!(!app.cinematic_mode);
     assert!(app.lipsync_server.is_none());
     assert!(app.vlc_bridge.is_none());

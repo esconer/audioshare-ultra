@@ -1,19 +1,17 @@
 //! Opt-in Cinematic Lip-Sync helpers for `desktop-gui`:
 //! - One-click `mpv` script installer/uninstaller (embedded from `scripts/mpv-audioshare-sync.lua`).
 //! - Built-in cross-platform VLC local HTTP sync bridge (`127.0.0.1:8080`, zero external crates).
-//! - Telemetry -> `LipsyncSnapshot` builder with 65 ms Cinema floor & Linux PipeWire double-sync guard.
+//! - Telemetry -> `LipsyncSnapshot` builder (truthful measured latency) & Linux PipeWire double-sync guard.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use audioshare_host_engine::lipsync_sync::{
-    LipsyncSnapshot, CINEMA_BUFFER_FLOOR_MS, MAX_LIPSYNC_LATENCY_MS,
-};
+use audioshare_host_engine::lipsync_sync::{LipsyncSnapshot, MAX_LIPSYNC_LATENCY_MS};
 use audioshare_host_engine::{
     HostTelemetry, MANUAL_LIPSYNC_TRIM_MAX_MS, MANUAL_LIPSYNC_TRIM_MIN_MS,
 };
@@ -26,8 +24,19 @@ pub(crate) const MPV_SCRIPT_FILENAME: &str = "mpv-audioshare-sync.lua";
 pub(crate) const DEFAULT_VLC_HTTP_PORT: u16 = 8080;
 pub(crate) const DEFAULT_VLC_HTTP_PASSWORD: &str = "audioshare";
 
-const VLC_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
-const VLC_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const VLC_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+const VLC_IO_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Normalize the VLC HTTP password consistently across launcher, copy command, and HTTP bridge.
+#[inline]
+pub(crate) fn effective_vlc_password(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_VLC_HTTP_PASSWORD
+    } else {
+        trimmed
+    }
+}
 
 /// Returns `true` when Cinematic Mode owns external player lip-sync and Linux
 /// PipeWire sink-latency compensation must be suppressed to avoid double-offsetting.
@@ -36,17 +45,15 @@ pub(crate) const fn should_suppress_pipewire_lipsync(cinematic_mode: bool) -> bo
     cinematic_mode
 }
 
-/// Build a [`LipsyncSnapshot`] from live [`HostTelemetry`].
+/// Build a [`LipsyncSnapshot`] from live [`HostTelemetry`] using the true measured
+/// end-to-end pipeline delay (capture + packetization + codec + actual downstream/BT + trim).
 ///
 /// When `streaming` is `false`, returns a zeroed non-streaming snapshot so players
 /// immediately reset `audio-delay` to `0`.
-/// When `cinematic_mode` is `true`, enforces at least [`CINEMA_BUFFER_FLOOR_MS`]
-/// (65 ms) as the jitter/buffer floor so players compensate for a dropout-free window.
 pub(crate) fn build_lipsync_snapshot(
     telemetry: &HostTelemetry,
     active_peers: u8,
     manual_trim_ms: i16,
-    cinematic_mode: bool,
     streaming: bool,
 ) -> LipsyncSnapshot {
     if !streaming {
@@ -70,13 +77,10 @@ pub(crate) fn build_lipsync_snapshot(
         0
     };
 
+    // Report actual measured non-BT jitter/FIFO delay without artificial inflation so
+    // clean Wi-Fi (~15-30 ms) never over-compensates and pulls audio early.
     let downstream_non_bt = raw_downstream_ms.saturating_sub(bt_delay_ms);
-    let base_jitter = downstream_non_bt.saturating_add(10);
-    let jitter_ms = if cinematic_mode {
-        base_jitter.max(CINEMA_BUFFER_FLOOR_MS)
-    } else {
-        base_jitter
-    };
+    let jitter_ms = downstream_non_bt.saturating_add(10);
     let rtt_half_ms = packet_ms.saturating_add(cap_ms).saturating_add(codec_ms);
     let hw_output_ms = bt_delay_ms;
 
@@ -101,19 +105,27 @@ pub(crate) fn build_lipsync_snapshot(
 
 /// Resolve the OS-specific `mpv` scripts directory (`%APPDATA%\mpv\scripts` on Windows,
 /// `$XDG_CONFIG_HOME/mpv/scripts` or `$HOME/.config/mpv/scripts` on Unix).
+/// Rejects relative paths from untrusted environment variables.
 pub(crate) fn mpv_scripts_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("mpv").join("scripts"))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("mpv").join("scripts"))
     }
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return Some(PathBuf::from(xdg).join("mpv").join("scripts"));
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return Some(p.join("mpv").join("scripts"));
             }
         }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("mpv").join("scripts"))
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|h| h.join(".config").join("mpv").join("scripts"))
     }
 }
 
@@ -124,26 +136,47 @@ pub(crate) fn mpv_script_path() -> Option<PathBuf> {
 
 /// Returns `true` if `mpv-audioshare-sync.lua` is already installed in the user's mpv scripts folder.
 pub(crate) fn is_mpv_script_installed() -> bool {
-    mpv_script_path().is_some_and(|p| p.is_file())
+    mpv_script_path().is_some_and(|p| {
+        std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+    })
 }
 
-/// Install `mpv-audioshare-sync.lua` into the user's mpv scripts folder in one click.
+/// Atomically install `mpv-audioshare-sync.lua` into the user's mpv scripts folder in one click.
+/// Refuses to overwrite a symlink at the destination path.
 pub(crate) fn install_mpv_script() -> Result<PathBuf, String> {
     let dir = mpv_scripts_dir()
-        .ok_or_else(|| "Could not resolve mpv config directory from environment".to_string())?;
+        .ok_or_else(|| "Could not resolve absolute mpv config directory".to_string())?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let path = dir.join(MPV_SCRIPT_FILENAME);
-    std::fs::write(&path, MPV_SYNC_LUA)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink at {}",
+                path.display()
+            ));
+        }
+    }
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{MPV_SCRIPT_FILENAME}.tmp.{}.{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, MPV_SYNC_LUA)
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to install {}: {e}", path.display()));
+    }
     Ok(path)
 }
 
 /// Remove `mpv-audioshare-sync.lua` from the user's mpv scripts folder.
 pub(crate) fn uninstall_mpv_script() -> Result<(), String> {
     let path = mpv_script_path()
-        .ok_or_else(|| "Could not resolve mpv config directory from environment".to_string())?;
-    if path.exists() {
+        .ok_or_else(|| "Could not resolve absolute mpv config directory".to_string())?;
+    if std::fs::symlink_metadata(&path).is_ok() {
         std::fs::remove_file(&path)
             .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
     }
@@ -197,38 +230,65 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Build a copy-pasteable VLC launch command that enables the local HTTP interface.
+/// Shell-safe single-quoted POSIX argument escaping (`'` -> `'\''`).
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) fn shell_quote_posix(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Windows command-line double-quoted argument escaping (escapes `"` and `%`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn shell_quote_windows(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a shell-safe copy-pasteable VLC launch command that enables the local HTTP interface.
 pub(crate) fn vlc_launch_command(port: u16, password: &str) -> String {
-    let pass = if password.trim().is_empty() {
-        DEFAULT_VLC_HTTP_PASSWORD
-    } else {
-        password.trim()
-    };
+    let pass = effective_vlc_password(password);
     #[cfg(target_os = "windows")]
     {
+        let quoted = shell_quote_windows(pass);
         format!(
-            "\"C:\\Program Files\\VideoLAN\\VLC\\vlc.exe\" --extraintf http --http-port {port} --http-password {pass}"
+            "\"C:\\Program Files\\VideoLAN\\VLC\\vlc.exe\" --extraintf http --http-port {port} --http-password {quoted}"
         )
     }
     #[cfg(target_os = "macos")]
     {
+        let quoted = shell_quote_posix(pass);
         format!(
-            "/Applications/VLC.app/Contents/MacOS/VLC --extraintf http --http-port {port} --http-password {pass}"
+            "/Applications/VLC.app/Contents/MacOS/VLC --extraintf http --http-port {port} --http-password {quoted}"
         )
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        format!("vlc --extraintf http --http-port {port} --http-password {pass}")
+        let quoted = shell_quote_posix(pass);
+        format!("vlc --extraintf http --http-port {port} --http-password {quoted}")
     }
 }
 
 /// Launch VLC detached with its local HTTP interface enabled so AudioShare can auto-sync it.
 pub(crate) fn launch_vlc_with_sync(port: u16, password: &str) -> Result<(), String> {
-    let pass = if password.trim().is_empty() {
-        DEFAULT_VLC_HTTP_PASSWORD
-    } else {
-        password.trim()
-    };
+    let pass = effective_vlc_password(password);
     let port_str = port.to_string();
     let args = [
         "--extraintf",
@@ -282,12 +342,9 @@ fn send_vlc_audiodelay_http(port: u16, password: &str, delay_ms: i32) -> bool {
     let _ = stream.set_write_timeout(Some(VLC_IO_TIMEOUT));
 
     let val = format_vlc_delay_seconds(delay_ms);
-    let auth_header = if password.is_empty() {
-        String::new()
-    } else {
-        let creds = format!(":{password}");
-        format!("Authorization: Basic {}\r\n", base64_encode(creds.as_bytes()))
-    };
+    let effective_pass = effective_vlc_password(password);
+    let creds = format!(":{effective_pass}");
+    let auth_header = format!("Authorization: Basic {}\r\n", base64_encode(creds.as_bytes()));
     let req = format!(
         "GET /requests/status.xml?command=audiodelay&val={val} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
@@ -314,11 +371,14 @@ enum VlcMsg {
 }
 
 /// Non-blocking cross-platform VLC HTTP sync bridge.
-/// Automatically resets VLC `audiodelay` to `0` on drop.
+/// Automatically resets VLC `audiodelay` to `0` on drop without blocking the GUI thread.
 pub(crate) struct VlcHttpBridge {
     tx: mpsc::Sender<VlcMsg>,
     connected: Arc<AtomicBool>,
+    #[cfg(test)]
     handle: Option<JoinHandle<()>>,
+    #[cfg(not(test))]
+    _handle: Option<JoinHandle<()>>,
     last_sent_ms: Option<i32>,
 }
 
@@ -336,15 +396,13 @@ impl VlcHttpBridge {
                 let mut applied_nonzero = false;
 
                 loop {
-                    match rx.recv_timeout(Duration::from_millis(1500)) {
+                    match rx.recv_timeout(Duration::from_millis(2000)) {
                         Ok(VlcMsg::SetDelay(ms)) => {
                             current_delay = Some(ms);
                             let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
                             connected_bg.store(ok, Ordering::Relaxed);
-                            if ok && ms != 0 {
-                                applied_nonzero = true;
-                            } else if ok && ms == 0 {
-                                applied_nonzero = false;
+                            if ok {
+                                applied_nonzero = ms != 0;
                             }
                         }
                         Ok(VlcMsg::UpdatePassword(p)) => {
@@ -352,6 +410,9 @@ impl VlcHttpBridge {
                             if let Some(ms) = current_delay {
                                 let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
                                 connected_bg.store(ok, Ordering::Relaxed);
+                                if ok {
+                                    applied_nonzero = ms != 0;
+                                }
                             }
                         }
                         Ok(VlcMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -362,14 +423,13 @@ impl VlcHttpBridge {
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // Periodic retry when VLC starts after AudioShare is already streaming.
+                            // Periodic keep-alive & re-apply so restarting VLC while streaming
+                            // automatically restores the active lip-sync offset.
                             if let Some(ms) = current_delay {
-                                if !connected_bg.load(Ordering::Relaxed) {
-                                    let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
-                                    connected_bg.store(ok, Ordering::Relaxed);
-                                    if ok && ms != 0 {
-                                        applied_nonzero = true;
-                                    }
+                                let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
+                                connected_bg.store(ok, Ordering::Relaxed);
+                                if ok {
+                                    applied_nonzero = ms != 0;
                                 }
                             }
                         }
@@ -381,7 +441,10 @@ impl VlcHttpBridge {
         Self {
             tx,
             connected,
+            #[cfg(test)]
             handle,
+            #[cfg(not(test))]
+            _handle: handle,
             last_sent_ms: None,
         }
     }
@@ -406,7 +469,11 @@ impl VlcHttpBridge {
 
 impl Drop for VlcHttpBridge {
     fn drop(&mut self) {
+        // Signal background worker to send audiodelay=0.000 and exit.
+        // Never block the GUI thread on Drop against a potentially stalled local peer;
+        // join only in tests for deterministic assertions.
         let _ = self.tx.send(VlcMsg::Shutdown);
+        #[cfg(test)]
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -435,35 +502,47 @@ mod tests {
     }
 
     #[test]
+    fn test_shell_quoting_prevents_metacharacter_injection() {
+        assert_eq!(shell_quote_posix("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
+        assert_eq!(shell_quote_posix("$(whoami)"), "'$(whoami)'");
+        assert_eq!(shell_quote_windows("a\"b%PATH%"), "\"a\\\"b%%PATH%%\"");
+        let cmd = vlc_launch_command(8080, "p'w;echo");
+        assert!(cmd.contains("--http-password 'p'\\''w;echo'"));
+        assert_eq!(effective_vlc_password("   "), DEFAULT_VLC_HTTP_PASSWORD);
+        assert_eq!(effective_vlc_password("  secret  "), "secret");
+    }
+
+    #[test]
     fn test_pipewire_double_sync_suppression_guard() {
         assert!(!should_suppress_pipewire_lipsync(false));
         assert!(should_suppress_pipewire_lipsync(true));
     }
 
     #[test]
-    fn test_build_lipsync_snapshot_cinema_floor_and_bt_300ms() {
+    fn test_build_lipsync_snapshot_truthful_clean_wifi_and_bt_300ms() {
         let tel = HostTelemetry::default();
         // Stopped stream always snaps to 0.
-        let stopped = build_lipsync_snapshot(&tel, 0, 25, true, false);
+        let stopped = build_lipsync_snapshot(&tel, 0, 25, false);
         assert!(!stopped.streaming);
         assert_eq!(stopped.recommended_audio_delay_ms(), 0);
 
-        // Clean Wi-Fi in Cinematic mode enforces 65 ms floor.
-                tel.max_client_downstream_delay_ms.store(15, Ordering::Relaxed);
-        let clean = build_lipsync_snapshot(&tel, 1, 0, true, true);
+        // Clean Wi-Fi reports true measured latency (never artificially inflated to 65 ms).
+        tel.max_client_downstream_delay_ms
+            .store(15, Ordering::Relaxed);
+        let clean = build_lipsync_snapshot(&tel, 1, 0, true);
         assert!(clean.streaming);
-        assert!(clean.jitter_ms >= CINEMA_BUFFER_FLOOR_MS);
-        assert!(clean.total_latency_ms >= CINEMA_BUFFER_FLOOR_MS);
+        assert_eq!(clean.jitter_ms, 25); // 15 downstream + 10 base floor
+        assert!(clean.total_latency_ms < 65);
         assert_eq!(
             clean.recommended_audio_delay_ms(),
             -(clean.total_latency_ms as i32)
         );
 
-        // Bluetooth active (~220 ms BT + 65 ms cinema floor + 25 ms trim = ~310 ms).
+        // Bluetooth active (~220 ms BT + 55 ms downstream + 25 ms trim = ~310 ms).
         tel.max_client_bt_delay_ms.store(220, Ordering::Relaxed);
         tel.max_client_downstream_delay_ms
-            .store(240, Ordering::Relaxed);
-        let bt = build_lipsync_snapshot(&tel, 1, 25, true, true);
+            .store(275, Ordering::Relaxed);
+        let bt = build_lipsync_snapshot(&tel, 1, 25, true);
         assert!(bt.bt_active);
         assert_eq!(bt.hw_output_ms, 220);
         assert!(bt.total_latency_ms >= 300);
@@ -492,7 +571,6 @@ mod tests {
         {
             let mut bridge = VlcHttpBridge::spawn(port, "audioshare".to_string());
             bridge.set_delay_ms(-300);
-            // Wait briefly for the first HTTP request to complete.
             for _ in 0..40 {
                 if bridge.is_connected() {
                     break;
@@ -509,5 +587,51 @@ mod tests {
         assert!(reqs[0].contains("command=audiodelay&val=-0.300"));
         assert!(reqs[0].contains("Authorization: Basic OmF1ZGlvc2hhcmU="));
         assert!(reqs[1].contains("command=audiodelay&val=0.000"));
+    }
+
+    #[test]
+    fn test_vlc_bridge_update_password_sets_applied_nonzero_for_drop_reset() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            // 1st request: wrong password -> 401; 2nd: updated password -> 200; 3rd: drop reset -> 200
+            for idx in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    captured_srv.lock().unwrap().push(req);
+                    if idx == 0 {
+                        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                    }
+                }
+            }
+        });
+
+        {
+            let mut bridge = VlcHttpBridge::spawn(port, "wrong".to_string());
+            bridge.set_delay_ms(-250);
+            thread::sleep(Duration::from_millis(40));
+            assert!(!bridge.is_connected());
+            bridge.update_password("vlc".to_string());
+            for _ in 0..40 {
+                if bridge.is_connected() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(bridge.is_connected());
+        }
+
+        srv.join().expect("server thread");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "expected 401 + updated-pass 200 + drop reset 200");
+        assert!(reqs[1].contains("Authorization: Basic OnZsYw=="));
+        assert!(reqs[2].contains("command=audiodelay&val=0.000"));
     }
 }
