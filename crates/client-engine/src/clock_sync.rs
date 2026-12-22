@@ -1114,6 +1114,12 @@ pub const SCAN_SHIELD_MAX_SUBFRAMES: f32 = 110.0; // 275 ms
 pub const SCAN_SHIELD_HOLD: Duration = Duration::from_secs(25);
 
 #[inline]
+fn next_scan_shield_subframes(current: f32, consecutive_empty_ticks: u16) -> f32 {
+    let needed = (consecutive_empty_ticks as f32 + 12.0).min(SCAN_SHIELD_MAX_SUBFRAMES);
+    current.max(needed)
+}
+
+#[inline]
 pub fn update_scan_shield(
     bt_active: bool,
     pkt_subframes: u8,
@@ -1130,8 +1136,7 @@ pub fn update_scan_shield(
     };
     if trigger {
         *shield_until = Some(now + SCAN_SHIELD_HOLD);
-        let needed = (consecutive_empty_ticks as f32 + 12.0).min(SCAN_SHIELD_MAX_SUBFRAMES);
-        *shield_subframes = shield_subframes.max(needed);
+        *shield_subframes = next_scan_shield_subframes(*shield_subframes, consecutive_empty_ticks);
         return true;
     }
     false
@@ -1606,4 +1611,94 @@ mod r2_t01_tests {
         assert_eq!(live_jump_scan_shield_span(true, 20, 40, 100), 40);
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    use super::*;
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_live_jump_scan_shield_span_safety_and_gating() {
+        // Fully unconstrained inputs — ZERO `kani::assume`.
+        let bt_active: bool = kani::any();
+        let pre_batch_empty_ticks: u16 = kani::any();
+        let d_max: i16 = kani::any();
+        let last_loss_permille: u16 = kani::any();
+
+        // (a) Zero panic / overflow across all i16::MIN..=i16::MAX and 0..=u16::MAX.
+        let res = live_jump_scan_shield_span(
+            bt_active,
+            pre_batch_empty_ticks,
+            d_max,
+            last_loss_permille,
+        );
+
+        // (b) Result is always >= pre_batch_empty_ticks.
+        assert!(res >= pre_batch_empty_ticks);
+
+        // (c) Gating: when any of the 4 promotion conditions is false, return stall_span verbatim.
+        let gated_out = bt_active
+            || last_loss_permille == 0
+            || pre_batch_empty_ticks < 16
+            || d_max < SCAN_SHIELD_RED_BURST_MIN_DELTA_SF;
+        let base_stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
+        if gated_out {
+            assert!(res == base_stall_span);
+        } else {
+            // (d) Promotion: when all 4 conditions hold, result is >= 48 sf (120 ms).
+            assert!(res >= SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS);
+            assert!(res == base_stall_span.max(SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS));
+        }
+
+        // Anti-vacuity witnesses confirming every branch and boundary is reachable.
+        kani::cover!(
+            !gated_out && base_stall_span < SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS,
+            "promoted red burst jump"
+        );
+        kani::cover!(gated_out && d_max < 0, "negative d_max gated out");
+        kani::cover!(
+            gated_out && bt_active && last_loss_permille > 0 && d_max >= 36,
+            "BT excluded from promotion"
+        );
+        kani::cover!(
+            pre_batch_empty_ticks == u16::MAX && d_max == i16::MIN,
+            "extreme integer bounds"
+        );
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_scan_shield_bounded_cushion() {
+        let consecutive_empty_ticks: u16 = kani::any();
+        let initial_shield_sf: f32 = kani::any();
+        kani::assume(
+            initial_shield_sf.is_nan()
+                || (initial_shield_sf.is_finite()
+                    && initial_shield_sf >= 0.0
+                    && initial_shield_sf <= SCAN_SHIELD_MAX_SUBFRAMES)
+        );
+
+        let next = next_scan_shield_subframes(initial_shield_sf, consecutive_empty_ticks);
+
+        // Cushion never exceeds SCAN_SHIELD_MAX_SUBFRAMES and is never NaN/Inf.
+        assert!(next.is_finite());
+        assert!(next >= 12.0 && next <= SCAN_SHIELD_MAX_SUBFRAMES);
+        if !initial_shield_sf.is_nan() {
+            assert!(next >= initial_shield_sf);
+        }
+
+        // Anti-vacuity witnesses.
+        kani::cover!(
+            consecutive_empty_ticks == 0 && !initial_shield_sf.is_nan(),
+            "zero empty ticks keeps floor >= 12.0"
+        );
+        kani::cover!(
+            consecutive_empty_ticks == u16::MAX && !initial_shield_sf.is_nan(),
+            "max empty ticks clamped to SCAN_SHIELD_MAX_SUBFRAMES"
+        );
+        kani::cover!(initial_shield_sf.is_nan(), "NaN current recovers to finite");
+    }
+}
+
 

@@ -256,3 +256,52 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_dscp_to_tos_byte_ecn_zero_and_bijection() {
+        let dscp: u8 = kani::any();
+        // Matches the `debug_assert!(dscp <= 63)` RFC 2474 6-bit codepoint contract.
+        kani::assume(dscp <= 63);
+
+        let tos = dscp_to_tos_byte(dscp);
+
+        // (a) ECN bits (bits 0..=1) are strictly preserved as 0.
+        assert!((tos & 0x03) == 0);
+        // (b) Exact bijection on all 64 DSCP codepoints.
+        assert!((tos >> 2) == dscp);
+
+        // Anti-vacuity witnesses across the full 6-bit range.
+        kani::cover!(dscp == 0 && tos == 0x00, "DSCP CS0 witness");
+        kani::cover!(dscp == DSCP_CS5 && tos == 0xA0, "DSCP CS5 witness");
+        kani::cover!(dscp == 63 && tos == 0xFC, "DSCP max 63 witness");
+
+        // (c) All DscpClass variants map to distinct, valid, ECN-zero TOS bytes.
+        let classes = [
+            DscpClass::BestEffort,
+            DscpClass::VideoAf41,
+            DscpClass::MediaCs5,
+            DscpClass::VoiceEf,
+        ];
+        let mut i = 0;
+        while i < classes.len() {
+            let c = classes[i];
+            let c_dscp = c.dscp();
+            let c_tos = c.tos_byte();
+            assert!(c_dscp <= 63);
+            assert!((c_tos & 0x03) == 0);
+            assert!((c_tos >> 2) == c_dscp);
+            let mut j = i + 1;
+            while j < classes.len() {
+                assert!(c_tos != classes[j].tos_byte());
+                assert!(c_dscp != classes[j].dscp());
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+}
+
