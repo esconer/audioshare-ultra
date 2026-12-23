@@ -453,7 +453,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         fun qualityModeToMediaCmd(mode: Int): Int = when (mode) {
             0 -> 1 // Auto
             1 -> 2 // 16-Bit Lossless
-            2 -> 3 // Gaming (Opus)
+            2 -> 3 // Smooth Wi-Fi (Opus)
             3 -> 4 // Max Range (2.4G)
             4 -> 5 // 24-Bit Master
             else -> 0
