@@ -381,13 +381,11 @@ fn beacon_payload_with_mac(
 }
 
 /// Build a discovery beacon payload with optional trailing Wake-on-LAN MAC
-/// (`|mac=...`) and optional text-only "Now Playing" metadata
-/// (`|np_state=...|np_title=...|np_artist=...`).
+/// (`|mac=...`), preserving the legacy function signature while deliberately
+/// omitting all plaintext Now-Playing (`np_*`) fields.
 ///
-/// Enforces a hard `<= 255` UTF-8 byte cap (truncating `np_artist`, then
-/// `np_title`, cleanly on UTF-8 char boundaries, or omitting `np_*` when base +
-/// MAC leaves insufficient room) so every v1.2 beacon fits inside v1.1.x's
-/// 256-byte UDP receive buffer without `WSAEMSGSIZE` or mid-codepoint splits.
+/// Connected clients receive Now-Playing updates exclusively over unicast
+/// encrypted `ASULMET1` packets. Enforces a hard `<= 255` UTF-8 byte cap.
 pub fn beacon_payload_with_metadata(
     host_label: &str,
     stream_port: u16,

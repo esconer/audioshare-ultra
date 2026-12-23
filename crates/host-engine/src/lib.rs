@@ -1908,12 +1908,15 @@ impl HostEngine {
                         );
                         ever_sent_host_state = true;
                         if let Some(np) = telemetry.now_playing() {
+                            if now_playing_seq == 0 {
+                                now_playing_seq = 1;
+                            }
                             send_now_playing_packet(
                                 &socket,
                                 &[src_addr],
                                 active_key_cache.as_ref(),
                                 Some(&np),
-                                telemetry.now_playing_version().min(u32::MAX as u64).max(1) as u32,
+                                now_playing_seq,
                             );
                         }
                         audioshare_protocol::diagnostics::info(
