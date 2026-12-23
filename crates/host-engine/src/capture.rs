@@ -1431,9 +1431,12 @@ impl HostEngine {
         let sample_format = supported_cfg.sample_format();
         if !matches!(
             sample_format,
-            cpal::SampleFormat::I16
+            cpal::SampleFormat::I8
+                | cpal::SampleFormat::U8
+                | cpal::SampleFormat::I16
                 | cpal::SampleFormat::U16
                 | cpal::SampleFormat::I32
+                | cpal::SampleFormat::U32
                 | cpal::SampleFormat::F32
                 | cpal::SampleFormat::F64
         ) {
@@ -1523,9 +1526,12 @@ impl HostEngine {
                 }};
             }
             match sample_format {
+                cpal::SampleFormat::I8 => build_cap!(i8, |s| (s as f32) * (1.0 / 128.0)),
+                cpal::SampleFormat::U8 => build_cap!(u8, |s| ((s as f32) - 128.0) * (1.0 / 128.0)),
                 cpal::SampleFormat::I16 => build_cap!(i16, |s| (s as f32) * (1.0 / 32768.0)),
                 cpal::SampleFormat::U16 => build_cap!(u16, |s| ((s as f32) - 32768.0) * (1.0 / 32768.0)),
                 cpal::SampleFormat::I32 => build_cap!(i32, |s| i32_capture_to_f32(s)),
+                cpal::SampleFormat::U32 => build_cap!(u32, |s| u32_capture_to_f32(s)),
                 cpal::SampleFormat::F64 => build_cap!(f64, |s| s as f32),
                 cpal::SampleFormat::F32 => build_cap!(@inner f32, |src, _tmp| src),
                 _ => {
@@ -1596,6 +1602,12 @@ pub(crate) fn apply_raised_cosine_fade_in(pcm: &mut [f32; SUBFRAME_STEREO_SAMPLE
 #[inline]
 pub(crate) fn i32_capture_to_f32(sample: i32) -> f32 {
     ((sample as f64) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+#[inline]
+pub(crate) fn u32_capture_to_f32(sample: u32) -> f32 {
+    (((sample as f64) - 2_147_483_648.0) * (1.0 / 2_147_483_648.0)) as f32
 }
 
 #[cfg(test)]

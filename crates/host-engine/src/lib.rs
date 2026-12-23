@@ -1207,16 +1207,33 @@ impl HostEngine {
         #[cfg(target_os = "windows")]
         use crate::hal::EndpointChangeMonitor as _;
         #[cfg(not(target_os = "android"))]
+        let last_loopback_err = std::cell::RefCell::new(Option::<String>::None);
+        #[cfg(not(target_os = "android"))]
         let spawn_loopback = || {
-            Self::spawn_loopback_capture(
+            match Self::spawn_loopback_capture(
                 Arc::clone(&ring),
                 Arc::clone(&capture_wakeup),
                 Arc::clone(&capture_heartbeat_ms),
                 Arc::clone(&capture_stream_error),
                 Arc::clone(&running),
                 start_instant,
-            )
-            .ok()
+            ) {
+                Ok(stream) => {
+                    *last_loopback_err.borrow_mut() = None;
+                    Some(stream)
+                }
+                Err(err) => {
+                    let mut prev = last_loopback_err.borrow_mut();
+                    if prev.as_deref() != Some(err.as_str()) {
+                        audioshare_protocol::diagnostics::warn(
+                            "host-capture",
+                            format!("loopback capture init failed: {err}"),
+                        );
+                        *prev = Some(err);
+                    }
+                    None
+                }
+            }
         };
         #[cfg(target_os = "windows")]
         let mut bound_output_generation = _output_monitor.generation();
