@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -155,7 +156,10 @@ private data class HeroCardTelemetrySlice(
     val prebufferReady: Boolean,
     val authRejected: Boolean,
     val hostSilenceSecShown: Long,
-    val lossTenthsPct: Int
+    val lossTenthsPct: Int,
+    val packetMs: Float,
+    val bufferMs: Float,
+    val dacMs: Long
 )
 
 private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
@@ -173,7 +177,10 @@ private fun TelemetrySnapshot.toHeroCardSlice(): HeroCardTelemetrySlice {
         prebufferReady = prebufferReady != 0L,
         authRejected = authErrors > 5L,
         hostSilenceSecShown = if (hostSilenceSec >= 3L) hostSilenceSec else 0L,
-        lossTenthsPct = lossTenths
+        lossTenthsPct = lossTenths,
+        packetMs = (packetizationUs.coerceAtLeast(0L) / 1000f),
+        bufferMs = (bufferedUs.coerceAtLeast(0L) / 1000f),
+        dacMs = dacMs.coerceAtLeast(0L)
     )
 }
 
@@ -591,6 +598,72 @@ internal fun HeroAudioHaloCard(
             }
         }
 
+        // Stacked Latency Budget Bar (PKT · BUF · DAC · BT)
+        if (isConnected) {
+            val pktMs = slice.packetMs.coerceAtLeast(0.5f)
+            val bufMs = slice.bufferMs.coerceAtLeast(0.5f)
+            val dacMs = slice.dacMs.toFloat().coerceAtLeast(0.5f)
+            val btMs = slice.btMs.toFloat().coerceAtLeast(0f)
+            val sumMs = (pktMs + bufMs + dacMs + btMs).coerceAtLeast(1f)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(tokens.phoneBg)
+                        .border(1.dp, tokens.borderHair, RoundedCornerShape(4.dp))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .weight((pktMs / sumMs).coerceAtLeast(0.04f))
+                            .background(tokens.accent2)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .weight((bufMs / sumMs).coerceAtLeast(0.06f))
+                            .background(tokens.accent)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .weight((dacMs / sumMs).coerceAtLeast(0.05f))
+                            .background(tokens.party)
+                    )
+                    if (btMs > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .weight((btMs / sumMs).coerceAtLeast(0.08f))
+                                .background(tokens.warn)
+                        )
+                    }
+                }
+                val budgetText = buildString {
+                    append("PKT ").append(slice.packetMs.roundToInt()).append("ms")
+                    append(" · BUF ").append(slice.bufferMs.roundToInt()).append("ms")
+                    append(" · DAC ").append(slice.dacMs).append("ms")
+                    if (slice.btMs > 0L) append(" · BT ").append(slice.btMs).append("ms")
+                }
+                Text(
+                    text = budgetText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = tokens.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
         // Dual Stereo Precision VU Strip (isolated 16.6 Hz leaf collector)
         HeroStereoVuStrip(
             telemetryFlow = telemetryFlow,
@@ -666,7 +739,7 @@ internal fun HeroAudioHaloCard(
                                     text = "Enter PIN",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF1A1000),
+                                    color = tokens.onWarn,
                                     maxLines = 1
                                 )
                             }
@@ -719,7 +792,7 @@ internal fun HeroAudioHaloCard(
                         onClick = onClearLocalMute,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = tokens.warn,
-                            contentColor = Color(0xFF1A1000)
+                            contentColor = tokens.onWarn
                         ),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier

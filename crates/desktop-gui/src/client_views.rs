@@ -197,6 +197,14 @@ impl AudioShareApp {
                         }
                     }
                     ui.separator();
+                    let tools_lbl = if self.show_listen_tools { "Tools ▴" } else { "Tools ▾" };
+                    if ui.small_button(tools_lbl).clicked() {
+                        self.show_listen_tools = !self.show_listen_tools;
+                    }
+                });
+                if self.show_listen_tools {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button("Ping 1 kHz")
                         .on_hover_text("Play 180 ms 1 kHz chime on active speaker role")
@@ -230,6 +238,7 @@ impl AudioShareApp {
                         }
                     }
                 });
+                }
             });
 
             if ping_clicked {
@@ -246,7 +255,7 @@ impl AudioShareApp {
         ui.add_space(8.0);
 
         // 2. Responsive 2-col -> 1-col (< 920px collapses on Listen)
-        let two_col = ui.available_width() >= 920.0;
+        let two_col = ui.available_width() >= 860.0;
         if two_col {
             ui.columns(2, |cols| {
                 self.render_listen_left_column(&mut cols[0]);
@@ -430,6 +439,10 @@ impl AudioShareApp {
                         .color(p.ink_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let fader_lbl = if self.show_eq_faders { "Faders ▴" } else { "Faders ▾" };
+                    if ui.small_button(fader_lbl).clicked() {
+                        self.show_eq_faders = !self.show_eq_faders;
+                    }
                     if ui.small_button("Reset Flat").clicked() {
                         self.eq_bass_db = 0.0;
                         self.eq_presence_db = 0.0;
@@ -511,6 +524,7 @@ impl AudioShareApp {
             });
 
             ui.add_space(6.0);
+            if self.show_eq_faders {
             let preamp_resp = uw::studio_fader_row(
                 ui,
                 dark,
@@ -560,6 +574,7 @@ impl AudioShareApp {
             );
             dsp_changed |= treb_resp.changed;
             dsp_committed |= treb_resp.committed;
+            }
             if uw::setting_switch_row(
                 ui,
                 dark,

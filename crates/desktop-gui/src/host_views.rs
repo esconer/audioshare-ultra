@@ -937,6 +937,15 @@ impl AudioShareApp {
                         p.ok_fg
                     },
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(egui::RichText::new("+ Pair Phone").color(p.sig_cyan))
+                        .on_hover_text("Open Quick Pair QR code to add a phone")
+                        .clicked()
+                    {
+                        self.open_exclusive_modal(ActiveModal::Qr);
+                    }
+                });
             });
             ui.add_space(4.0);
 
@@ -1080,22 +1089,49 @@ impl AudioShareApp {
                                     });
                                 }
                                 ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Loss {:.1}% · BT {} ms · {}",
-                                        f32::from(c.fec_rate_permille) / 10.0,
-                                        c.bluetooth_delay_ms,
-                                        format_client_v3_telemetry(
-                                            c.true_loss_permille,
-                                            c.late_drop_permille,
-                                            c.jitter_p95_us,
-                                            c.owd_gradient_ms_x10,
-                                        )
-                                    ))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(p.muted_text),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let loss_pct = f32::from(c.fec_rate_permille) / 10.0;
+                                    let (loss_bg, loss_fg) = if eff_loss < 10 {
+                                        (p.ok_bg, p.ok_fg)
+                                    } else if eff_loss < 50 {
+                                        (p.warn_bg, p.warn_fg)
+                                    } else {
+                                        (uw::with_alpha(p.danger, 34), p.danger)
+                                    };
+                                    uw::micro_badge(ui, &format!("Loss {loss_pct:.1}%"), loss_bg, loss_fg);
+                                    if c.bluetooth_delay_ms > 0 {
+                                        uw::micro_badge(
+                                            ui,
+                                            &format!("BT {}ms", c.bluetooth_delay_ms),
+                                            p.warn_bg,
+                                            p.warn_fg,
+                                        );
+                                    }
+                                    if c.jitter_p95_us > 0 {
+                                        let jit_ms = f32::from(c.jitter_p95_us) / 1000.0;
+                                        let (j_bg, j_fg) = if jit_ms < 8.0 {
+                                            (p.ok_bg, p.ok_fg)
+                                        } else {
+                                            (p.warn_bg, p.warn_fg)
+                                        };
+                                        uw::micro_badge(ui, &format!("Jit {jit_ms:.1}ms"), j_bg, j_fg);
+                                    }
+                                    let v3_summary = format_client_v3_telemetry(
+                                        c.true_loss_permille,
+                                        c.late_drop_permille,
+                                        c.jitter_p95_us,
+                                        c.owd_gradient_ms_x10,
+                                    );
+                                    if !v3_summary.is_empty() {
+                                        uw::micro_badge(
+                                            ui,
+                                            &v3_summary,
+                                            p.ctrl_fill,
+                                            p.muted_text,
+                                        );
+                                    }
+                                });
                             });
                     });
                     ui.add_space(4.0);

@@ -73,7 +73,7 @@ impl Palette {
 
                 ink_primary: egui::Color32::from_rgb(0xF2, 0xF4, 0xF7),
                 muted_text: egui::Color32::from_rgb(0x9B, 0xA3, 0xB0),
-                ink_meta: egui::Color32::from_rgb(0x60, 0x68, 0x76),
+                ink_meta: egui::Color32::from_rgb(0x84, 0x8D, 0x9B),
 
                 sig_emerald: egui::Color32::from_rgb(0x16, 0xC7, 0x84),
                 sig_cyan: egui::Color32::from_rgb(0x29, 0xB6, 0xF6),
@@ -82,7 +82,7 @@ impl Palette {
                 sig_crimson: egui::Color32::from_rgb(0xEF, 0x44, 0x44),
 
                 meter_well: egui::Color32::from_rgb(0x07, 0x08, 0x0A),
-                meter_tick: egui::Color32::from_rgb(0x52, 0x5B, 0x69),
+                meter_tick: egui::Color32::from_rgb(0x7C, 0x86, 0x96),
                 fader_groove: egui::Color32::from_rgb(0x07, 0x08, 0x0A),
                 fader_cap: egui::Color32::from_rgb(0xE6, 0xE9, 0xEF),
                 fader_cap_line: egui::Color32::from_rgb(0x0C, 0x0E, 0x11),
@@ -108,7 +108,7 @@ impl Palette {
 
                 ink_primary: egui::Color32::from_rgb(0x15, 0x17, 0x1A),
                 muted_text: egui::Color32::from_rgb(0x52, 0x57, 0x60),
-                ink_meta: egui::Color32::from_rgb(0x7B, 0x81, 0x8C),
+                ink_meta: egui::Color32::from_rgb(0x5E, 0x64, 0x70),
 
                 sig_emerald: egui::Color32::from_rgb(0x0E, 0x9F, 0x6E),
                 sig_cyan: egui::Color32::from_rgb(0x02, 0x84, 0xC7),
@@ -646,8 +646,26 @@ pub fn segmented_mode_bar(
     id_salt: egui::Id,
 ) -> Option<usize> {
     let p = Palette::for_mode(dark_mode);
+    segmented_mode_bar_accented(ui, dark_mode, selected_idx, items, &[p.sig_emerald], id_salt)
+}
+
+/// Hardware segmented selector with hover feedback and per-segment accent colors.
+pub fn segmented_mode_bar_accented(
+    ui: &mut egui::Ui,
+    dark_mode: bool,
+    selected_idx: usize,
+    items: &[(&str, &str)],
+    accents: &[egui::Color32],
+    id_salt: egui::Id,
+) -> Option<usize> {
+    let p = Palette::for_mode(dark_mode);
     let anim_id = id_salt.with("mode_seg_anim");
     let mut clicked = None;
+    let active_accent = accents
+        .get(selected_idx)
+        .copied()
+        .or_else(|| accents.first().copied())
+        .unwrap_or(p.sig_emerald);
     egui::Frame::NONE
         .fill(p.bg_well)
         .stroke(egui::Stroke::new(1.0_f32, p.card_stroke))
@@ -665,11 +683,26 @@ pub fn segmented_mode_bar(
                 egui::pos2(full_rect.left() + anim_idx * seg_w, full_rect.top()),
                 egui::vec2(seg_w, full_rect.height()),
             );
-            let active_fill = if dark_mode {
-                egui::Color32::from_rgb(0x13, 0x26, 0x1E)
-            } else {
-                egui::Color32::from_rgb(0xDF, 0xF3, 0xEA)
-            };
+            let active_fill = with_alpha(active_accent, if dark_mode { 38 } else { 32 });
+            for (idx, _) in items.iter().enumerate() {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(full_rect.left() + idx as f32 * seg_w, full_rect.top()),
+                    egui::vec2(seg_w, full_rect.height()),
+                );
+                let resp = ui
+                    .interact(r, id_salt.with(("seg", idx)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.hovered() && idx != selected_idx {
+                    ui.painter().rect_filled(
+                        r.shrink(1.5),
+                        egui::CornerRadius::same(4),
+                        p.ctrl_hover,
+                    );
+                }
+                if resp.clicked() {
+                    clicked = Some(idx);
+                }
+            }
             ui.painter().rect_filled(
                 pill_rect.shrink(1.5),
                 egui::CornerRadius::same(4),
@@ -678,7 +711,7 @@ pub fn segmented_mode_bar(
             ui.painter().rect_stroke(
                 pill_rect.shrink(1.5),
                 egui::CornerRadius::same(4),
-                egui::Stroke::new(1.0, p.sig_emerald),
+                egui::Stroke::new(1.0, active_accent),
                 egui::StrokeKind::Inside,
             );
             for (idx, (title, sub)) in items.iter().enumerate() {
@@ -686,14 +719,8 @@ pub fn segmented_mode_bar(
                     egui::pos2(full_rect.left() + idx as f32 * seg_w, full_rect.top()),
                     egui::vec2(seg_w, full_rect.height()),
                 );
-                if ui
-                    .interact(r, id_salt.with(("seg", idx)), egui::Sense::click())
-                    .clicked()
-                {
-                    clicked = Some(idx);
-                }
                 let is_sel = idx == selected_idx;
-                let title_col = if is_sel { p.sig_emerald } else { p.ink_primary };
+                let title_col = if is_sel { active_accent } else { p.ink_primary };
                 ui.painter().text(
                     egui::pos2(r.center().x, r.top() + 13.0),
                     egui::Align2::CENTER_CENTER,
@@ -711,6 +738,18 @@ pub fn segmented_mode_bar(
             }
         });
     clicked
+}
+
+/// Compact monospace telemetry micro-badge (`3px` radius, subtle tinted border).
+pub fn micro_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, with_alpha(fg, 88)))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(9.5).monospace().strong().color(fg));
+        });
 }
 
 pub fn status_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {

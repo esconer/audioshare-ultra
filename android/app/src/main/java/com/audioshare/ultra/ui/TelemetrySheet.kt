@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -472,6 +473,49 @@ private fun TelemetryBreakdownCard(telemetryFlow: StateFlow<TelemetrySnapshot>) 
     } else 0.0
 
     FlagshipSubCard(contentSpacing = 6.dp) {
+        // Visual FIFO Fill Gauge
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "FIFO Buffer Fill",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary
+                )
+                Text(
+                    text = usToMsText(t.bufferedUs) + " / " + usToMsText(t.targetFifoUs) + " ms (" + fillPct.toInt() + "%)",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = if (fillPct > 90.0) tokens.warn else tokens.accent
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(tokens.phoneBg)
+                    .border(1.dp, tokens.borderHair, RoundedCornerShape(4.dp))
+            ) {
+                val frac = (fillPct / 100.0).toFloat().coerceIn(0.02f, 1f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(frac)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (fillPct > 90.0) tokens.warn else tokens.accent)
+                )
+            }
+        }
         TelemetryRow(
             "Packetization + Jitter",
             "${usToMsText(t.packetizationUs)} + ${usToMsText(t.jitterUs)} ms"
@@ -509,6 +553,7 @@ private fun TelemetryBreakdownCard(telemetryFlow: StateFlow<TelemetrySnapshot>) 
 
 @Composable
 private fun HardwareCountersRow(telemetryFlow: StateFlow<TelemetrySnapshot>) {
+    val tokens = LocalStudioTokens.current
     val t by telemetryFlow.collectAsState()
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -516,8 +561,18 @@ private fun HardwareCountersRow(telemetryFlow: StateFlow<TelemetrySnapshot>) {
     ) {
         CompactKpiTile("RX Pkts", "${t.rxPackets}", Modifier.weight(1f))
         CompactKpiTile("Lossless", "${t.losslessFrames}", Modifier.weight(1f))
-        CompactKpiTile("Silence", "${t.hostSilenceSec} s", Modifier.weight(1f))
-        CompactKpiTile("Auth Err", "${t.authErrors}", Modifier.weight(1f))
+        CompactKpiTile(
+            "Silence",
+            "${t.hostSilenceSec} s",
+            Modifier.weight(1f),
+            valueColor = if (t.hostSilenceSec >= 3L) tokens.warn else null
+        )
+        CompactKpiTile(
+            "Auth Err",
+            "${t.authErrors}",
+            Modifier.weight(1f),
+            valueColor = if (t.authErrors > 0L) tokens.dangerText else null
+        )
     }
 }
 
@@ -556,7 +611,12 @@ private fun TelemetryRow(
 }
 
 @Composable
-private fun CompactKpiTile(label: String, value: String, modifier: Modifier = Modifier) {
+private fun CompactKpiTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color? = null
+) {
     val tokens = LocalStudioTokens.current
     Box(
         modifier = modifier
@@ -582,7 +642,7 @@ private fun CompactKpiTile(label: String, value: String, modifier: Modifier = Mo
                     fontWeight = FontWeight.Bold,
                     fontFeatureSettings = "tnum"
                 ),
-                color = tokens.textPrimary,
+                color = valueColor ?: tokens.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

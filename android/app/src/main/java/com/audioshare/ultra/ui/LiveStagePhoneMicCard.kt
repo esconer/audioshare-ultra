@@ -479,7 +479,7 @@ internal fun WirelessMicCard(
                             fontWeight = FontWeight.Bold,
                             color = when {
                                 isPttTalking -> tokens.onAccent
-                                isHoldMuting -> Color(0xFF1A1000)
+                                isHoldMuting -> tokens.onWarn
                                 else -> tokens.textPrimary
                             },
                             maxLines = 1
@@ -533,7 +533,7 @@ internal fun WirelessMicCard(
                         Icon(
                             imageVector = Icons.Rounded.Mic,
                             contentDescription = null,
-                            tint = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            tint = if (isDjDucking) tokens.onWarn else tokens.accent,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
@@ -541,7 +541,7 @@ internal fun WirelessMicCard(
                             text = if (isDjDucking) "DJ Ducking Active (-12 dB)" else "Hold DJ Talk-Over (-12 dB)",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isDjDucking) Color(0xFF1A1000) else tokens.accent,
+                            color = if (isDjDucking) tokens.onWarn else tokens.accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -603,10 +603,11 @@ internal fun WirelessMicCard(
                             fontSize = 10.sp,
                             color = tokens.textSecondary
                         )
-                        Slider(
+                        StudioSlider(
                             value = sidetoneGainPct.coerceIn(0, 100).toFloat(),
                             onValueChange = { onSetSidetoneGainPct(it.roundToInt().coerceIn(0, 100)) },
                             valueRange = 0f..100f,
+                            accentColor = tokens.party,
                             modifier = Modifier.weight(1f)
                         )
                         Text(

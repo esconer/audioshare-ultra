@@ -374,6 +374,9 @@ struct AudioShareApp {
     vlc_http_password: String,
     /// Transient inline toggle for VLC setup instructions.
     show_vlc_setup_help: bool,
+    show_eq_faders: bool,
+    show_listen_tools: bool,
+    show_hotspot_pass: bool,
     /// Cached check of whether `mpv-audioshare-sync.lua` is installed.
     mpv_script_installed_cache: bool,
     lipsync_state: Arc<AtomicLipsyncState>,
@@ -544,6 +547,9 @@ impl AudioShareApp {
             vlc_auto_sync: false,
             vlc_http_password: cinema_sync::DEFAULT_VLC_HTTP_PASSWORD.to_string(),
             show_vlc_setup_help: false,
+            show_eq_faders: false,
+            show_listen_tools: false,
+            show_hotspot_pass: false,
             mpv_script_installed_cache: cinema_sync::is_mpv_script_installed(),
             lipsync_state: Arc::new(AtomicLipsyncState::new()),
             lipsync_controller: LipsyncSyncController::default(),
@@ -1270,11 +1276,13 @@ impl AudioShareApp {
             } else {
                 usize::from(self.stream_preset.as_u8())
             };
-            if let Some(chosen) = uw::segmented_mode_bar(
+            let accents = [p.sig_emerald, p.sig_cyan, p.sig_violet, p.sig_amber];
+            if let Some(chosen) = uw::segmented_mode_bar_accented(
                 ui,
                 dark,
                 active_idx,
                 &presets,
+                &accents,
                 egui::Id::unique(id_salt),
             ) {
                 if chosen == 3 {
@@ -1295,11 +1303,13 @@ impl AudioShareApp {
                 ("Gaming", "Low Latency"),
                 ("Audiophile", "Lossless"),
             ];
-            if let Some(chosen) = uw::segmented_mode_bar(
+            let accents = [p.sig_emerald, p.sig_cyan, p.sig_violet];
+            if let Some(chosen) = uw::segmented_mode_bar_accented(
                 ui,
                 dark,
                 usize::from(self.stream_preset.as_u8()),
                 &presets,
+                &accents,
                 egui::Id::unique(id_salt),
             ) {
                 let next = StreamPreset::from_u8(chosen as u8);
@@ -1326,8 +1336,7 @@ impl AudioShareApp {
                 {
                     ui.label(
                         egui::RichText::new(
-                            "Linux note: PipeWire Auto Lip-Sync already syncs browsers & players. 
-                             PipeWire offset is auto-paused while Cinematic Mode is active to prevent double-sync.",
+                            "Linux note: PipeWire Auto Lip-Sync already syncs browsers & players. PipeWire offset is auto-paused while Cinematic Mode is active to prevent double-sync.",
                         )
                         .size(10.5)
                         .color(p.muted_text),
@@ -1373,6 +1382,9 @@ impl AudioShareApp {
                         );
                     }
 
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     // 1-click mpv Auto-Sync installer
                     if self.mpv_script_installed_cache {
                         uw::status_pill(ui, "mpv Auto-Sync ✓", p.ok_bg, p.ok_fg);
@@ -1457,8 +1469,7 @@ impl AudioShareApp {
                     ui.add_space(3.0);
                     ui.label(
                         egui::RichText::new(
-                            "Permanent VLC setup (once): Tools → Preferences → Show Settings: All → 
-                             Interface → Main interfaces → check Web, then Lua → Lua HTTP → set password below.",
+                            "Permanent VLC setup (once): Tools → Preferences → Show Settings: All → Interface → Main interfaces → check Web, then Lua → Lua HTTP → set password below.",
                         )
                         .size(10.5)
                         .color(p.muted_text),
@@ -1981,15 +1992,41 @@ impl eframe::App for AudioShareApp {
         // -----------------------------------------------------------------
         // 6. TRANSIENT TOAST OVERLAY
         // -----------------------------------------------------------------
-        if let Some((ref msg, _)) = self.toast {
+        if let Some((ref msg, shown_at)) = self.toast {
+            let elapsed = shown_at.elapsed().as_secs_f32();
+            let alpha = if elapsed > 2.15 {
+                ((2.5 - elapsed) / 0.35).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let lower = msg.to_ascii_lowercase();
+            let accent = if lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("unavailable")
+                || lower.contains("invalid")
+            {
+                p.danger
+            } else if lower.contains("warn") || lower.contains("removed") || lower.contains("paused") {
+                p.sig_amber
+            } else if lower.contains("active")
+                || lower.contains("installed")
+                || lower.contains("launched")
+                || lower.contains("copied")
+                || lower.contains("saved")
+                || lower.contains("switched")
+            {
+                p.sig_emerald
+            } else {
+                p.sig_cyan
+            };
             egui::Area::new(egui::Id::unique("studio_toast"))
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -36.0))
                 .interactable(false)
                 .show(&ctx, |ui| {
                     egui::Frame::new()
-                        .fill(p.card_fill)
-                        .stroke(egui::Stroke::new(1.0, p.sig_cyan))
+                        .fill(p.card_fill.gamma_multiply(alpha))
+                        .stroke(egui::Stroke::new(1.2, accent.gamma_multiply(alpha)))
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(14, 7))
                         .show(ui, |ui| {
@@ -1997,7 +2034,7 @@ impl eframe::App for AudioShareApp {
                                 egui::RichText::new(msg)
                                     .size(12.0)
                                     .strong()
-                                    .color(p.ink_primary),
+                                    .color(p.ink_primary.gamma_multiply(alpha)),
                             );
                         });
                 });
@@ -2606,7 +2643,7 @@ impl AudioShareApp {
                 } else {
                     egui::Color32::TRANSPARENT
                 };
-                painter.rect_filled(rect, egui::CornerRadius::same(5), bg);
+                painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
                 if selected {
                     let accent_bar = egui::Rect::from_min_max(
                         egui::pos2(rect.left(), rect.top() + 8.0),
@@ -2666,7 +2703,14 @@ impl AudioShareApp {
             } else {
                 egui::Color32::TRANSPARENT
             };
-            painter.rect_filled(rect, egui::CornerRadius::same(5), bg);
+            painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+            if self.show_settings_modal {
+                let accent_bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.top() + 8.0),
+                    egui::pos2(rect.left() + 2.5, rect.bottom() - 8.0),
+                );
+                painter.rect_filled(accent_bar, egui::CornerRadius::same(2), p.sig_cyan);
+            }
             let icon_col = if self.show_settings_modal {
                 p.sig_cyan
             } else {
@@ -2712,7 +2756,7 @@ impl AudioShareApp {
             } else {
                 egui::Color32::TRANSPARENT
             };
-            quit_painter.rect_filled(quit_rect, egui::CornerRadius::same(5), quit_bg);
+            quit_painter.rect_filled(quit_rect, egui::CornerRadius::same(4), quit_bg);
             let quit_col = if quit_hovered {
                 p.danger
             } else {
