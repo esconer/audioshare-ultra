@@ -3410,7 +3410,17 @@ fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
     assert_eq!(clamped_low.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MIN_DB);
 
     let mut clamped_high = AudioShareApp::test_instance();
-    clamped_high.parse_config_string("phone_rx_pickup_mode=2\nphone_rx_gate_threshold_db=10\n");
-    assert_eq!(clamped_high.phone_rx_pickup_mode, MicPickupMode::Far);
+    clamped_high.parse_config_string("phone_rx_pickup_mode=250\nphone_rx_gate_threshold_db=200\n");
+    assert_eq!(clamped_high.phone_rx_pickup_mode, MicPickupMode::Auto);
     assert_eq!(clamped_high.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MAX_DB);
+
+    let mut overflow_low = AudioShareApp::test_instance();
+    overflow_low.parse_config_string("phone_rx_pickup_mode=abc\nphone_rx_gate_threshold_db=-200\n");
+    assert_eq!(overflow_low.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(overflow_low.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MIN_DB);
+
+    let mut legacy = AudioShareApp::test_instance();
+    legacy.parse_config_string("phone_rx_rnnoise=true\n");
+    assert_eq!(legacy.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(legacy.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
 }

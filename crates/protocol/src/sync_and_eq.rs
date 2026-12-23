@@ -2783,6 +2783,7 @@ pub struct MicRumbleAndNoiseGate {
     gate_env: f32,
     noise_floor_env: f32,
     agc_gain: f32,
+    last_total_gain: f32,
 }
 
 impl MicRumbleAndNoiseGate {
@@ -2790,8 +2791,13 @@ impl MicRumbleAndNoiseGate {
     const INITIAL_NOISE_FLOOR: f32 = 0.00125;
     /// Minimum tracked noise floor (~ -70 dBFS).
     const MIN_NOISE_FLOOR: f32 = 0.000316;
-    /// Maximum tracked noise floor (~ -36 dBFS).
-    const MAX_NOISE_FLOOR: f32 = 0.0158;
+    /// Maximum tracked noise floor (~ -46 dBFS, matching AUTO_THRESH_MAX / 2.512 so
+    /// the adaptive floor carries zero dead headroom above the -38 dBFS ceiling).
+    const MAX_NOISE_FLOOR: f32 = 0.00502;
+    /// Upper ambient ceiling when VAD is unavailable (~ -42.5 dBFS); louder signals
+    /// are treated as speech so continuous talking without RNNoise never drags the
+    /// adaptive floor upward.
+    const NO_VAD_AMBIENT_CEILING: f32 = 0.0075;
     /// Adaptive gate minimum threshold (~ -62 dBFS).
     const AUTO_THRESH_MIN: f32 = 0.0008;
     /// Adaptive gate maximum threshold (~ -38 dBFS).
@@ -2816,6 +2822,7 @@ impl MicRumbleAndNoiseGate {
             gate_env: 0.0,
             noise_floor_env: Self::INITIAL_NOISE_FLOOR,
             agc_gain: 1.0,
+            last_total_gain: 1.0,
         }
     }
 
@@ -2884,6 +2891,28 @@ impl MicRumbleAndNoiseGate {
         vad_prob: Option<f32>,
     ) {
         if mode == MicPickupMode::Raw {
+            // Smoothly ramp gain back to 1.0 (~2 ms) to avoid single-sample clicks
+            // when switching into Raw, and reset floor/gate trackers so returning
+            // to Auto starts fresh instead of using stale state.
+            self.noise_floor_env = Self::INITIAL_NOISE_FLOOR;
+            self.gate_env = 0.0;
+            if (self.last_total_gain - 1.0).abs() < 1.0e-5 && (self.agc_gain - 1.0).abs() < 1.0e-5 {
+                self.last_total_gain = 1.0;
+                self.agc_gain = 1.0;
+                return;
+            }
+            let mut gain = self.last_total_gain;
+            for frame in stereo.as_chunks_mut::<2>().0 {
+                let s_l = sanitize_audio_sample(frame[0]);
+                let s_r = sanitize_audio_sample(frame[1]);
+                gain += 0.01 * (1.0 - gain);
+                frame[0] = (s_l * gain).clamp(-16.0, 16.0);
+                frame[1] = (s_r * gain).clamp(-16.0, 16.0);
+            }
+            if (gain - 1.0).abs() < 1.0e-4 {
+                gain = 1.0;
+            }
+            self.last_total_gain = gain;
             self.agc_gain = 1.0;
             return;
         }
@@ -2899,11 +2928,8 @@ impl MicRumbleAndNoiseGate {
 
         let mut gate_env = self.gate_env;
         let mut noise_floor = self.noise_floor_env;
-        let mut agc_gain = if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far) {
-            self.agc_gain.clamp(Self::AGC_MIN_GAIN, max_agc_gain)
-        } else {
-            1.0
-        };
+        let mut agc_gain = self.agc_gain;
+        let mut last_total_gain = self.last_total_gain;
 
         for frame in stereo.as_chunks_mut::<2>().0 {
             let s_l = sanitize_audio_sample(frame[0]);
@@ -2919,14 +2945,17 @@ impl MicRumbleAndNoiseGate {
             }
 
             // Adaptive ambient noise-floor tracker (asymmetric envelope follower):
-            // tracks the smoothed `gate_env` (never instantaneous zero-crossings),
+            // tracks smoothed `gate_env` (never instantaneous zero-crossings),
             // drops quickly (~50 ms) on quiet lulls, and rises slowly on sustained
-            // non-speech ambient noise (e.g. fan/AC turning on) while freezing when
-            // RNNoise VAD detects speech.
+            // non-speech ambient noise while freezing on speech. When VAD is absent
+            // (RNNoise off), signals above NO_VAD_AMBIENT_CEILING (~ -42.5 dBFS) are
+            // treated as speech so continuous talking never drags the floor upward.
             if mode == MicPickupMode::Auto {
                 if gate_env < noise_floor {
                     noise_floor += 0.0004 * (gate_env - noise_floor);
-                } else if vad_allows_floor_rise {
+                } else if vad_allows_floor_rise
+                    && (vad_prob.is_some() || gate_env <= Self::NO_VAD_AMBIENT_CEILING)
+                {
                     let rise_coeff = if vad_prob.is_some() { 0.00005 } else { 0.00002 };
                     noise_floor += rise_coeff * (gate_env - noise_floor);
                 }
@@ -2945,27 +2974,52 @@ impl MicRumbleAndNoiseGate {
 
             let gate_gain = (gate_env / effective_thresh).clamp(0.05, 1.0);
 
-            // Gentle speech-only AGC: only updates while active speech is above
-            // the gate threshold (and VAD agrees when RNNoise is active), so
-            // silence/background hiss never pumps up between sentences.
-            if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far)
-                && vad_allows_agc
-                && gate_env > effective_thresh * 1.4
-            {
-                let desired = (Self::AGC_TARGET_PEAK / gate_env.max(1.0e-4))
-                    .clamp(Self::AGC_MIN_GAIN, max_agc_gain);
-                let agc_coeff = if desired < agc_gain { 0.002 } else { 0.00015 };
-                agc_gain += agc_coeff * (desired - agc_gain);
+            // Gentle speech-only AGC with click-free slew on mode switches.
+            if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far) {
+                if agc_gain > max_agc_gain {
+                    // Smoothly ramp down (e.g. Far -> Auto) instead of stepping.
+                    agc_gain += 0.01 * (max_agc_gain - agc_gain);
+                } else if vad_allows_agc && gate_env > effective_thresh * 1.4 {
+                    let desired = (Self::AGC_TARGET_PEAK / gate_env.max(1.0e-4))
+                        .clamp(Self::AGC_MIN_GAIN, max_agc_gain);
+                    let agc_coeff = if desired < agc_gain { 0.002 } else { 0.00015 };
+                    agc_gain += agc_coeff * (desired - agc_gain);
+                }
+            } else if (agc_gain - 1.0).abs() > 1.0e-5 {
+                // Smoothly return AGC to unity when switching into Close mode.
+                agc_gain += 0.01 * (1.0 - agc_gain);
+                if (agc_gain - 1.0).abs() < 1.0e-4 {
+                    agc_gain = 1.0;
+                }
+            } else {
+                agc_gain = 1.0;
             }
 
             let total_gain = gate_gain * agc_gain;
-            frame[0] = (s_l * total_gain).clamp(-1.5, 1.5);
-            frame[1] = (s_r * total_gain).clamp(-1.5, 1.5);
+            last_total_gain = total_gain;
+            // Overflow safety rail only; downstream TruePeakLimiter shapes peaks cleanly.
+            frame[0] = (s_l * total_gain).clamp(-16.0, 16.0);
+            frame[1] = (s_r * total_gain).clamp(-16.0, 16.0);
         }
 
         self.gate_env = gate_env;
         self.noise_floor_env = noise_floor;
         self.agc_gain = agc_gain;
+        self.last_total_gain = last_total_gain;
+    }
+
+    /// Apply the last settled gate+AGC gain without updating floor or AGC state.
+    /// Used during the 5 ms Push-To-Talk fade-out ramp when RNNoise is active so
+    /// PTT release never causes a gain jump or drags the adaptive noise floor down.
+    #[inline]
+    pub fn apply_frozen_gain(&self, stereo: &mut [f32]) {
+        let g = self.last_total_gain;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let s_l = sanitize_audio_sample(frame[0]);
+            let s_r = sanitize_audio_sample(frame[1]);
+            frame[0] = (s_l * g).clamp(-16.0, 16.0);
+            frame[1] = (s_r * g).clamp(-16.0, 16.0);
+        }
     }
 
     /// Full single-pass processing (80 Hz rumble HPF + mode gate + speech AGC).
@@ -6655,5 +6709,76 @@ mod tests {
             assert!(gate.current_noise_floor().is_finite());
             assert!(gate.current_agc_gain().is_finite());
         }
+    }
+
+    #[test]
+    fn mic_pickup_mode_auto_without_rnnoise_does_not_saturate_floor_on_speech() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        // Continuous normal speech (~ -16.5 dBFS = 0.15) for 1 second with vad_prob = None.
+        for _ in 0..400 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.15 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Auto, -45, None);
+        }
+        assert!(
+            gate.current_noise_floor() <= 0.0015,
+            "continuous speech without RNNoise must not drag adaptive floor up, got {}",
+            gate.current_noise_floor()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_far_preserves_headroom_above_1_5_for_downstream_limiter() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 350.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        // Build Far AGC gain on quiet speech.
+        for _ in 0..300 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.004 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        assert!(gate.current_agc_gain() > 3.5);
+        // Sudden loud peak (0.5) must NOT be pre-clipped at 1.5 before TruePeakLimiter.
+        buf.fill(0.5);
+        gate.process_gate_and_agc(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        assert!(
+            buf[0] > 1.6,
+            "sudden peak under Far AGC should pass >1.6 to downstream limiter, got {}",
+            buf[0]
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_switches_ramp_smoothly_without_step_click() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut buf = vec![0.005f32; 240];
+        for _ in 0..300 {
+            buf.fill(0.005);
+            gate.process_gate_and_agc(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        let gain_before = gate.current_agc_gain();
+        assert!(gain_before > 3.0);
+        // Switch Far -> Close: first sample must ramp smoothly, not snap straight to 1.0.
+        let mut single = [0.005f32, 0.005f32];
+        gate.process_gate_and_agc(&mut single, MicPickupMode::Close, -60, None);
+        assert!(
+            gate.current_agc_gain() > 2.5 && gate.current_agc_gain() < gain_before,
+            "Far -> Close must slew smoothly, got {} (was {})",
+            gate.current_agc_gain(),
+            gain_before
+        );
     }
 }

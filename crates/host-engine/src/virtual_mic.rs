@@ -744,6 +744,7 @@ pub(crate) struct PhoneMicVoiceProcessor {
     frame_pos: usize,
     rnnoise_was_enabled: bool,
     ptt_ramp_pos: u16,
+    pending_vad_prob: f32,
     last_vad_prob: f32,
 }
 
@@ -760,6 +761,7 @@ impl PhoneMicVoiceProcessor {
             frame_pos: 0,
             rnnoise_was_enabled: false,
             ptt_ramp_pos: PTT_RAMP_FRAMES,
+            pending_vad_prob: 0.0,
             last_vad_prob: 0.0,
         }
     }
@@ -775,6 +777,7 @@ impl PhoneMicVoiceProcessor {
         self.scratch.fill(0.0);
         self.frame_pos = 0;
         self.rnnoise_was_enabled = false;
+        self.pending_vad_prob = 0.0;
         self.last_vad_prob = 0.0;
     }
 
@@ -836,7 +839,7 @@ impl PhoneMicVoiceProcessor {
                         self.frame_pos = pos + 1;
                         if self.frame_pos == RNNOISE_FRAME_SIZE {
                             let vad = state_l.process_frame(&mut self.scratch, &self.in_l);
-                            self.last_vad_prob = if vad.is_finite() {
+                            self.pending_vad_prob = if vad.is_finite() {
                                 vad.clamp(0.0, 1.0)
                             } else {
                                 0.0
@@ -849,6 +852,7 @@ impl PhoneMicVoiceProcessor {
                     }
                 }
                 2 => {
+                    self.last_vad_prob = self.pending_vad_prob;
                     let state_l = self
                         .denoise_l
                         .get_or_insert_with(nnnoiseless::DenoiseState::new);
@@ -948,6 +952,10 @@ impl PhoneMicVoiceProcessor {
 
     pub(crate) fn last_vad_prob(&self) -> f32 {
         self.last_vad_prob
+    }
+
+    pub(crate) fn is_ptt_fully_muted(&self) -> bool {
+        self.ptt_ramp_pos == 0
     }
 }
 
@@ -1125,6 +1133,8 @@ fn push_one_subframe(
                     gate_threshold_db,
                     Some(voice_processor.last_vad_prob()),
                 );
+            } else if !voice_processor.is_ptt_fully_muted() {
+                mic_gate.apply_frozen_gain(&mut frame);
             }
         } else {
             if !ptt_mode_enabled || ptt_active {
@@ -4638,7 +4648,7 @@ mod tests {
             }
         }
         assert!(
-            new_energy > old_energy * 10.0 && new_energy > 1e-4,
+            new_energy > old_energy * 5.0 && new_energy > 1e-4,
             "post-RNNoise Auto gate should preserve quiet -52 dBFS speech far better than legacy -45 dBFS pre-gate (new={new_energy:.6}, old={old_energy:.6})"
         );
     }

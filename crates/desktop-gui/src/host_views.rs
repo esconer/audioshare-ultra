@@ -1589,7 +1589,8 @@ impl AudioShareApp {
             ui.separator();
 
             // Voice Pickup Mode (Adaptive Auto / Close / Far / Raw) + Gate Threshold
-            {
+            // Only active in VirtualMicForCalls mode (bypassed in PlayOnPcSpeakers).
+            if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls {
                 use audioshare_host_engine::virtual_mic::{
                     MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
                 };
@@ -1610,12 +1611,18 @@ impl AudioShareApp {
                         MicPickupMode::Raw,
                     ] {
                         let selected = self.phone_rx_pickup_mode == candidate;
+                        let sel_fg = if dark { p.ok_fg } else { p.ink_primary };
                         let btn = egui::Button::new(
                             egui::RichText::new(candidate.label())
                                 .size(11.5)
-                                .color(if selected { p.ok_fg } else { p.ink_meta }),
+                                .color(if selected { sel_fg } else { p.ink_meta }),
                         )
-                        .fill(if selected { p.ok_bg } else { p.ctrl_fill });
+                        .fill(if selected { p.ok_bg } else { p.ctrl_fill })
+                        .stroke(if selected {
+                            egui::Stroke::new(1.0, p.ok_fg)
+                        } else {
+                            egui::Stroke::NONE
+                        });
                         if ui.add(btn).clicked() && !selected {
                             self.phone_rx_pickup_mode = candidate;
                             mode_changed = true;
@@ -1652,7 +1659,8 @@ impl AudioShareApp {
                     )
                     .suffix(" dBFS")
                     .text("Noise Gate");
-                    if ui.add(slider).changed() {
+                    let resp = ui.add(slider);
+                    if resp.changed() {
                         self.phone_rx_gate_threshold_db = thresh.clamp(
                             MIC_GATE_THRESHOLD_MIN_DB as i32,
                             MIC_GATE_THRESHOLD_MAX_DB as i32,
@@ -1660,6 +1668,8 @@ impl AudioShareApp {
                         if let Some(ref mic) = self.phone_mic_receiver {
                             mic.set_gate_threshold_db(self.phone_rx_gate_threshold_db);
                         }
+                    }
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         self.save_persistent_config();
                     }
                 }

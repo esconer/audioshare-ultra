@@ -287,11 +287,11 @@ impl AudioShareApp {
                         }
                     }
                     "phone_rx_gate_threshold_db" => {
-                        if let Ok(n) = v.trim().parse::<i8>() {
+                        if let Ok(n) = v.trim().parse::<i32>() {
                             self.phone_rx_gate_threshold_db = n.clamp(
-                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MIN_DB,
-                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MAX_DB,
-                            );
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MIN_DB as i32,
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MAX_DB as i32,
+                            ) as i8;
                         }
                     }
                     "auto_check_updates" => self.auto_check_updates = v.trim() == "true",
