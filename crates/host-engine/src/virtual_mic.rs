@@ -3,7 +3,7 @@ use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,10 @@ use audioshare_protocol::opus_codec::{
 };
 use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
+};
+pub use audioshare_protocol::sync_and_eq::{
+    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
+    MIC_GATE_THRESHOLD_MIN_DB,
 };
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
@@ -942,7 +946,6 @@ impl PhoneMicVoiceProcessor {
         ptt_half_cosine_gain(self.ptt_ramp_pos)
     }
 
-    #[cfg(test)]
     pub(crate) fn last_vad_prob(&self) -> f32 {
         self.last_vad_prob
     }
@@ -955,6 +958,8 @@ fn push_one_subframe(
     mode: PhoneRxRoutingMode,
     sequencer: &mut ZeroJitterSequencer,
     mic_gate: &mut audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate,
+    pickup_mode: MicPickupMode,
+    gate_threshold_db: i8,
     voice_processor: &mut PhoneMicVoiceProcessor,
     rnnoise_enabled: bool,
     ptt_mode_enabled: bool,
@@ -1102,14 +1107,46 @@ fn push_one_subframe(
         *next_seq = play_seq.wrapping_add(1);
     }
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-        mic_gate.process_in_place(&mut frame);
+        if rnnoise_enabled {
+            // Run only the 80 Hz rumble HPF before RNNoise so quiet far-field
+            // speech is never pre-chopped; apply adaptive gate + VAD-guided AGC
+            // after RNNoise (frozen when PTT is muted).
+            mic_gate.process_highpass_only(&mut frame);
+            voice_processor.process_stereo_in_place(
+                &mut frame,
+                true,
+                ptt_mode_enabled,
+                ptt_active,
+            );
+            if !ptt_mode_enabled || ptt_active {
+                mic_gate.process_gate_and_agc(
+                    &mut frame,
+                    pickup_mode,
+                    gate_threshold_db,
+                    Some(voice_processor.last_vad_prob()),
+                );
+            }
+        } else {
+            if !ptt_mode_enabled || ptt_active {
+                mic_gate.process_with_config(&mut frame, pickup_mode, gate_threshold_db, None);
+            } else {
+                mic_gate.process_highpass_only(&mut frame);
+            }
+            voice_processor.process_stereo_in_place(
+                &mut frame,
+                false,
+                ptt_mode_enabled,
+                ptt_active,
+            );
+        }
+    } else {
+        voice_processor.process_stereo_in_place(
+            &mut frame,
+            rnnoise_enabled,
+            ptt_mode_enabled,
+            ptt_active,
+        );
     }
-    voice_processor.process_stereo_in_place(
-        &mut frame,
-        rnnoise_enabled,
-        ptt_mode_enabled,
-        ptt_active,
-    );
     limiter.process_in_place(&mut frame);
 
     let frames = resampler.process(&frame, resampled_out);
@@ -1344,6 +1381,8 @@ pub struct PhoneMicReceiver {
     rnnoise_enabled: Arc<AtomicBool>,
     ptt_mode_enabled: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
+    pickup_mode: Arc<AtomicU8>,
+    gate_threshold_db: Arc<AtomicI8>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -1714,6 +1753,8 @@ impl PhoneMicReceiver {
         let rnnoise_enabled = Arc::new(AtomicBool::new(false));
         let ptt_mode_enabled = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
+        let pickup_mode = Arc::new(AtomicU8::new(MicPickupMode::Auto.as_u8()));
+        let gate_threshold_db = Arc::new(AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -1731,6 +1772,8 @@ impl PhoneMicReceiver {
         let rnnoise_thread = Arc::clone(&rnnoise_enabled);
         let ptt_mode_thread = Arc::clone(&ptt_mode_enabled);
         let ptt_active_thread = Arc::clone(&ptt_active);
+        let pickup_mode_thread = Arc::clone(&pickup_mode);
+        let gate_thresh_thread = Arc::clone(&gate_threshold_db);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -2511,6 +2554,8 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
+                                gate_thresh_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
@@ -2572,6 +2617,8 @@ impl PhoneMicReceiver {
                                 mode,
                                 &mut sequencer,
                                 &mut mic_gate,
+                                MicPickupMode::from_u8(pickup_mode_thread.load(Ordering::Relaxed)),
+                                gate_thresh_thread.load(Ordering::Relaxed),
                                 &mut voice_processor,
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
@@ -2645,6 +2692,8 @@ impl PhoneMicReceiver {
             rnnoise_enabled,
             ptt_mode_enabled,
             ptt_active,
+            pickup_mode,
+            gate_threshold_db,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -2702,6 +2751,27 @@ impl PhoneMicReceiver {
     /// Returns whether Push-To-Talk is currently active.
     pub fn is_ptt_active(&self) -> bool {
         self.ptt_active.load(Ordering::Relaxed)
+    }
+
+    /// Set the Virtual Microphone pickup / noise-gate / AGC profile.
+    pub fn set_pickup_mode(&self, mode: MicPickupMode) {
+        self.pickup_mode.store(mode.as_u8(), Ordering::Relaxed);
+    }
+
+    /// Returns the active Virtual Microphone pickup profile.
+    pub fn pickup_mode(&self) -> MicPickupMode {
+        MicPickupMode::from_u8(self.pickup_mode.load(Ordering::Relaxed))
+    }
+
+    /// Set the manual noise-gate threshold in dBFS (clamped `-65..=-30`, used in Close mode).
+    pub fn set_gate_threshold_db(&self, db: i8) {
+        let clamped = db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+        self.gate_threshold_db.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the configured manual noise-gate threshold in dBFS.
+    pub fn gate_threshold_db(&self) -> i8 {
+        self.gate_threshold_db.load(Ordering::Relaxed)
     }
 
     pub fn set_encryption_pin(&self, pin: Option<&str>) {
@@ -3868,6 +3938,8 @@ mod tests {
                     PhoneRxRoutingMode::PlayOnPcSpeakers,
                     &mut sequencer,
                     &mut mic_gate,
+                    MicPickupMode::Auto,
+                    MIC_GATE_THRESHOLD_DEFAULT_DB,
                     &mut voice_processor,
                     false,
                     false,
@@ -4504,5 +4576,82 @@ mod tests {
         assert!(rw.check_and_record(0));
         assert!(rw.check_and_record(1));
         assert!(!rw.check_and_record(0));
+    }
+
+    #[test]
+    fn test_rnnoise_post_gate_preserves_quiet_far_speech_vs_legacy_pre_gate() {
+        // Simulate a quiet room followed by -52 dBFS (0.0025) 300 Hz speech.
+        // New pipeline: HPF -> RNNoise -> post-RNNoise Auto gate + AGC.
+        // Legacy pipeline: -45 dBFS gate BEFORE RNNoise.
+        let mut new_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut new_vp = PhoneMicVoiceProcessor::new();
+        let mut old_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut old_vp = PhoneMicVoiceProcessor::new();
+
+        // Warm up quiet room floor for 1.2s (480 x 2.5ms subframes).
+        let mut quiet = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        for _ in 0..480 {
+            quiet.fill(0.0);
+            new_gate.process_highpass_only(&mut quiet);
+            new_vp.process_stereo_in_place(&mut quiet, true, false, false);
+            new_gate.process_gate_and_agc(
+                &mut quiet,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(new_vp.last_vad_prob()),
+            );
+        }
+
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut new_energy = 0.0f64;
+        let mut old_energy = 0.0f64;
+        for step in 0..200 {
+            let mut new_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            let mut old_buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for frame in 0..SUBFRAME_FRAMES {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                new_buf[frame * 2] = v;
+                new_buf[frame * 2 + 1] = v;
+                old_buf[frame * 2] = v;
+                old_buf[frame * 2 + 1] = v;
+            }
+
+            // New order: HPF -> RNNoise -> post-RNNoise adaptive gate + AGC
+            new_gate.process_highpass_only(&mut new_buf);
+            new_vp.process_stereo_in_place(&mut new_buf, true, false, false);
+            new_gate.process_gate_and_agc(
+                &mut new_buf,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(new_vp.last_vad_prob()),
+            );
+
+            // Legacy order: fixed -45 dBFS gate BEFORE RNNoise
+            old_gate.process_in_place(&mut old_buf);
+            old_vp.process_stereo_in_place(&mut old_buf, true, false, false);
+
+            if step >= 80 {
+                new_energy += new_buf.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                old_energy += old_buf.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+            }
+        }
+        assert!(
+            new_energy > old_energy * 10.0 && new_energy > 1e-4,
+            "post-RNNoise Auto gate should preserve quiet -52 dBFS speech far better than legacy -45 dBFS pre-gate (new={new_energy:.6}, old={old_energy:.6})"
+        );
+    }
+
+    #[test]
+    fn test_mic_pickup_mode_and_threshold_constants() {
+        assert_eq!(MicPickupMode::from_u8(0), MicPickupMode::Auto);
+        assert_eq!(MicPickupMode::from_u8(1), MicPickupMode::Close);
+        assert_eq!(MicPickupMode::from_u8(2), MicPickupMode::Far);
+        assert_eq!(MicPickupMode::from_u8(3), MicPickupMode::Raw);
+        assert_eq!(MicPickupMode::from_u8(99), MicPickupMode::Auto);
+        assert_eq!(MIC_GATE_THRESHOLD_MIN_DB, -65);
+        assert_eq!(MIC_GATE_THRESHOLD_MAX_DB, -30);
+        assert_eq!(MIC_GATE_THRESHOLD_DEFAULT_DB, -45);
     }
 }

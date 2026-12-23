@@ -2713,16 +2713,100 @@ impl Default for NoiseShapedQuantizer {
 
 /// 9. Phone Microphone 80Hz High-Pass Rumble Filter & Soft-Knee Downward Noise Gate
 ///
-/// Eliminates desk thumps, AC hum, and PC fan bleed when using Phone-as-PC-Mic.
+/// Minimum configurable manual noise-gate threshold in dBFS (most sensitive).
+pub const MIC_GATE_THRESHOLD_MIN_DB: i8 = -65;
+/// Maximum configurable manual noise-gate threshold in dBFS (strictest).
+pub const MIC_GATE_THRESHOLD_MAX_DB: i8 = -30;
+/// Default manual noise-gate threshold in dBFS for `MicPickupMode::Close`.
+pub const MIC_GATE_THRESHOLD_DEFAULT_DB: i8 = -45;
+
+/// Convert a clamped dBFS gate threshold (`-65..=-30`) into a linear amplitude.
+#[inline]
+pub fn mic_gate_db_to_linear(db: i8) -> f32 {
+    let clamped = db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    10.0f32.powf((clamped as f32) / 20.0)
+}
+
+/// Virtual Microphone pickup / noise-gate / AGC profile (0 ms added latency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MicPickupMode {
+    /// Adaptive noise-floor gate (`noise_floor + 8 dB`, clamped `-62..-38 dBFS`)
+    /// paired with gentle speech-only AGC (up to `+12 dB`, frozen during silence).
+    #[default]
+    Auto = 0,
+    /// Strict manual noise gate (uses `gate_threshold_db`, default `-45 dBFS`, no AGC)
+    /// to reject nearby voices in a crowded/noisy desk setup.
+    Close = 1,
+    /// Relaxed far-field gate (`-62 dBFS`) + gentle speech-only AGC (up to `+15 dB`)
+    /// so leaning back 1-2 meters stays clear without dropping out.
+    Far = 2,
+    /// Bypass gate and AGC (80 Hz rumble filter only) for external Discord/OBS chains.
+    Raw = 3,
+}
+
+impl MicPickupMode {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Auto,
+            1 => Self::Close,
+            2 => Self::Far,
+            3 => Self::Raw,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Adaptive)",
+            Self::Close => "Close / Desk",
+            Self::Far => "Far / Room",
+            Self::Raw => "Raw (Off)",
+        }
+    }
+}
+
+/// Eliminates desk thumps, AC hum, and PC fan bleed when using Phone-as-PC-Mic,
+/// with adaptive noise-floor gating and gentle speech-only AGC.
 pub struct MicRumbleAndNoiseGate {
     hp_x1_l: f32,
     hp_y1_l: f32,
     hp_x1_r: f32,
     hp_y1_r: f32,
     gate_env: f32,
+    noise_floor_env: f32,
+    agc_gain: f32,
 }
 
 impl MicRumbleAndNoiseGate {
+    /// Initial ambient floor estimate (~ -58 dBFS).
+    const INITIAL_NOISE_FLOOR: f32 = 0.00125;
+    /// Minimum tracked noise floor (~ -70 dBFS).
+    const MIN_NOISE_FLOOR: f32 = 0.000316;
+    /// Maximum tracked noise floor (~ -36 dBFS).
+    const MAX_NOISE_FLOOR: f32 = 0.0158;
+    /// Adaptive gate minimum threshold (~ -62 dBFS).
+    const AUTO_THRESH_MIN: f32 = 0.0008;
+    /// Adaptive gate maximum threshold (~ -38 dBFS).
+    const AUTO_THRESH_MAX: f32 = 0.0126;
+    /// Far-field fixed gate threshold (~ -62 dBFS).
+    const FAR_THRESH: f32 = 0.0008;
+    /// Target speech peak level for gentle AGC (~ -14 dBFS).
+    const AGC_TARGET_PEAK: f32 = 0.20;
+    /// Max makeup gain in Auto mode (+12 dB).
+    const AGC_MAX_GAIN_AUTO: f32 = 4.0;
+    /// Max makeup gain in Far mode (+15 dB).
+    const AGC_MAX_GAIN_FAR: f32 = 5.62;
+    /// Minimum AGC gain (-6 dB) to gently tame loud shouts.
+    const AGC_MIN_GAIN: f32 = 0.5;
+
     pub const fn new() -> Self {
         Self {
             hp_x1_l: 0.0,
@@ -2730,20 +2814,38 @@ impl MicRumbleAndNoiseGate {
             hp_x1_r: 0.0,
             hp_y1_r: 0.0,
             gate_env: 0.0,
+            noise_floor_env: Self::INITIAL_NOISE_FLOOR,
+            agc_gain: 1.0,
         }
     }
 
     #[inline]
+    pub fn current_noise_floor(&self) -> f32 {
+        self.noise_floor_env
+    }
+
+    #[inline]
+    pub fn current_agc_gain(&self) -> f32 {
+        self.agc_gain
+    }
+
+    /// Legacy default entry point: 80 Hz rumble HPF + strict `-45 dBFS` Close gate.
+    #[inline]
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
+        self.process_with_config(stereo, MicPickupMode::Close, MIC_GATE_THRESHOLD_DEFAULT_DB, None);
+    }
+
+    /// Stage 1 only: 80 Hz 1-pole high-pass filter + NaN/Inf sanitization.
+    /// Run before RNNoise so quiet far-field speech is never pre-chopped.
+    #[inline]
+    pub fn process_highpass_only(&mut self, stereo: &mut [f32]) {
         // 80 Hz 1-pole high-pass at 48kHz: R = exp(-2*pi*80/48000) = 0.98958
         const R: f32 = 0.98958;
-        const GATE_THRESH: f32 = 0.0056; // -45 dBFS noise gate threshold
 
         let mut hp_x1_l = self.hp_x1_l;
         let mut hp_y1_l = self.hp_y1_l;
         let mut hp_x1_r = self.hp_x1_r;
         let mut hp_y1_r = self.hp_y1_r;
-        let mut gate_env = self.gate_env;
 
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = sanitize_audio_sample(frame[0]);
@@ -2761,26 +2863,122 @@ impl MicRumbleAndNoiseGate {
             hp_x1_r = in_r;
             hp_y1_r = hp_r;
 
-            let peak = hp_l.abs().max(hp_r.abs());
-            // Fast attack opens the gate on speech transients; the much slower
-            // release (0.00025 ~= 80 ms at 48 kHz) keeps it open across natural
-            // pauses instead of gating each syllable and pumping the noise floor.
-            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
-            gate_env += coeff * (peak - gate_env);
-            if gate_env < 1.0e-15 {
-                gate_env = 0.0;
-            }
-
-            let gate_gain = (gate_env / GATE_THRESH).clamp(0.05, 1.0);
-            frame[0] = hp_l * gate_gain;
-            frame[1] = hp_r * gate_gain;
+            frame[0] = hp_l;
+            frame[1] = hp_r;
         }
 
         self.hp_x1_l = hp_x1_l;
         self.hp_y1_l = hp_y1_l;
         self.hp_x1_r = hp_x1_r;
         self.hp_y1_r = hp_y1_r;
+    }
+
+    /// Stage 2 only: adaptive/manual noise gate + gentle speech-only AGC.
+    /// When RNNoise is active, run after RNNoise passing `Some(last_vad_prob)`.
+    #[inline]
+    pub fn process_gate_and_agc(
+        &mut self,
+        stereo: &mut [f32],
+        mode: MicPickupMode,
+        gate_threshold_db: i8,
+        vad_prob: Option<f32>,
+    ) {
+        if mode == MicPickupMode::Raw {
+            self.agc_gain = 1.0;
+            return;
+        }
+
+        let manual_thresh = mic_gate_db_to_linear(gate_threshold_db);
+        let vad_allows_floor_rise = vad_prob.is_none_or(|v| v < 0.35);
+        let vad_allows_agc = vad_prob.is_none_or(|v| v >= 0.45);
+        let max_agc_gain = match mode {
+            MicPickupMode::Auto => Self::AGC_MAX_GAIN_AUTO,
+            MicPickupMode::Far => Self::AGC_MAX_GAIN_FAR,
+            MicPickupMode::Close | MicPickupMode::Raw => 1.0,
+        };
+
+        let mut gate_env = self.gate_env;
+        let mut noise_floor = self.noise_floor_env;
+        let mut agc_gain = if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far) {
+            self.agc_gain.clamp(Self::AGC_MIN_GAIN, max_agc_gain)
+        } else {
+            1.0
+        };
+
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let s_l = sanitize_audio_sample(frame[0]);
+            let s_r = sanitize_audio_sample(frame[1]);
+            let peak = s_l.abs().max(s_r.abs());
+
+            // Fast attack opens the gate on speech transients; slow release
+            // (~80 ms at 48 kHz) keeps it open across natural pauses.
+            let coeff = if peak > gate_env { 0.25 } else { 0.00025 };
+            gate_env += coeff * (peak - gate_env);
+            if gate_env < 1.0e-15 {
+                gate_env = 0.0;
+            }
+
+            // Adaptive ambient noise-floor tracker (asymmetric envelope follower):
+            // tracks the smoothed `gate_env` (never instantaneous zero-crossings),
+            // drops quickly (~50 ms) on quiet lulls, and rises slowly on sustained
+            // non-speech ambient noise (e.g. fan/AC turning on) while freezing when
+            // RNNoise VAD detects speech.
+            if mode == MicPickupMode::Auto {
+                if gate_env < noise_floor {
+                    noise_floor += 0.0004 * (gate_env - noise_floor);
+                } else if vad_allows_floor_rise {
+                    let rise_coeff = if vad_prob.is_some() { 0.00005 } else { 0.00002 };
+                    noise_floor += rise_coeff * (gate_env - noise_floor);
+                }
+                noise_floor = noise_floor.clamp(Self::MIN_NOISE_FLOOR, Self::MAX_NOISE_FLOOR);
+            }
+
+            let effective_thresh = match mode {
+                MicPickupMode::Auto => {
+                    // +8 dB (~2.512x) above measured ambient floor.
+                    (noise_floor * 2.512).clamp(Self::AUTO_THRESH_MIN, Self::AUTO_THRESH_MAX)
+                }
+                MicPickupMode::Close => manual_thresh,
+                MicPickupMode::Far => Self::FAR_THRESH,
+                MicPickupMode::Raw => 0.0,
+            };
+
+            let gate_gain = (gate_env / effective_thresh).clamp(0.05, 1.0);
+
+            // Gentle speech-only AGC: only updates while active speech is above
+            // the gate threshold (and VAD agrees when RNNoise is active), so
+            // silence/background hiss never pumps up between sentences.
+            if matches!(mode, MicPickupMode::Auto | MicPickupMode::Far)
+                && vad_allows_agc
+                && gate_env > effective_thresh * 1.4
+            {
+                let desired = (Self::AGC_TARGET_PEAK / gate_env.max(1.0e-4))
+                    .clamp(Self::AGC_MIN_GAIN, max_agc_gain);
+                let agc_coeff = if desired < agc_gain { 0.002 } else { 0.00015 };
+                agc_gain += agc_coeff * (desired - agc_gain);
+            }
+
+            let total_gain = gate_gain * agc_gain;
+            frame[0] = (s_l * total_gain).clamp(-1.5, 1.5);
+            frame[1] = (s_r * total_gain).clamp(-1.5, 1.5);
+        }
+
         self.gate_env = gate_env;
+        self.noise_floor_env = noise_floor;
+        self.agc_gain = agc_gain;
+    }
+
+    /// Full single-pass processing (80 Hz rumble HPF + mode gate + speech AGC).
+    #[inline]
+    pub fn process_with_config(
+        &mut self,
+        stereo: &mut [f32],
+        mode: MicPickupMode,
+        gate_threshold_db: i8,
+        vad_prob: Option<f32>,
+    ) {
+        self.process_highpass_only(stereo);
+        self.process_gate_and_agc(stereo, mode, gate_threshold_db, vad_prob);
     }
 }
 
@@ -6259,6 +6457,203 @@ mod tests {
                 expected.to_bits(),
                 "StudioEqualizer odd tail mismatch for input {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn mic_pickup_mode_auto_adapts_floor_and_opens_for_quiet_speech() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        // 1. Quiet room (~ -68 dBFS = 0.0004) for 1.5s so floor settles low.
+        let mut quiet = vec![0.0f32; 240];
+        for _ in 0..600 {
+            for (i, ch) in quiet.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let v = 0.0004 * ((i as f32 * 0.13).sin());
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut quiet,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.05),
+            );
+        }
+        assert!(
+            gate.current_noise_floor() < 0.0007,
+            "quiet room floor should adapt down, got {}",
+            gate.current_noise_floor()
+        );
+
+        // Quiet far-field speech (-52 dBFS = 0.0025 at 300 Hz) must open the gate and get gentle AGC.
+        let mut speech = vec![0.0f32; 240];
+        let mut peak_out = 0.0f32;
+        let mut phase = 0.0f32;
+        let phase_inc = std::f32::consts::TAU * 300.0 / 48_000.0;
+        for _ in 0..200 {
+            for ch in speech.as_chunks_mut::<2>().0 {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut speech,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.90),
+            );
+            for &x in &speech {
+                peak_out = peak_out.max(x.abs());
+            }
+        }
+        assert!(
+            peak_out > 0.003,
+            "Auto mode should pass & gently boost -52 dBFS quiet speech, got peak={peak_out}"
+        );
+        assert!(
+            gate.current_agc_gain() > 1.2,
+            "Auto mode should apply gentle speech AGC, got {}",
+            gate.current_agc_gain()
+        );
+
+        // 2. Active speech with high VAD must not drag noise floor upward; low-VAD ambient noise must.
+        let floor_after_speech = gate.current_noise_floor();
+        assert!(
+            floor_after_speech < 0.001,
+            "high-VAD speech must not raise noise floor, got {floor_after_speech}"
+        );
+        let mut noisy = vec![0.0f32; 240];
+        for _ in 0..800 {
+            for (i, ch) in noisy.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let v = 0.005 * ((i as f32 * 0.37).sin());
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(
+                &mut noisy,
+                MicPickupMode::Auto,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                Some(0.05),
+            );
+        }
+        assert!(
+            gate.current_noise_floor() > 0.0025,
+            "low-VAD ambient noise should raise adaptive floor, got {}",
+            gate.current_noise_floor()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_close_respects_manual_threshold_without_agc() {
+        let phase_inc = std::f32::consts::TAU * 400.0 / 48_000.0;
+
+        // Threshold -55 dBFS should pass a -50 dBFS (0.00316) tone cleanly with unity AGC.
+        let mut gate_low = MicRumbleAndNoiseGate::new();
+        let mut buf = vec![0.0f32; 240];
+        let mut phase = 0.0f32;
+        let mut peak_low = 0.0f32;
+        for _ in 0..80 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00316 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate_low.process_with_config(&mut buf, MicPickupMode::Close, -55, None);
+            peak_low = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_low > 0.0025, "Close -55 dB should pass -50 dBFS tone, got {peak_low}");
+        assert!((gate_low.current_agc_gain() - 1.0).abs() < 1e-4);
+
+        // Threshold -35 dBFS should strongly gate the same -50 dBFS tone.
+        let mut gate_high = MicRumbleAndNoiseGate::new();
+        phase = 0.0;
+        let mut peak_high = 0.0f32;
+        for _ in 0..80 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00316 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate_high.process_with_config(&mut buf, MicPickupMode::Close, -35, None);
+            peak_high = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_high < 0.0008, "Close -35 dB should strongly gate -50 dBFS tone, got {peak_high}");
+    }
+
+    #[test]
+    fn mic_pickup_mode_far_boosts_quiet_speech_and_freezes_agc_in_silence() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 350.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        for _ in 0..240 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.0025 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.9));
+        }
+        let gain_during_speech = gate.current_agc_gain();
+        assert!(
+            gain_during_speech > 1.5 && gain_during_speech <= 5.63,
+            "Far mode should boost quiet speech up to +15 dB, got {gain_during_speech}"
+        );
+
+        // Now feed silence with low VAD: AGC must not ramp up into noise.
+        for _ in 0..200 {
+            buf.fill(0.0001);
+            gate.process_with_config(&mut buf, MicPickupMode::Far, -45, Some(0.05));
+        }
+        assert!(
+            gate.current_agc_gain() <= gain_during_speech + 1e-3,
+            "Far mode AGC must freeze/decay during silence, not boost noise ({} -> {})",
+            gain_during_speech,
+            gate.current_agc_gain()
+        );
+    }
+
+    #[test]
+    fn mic_pickup_mode_raw_bypasses_gate_and_agc_but_keeps_rumble_hpf() {
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let phase_inc = std::f32::consts::TAU * 400.0 / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut buf = vec![0.0f32; 240];
+        let mut peak_400 = 0.0f32;
+        for _ in 0..40 {
+            for ch in buf.as_chunks_mut::<2>().0 {
+                let v = 0.00125 * phase.sin();
+                phase += phase_inc;
+                ch[0] = v;
+                ch[1] = v;
+            }
+            gate.process_with_config(&mut buf, MicPickupMode::Raw, -30, Some(0.0));
+            peak_400 = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak_400 > 0.0009, "Raw mode must not gate -58 dBFS 400 Hz tone, got {peak_400}");
+        assert!((gate.current_agc_gain() - 1.0).abs() < 1e-5);
+
+        // DC / sub-20 Hz rumble should still be attenuated by 80 Hz HPF.
+        for _ in 0..80 {
+            buf.fill(0.5);
+            gate.process_with_config(&mut buf, MicPickupMode::Raw, -30, Some(0.0));
+        }
+        let dc_residual = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(dc_residual < 0.01, "Raw mode should keep 80 Hz HPF for DC/rumble, got {dc_residual}");
+    }
+
+    #[test]
+    fn mic_pickup_mode_sanitizes_nan_and_inf_without_poisoning() {
+        for mode in [MicPickupMode::Auto, MicPickupMode::Close, MicPickupMode::Far, MicPickupMode::Raw] {
+            let mut gate = MicRumbleAndNoiseGate::new();
+            let mut bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, f32::NAN];
+            gate.process_with_config(&mut bad, mode, -45, Some(0.8));
+            assert!(bad.iter().all(|x| x.is_finite()), "mode {mode:?} emitted non-finite output");
+            assert!(gate.current_noise_floor().is_finite());
+            assert!(gate.current_agc_gain().is_finite());
         }
     }
 }

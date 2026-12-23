@@ -79,6 +79,8 @@ impl AudioShareApp {
              enable_volume_mirror={}\n\
              phone_rx_rnnoise={}\n\
              phone_rx_ptt_mode={}\n\
+             phone_rx_pickup_mode={}\n\
+             phone_rx_gate_threshold_db={}\n\
              auto_check_updates={}\n\
              last_update_check_epoch_secs={}\n\
              enable_media_lipsync_server={}\n\
@@ -118,6 +120,8 @@ impl AudioShareApp {
             self.enable_volume_mirror,
             self.phone_rx_rnnoise,
             self.phone_rx_ptt_mode,
+            self.phone_rx_pickup_mode.as_u8(),
+            self.phone_rx_gate_threshold_db,
             self.auto_check_updates,
             self.last_update_check_epoch_secs,
             self.enable_media_lipsync_server,
@@ -276,6 +280,20 @@ impl AudioShareApp {
                     "enable_volume_mirror" => self.enable_volume_mirror = v.trim() == "true",
                     "phone_rx_rnnoise" => self.phone_rx_rnnoise = v.trim() == "true",
                     "phone_rx_ptt_mode" => self.phone_rx_ptt_mode = v.trim() == "true",
+                    "phone_rx_pickup_mode" => {
+                        if let Ok(n) = v.trim().parse::<u8>() {
+                            self.phone_rx_pickup_mode =
+                                audioshare_host_engine::virtual_mic::MicPickupMode::from_u8(n);
+                        }
+                    }
+                    "phone_rx_gate_threshold_db" => {
+                        if let Ok(n) = v.trim().parse::<i8>() {
+                            self.phone_rx_gate_threshold_db = n.clamp(
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MIN_DB,
+                                audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_MAX_DB,
+                            );
+                        }
+                    }
                     "auto_check_updates" => self.auto_check_updates = v.trim() == "true",
                     "last_update_check_epoch_secs" => {
                         if let Ok(n) = v.trim().parse::<u64>() {

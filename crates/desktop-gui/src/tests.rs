@@ -3085,6 +3085,8 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         rnnoise: RefCell<bool>,
         ptt_mode: RefCell<bool>,
         ptt_active: RefCell<bool>,
+        pickup_mode: RefCell<audioshare_host_engine::virtual_mic::MicPickupMode>,
+        gate_threshold_db: RefCell<i8>,
         session_key: RefCell<Option<SessionKey>>,
         session_key_updates: RefCell<usize>,
     }
@@ -3098,6 +3100,12 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         }
         fn set_ptt_active(&self, active: bool) {
             *self.ptt_active.borrow_mut() = active;
+        }
+        fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode) {
+            *self.pickup_mode.borrow_mut() = mode;
+        }
+        fn set_gate_threshold_db(&self, db: i8) {
+            *self.gate_threshold_db.borrow_mut() = db;
         }
         fn set_session_key(&self, key: Option<SessionKey>) {
             *self.session_key.borrow_mut() = key;
@@ -3116,14 +3124,23 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
         rnnoise: RefCell::new(false),
         ptt_mode: RefCell::new(false),
         ptt_active: RefCell::new(false),
+        pickup_mode: RefCell::new(audioshare_host_engine::virtual_mic::MicPickupMode::Close),
+        gate_threshold_db: RefCell::new(-45),
         session_key: RefCell::new(None),
         session_key_updates: RefCell::new(0),
     };
 
+    app.phone_rx_pickup_mode = audioshare_host_engine::virtual_mic::MicPickupMode::Far;
+    app.phone_rx_gate_threshold_db = -52;
     app.sync_phone_mic_runtime_state(&target);
     assert!(*target.rnnoise.borrow());
     assert!(*target.ptt_mode.borrow());
     assert!(*target.ptt_active.borrow());
+    assert_eq!(
+        *target.pickup_mode.borrow(),
+        audioshare_host_engine::virtual_mic::MicPickupMode::Far
+    );
+    assert_eq!(*target.gate_threshold_db.borrow(), -52);
     assert_eq!(*target.session_key_updates.borrow(), 1);
     assert!(target.session_key.borrow().is_some());
     assert!(
@@ -3358,4 +3375,42 @@ fn test_quality_profile_change_to_lossless_exits_cinematic_mode() {
     assert!(app.lipsync_server.is_none());
     assert!(app.vlc_bridge.is_none());
     assert_eq!(app.lipsync_state.load().recommended_audio_delay_ms(), 0);
+}
+
+#[test]
+fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
+    use audioshare_host_engine::virtual_mic::{
+        MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
+        MIC_GATE_THRESHOLD_MIN_DB,
+    };
+
+    let mut app = AudioShareApp::test_instance();
+    assert_eq!(app.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(app.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
+
+    for (mode, thresh) in [
+        (MicPickupMode::Auto, -45),
+        (MicPickupMode::Close, -35),
+        (MicPickupMode::Far, -58),
+        (MicPickupMode::Raw, -65),
+    ] {
+        app.phone_rx_pickup_mode = mode;
+        app.phone_rx_gate_threshold_db = thresh;
+        let serialized = app.format_persistent_config();
+        let mut reloaded = AudioShareApp::test_instance();
+        reloaded.parse_config_string(&serialized);
+        assert_eq!(reloaded.phone_rx_pickup_mode, mode);
+        assert_eq!(reloaded.phone_rx_gate_threshold_db, thresh);
+    }
+
+    // Out-of-range values clamp cleanly.
+    let mut clamped_low = AudioShareApp::test_instance();
+    clamped_low.parse_config_string("phone_rx_pickup_mode=99\nphone_rx_gate_threshold_db=-120\n");
+    assert_eq!(clamped_low.phone_rx_pickup_mode, MicPickupMode::Auto);
+    assert_eq!(clamped_low.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MIN_DB);
+
+    let mut clamped_high = AudioShareApp::test_instance();
+    clamped_high.parse_config_string("phone_rx_pickup_mode=2\nphone_rx_gate_threshold_db=10\n");
+    assert_eq!(clamped_high.phone_rx_pickup_mode, MicPickupMode::Far);
+    assert_eq!(clamped_high.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_MAX_DB);
 }

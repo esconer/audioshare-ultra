@@ -453,6 +453,8 @@ pub(crate) trait PhoneMicRuntimeTarget {
     fn set_rnnoise_enabled(&self, enabled: bool);
     fn set_ptt_mode(&self, enabled: bool);
     fn set_ptt_active(&self, active: bool);
+    fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode);
+    fn set_gate_threshold_db(&self, db: i8);
     fn set_session_key(&self, key: Option<SessionKey>);
 }
 
@@ -467,6 +469,14 @@ impl PhoneMicRuntimeTarget for PhoneMicReceiver {
 
     fn set_ptt_active(&self, active: bool) {
         PhoneMicReceiver::set_ptt_active(self, active);
+    }
+
+    fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode) {
+        PhoneMicReceiver::set_pickup_mode(self, mode);
+    }
+
+    fn set_gate_threshold_db(&self, db: i8) {
+        PhoneMicReceiver::set_gate_threshold_db(self, db);
     }
 
     fn set_session_key(&self, key: Option<SessionKey>) {
@@ -503,6 +513,8 @@ impl AudioShareApp {
         rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
         rx.set_ptt_mode(self.phone_rx_ptt_mode);
         rx.set_ptt_active(self.phone_rx_ptt_active);
+        rx.set_pickup_mode(self.phone_rx_pickup_mode);
+        rx.set_gate_threshold_db(self.phone_rx_gate_threshold_db);
         rx.set_session_key(self.current_phone_mic_session_key());
     }
 
@@ -538,6 +550,8 @@ impl AudioShareApp {
         };
         let rnnoise = self.phone_rx_rnnoise;
         let ptt_mode = self.phone_rx_ptt_mode;
+        let pickup_mode = self.phone_rx_pickup_mode;
+        let gate_threshold_db = self.phone_rx_gate_threshold_db;
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         let shutdown = Arc::clone(&self.shutdown_requested);
@@ -592,6 +606,8 @@ impl AudioShareApp {
                 // un-gated or unfiltered during the inter-frame handoff window.
                 rx.set_rnnoise_enabled(rnnoise);
                 rx.set_ptt_mode(ptt_mode);
+                rx.set_pickup_mode(pickup_mode);
+                rx.set_gate_threshold_db(gate_threshold_db);
             }
             if shutdown.load(Ordering::Acquire) {
                 if let Ok(mut rx) = result {

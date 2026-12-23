@@ -411,6 +411,8 @@ struct AudioShareApp {
     phone_rx_mode: PhoneRxRoutingMode,
     phone_rx_rnnoise: bool,
     phone_rx_ptt_mode: bool,
+    phone_rx_pickup_mode: audioshare_host_engine::virtual_mic::MicPickupMode,
+    phone_rx_gate_threshold_db: i8,
     phone_rx_ptt_active: bool,
     phone_rx_status: String,
 
@@ -580,6 +582,8 @@ impl AudioShareApp {
             phone_rx_mode: PhoneRxRoutingMode::VirtualMicForCalls,
             phone_rx_rnnoise: false,
             phone_rx_ptt_mode: false,
+            phone_rx_pickup_mode: audioshare_host_engine::virtual_mic::MicPickupMode::Auto,
+            phone_rx_gate_threshold_db: audioshare_host_engine::virtual_mic::MIC_GATE_THRESHOLD_DEFAULT_DB,
             phone_rx_ptt_active: false,
             phone_rx_status: "Stopped — click Start Phone Receiver, then enable Share Phone Microphone on your phone.".into(),
             scanner: None,

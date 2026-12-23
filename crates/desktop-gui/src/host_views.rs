@@ -1588,6 +1588,84 @@ impl AudioShareApp {
             ui.add_space(8.0);
             ui.separator();
 
+            // Voice Pickup Mode (Adaptive Auto / Close / Far / Raw) + Gate Threshold
+            {
+                use audioshare_host_engine::virtual_mic::{
+                    MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+                };
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Mic Pickup Mode")
+                        .size(12.0)
+                        .strong()
+                        .color(p.ink_primary),
+                );
+                ui.add_space(4.0);
+                let mut mode_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    for candidate in [
+                        MicPickupMode::Auto,
+                        MicPickupMode::Close,
+                        MicPickupMode::Far,
+                        MicPickupMode::Raw,
+                    ] {
+                        let selected = self.phone_rx_pickup_mode == candidate;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(candidate.label())
+                                .size(11.5)
+                                .color(if selected { p.ok_fg } else { p.ink_meta }),
+                        )
+                        .fill(if selected { p.ok_bg } else { p.ctrl_fill });
+                        if ui.add(btn).clicked() && !selected {
+                            self.phone_rx_pickup_mode = candidate;
+                            mode_changed = true;
+                        }
+                    }
+                });
+                if mode_changed {
+                    if let Some(ref mic) = self.phone_mic_receiver {
+                        mic.set_pickup_mode(self.phone_rx_pickup_mode);
+                    }
+                    self.save_persistent_config();
+                }
+                let mode_hint = match self.phone_rx_pickup_mode {
+                    MicPickupMode::Auto => {
+                        "Adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)"
+                    }
+                    MicPickupMode::Close => {
+                        "Strict desk gate to block nearby voices; adjust threshold below"
+                    }
+                    MicPickupMode::Far => {
+                        "Relaxed -62 dBFS gate + gentle speech-only AGC (+15 dB max) for leaning back 1-2m"
+                    }
+                    MicPickupMode::Raw => {
+                        "Gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains"
+                    }
+                };
+                ui.label(egui::RichText::new(mode_hint).size(11.0).color(p.ink_meta));
+                if self.phone_rx_pickup_mode == MicPickupMode::Close {
+                    ui.add_space(4.0);
+                    let mut thresh = self.phone_rx_gate_threshold_db as i32;
+                    let slider = egui::Slider::new(
+                        &mut thresh,
+                        (MIC_GATE_THRESHOLD_MIN_DB as i32)..=(MIC_GATE_THRESHOLD_MAX_DB as i32),
+                    )
+                    .suffix(" dBFS")
+                    .text("Noise Gate");
+                    if ui.add(slider).changed() {
+                        self.phone_rx_gate_threshold_db = thresh.clamp(
+                            MIC_GATE_THRESHOLD_MIN_DB as i32,
+                            MIC_GATE_THRESHOLD_MAX_DB as i32,
+                        ) as i8;
+                        if let Some(ref mic) = self.phone_mic_receiver {
+                            mic.set_gate_threshold_db(self.phone_rx_gate_threshold_db);
+                        }
+                        self.save_persistent_config();
+                    }
+                }
+                ui.add_space(6.0);
+            }
+
             // Voice Processing (RNNoise Denoiser) & Push-To-Talk (PTT) Gate
             if uw::setting_switch_row(
                 ui,
