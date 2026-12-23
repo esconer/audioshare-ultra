@@ -1588,32 +1588,46 @@ impl AudioShareApp {
             ui.add_space(8.0);
             ui.separator();
 
-            // Voice Pickup Mode (Adaptive Auto / Close / Far / Raw) + Gate Threshold
-            // Only active in VirtualMicForCalls mode (bypassed in PlayOnPcSpeakers).
+            // Compact 1-line Mic Pickup selector (Auto | Close | Far | Raw) in VirtualMicForCalls mode.
+            // Advanced controls (Noise Gate slider, RNNoise, PTT switch) live inside the collapsible drawer below.
             if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls {
-                use audioshare_host_engine::virtual_mic::{
-                    MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
-                };
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("Mic Pickup Mode")
-                        .size(12.0)
-                        .strong()
-                        .color(p.ink_primary),
-                );
+                use audioshare_host_engine::virtual_mic::MicPickupMode;
                 ui.add_space(4.0);
                 let mut mode_changed = false;
                 ui.horizontal_wrapped(|ui| {
-                    for candidate in [
-                        MicPickupMode::Auto,
-                        MicPickupMode::Close,
-                        MicPickupMode::Far,
-                        MicPickupMode::Raw,
+                    ui.label(
+                        egui::RichText::new("Pickup")
+                            .size(12.0)
+                            .strong()
+                            .color(p.ink_primary),
+                    );
+                    ui.add_space(4.0);
+                    for (candidate, short_label, tip) in [
+                        (
+                            MicPickupMode::Auto,
+                            "Auto",
+                            "Adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)",
+                        ),
+                        (
+                            MicPickupMode::Close,
+                            "Close",
+                            "Strict desk gate to block nearby voices; adjust Noise Gate threshold in Advanced",
+                        ),
+                        (
+                            MicPickupMode::Far,
+                            "Far",
+                            "Relaxed -62 dBFS gate + gentle speech-only AGC (+15 dB max) for leaning back 1-2m",
+                        ),
+                        (
+                            MicPickupMode::Raw,
+                            "Raw",
+                            "Gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains",
+                        ),
                     ] {
                         let selected = self.phone_rx_pickup_mode == candidate;
                         let sel_fg = if dark { p.ok_fg } else { p.ink_primary };
                         let btn = egui::Button::new(
-                            egui::RichText::new(candidate.label())
+                            egui::RichText::new(short_label)
                                 .size(11.5)
                                 .color(if selected { sel_fg } else { p.ink_meta }),
                         )
@@ -1623,7 +1637,7 @@ impl AudioShareApp {
                         } else {
                             egui::Stroke::NONE
                         });
-                        if ui.add(btn).clicked() && !selected {
+                        if ui.add(btn).on_hover_text(tip).clicked() && !selected {
                             self.phone_rx_pickup_mode = candidate;
                             mode_changed = true;
                         }
@@ -1635,79 +1649,17 @@ impl AudioShareApp {
                     }
                     self.save_persistent_config();
                 }
-                let mode_hint = match self.phone_rx_pickup_mode {
-                    MicPickupMode::Auto => {
-                        "Adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)"
-                    }
-                    MicPickupMode::Close => {
-                        "Strict desk gate to block nearby voices; adjust threshold below"
-                    }
-                    MicPickupMode::Far => {
-                        "Relaxed -62 dBFS gate + gentle speech-only AGC (+15 dB max) for leaning back 1-2m"
-                    }
-                    MicPickupMode::Raw => {
-                        "Gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains"
-                    }
-                };
-                ui.label(egui::RichText::new(mode_hint).size(11.0).color(p.ink_meta));
-                if self.phone_rx_pickup_mode == MicPickupMode::Close {
-                    ui.add_space(4.0);
-                    let mut thresh = self.phone_rx_gate_threshold_db as i32;
-                    let slider = egui::Slider::new(
-                        &mut thresh,
-                        (MIC_GATE_THRESHOLD_MIN_DB as i32)..=(MIC_GATE_THRESHOLD_MAX_DB as i32),
-                    )
-                    .suffix(" dBFS")
-                    .text("Noise Gate");
-                    let resp = ui.add(slider);
-                    if resp.changed() {
-                        self.phone_rx_gate_threshold_db = thresh.clamp(
-                            MIC_GATE_THRESHOLD_MIN_DB as i32,
-                            MIC_GATE_THRESHOLD_MAX_DB as i32,
-                        ) as i8;
-                        if let Some(ref mic) = self.phone_mic_receiver {
-                            mic.set_gate_threshold_db(self.phone_rx_gate_threshold_db);
-                        }
-                    }
-                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                        self.save_persistent_config();
-                    }
-                }
-                ui.add_space(6.0);
             }
 
-            // Voice Processing (RNNoise Denoiser) & Push-To-Talk (PTT) Gate
-            if uw::setting_switch_row(
-                ui,
-                dark,
-                "RNNoise AI Voice Denoiser",
-                "Suppress fan, keyboard, and room noise on inbound Phone Mic audio",
-                &mut self.phone_rx_rnnoise,
-            ) {
-                if let Some(ref mic) = self.phone_mic_receiver {
-                    mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
-                }
-                self.save_persistent_config();
-            }
-            if uw::setting_switch_row(
-                ui,
-                dark,
-                "Push-To-Talk (PTT) Gate",
-                "Mute inbound Phone Mic until the Hold-to-Talk button is pressed",
-                &mut self.phone_rx_ptt_mode,
-            ) {
-                if !self.phone_rx_ptt_mode {
-                    self.phone_rx_ptt_active = false;
-                }
-                if let Some(ref mic) = self.phone_mic_receiver {
-                    mic.set_ptt_mode(self.phone_rx_ptt_mode);
-                    mic.set_ptt_active(self.phone_rx_ptt_active);
-                }
-                self.save_persistent_config();
-            }
+            // Keep Hold-to-Talk directly reachable on the main card whenever PTT is armed.
             if self.phone_rx_ptt_mode {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    let ptt_fg = if self.phone_rx_ptt_active {
+                        if dark { p.ok_fg } else { p.ink_primary }
+                    } else {
+                        p.ink_primary
+                    };
                     let ptt_btn = egui::Button::new(
                         egui::RichText::new(if self.phone_rx_ptt_active {
                             "PTT LIVE — Release to Mute"
@@ -1716,16 +1668,17 @@ impl AudioShareApp {
                         })
                         .size(12.0)
                         .strong()
-                        .color(if self.phone_rx_ptt_active {
-                            p.ok_fg
-                        } else {
-                            p.ink_primary
-                        }),
+                        .color(ptt_fg),
                     )
                     .fill(if self.phone_rx_ptt_active {
                         p.ok_bg
                     } else {
                         p.ctrl_fill
+                    })
+                    .stroke(if self.phone_rx_ptt_active {
+                        egui::Stroke::new(1.0, p.ok_fg)
+                    } else {
+                        egui::Stroke::NONE
                     });
                     let resp = ui.add_enabled(phone_live, ptt_btn);
                     let next_active = phone_live && resp.is_pointer_button_down_on();
@@ -1743,6 +1696,132 @@ impl AudioShareApp {
                         );
                     }
                 });
+            }
+
+            // Collapsible Advanced Mic drawer (closed by default) with live status summary
+            ui.add_space(6.0);
+            {
+                use audioshare_host_engine::virtual_mic::{
+                    MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+                };
+                let is_virtual_mic = self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
+                let mut summary_parts: Vec<String> = Vec::with_capacity(3);
+                if self.phone_rx_rnnoise {
+                    summary_parts.push("RNNoise".to_string());
+                }
+                if is_virtual_mic && self.phone_rx_pickup_mode == MicPickupMode::Close {
+                    summary_parts.push(format!("Gate {} dB", self.phone_rx_gate_threshold_db));
+                }
+                if self.phone_rx_ptt_mode {
+                    summary_parts.push("PTT".to_string());
+                }
+                let summary_text = if summary_parts.is_empty() {
+                    "Default".to_string()
+                } else {
+                    summary_parts.join(" · ")
+                };
+
+                let arrow = if self.phone_rx_advanced_open { "▾" } else { "▸" };
+                ui.horizontal(|ui| {
+                    let toggle_btn = egui::Button::new(
+                        egui::RichText::new(format!("{arrow} Advanced Mic Processing"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.muted_text),
+                    )
+                    .frame(false);
+                    if ui.add(toggle_btn).clicked() {
+                        self.phone_rx_advanced_open = !self.phone_rx_advanced_open;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        uw::status_pill(ui, &summary_text, p.ctrl_fill, p.ink_meta);
+                    });
+                });
+
+                if self.phone_rx_advanced_open {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.bg_deck)
+                        .stroke(egui::Stroke::new(1.0, p.card_stroke))
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            if is_virtual_mic {
+                                let mode_hint = match self.phone_rx_pickup_mode {
+                                    MicPickupMode::Auto => {
+                                        "Auto: adapts gate to room noise floor (+8 dB) with gentle speech-only AGC (+12 dB max, 0 ms latency)."
+                                    }
+                                    MicPickupMode::Close => {
+                                        "Close: strict desk gate to block nearby voices; tune threshold below."
+                                    }
+                                    MicPickupMode::Far => {
+                                        "Far: relaxed -62 dBFS gate + speech-only AGC (+15 dB max) for leaning back 1-2m."
+                                    }
+                                    MicPickupMode::Raw => {
+                                        "Raw: gate & AGC bypassed (80 Hz rumble filter only) for Discord/OBS chains."
+                                    }
+                                };
+                                ui.label(egui::RichText::new(mode_hint).size(11.0).color(p.ink_meta));
+                                if self.phone_rx_pickup_mode == MicPickupMode::Close {
+                                    ui.add_space(6.0);
+                                    let mut thresh = self.phone_rx_gate_threshold_db as i32;
+                                    let slider = egui::Slider::new(
+                                        &mut thresh,
+                                        (MIC_GATE_THRESHOLD_MIN_DB as i32)
+                                            ..=(MIC_GATE_THRESHOLD_MAX_DB as i32),
+                                    )
+                                    .suffix(" dBFS")
+                                    .text("Noise Gate");
+                                    let resp = ui.add(slider);
+                                    if resp.changed() {
+                                        self.phone_rx_gate_threshold_db = thresh.clamp(
+                                            MIC_GATE_THRESHOLD_MIN_DB as i32,
+                                            MIC_GATE_THRESHOLD_MAX_DB as i32,
+                                        ) as i8;
+                                        if let Some(ref mic) = self.phone_mic_receiver {
+                                            mic.set_gate_threshold_db(
+                                                self.phone_rx_gate_threshold_db,
+                                            );
+                                        }
+                                    }
+                                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                        self.save_persistent_config();
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.separator();
+                            }
+
+                            if uw::setting_switch_row(
+                                ui,
+                                dark,
+                                "RNNoise AI Voice Denoiser",
+                                "Suppress fan, keyboard, and room noise on inbound Phone Mic audio",
+                                &mut self.phone_rx_rnnoise,
+                            ) {
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                                }
+                                self.save_persistent_config();
+                            }
+                            if uw::setting_switch_row(
+                                ui,
+                                dark,
+                                "Push-To-Talk (PTT) Gate",
+                                "Mute inbound Phone Mic until the Hold-to-Talk button is pressed",
+                                &mut self.phone_rx_ptt_mode,
+                            ) {
+                                if !self.phone_rx_ptt_mode {
+                                    self.phone_rx_ptt_active = false;
+                                }
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_ptt_mode(self.phone_rx_ptt_mode);
+                                    mic.set_ptt_active(self.phone_rx_ptt_active);
+                                }
+                                self.save_persistent_config();
+                            }
+                        });
+                }
             }
 
             ui.add_space(8.0);
