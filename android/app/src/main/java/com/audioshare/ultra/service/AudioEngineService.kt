@@ -299,6 +299,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             private set
 
         @Volatile
+        var activeTrackTitle: String = ""
+            internal set
+
+        @Volatile
+        var activeTrackArtist: String = ""
+            internal set
+
+        @Volatile
         var uiVisible: Boolean = false
             internal set
 
@@ -551,6 +559,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
         @JvmStatic
         external fun nativeGetDiscoveredHostMetadata(hostAddr: String): String?
+
+        @JvmStatic
+        external fun nativeGetClientNowPlaying(): String?
 
         /**
          * Returns the discovered Wake-on-LAN MAC (`AA:BB:CC:DD:EE:FF`) for
@@ -928,35 +939,29 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         silenceHandler.removeCallbacks(silenceWatchdogRunnable)
     }
 
-    // Polls native discovery beacon metadata (`mac|state|title|artist`) for the
-    // active PC host while streaming so lock-screen MediaStyle reflects live
-    // SMTC/MPRIS2 Now Playing changes promptly without blocking the main thread.
+    // Polls decrypted ASULMET1 Now Playing metadata (`state|title|artist`) from
+    // the active client session while streaming so lock-screen MediaStyle and the
+    // Home Widget reflect live SMTC/MPRIS2 changes without blocking the main thread.
     private val metadataTelemetryBuf = LongArray(TELEMETRY_ARRAY_LEN)
     private val metadataPollRunnable = object : Runnable {
         override fun run() {
             if (serviceDestroyed || !isStreaming) return
-            val hostAddr = currentHostAddr
-            if (hostAddr.isNotBlank()) {
-                runOnEngine {
-                    if (runCatching { nativeFillTelemetry(metadataTelemetryBuf) }.getOrDefault(false)) {
-                        updateLiveLatencyFromTelemetry(metadataTelemetryBuf)
-                    }
-                    val raw = runCatching { nativeGetDiscoveredHostMetadata(hostAddr) }
-                        .getOrNull()
-                        .orEmpty()
-                    if (raw.isNotEmpty()) {
-                        val parts = raw.split('|')
-                        val stateStr = parts.getOrNull(1).orEmpty()
-                        if (stateStr == "0" || stateStr == "1") {
-                            val title = parts.getOrNull(2).orEmpty()
-                            val artist = parts.getOrNull(3).orEmpty()
-                            val playing = stateStr == "1"
-                            mainHandler.post {
-                                if (!serviceDestroyed && isStreaming) {
-                                    updateNowPlayingMetadata(title, artist, playing)
-                                }
-                            }
-                        }
+            runOnEngine {
+                if (runCatching { nativeFillTelemetry(metadataTelemetryBuf) }.getOrDefault(false)) {
+                    updateLiveLatencyFromTelemetry(metadataTelemetryBuf)
+                }
+                val raw = runCatching { nativeGetClientNowPlaying() }
+                    .getOrNull()
+                    .orEmpty()
+                val parts = if (raw.isNotEmpty()) raw.split('|', limit = 3) else emptyList()
+                val stateStr = parts.getOrNull(0).orEmpty()
+                val valid = stateStr == "0" || stateStr == "1"
+                val title = if (valid) parts.getOrNull(1).orEmpty() else ""
+                val artist = if (valid) parts.getOrNull(2).orEmpty() else ""
+                val playing = valid && stateStr == "1"
+                mainHandler.post {
+                    if (!serviceDestroyed && isStreaming) {
+                        updateNowPlayingMetadata(title, artist, playing)
                     }
                 }
             }
@@ -1446,6 +1451,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
             }
             startForegroundNotification(currentHostAddr, currentIsUsb)
+            QuickConnectWidgetProvider.requestWidgetUpdate(this)
             return START_STICKY
         }
         if (intent?.action == ACTION_REMOTE_PLAY_PAUSE || intent?.action == ACTION_MEDIA_PLAY_PAUSE) {
@@ -1454,6 +1460,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            if (!isStreaming) return START_STICKY
             updateMediaSessionPlaybackState(!remoteMediaPlaying)
             nativeSendMediaCommand(10)
             startForegroundNotification(currentHostAddr, currentIsUsb)
@@ -1465,6 +1472,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            if (!isStreaming) return START_STICKY
             nativeSendMediaCommand(12)
             return START_STICKY
         }
@@ -1474,6 +1482,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            if (!isStreaming) return START_STICKY
             nativeSendMediaCommand(11)
             return START_STICKY
         }
@@ -1887,6 +1896,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         mainHandler.removeCallbacks(metadataNotificationRefreshRunnable)
         currentTrackTitle = ""
         currentTrackArtist = ""
+        activeTrackTitle = ""
+        activeTrackArtist = ""
         lastMetadataNotificationRefreshElapsedMs = 0L
         mediaSession?.isActive = false
         mediaSession?.release()

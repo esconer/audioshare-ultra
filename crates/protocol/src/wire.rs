@@ -353,6 +353,172 @@ impl HostStatePacket {
     }
 }
 
+/// Host -> Client Authenticated & Encrypted Now-Playing Metadata Packet (`ASULMET1`).
+pub const NOW_PLAYING_MAGIC: &[u8; 8] = b"ASULMET1";
+/// Fixed 16-byte header length for `ASULMET1` (used as AEAD AAD when encrypted).
+pub const NOW_PLAYING_HEADER_LEN: usize = 16;
+/// `ASULMET1` flags bit 0: host media player is currently playing (1) vs paused/stopped (0).
+pub const NOW_PLAYING_FLAG_PLAYING: u8 = 1 << 0;
+/// `ASULMET1` flags bit 1: body is AEAD-encrypted with the session key (`ASULMET1-KEY-v1`).
+pub const NOW_PLAYING_FLAG_ENCRYPTED: u8 = 1 << 1;
+/// Maximum UTF-8 byte length for each metadata field (`title` or `artist`).
+pub const NOW_PLAYING_MAX_FIELD_BYTES: usize = 96;
+/// Maximum plaintext body length (`[title_len][title][artist_len][artist]`).
+pub const NOW_PLAYING_MAX_BODY_LEN: usize = 2 + NOW_PLAYING_MAX_FIELD_BYTES * 2;
+
+/// Host -> Client Now-Playing Metadata Packet (`ASULMET1`).
+///
+/// Sent unicast only to connected clients on track/state changes (and on join /
+/// slow resync), keeping plaintext track metadata out of LAN broadcast beacons.
+/// When a Pairing PIN is active, the title and artist body is AEAD-encrypted
+/// with a domain-separated ChaCha20-Poly1305 subkey so only authenticated
+/// clients can read or verify it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NowPlayingPacket {
+    /// Monotonic per-host metadata revision counter (starts at 1).
+    pub seq: u32,
+    /// `true` when media is actively playing, `false` when paused or cleared.
+    pub is_playing: bool,
+    /// Sanitized UTF-8 track title (empty when cleared).
+    pub title: String,
+    /// Sanitized UTF-8 artist name (empty when cleared).
+    pub artist: String,
+}
+
+impl NowPlayingPacket {
+    /// Sanitize and truncate a metadata string cleanly on UTF-8 boundaries.
+    pub fn sanitize_field(raw: &str, max_bytes: usize) -> String {
+        let mut out = String::new();
+        let mut prev_ws = true;
+        for ch in raw.chars() {
+            let mapped = if ch.is_control() || ch == '|' { ' ' } else { ch };
+            if mapped.is_whitespace() {
+                if !prev_ws {
+                    if out.len() + 1 > max_bytes {
+                        break;
+                    }
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                let clen = mapped.len_utf8();
+                if out.len() + clen > max_bytes {
+                    break;
+                }
+                out.push(mapped);
+                prev_ws = false;
+            }
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    /// Encode (and AEAD-encrypt when `key` is `Some`) an `ASULMET1` packet.
+    pub fn encode_verified(&self, key: Option<&SessionKey>) -> Vec<u8> {
+        let title = Self::sanitize_field(&self.title, NOW_PLAYING_MAX_FIELD_BYTES);
+        let artist = Self::sanitize_field(&self.artist, NOW_PLAYING_MAX_FIELD_BYTES);
+        let mut body = Vec::with_capacity(2 + title.len() + artist.len());
+        body.push(title.len() as u8);
+        body.extend_from_slice(title.as_bytes());
+        body.push(artist.len() as u8);
+        body.extend_from_slice(artist.as_bytes());
+
+        let mut flags = if self.is_playing { NOW_PLAYING_FLAG_PLAYING } else { 0 };
+        if key.is_some() {
+            flags |= NOW_PLAYING_FLAG_ENCRYPTED;
+        }
+        let mut header = [0u8; NOW_PLAYING_HEADER_LEN];
+        header[0..8].copy_from_slice(NOW_PLAYING_MAGIC);
+        header[8..12].copy_from_slice(&self.seq.to_be_bytes());
+        header[12] = flags;
+        header[13] = 0;
+        header[14..16].copy_from_slice(&(body.len() as u16).to_be_bytes());
+
+        if let Some(k) = key {
+            let (nonce, tag) = k.encrypt_now_playing(&header, &mut body);
+            let mut out = Vec::with_capacity(
+                NOW_PLAYING_HEADER_LEN + crate::crypto::NOW_PLAYING_NONCE_LEN + body.len() + AEAD_TAG_LEN,
+            );
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&tag);
+            out
+        } else {
+            let mut out = Vec::with_capacity(NOW_PLAYING_HEADER_LEN + body.len());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&body);
+            out
+        }
+    }
+
+    /// Decode and verify (or AEAD-decrypt when `key` is `Some`) an `ASULMET1` packet.
+    /// Rejects plaintext downgrade when `key` is `Some`, and rejects encrypted
+    /// frames when `key` is `None`.
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        if buf.len() < NOW_PLAYING_HEADER_LEN || &buf[0..8] != NOW_PLAYING_MAGIC {
+            return None;
+        }
+        let header: [u8; NOW_PLAYING_HEADER_LEN] = buf[..NOW_PLAYING_HEADER_LEN].try_into().ok()?;
+        let seq = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        let flags = header[12];
+        if header[13] != 0 || (flags & !(NOW_PLAYING_FLAG_PLAYING | NOW_PLAYING_FLAG_ENCRYPTED)) != 0 {
+            return None;
+        }
+        let body_len = u16::from_be_bytes([header[14], header[15]]) as usize;
+        if !(2..=NOW_PLAYING_MAX_BODY_LEN).contains(&body_len) {
+            return None;
+        }
+        let is_encrypted = (flags & NOW_PLAYING_FLAG_ENCRYPTED) != 0;
+        if is_encrypted != key.is_some() {
+            return None;
+        }
+
+        let body: Vec<u8> = if let Some(k) = key {
+            let nonce_len = crate::crypto::NOW_PLAYING_NONCE_LEN;
+            let expected_len = NOW_PLAYING_HEADER_LEN + nonce_len + body_len + AEAD_TAG_LEN;
+            if buf.len() != expected_len {
+                return None;
+            }
+            let nonce: [u8; 12] = buf[NOW_PLAYING_HEADER_LEN..NOW_PLAYING_HEADER_LEN + nonce_len]
+                .try_into()
+                .ok()?;
+            let ct_start = NOW_PLAYING_HEADER_LEN + nonce_len;
+            let ct_end = ct_start + body_len;
+            let mut plain = buf[ct_start..ct_end].to_vec();
+            let tag: [u8; AEAD_TAG_LEN] = buf[ct_end..ct_end + AEAD_TAG_LEN].try_into().ok()?;
+            if !k.decrypt_now_playing(&header, &nonce, &mut plain, &tag) {
+                return None;
+            }
+            plain
+        } else {
+            if buf.len() != NOW_PLAYING_HEADER_LEN + body_len {
+                return None;
+            }
+            buf[NOW_PLAYING_HEADER_LEN..NOW_PLAYING_HEADER_LEN + body_len].to_vec()
+        };
+
+        let title_len = body[0] as usize;
+        if title_len > NOW_PLAYING_MAX_FIELD_BYTES || 1 + title_len >= body.len() {
+            return None;
+        }
+        let title_raw = core::str::from_utf8(&body[1..1 + title_len]).ok()?;
+        let artist_len = body[1 + title_len] as usize;
+        if artist_len > NOW_PLAYING_MAX_FIELD_BYTES || 2 + title_len + artist_len != body.len() {
+            return None;
+        }
+        let artist_raw = core::str::from_utf8(&body[2 + title_len..]).ok()?;
+        Some(Self {
+            seq,
+            is_playing: (flags & NOW_PLAYING_FLAG_PLAYING) != 0,
+            title: Self::sanitize_field(title_raw, NOW_PLAYING_MAX_FIELD_BYTES),
+            artist: Self::sanitize_field(artist_raw, NOW_PLAYING_MAX_FIELD_BYTES),
+        })
+    }
+}
+
 /// Wire extension capability negotiation magic (`ASULCAP1`).
 pub const CONTROL_MAGIC_CAPABILITY: &[u8; 8] = b"ASULCAP1";
 /// Current `ASULCAP1` capability negotiation protocol version.
@@ -2096,6 +2262,79 @@ mod tests {
                 assert_eq!(decoded.header_crc16, lut_crc);
             }
         }
+    }
+
+    #[test]
+    fn test_now_playing_packet_encrypted_confidentiality_and_auth() {
+        let key = SessionKey::from_pin("847291");
+        let wrong_key = SessionKey::from_pin("000000");
+        let pkt = NowPlayingPacket {
+            seq: 7,
+            is_playing: true,
+            title: "Midnight City — 音楽".to_string(),
+            artist: "M83".to_string(),
+        };
+
+        let wire = pkt.encode_verified(Some(&key));
+        assert_eq!(&wire[..8], NOW_PLAYING_MAGIC);
+        assert!(
+            !wire.windows(13).any(|w| w == b"Midnight City"),
+            "plaintext track title must never appear on the wire when PIN-encrypted"
+        );
+        assert!(
+            !wire.windows(3).any(|w| w == b"M83"),
+            "plaintext artist must never appear on the wire when PIN-encrypted"
+        );
+
+        let decoded = NowPlayingPacket::decode_verified(&wire, Some(&key)).expect("decrypt");
+        assert_eq!(decoded, pkt);
+
+        assert!(NowPlayingPacket::decode_verified(&wire, Some(&wrong_key)).is_none());
+        assert!(NowPlayingPacket::decode_verified(&wire, None).is_none());
+
+        let mut tampered_aad = wire.clone();
+        tampered_aad[11] ^= 0x01;
+        assert!(NowPlayingPacket::decode_verified(&tampered_aad, Some(&key)).is_none());
+
+        let mut tampered_ct = wire.clone();
+        let mid = NOW_PLAYING_HEADER_LEN + 14;
+        tampered_ct[mid] ^= 0xFF;
+        assert!(NowPlayingPacket::decode_verified(&tampered_ct, Some(&key)).is_none());
+
+        assert!(NowPlayingPacket::decode_verified(&wire[..wire.len() - 1], Some(&key)).is_none());
+
+        let open_wire = pkt.encode_verified(None);
+        assert_eq!(
+            NowPlayingPacket::decode_verified(&open_wire, None).expect("open decode"),
+            pkt
+        );
+        assert!(
+            NowPlayingPacket::decode_verified(&open_wire, Some(&key)).is_none(),
+            "client with PIN must reject unencrypted ASULMET1 downgrade"
+        );
+
+        let clear = NowPlayingPacket {
+            seq: 8,
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+        };
+        let clear_wire = clear.encode_verified(Some(&key));
+        assert_eq!(
+            NowPlayingPacket::decode_verified(&clear_wire, Some(&key)).expect("clear decode"),
+            clear
+        );
+
+        let long_unicode = NowPlayingPacket {
+            seq: 9,
+            is_playing: true,
+            title: "音".repeat(50),
+            artist: "a|b\nc\0d".to_string(),
+        };
+        let long_wire = long_unicode.encode_verified(Some(&key));
+        let long_dec = NowPlayingPacket::decode_verified(&long_wire, Some(&key)).expect("unicode");
+        assert!(long_dec.title.len() <= NOW_PLAYING_MAX_FIELD_BYTES);
+        assert_eq!(long_dec.artist, "a b c d");
     }
 
     #[test]

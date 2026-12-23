@@ -83,6 +83,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.audioshare.ultra.MainActivity
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffMonitor
 import kotlinx.coroutines.Dispatchers
@@ -432,6 +433,7 @@ private fun MainScreenContent(
         vm.resetTelemetry()
         prefs.edit().putString("last_host_addr", addr).apply()
         HostPinStore.savePin(prefs, addr, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         val intent = Intent(context, AudioEngineService::class.java).apply {
             putExtra("HOST_ADDR", addr)
             if (isUsb != null) putExtra("IS_USB", isUsb)
@@ -717,6 +719,7 @@ private fun MainScreenContent(
         vm.update { it.copy(hostAddress = cleanHost, pinCode = cleanPin) }
         prefs.edit().putString("last_host_addr", cleanHost).apply()
         HostPinStore.savePin(prefs, cleanHost, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         val snapNow = vm.uiState.value
         if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
             if (startPhoneMicInService()) {
@@ -1378,6 +1381,7 @@ private fun MainScreenContent(
                             val cleanPin = pin.trim().ifEmpty { HostPinStore.getPin(prefs, addr) }
                             vm.update { it.copy(hostAddress = addr, pinCode = cleanPin) }
                             prefs.edit().putString("last_host_addr", addr).apply()
+                            QuickConnectWidgetProvider.requestWidgetUpdate(context)
                             val snapNow = vm.uiState.value
                             if (snapNow.sharePhoneMic && !snapNow.castPhoneInternalAudio) {
                                 if (startPhoneMicInService()) {

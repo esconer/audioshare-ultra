@@ -489,6 +489,90 @@ fn select_best_mpris_player(candidates: &[MprisPlayerCandidate]) -> Option<&str>
 }
 
 #[cfg(target_os = "linux")]
+const DEFAULT_MPRIS_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[cfg(target_os = "linux")]
+fn run_linux_command_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const MAX_STDOUT_BYTES: usize = 16 * 1024;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    unsafe {
+        let fd = stdout.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+    let mut drain = |stdout: &mut std::process::ChildStdout, buf: &mut Vec<u8>| {
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_STDOUT_BYTES {
+                        let keep = n.min(MAX_STDOUT_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    loop {
+        drain(&mut stdout, &mut buf);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drain(&mut stdout, &mut buf);
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_dbus_call(
     backend: DbusMprisBackend,
     dest: &str,
@@ -497,19 +581,19 @@ fn run_dbus_call(
     gdbus_extra: &[&str],
     dbus_send_extra: &[&str],
 ) -> Option<String> {
-    let out = match backend {
-        DbusMprisBackend::Gdbus => Command::new("gdbus")
-            .args(["call", "--session", "--dest", dest, "--object-path", path, "--method", method])
-            .args(gdbus_extra)
-            .output()
-            .ok()?,
-        DbusMprisBackend::DbusSend => Command::new("dbus-send")
-            .args(["--session", &format!("--dest={dest}"), "--type=method_call", "--print-reply", path, method])
-            .args(dbus_send_extra)
-            .output()
-            .ok()?,
-    };
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    match backend {
+        DbusMprisBackend::Gdbus => {
+            let mut args = vec!["call", "--session", "--dest", dest, "--object-path", path, "--method", method];
+            args.extend_from_slice(gdbus_extra);
+            run_linux_command_bounded("gdbus", &args, DEFAULT_MPRIS_CONTROL_TIMEOUT)
+        }
+        DbusMprisBackend::DbusSend => {
+            let dest_arg = format!("--dest={dest}");
+            let mut args = vec!["--session", dest_arg.as_str(), "--type=method_call", "--print-reply", path, method];
+            args.extend_from_slice(dbus_send_extra);
+            run_linux_command_bounded("dbus-send", &args, DEFAULT_MPRIS_CONTROL_TIMEOUT)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -611,12 +695,9 @@ fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
         RemoteMediaCommand::PrevTrack => ("previous", "Previous", "XF86AudioPrev"),
         RemoteMediaCommand::None => return,
     };
-    // 1. Try playerctl first if installed.
-    let playerctl_ok = Command::new("playerctl")
-        .arg(action)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    // 1. Try playerctl first if installed (bounded timeout so D-Bus stalls never hang).
+    let playerctl_ok =
+        run_linux_command_bounded("playerctl", &[action], DEFAULT_MPRIS_CONTROL_TIMEOUT).is_some();
     if playerctl_ok {
         return;
     }
@@ -625,13 +706,10 @@ fn dispatch_remote_media_command_now(cmd: RemoteMediaCommand) {
     if dispatch_mpris_dbus(mpris_method) {
         return;
     }
-    // 3. Restrict xdotool fallback to X11 sessions only.
+    // 3. Restrict xdotool fallback to X11 sessions only (bounded timeout).
     let xdotool_ok = if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland") {
-        Command::new("xdotool")
-            .args(["key", xdotool_key])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        run_linux_command_bounded("xdotool", &["key", xdotool_key], DEFAULT_MPRIS_CONTROL_TIMEOUT)
+            .is_some()
     } else {
         false
     };

@@ -2485,31 +2485,6 @@ fn test_format_web_listener_url_and_client_count() {
     assert_eq!(format_web_listener_client_count(4), "4 browsers");
 }
 
-#[test]
-fn test_blend_aura_tint_fallback_and_clamping() {
-    use crate::state::blend_aura_tint;
-    let base = egui::Color32::from_rgba_unmultiplied(100, 100, 100, 220);
-
-    // None falls back cleanly to exact base color.
-    assert_eq!(blend_aura_tint(base, None, 0.5), base);
-    // Strength 0 keeps base; strength 1 matches target RGB while preserving alpha.
-    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), 0.0), base);
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 50]), 1.0),
-        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
-    );
-    // Out-of-range strengths are clamped safely.
-    assert_eq!(blend_aura_tint(base, Some([200, 0, 50]), -2.0), base);
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 50]), 5.0),
-        egui::Color32::from_rgba_unmultiplied(200, 0, 50, 220)
-    );
-    // 50% blend check.
-    assert_eq!(
-        blend_aura_tint(base, Some([200, 0, 100]), 0.5),
-        egui::Color32::from_rgba_unmultiplied(150, 50, 100, 220)
-    );
-}
 
 #[test]
 fn test_linux_tray_capability_detection_and_safe_fallback() {

@@ -787,25 +787,3 @@ pub(crate) fn format_firewall_status_pill(status: FirewallCheckStatus) -> &'stat
         FirewallCheckStatus::Blocked => "Needs Setup / Blocked",
     }
 }
-
-/// Softly blend an optional SMTC dominant album-art RGB color onto `base`.
-/// Falls back cleanly to `base` when `aura_rgb` is `None`.
-pub(crate) fn blend_aura_tint(
-    base: eframe::egui::Color32,
-    aura_rgb: Option<[u8; 3]>,
-    strength: f32,
-) -> eframe::egui::Color32 {
-    let Some([ar, ag, ab]) = aura_rgb else {
-        return base;
-    };
-    let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
-    let t = strength.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let lerp = |b: u8, a: u8| -> u8 {
-        (f32::from(b) * inv + f32::from(a) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    eframe::egui::Color32::from_rgba_unmultiplied(lerp(br, ar), lerp(bg, ag), lerp(bb, ab), ba)
-}
-

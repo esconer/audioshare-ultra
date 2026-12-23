@@ -229,8 +229,7 @@ fun LiveStageScreen(
     sidetoneGainPct: Int = 50,
     headsetConnected: Boolean = false,
     onToggleSidetone: (Boolean) -> Unit = {},
-    onSidetoneGainChange: (Int) -> Unit = {},
-    auraRgb: Int? = null
+    onSidetoneGainChange: (Int) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -399,8 +398,7 @@ fun LiveStageScreen(
                                         onOpenSpatial = onOpenSpatialSheet,
                                         onClearLocalMute = onClearLocalMute,
                                         onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                        onOpenManualPin = onOpenManualPin,
-                                        auraRgb = auraRgb
+                                        onOpenManualPin = onOpenManualPin
                                     )
                                 }
                                 Column(
@@ -452,8 +450,7 @@ fun LiveStageScreen(
                                 onOpenSpatial = onOpenSpatialSheet,
                                 onClearLocalMute = onClearLocalMute,
                                 onSwitchToUsbDirect = onSwitchToUsbDirect,
-                                onOpenManualPin = onOpenManualPin,
-                                auraRgb = auraRgb
+                                onOpenManualPin = onOpenManualPin
                             )
                             StreamFeelCard(
                                 streamPreset = streamPreset,

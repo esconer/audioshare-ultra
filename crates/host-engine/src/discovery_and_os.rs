@@ -393,91 +393,12 @@ pub fn beacon_payload_with_metadata(
     stream_port: u16,
     encrypted: bool,
     mac: Option<&str>,
-    now_playing: Option<&NowPlayingMetadata>,
+    _now_playing: Option<&NowPlayingMetadata>,
 ) -> String {
-    let mut payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
-    let Some(meta) = now_playing else {
-        return payload;
-    };
-    let sanitized = NowPlayingMetadata::sanitized(&meta.title, &meta.artist, meta.is_playing);
-    if sanitized.is_empty() {
-        return payload;
-    }
-
-    const TITLE_KEY: &str = "|np_title=";
-    const ARTIST_KEY: &str = "|np_artist=";
-    let state_field = format!("|np_state={}", u8::from(sanitized.is_playing));
-
-    let Some(mut remaining) = MAX_BEACON_PAYLOAD_BYTES.checked_sub(payload.len()) else {
-        return payload;
-    };
-    if remaining <= state_field.len() {
-        return payload;
-    }
-    remaining -= state_field.len();
-
-    let (fit_title, fit_artist) = match (!sanitized.title.is_empty(), !sanitized.artist.is_empty()) {
-        (true, true) => {
-            let full_title_len = TITLE_KEY.len() + sanitized.title.len();
-            if full_title_len <= remaining {
-                let artist_budget = remaining - full_title_len;
-                let artist_slice = if artist_budget > ARTIST_KEY.len() {
-                    truncate_utf8_bytes(&sanitized.artist, artist_budget - ARTIST_KEY.len())
-                } else {
-                    ""
-                };
-                (sanitized.title.as_str(), artist_slice)
-            } else if remaining > TITLE_KEY.len() {
-                (
-                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
-                    "",
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (true, false) => {
-            if remaining > TITLE_KEY.len() {
-                (
-                    truncate_utf8_bytes(&sanitized.title, remaining - TITLE_KEY.len()),
-                    "",
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (false, true) => {
-            if remaining > ARTIST_KEY.len() {
-                (
-                    "",
-                    truncate_utf8_bytes(&sanitized.artist, remaining - ARTIST_KEY.len()),
-                )
-            } else {
-                ("", "")
-            }
-        }
-        (false, false) => ("", ""),
-    };
-
-    if fit_title.is_empty() && fit_artist.is_empty() {
-        return payload;
-    }
-
-    payload.push_str(&state_field);
-    if !fit_title.is_empty() {
-        payload.push_str(TITLE_KEY);
-        payload.push_str(fit_title);
-    }
-    if !fit_artist.is_empty() {
-        payload.push_str(ARTIST_KEY);
-        payload.push_str(fit_artist);
-    }
-    if let Some(rgb) = meta.aura_rgb {
-        let rgb_field = format!("|np_rgb={}", crate::media_metadata::format_aura_rgb_hex(rgb));
-        if payload.len() + rgb_field.len() <= MAX_BEACON_PAYLOAD_BYTES {
-            payload.push_str(&rgb_field);
-        }
-    }
+    // Plaintext Now-Playing metadata is intentionally omitted from LAN
+    // discovery beacons to prevent passive LAN sniffing and broadcast bloat.
+    // Connected clients receive track updates over encrypted unicast ASULMET1.
+    let payload = beacon_payload_with_mac(host_label, stream_port, encrypted, mac);
     debug_assert!(payload.len() <= MAX_BEACON_PAYLOAD_BYTES);
     payload
 }
@@ -515,7 +436,8 @@ pub type ParsedBeaconFields<'a> = (&'a str, u16, bool, Option<String>, Option<No
 /// "Now Playing" metadata attributes.
 pub fn parse_beacon_fields_with_metadata(rest: &str) -> Option<ParsedBeaconFields<'_>> {
     let (hostname, port, encrypted, mac) = parse_beacon_fields_with_mac(rest)?;
-    let now_playing = NowPlayingMetadata::from_beacon_fields(rest);
+    // Plaintext np_* beacon fields are ignored; metadata arrives via authenticated ASULMET1.
+    let now_playing: Option<NowPlayingMetadata> = None;
     Some((hostname, port, encrypted, mac, now_playing))
 }
 
@@ -4947,15 +4869,17 @@ mod tests {
             Some("d4-5d-64-11-22-33"),
             Some(&meta),
         );
+        // Plaintext Now-Playing metadata must never be broadcast in LAN beacons.
         assert_eq!(
             payload,
-            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33|np_state=1|np_title=Instant Crush  Live|np_artist=Daft Punk"
+            "ASULTRA_BEACON|Studio-PC|65530|1|mac=D4:5D:64:11:22:33"
         );
+        assert!(!payload.contains("np_title="));
+        assert!(!payload.contains("np_artist="));
+        assert!(!payload.contains("np_state="));
         let rest = payload.strip_prefix(BEACON_PREFIX).unwrap();
 
-        // v1.1.x legacy 3-field parser ignores trailing mac & np_* attributes.
         assert_eq!(parse_beacon_fields(rest), Some(("Studio-PC", 65530, true)));
-        // MAC-only parser ignores trailing np_* attributes.
         assert_eq!(
             parse_beacon_fields_with_mac(rest),
             Some((
@@ -4965,7 +4889,6 @@ mod tests {
                 Some("D4:5D:64:11:22:33".to_string())
             ))
         );
-        // Full v1.2 parser extracts all fields cleanly.
         assert_eq!(
             parse_beacon_fields_with_metadata(rest),
             Some((
@@ -4973,7 +4896,7 @@ mod tests {
                 65530,
                 true,
                 Some("D4:5D:64:11:22:33".to_string()),
-                Some(meta),
+                None,
             ))
         );
 
@@ -4991,7 +4914,6 @@ mod tests {
             title: "Song | Name\r\n".to_string(),
             artist: "Artist\x00".to_string(),
             is_playing: true,
-            aura_rgb: None,
         }));
         assert_eq!(
             telemetry.now_playing(),
@@ -4999,7 +4921,6 @@ mod tests {
                 title: "Song  Name".to_string(),
                 artist: "Artist".to_string(),
                 is_playing: true,
-                aura_rgb: None,
             })
         );
 
@@ -5008,7 +4929,6 @@ mod tests {
             title: "|||".to_string(),
             artist: "\n\r".to_string(),
             is_playing: false,
-            aura_rgb: None,
         }));
         assert_eq!(telemetry.now_playing(), None);
     }
@@ -5036,7 +4956,7 @@ mod tests {
         assert_eq!(parse_beacon_fields(rest), Some(("Studio-Workstation-Main", 65530, true)));
         let (_, _, _, mac, np) = parse_beacon_fields_with_metadata(rest).unwrap();
         assert_eq!(mac, Some("AA:BB:CC:11:22:33".to_string()));
-        assert!(np.is_some());
+        assert_eq!(np, None);
 
         // Multi-byte UTF-8 (CJK + 4-byte emoji) must stay <= 255 bytes on clean char boundaries.
         let cjk_title = "夜に駆ける東京サウンドテスト🎵🎧".repeat(5);
@@ -5060,7 +4980,7 @@ mod tests {
         assert_eq!(parse_beacon_fields(rest_utf8), Some(("Studio-PC", 65530, true)));
         let (_, _, _, mac_utf8, np_utf8) = parse_beacon_fields_with_metadata(rest_utf8).unwrap();
         assert_eq!(mac_utf8, Some("D4:5D:64:AA:BB:CC".to_string()));
-        assert!(np_utf8.is_some());
+        assert_eq!(np_utf8, None);
 
         // When host_label + MAC leaves insufficient room for np_*, np_* must be omitted cleanly.
         let huge_label = "H".repeat(220);

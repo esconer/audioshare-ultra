@@ -475,6 +475,25 @@ pub fn android_fill_telemetry_into(out: &mut [i64]) -> bool {
     true
 }
 
+/// Return the latest authenticated/decrypted `ASULMET1` Now-Playing metadata
+/// from the active client session formatted as `"state|title|artist"`
+/// (`state` is `"1"` for playing, `"0"` for paused), or `""` when disconnected
+/// or cleared.
+pub fn android_get_client_now_playing() -> String {
+    let guard = GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner());
+    let Some(ref c) = *guard else {
+        return String::new();
+    };
+    let Some(np) = c.telemetry.now_playing() else {
+        return String::new();
+    };
+    let clean = |s: &str| -> String {
+        s.chars().filter(|&ch| !ch.is_control() && ch != '|').collect()
+    };
+    let state = if np.is_playing { "1" } else { "0" };
+    format!("{}|{}|{}", state, clean(&np.title), clean(&np.artist))
+}
+
 pub fn android_collect_telemetry() -> [i64; ANDROID_TELEMETRY_LEN] {
     let mut stats = [0i64; ANDROID_TELEMETRY_LEN];
     if let Some(ref c) = *GLOBAL_ANDROID_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
@@ -588,6 +607,14 @@ pub mod android_native {
             let t = v.trim();
             (!t.is_empty()).then(|| t.to_string())
         })
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetClientNowPlaying(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jstring_or_null(&env, android_get_client_now_playing())
     }
 
     #[no_mangle]

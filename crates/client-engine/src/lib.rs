@@ -35,6 +35,7 @@ use audioshare_protocol::wire::{
     ClientFeedbackPacket, CodecMode, HostStatePacket, ParsedPacket, WireError, WireHeader,
     CAPABILITY_LEN, CAP_CIPHER_AES128_GCM, CONTROL_FEEDBACK_LEN, CONTROL_FEEDBACK_MAGIC,
     CONTROL_MAGIC_CAPABILITY, HEADER_AAD_LEN, HEADER_LEN, HOST_STATE_LEN, HOST_STATE_MAGIC,
+    NOW_PLAYING_HEADER_LEN, NOW_PLAYING_MAGIC, NowPlayingPacket,
     MAC_TAG_LEN,
 };
 use audioshare_protocol::{
@@ -818,6 +819,7 @@ impl ClientEngine {
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
             packet_trace_enabled: AtomicBool::new(true),
+            now_playing: Mutex::new(None),
         });
 
         let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
@@ -1504,6 +1506,7 @@ impl ClientEngine {
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
         let mut last_host_state_seq: u32 = 0;
+        let mut last_now_playing_seq: u32 = 0;
         let mut host_state_rev: u16 = 0;
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
@@ -1584,6 +1587,10 @@ impl ClientEngine {
                 negotiated_caps = 0;
                 preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
                 last_host_state_seq = 0;
+
+                last_now_playing_seq = 0;
+
+                telemetry.set_now_playing(None);
                 last_feedback = pass_now
                     .checked_sub(Duration::from_secs(1))
                     .unwrap_or(pass_now);
@@ -1651,6 +1658,29 @@ impl ClientEngine {
                                                 ),
                                                 Ordering::Release,
                                             );
+                                        }
+                                    }
+                                    None => {
+                                        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            } else if len >= NOW_PLAYING_HEADER_LEN && &recv_buf[..8] == NOW_PLAYING_MAGIC {
+                                match NowPlayingPacket::decode_verified(
+                                    &recv_buf[..len],
+                                    active_key.as_ref(),
+                                ) {
+                                    Some(np) => {
+                                        if should_accept_host_state_seq(last_now_playing_seq, np.seq) {
+                                            last_now_playing_seq = np.seq;
+                                            if np.title.is_empty() && np.artist.is_empty() {
+                                                telemetry.set_now_playing(None);
+                                            } else {
+                                                telemetry.set_now_playing(Some(ClientNowPlaying {
+                                                    title: np.title,
+                                                    artist: np.artist,
+                                                    is_playing: np.is_playing,
+                                                }));
+                                            }
                                         }
                                     }
                                     None => {
@@ -1935,6 +1965,10 @@ impl ClientEngine {
             let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
             if silence_blackout_now {
                 last_host_state_seq = 0;
+
+                last_now_playing_seq = 0;
+
+                telemetry.set_now_playing(None);
             }
             let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
                 || silence_blackout_now
@@ -2184,6 +2218,10 @@ impl ClientEngine {
                                 );
                             }
                             last_host_state_seq = 0;
+
+                            last_now_playing_seq = 0;
+
+                            telemetry.set_now_playing(None);
                             fb_bytes = build_post_rebind_feedback(
                                 fb,
                                 &mut feedback_seq,
@@ -2438,6 +2476,29 @@ impl ClientEngine {
                     }
                     continue;
                 }
+                // Handle authenticated/encrypted Host -> Client Now-Playing metadata (`ASULMET1`)
+                if len >= NOW_PLAYING_HEADER_LEN && &recv_buf[..8] == NOW_PLAYING_MAGIC {
+                    match NowPlayingPacket::decode_verified(&recv_buf[..len], active_key.as_ref()) {
+                        Some(np) => {
+                            if should_accept_host_state_seq(last_now_playing_seq, np.seq) {
+                                last_now_playing_seq = np.seq;
+                                if np.title.is_empty() && np.artist.is_empty() {
+                                    telemetry.set_now_playing(None);
+                                } else {
+                                    telemetry.set_now_playing(Some(ClientNowPlaying {
+                                        title: np.title,
+                                        artist: np.artist,
+                                        is_playing: np.is_playing,
+                                    }));
+                                }
+                            }
+                        }
+                        None => {
+                            telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
                 // Handle authenticated Host -> Client capability negotiation ACK (`ASULCAP1`)
                 if len >= 8 && &recv_buf[..8] == CONTROL_MAGIC_CAPABILITY {
                     if let Some(caps) =
@@ -2588,6 +2649,10 @@ impl ClientEngine {
                                 } else {
                                     telemetry.stream_resyncs.fetch_add(1, Ordering::Relaxed);
                                     last_host_state_seq = 0;
+
+                                    last_now_playing_seq = 0;
+
+                                    telemetry.set_now_playing(None);
                                     audioshare_protocol::diagnostics::warn(
                                         "client-rx",
                                         format!(
@@ -3139,6 +3204,10 @@ impl ClientEngine {
                                 ),
                             );
                             last_host_state_seq = 0;
+
+                            last_now_playing_seq = 0;
+
+                            telemetry.set_now_playing(None);
                             trace_tracker.reset_sequence_epoch();
                             reset_on_plc_burst_resync(
                                 &telemetry,

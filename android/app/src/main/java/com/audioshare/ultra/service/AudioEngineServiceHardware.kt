@@ -47,6 +47,7 @@ import android.view.KeyEvent
 import androidx.annotation.RequiresApi
 import com.audioshare.ultra.ui.AudioOutputRoute
 import com.audioshare.ultra.ui.RouteAudioProfile
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 
 internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean) {
     val cleanTitle = sanitizeMetadataText(title)
@@ -60,6 +61,8 @@ internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: 
     }
     currentTrackTitle = cleanTitle
     currentTrackArtist = cleanArtist
+    AudioEngineService.activeTrackTitle = cleanTitle
+    AudioEngineService.activeTrackArtist = cleanArtist
 
     val displayTitle = cleanTitle.ifBlank { "AudioShare Ultra" }
     val displayArtist = cleanArtist.ifBlank { "PC Audio" }
@@ -70,6 +73,7 @@ internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: 
             .build()
     )
     updateMediaSessionPlaybackState(isPlaying)
+    QuickConnectWidgetProvider.requestWidgetUpdate(this)
 
     if (foregroundStarted && (isStreaming || isClientConnecting)) {
         val nowMs = SystemClock.elapsedRealtime()
@@ -197,7 +201,7 @@ internal fun AudioEngineService.setupHardwareBluetoothMediaSession() {
         })
         isActive = true
         }
-        updateMediaSessionPlaybackState(true)
+        updateMediaSessionPlaybackState(false)
     }.onFailure { err ->
         Log.w("AudioEngineService", "MediaSession setup skipped: ${err.message}")
         runCatching { mediaSession?.release() }

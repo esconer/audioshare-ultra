@@ -8,6 +8,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.audioshare.ultra.service.AudioEngineService
+import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 import com.audioshare.ultra.service.SnapshotExportResult
 import com.audioshare.ultra.service.UsbHandoffCandidate
 import com.audioshare.ultra.service.UsbHandoffMonitor
@@ -408,6 +409,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
 
         prefs.edit().putString("last_host_addr", targetAddr).apply()
         HostPinStore.savePin(prefs, targetAddr, cleanPin)
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
 
         runCatching {
             AudioEngineService.nativeSetStartupPreferences(

@@ -1,5 +1,15 @@
 use super::*;
 
+/// Authenticated/decrypted Host -> Client Now-Playing text metadata received
+/// over `ASULMET1` (never touched by the real-time audio callback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub is_playing: bool,
+}
+
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClientConfig {
     pub server_addr: SocketAddr,
@@ -822,6 +832,8 @@ pub struct ClientTelemetry {
     /// default (with 32-entry RX-thread batching to cut mutex RMWs by 32×) so
     /// out-of-the-box CSV export always works; callers may opt out with `false`.
     pub packet_trace_enabled: AtomicBool,
+    /// Authenticated/decrypted Host -> Client Now-Playing metadata (`ASULMET1`).
+    pub(crate) now_playing: Mutex<Option<ClientNowPlaying>>,
 }
 
 impl ClientTelemetry {
@@ -883,7 +895,22 @@ impl ClientTelemetry {
             scan_shield_us: AtomicU32::new(0),
             work_duration_p95_us: AtomicU64::new(0),
             packet_trace_enabled: AtomicBool::new(true),
+            now_playing: Mutex::new(None),
         }
+    }
+
+    /// Return the latest authenticated/decrypted Now-Playing track metadata.
+    pub fn now_playing(&self) -> Option<ClientNowPlaying> {
+        self.now_playing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update or clear the authenticated/decrypted Now-Playing track metadata.
+    pub fn set_now_playing(&self, np: Option<ClientNowPlaying>) {
+        let cleaned = np.filter(|m| !m.title.is_empty() || !m.artist.is_empty());
+        *self.now_playing.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
     /// Returns whether live packet-arrival tracing is currently enabled.

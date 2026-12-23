@@ -17,7 +17,8 @@ use audioshare_protocol::opus_codec::{OpusFrameSize, OpusStreamEncoder, MAX_OPUS
 use audioshare_protocol::wire::{
     local_supported_caps, negotiate_capabilities, negotiate_cipher_suite,
     pack_datagram_with_capabilities, CapabilityPacket, CodecMode, FeedbackReplayWindow,
-    HostStatePacket, StreamPreset, WireHeader, CAPABILITY_LEN, CAP_EXT_NEGOTIATION, HEADER_LEN,
+    HostStatePacket, NowPlayingPacket, StreamPreset, WireHeader, CAPABILITY_LEN,
+    CAP_EXT_NEGOTIATION, HEADER_LEN,
     HOST_STATE_LEN, MAC_TAG_LEN,
 };
 #[cfg(test)]
@@ -1808,6 +1809,41 @@ pub(crate) fn send_host_state_packet(
     };
     let mut raw = [0u8; HOST_STATE_LEN];
     pkt.encode_signed(active_key, &mut raw);
+    if targets.len() == 1 {
+        let _ = socket.send_to(&raw, targets[0]);
+    } else {
+        let mut ignored_outcomes = Vec::new();
+        let _ = send_batch_with_thread_local(socket, &raw, targets, false, &mut ignored_outcomes);
+    }
+}
+
+/// Send an authenticated (and AEAD-encrypted when PIN is active) `ASULMET1`
+/// Now-Playing metadata packet unicast to connected clients only.
+pub(crate) fn send_now_playing_packet(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    active_key: Option<&SessionKey>,
+    now_playing: Option<&crate::media_metadata::NowPlayingMetadata>,
+    meta_seq: u32,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let pkt = match now_playing {
+        Some(np) => NowPlayingPacket {
+            seq: meta_seq,
+            is_playing: np.is_playing,
+            title: np.title.clone(),
+            artist: np.artist.clone(),
+        },
+        None => NowPlayingPacket {
+            seq: meta_seq,
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+        },
+    };
+    let raw = pkt.encode_verified(active_key);
     if targets.len() == 1 {
         let _ = socket.send_to(&raw, targets[0]);
     } else {

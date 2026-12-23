@@ -528,6 +528,7 @@ impl HostEngine {
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(discovery_and_os::detect_primary_mac_address()),
             now_playing: Mutex::new(None),
+            now_playing_version: AtomicU64::new(0),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),
@@ -1409,6 +1410,9 @@ impl HostEngine {
             telemetry.host_gaming_lock.load(Ordering::Relaxed),
         );
         let mut host_state_repeat_at: Option<Instant> = None;
+        let mut now_playing_seq: u32 = 0;
+        let mut last_now_playing_version: u64 = 0;
+        let mut now_playing_repeat_at: Option<Instant> = None;
         let mut legacy_gaming_lock_suppress_until: Option<Instant> = None;
 
         // Hoist large RT TX scratch buffers outside the 2.5-5 ms tick loop so
@@ -1490,6 +1494,35 @@ impl HostEngine {
                         host_state_seq,
                     );
                     ever_sent_host_state = true;
+                }
+            }
+
+            let cur_np_ver = telemetry.now_playing_version();
+            if cur_np_ver != last_now_playing_version {
+                last_now_playing_version = cur_np_ver;
+                now_playing_seq = now_playing_seq.wrapping_add(1).max(1);
+                if !cached_targets.is_empty() {
+                    let np = telemetry.now_playing();
+                    send_now_playing_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        np.as_ref(),
+                        now_playing_seq,
+                    );
+                    now_playing_repeat_at = Some(tick_now + Duration::from_millis(120));
+                }
+            } else if now_playing_repeat_at.is_some_and(|at| tick_now >= at) {
+                now_playing_repeat_at = None;
+                if !cached_targets.is_empty() && now_playing_seq > 0 {
+                    let np = telemetry.now_playing();
+                    send_now_playing_packet(
+                        &socket,
+                        &cached_targets,
+                        active_key_cache.as_ref(),
+                        np.as_ref(),
+                        now_playing_seq,
+                    );
                 }
             }
 
@@ -1874,6 +1907,15 @@ impl HostEngine {
                             host_state_seq,
                         );
                         ever_sent_host_state = true;
+                        if let Some(np) = telemetry.now_playing() {
+                            send_now_playing_packet(
+                                &socket,
+                                &[src_addr],
+                                active_key_cache.as_ref(),
+                                Some(&np),
+                                telemetry.now_playing_version().min(u32::MAX as u64).max(1) as u32,
+                            );
+                        }
                         audioshare_protocol::diagnostics::info(
                             "host-clients",
                             format!(

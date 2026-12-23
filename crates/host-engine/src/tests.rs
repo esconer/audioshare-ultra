@@ -6136,56 +6136,24 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
 }
 
 #[test]
-fn test_beacon_payload_aura_rgb_respects_255_byte_cap() {
+fn test_beacon_payload_never_leaks_plaintext_now_playing() {
     use crate::discovery_and_os::{beacon_payload_with_metadata, MAX_BEACON_PAYLOAD_BYTES};
     use crate::media_metadata::NowPlayingMetadata;
 
-    let short_meta = NowPlayingMetadata::sanitized("Midnight", "M83", true)
-        .with_aura_rgb(Some([0x14, 0xC8, 0xDC]));
-    let short_beacon = beacon_payload_with_metadata(
+    let meta = NowPlayingMetadata::sanitized("Secret Track", "Private Artist", true);
+    let beacon = beacon_payload_with_metadata(
         "Studio-PC",
         65530,
         true,
         Some("AA:BB:CC:11:22:33"),
-        Some(&short_meta),
+        Some(&meta),
     );
-    assert!(short_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES);
-    assert!(short_beacon.contains("|np_rgb=14C8DC"), "beacon={short_beacon}");
-    let body = short_beacon
-        .split_once('|')
-        .map(|(_, rest)| rest)
-        .unwrap_or(&short_beacon);
-    let _ = body;
-    // Strip leading protocol prefix (e.g. "AUDIOSHARE_ULTRA_HOST|") before parsing.
-    let parsed = NowPlayingMetadata::from_beacon_fields(
-        short_beacon
-            .split_once(':')
-            .map(|(_, r)| r)
-            .unwrap_or(&short_beacon),
-    )
-    .expect("parse aura_rgb from beacon");
-    assert_eq!(parsed.aura_rgb, Some([0x14, 0xC8, 0xDC]));
-
-    // Very long metadata must NEVER exceed 255 bytes even with aura_rgb present.
-    let long_meta = NowPlayingMetadata::sanitized(
-        &"A".repeat(80),
-        &"B".repeat(80),
-        true,
-    )
-    .with_aura_rgb(Some([0xFF, 0x80, 0x00]));
-    let long_beacon = beacon_payload_with_metadata(
-        "VeryLongWorkstationHostname",
-        65530,
-        true,
-        Some("AA:BB:CC:DD:EE:FF"),
-        Some(&long_meta),
-    );
-    assert!(
-        long_beacon.len() <= MAX_BEACON_PAYLOAD_BYTES,
-        "len={} exceeded {}",
-        long_beacon.len(),
-        MAX_BEACON_PAYLOAD_BYTES
-    );
+    assert!(beacon.len() <= MAX_BEACON_PAYLOAD_BYTES);
+    assert!(!beacon.contains("Secret Track"));
+    assert!(!beacon.contains("Private Artist"));
+    assert!(!beacon.contains("np_state="));
+    assert!(!beacon.contains("np_rgb="));
+    assert_eq!(beacon, "ASULTRA_BEACON|Studio-PC|65530|1|mac=AA:BB:CC:11:22:33");
 }
 
 #[test]

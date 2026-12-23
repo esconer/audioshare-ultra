@@ -264,6 +264,7 @@ pub struct HostTelemetry {
     /// Optional sanitized "Now Playing" text metadata (SMTC/MPRIS2)
     /// advertised in discovery beacons when present.
     pub(crate) now_playing: Mutex<Option<media_metadata::NowPlayingMetadata>>,
+    pub(crate) now_playing_version: AtomicU64,
     pub host_vu_peak_pct: AtomicU8,
     pub active_clients_count: AtomicU8,
     /// Max genuine Bluetooth A2DP delay (for the BT banner and video lip-sync).
@@ -348,6 +349,7 @@ impl Default for HostTelemetry {
             virtual_speaker_active: AtomicBool::new(false),
             host_mac_address: Mutex::new(None),
             now_playing: Mutex::new(None),
+            now_playing_version: AtomicU64::new(0),
             host_vu_peak_pct: AtomicU8::new(0),
             active_clients_count: AtomicU8::new(0),
             max_client_bt_delay_ms: AtomicU16::new(0),
@@ -449,13 +451,25 @@ impl HostTelemetry {
             .clone()
     }
 
+    /// Lock-free monotonic version counter bumped whenever `now_playing` changes.
+    #[inline]
+    pub fn now_playing_version(&self) -> u64 {
+        self.now_playing_version.load(Ordering::Acquire)
+    }
+
     /// Update or clear the cached "Now Playing" text metadata, sanitizing
-    /// fields and dropping empty entries so beacons stay compact and safe.
+    /// fields and dropping empty entries. Bumps `now_playing_version` only when
+    /// the sanitized value actually changed so the control plane broadcasts
+    /// `ASULMET1` strictly on edge transitions.
     pub fn set_now_playing(&self, metadata: Option<media_metadata::NowPlayingMetadata>) {
         let sanitized = metadata
             .map(|m| media_metadata::NowPlayingMetadata::sanitized(&m.title, &m.artist, m.is_playing))
             .filter(|m| !m.is_empty());
-        *self.now_playing.lock().unwrap_or_else(|e| e.into_inner()) = sanitized;
+        let mut guard = self.now_playing.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != sanitized {
+            *guard = sanitized;
+            self.now_playing_version.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Pasteable one-line snapshot of the sender side for diagnostics reports.

@@ -50,6 +50,9 @@ const FEEDBACK_MAC_DOMAIN: &[u8] = b"ASULCTR3-MAC";
 const HOST_STATE_MAC_DOMAIN: &[u8] = b"ASULHST3-MAC";
 const HANDSHAKE_MAC_DOMAIN: &[u8] = b"ASULHSK3-MAC";
 const AES128_GCM_KEY_DOMAIN: &[u8] = b"ASUL-AES128GCM-KEY-v1";
+const NOW_PLAYING_KEY_DOMAIN: &[u8] = b"ASULMET1-KEY-v1";
+/// Nonce length for AEAD-encrypted host-to-client Now-Playing packets (`ASULMET1`).
+pub const NOW_PLAYING_NONCE_LEN: usize = 12;
 
 /// Per-session nonce salt length (also transmitted in the AEAD trailer).
 pub const NONCE_SALT_LEN: usize = 4;
@@ -531,6 +534,74 @@ impl SessionKey {
     ) -> bool {
         let expected = self.sign_host_state(body_16, state_seq);
         bool::from(expected.ct_eq(tag))
+    }
+
+    fn derive_now_playing_cipher(&self) -> ChaCha20Poly1305 {
+        let mut hasher = Sha256::new();
+        hasher.update(NOW_PLAYING_KEY_DOMAIN);
+        hasher.update(self.key);
+        let subkey = hasher.finalize();
+        ChaCha20Poly1305::new((&subkey[..]).into())
+    }
+
+    fn generate_now_playing_nonce() -> [u8; NOW_PLAYING_NONCE_LEN] {
+        let mut nonce = [0u8; NOW_PLAYING_NONCE_LEN];
+        if getrandom::getrandom(&mut nonce).is_err() || nonce == [0u8; NOW_PLAYING_NONCE_LEN] {
+            static NP_NONCE_FALLBACK: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = NP_NONCE_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let mut hasher = Sha256::new();
+            hasher.update(NOW_PLAYING_KEY_DOMAIN);
+            hasher.update(seq.to_be_bytes());
+            hasher.update(std::process::id().to_be_bytes());
+            hasher.update(nanos.to_be_bytes());
+            let digest = hasher.finalize();
+            nonce.copy_from_slice(&digest[..NOW_PLAYING_NONCE_LEN]);
+            if nonce == [0u8; NOW_PLAYING_NONCE_LEN] {
+                nonce[0] = 1;
+            }
+        }
+        nonce
+    }
+
+    /// AEAD-encrypt a Host -> Client `ASULMET1` metadata body in place using a
+    /// domain-separated ChaCha20-Poly1305 subkey and a fresh 96-bit nonce.
+    /// The 16-byte wire header is authenticated as AAD.
+    pub fn encrypt_now_playing(
+        &self,
+        aad_header: &[u8; 16],
+        body: &mut [u8],
+    ) -> ([u8; NOW_PLAYING_NONCE_LEN], [u8; AEAD_TAG_LEN]) {
+        let cipher = self.derive_now_playing_cipher();
+        let nonce_bytes = Self::generate_now_playing_nonce();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, aad_header, body)
+            .expect("ChaCha20-Poly1305 metadata encryption");
+        let mut tag_bytes = [0u8; AEAD_TAG_LEN];
+        tag_bytes.copy_from_slice(tag.as_slice());
+        (nonce_bytes, tag_bytes)
+    }
+
+    /// AEAD-decrypt and authenticate a Host -> Client `ASULMET1` metadata body
+    /// in place. Returns `false` on any key, nonce, AAD, or ciphertext mismatch.
+    pub fn decrypt_now_playing(
+        &self,
+        aad_header: &[u8; 16],
+        nonce_bytes: &[u8; NOW_PLAYING_NONCE_LEN],
+        body: &mut [u8],
+        tag_bytes: &[u8; AEAD_TAG_LEN],
+    ) -> bool {
+        let cipher = self.derive_now_playing_cipher();
+        let nonce = Nonce::from_slice(nonce_bytes);
+        let tag = Tag::from_slice(tag_bytes);
+        cipher
+            .decrypt_in_place_detached(nonce, aad_header, body, tag)
+            .is_ok()
     }
 
     /// Compute a domain-separated 128-bit truncated HMAC-SHA256 tag over a
