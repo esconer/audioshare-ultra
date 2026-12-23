@@ -499,6 +499,28 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         external fun nativeStopPhoneMic()
 
         @JvmStatic
+        external fun nativeSetPhoneMicProcessingConfig(
+            pickupMode: Int,
+            gateThresholdDb: Int,
+            rnnoiseEnabled: Boolean
+        )
+
+        @JvmStatic
+        external fun nativeGetPhoneMicProcessingConfig(): Long
+
+        fun syncPhoneMicProcessingConfig(
+            pickupMode: Int,
+            gateThresholdDb: Int,
+            rnnoiseEnabled: Boolean
+        ) {
+            val clampedMode = pickupMode.coerceIn(0, 3)
+            val clampedDb = gateThresholdDb.coerceIn(-65, -30)
+            runCatching {
+                nativeSetPhoneMicProcessingConfig(clampedMode, clampedDb, rnnoiseEnabled)
+            }
+        }
+
+        @JvmStatic
         external fun nativeSetMicSidetoneConfig(
             enabled: Boolean,
             gainPct: Int,
@@ -1309,6 +1331,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                         this,
                         prefs.getBoolean("sidetone_enabled", false),
                         prefs.getInt("sidetone_gain_pct", 50)
+                    )
+                    syncPhoneMicProcessingConfig(
+                        prefs.getInt("mic_pickup_mode", 0),
+                        prefs.getInt("mic_gate_threshold_db", -45),
+                        prefs.getBoolean("mic_rnnoise_enabled", false)
                     )
                 }
                 mainHandler.post {

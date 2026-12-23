@@ -2,7 +2,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,12 @@ use audioshare_protocol::lpc_lossless::{
     MAX_LOSSLESS_SUBFRAME_BYTES,
 };
 use audioshare_protocol::opus_codec::{OpusRedHistory, OpusStreamEncoder};
+use audioshare_protocol::sync_and_eq::{
+    MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
+};
 use audioshare_protocol::wire::{
-    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, WireHeader,
-    CONTROL_FEEDBACK_MAGIC,
+    pack_datagram_with_key, ClientFeedbackPacket, CodecMode, FeedbackReplayWindow, MicConfigPacket,
+    WireHeader, CONTROL_FEEDBACK_MAGIC, MIC_CONFIG_LEN, MIC_CONFIG_MAGIC,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 
@@ -33,6 +36,145 @@ use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_STEREO_SAMPLES};
 pub(crate) static PARTY_DESIRED_CODEC_PROFILE: AtomicU8 = AtomicU8::new(0);
 /// User-selected Party compressed bitrate in kbps (64..=320, default 256).
 pub(crate) static PARTY_DESIRED_BITRATE_KBPS: AtomicU16 = AtomicU16::new(256);
+
+/// Phone -> PC Virtual Mic processing config synced over port 65532 (`ASULMIC1`).
+pub(crate) static PHONE_MIC_CFG_PICKUP_MODE: AtomicU8 = AtomicU8::new(0);
+pub(crate) static PHONE_MIC_CFG_GATE_DB: AtomicI8 = AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB);
+pub(crate) static PHONE_MIC_CFG_RNNOISE: AtomicBool = AtomicBool::new(false);
+/// Incremented when Android UI changes mic processing config (triggers TX to PC).
+pub(crate) static PHONE_MIC_CFG_TX_GEN: AtomicU64 = AtomicU64::new(0);
+/// Incremented when PC host echoes an updated mic processing config (triggers Android UI sync).
+pub(crate) static PHONE_MIC_CFG_HOST_GEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic epoch for lock-free local-edit debounce across UDP and USB TCP echo readers.
+static PHONE_MIC_CFG_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Timestamp (ms since `PHONE_MIC_CFG_EPOCH`, +1 so 0 means none) of the last local Android edit.
+pub(crate) static PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mic_cfg_now_ms() -> u64 {
+    let epoch = PHONE_MIC_CFG_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Update desired Virtual Mic processing config from Android UI and wake the TX loop.
+pub fn android_set_phone_mic_processing_config(
+    pickup_mode: u8,
+    gate_threshold_db: i8,
+    rnnoise_enabled: bool,
+) {
+    let clamped_mode = pickup_mode.min(3);
+    let clamped_db = gate_threshold_db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    PHONE_MIC_CFG_PICKUP_MODE.store(clamped_mode, Ordering::Relaxed);
+    PHONE_MIC_CFG_GATE_DB.store(clamped_db, Ordering::Relaxed);
+    PHONE_MIC_CFG_RNNOISE.store(rnnoise_enabled, Ordering::Relaxed);
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(mic_cfg_now_ms(), Ordering::Release);
+    PHONE_MIC_CFG_TX_GEN.fetch_add(1, Ordering::Release);
+    if let Ok(guard) = crate::GLOBAL_PHONE_MIC_TX.read() {
+        if let Some(ref tx) = *guard {
+            if let Some(ref h) = tx.handle {
+                h.thread().unpark();
+            }
+        }
+    }
+}
+
+/// Pack active Virtual Mic processing config + host sync generation into a single `i64`
+/// for zero-allocation JNI polling:
+/// bits 0..8 = pickup_mode (0..=3), bits 8..16 = gate_db (i8 as u8),
+/// bit 16 = rnnoise_enabled, bits 24..56 = host_gen (low 32 bits).
+pub fn android_get_phone_mic_processing_config() -> i64 {
+    let host_gen = PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire) & 0xFFFF_FFFF;
+    let mode = (PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed) & 0x03) as u64;
+    let gate_u8 = (PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed) as u8) as u64;
+    let rnn = if PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed) { 1u64 } else { 0u64 };
+    ((host_gen << 24) | (rnn << 16) | (gate_u8 << 8) | mode) as i64
+}
+
+/// Apply a verified PC -> Phone `ASULMIC1` state echo from either UDP or USB ADB TCP.
+pub(crate) fn apply_hw_mic_host_config_bytes(
+    buf: &[u8],
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
+    last_host_seq: &mut u32,
+    last_host_rx_at: &mut Instant,
+) -> bool {
+    if buf.len() != MIC_CONFIG_LEN || &buf[..8] != MIC_CONFIG_MAGIC {
+        return false;
+    }
+    let Some(cfg) = MicConfigPacket::decode_verified(buf, session_key) else {
+        return false;
+    };
+    if !cfg.from_host || cfg.config_seq == 0 {
+        return false;
+    }
+    if last_host_rx_at.elapsed() >= Duration::from_secs(3) {
+        *last_host_seq = 0;
+    }
+    let fresh = *last_host_seq == 0
+        || (cfg.config_seq.wrapping_sub(*last_host_seq) as i32) > 0;
+    if !fresh {
+        return false;
+    }
+    *last_host_seq = cfg.config_seq;
+    *last_host_rx_at = Instant::now();
+
+    let next_mode = cfg.pickup_mode.min(3);
+    let next_db = cfg
+        .gate_threshold_db
+        .clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
+    let next_rnn = cfg.rnnoise_enabled;
+
+    // Suppress stale in-flight PC echoes for 500 ms after a local Android tap/drag
+    // unless the echo already matches our local target state (confirming ACK).
+    let last_edit = PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.load(Ordering::Acquire);
+    if last_edit != 0 {
+        let elapsed_ms = mic_cfg_now_ms().saturating_sub(last_edit);
+        if elapsed_ms < 500 {
+            let matches_local = PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed) == next_mode
+                && PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed) == next_db
+                && PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed) == next_rnn;
+            if !matches_local {
+                return false;
+            }
+            PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+        }
+    }
+
+    PHONE_MIC_CFG_PICKUP_MODE.store(next_mode, Ordering::Relaxed);
+    PHONE_MIC_CFG_GATE_DB.store(next_db, Ordering::Relaxed);
+    PHONE_MIC_CFG_RNNOISE.store(next_rnn, Ordering::Relaxed);
+    PHONE_MIC_CFG_HOST_GEN.fetch_add(1, Ordering::Release);
+    true
+}
+
+pub(crate) fn drain_hw_mic_host_config(
+    socket: &UdpSocket,
+    ctrl_buf: &mut [u8; 64],
+    static_targets: &[SocketAddr],
+    session_key: &Option<ZeroizingSessionKey>,
+    last_host_seq: &mut u32,
+    last_host_rx_at: &mut Instant,
+) -> bool {
+    let mut updated = false;
+    let mut processed = 0usize;
+    while processed < 16 {
+        let Ok((len, src_addr)) = socket.recv_from(ctrl_buf) else {
+            break;
+        };
+        processed += 1;
+        if !static_targets.is_empty() && !static_targets.iter().any(|t| t.ip() == src_addr.ip()) {
+            continue;
+        }
+        if apply_hw_mic_host_config_bytes(
+            &ctrl_buf[..len],
+            session_key.as_deref(),
+            last_host_seq,
+            last_host_rx_at,
+        ) {
+            updated = true;
+        }
+    }
+    updated
+}
 
 /// Per-peer Party gain (dB) and delay trim (ms) keyed by peer IP so user trims
 /// survive brief reconnects and can be updated from JNI without blocking the RT TX thread.
@@ -1064,18 +1206,32 @@ pub(crate) struct AdbMicTcpSender {
     pub(crate) handle: Option<std::thread::JoinHandle<()>>,
 }
 
+fn try_read_tcp_short(mut stream: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    stream.read(buf)
+}
+
 impl AdbMicTcpSender {
-    pub(crate) fn spawn(target: SocketAddr) -> Option<Self> {
+    pub(crate) fn spawn(
+        target: SocketAddr,
+        session_key: Option<audioshare_protocol::crypto::SessionKey>,
+    ) -> Option<Self> {
         let queue = Arc::new(AdbMicTxQueue::new());
         let running = Arc::new(AtomicBool::new(true));
         let q = Arc::clone(&queue);
         let r = Arc::clone(&running);
+        let key_opt = session_key;
         let handle = std::thread::Builder::new()
             .name("as-ultra-adb-mic-tx".into())
             .spawn(move || {
                 let mut stream: Option<TcpStream> = None;
                 let mut last_attempt: Option<Instant> = None;
                 let mut frame_buf = [0u8; 2 + MAX_SAFE_UDP_PAYLOAD];
+                let mut rx_buf = [0u8; 2 + MAX_SAFE_UDP_PAYLOAD];
+                let mut rx_len: usize = 0;
+                let mut last_host_seq: u32 = 0;
+                let mut last_host_rx_at = Instant::now() - Duration::from_secs(5);
+                let mut last_rx_poll = Instant::now() - Duration::from_millis(25);
                 while r.load(Ordering::Relaxed) {
                     if stream.is_none()
                         && last_attempt
@@ -1086,6 +1242,7 @@ impl AdbMicTcpSender {
                         if let Ok(s) = connect_adb_mic_tcp_filtered(target, Duration::from_millis(250)) {
                             let _ = s.set_nodelay(true);
                             let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(1)));
                             #[cfg(target_os = "android")]
                             {
                                 use std::os::unix::io::AsRawFd;
@@ -1101,13 +1258,76 @@ impl AdbMicTcpSender {
                                 };
                             }
                             q.clear_stale();
+                            rx_len = 0;
+                            last_host_seq = 0;
                             stream = Some(s);
+                        }
+                    }
+                    // Drain any PC -> Phone length-prefixed frames (e.g. ASULMIC1 echoes)
+                    // so the TCP receive buffer never fills and USB stays in two-way sync.
+                    if let Some(ref s) = stream {
+                        let mut drop_stream = false;
+                        if last_rx_poll.elapsed() >= Duration::from_millis(20) {
+                            last_rx_poll = Instant::now();
+                        for _ in 0..8 {
+                            if rx_len >= rx_buf.len() {
+                                drop_stream = true;
+                                break;
+                            }
+                            match try_read_tcp_short(s, &mut rx_buf[rx_len..]) {
+                                Ok(0) => {
+                                    drop_stream = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    rx_len += n;
+                                    while rx_len >= 2 {
+                                        let payload_len =
+                                            u16::from_be_bytes([rx_buf[0], rx_buf[1]]) as usize;
+                                        if payload_len == 0 || payload_len > MAX_SAFE_UDP_PAYLOAD {
+                                            drop_stream = true;
+                                            break;
+                                        }
+                                        let total = 2 + payload_len;
+                                        if rx_len < total {
+                                            break;
+                                        }
+                                        apply_hw_mic_host_config_bytes(
+                                            &rx_buf[2..total],
+                                            key_opt.as_ref(),
+                                            &mut last_host_seq,
+                                            &mut last_host_rx_at,
+                                        );
+                                        rx_buf.copy_within(total..rx_len, 0);
+                                        rx_len -= total;
+                                    }
+                                    if drop_stream {
+                                        break;
+                                    }
+                                }
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => {
+                                    drop_stream = true;
+                                    break;
+                                }
+                            }
+                        }
+                        }
+                        if drop_stream {
+                            stream = None;
+                            rx_len = 0;
                         }
                     }
                     if let Some(len) = q.pop_into(&mut frame_buf) {
                         if let Some(ref mut s) = stream {
                             if s.write_all(&frame_buf[..len]).is_err() {
                                 stream = None;
+                                rx_len = 0;
                             }
                         }
                     } else {
@@ -1354,10 +1574,11 @@ pub(crate) fn send_single_datagram(
     socket_v6: &mut Option<UdpSocket>,
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
+    session_key: Option<&audioshare_protocol::crypto::SessionKey>,
 ) {
     if use_hardware_mic && target.ip().is_loopback() {
         if adb_mic_sender.is_none() {
-            *adb_mic_sender = AdbMicTcpSender::spawn(target);
+            *adb_mic_sender = AdbMicTcpSender::spawn(target, session_key.cloned());
         }
         if let Some(ref sender) = *adb_mic_sender {
             sender.enqueue(packet);
@@ -1394,14 +1615,7 @@ pub(crate) fn send_datagram_to_peers(
     // broadcast the single shared datagram with zero extra packing or HMAC work.
     if party_peers_all_unity(peers) {
         for &target in peers.keys() {
-            send_single_datagram(
-                shared_packet,
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(shared_packet, target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         }
         return;
     }
@@ -1412,14 +1626,7 @@ pub(crate) fn send_datagram_to_peers(
         let peer_vol = gain_db_to_host_volume(state.gain_db);
         let peer_stream_id = party_peer_stream_id(base_group_delay_ms, state.delay_trim_ms);
         if peer_vol == base_hdr.host_volume && peer_stream_id == base_hdr.stream_id {
-            send_single_datagram(
-                shared_packet,
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(shared_packet, target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         } else if let Ok(peer_len) = pack_party_peer_datagram(
             base_hdr,
             state.gain_db,
@@ -1431,14 +1638,7 @@ pub(crate) fn send_datagram_to_peers(
             session_key,
             peer_dgram,
         ) {
-            send_single_datagram(
-                &peer_dgram[..peer_len],
-                target,
-                socket,
-                socket_v6,
-                use_hardware_mic,
-                adb_mic_sender,
-            );
+            send_single_datagram(&peer_dgram[..peer_len], target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         }
     }
 }
@@ -1675,6 +1875,12 @@ impl PhoneMicTransmitter {
                 let mut last_tx: Option<Instant> = None;
                 let mut last_vu_update = Instant::now();
                 let mut last_party_dtx_heartbeat = Instant::now();
+                let mut last_mic_cfg_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
+                let mut mic_cfg_seq: u32 = 0;
+                let mut last_host_mic_cfg_seq: u32 = 0;
+                let mut last_host_mic_cfg_rx_at = Instant::now() - Duration::from_secs(5);
+                let mut pending_mic_cfg_retry_at: Option<Instant> = None;
+                let mut pending_mic_cfg_host_gen: u64 = 0;
                 // Separate IPv6 socket when any target is IPv6 (the primary
                 // socket binds `0.0.0.0`, which cannot send to IPv6 peers).
                 let mut socket_v6: Option<UdpSocket> = static_targets
@@ -1689,7 +1895,7 @@ impl PhoneMicTransmitter {
                     static_targets
                         .iter()
                         .find(|t| t.ip().is_loopback())
-                        .and_then(|&t| AdbMicTcpSender::spawn(t))
+                        .and_then(|&t| AdbMicTcpSender::spawn(t, session_key.as_deref().cloned()))
                 } else {
                     None
                 };
@@ -1711,6 +1917,67 @@ impl PhoneMicTransmitter {
                                 Some(std::thread::current()),
                                 SUBFRAME_STEREO_SAMPLES * hw_mic_subframes,
                             );
+                        }
+                    }
+
+                    if use_hardware_mic {
+                        // Drain PC -> Phone Virtual Mic config state echoes (ASULMIC1).
+                        let mut host_updated = drain_hw_mic_host_config(
+                            &socket,
+                            &mut ctrl_buf,
+                            &static_targets,
+                            &session_key,
+                            &mut last_host_mic_cfg_seq,
+                            &mut last_host_mic_cfg_rx_at,
+                        );
+                        if let Some(ref s6) = socket_v6 {
+                            host_updated |= drain_hw_mic_host_config(
+                                s6,
+                                &mut ctrl_buf,
+                                &static_targets,
+                                &session_key,
+                                &mut last_host_mic_cfg_seq,
+                                &mut last_host_mic_cfg_rx_at,
+                            );
+                        }
+                        if host_updated {
+                            pending_mic_cfg_retry_at = None;
+                        }
+
+                        // Send Phone -> PC Virtual Mic config command when user taps Pickup/Gate/RNNoise.
+                        let cur_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
+                        let retry_due = pending_mic_cfg_retry_at
+                            .map(|at| {
+                                Instant::now() >= at
+                                    && PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire)
+                                        == pending_mic_cfg_host_gen
+                            })
+                            .unwrap_or(false);
+                        if cur_tx_gen != last_mic_cfg_tx_gen || retry_due {
+                            let is_new = cur_tx_gen != last_mic_cfg_tx_gen;
+                            if is_new {
+                                last_mic_cfg_tx_gen = cur_tx_gen;
+                                mic_cfg_seq = mic_cfg_seq.wrapping_add(1).max(1);
+                                pending_mic_cfg_host_gen =
+                                    PHONE_MIC_CFG_HOST_GEN.load(Ordering::Acquire);
+                                pending_mic_cfg_retry_at =
+                                    Some(Instant::now() + Duration::from_millis(80));
+                            } else {
+                                pending_mic_cfg_retry_at = None;
+                            }
+                            let pkt = MicConfigPacket {
+                                pickup_mode: PHONE_MIC_CFG_PICKUP_MODE.load(Ordering::Relaxed),
+                                gate_threshold_db: PHONE_MIC_CFG_GATE_DB.load(Ordering::Relaxed),
+                                rnnoise_enabled: PHONE_MIC_CFG_RNNOISE.load(Ordering::Relaxed),
+                                from_host: false,
+                                config_seq: mic_cfg_seq,
+                                auth_tag: [0u8; 16],
+                            };
+                            let mut out = [0u8; MIC_CONFIG_LEN];
+                            pkt.encode_signed(session_key.as_deref(), &mut out);
+                            for &target in &static_targets {
+                                send_single_datagram(&out, target, &socket, &mut socket_v6, true, &mut adb_mic_sender, session_key.as_deref());
+                            }
                         }
                     }
 

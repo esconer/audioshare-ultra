@@ -1591,6 +1591,17 @@ impl AudioShareApp {
             // Compact 1-line Mic Pickup selector (Auto | Close | Far | Raw) in VirtualMicForCalls mode.
             // Advanced controls (Noise Gate slider, RNNoise, PTT switch) live inside the collapsible drawer below.
             if self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                // Pull any verified Phone -> PC mic config changes so Desktop GUI stays in sync.
+                if let Some(ref mic) = self.phone_mic_receiver {
+                    let gen = mic.remote_config_gen();
+                    if gen != self.phone_rx_last_remote_cfg_gen {
+                        self.phone_rx_last_remote_cfg_gen = gen;
+                        self.phone_rx_pickup_mode = mic.pickup_mode();
+                        self.phone_rx_gate_threshold_db = mic.gate_threshold_db();
+                        self.phone_rx_rnnoise = mic.is_rnnoise_enabled();
+                        self.save_persistent_config();
+                    }
+                }
                 use audioshare_host_engine::virtual_mic::MicPickupMode;
                 ui.add_space(4.0);
                 let mut mode_changed = false;

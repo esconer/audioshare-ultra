@@ -38,6 +38,17 @@ pub const HOST_STATE_MAGIC: &[u8; 8] = b"ASULHST3";
 pub const HOST_STATE_BODY_LEN: usize = 16;
 /// Total length of a wire v3 [`HostStatePacket`] (16 B body + 16 B HMAC-SHA256).
 pub const HOST_STATE_LEN: usize = HOST_STATE_BODY_LEN + AEAD_TAG_LEN;
+
+/// Bidirectional Virtual Mic DSP config sync packet magic (`ASULMIC1`).
+pub const MIC_CONFIG_MAGIC: &[u8; 8] = b"ASULMIC1";
+/// Unauthenticated body length of a `MicConfigPacket`.
+pub const MIC_CONFIG_BODY_LEN: usize = 16;
+/// Wire length of a `MicConfigPacket`: 16-byte body + 16-byte truncated HMAC-SHA256 tag.
+pub const MIC_CONFIG_LEN: usize = MIC_CONFIG_BODY_LEN + AEAD_TAG_LEN;
+/// Flag bit in `MicConfigPacket` indicating RNNoise AI denoising is enabled.
+pub const MIC_CONFIG_FLAG_RNNOISE: u8 = 0x01;
+/// Flag bit in `MicConfigPacket` indicating this packet is a PC host state echo (PC -> Phone).
+pub const MIC_CONFIG_FLAG_FROM_HOST: u8 = 0x02;
 /// `HostStatePacket` flags bit 0: 5 ms gaming hard-lock active.
 pub const HOST_STATE_FLAG_GAMING_LOCK: u8 = 0x01;
 /// Legacy protocol v2 feedback length (20 B body + 16 B HMAC-SHA256).
@@ -354,6 +365,114 @@ impl HostStatePacket {
 }
 
 /// Host -> Client Authenticated & Encrypted Now-Playing Metadata Packet (`ASULMET1`).
+/// Bidirectional Virtual Mic DSP config sync packet (`ASULMIC1`, 32 bytes).
+///
+/// Sent Phone -> PC when the user adjusts Pickup Mode, Noise Gate threshold, or
+/// RNNoise on Android, and echoed PC -> Phone (with `from_host = true`) so both
+/// UIs stay in sync over port 65532.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicConfigPacket {
+    /// Active `MicPickupMode` wire discriminant (`0`=Auto, `1`=Close, `2`=Far, `3`=Raw).
+    pub pickup_mode: u8,
+    /// Manual noise-gate threshold in dBFS (clamped `-65..=-30`, used in Close mode).
+    pub gate_threshold_db: i8,
+    /// Whether RNNoise AI voice denoising is enabled on the PC virtual mic.
+    pub rnnoise_enabled: bool,
+    /// True when sent from PC host -> Phone as a state echo; false when Phone -> PC command.
+    pub from_host: bool,
+    /// Strictly monotonic per-sender config revision (starts at `1`).
+    pub config_seq: u32,
+    /// 128-bit truncated HMAC-SHA256 tag (zeros when unencrypted).
+    pub auth_tag: [u8; AEAD_TAG_LEN],
+}
+
+impl Default for MicConfigPacket {
+    fn default() -> Self {
+        Self {
+            pickup_mode: 0,
+            gate_threshold_db: crate::sync_and_eq::MIC_GATE_THRESHOLD_DEFAULT_DB,
+            rnnoise_enabled: false,
+            from_host: false,
+            config_seq: 0,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        }
+    }
+}
+
+impl MicConfigPacket {
+    pub fn encode(&self, out: &mut [u8; MIC_CONFIG_LEN]) {
+        let clamped_db = self.gate_threshold_db.clamp(
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MIN_DB,
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB,
+        );
+        let mut flags = 0u8;
+        if self.rnnoise_enabled {
+            flags |= MIC_CONFIG_FLAG_RNNOISE;
+        }
+        if self.from_host {
+            flags |= MIC_CONFIG_FLAG_FROM_HOST;
+        }
+        out[0..8].copy_from_slice(MIC_CONFIG_MAGIC);
+        out[8] = self.pickup_mode.min(3);
+        out[9] = clamped_db as u8;
+        out[10] = flags;
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.config_seq.to_be_bytes());
+        out[16..32].copy_from_slice(&self.auth_tag);
+    }
+
+    /// Encode and sign with domain-separated HMAC-SHA256 when a session key is active.
+    pub fn encode_signed(&self, key: Option<&SessionKey>, out: &mut [u8; MIC_CONFIG_LEN]) {
+        self.encode(out);
+        let tag = key
+            .map(|k| {
+                let body: &[u8; MIC_CONFIG_BODY_LEN] = out[..MIC_CONFIG_BODY_LEN]
+                    .try_into()
+                    .expect("16-byte mic config body");
+                k.sign_mic_config(body, self.config_seq)
+            })
+            .unwrap_or([0u8; AEAD_TAG_LEN]);
+        out[MIC_CONFIG_BODY_LEN..MIC_CONFIG_LEN].copy_from_slice(&tag);
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != MIC_CONFIG_LEN || &buf[0..8] != MIC_CONFIG_MAGIC {
+            return None;
+        }
+        let mut auth_tag = [0u8; AEAD_TAG_LEN];
+        auth_tag.copy_from_slice(&buf[MIC_CONFIG_BODY_LEN..MIC_CONFIG_LEN]);
+        let raw_db = buf[9] as i8;
+        let clamped_db = raw_db.clamp(
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MIN_DB,
+            crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB,
+        );
+        Some(Self {
+            pickup_mode: buf[8].min(3),
+            gate_threshold_db: clamped_db,
+            rnnoise_enabled: (buf[10] & MIC_CONFIG_FLAG_RNNOISE) != 0,
+            from_host: (buf[10] & MIC_CONFIG_FLAG_FROM_HOST) != 0,
+            config_seq: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            auth_tag,
+        })
+    }
+
+    /// Decode and verify the 128-bit HMAC-SHA256 tag (or require a zero tag
+    /// when unencrypted).
+    pub fn decode_verified(buf: &[u8], key: Option<&SessionKey>) -> Option<Self> {
+        let packet = Self::decode(buf)?;
+        if let Some(key) = key {
+            let body: &[u8; MIC_CONFIG_BODY_LEN] =
+                buf[..MIC_CONFIG_BODY_LEN].try_into().ok()?;
+            if !key.verify_mic_config(body, packet.config_seq, &packet.auth_tag) {
+                return None;
+            }
+        } else if packet.auth_tag != [0u8; AEAD_TAG_LEN] {
+            return None;
+        }
+        Some(packet)
+    }
+}
+
 pub const NOW_PLAYING_MAGIC: &[u8; 8] = b"ASULMET1";
 /// Fixed 16-byte header length for `ASULMET1` (used as AEAD AAD when encrypted).
 pub const NOW_PLAYING_HEADER_LEN: usize = 16;
@@ -2745,6 +2864,51 @@ mod tests {
             Err(WireError::PacketExceedsMtu)
         );
     }
+    #[test]
+    fn test_mic_config_packet_signed_and_unsigned_roundtrip() {
+        let key = SessionKey::from_pin("847291");
+        let wrong_key = SessionKey::from_pin("111111");
+        let pkt = MicConfigPacket {
+            pickup_mode: 2,
+            gate_threshold_db: -52,
+            rnnoise_enabled: true,
+            from_host: false,
+            config_seq: 7,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+        let mut wire_bytes = [0u8; MIC_CONFIG_LEN];
+        pkt.encode_signed(Some(&key), &mut wire_bytes);
+        let decoded = MicConfigPacket::decode_verified(&wire_bytes, Some(&key))
+            .expect("valid signed mic config");
+        assert_eq!(decoded.pickup_mode, 2);
+        assert_eq!(decoded.gate_threshold_db, -52);
+        assert!(decoded.rnnoise_enabled);
+        assert!(!decoded.from_host);
+        assert_eq!(decoded.config_seq, 7);
+
+        // Wrong key, missing key, or tampered byte must reject
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, Some(&wrong_key)).is_none());
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, None).is_none());
+        let mut tampered = wire_bytes;
+        tampered[8] = 3;
+        assert!(MicConfigPacket::decode_verified(&tampered, Some(&key)).is_none());
+
+        // Unsigned round-trip + threshold clamping
+        let pkt_plain = MicConfigPacket {
+            pickup_mode: 1,
+            gate_threshold_db: -10, // clamped to -30
+            rnnoise_enabled: false,
+            from_host: true,
+            config_seq: 1,
+            auth_tag: [0u8; AEAD_TAG_LEN],
+        };
+        pkt_plain.encode_signed(None, &mut wire_bytes);
+        let plain_dec = MicConfigPacket::decode_verified(&wire_bytes, None)
+            .expect("valid unsigned mic config");
+        assert_eq!(plain_dec.gate_threshold_db, crate::sync_and_eq::MIC_GATE_THRESHOLD_MAX_DB);
+        assert!(plain_dec.from_host);
+        assert!(MicConfigPacket::decode_verified(&wire_bytes, Some(&key)).is_none());
+    }
 }
 
 #[cfg(kani)]
@@ -3037,5 +3201,5 @@ mod kani_proofs {
         assert!(!negotiate_subframe_bundle(host_caps, 0));
         assert!(!negotiate_subframe_bundle(0, peer_caps));
     }
-}
 
+}

@@ -2183,3 +2183,93 @@ fn test_adb_mic_tx_queue_spsc_and_concurrent_clear_stale() {
     clearer.join().unwrap();
     cons.join().unwrap();
 }
+
+#[test]
+fn test_phone_mic_processing_config_clamping_packing_and_host_drain() {
+    use crate::party_tx::{
+        android_get_phone_mic_processing_config, android_set_phone_mic_processing_config,
+        drain_hw_mic_host_config, PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS,
+    };
+    use audioshare_protocol::crypto::{SessionKey, ZeroizingSessionKey};
+    use audioshare_protocol::wire::{MicConfigPacket, MIC_CONFIG_LEN};
+    use std::net::UdpSocket;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+    rx_sock.set_nonblocking(true).expect("nonblocking");
+    let rx_addr = rx_sock.local_addr().expect("rx addr");
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let tx_addr = tx_sock.local_addr().expect("tx addr");
+
+    let key = Some(ZeroizingSessionKey::from_pin("246810"));
+    let wrong_key = SessionKey::from_pin("999999");
+
+    android_set_phone_mic_processing_config(99, -10, true);
+    let packed = android_get_phone_mic_processing_config() as u64;
+    assert_eq!(packed & 0x03, 3, "pickup_mode clamped to 3 (Raw)");
+    assert_eq!(((packed >> 8) & 0xFF) as u8 as i8, -30, "gate_db clamped to -30");
+    assert_eq!((packed >> 16) & 0x01, 1, "rnnoise bit set");
+    let static_targets = vec![tx_addr];
+
+    let mut wire = [0u8; MIC_CONFIG_LEN];
+    let mut ctrl_buf = [0u8; 64];
+    let mut last_seq = 0u32;
+    let mut last_rx = Instant::now() - Duration::from_secs(5);
+
+    // 1. Wrong key must be ignored
+    let bad = MicConfigPacket {
+        pickup_mode: 1,
+        gate_threshold_db: -50,
+        rnnoise_enabled: false,
+        from_host: true,
+        config_seq: 1,
+        auth_tag: [0u8; 16],
+    };
+    bad.encode_signed(Some(&wrong_key), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send bad");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // 2. Stale mismatched echo within 500 ms of a local edit must be suppressed
+    let stale_echo = MicConfigPacket {
+        pickup_mode: 1,
+        gate_threshold_db: -50,
+        rnnoise_enabled: false,
+        from_host: true,
+        config_seq: 1,
+        auth_tag: [0u8; 16],
+    };
+    stale_echo.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send stale");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // 3. Clear local edit debounce and verify valid host echo updates atomics + bumps host_gen
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+    let before_gen = ((android_get_phone_mic_processing_config() as u64) >> 24) & 0xFFFF_FFFF;
+    let good = MicConfigPacket {
+        pickup_mode: 2,
+        gate_threshold_db: -58,
+        rnnoise_enabled: true,
+        from_host: true,
+        config_seq: 2,
+        auth_tag: [0u8; 16],
+    };
+    good.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("send good");
+    assert!(drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+    let after = android_get_phone_mic_processing_config() as u64;
+    let after_gen = (after >> 24) & 0xFFFF_FFFF;
+    assert!(after_gen > before_gen, "host_gen must advance");
+    assert_eq!(after & 0x03, 2);
+    assert_eq!(((after >> 8) & 0xFF) as u8 as i8, -58);
+    assert_eq!((after >> 16) & 0x01, 1);
+
+    // 4. Replaying config_seq=1 after last_seq=2 must be rejected
+    stale_echo.encode_signed(key.as_deref(), &mut wire);
+    tx_sock.send_to(&wire, rx_addr).expect("replay seq 1");
+    assert!(!drain_hw_mic_host_config(&rx_sock, &mut ctrl_buf, &static_targets, &key, &mut last_seq, &mut last_rx));
+
+    // Reset global state back to default
+    android_set_phone_mic_processing_config(0, -45, false);
+    PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
+}

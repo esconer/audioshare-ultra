@@ -26,6 +26,7 @@ pub use discovery_bridge::{
     android_set_scanner_paused, get_or_start_scanner,
 };
 pub use party_tx::{
+    android_get_phone_mic_processing_config, android_set_phone_mic_processing_config,
     parse_target_endpoints, PartyCodecProfile, PartyHostTelemetry, PartyPeerSnapshot,
     PhoneMicTransmitter,
 };
@@ -934,6 +935,27 @@ pub mod android_native {
         _class: JClass,
     ) {
         android_stop_phone_mic();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeSetPhoneMicProcessingConfig(
+        _env: JNIEnv,
+        _class: JClass,
+        pickup_mode: jint,
+        gate_threshold_db: jint,
+        rnnoise_enabled: jboolean,
+    ) {
+        let clamped_mode = pickup_mode.clamp(0, 3) as u8;
+        let clamped_db = gate_threshold_db.clamp(-65, -30) as i8;
+        android_set_phone_mic_processing_config(clamped_mode, clamped_db, rnnoise_enabled != 0);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_audioshare_ultra_service_AudioEngineService_nativeGetPhoneMicProcessingConfig(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> jlong {
+        android_get_phone_mic_processing_config() as jlong
     }
 
     #[no_mangle]

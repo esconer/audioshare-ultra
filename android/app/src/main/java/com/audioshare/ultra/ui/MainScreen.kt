@@ -1034,6 +1034,13 @@ private fun MainScreenContent(
                 }
                 AudioEngineService.updateProtocolMismatchFromTelemetry(telemetryBuf)
                 vm.updateTelemetry(telemetryBuf)
+                if (snapNow.sharePhoneMic) {
+                    val packedMicCfg = withContext(Dispatchers.IO) {
+                        runCatching { AudioEngineService.nativeGetPhoneMicProcessingConfig() }
+                            .getOrDefault(0L)
+                    }
+                    vm.applyHostMicProcessingPacked(packedMicCfg)
+                }
                 val authErrs = telemetryBuf.getOrElse(5) { 0L }
                 val afterSnap = vm.uiState.value
                 if (afterSnap.isConnected && !afterSnap.awaitingConnectResult && authErrs > afterSnap.lastHandledAuthFailures) {
@@ -1669,7 +1676,14 @@ private fun MainScreenContent(
                         sidetoneGainPct = state.sidetoneGainPct,
                         headsetConnected = state.headsetConnected,
                         onToggleSidetone = { vm.setSidetoneEnabled(it) },
-                        onSidetoneGainChange = { vm.setSidetoneGainPct(it) }
+                        onSidetoneGainChange = { vm.setSidetoneGainPct(it) },
+                        micPickupMode = state.micPickupMode,
+                        micGateThresholdDb = state.micGateThresholdDb,
+                        micRnnoiseEnabled = state.micRnnoiseEnabled,
+                        onSelectMicPickupMode = { vm.setMicPickupMode(it) },
+                        onMicGateThresholdChange = { vm.setMicGateThresholdDb(it, persist = false) },
+                        onMicGateThresholdCommit = { vm.setMicGateThresholdDb(it, persist = true) },
+                        onToggleMicRnnoise = { vm.setMicRnnoiseEnabled(it) }
                     )
                 }
             }

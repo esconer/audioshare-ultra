@@ -792,6 +792,7 @@ impl AudioShareApp {
                             requested_mode,
                             &rx.output_device_name,
                         );
+                        self.phone_rx_last_remote_cfg_gen = 0;
                         if let Some(mut old) = self.phone_mic_receiver.replace(rx) {
                             old.stop();
                         }
@@ -808,6 +809,7 @@ impl AudioShareApp {
             BgTaskResult::PhoneMicStop => {
                 self.phone_mic_task_in_flight = false;
                 self.phone_rx_ptt_active = false;
+                self.phone_rx_last_remote_cfg_gen = 0;
                 self.phone_ppm.reset();
                 self.phone_rx_status = "Phone receiver stopped.".into();
                 false
@@ -827,6 +829,7 @@ impl AudioShareApp {
                 self.phone_rx_mode = fallback_mode;
                 self.phone_rx_status = format!("Error: {}", msg);
                 self.show_toast(msg);
+                self.phone_rx_last_remote_cfg_gen = 0;
                 if let Some(mut old) = self.phone_mic_receiver.replace(receiver) {
                     old.stop();
                 }

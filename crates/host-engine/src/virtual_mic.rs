@@ -27,8 +27,8 @@ pub use audioshare_protocol::sync_and_eq::{
 };
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
-    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, ParsedPacket,
-    CONTROL_FEEDBACK_LEN,
+    is_legacy_v2_feedback, is_legacy_v2_packet, ClientFeedbackPacket, CodecMode, MicConfigPacket,
+    ParsedPacket, CONTROL_FEEDBACK_LEN, MIC_CONFIG_LEN, MIC_CONFIG_MAGIC,
 };
 use audioshare_protocol::{MAX_SAFE_UDP_PAYLOAD, SUBFRAME_FRAMES, SUBFRAME_STEREO_SAMPLES};
 
@@ -1393,6 +1393,8 @@ pub struct PhoneMicReceiver {
     ptt_active: Arc<AtomicBool>,
     pickup_mode: Arc<AtomicU8>,
     gate_threshold_db: Arc<AtomicI8>,
+    remote_config_gen: Arc<AtomicU64>,
+    host_config_gen: Arc<AtomicU64>,
     /// Human-readable output endpoint the receiver routed to (e.g.
     /// `"Speakers (VB-Audio Virtual Cable)"`, `"AudioShare_Phone_Mic"`, or
     /// `"Default PC Speakers"`).
@@ -1765,6 +1767,8 @@ impl PhoneMicReceiver {
         let ptt_active = Arc::new(AtomicBool::new(false));
         let pickup_mode = Arc::new(AtomicU8::new(MicPickupMode::Auto.as_u8()));
         let gate_threshold_db = Arc::new(AtomicI8::new(MIC_GATE_THRESHOLD_DEFAULT_DB));
+        let remote_config_gen = Arc::new(AtomicU64::new(0));
+        let host_config_gen = Arc::new(AtomicU64::new(0));
         // Default to the low-latency 240-frame callback the sink asks for,
         // expressed in 48 kHz-equivalent frames. `ClientPreviewSink`
         // overwrites this with the backend's real callback duration as soon
@@ -1784,6 +1788,8 @@ impl PhoneMicReceiver {
         let ptt_active_thread = Arc::clone(&ptt_active);
         let pickup_mode_thread = Arc::clone(&pickup_mode);
         let gate_thresh_thread = Arc::clone(&gate_threshold_db);
+        let remote_config_gen_thread = Arc::clone(&remote_config_gen);
+        let host_config_gen_thread = Arc::clone(&host_config_gen);
         let mic_fifo_thread = Arc::clone(&mic_fifo);
         let session_key_thread = Arc::clone(&session_key);
         let key_version_thread = Arc::clone(&key_version);
@@ -1941,6 +1947,11 @@ impl PhoneMicReceiver {
                 let pull_sink_active = false;
 
                 let mut recv_buf = [0u8; MAX_SAFE_UDP_PAYLOAD];
+                let mut last_phone_cfg_addr: Option<SocketAddr> = None;
+                let mut last_phone_cfg_seq: u32 = 0;
+                let mut host_cfg_seq: u32 = 0;
+                let mut last_sent_host_cfg_gen: u64 = 0;
+                let mut last_host_cfg_sync = Instant::now() - Duration::from_secs(2);
                 let mut initialized = false;
                 let mut replay_window = ReplayWindow::default();
                 let mut prebuffer_ready = false;
@@ -2021,6 +2032,61 @@ impl PhoneMicReceiver {
                             break;
                         };
                         rx_drained += 1;
+                        if len == MIC_CONFIG_LEN && &recv_buf[..8] == MIC_CONFIG_MAGIC {
+                            match MicConfigPacket::decode_verified(
+                                &recv_buf[..len],
+                                key_for_batch.as_ref(),
+                            ) {
+                                Some(cfg) if !cfg.from_host => {
+                                    if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                        let fresh = cfg.config_seq != 0
+                                            && (last_phone_cfg_addr != Some(src_addr)
+                                                || last_phone_cfg_seq == 0
+                                                || (cfg.config_seq.wrapping_sub(last_phone_cfg_seq)
+                                                    as i32)
+                                                    > 0);
+                                        if fresh {
+                                            last_phone_cfg_addr = Some(src_addr);
+                                            last_phone_cfg_seq = cfg.config_seq;
+                                            let next_mode = MicPickupMode::from_u8(cfg.pickup_mode);
+                                            let next_db = cfg.gate_threshold_db.clamp(
+                                                MIC_GATE_THRESHOLD_MIN_DB,
+                                                MIC_GATE_THRESHOLD_MAX_DB,
+                                            );
+                                            pickup_mode_thread
+                                                .store(next_mode.as_u8(), Ordering::Relaxed);
+                                            gate_thresh_thread.store(next_db, Ordering::Relaxed);
+                                            rnnoise_thread
+                                                .store(cfg.rnnoise_enabled, Ordering::Relaxed);
+                                            remote_config_gen_thread.fetch_add(1, Ordering::Release);
+                                        }
+                                        host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
+                                        let echo = MicConfigPacket {
+                                            pickup_mode: pickup_mode_thread
+                                                .load(Ordering::Relaxed),
+                                            gate_threshold_db: gate_thresh_thread
+                                                .load(Ordering::Relaxed),
+                                            rnnoise_enabled: rnnoise_thread
+                                                .load(Ordering::Relaxed),
+                                            from_host: true,
+                                            config_seq: host_cfg_seq,
+                                            auth_tag: [0u8; 16],
+                                        };
+                                        let mut out = [0u8; MIC_CONFIG_LEN];
+                                        echo.encode_signed(key_for_batch.as_ref(), &mut out);
+                                        let _ = socket.send_to(&out, src_addr);
+                                        last_host_cfg_sync = Instant::now();
+                                    }
+                                }
+                                Some(_) => {}
+                                None => {
+                                    if key_for_batch.is_some() {
+                                        auth_fail_clone.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let parsed =
                             match ParsedPacket::parse_and_decrypt(
                                 &mut recv_buf[..len],
@@ -2386,6 +2452,31 @@ impl PhoneMicReceiver {
                     // phone every 500 ms so PC speakers stay phase-locked with
                     // peer phones and trigger adaptive bitrate/10 ms framing if
                     // Wi-Fi drops packets. The call virtual mic never sends it.
+                    if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                        let cur_host_gen = host_config_gen_thread.load(Ordering::Acquire);
+                        let host_dirty = cur_host_gen != last_sent_host_cfg_gen;
+                        let periodic_due = initialized
+                            && last_host_cfg_sync.elapsed() >= Duration::from_secs(1);
+                        if host_dirty || periodic_due {
+                            if let Some(sender) = last_sender_addr.or(last_phone_cfg_addr) {
+                                host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
+                                let sync_pkt = MicConfigPacket {
+                                    pickup_mode: pickup_mode_thread.load(Ordering::Relaxed),
+                                    gate_threshold_db: gate_thresh_thread.load(Ordering::Relaxed),
+                                    rnnoise_enabled: rnnoise_thread.load(Ordering::Relaxed),
+                                    from_host: true,
+                                    config_seq: host_cfg_seq,
+                                    auth_tag: [0u8; 16],
+                                };
+                                let mut out = [0u8; MIC_CONFIG_LEN];
+                                sync_pkt.encode_signed(key_for_batch.as_ref(), &mut out);
+                                let _ = socket.send_to(&out, sender);
+                                last_sent_host_cfg_gen = cur_host_gen;
+                                last_host_cfg_sync = Instant::now();
+                            }
+                        }
+                    }
+
                     if mode == PhoneRxRoutingMode::PlayOnPcSpeakers && initialized && !dtx_silent {
                         if let Some(fec_permille) = feedback_window.take_if_due(Instant::now()) {
                             if let Some(sender) = last_sender_addr {
@@ -2419,6 +2510,8 @@ impl PhoneMicReceiver {
                         prebuffer_ready = false;
                         dtx_silent = false;
                         last_sender_addr = None;
+                        last_phone_cfg_addr = None;
+                        last_phone_cfg_seq = 0;
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);
@@ -2704,6 +2797,8 @@ impl PhoneMicReceiver {
             ptt_active,
             pickup_mode,
             gate_threshold_db,
+            remote_config_gen,
+            host_config_gen,
             output_device_name,
             #[cfg(target_os = "linux")]
             pactl_mic_module_id,
@@ -2734,6 +2829,7 @@ impl PhoneMicReceiver {
     /// Defaults to `false` (0 ms added latency, bit-exact passthrough).
     pub fn set_rnnoise_enabled(&self, enabled: bool) {
         self.rnnoise_enabled.store(enabled, Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Returns whether RNNoise voice denoising is currently enabled.
@@ -2766,6 +2862,7 @@ impl PhoneMicReceiver {
     /// Set the Virtual Microphone pickup / noise-gate / AGC profile.
     pub fn set_pickup_mode(&self, mode: MicPickupMode) {
         self.pickup_mode.store(mode.as_u8(), Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Returns the active Virtual Microphone pickup profile.
@@ -2777,6 +2874,13 @@ impl PhoneMicReceiver {
     pub fn set_gate_threshold_db(&self, db: i8) {
         let clamped = db.clamp(MIC_GATE_THRESHOLD_MIN_DB, MIC_GATE_THRESHOLD_MAX_DB);
         self.gate_threshold_db.store(clamped, Ordering::Relaxed);
+        self.host_config_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic counter incremented whenever a verified remote Phone -> PC
+    /// `MicConfigPacket` updates pickup mode, gate threshold, or RNNoise.
+    pub fn remote_config_gen(&self) -> u64 {
+        self.remote_config_gen.load(Ordering::Acquire)
     }
 
     /// Returns the configured manual noise-gate threshold in dBFS.

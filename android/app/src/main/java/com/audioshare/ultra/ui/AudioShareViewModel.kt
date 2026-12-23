@@ -270,6 +270,9 @@ data class AudioShareUiState(
     val sharePhoneMic: Boolean = false,
     val sidetoneEnabled: Boolean = false,
     val sidetoneGainPct: Int = 50,
+    val micPickupMode: Int = 0, // 0=Auto, 1=Close, 2=Far, 3=Raw
+    val micGateThresholdDb: Int = -45, // -65..-30 dBFS (used in Close mode)
+    val micRnnoiseEnabled: Boolean = false,
     val headsetConnected: Boolean = false,
     val castPhoneInternalAudio: Boolean = false,
     val sleepRemainingMins: Int = 0,
@@ -487,6 +490,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             sharePhoneMic = AudioEngineService.isPhoneMicActive,
             sidetoneEnabled = prefs.getBoolean("sidetone_enabled", false),
             sidetoneGainPct = prefs.getInt("sidetone_gain_pct", 50).coerceIn(0, 100),
+            micPickupMode = prefs.getInt("mic_pickup_mode", 0).coerceIn(0, 3),
+            micGateThresholdDb = prefs.getInt("mic_gate_threshold_db", -45).coerceIn(-65, -30),
+            micRnnoiseEnabled = prefs.getBoolean("mic_rnnoise_enabled", false),
             headsetConnected = run {
                 val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE)
                     as? android.media.AudioManager
@@ -664,6 +670,93 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putInt("sidetone_gain_pct", clamped).apply()
         val headset = AudioEngineService.syncSidetoneConfig(getApplication(), enabled, clamped)
         _uiState.update { it.copy(sidetoneGainPct = clamped, headsetConnected = headset) }
+    }
+
+    private var lastHostMicCfgGen: Long = 0L
+    private var lastLocalMicEditMs: Long = 0L
+
+    fun setMicPickupMode(mode: Int) {
+        val clamped = mode.coerceIn(0, 3)
+        val cur = _uiState.value
+        if (clamped == cur.micPickupMode) return
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        prefs.edit().putInt("mic_pickup_mode", clamped).apply()
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            clamped,
+            cur.micGateThresholdDb,
+            cur.micRnnoiseEnabled
+        )
+        _uiState.update { it.copy(micPickupMode = clamped) }
+    }
+
+    fun setMicGateThresholdDb(db: Int, persist: Boolean = false) {
+        val clamped = db.coerceIn(-65, -30)
+        val cur = _uiState.value
+        if (clamped == cur.micGateThresholdDb) {
+            if (persist) {
+                prefs.edit().putInt("mic_gate_threshold_db", clamped).apply()
+            }
+            return
+        }
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        if (persist) {
+            prefs.edit().putInt("mic_gate_threshold_db", clamped).apply()
+        }
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            cur.micPickupMode,
+            clamped,
+            cur.micRnnoiseEnabled
+        )
+        _uiState.update { it.copy(micGateThresholdDb = clamped) }
+    }
+
+    fun setMicRnnoiseEnabled(enabled: Boolean) {
+        val cur = _uiState.value
+        if (enabled == cur.micRnnoiseEnabled) return
+        lastLocalMicEditMs = android.os.SystemClock.elapsedRealtime()
+        prefs.edit().putBoolean("mic_rnnoise_enabled", enabled).apply()
+        AudioEngineService.syncPhoneMicProcessingConfig(
+            cur.micPickupMode,
+            cur.micGateThresholdDb,
+            enabled
+        )
+        _uiState.update { it.copy(micRnnoiseEnabled = enabled) }
+    }
+
+    fun applyHostMicProcessingPacked(packed: Long) {
+        val hostGen = (packed ushr 24) and 0xFFFF_FFFFL
+        if (hostGen == 0L || hostGen == lastHostMicCfgGen) return
+        val mode = (packed and 0x03L).toInt().coerceIn(0, 3)
+        val gateDb = ((packed ushr 8) and 0xFFL).toByte().toInt().coerceIn(-65, -30)
+        val rnnoise = ((packed ushr 16) and 0x01L) != 0L
+        val cur = _uiState.value
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val recentlyEdited = lastLocalMicEditMs != 0L && (nowMs - lastLocalMicEditMs) < 500L
+        if (recentlyEdited &&
+            (cur.micPickupMode != mode ||
+                cur.micGateThresholdDb != gateDb ||
+                cur.micRnnoiseEnabled != rnnoise)
+        ) {
+            return
+        }
+        lastHostMicCfgGen = hostGen
+        if (cur.micPickupMode != mode ||
+            cur.micGateThresholdDb != gateDb ||
+            cur.micRnnoiseEnabled != rnnoise
+        ) {
+            prefs.edit()
+                .putInt("mic_pickup_mode", mode)
+                .putInt("mic_gate_threshold_db", gateDb)
+                .putBoolean("mic_rnnoise_enabled", rnnoise)
+                .apply()
+            _uiState.update {
+                it.copy(
+                    micPickupMode = mode,
+                    micGateThresholdDb = gateDb,
+                    micRnnoiseEnabled = rnnoise
+                )
+            }
+        }
     }
 
     fun setPerRouteProfilesEnabled(enabled: Boolean) {

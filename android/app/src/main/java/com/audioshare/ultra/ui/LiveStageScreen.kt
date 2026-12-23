@@ -229,7 +229,14 @@ fun LiveStageScreen(
     sidetoneGainPct: Int = 50,
     headsetConnected: Boolean = false,
     onToggleSidetone: (Boolean) -> Unit = {},
-    onSidetoneGainChange: (Int) -> Unit = {}
+    onSidetoneGainChange: (Int) -> Unit = {},
+    micPickupMode: Int = 0,
+    micGateThresholdDb: Int = -45,
+    micRnnoiseEnabled: Boolean = false,
+    onSelectMicPickupMode: (Int) -> Unit = {},
+    onMicGateThresholdChange: (Int) -> Unit = {},
+    onMicGateThresholdCommit: (Int) -> Unit = {},
+    onToggleMicRnnoise: (Boolean) -> Unit = {}
 ) {
     val tokens = LocalStudioTokens.current
     val haptic = LocalHapticFeedback.current
@@ -511,7 +518,14 @@ fun LiveStageScreen(
                                     sidetoneGainPct = sidetoneGainPct,
                                     headsetConnected = headsetConnected,
                                     onSetSidetoneEnabled = onToggleSidetone,
-                                    onSetSidetoneGainPct = onSidetoneGainChange
+                                    onSetSidetoneGainPct = onSidetoneGainChange,
+                                    micPickupMode = micPickupMode,
+                                    micGateThresholdDb = micGateThresholdDb,
+                                    micRnnoiseEnabled = micRnnoiseEnabled,
+                                    onSelectMicPickupMode = onSelectMicPickupMode,
+                                    onMicGateThresholdChange = onMicGateThresholdChange,
+                                    onMicGateThresholdCommit = onMicGateThresholdCommit,
+                                    onToggleMicRnnoise = onToggleMicRnnoise
                                 )
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     PartyBroadcastCard(
@@ -556,7 +570,14 @@ fun LiveStageScreen(
                                 sidetoneGainPct = sidetoneGainPct,
                                 headsetConnected = headsetConnected,
                                 onSetSidetoneEnabled = onToggleSidetone,
-                                onSetSidetoneGainPct = onSidetoneGainChange
+                                onSetSidetoneGainPct = onSidetoneGainChange,
+                                micPickupMode = micPickupMode,
+                                micGateThresholdDb = micGateThresholdDb,
+                                micRnnoiseEnabled = micRnnoiseEnabled,
+                                onSelectMicPickupMode = onSelectMicPickupMode,
+                                onMicGateThresholdChange = onMicGateThresholdChange,
+                                    onMicGateThresholdCommit = onMicGateThresholdCommit,
+                                onToggleMicRnnoise = onToggleMicRnnoise
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 PartyBroadcastCard(
