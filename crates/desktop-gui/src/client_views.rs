@@ -254,7 +254,7 @@ impl AudioShareApp {
 
         ui.add_space(8.0);
 
-        // 2. Responsive 2-col -> 1-col (< 920px collapses on Listen)
+        // 2. Responsive 2-col -> 1-col (< 860px collapses on Listen)
         let two_col = ui.available_width() >= 860.0;
         if two_col {
             ui.columns(2, |cols| {
@@ -524,17 +524,6 @@ impl AudioShareApp {
             });
 
             ui.add_space(6.0);
-            if self.show_eq_faders {
-            let preamp_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Pre-Amp Gain",
-                "True-Peak Limited",
-                &mut self.preamp_gain_db,
-                -12.0..=24.0,
-            );
-            dsp_changed |= preamp_resp.changed;
-            dsp_committed |= preamp_resp.committed;
             if self.preamp_gain_db > 6.0 {
                 uw::status_pill(
                     ui,
@@ -544,36 +533,47 @@ impl AudioShareApp {
                 );
                 ui.add_space(4.0);
             }
-            let bass_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Sub-Bass",
-                "90 Hz",
-                &mut self.eq_bass_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= bass_resp.changed;
-            dsp_committed |= bass_resp.committed;
-            let pres_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Vocal Presence",
-                "2.5 kHz",
-                &mut self.eq_presence_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= pres_resp.changed;
-            dsp_committed |= pres_resp.committed;
-            let treb_resp = uw::studio_fader_row(
-                ui,
-                dark,
-                "Treble Air",
-                "10 kHz",
-                &mut self.eq_treble_db,
-                -12.0..=12.0,
-            );
-            dsp_changed |= treb_resp.changed;
-            dsp_committed |= treb_resp.committed;
+            if self.show_eq_faders {
+                let preamp_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Pre-Amp Gain",
+                    "True-Peak Limited",
+                    &mut self.preamp_gain_db,
+                    -12.0..=24.0,
+                );
+                dsp_changed |= preamp_resp.changed;
+                dsp_committed |= preamp_resp.committed;
+                let bass_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Sub-Bass",
+                    "90 Hz",
+                    &mut self.eq_bass_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= bass_resp.changed;
+                dsp_committed |= bass_resp.committed;
+                let pres_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Vocal Presence",
+                    "2.5 kHz",
+                    &mut self.eq_presence_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= pres_resp.changed;
+                dsp_committed |= pres_resp.committed;
+                let treb_resp = uw::studio_fader_row(
+                    ui,
+                    dark,
+                    "Treble Air",
+                    "10 kHz",
+                    &mut self.eq_treble_db,
+                    -12.0..=12.0,
+                );
+                dsp_changed |= treb_resp.changed;
+                dsp_committed |= treb_resp.committed;
             }
             if uw::setting_switch_row(
                 ui,

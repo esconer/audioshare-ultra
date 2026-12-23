@@ -1994,6 +1994,9 @@ impl eframe::App for AudioShareApp {
         // -----------------------------------------------------------------
         if let Some((ref msg, shown_at)) = self.toast {
             let elapsed = shown_at.elapsed().as_secs_f32();
+            if elapsed > 2.10 && elapsed < 2.55 && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
             let alpha = if elapsed > 2.15 {
                 ((2.5 - elapsed) / 0.35).clamp(0.0, 1.0)
             } else {

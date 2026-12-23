@@ -353,13 +353,13 @@ fun ProSettingsSheet(
                                 label = "Smooth Wi-Fi (Opus)",
                                 selected = qualityMode == 2,
                                 onClick = { onSelectQualityMode(2, 3) },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1.15f)
                             )
                             CodecModePill(
                                 label = "Max Range (2.4G)",
                                 selected = qualityMode == 3,
                                 onClick = { onSelectQualityMode(3, 4) },
-                                modifier = Modifier.weight(1.4f)
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }

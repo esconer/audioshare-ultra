@@ -360,8 +360,14 @@ impl AudioShareApp {
                 if ui.small_button(vis_lbl).clicked() {
                     self.show_hotspot_pass = !self.show_hotspot_pass;
                 }
-                if ui.small_button("Apply").clicked() {
-                    self.apply_hotspot_input_events(true, true, true);
+                if ui
+                    .add_enabled(
+                        self.hotspot_config_dirty,
+                        egui::Button::new("Apply").small(),
+                    )
+                    .clicked()
+                    && self.apply_hotspot_input_events(false, true, true)
+                {
                     self.show_toast("Hotspot credentials saved");
                 }
                 let changed = ssid_resp.changed() || pass_resp.changed();

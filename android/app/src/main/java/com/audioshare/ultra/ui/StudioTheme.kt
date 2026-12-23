@@ -73,9 +73,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
@@ -146,12 +149,12 @@ val StudioObsidianTokens = StudioThemeTokens(
     surface1 = Color(0xFF12151A),
     surface2 = Color(0xFF191D24),
     surface3 = Color(0xFF212730),
-    borderHair = Color(0xFF22262E),
-    borderStrong = Color(0xFF323844),
+    borderHair = Color(0x18FFFFFF),
+    borderStrong = Color(0x2BFFFFFF),
     specular = Color(0x1EFFFFFF),
     textPrimary = Color(0xFFF2F4F7),
     textSecondary = Color(0xFF9BA3B0),
-    textMuted = Color(0xFF848D9B),
+    textMuted = Color(0xFF8A94A3),
     accent = Color(0xFF16C784),
     onAccent = Color(0xFF05100B),
     accentSoft = Color(0x2416C784),
@@ -618,6 +621,12 @@ fun StudioSlider(
             .height(48.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .semantics {
+                val coercedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = coercedValue,
+                    range = valueRange
+                )
+                stateDescription = "${coercedValue.roundToInt()}"
                 setProgress { target ->
                     if (!enabled) return@setProgress false
                     val clamped = target.coerceIn(currentRange.start, currentRange.endInclusive)

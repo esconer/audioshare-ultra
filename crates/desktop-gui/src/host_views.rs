@@ -21,7 +21,7 @@ use super::state::{
     should_show_windows_bt_sync_card,
 };
 use super::state::{
-    format_client_v3_telemetry, format_host_hardware_delay_banner,
+    format_host_hardware_delay_banner,
     format_host_rejected_handshake_banner, format_legacy_v2_mismatch_banner,
     format_phone_mic_auth_banner, format_web_listener_client_count,
     is_sonar_probe_ready, should_recommend_group_sync, should_show_ap_isolation_hint, ActiveModal,
@@ -1108,29 +1108,24 @@ impl AudioShareApp {
                                             p.warn_fg,
                                         );
                                     }
-                                    if c.jitter_p95_us > 0 {
-                                        let jit_ms = f32::from(c.jitter_p95_us) / 1000.0;
-                                        let (j_bg, j_fg) = if jit_ms < 8.0 {
-                                            (p.ok_bg, p.ok_fg)
-                                        } else {
-                                            (p.warn_bg, p.warn_fg)
-                                        };
-                                        uw::micro_badge(ui, &format!("Jit {jit_ms:.1}ms"), j_bg, j_fg);
-                                    }
-                                    let v3_summary = format_client_v3_telemetry(
-                                        c.true_loss_permille,
-                                        c.late_drop_permille,
-                                        c.jitter_p95_us,
-                                        c.owd_gradient_ms_x10,
+                                    let jit_ms = f32::from(c.jitter_p95_us) / 1000.0;
+                                    let (j_bg, j_fg) = if jit_ms < 8.0 {
+                                        (p.ok_bg, p.ok_fg)
+                                    } else {
+                                        (p.warn_bg, p.warn_fg)
+                                    };
+                                    uw::micro_badge(ui, &format!("Jit p95 {jit_ms:.1}ms"), j_bg, j_fg);
+                                    uw::micro_badge(
+                                        ui,
+                                        &format!(
+                                            "True {:.1}% • Late {:.1}% • OWD {:+.1}ms",
+                                            f32::from(c.true_loss_permille) / 10.0,
+                                            f32::from(c.late_drop_permille) / 10.0,
+                                            f32::from(c.owd_gradient_ms_x10) / 10.0,
+                                        ),
+                                        p.ctrl_fill,
+                                        p.muted_text,
                                     );
-                                    if !v3_summary.is_empty() {
-                                        uw::micro_badge(
-                                            ui,
-                                            &v3_summary,
-                                            p.ctrl_fill,
-                                            p.muted_text,
-                                        );
-                                    }
                                 });
                             });
                     });

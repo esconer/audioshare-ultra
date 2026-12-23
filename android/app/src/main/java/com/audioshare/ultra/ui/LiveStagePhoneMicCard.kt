@@ -74,7 +74,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -608,7 +607,9 @@ internal fun WirelessMicCard(
                             onValueChange = { onSetSidetoneGainPct(it.roundToInt().coerceIn(0, 100)) },
                             valueRange = 0f..100f,
                             accentColor = tokens.party,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = "Microphone sidetone level" }
                         )
                         Text(
                             text = "${sidetoneGainPct.coerceIn(0, 100)}%",
