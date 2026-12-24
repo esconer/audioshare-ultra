@@ -7356,6 +7356,158 @@ fn w9_1_enable_tcp_quickack_loopback_no_panic() {
     enable_tcp_quickack(&client);
 }
 
+#[test]
+fn w1_h3_1_primary_is_opus_handles_0xb3_bundles_and_malformed() {
+    use audioshare_protocol::bundle::pack_bundle;
+
+    // False-positive regression: 0xB3 bundle where len_0 == 127 (0x7F == TAG_OPUS_RLD)
+    // but payload_0[0] is TAG_VBR_BFP (not Opus).
+    let mut vbr_sub = [0u8; 127];
+    vbr_sub[0] = TAG_VBR_BFP;
+    let mut bundle_vbr = [0u8; 256];
+    let n_vbr = pack_bundle(&[&vbr_sub], &mut bundle_vbr).expect("pack vbr bundle");
+    assert_eq!(bundle_vbr[0], BUNDLE_MAGIC);
+    assert_eq!(bundle_vbr[2], TAG_OPUS_RLD); // len_0_lo == 0x7F
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_vbr[..n_vbr]
+    ));
+
+    // False-negative regression: 0xB3 bundle where len_0 == 100 (!= 0x7F)
+    // and payload_0[0] is TAG_OPUS_RLD.
+    let mut opus_sub = [0u8; 100];
+    opus_sub[0] = TAG_OPUS_RLD;
+    let mut bundle_opus = [0u8; 256];
+    let n_opus = pack_bundle(&[&opus_sub], &mut bundle_opus).expect("pack opus bundle");
+    assert_eq!(bundle_opus[0], BUNDLE_MAGIC);
+    assert_ne!(bundle_opus[2], TAG_OPUS_RLD); // len_0_lo == 100
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_opus[..n_opus]
+    ));
+
+    // Multi-subframe 0xB3 bundle with Opus first subframe and VBR second subframe.
+    let mut opus_sub2 = [0u8; 40];
+    opus_sub2[0] = TAG_OPUS_RLD;
+    let mut vbr_sub2 = [0u8; 64];
+    vbr_sub2[0] = TAG_VBR_BFP;
+    let mut bundle_mix = [0u8; 256];
+    let n_mix = pack_bundle(&[&opus_sub2, &vbr_sub2], &mut bundle_mix).expect("pack mix bundle");
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &bundle_mix[..n_mix]
+    ));
+
+    // Malformed / truncated 0xB3 bundles must return false without panicking.
+    assert!(!primary_is_opus(CodecMode::CompressedLowDelay, &[BUNDLE_MAGIC]));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1, 10, 0, TAG_OPUS_RLD]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 0]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 5, 1, 0, TAG_OPUS_RLD]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[BUNDLE_MAGIC, 1, 0, 0]
+    ));
+
+    // Mode override and legacy [u16 BE len][payload] still work.
+    assert!(primary_is_opus(CodecMode::OpusRld, &bundle_vbr[..n_vbr]));
+    assert!(primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[0u8, 2, TAG_OPUS_RLD, 0xAA]
+    ));
+    assert!(!primary_is_opus(
+        CodecMode::CompressedLowDelay,
+        &[0u8, 2, TAG_VBR_BFP, 0xAA]
+    ));
+}
+
+#[test]
+fn w1_h3_2_status_empty_clears_usb_clean_boot_and_clean_recovery_windows() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    assert!(rx.usb_clean_boot);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.clean_recovery_windows = 2;
+    rx.next_play_seq = 10;
+    rx.latest_rx_seq = 12;
+
+    let plan = RxTargetPlan {
+        hal_burst_sf: 2.0,
+        hal_margin_sf: 3.0,
+        base_target: 4.0,
+        base_fifo_subframes: 4,
+        target_buf: 4.0,
+        target_fifo_subframes: 4,
+        fifo_watermark: 4 * SUBFRAME_STEREO_SAMPLES,
+        plc_emergency_watermark: 2 * SUBFRAME_STEREO_SAMPLES,
+        one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+    };
+    let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+    let outcome = rx.pop_and_decode_subframe(&plan, false, true, t0, &mut raw);
+    match outcome {
+        PopDecodeOutcome::Popped { status, .. } => {
+            assert_eq!(status, STATUS_EMPTY);
+        }
+        other => panic!("expected PopDecodeOutcome::Popped(STATUS_EMPTY), got {other:?}"),
+    }
+    assert!(
+        !rx.usb_clean_boot,
+        "STATUS_EMPTY PLC stall must clear usb_clean_boot"
+    );
+    assert_eq!(
+        rx.clean_recovery_windows, 0,
+        "STATUS_EMPTY PLC stall must reset clean_recovery_windows"
+    );
+}
+
+#[test]
+fn w1_h3_3_observe_hal_burst_sf_restores_floor_on_late_large_burst() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    assert!(rx.usb_clean_boot);
+    assert!(!rx.prebuffer_ready);
+
+    // Initial default burst of 2.0 sf seeds 4.0 sf clean boot floor.
+    rx.observe_hal_burst_sf(2.0);
+    assert!(rx.usb_clean_boot);
+    assert_eq!(rx.initial_wifi_floor, USB_CLEAN_FLOOR_SUBFRAMES);
+    assert_eq!(rx.adaptive_wifi_subframes, USB_CLEAN_FLOOR_SUBFRAMES);
+
+    // Real AAudio/CPAL burst arrives as 4.0 sf before prebuffer_ready.
+    rx.observe_hal_burst_sf(4.0);
+    assert!(
+        !rx.usb_clean_boot,
+        "real HAL burst > 2.0 sf before prebuffer_ready must clear usb_clean_boot"
+    );
+    assert!(
+        rx.initial_wifi_floor >= 6.0,
+        "expected restored floor >= 6.0, got {}",
+        rx.initial_wifi_floor
+    );
+    assert!(
+        rx.adaptive_wifi_subframes >= 6.0,
+        "expected restored adaptive_wifi_subframes >= 6.0, got {}",
+        rx.adaptive_wifi_subframes
+    );
+}
+
 
 
 

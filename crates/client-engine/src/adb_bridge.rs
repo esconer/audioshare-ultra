@@ -413,6 +413,7 @@ impl AdbTcpClientBridge {
                                         {
                                             break;
                                         }
+                                        enable_tcp_quickack(buffered_tcp.get_ref());
                                         let _ = udp_tx.send_to(&pkt[..len], client_addr);
                                     }
                                     Err(_) => break,

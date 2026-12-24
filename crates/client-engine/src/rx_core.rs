@@ -1017,16 +1017,30 @@ impl RxCore {
     /// [`USB_CLEAN_FLOOR_SUBFRAMES`] (`4.0 sf` / `10.0 ms`) before stream init
     /// so there is zero mid-stream clock-drift slew on clean lossless USB.
     #[inline]
-    fn observe_hal_burst_sf(&mut self, hal_burst_sf: f32) {
+    pub(crate) fn observe_hal_burst_sf(&mut self, hal_burst_sf: f32) {
         let first_obs = self.last_hal_burst_sf.is_nan();
         self.last_hal_burst_sf = hal_burst_sf;
-        if first_obs && self.usb_link && self.usb_clean_boot && !self.prebuffer_ready {
+        if self.usb_link && self.usb_clean_boot && !self.prebuffer_ready {
             if hal_burst_sf.is_finite() && (0.0..=2.0).contains(&hal_burst_sf) {
-                self.initial_wifi_floor = USB_CLEAN_FLOOR_SUBFRAMES;
-                self.adaptive_wifi_subframes = USB_CLEAN_FLOOR_SUBFRAMES;
-                self.prev_clock_target_subframes = fifo_target_subframes(USB_CLEAN_FLOOR_SUBFRAMES);
+                if first_obs {
+                    self.initial_wifi_floor = USB_CLEAN_FLOOR_SUBFRAMES;
+                    self.adaptive_wifi_subframes = USB_CLEAN_FLOOR_SUBFRAMES;
+                    self.prev_clock_target_subframes =
+                        fifo_target_subframes(USB_CLEAN_FLOOR_SUBFRAMES);
+                }
             } else {
                 self.usb_clean_boot = false;
+                let restored_floor =
+                    bt_coex_floor_for_link(self.configured_floor, self.config.bt_active);
+                let restored_floor =
+                    wifi_floor_for_packet(restored_floor, self.last_pkt_subframe_count);
+                if self.initial_wifi_floor < restored_floor {
+                    self.initial_wifi_floor = restored_floor;
+                    self.adaptive_wifi_subframes =
+                        self.adaptive_wifi_subframes.max(restored_floor);
+                    self.prev_clock_target_subframes =
+                        fifo_target_subframes(self.adaptive_wifi_subframes);
+                }
             }
         }
     }
@@ -1545,6 +1559,8 @@ impl RxCore {
                 self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
                 self.last_plc_emit = if was_live_edge { Some(now) } else { None };
                 self.loss_window.record_plc();
+                self.usb_clean_boot = false;
+                self.clean_recovery_windows = 0;
                 self.cushion_hold_until = now + adaptive_hold_duration(self.usb_link, 4_000);
                 if self.consecutive_empty_ticks == 1 {
                     self.pre_blackout_scan_shield_active =

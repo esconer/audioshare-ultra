@@ -322,7 +322,17 @@ pub fn opus_post_plc_rail_blowup(subframe: &[f32]) -> bool {
 /// the waveform by one subframe.
 #[inline]
 pub fn primary_is_opus(mode: CodecMode, primary_payload: &[u8]) -> bool {
-    mode == CodecMode::OpusRld || primary_payload.get(2) == Some(&TAG_OPUS_RLD)
+    if mode == CodecMode::OpusRld {
+        return true;
+    }
+    if primary_payload.first() == Some(&BUNDLE_MAGIC) {
+        return unpack_bundle(primary_payload)
+            .ok()
+            .and_then(|u| u.as_slice().first().copied())
+            .and_then(|sub0| sub0.first().copied())
+            == Some(TAG_OPUS_RLD);
+    }
+    primary_payload.get(2) == Some(&TAG_OPUS_RLD)
 }
 
 /// Returns `true` when `encoded` is a tagged 2.5 ms single-frame CELT Opus
