@@ -133,6 +133,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         const val BT_DELAY_OVERRIDE_MIN_MS = 5
         const val BT_DELAY_OVERRIDE_MAX_MS = 450
 
+        // Power-aware polling cadence constants (normal vs. sustained idle-DTX).
+        const val ADPF_REPORT_INTERVAL_MS = 1_000L
+        const val ADPF_REPORT_IDLE_DTX_MS = 5_000L
+        const val METADATA_POLL_INTERVAL_MS = 2_000L
+        const val METADATA_POLL_IDLE_DTX_MS = 10_000L
+        const val SILENCE_WATCHDOG_INTERVAL_MS = 15_000L
+        const val SILENCE_WATCHDOG_IDLE_WAKE_MS = 2_000L
+
         fun sanitizeBtDelayOverrideMs(rawMs: Int): Int {
             if (rawMs <= BT_DELAY_OVERRIDE_AUTO_MS) return BT_DELAY_OVERRIDE_AUTO_MS
             return rawMs.coerceIn(BT_DELAY_OVERRIDE_MIN_MS, BT_DELAY_OVERRIDE_MAX_MS)
@@ -905,7 +913,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (plcDelta > 0L) 2_750_000L else 1_600_000L
             }
             runCatching { session.reportActualWorkDuration(actualDurationNs) }
-            val nextAdpfDelayMs = if (idleDtxWifiRelaxed) 5_000L else 1_000L
+            val nextAdpfDelayMs = if (idleDtxWifiRelaxed) ADPF_REPORT_IDLE_DTX_MS else ADPF_REPORT_INTERVAL_MS
             adpfHandler.postDelayed(this, nextAdpfDelayMs)
         }
     }
@@ -930,8 +938,9 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     // Host-silence watchdog. The old 300 s auto-disconnect lived in the Compose
     // UI, which cannot poll once the screen is off. Keep it here so it survives
-    // rotation and backgrounding: tick every 15 s and stop cleanly once the host
-    // telemetry reports >= 300 s of silence, but only for a plain listening
+    // rotation and backgrounding: tick every 15 s (or 2 s while idle-DTX Wi-Fi
+    // locks are relaxed so resume re-acquires quickly) and stop cleanly once the
+    // host telemetry reports >= 300 s of silence, but only for a plain listening
     // session (no party cast, no phone mic). Native telemetry index 6 is the
     // existing host-silence seconds counter.
     private val silenceHandler = Handler(Looper.getMainLooper())
@@ -960,13 +969,14 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             } else {
                 updateIdleDtxPowerState(false)
             }
-            silenceHandler.postDelayed(this, 15_000L)
+            val nextWatchdogDelayMs = if (idleDtxWifiRelaxed) SILENCE_WATCHDOG_IDLE_WAKE_MS else SILENCE_WATCHDOG_INTERVAL_MS
+            silenceHandler.postDelayed(this, nextWatchdogDelayMs)
         }
     }
 
     private fun scheduleSilenceWatchdog() {
         silenceHandler.removeCallbacks(silenceWatchdogRunnable)
-        silenceHandler.postDelayed(silenceWatchdogRunnable, 15_000L)
+        silenceHandler.postDelayed(silenceWatchdogRunnable, SILENCE_WATCHDOG_INTERVAL_MS)
     }
 
     private fun stopSilenceWatchdog() {
@@ -999,7 +1009,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                 }
             }
-            val nextMetaDelayMs = if (idleDtxWifiRelaxed) 10_000L else 2_000L
+            val nextMetaDelayMs = if (idleDtxWifiRelaxed) METADATA_POLL_IDLE_DTX_MS else METADATA_POLL_INTERVAL_MS
             mainHandler.postDelayed(this, nextMetaDelayMs)
         }
     }
