@@ -1,3 +1,5 @@
+#![allow(unexpected_cfgs)]
+
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,6 +22,7 @@ use audioshare_protocol::lpc_lossless::{
     encode_fec_subframe, encode_lossless_subframe, encode_vbr_subframe, ADPCM_FEC_BYTES,
     MAX_LOSSLESS_SUBFRAME_BYTES,
 };
+use audioshare_protocol::net_qos::{apply_udp_dscp, DscpClass};
 use audioshare_protocol::opus_codec::{OpusRedHistory, OpusStreamEncoder};
 use audioshare_protocol::sync_and_eq::{
     MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
@@ -1075,6 +1078,116 @@ pub(crate) fn party_dtx_heartbeat_due(last: Instant, now: Instant) -> bool {
         >= Duration::from_micros(PARTY_DTX_HEARTBEAT_INTERVAL as u64 * 2_500)
 }
 
+/// Holdoff before Phone Mic DTX suspends audio packets (600 x 2.5 ms = 1.5 s).
+pub(crate) const HW_MIC_DTX_SILENT_SUBFRAMES: u32 = 600;
+/// Keepalive interval while Phone Mic is in DTX (200 ms = 5 pps).
+pub(crate) const HW_MIC_DTX_HEARTBEAT_INTERVAL_MS: u64 = 200;
+
+/// Select WMM DSCP traffic class for the transmitter's UDP socket:
+/// - Hardware mic (`use_hardware_mic == true`): `DscpClass::VoiceEf` (`0xB8`, `AC_VO`).
+/// - Party Cast (`use_hardware_mic == false`): `DscpClass::MediaCs5` (`0xA0`, `AC_VI`).
+#[inline]
+pub(crate) const fn phone_mic_dscp_class(use_hardware_mic: bool) -> DscpClass {
+    if use_hardware_mic {
+        DscpClass::VoiceEf
+    } else {
+        DscpClass::MediaCs5
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HwMicDtxDecision {
+    /// True when audio encoding/sending should be suppressed for this tick.
+    pub(crate) dtx_active: bool,
+    /// True when this tick should transmit a `CodecMode::SilenceHeartbeat`.
+    pub(crate) send_heartbeat: bool,
+}
+
+/// Pure, allocation-free discontinuous transmission (DTX) state machine for
+/// hardware Phone Mic streaming (`use_hardware_mic == true`).
+///
+/// `PhoneMicReceiver` handles `CodecMode::SilenceHeartbeat` cleanly on both
+/// Wi-Fi UDP and USB ADB TCP: entry resets the denoiser without disturbing PTT
+/// state, keepalives advance sequence and refresh `last_packet_arrival`, and
+/// the first non-silent audio packet rebases immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HwMicDtxState {
+    pub(crate) silent_subframes: u32,
+    pub(crate) in_dtx: bool,
+    pub(crate) last_heartbeat_ms: u64,
+}
+
+impl HwMicDtxState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            silent_subframes: 0,
+            in_dtx: false,
+            last_heartbeat_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.silent_subframes = 0;
+        self.in_dtx = false;
+        self.last_heartbeat_ms = 0;
+    }
+
+    /// Advance the Phone Mic DTX state by one packet of `subframes` (1 or 2).
+    ///
+    /// - `muted == true`: enter DTX immediately (no 1.5 s hangover) and emit
+    ///   an immediate entry heartbeat followed by 5 pps keepalives.
+    /// - `!muted && !packet_is_silent`: exit DTX immediately and reset
+    ///   `silent_subframes` to `0` so zero speech onsets are clipped.
+    /// - `!muted && packet_is_silent`: accumulate bounded silent subframes and
+    ///   enter DTX once `silent_subframes > HW_MIC_DTX_SILENT_SUBFRAMES` (1.5 s).
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        muted: bool,
+        packet_is_silent: bool,
+        subframes: u32,
+        now_ms: u64,
+    ) -> HwMicDtxDecision {
+        let was_in_dtx = self.in_dtx;
+        let max_count = HW_MIC_DTX_SILENT_SUBFRAMES + 1;
+        if muted {
+            self.silent_subframes = max_count;
+            self.in_dtx = true;
+        } else if !packet_is_silent {
+            self.silent_subframes = 0;
+            self.in_dtx = false;
+            return HwMicDtxDecision {
+                dtx_active: false,
+                send_heartbeat: false,
+            };
+        } else {
+            self.silent_subframes = self
+                .silent_subframes
+                .saturating_add(subframes)
+                .min(max_count);
+            self.in_dtx = self.silent_subframes > HW_MIC_DTX_SILENT_SUBFRAMES;
+        }
+
+        if !self.in_dtx {
+            return HwMicDtxDecision {
+                dtx_active: false,
+                send_heartbeat: false,
+            };
+        }
+
+        let due = !was_in_dtx
+            || now_ms.saturating_sub(self.last_heartbeat_ms) >= HW_MIC_DTX_HEARTBEAT_INTERVAL_MS;
+        if due {
+            self.last_heartbeat_ms = now_ms;
+        }
+        HwMicDtxDecision {
+            dtx_active: true,
+            send_heartbeat: due,
+        }
+    }
+}
+
 pub(crate) fn party_beacon_port(use_hardware_mic: bool, bound_port: u16) -> Option<u16> {
     (!use_hardware_mic).then_some(bound_port)
 }
@@ -1369,10 +1482,11 @@ pub(crate) fn derive_phone_mic_session_key(pin: Option<&str>) -> Option<Zeroizin
         .map(ZeroizingSessionKey::from_pin)
 }
 
-pub(crate) fn bind_ipv6_udp_socket() -> Option<UdpSocket> {
+pub(crate) fn bind_ipv6_udp_socket_for_mode(use_hardware_mic: bool) -> Option<UdpSocket> {
     UdpSocket::bind("[::]:0").ok().inspect(|s| {
         let _ = s.set_nonblocking(true);
         let _ = configure_realtime_udp_socket(s);
+        let _ = apply_udp_dscp(s, phone_mic_dscp_class(use_hardware_mic));
     })
 }
 
@@ -1585,7 +1699,7 @@ pub(crate) fn send_single_datagram(
         }
     } else if target.is_ipv6() {
         if socket_v6.is_none() {
-            *socket_v6 = bind_ipv6_udp_socket();
+            *socket_v6 = bind_ipv6_udp_socket_for_mode(use_hardware_mic);
         }
         if let Some(ref s6) = *socket_v6 {
             let _ = s6.send_to(packet, target);
@@ -1673,6 +1787,7 @@ impl PhoneMicTransmitter {
         let _ = socket.set_broadcast(true);
         let _ = socket.set_nonblocking(true);
         configure_realtime_udp_socket(&socket).map_err(|e| e.to_string())?;
+        let _ = apply_udp_dscp(&socket, phone_mic_dscp_class(use_hardware_mic));
 
         let running = Arc::new(AtomicBool::new(true));
         let mic_input_ring = Arc::new(BurstDecouplerRing::new());
@@ -1875,6 +1990,7 @@ impl PhoneMicTransmitter {
                 let mut last_tx: Option<Instant> = None;
                 let mut last_vu_update = Instant::now();
                 let mut last_party_dtx_heartbeat = Instant::now();
+                let mut hw_mic_dtx = HwMicDtxState::new();
                 let mut last_mic_cfg_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
                 let mut mic_cfg_seq: u32 = 0;
                 let mut last_host_mic_cfg_seq: u32 = 0;
@@ -1886,7 +2002,7 @@ impl PhoneMicTransmitter {
                 let mut socket_v6: Option<UdpSocket> = static_targets
                     .iter()
                     .any(|t| t.is_ipv6())
-                    .then(bind_ipv6_udp_socket)
+                    .then(|| bind_ipv6_udp_socket_for_mode(use_hardware_mic))
                     .flatten();
                 // Offloaded TCP_NODELAY helper thread for USB ADB reverse
                 // (`127.0.0.1:65532`) hardware-mic mode so blocking connects and
@@ -2118,6 +2234,7 @@ impl PhoneMicTransmitter {
                             .work_duration_p95_us
                             .store(0, Ordering::Relaxed);
                         silent_subframes = 0;
+                        hw_mic_dtx.reset();
                         has_prev_subframe = false;
                         prev_f32_subframe.fill(0.0);
                         wake_threshold_clone.store(SUBFRAME_STEREO_SAMPLES, Ordering::Relaxed);
@@ -2216,35 +2333,64 @@ impl PhoneMicTransmitter {
 
                         seq = seq.wrapping_add(subframes_per_pkt as u16);
 
-                        // After 3.0 s of silence, keep only a 200 ms
-                        // heartbeat. Evaluate DTX before touching the encoder
-                        // or encoding any payload, so silence cycles never
-                        // allocate an Opus encoder or run LPC/VBR + ADPCM FEC.
-                        // Every heartbeat advances the sequence and wakes the
-                        // receiver's jitter buffer; audio resumes on the next
-                        // non-silent packet.
-                        let dtx = !use_hardware_mic
-                            && party_dtx_active(packet_is_silent, silent_subframes);
-                        if dtx {
-                            reset_tx_inactive_state(
-                                &opus_encoder,
-                                &mut opus_needs_reset,
-                                &mut tx_work_tracker,
-                                &party_telem_clone,
-                                &mut fec_hist_len,
-                                &mut has_prev_subframe,
-                                &mut prev_f32_subframe,
-                                &mut opus_red,
+                        // - Phone Mic (`use_hardware_mic == true`): immediate
+                        //   DTX on mute, 1.5 s (600 subframe) hangover on
+                        //   silence, 200 ms (5 pps) SilenceHeartbeat keepalive,
+                        //   and instant wake on speech onset.
+                        // - Party Mode (`use_hardware_mic == false`): existing
+                        //   3.0 s (1200 subframe) silence holdoff + 200 ms
+                        //   keepalive.
+                        let dtx = if use_hardware_mic {
+                            let now_ms = start.elapsed().as_millis() as u64;
+                            let decision = hw_mic_dtx.step(
+                                muted,
+                                packet_is_silent,
+                                subframes_per_pkt as u32,
+                                now_ms,
                             );
-                            let now = Instant::now();
-                            if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
-                                // Nothing goes out: leave last_tx at the last
-                                // real transmission so anti-burst pacing tracks
-                                // actual sends, not silent skips.
-                                continue;
+                            if decision.dtx_active {
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
+                                if !decision.send_heartbeat {
+                                    // Nothing goes out: leave last_tx at the last
+                                    // real transmission so anti-burst pacing tracks
+                                    // actual sends, not silent skips.
+                                    continue;
+                                }
                             }
-                            last_party_dtx_heartbeat = now;
-                        }
+                            decision.dtx_active
+                        } else {
+                            let party_dtx = party_dtx_active(packet_is_silent, silent_subframes);
+                            if party_dtx {
+                                reset_tx_inactive_state(
+                                    &opus_encoder,
+                                    &mut opus_needs_reset,
+                                    &mut tx_work_tracker,
+                                    &party_telem_clone,
+                                    &mut fec_hist_len,
+                                    &mut has_prev_subframe,
+                                    &mut prev_f32_subframe,
+                                    &mut opus_red,
+                                );
+                                let now = Instant::now();
+                                if !party_dtx_heartbeat_due(last_party_dtx_heartbeat, now) {
+                                    // Nothing goes out: leave last_tx at the last
+                                    // real transmission so anti-burst pacing tracks
+                                    // actual sends, not silent skips.
+                                    continue;
+                                }
+                                last_party_dtx_heartbeat = now;
+                            }
+                            party_dtx
+                        };
 
                         // Strictly honor the user-locked Party codec/bitrate so
                         // Party Mode never flips codecs mid-stream unless the
@@ -2982,4 +3128,72 @@ mod party_peer_bug_hunter_tests {
         assert!(peers.contains_key(&spoofed));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_hw_mic_dtx_invariants() {
+        let initial_silent: u32 = kani::any();
+        kani::assume(initial_silent <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+        let initial_in_dtx: bool = kani::any();
+        let last_hb: u64 = kani::any();
+
+        let mut st = HwMicDtxState {
+            silent_subframes: initial_silent,
+            in_dtx: initial_in_dtx,
+            last_heartbeat_ms: last_hb,
+        };
+
+        let muted: bool = kani::any();
+        let packet_is_silent: bool = kani::any();
+        let subframes: u32 = kani::any();
+        let now_ms: u64 = kani::any();
+        kani::assume(subframes == 1 || subframes == 2);
+
+        let dec = st.step(muted, packet_is_silent, subframes, now_ms);
+
+        // 1. Bounded counter invariant (never overflows or exceeds max).
+        assert!(st.silent_subframes <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+
+        // 2. State consistency: decision.dtx_active matches st.in_dtx.
+        assert!(dec.dtx_active == st.in_dtx);
+
+        // 3. Mute invariant: muted always enters DTX immediately.
+        if muted {
+            assert!(dec.dtx_active);
+            assert!(st.silent_subframes == HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+        }
+
+        // 4. Instant wake invariant: unmuted non-silent audio always exits DTX immediately.
+        if !muted && !packet_is_silent {
+            assert!(!dec.dtx_active);
+            assert!(!dec.send_heartbeat);
+            assert!(st.silent_subframes == 0);
+        }
+
+        // 5. Heartbeat only emitted when DTX is active.
+        if dec.send_heartbeat {
+            assert!(dec.dtx_active);
+            assert!(st.last_heartbeat_ms == now_ms);
+        }
+
+        // Anti-vacuity witnesses.
+        kani::cover!(muted && dec.dtx_active && dec.send_heartbeat, "mute immediate entry");
+        kani::cover!(
+            !muted && packet_is_silent && !initial_in_dtx && dec.dtx_active && dec.send_heartbeat,
+            "silence hangover entry"
+        );
+        kani::cover!(
+            !muted && packet_is_silent && initial_in_dtx && dec.dtx_active && !dec.send_heartbeat,
+            "dtx packet suppressed"
+        );
+        kani::cover!(
+            !muted && !packet_is_silent && initial_in_dtx && !dec.dtx_active,
+            "instant speech wake from dtx"
+        );
+    }
+}
+
 

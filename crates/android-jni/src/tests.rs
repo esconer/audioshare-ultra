@@ -2273,3 +2273,109 @@ fn test_phone_mic_processing_config_clamping_packing_and_host_drain() {
     android_set_phone_mic_processing_config(0, -45, false);
     PHONE_MIC_CFG_LAST_LOCAL_EDIT_MS.store(0, Ordering::Release);
 }
+
+#[test]
+fn test_hw_mic_dtx_mute_immediate_and_heartbeat_rate() {
+    let mut st = HwMicDtxState::new();
+
+    // Active speech does not enter DTX.
+    let active = st.step(false, false, 2, 1_000);
+    assert!(!active.dtx_active);
+    assert!(!active.send_heartbeat);
+
+    // First muted packet enters DTX immediately and emits entry heartbeat.
+    let enter = st.step(true, true, 2, 1_005);
+    assert!(enter.dtx_active);
+    assert!(enter.send_heartbeat);
+
+    // Measure 10 seconds of muted Wi-Fi streaming (2 subframes / 5 ms = 200 pps baseline).
+    let mut tx_packets_wifi = 0u32;
+    for tick in 1..=2_000u64 {
+        let dec = st.step(true, true, 2, 1_005 + tick * 5);
+        assert!(dec.dtx_active);
+        if dec.send_heartbeat {
+            tx_packets_wifi += 1;
+        }
+    }
+    // 10 s at 200 ms interval = 50 heartbeats = 5 pps (-97.5% vs 2000 baseline packets).
+    assert_eq!(tx_packets_wifi, 50);
+
+    // Measure 10 seconds of muted USB streaming (1 subframe / 2.5 ms = 400 pps baseline).
+    let mut st_usb = HwMicDtxState::new();
+    let _ = st_usb.step(true, true, 1, 0);
+    let mut tx_packets_usb = 0u32;
+    for tick in 1..=4_000u64 {
+        let now_ms = (tick * 25) / 10;
+        let dec = st_usb.step(true, true, 1, now_ms);
+        assert!(dec.dtx_active);
+        if dec.send_heartbeat {
+            tx_packets_usb += 1;
+        }
+    }
+    // 10 s at 200 ms interval = 50 heartbeats = 5 pps (-98.75% vs 4000 baseline packets).
+    assert_eq!(tx_packets_usb, 50);
+}
+
+#[test]
+fn test_hw_mic_dtx_silence_hangover_and_instant_wake() {
+    assert_eq!(HW_MIC_DTX_SILENT_SUBFRAMES, 600);
+    let mut st = HwMicDtxState::new();
+
+    // Wi-Fi 2-subframe cadence: 300 silent packets = 600 subframes = 1.5 s.
+    for i in 0..300u64 {
+        let dec = st.step(false, true, 2, i * 5);
+        assert!(
+            !dec.dtx_active && !dec.send_heartbeat,
+            "must remain active through 1.5 s hangover (pkt {i})"
+        );
+    }
+    assert_eq!(st.silent_subframes, HW_MIC_DTX_SILENT_SUBFRAMES);
+
+    // Next silent packet exceeds 600 subframes -> enters DTX + sends entry heartbeat.
+    let enter = st.step(false, true, 2, 1_500);
+    assert!(enter.dtx_active);
+    assert!(enter.send_heartbeat);
+
+    // Next packet 5 ms later is suppressed (no heartbeat).
+    let quiet = st.step(false, true, 2, 1_505);
+    assert!(quiet.dtx_active);
+    assert!(!quiet.send_heartbeat);
+
+    // Speech onset wakes INSTANTLY on the very first non-silent packet (zero clipped onset).
+    let wake = st.step(false, false, 2, 1_510);
+    assert!(!wake.dtx_active);
+    assert!(!wake.send_heartbeat);
+    assert_eq!(st.silent_subframes, 0);
+
+    // Mute -> immediate DTX -> unmute with speech -> instant wake.
+    let m = st.step(true, true, 2, 1_600);
+    assert!(m.dtx_active && m.send_heartbeat);
+    let unmute_speech = st.step(false, false, 2, 1_605);
+    assert!(!unmute_speech.dtx_active && !unmute_speech.send_heartbeat);
+    assert_eq!(st.silent_subframes, 0);
+
+    // Counter stays strictly bounded across extended silence.
+    for i in 0..2_000u64 {
+        let _ = st.step(false, true, 2, 2_000 + i * 5);
+        assert!(st.silent_subframes <= HW_MIC_DTX_SILENT_SUBFRAMES + 1);
+    }
+}
+
+#[test]
+fn test_phone_mic_dscp_class_and_loopback_apply() {
+    use audioshare_protocol::net_qos::DscpClass;
+
+    assert_eq!(phone_mic_dscp_class(true), DscpClass::VoiceEf);
+    assert_eq!(phone_mic_dscp_class(true).tos_byte(), 0xB8);
+    assert_eq!(phone_mic_dscp_class(false), DscpClass::MediaCs5);
+    assert_eq!(phone_mic_dscp_class(false).tos_byte(), 0xA0);
+
+    #[cfg(all(unix, not(miri)))]
+    {
+        use audioshare_protocol::net_qos::apply_udp_dscp;
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP");
+        apply_udp_dscp(&sock, phone_mic_dscp_class(true)).expect("apply VoiceEf DSCP");
+        apply_udp_dscp(&sock, phone_mic_dscp_class(false)).expect("apply MediaCs5 DSCP");
+    }
+}
+
