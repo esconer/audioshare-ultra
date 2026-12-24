@@ -4083,23 +4083,23 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
         let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
 
         let mut i = 0usize;
-        // Fast branchless read-only scan: clean buffers (|x| <= 0.988) return without
-        // per-vector branches or dirtying any cache lines.
-        let mut ok_all = 0xFFFFu16;
+        // Fast read-only scan: clean buffers (|x| <= 0.988) return without dirtying
+        // cache lines; hot/non-finite buffers break immediately and resume at `i`.
         while i + 16 <= len {
             let v = _mm512_loadu_ps(ptr.add(i));
             let abs_v = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
-            ok_all &= _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ);
+            if _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ) != 0xFFFF {
+                break;
+            }
             i += 16;
         }
-        if ok_all == 0xFFFF {
+        if i + 16 > len {
             if i < len {
                 soft_limit_post_resample_scalar(&mut samples[i..]);
             }
             return;
         }
 
-        i = 0;
         while i + 16 <= len {
             let v = _mm512_loadu_ps(ptr.add(i));
             let vi = _mm512_castps_si512(v);
@@ -4141,23 +4141,24 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
         let v_sign_mask = _mm256_set1_ps(-0.0);
 
         let mut i = 0usize;
-        // Fast branchless read-only scan: clean buffers (|x| <= 0.988) return without
-        // per-vector branches or dirtying any cache lines.
-        let mut all_ok = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+        // Fast read-only scan: clean buffers (|x| <= 0.988) return without dirtying
+        // cache lines; hot/non-finite buffers break immediately and resume at `i`.
         while i + 8 <= len {
             let v = _mm256_loadu_ps(ptr.add(i));
             let abs_v = _mm256_andnot_ps(v_sign_mask, v);
-            all_ok = _mm256_and_ps(all_ok, _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ));
+            let ok = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
+            if _mm256_movemask_ps(ok) != 0xFF {
+                break;
+            }
             i += 8;
         }
-        if _mm256_movemask_ps(all_ok) == 0xFF {
+        if i + 8 > len {
             if i < len {
                 soft_limit_post_resample_scalar(&mut samples[i..]);
             }
             return;
         }
 
-        i = 0;
         while i + 8 <= len {
             let v = _mm256_loadu_ps(ptr.add(i));
             let abs_v = _mm256_andnot_ps(v_sign_mask, v);
@@ -8572,16 +8573,30 @@ mod tests {
                     let mut m_a2 = mixed.clone();
                     unsafe { soft_limit_post_resample_avx2(&mut m_a2) };
                     for i in 0..len {
-                        assert!(m_a2[i].is_finite());
-                        assert!((m_s[i] - m_a2[i]).abs() <= 1.0e-6);
+                        let x = mixed[i];
+                        if x.is_finite() && x.abs() <= just_under {
+                            assert_eq!(m_a2[i].to_bits(), x.to_bits(), "avx2 clean-in-mixed len={len} i={i}");
+                        } else if !x.is_finite() {
+                            assert_eq!(m_a2[i].to_bits(), 0.0_f32.to_bits(), "avx2 non-finite len={len} i={i}");
+                        } else {
+                            assert!(m_a2[i].is_finite());
+                            assert!((m_s[i] - m_a2[i]).abs() <= 1.0e-6);
+                        }
                     }
                 }
                 if len >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
                     let mut m_a5 = mixed.clone();
                     unsafe { soft_limit_post_resample_avx512f(&mut m_a5) };
                     for i in 0..len {
-                        assert!(m_a5[i].is_finite());
-                        assert!((m_s[i] - m_a5[i]).abs() <= 1.0e-6);
+                        let x = mixed[i];
+                        if x.is_finite() && x.abs() <= just_under {
+                            assert_eq!(m_a5[i].to_bits(), x.to_bits(), "avx512f clean-in-mixed len={len} i={i}");
+                        } else if !x.is_finite() {
+                            assert_eq!(m_a5[i].to_bits(), 0.0_f32.to_bits(), "avx512f non-finite len={len} i={i}");
+                        } else {
+                            assert!(m_a5[i].is_finite());
+                            assert!((m_s[i] - m_a5[i]).abs() <= 1.0e-6);
+                        }
                     }
                 }
             }
