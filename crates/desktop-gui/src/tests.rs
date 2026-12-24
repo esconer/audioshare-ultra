@@ -3541,4 +3541,27 @@ fn test_remote_preset_change_clears_cinematic_mode() {
         !app.cinematic_mode,
         "client host-synced transition to Gaming must clear cinematic_mode"
     );
+
+    // Direct Gaming Hard Lock toggle ON while in Cinematic Mode must clear cinematic_mode.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    app.cinematic_mode = true;
+    app.gaming_hard_lock = true;
+    app.apply_gaming_hard_lock_toggle_with_host(Some(&telemetry));
+    assert!(
+        !app.cinematic_mode,
+        "toggling gaming_hard_lock ON must clear cinematic_mode"
+    );
+
+    // Remote telemetry host_gaming_lock=true with Balanced preset must also clear cinematic_mode.
+    app.apply_stream_preset(StreamPreset::Balanced);
+    app.cinematic_mode = true;
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Balanced.as_u8(), Ordering::Relaxed);
+    telemetry.host_gaming_lock.store(true, Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert!(
+        !app.cinematic_mode,
+        "remote host_gaming_lock=true must clear cinematic_mode"
+    );
 }

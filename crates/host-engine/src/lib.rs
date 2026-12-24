@@ -2328,6 +2328,12 @@ impl HostEngine {
                             } else if (fb.requested_mode == 40 || fb.requested_mode == 41)
                                 && !newly_joined
                                 && fb.feedback_seq > 2
+                                && should_apply_legacy_gaming_lock_to_host_state(
+                                    legacy_gaming_lock_suppress_until,
+                                    cmd_now,
+                                    prev_entry_gaming_lock,
+                                    fb.requested_mode == 41,
+                                )
                             {
                                 Some(fb.requested_mode == 41)
                             } else {

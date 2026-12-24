@@ -1026,10 +1026,12 @@ impl AudioShareApp {
                         .configured_subframes_per_packet
                         .store(2, Ordering::Relaxed);
                 }
-                if self.cinematic_mode && telemetry_preset != StreamPreset::Balanced {
-                    self.cinematic_mode = false;
-                    self.sync_cinema_lipsync_services();
-                }
+            }
+            if self.cinematic_mode
+                && (telemetry_preset != StreamPreset::Balanced || self.gaming_hard_lock)
+            {
+                self.cinematic_mode = false;
+                self.sync_cinema_lipsync_services();
             }
         }
     }
@@ -1169,6 +1171,10 @@ impl AudioShareApp {
         if demote_gaming {
             self.stream_preset = StreamPreset::Balanced;
             self.usb_low_latency_pacing = false;
+        }
+        if self.gaming_hard_lock && self.cinematic_mode {
+            self.cinematic_mode = false;
+            self.sync_cinema_lipsync_services();
         }
         if let Some(host_tel) = host_telemetry {
             host_tel

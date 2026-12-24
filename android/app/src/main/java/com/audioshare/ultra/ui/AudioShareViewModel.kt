@@ -411,7 +411,9 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         prefs.edit().putString("last_host_addr", targetAddr).apply()
-        HostPinStore.savePin(prefs, targetAddr, cleanPin)
+        if (cleanPin.isNotEmpty()) {
+            HostPinStore.savePin(prefs, targetAddr, cleanPin)
+        }
         QuickConnectWidgetProvider.requestWidgetUpdate(context)
 
         runCatching {

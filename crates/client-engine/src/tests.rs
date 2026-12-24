@@ -7669,6 +7669,44 @@ fn gs2_clock_setpoint_anchor_symmetric_group_sync_and_transitions() {
 }
 
 #[test]
+fn gs2_clock_setpoint_anchor_tracks_cumulative_sub_deadband_drift_in_group_sync() {
+    let mut anchor = ClockSetpointAnchor::default();
+    let mut resampler = ClockDriftResampler::new();
+    let make = |obs: f32, raw_sp: f32| ClockAnchorSample {
+        obs,
+        raw_setpoint: raw_sp,
+        base_setpoint: 10.0,
+        wm_sf: 14.0,
+        hal_burst_sf: 2.0,
+        pkt_subframes: 1,
+        group_sync_active: true,
+    };
+
+    for _ in 0..224 {
+        let _ = anchor.update(make(10.0, 10.0), &mut resampler);
+    }
+    let a0 = anchor.update(make(10.0, 10.0), &mut resampler).unwrap();
+    assert!((a0 - 10.0).abs() < 1e-4);
+
+    // Bounded +/- 0.03 sf oscillation inside the 0.05 sf deadband stays pinned at 10.0.
+    for raw in [10.03, 10.0, 9.97, 10.0, 10.04, 9.96, 10.0] {
+        let a = anchor.update(make(10.0, raw), &mut resampler).unwrap();
+        assert!((a - 10.0).abs() < 1e-4, "oscillation {raw} perturbed anchor to {a}");
+    }
+
+    // 100 consecutive +0.04 sf ticks (cumulative +4.0 sf) must accumulate and track to ~14.0.
+    let mut last = a0;
+    for i in 1..=100 {
+        let raw = 10.0 + (i as f32) * 0.04;
+        last = anchor.update(make(raw, raw), &mut resampler).unwrap();
+    }
+    assert!(
+        (last - 14.0).abs() <= 0.05,
+        "cumulative +0.04 sf ramp must track to ~14.0, got {last}"
+    );
+}
+
+#[test]
 fn gs2_step_clock_sample_with_group_sync_preserves_fractional_target_and_usb_guard() {
     let t0 = Instant::now();
     let mut cfg = RxCoreConfig::production(6.0, false);

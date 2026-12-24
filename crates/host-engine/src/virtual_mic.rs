@@ -2380,6 +2380,9 @@ impl PhoneMicReceiver {
                         replay_window = ReplayWindow::default();
                         last_stream_epoch = 0;
                         superseded_epochs.clear();
+                        last_phone_cfg_seq = 0;
+                        last_phone_cfg_addr = None;
+                        last_sender_addr = None;
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network

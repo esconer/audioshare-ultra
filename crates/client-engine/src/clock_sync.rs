@@ -722,8 +722,12 @@ impl ClockSetpointAnchor {
                 self.win_obs_sum = 0.0;
                 self.win_obs_count = 0;
                 resampler.reset_clock_window();
+                self.prev_raw = Some(sample.raw_setpoint);
             }
-        } else if sample.raw_setpoint < prev_raw - 0.1 {
+            self.anchored = Some(anchor);
+            return Some(anchor);
+        }
+        if sample.raw_setpoint < prev_raw - 0.1 {
             let delta = prev_raw - sample.raw_setpoint;
             anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
             self.win_obs_sum = 0.0;

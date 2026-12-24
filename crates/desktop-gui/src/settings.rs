@@ -321,7 +321,10 @@ impl AudioShareApp {
                 }
             }
         }
-        if !self.enable_media_lipsync_server {
+        if !self.enable_media_lipsync_server
+            || self.gaming_hard_lock
+            || self.stream_preset != StreamPreset::Balanced
+        {
             self.cinematic_mode = false;
         }
         if self.pairing_pin.trim().is_empty() {

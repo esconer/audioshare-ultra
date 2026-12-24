@@ -47,8 +47,20 @@ internal object HostPinStore {
     @Volatile
     private var legacyHostPinsMigrated: Boolean = false
 
+    private const val KEYSTORE_BACKOFF_NS = 60_000_000_000L // 60 s transient cooldown
+
     @Volatile
-    private var keystoreUnavailable: Boolean = false
+    private var keystoreBackoffUntilNanos: Long = 0L
+
+    private fun isKeystoreInBackoff(): Boolean {
+        val until = keystoreBackoffUntilNanos
+        return until != 0L && System.nanoTime() - until < 0L
+    }
+
+    private fun markKeystoreBackoff() {
+        val until = System.nanoTime() + KEYSTORE_BACKOFF_NS
+        keystoreBackoffUntilNanos = if (until == 0L) 1L else until
+    }
 
     private sealed interface DecryptResult {
         data class Success(
@@ -131,42 +143,42 @@ internal object HostPinStore {
     }
 
     private fun encryptForStorage(plaintext: String): String {
-        if (keystoreUnavailable) return plaintext
+        if (isKeystoreInBackoff()) return plaintext
         return synchronized(keystoreLock) {
-            if (keystoreUnavailable) return@synchronized plaintext
+            if (isKeystoreInBackoff()) return@synchronized plaintext
             try {
-                encryptOnceLocked(plaintext)
+                encryptOnceLocked(plaintext).also { keystoreBackoffUntilNanos = 0L }
             } catch (e: KeyPermanentlyInvalidatedException) {
                 Log.w(TAG, "Keystore key permanently invalidated; regenerating key and retrying once", e)
                 deleteSecretKeyLocked()
                 try {
-                    encryptOnceLocked(plaintext)
+                    encryptOnceLocked(plaintext).also { keystoreBackoffUntilNanos = 0L }
                 } catch (retryErr: Exception) {
-                    keystoreUnavailable = true
-                    Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+                    markKeystoreBackoff()
+                    Log.w(TAG, "Keystore encryption retry failed; temporarily falling back to plaintext storage", retryErr)
                     plaintext
                 }
             } catch (e: UnrecoverableKeyException) {
                 Log.w(TAG, "Keystore key unrecoverable; regenerating key and retrying once", e)
                 deleteSecretKeyLocked()
                 try {
-                    encryptOnceLocked(plaintext)
+                    encryptOnceLocked(plaintext).also { keystoreBackoffUntilNanos = 0L }
                 } catch (retryErr: Exception) {
-                    keystoreUnavailable = true
-                    Log.w(TAG, "Keystore encryption retry failed; falling back to plaintext storage", retryErr)
+                    markKeystoreBackoff()
+                    Log.w(TAG, "Keystore encryption retry failed; temporarily falling back to plaintext storage", retryErr)
                     plaintext
                 }
             } catch (e: ProviderException) {
-                keystoreUnavailable = true
-                Log.w(TAG, "OEM Keystore provider error; preserving existing key and falling back to plaintext storage", e)
+                markKeystoreBackoff()
+                Log.w(TAG, "OEM Keystore provider error; preserving existing key and backing off encryption", e)
                 plaintext
             } catch (e: GeneralSecurityException) {
-                keystoreUnavailable = true
-                Log.w(TAG, "Keystore security error; preserving existing key and falling back to plaintext storage", e)
+                markKeystoreBackoff()
+                Log.w(TAG, "Keystore security error; preserving existing key and backing off encryption", e)
                 plaintext
             } catch (e: IOException) {
-                keystoreUnavailable = true
-                Log.w(TAG, "Keystore I/O error during encryption; preserving existing key and falling back to plaintext storage", e)
+                markKeystoreBackoff()
+                Log.w(TAG, "Keystore I/O error during encryption; preserving existing key and backing off encryption", e)
                 plaintext
             }
         }
@@ -279,7 +291,7 @@ internal object HostPinStore {
             }
             is DecryptResult.TransientError -> null
             is DecryptResult.Success -> {
-                if (decrypted.wasLegacyPlaintext && !keystoreUnavailable) {
+                if (decrypted.wasLegacyPlaintext && !isKeystoreInBackoff()) {
                     val encrypted = encryptForStorage(decrypted.value)
                     if (encrypted.startsWith(ENC_PREFIX)) {
                         prefs.edit().putString(key, encrypted).apply()

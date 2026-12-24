@@ -3889,7 +3889,9 @@ fn test_stream_preset_feedback_updates_profile_and_gaming_lock() {
     );
     assert!(!engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
 
-    // Legacy 41 / 40 gaming lock toggles remain backward compatible without changing profile.
+    // Legacy 41 / 40 gaming lock toggles remain backward compatible without changing profile
+    // once the post-preset suppression window has elapsed.
+    std::thread::sleep(LEGACY_GAMING_LOCK_SUPPRESS_WINDOW + Duration::from_millis(80));
     send_mode(41, &mut seq);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline
@@ -3898,11 +3900,13 @@ fn test_stream_preset_feedback_updates_profile_and_gaming_lock() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(engine.telemetry.client_gaming_lock.load(Ordering::Relaxed));
+    assert!(engine.telemetry.host_gaming_lock.load(Ordering::Relaxed));
     assert_eq!(
         engine.telemetry.quality_profile.load(Ordering::Relaxed),
         QualityProfile::SmartAuto as u8
     );
 
+    std::thread::sleep(LEGACY_GAMING_LOCK_SUPPRESS_WINDOW + Duration::from_millis(80));
     send_mode(40, &mut seq);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline
@@ -4087,6 +4091,10 @@ fn test_host01_stale_periodic_40_41_does_not_revert_asulhst3_state() {
     assert!(
         !engine.telemetry.host_gaming_lock.load(Ordering::Relaxed),
         "stale in-flight 41 must not re-enable host_gaming_lock during suppression window"
+    );
+    assert!(
+        !engine.telemetry.client_gaming_lock.load(Ordering::Relaxed),
+        "stale in-flight 41 must not re-enable client_gaming_lock during suppression window"
     );
     engine.stop();
 }
