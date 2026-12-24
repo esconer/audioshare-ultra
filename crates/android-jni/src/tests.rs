@@ -2521,3 +2521,26 @@ fn test_hw_mic_stream_epoch_consecutive_restarts_never_collide() {
 }
 
 
+
+#[test]
+fn w2_h8_1_process_frame_into_matches_dsp_output_without_populating_ring() {
+    let cfg = crate::sidetone::SidetoneConfig::new();
+    cfg.update(true, 60, true);
+    let input = [0.25f32, -0.5, 0.75, -0.125, 0.3, -0.4];
+
+    let mut proc_ring = crate::sidetone::SidetoneProcessor::new();
+    let mut proc_dsp = crate::sidetone::SidetoneProcessor::new();
+    let mut out_ring = [0.0f32; 6];
+    let mut out_dsp = [0.0f32; 6];
+
+    let n_ring = proc_ring.process_frame(&input, &mut out_ring, &cfg, false);
+    let n_dsp = proc_dsp.process_frame_into(&input, &mut out_dsp, &cfg, false);
+    assert_eq!(n_ring, n_dsp);
+    assert_eq!(out_ring, out_dsp);
+    assert_eq!(proc_ring.buffered_samples(), 6);
+    assert_eq!(
+        proc_dsp.buffered_samples(),
+        0,
+        "process_frame_into must not write into the unused internal ring"
+    );
+}

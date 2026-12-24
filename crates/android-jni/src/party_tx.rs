@@ -2346,7 +2346,7 @@ impl PhoneMicTransmitter {
                                 let want_sidetone =
                                     !muted && crate::sidetone::GLOBAL_SIDETONE_CONFIG.is_active();
                                 if want_sidetone {
-                                    let n = sidetone_proc.process_frame(
+                                    let n = sidetone_proc.process_frame_into(
                                         frame,
                                         &mut sidetone_buf,
                                         &crate::sidetone::GLOBAL_SIDETONE_CONFIG,
