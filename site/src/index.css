@@ -1,126 +1,186 @@
 @import "tailwindcss";
-
-:root,
-[data-theme="dark"] {
-  --bg: #040507;
-  --surface: rgba(8, 10, 14, 0.86);
-  --surface-solid: #090b10;
-  --surface-alt: #0d1017;
-  --line: rgba(244, 243, 238, 0.14);
-  --line-strong: rgba(244, 243, 238, 0.34);
-  --ink: #f4f3ee;
-  --ink-muted: #9a9da6;
-  --ink-dim: #5c606b;
-  --signal: #ff4d00;      /* Braun / Teenage Engineering hardware vermilion */
-  --phosphor: #00e599;    /* Oscilloscope phosphor green */
-  --usb: #38bdf8;         /* Wired USB lossless ice-cyan */
-  --warn: #f59e0b;        /* Warm-standby failover amber */
-}
-
-[data-theme="light"] {
-  --bg: #f3f1ea;          /* Braun technical manual drafting paper */
-  --surface: rgba(243, 241, 234, 0.9);
-  --surface-solid: #eae7dd;
-  --surface-alt: #e2dfd3;
-  --line: rgba(17, 19, 21, 0.16);
-  --line-strong: rgba(17, 19, 21, 0.42);
-  --ink: #111315;
-  --ink-muted: #4b4f57;
-  --ink-dim: #737780;
-  --signal: #e04400;
-  --phosphor: #008a5c;
-  --usb: #0070a8;
-  --warn: #b45309;
-}
-
-[hidden] {
-  display: none !important;
-}
+@import "./tokens.css";
 
 @layer base {
   html {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
     scroll-behavior: smooth;
-    background: var(--bg);
-    color: var(--ink);
-    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    -webkit-font-smoothing: antialiased;
+    overscroll-behavior-x: none;
   }
 
   body {
     margin: 0;
-    background: var(--bg);
-    color: var(--ink);
+    min-height: 100svh;
+    background-color: var(--color-canvas);
+    background-image:
+      repeating-linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0.12) 0px,
+        rgba(255, 255, 255, 0.12) 1px,
+        transparent 1px,
+        transparent 4px
+      );
+    color: var(--color-ink);
     overflow-x: clip;
-    transition: background-color 0.25s ease, color 0.25s ease;
   }
 
-  .font-display {
-    font-family: "Syne", "Space Grotesk", sans-serif;
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.025em;
   }
 
-  code,
-  pre,
-  .font-mono {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
   }
 
-  section[id] {
-    scroll-margin-top: 56px;
+  button,
+  [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
 }
 
-/* Raw Architectural Hairline Surfaces (Zero AI glassmorphism bubbles) */
-.bench-panel {
-  background: var(--surface);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-.hazard-stripe {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    transparent,
-    transparent 6px,
-    rgba(255, 77, 0, 0.14) 6px,
-    rgba(255, 77, 0, 0.14) 12px
-  );
+/* Eurorack brushed anodized aluminum faceplate */
+.rack-faceplate {
+  background: var(--chassis-grad);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: var(--chassis-inset-highlight), var(--chassis-shadow);
 }
 
-.scanline-overlay {
-  background-image: linear-gradient(
-    to bottom,
-    rgba(255, 255, 255, 0.025) 50%,
-    transparent 50%
-  );
-  background-size: 100% 4px;
+/* Milled recessed well on aluminum chassis */
+.rack-well {
+  background: var(--chassis-well-grad);
+  border: 1px solid var(--color-border);
+  box-shadow: inset 0 1px 3px rgba(18, 20, 23, 0.08), 0 1px 0 rgba(255, 255, 255, 0.7);
 }
 
-.thin-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
-}
-.thin-scroll::-webkit-scrollbar {
-  height: 5px;
-  width: 5px;
-}
-.thin-scroll::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
+/* Recessed matte-black OLED instrument screen */
+.oled-screen {
+  background-color: var(--color-oled-950);
+  color: var(--color-oled-text);
+  border: 1px solid var(--color-oled-border);
+  box-shadow: var(--oled-bevel);
 }
 
-@keyframes cordFlash {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
+/* Tactile hardware keycap buttons */
+.hw-keycap-primary {
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
+  box-shadow: var(--keycap-lip-dark), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out);
 }
 
-.animate-failover {
-  animation: cordFlash 0.35s ease-in-out 3;
+.hw-keycap-primary:active {
+  transform: translateY(1px) scale(0.99);
 }
 
+.hw-keycap-neutral {
+  background-color: var(--color-aluminum-50);
+  color: var(--color-ink);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: var(--keycap-lip), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.hw-keycap-neutral:active {
+  transform: translateY(1px) scale(0.99);
+}
+
+.hw-keycap-secondary {
+  background-color: var(--color-secondary);
+  color: var(--color-on-secondary);
+  box-shadow: var(--keycap-lip-dark), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+
+.hw-keycap-secondary:active {
+  transform: translateY(1px) scale(0.99);
+}
+
+/* Physical 6.35mm / 3.5mm patch jack socket */
+.patch-jack {
+  box-shadow: var(--jack-ring-shadow);
+  transition: transform 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.patch-jack:active {
+  transform: scale(0.95);
+}
+
+/* Hardware card / module row transition */
+.hw-module-btn {
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 120ms var(--ease-out);
+}
+
+.hw-module-btn:active {
+  transform: scale(0.99);
+}
+
+/* Lightbox modal enter */
+.hw-lightbox-backdrop {
+  background-color: rgba(13, 16, 20, 0.92);
+}
+
+/* Strictly gate :hover styles to precise pointer devices (emil-skills mobile-native) */
+@media (hover: hover) and (pointer: fine) {
+  .hw-keycap-primary:hover {
+    background-color: var(--color-primary-hover);
+  }
+
+  .hw-keycap-neutral:hover {
+    background-color: var(--color-on-primary);
+    border-color: var(--color-ink);
+  }
+
+  .hw-keycap-secondary:hover {
+    background-color: var(--color-secondary-hover);
+  }
+
+  .hw-module-btn:hover {
+    border-color: var(--color-ink);
+  }
+
+  .patch-jack:hover {
+    transform: scale(1.03);
+  }
+}
+
+/* Safe area padding for notched mobile viewports */
+.safe-top {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+}
+
+/* Mandatory reduced-motion override */
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
-  .animate-failover {
-    animation: none;
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

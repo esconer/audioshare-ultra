@@ -1,0 +1,67 @@
+/* 3-Layer Hardware Design Tokens compiled from site/DESIGN.md */
+
+@theme {
+  /* Layer 1: Raw Hardware Primitives */
+  --color-aluminum-50: #F4F5F2;
+  --color-aluminum-100: #ECEEE9;
+  --color-aluminum-200: #E3E5E0;
+  --color-aluminum-300: #D5D8D1;
+  --color-aluminum-400: #B8BDC4;
+  --color-aluminum-500: #7B828B;
+  --color-aluminum-700: #474D54;
+  --color-aluminum-900: #121417;
+
+  --color-oled-950: #0D1014;
+  --color-oled-900: #141920;
+  --color-oled-800: #1E252E;
+  --color-oled-text: #EDF1F5;
+  --color-oled-muted: #96A2AE;
+
+  --color-signal-orange-600: #B83B12;
+  --color-signal-orange-700: #992F0D;
+  --color-signal-orange-oled: #FF6833;
+  --color-cobalt-600: #184B84;
+  --color-cobalt-700: #123A68;
+  --color-cobalt-oled: #5CAEFF;
+  --color-phosphor-600: #0E6E4D;
+  --color-phosphor-oled: #38E59A;
+  --color-amber-oled: #F5B841;
+
+  /* Layer 2: Semantic Roles */
+  --color-canvas: var(--color-aluminum-200);
+  --color-surface: var(--color-aluminum-100);
+  --color-surface-recessed: var(--color-aluminum-300);
+  --color-ink: var(--color-aluminum-900);
+  --color-ink-muted: var(--color-aluminum-700);
+  --color-primary: var(--color-signal-orange-600);
+  --color-primary-hover: var(--color-signal-orange-700);
+  --color-on-primary: #FFFFFF;
+  --color-secondary: var(--color-cobalt-600);
+  --color-secondary-hover: var(--color-cobalt-700);
+  --color-on-secondary: #FFFFFF;
+  --color-accent: var(--color-phosphor-600);
+  --color-on-accent: #FFFFFF;
+  --color-border: #C3C7BF;
+  --color-border-strong: #9EA49B;
+  --color-oled-border: #2A313B;
+
+  /* Typography */
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Motion Curves (emil-skills) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+:root {
+  --chassis-grad: linear-gradient(180deg, #ECEEE9 0%, #E1E3DD 100%);
+  --chassis-well-grad: linear-gradient(180deg, #D2D5CE 0%, #DBDED7 100%);
+  --chassis-shadow: 0 14px 36px rgba(18, 20, 23, 0.09), 0 2px 6px rgba(18, 20, 23, 0.05);
+  --chassis-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --oled-bevel: inset 0 3px 14px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.85);
+  --keycap-lip: 0 2px 0 rgba(18, 20, 23, 0.28);
+  --keycap-lip-dark: 0 2px 0 rgba(0, 0, 0, 0.55);
+  --jack-ring-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.85);
+}

@@ -8,12 +8,12 @@ export interface DirectDragEQProps {
 }
 
 const W = 520;
-const H = 190;
+const H = 196;
 const PAD_X = 56;
-const PAD_Y = 26;
+const PAD_Y = 28;
 
 function dbToY(db: number): number {
-  const norm = (12 - db) / 24; // +12 at top, -12 at bottom
+  const norm = (12 - db) / 24;
   return PAD_Y + norm * (H - PAD_Y * 2);
 }
 
@@ -33,7 +33,6 @@ export function DirectDragEQ(props: DirectDragEQProps) {
     { id: "air" as const, label: "10 kHz", x: W - PAD_X - 20, y: dbToY(props.air()), db: props.air() },
   ];
 
-  // Smooth cubic curve through all 3 EQ nodes
   const curvePath = () => {
     const [n0, n1, n2] = nodes();
     return `M 0 ${dbToY(props.bass() * 0.65)} C ${n0.x * 0.5} ${n0.y}, ${n0.x - 24} ${n0.y}, ${n0.x} ${n0.y} S ${(n0.x + n1.x) / 2} ${n1.y}, ${n1.x} ${n1.y} S ${(n1.x + n2.x) / 2} ${n2.y}, ${n2.x} ${n2.y} C ${n2.x + 24} ${n2.y}, ${W - 12} ${dbToY(props.air() * 0.65)}, ${W} ${dbToY(props.air() * 0.55)}`;
@@ -54,39 +53,42 @@ export function DirectDragEQ(props: DirectDragEQProps) {
   };
 
   return (
-    <div class="border border-[var(--line)] bg-[var(--surface-solid)]">
-      <div class="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-        <span class="tracking-widest text-[var(--phosphor)]">
-          DIRECT-DRAG 3-BAND EQ // WARPS 3D TERRAIN LIVE
-        </span>
+    <div class="oled-screen rounded-lg overflow-hidden">
+      <div class="px-4 py-3 border-b border-[var(--color-oled-800)] flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2 h-2 rounded-full bg-[var(--color-phosphor-oled)] shrink-0" aria-hidden="true" />
+          <span class="font-mono text-xs font-medium text-[var(--color-oled-text)]">
+            Direct-Drag 3-Band Parametric EQ
+          </span>
+        </div>
         <div class="flex flex-wrap gap-1.5">
           <button
             type="button"
             onClick={() => applyPreset(0, 0, 0)}
-            class="px-2 py-0.5 border border-[var(--line)] hover:border-[var(--ink)] cursor-pointer text-[10px]"
+            class="px-2.5 py-1 rounded text-[11px] font-mono bg-[var(--color-oled-900)] text-[var(--color-oled-muted)] border border-[var(--color-oled-800)] cursor-pointer hover:text-[var(--color-oled-text)] hover:border-[var(--color-oled-muted)]"
           >
-            FLAT
+            Flat
           </button>
           <button
             type="button"
             onClick={() => applyPreset(8, -1, 3)}
-            class="px-2 py-0.5 border border-[var(--line)] hover:border-[var(--ink)] cursor-pointer text-[10px]"
+            class="px-2.5 py-1 rounded text-[11px] font-mono bg-[var(--color-oled-900)] text-[var(--color-oled-muted)] border border-[var(--color-oled-800)] cursor-pointer hover:text-[var(--color-oled-text)] hover:border-[var(--color-oled-muted)]"
           >
-            SUB BASS
+            Sub Bass
           </button>
           <button
             type="button"
             onClick={() => applyPreset(-3, 7, 5)}
-            class="px-2 py-0.5 border border-[var(--line)] hover:border-[var(--ink)] cursor-pointer text-[10px]"
+            class="px-2.5 py-1 rounded text-[11px] font-mono bg-[var(--color-oled-900)] text-[var(--color-oled-muted)] border border-[var(--color-oled-800)] cursor-pointer hover:text-[var(--color-oled-text)] hover:border-[var(--color-oled-muted)]"
           >
-            FPS STEPS
+            FPS Steps
           </button>
           <button
             type="button"
             onClick={() => applyPreset(2, 5, 4)}
-            class="px-2 py-0.5 border border-[var(--line)] hover:border-[var(--ink)] cursor-pointer text-[10px]"
+            class="px-2.5 py-1 rounded text-[11px] font-mono bg-[var(--color-oled-900)] text-[var(--color-oled-muted)] border border-[var(--color-oled-800)] cursor-pointer hover:text-[var(--color-oled-text)] hover:border-[var(--color-oled-muted)]"
           >
-            VOCAL
+            Vocal
           </button>
         </div>
       </div>
@@ -95,32 +97,35 @@ export function DirectDragEQ(props: DirectDragEQProps) {
         <svg
           ref={svgRef}
           viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-label="Interactive 3-band parametric equalizer curve for 90 Hz, 2.5 kHz, and 10 kHz"
           class="w-full h-44 sm:h-48 touch-none cursor-crosshair block"
           onPointerMove={(e) => updateFromPointer(e.clientY)}
           onPointerUp={() => setDragging(null)}
           onPointerLeave={() => setDragging(null)}
         >
           {/* Oscilloscope graticule */}
-          <line x1="0" y1={dbToY(12)} x2={W} y2={dbToY(12)} stroke="var(--line)" stroke-dasharray="3 4" />
-          <line x1="0" y1={dbToY(0)} x2={W} y2={dbToY(0)} stroke="var(--line-strong)" />
-          <line x1="0" y1={dbToY(-12)} x2={W} y2={dbToY(-12)} stroke="var(--line)" stroke-dasharray="3 4" />
+          <line x1="0" y1={dbToY(12)} x2={W} y2={dbToY(12)} stroke="#1E252E" stroke-dasharray="3 4" />
+          <line x1="0" y1={dbToY(0)} x2={W} y2={dbToY(0)} stroke="#2D3744" />
+          <line x1="0" y1={dbToY(-12)} x2={W} y2={dbToY(-12)} stroke="#1E252E" stroke-dasharray="3 4" />
 
-          <text x="6" y={dbToY(12) - 4} fill="var(--ink-dim)" font-size="10" font-family="JetBrains Mono, monospace">
-            +12dB
+          <text x="8" y={dbToY(12) - 5} fill="#96A2AE" font-size="10" font-family="JetBrains Mono, monospace">
+            +12 dB
           </text>
-          <text x="6" y={dbToY(0) - 4} fill="var(--ink-dim)" font-size="10" font-family="JetBrains Mono, monospace">
-            0dB
+          <text x="8" y={dbToY(0) - 5} fill="#96A2AE" font-size="10" font-family="JetBrains Mono, monospace">
+            0 dB
           </text>
-          <text x="6" y={dbToY(-12) - 4} fill="var(--ink-dim)" font-size="10" font-family="JetBrains Mono, monospace">
-            -12dB
+          <text x="8" y={dbToY(-12) - 5} fill="#96A2AE" font-size="10" font-family="JetBrains Mono, monospace">
+            -12 dB
           </text>
 
           {/* Parametric curve */}
           <path
             d={curvePath()}
             fill="none"
-            stroke="var(--phosphor)"
+            stroke="#38E59A"
             stroke-width="2.5"
+            stroke-linecap="round"
           />
 
           {/* Draggable hardware nodes */}
@@ -132,33 +137,40 @@ export function DirectDragEQ(props: DirectDragEQProps) {
                 setDragging(n.id);
               }}
             >
-              <line x1={n.x} y1={dbToY(0)} x2={n.x} y2={n.y} stroke="var(--signal)" stroke-width="1.5" stroke-dasharray="2 2" />
-              <circle cx={n.x} cy={n.y} r="13" fill="transparent" />
-              <rect
-                x={n.x - 7}
-                y={n.y - 7}
-                width="14"
-                height="14"
-                fill="var(--bg)"
-                stroke={dragging() === n.id ? "var(--signal)" : "var(--phosphor)"}
-                stroke-width="2.2"
+              <line
+                x1={n.x}
+                y1={dbToY(0)}
+                x2={n.x}
+                y2={n.y}
+                stroke="#FF6833"
+                stroke-width="1.5"
+                stroke-dasharray="2 2"
+              />
+              <circle cx={n.x} cy={n.y} r="15" fill="transparent" />
+              <circle
+                cx={n.x}
+                cy={n.y}
+                r="7.5"
+                fill="#0D1014"
+                stroke={dragging() === n.id ? "#FF6833" : "#38E59A"}
+                stroke-width="2.5"
               />
               <text
                 x={n.x}
-                y={n.y - 13}
+                y={n.y - 14}
                 text-anchor="middle"
-                fill="var(--ink)"
+                fill="#EDF1F5"
                 font-size="11"
                 font-weight="700"
                 font-family="JetBrains Mono, monospace"
               >
-                {n.db > 0 ? `+${n.db}` : n.db}dB
+                {n.db > 0 ? `+${n.db}` : n.db} dB
               </text>
               <text
                 x={n.x}
-                y={H - 4}
+                y={H - 5}
                 text-anchor="middle"
-                fill="var(--ink-muted)"
+                fill="#96A2AE"
                 font-size="10"
                 font-family="JetBrains Mono, monospace"
               >
@@ -167,6 +179,12 @@ export function DirectDragEQ(props: DirectDragEQProps) {
             </g>
           ))}
         </svg>
+      </div>
+      <div class="px-4 py-2 border-t border-[var(--color-oled-800)] flex items-center justify-between text-[11px] font-mono text-[var(--color-oled-muted)]">
+        <span>Drag nodes vertically to warp the 3D OLED field</span>
+        <span class="tabular-nums text-[var(--color-phosphor-oled)]">
+          {props.bass() >= 0 ? `+${props.bass()}` : props.bass()} / {props.mid() >= 0 ? `+${props.mid()}` : props.mid()} / {props.air() >= 0 ? `+${props.air()}` : props.air()} dB
+        </span>
       </div>
     </div>
   );
