@@ -606,6 +606,11 @@ pub(crate) fn spawn_windows_process_loopback(
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                         .ok_or("No activation result")??;
+                    if !active_t.load(std::sync::atomic::Ordering::Acquire)
+                        || !running.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Ok(());
+                    }
 
                     let fmt = WAVEFORMATEX {
                         wFormatTag: 3,
@@ -639,13 +644,18 @@ pub(crate) fn spawn_windows_process_loopback(
                     let capture: IAudioCaptureClient = client
                         .GetService()
                         .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
+                    if !active_t.load(std::sync::atomic::Ordering::Acquire)
+                        || !running.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Ok(());
+                    }
                     client.Start().map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
                     started_ok = true;
                     let _ = ready_tx.send(Ok(()));
 
                     let silence = [0.0f32; 2048];
                     let mut last_liveness_check = std::time::Instant::now();
-                    'capture: while active_t.load(std::sync::atomic::Ordering::Relaxed)
+                    'capture: while active_t.load(std::sync::atomic::Ordering::Acquire)
                         && running.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         const WINDOWS_PROCESS_LOOPBACK_WAIT_MS: u32 = 10;
@@ -720,7 +730,7 @@ pub(crate) fn spawn_windows_process_loopback(
                     // Only flag `stream_error` if this stream was not already
                     // cancelled/timed-out by the host watchdog; otherwise a
                     // late timeout failure would poison the replacement stream.
-                    if active_t.load(std::sync::atomic::Ordering::Relaxed) {
+                    if active_t.load(std::sync::atomic::Ordering::Acquire) {
                         stream_error.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
@@ -1071,6 +1081,9 @@ fn list_windows_audio_processes_tasklist() -> Vec<AudioAppEntry> {
             let name = parts[0].to_lowercase();
             if common_media.iter().any(|&m| name == m) {
                 if let Ok(pid) = parts[1].parse::<u32>() {
+                    if pid == 0 {
+                        continue;
+                    }
                     apps.push(AudioAppEntry {
                         id: pid,
                         pid,
@@ -1081,6 +1094,17 @@ fn list_windows_audio_processes_tasklist() -> Vec<AudioAppEntry> {
         }
     }
     apps
+}
+
+/// Validates a target PID for Windows WASAPI Process Loopback isolation.
+/// PID 0 is reserved as the sentinel for Full System Audio and must never be
+/// accepted as a single-application isolation target.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn validate_windows_isolation_pid(pid: u32) -> Result<u32, String> {
+    if pid == 0 {
+        return Err("Invalid application PID 0 (reserved for Full System Audio)".into());
+    }
+    Ok(pid)
 }
 
 /// Route a specific application into the streamed AudioShare sink (Linux PipeWire/Pulse)
@@ -1199,19 +1223,20 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
 
     #[cfg(not(target_os = "linux"))]
     {
+        let target_pid = validate_windows_isolation_pid(app.pid)?;
         #[cfg(target_os = "windows")]
         {
             // HostEngine captures only this process tree via native Win10/11
             // WASAPI Process Loopback without muting any other application or
             // touching the PC's default playback device.
             WINDOWS_TARGET_CAPTURE_PID.store(
-                app.pid,
+                target_pid,
                 std::sync::atomic::Ordering::Release,
             );
         }
         Ok(format!(
             "WASAPI Process Loopback locked to '{}' (PID {})",
-            app.name, app.pid
+            app.name, target_pid
         ))
     }
 }

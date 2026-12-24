@@ -1138,11 +1138,14 @@ fn run_adb_interruptible(
     }
 }
 
+type AdbSessionHandles = Arc<Mutex<Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>>>;
+
 pub struct AdbUsbWatcher {
     running: Arc<AtomicBool>,
     pub usb_device_connected: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     tcp_bridge_handle: Option<std::thread::JoinHandle<()>>,
+    session_handles: AdbSessionHandles,
 }
 
 impl AdbUsbWatcher {
@@ -1156,6 +1159,8 @@ impl AdbUsbWatcher {
         // connects cannot spawn unbounded reader/writer thread pairs.
         let active_sessions = Arc::new(AtomicUsize::new(0));
         let watcher_sessions = Arc::clone(&active_sessions);
+        let session_handles: AdbSessionHandles = Arc::new(Mutex::new(Vec::new()));
+        let bridge_session_handles = Arc::clone(&session_handles);
 
         let handle = std::thread::Builder::new()
             .name("as-ultra-adb-watcher".into())
@@ -1285,6 +1290,7 @@ impl AdbUsbWatcher {
                             port,
                             Arc::clone(&bridge_run),
                             Arc::clone(&active_sessions),
+                            Arc::clone(&bridge_session_handles),
                         ),
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(50));
@@ -1301,6 +1307,7 @@ impl AdbUsbWatcher {
             usb_device_connected,
             handle,
             tcp_bridge_handle,
+            session_handles,
         }
     }
 }
@@ -1768,6 +1775,7 @@ fn spawn_host_adb_tcp_session(
     host_udp_port: u16,
     host_running: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
+    session_handles: AdbSessionHandles,
 ) {
     // Reserve a session slot with a CAS loop. At the cap, drop the accepted
     // stream and return without spawning anything.
@@ -1842,7 +1850,7 @@ fn spawn_host_adb_tcp_session(
     let slot_in = Arc::clone(&slot);
     let bye_in = Arc::clone(&bye_sent);
     let mut tcp_reader = BufReader::with_capacity(8192, stream);
-    let _ = std::thread::Builder::new()
+    let in_handle = std::thread::Builder::new()
         .name("as-ultra-adb-in".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
@@ -1884,7 +1892,7 @@ fn spawn_host_adb_tcp_session(
     let run_out = Arc::clone(&host_running);
     let slot_out = Arc::clone(&slot);
     let bye_out = Arc::clone(&bye_sent);
-    let _ = std::thread::Builder::new()
+    let out_handle = std::thread::Builder::new()
         .name("as-ultra-adb-out".into())
         .spawn(move || {
             let _rt_guard = crate::RealtimeThreadGuard::enter();
@@ -1979,6 +1987,14 @@ fn spawn_host_adb_tcp_session(
             let _ = tcp_writer.shutdown(std::net::Shutdown::Both);
             drop(slot_out);
         });
+    let mut handles = session_handles.lock().unwrap_or_else(|e| e.into_inner());
+    handles.retain(|(_, h)| !h.is_finished());
+    if let Ok(h) = in_handle {
+        handles.push((Arc::clone(&alive), h));
+    }
+    if let Ok(h) = out_handle {
+        handles.push((Arc::clone(&alive), h));
+    }
 }
 
 impl Drop for AdbUsbWatcher {
@@ -1988,6 +2004,19 @@ impl Drop for AdbUsbWatcher {
             let _ = h.join();
         }
         if let Some(h) = self.tcp_bridge_handle.take() {
+            let _ = h.join();
+        }
+        let pending: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = {
+            let mut handles = self
+                .session_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *handles)
+        };
+        for (alive, _) in &pending {
+            alive.store(false, Ordering::Release);
+        }
+        for (_, h) in pending {
             let _ = h.join();
         }
     }

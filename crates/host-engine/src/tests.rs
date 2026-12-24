@@ -6786,3 +6786,49 @@ fn w2_h5_1_pulse_simple_in_flight_guard_bounds_concurrent_sessions() {
     let g2 = crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG);
     assert!(g2.is_some(), "re-acquisition must succeed after drop releases guard");
 }
+
+#[test]
+fn w2_h5_4_validate_windows_isolation_pid_rejects_zero() {
+    assert!(crate::app_routing::validate_windows_isolation_pid(0).is_err());
+    assert_eq!(crate::app_routing::validate_windows_isolation_pid(4242), Ok(4242));
+}
+
+#[test]
+fn w2_h6_1_adb_usb_watcher_drop_joins_active_session_threads_before_returning() {
+    use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    let udp_sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback UDP sink");
+    let port = udp_sink.local_addr().unwrap().port();
+    udp_sink
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .unwrap();
+
+    let watcher = crate::discovery_and_os::AdbUsbWatcher::start(port);
+    let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .expect("connect to AdbUsbWatcher loopback TCP bridge");
+    // Give the bridge accept loop a brief moment to spawn the session worker pair.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let drop_start = Instant::now();
+    drop(watcher);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "AdbUsbWatcher::drop must join session threads promptly"
+    );
+
+    // Drain any BYE that was sent BEFORE drop() returned, then verify no late
+    // CONTROL_MAGIC_BYE arrives after drop() completed.
+    let mut buf = [0u8; 64];
+    let _ = udp_sink.set_nonblocking(true);
+    while udp_sink.recv(&mut buf).is_ok() {}
+    let _ = udp_sink.set_nonblocking(false);
+    udp_sink
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(
+        udp_sink.recv(&mut buf).is_err(),
+        "no stale CONTROL_MAGIC_BYE may arrive after AdbUsbWatcher::drop returns"
+    );
+    drop(client);
+}
