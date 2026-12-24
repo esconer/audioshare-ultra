@@ -1291,8 +1291,35 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 broadcastPhoneMicState(false, errMsg)
                 return START_STICKY
             }
-            // Symmetrically tear down any active or in-flight Party Cast before
-            // claiming the shared native transmitter for the hardware phone mic.
+            // Probe MICROPHONE FGS promotion BEFORE tearing down any active
+            // Party Cast so a denied FGS promotion leaves Party Cast intact.
+            val prevProjectionActive = projectionActive || activeCaster != null
+            val pin = intent.getStringExtra("PIN").orEmpty().trim()
+            val nextMicTargetAddr = target.ifEmpty { "PC Video-Call Mic" }
+            val nextMicIsUsb = isUsbHost(target)
+            val probeHostAddr = if (!isStreaming && !isClientConnecting) nextMicTargetAddr else currentHostAddr
+            val probeIsUsb = if (!isStreaming && !isClientConnecting) nextMicIsUsb else currentIsUsb
+            if (!startForegroundNotification(
+                    probeHostAddr,
+                    probeIsUsb,
+                    includeMicType = true,
+                    includeProjectionType = prevProjectionActive
+                )
+            ) {
+                val errMsg = "Unable to start microphone foreground service (Android background or permission restriction)"
+                if (!isStreaming && !isClientConnecting && !isPartyCasting && !prevProjectionActive) {
+                    ensureForegroundBeforeStop()
+                    stopStreamAndService()
+                    broadcastPhoneMicState(false, errMsg)
+                    return START_NOT_STICKY
+                }
+                releaseWifiLockIfUnused()
+                refreshAdpfHintSession()
+                broadcastPhoneMicState(false, errMsg)
+                return START_STICKY
+            }
+            // FGS promotion succeeded: symmetrically tear down any active or
+            // in-flight Party Cast before claiming the shared native transmitter.
             val previousCaster = activeCaster
             activeCaster = null
             projectionActive = false
@@ -1303,13 +1330,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             applyLocalPartySpeakerMute(false)
             previousCaster?.stopCastingAsync()
             broadcastPartyCastState(false)
-            val pin = intent.getStringExtra("PIN").orEmpty().trim()
-            micTargetAddr = target.ifEmpty { "PC Video-Call Mic" }
-            micIsUsb = isUsbHost(target)
-            if (!isStreaming && !isClientConnecting) {
-                currentHostAddr = micTargetAddr
-                currentIsUsb = micIsUsb
-            }
+            micTargetAddr = nextMicTargetAddr
+            micIsUsb = nextMicIsUsb
+            currentHostAddr = probeHostAddr
+            currentIsUsb = probeIsUsb
             // Phone mic always starts unmuted (decoupled from PC speaker mute).
             isMicMuted = false
             // targetSdk 34 requires the MICROPHONE foreground-service type to
@@ -1318,50 +1342,25 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             // never races `ACTION_STOP_PHONE_MIC` or blocks the UI thread.
             val gen = micGen.incrementAndGet()
             micCaptureActive = true
-            if (!startForegroundNotification(
-                    currentHostAddr,
-                    currentIsUsb,
-                    includeMicType = true,
-                    includeProjectionType = false
-                )
-            ) {
-                micCaptureActive = false
-                micTargetAddr = ""
-                micIsUsb = false
-                val errMsg = "Unable to start microphone foreground service (Android background or permission restriction)"
-                if (!isStreaming && !isClientConnecting && !isPartyCasting && !projectionActive) {
-                    if (previousCaster != null) {
-                        runOnEngine { previousCaster.stopCasting() }
-                    }
-                    ensureForegroundBeforeStop()
-                    stopStreamAndService()
-                    broadcastPhoneMicState(false, errMsg)
-                    return START_NOT_STICKY
-                }
-                runOnEngine {
-                    previousCaster?.stopCasting()
-                    if (gen == micGen.get()) {
-                        nativeStopPhoneMic()
-                    }
-                }
-                runCatching {
-                    startForegroundNotification(
-                        currentHostAddr,
-                        currentIsUsb,
-                        includeMicType = false,
-                        includeProjectionType = false
-                    )
-                }
-                releaseWifiLockIfUnused()
-                refreshAdpfHintSession()
-                broadcastPhoneMicState(false, errMsg)
-                return START_STICKY
-            }
             acquireRealtimeHardwareLocks()
             startBluetoothRouteMonitoring()
             registerBecomingNoisyReceiver()
             runOnEngine {
                 previousCaster?.stopCasting()
+                if (prevProjectionActive) {
+                    mainHandler.post {
+                        if (!serviceDestroyed && !serviceStopped && !projectionActive) {
+                            runCatching {
+                                startForegroundNotification(
+                                    currentHostAddr,
+                                    currentIsUsb,
+                                    includeMicType = micCaptureActive,
+                                    includeProjectionType = false
+                                )
+                            }
+                        }
+                    }
+                }
                 if (serviceDestroyed || gen != micGen.get()) return@runOnEngine
                 val started = runCatching { nativeStartPhoneMic(target, true, pin) }.getOrDefault(false)
                 if (started) {
@@ -1982,6 +1981,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             if (stopStartId != null) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 runCatching { stopSelf(stopStartId) }
+                runCatching { stopSelf() }
             }
             return
         }
@@ -2040,9 +2040,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         if (stopStartId != null) {
             runCatching { stopSelf(stopStartId) }
-        } else {
-            stopSelf()
         }
+        stopSelf()
     }
 
     /**
@@ -2064,7 +2063,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 "Foreground service timeout (startId=$startId, fgsType=$fgsType) — stopping cleanly"
             )
         }
-        stopStreamAndService(stopStartId = null)
+        stopStreamAndService(stopStartId = startId)
     }
 
     override fun onDestroy() {

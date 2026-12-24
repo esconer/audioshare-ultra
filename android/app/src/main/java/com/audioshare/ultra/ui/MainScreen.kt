@@ -199,9 +199,21 @@ private fun MainScreenContent(
     var showPartyQrDialog by rememberSaveable { mutableStateOf(false) }
     var showAppSourcePicker by rememberSaveable { mutableStateOf(false) }
     var showRouteProfileDialog by rememberSaveable { mutableStateOf(false) }
+    var manualPinReturnHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var manualPinReturnPin by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.activeSheet) {
-        if (state.activeSheet != ActiveSheet.MANUAL_PIN && vm.uiState.value.manualPinUserEdited) {
-            vm.update { it.copy(manualPinUserEdited = false) }
+        if (state.activeSheet == ActiveSheet.MANUAL_PIN) {
+            if (manualPinReturnHost == null) {
+                val cur = vm.uiState.value
+                manualPinReturnHost = cur.hostAddress
+                manualPinReturnPin = cur.pinCode
+            }
+        } else {
+            manualPinReturnHost = null
+            manualPinReturnPin = null
+            if (vm.uiState.value.manualPinUserEdited) {
+                vm.update { it.copy(manualPinUserEdited = false) }
+            }
         }
     }
     var djSavedPreamp by remember { mutableStateOf<Float?>(null) }
@@ -1259,6 +1271,10 @@ private fun MainScreenContent(
                         onConnectDiscovered = { host ->
                             val savedPin = HostPinStore.getSavedPinForHost(prefs, host.addr)
                             if (host.encrypted && savedPin.isNullOrBlank()) {
+                                // Snapshot prior target before opening ManualPinSheet so Cancel restores it
+                                val prev = vm.uiState.value
+                                manualPinReturnHost = prev.hostAddress
+                                manualPinReturnPin = prev.pinCode
                                 // Unified encrypted host PIN entry via ManualPinSheet (neutral info prompt)
                                 vm.update {
                                     it.copy(
@@ -1865,6 +1881,8 @@ private fun MainScreenContent(
             authInfoMessage = state.manualAuthInfo,
             targetOnlyMode = state.manualPinTargetOnly,
             onSaveTarget = { host, pin ->
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
                         activeSheet = ActiveSheet.NONE,
@@ -1883,7 +1901,6 @@ private fun MainScreenContent(
                     val nextPin = when {
                         hostChanged -> savedPin
                         !current.manualPinUserEdited -> savedPin
-                        savedPin.isNotEmpty() && current.pinCode.isEmpty() -> savedPin
                         else -> current.pinCode
                     }
                     current.copy(
@@ -1899,13 +1916,15 @@ private fun MainScreenContent(
                 vm.update {
                     it.copy(
                         pinCode = nextPin,
-                        manualPinUserEdited = nextPin.isNotEmpty(),
+                        manualPinUserEdited = true,
                         manualAuthError = null,
                         manualAuthInfo = null
                     )
                 }
             },
             onConnect = { host, pin ->
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
                         activeSheet = ActiveSheet.NONE,
@@ -1920,15 +1939,34 @@ private fun MainScreenContent(
                 connectToHost(cleanHost, derivedIsUsb, pin)
             },
             onScanQr = {
-                vm.update { it.copy(activeSheet = ActiveSheet.NONE) }
+                val restoreHost = manualPinReturnHost
+                val restorePin = manualPinReturnPin
+                manualPinReturnHost = null
+                manualPinReturnPin = null
+                vm.update {
+                    it.copy(
+                        hostAddress = restoreHost ?: it.hostAddress,
+                        pinCode = restorePin ?: it.pinCode,
+                        activeSheet = ActiveSheet.NONE,
+                        manualAuthError = null,
+                        manualAuthInfo = null,
+                        manualPinTargetOnly = false
+                    )
+                }
                 launchQrScanner()
             },
             onDismiss = {
                 val cur = vm.uiState.value
                 val hadAuthFailure = cur.pendingAuthFailureAbort || cur.manualAuthError != null
                 val stopFailingStream = hadAuthFailure && cur.isConnected
+                val restoreHost = if (!stopFailingStream) manualPinReturnHost else null
+                val restorePin = if (!stopFailingStream) manualPinReturnPin else null
+                manualPinReturnHost = null
+                manualPinReturnPin = null
                 vm.update {
                     it.copy(
+                        hostAddress = restoreHost ?: it.hostAddress,
+                        pinCode = restorePin ?: it.pinCode,
                         pendingAuthFailureAbort = false,
                         activeSheet = ActiveSheet.NONE,
                         manualAuthError = null,

@@ -42,6 +42,8 @@ class PhoneAudioCaster(
     @Volatile
     private var readerThread: Thread? = null
 
+    private val stateLock = Any()
+
     private val stoppedNotified = AtomicBoolean(false)
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -158,14 +160,14 @@ class PhoneAudioCaster(
                 return false
             }
 
-            audioRecord = built
-            if (stopRequested) {
-                abortStart(built, stopNative = true)
-                return false
-            }
-            running = true
             val activeRecord = built
-            readerThread = thread(name = "as-ultra-phone-caster", isDaemon = true) {
+            val started = synchronized(stateLock) {
+                if (stopRequested) {
+                    false
+                } else {
+                    audioRecord = activeRecord
+                    running = true
+                    readerThread = thread(name = "as-ultra-phone-caster", isDaemon = true) {
                 try {
                     android.os.Process.setThreadPriority(
                         android.os.Process.THREAD_PRIORITY_URGENT_AUDIO
@@ -232,6 +234,13 @@ class PhoneAudioCaster(
                     }
                 }
             }
+                    true
+                }
+            }
+            if (!started) {
+                abortStart(activeRecord, stopNative = true)
+                return false
+            }
             return true
         } catch (_: Exception) {
             abortStart(record, nativeStarted)
@@ -261,13 +270,16 @@ class PhoneAudioCaster(
      * call and lets the reader thread perform final resource teardown.
      */
     fun stopCastingAsync() {
-        stopRequested = true
-        if (!running && audioRecord == null && readerThread == null) return
-        running = false
+        val recordToStop = synchronized(stateLock) {
+            stopRequested = true
+            if (!running && audioRecord == null && readerThread == null) return
+            running = false
+            audioRecord
+        }
         // `AudioRecord.stop()` is safe from another thread and unblocks a
         // pending READ_BLOCKING call. Do not release here: the reader thread
         // owns the final teardown so native memory is never freed mid-read.
-        runCatching { audioRecord?.stop() }
+        runCatching { recordToStop?.stop() }
     }
 
     fun stopCasting() {
