@@ -35,10 +35,11 @@ use super::clock_sync::{
     should_jump_live_edge_blackout, should_relock_medium_blackout,
     spike_cushion_subframes_with_hal, spike_hold_duration, trim_clean_recovery_backlog_with_hal,
     trim_post_stall_backlog_with_hal, update_pkt_subframe_count, update_scan_shield,
-    ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor, LateDropCushionTracker,
-    LossWindow, OwdTracker, ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_RELOCK_COOLDOWN,
-    MEDIUM_BLACKOUT_RELOCK_WINDOW, PLC_EMERGENCY_WATERMARK_SUBFRAMES,
-    SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+    usb_clean_floor_subframes, ClockAnchorSample, ClockLoopPauseTracker, ClockSetpointAnchor,
+    LateDropCushionTracker, LossWindow, OwdTracker, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
+    MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_WINDOW,
+    PLC_EMERGENCY_WATERMARK_SUBFRAMES, SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
+    USB_CLEAN_STEPDOWN_WINDOWS,
 };
 use super::codec_dsp::{
     clear_opus_ring_and_modes, clear_skipped_playhead_slots, decode_opus_ring_slot,
@@ -47,7 +48,7 @@ use super::codec_dsp::{
 };
 use super::rebind::{
     adaptive_hold_duration, bt_coex_floor_for_link, configured_wifi_floor, is_usb_link,
-    wifi_floor_for_packet, wifi_jitter_p95_floor, USB_ADAPTIVE_MIN_SUBFRAMES,
+    wifi_floor_for_packet, wifi_jitter_p95_floor,
 };
 
 /// Maximum resampled output buffer size (stereo f32 samples), sized for up to ~384 kHz DACs.
@@ -264,6 +265,7 @@ pub struct RxCore {
     pub configured_floor: f32,
     pub initial_wifi_floor: f32,
     pub adaptive_wifi_subframes: f32,
+    pub last_hal_burst_sf: f32,
     pub last_pkt_subframe_count: u8,
     pub smaller_pkt_run: u8,
     pub jitter_estimate_us: f32,
@@ -340,6 +342,7 @@ impl RxCore {
             configured_floor,
             initial_wifi_floor,
             adaptive_wifi_subframes: initial_wifi_floor,
+            last_hal_burst_sf: f32::NAN,
             last_pkt_subframe_count: 1,
             smaller_pkt_run: 0,
             jitter_estimate_us: config.initial_jitter_estimate_us,
@@ -676,15 +679,23 @@ impl RxCore {
         if !apply_per_packet_cushion {
             return raw_spike_us;
         }
+        self.last_hal_burst_sf = hal_burst_sf;
+        if raw_spike_us >= 18_000.0 {
+            self.clean_recovery_windows = 0;
+        }
         let bt_now = !self.usb_link && bt_active;
         let link_base_floor = if self.usb_link {
-            USB_ADAPTIVE_MIN_SUBFRAMES
+            usb_clean_floor_subframes(hal_burst_sf, self.clean_recovery_windows, false)
         } else {
             self.configured_floor
         };
         let bt_coex_floor = bt_coex_floor_for_link(link_base_floor, bt_now);
         self.initial_wifi_floor = wifi_floor_for_packet(bt_coex_floor, self.last_pkt_subframe_count);
-        let hal_margin_now = hal_burst_margin_for_link(hal_burst_sf, self.usb_link);
+        let hal_margin_now = self.effective_hal_margin_sf(
+            hal_burst_sf,
+            hal_burst_margin_for_link(hal_burst_sf, self.usb_link),
+            now,
+        );
         let hal_floor_now = hal_burst_sf + hal_margin_now;
         let wifi_ceiling = self
             .link_ceiling(bt_now, now, hal_burst_sf, hal_margin_now)
@@ -741,8 +752,10 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) {
+        self.last_hal_burst_sf = hal_burst_sf;
         let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, self.usb_link);
         if late_lift > 0.0 {
+            self.clean_recovery_windows = 0;
             self.late_drop_tracker
                 .credit_expand_from_late_packet(pkt_max_late_sf, self.usb_link);
             let late_ceiling = self
@@ -765,8 +778,12 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (bool, f32) {
+        self.last_hal_burst_sf = hal_burst_sf;
+        if raw_arrival_spike_us >= 18_000.0 {
+            self.clean_recovery_windows = 0;
+        }
         let link_base_floor = if self.usb_link {
-            USB_ADAPTIVE_MIN_SUBFRAMES
+            usb_clean_floor_subframes(hal_burst_sf, self.clean_recovery_windows, false)
         } else {
             self.configured_floor
         };
@@ -981,6 +998,30 @@ impl RxCore {
         }
     }
 
+    /// Effective HAL burst margin, allowing clean stepped-down USB links
+    /// (`clean_recovery_windows >= USB_CLEAN_STEPDOWN_WINDOWS`, `hal_burst_sf <= 2.0`,
+    /// no active hold, and no empty ticks) to tighten from `+3.0 sf` (`12.5 ms`)
+    /// down to `+2.0 sf` (`10.0 ms`).
+    #[inline]
+    pub fn effective_hal_margin_sf(
+        &self,
+        hal_burst_sf: f32,
+        hal_margin_sf: f32,
+        now: Instant,
+    ) -> f32 {
+        if self.usb_link
+            && hal_burst_sf.is_finite()
+            && hal_burst_sf <= 2.0
+            && self.clean_recovery_windows >= USB_CLEAN_STEPDOWN_WINDOWS
+            && now >= self.cushion_hold_until
+            && self.consecutive_empty_ticks == 0
+        {
+            hal_margin_sf.min(2.0)
+        } else {
+            hal_margin_sf
+        }
+    }
+
     /// Account for any silent `BurstDecouplerRing` underruns observed since the last pass.
     pub fn observe_ring_underruns(
         &mut self,
@@ -990,6 +1031,7 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) {
+        self.last_hal_burst_sf = hal_burst_sf;
         let dtx_or_unready = !self.stream_initialized || !self.prebuffer_ready || self.server_dtx_silent;
         let delta = if dtx_or_unready {
             0
@@ -998,6 +1040,7 @@ impl RxCore {
         };
         self.last_observed_ring_underruns = cur_ring_underruns;
         if delta > 0 {
+            self.clean_recovery_windows = 0;
             let ceil = self
                 .link_ceiling(bt_active, now, hal_burst_sf, hal_margin_sf)
                 .max(self.initial_wifi_floor);
@@ -1015,13 +1058,14 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (f32, usize) {
+        let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
         let relock_cap_active = self.medium_blackout_relock_until.is_some_and(|u| now < u);
         let effective_adaptive = if relock_cap_active {
             self.adaptive_wifi_subframes
                 .min(medium_blackout_relock_cushion(
                     self.initial_wifi_floor,
                     hal_burst_sf,
-                    hal_margin_sf,
+                    eff_hal_margin_sf,
                 ))
         } else {
             self.adaptive_wifi_subframes
@@ -1031,7 +1075,7 @@ impl RxCore {
         } else {
             effective_adaptive
         }
-        .max(hal_burst_sf + hal_margin_sf);
+        .max(hal_burst_sf + eff_hal_margin_sf);
         (base_target, fifo_target_subframes(base_target))
     }
 
@@ -1049,6 +1093,8 @@ impl RxCore {
         now: Instant,
         arm_clean_trim_on_drop: bool,
     ) -> RxTargetPlan {
+        self.last_hal_burst_sf = hal_burst_sf;
+        let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
         if target_fifo_subframes + 2 <= self.prev_clock_target_subframes {
             self.resampler.reset_clock_window();
             if arm_clean_trim_on_drop {
@@ -1070,13 +1116,13 @@ impl RxCore {
         let fifo_watermark = self
             .resampler
             .subframes_to_samples(target_fifo_subframes)
-            .max(hal_burst_samples + one_subframe_samples * (hal_margin_sf as usize))
+            .max(hal_burst_samples + one_subframe_samples * (eff_hal_margin_sf as usize))
             .min(fifo_capacity);
         let link_jittering = is_link_jittering(
             self.adaptive_wifi_subframes,
             self.initial_wifi_floor,
             hal_burst_sf,
-            hal_margin_sf,
+            eff_hal_margin_sf,
         );
         let plc_emergency_watermark = plc_emergency_watermark_samples(
             self.resampler
@@ -1553,6 +1599,7 @@ impl RxCore {
         self.stream_initialized = false;
         self.prebuffer_ready = false;
         self.consecutive_empty_ticks = 0;
+        self.clean_recovery_windows = 0;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
@@ -1624,7 +1671,11 @@ impl RxCore {
             }
             let base_floor = if self.config.reset_fifo_on_dtx {
                 let link_base_floor = if self.usb_link {
-                    USB_ADAPTIVE_MIN_SUBFRAMES
+                    usb_clean_floor_subframes(
+                        self.last_hal_burst_sf,
+                        self.clean_recovery_windows,
+                        false,
+                    )
                 } else {
                     self.configured_floor
                 };
@@ -1688,6 +1739,19 @@ impl RxCore {
         if !self.stream_initialized || !self.prebuffer_ready || self.server_dtx_silent {
             return ClockSampleOutcome::Skipped;
         }
+        self.last_hal_burst_sf = hal_burst_sf;
+        let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
+        let eff_base_target = if self.usb_link && eff_hal_margin_sf < hal_margin_sf {
+            self.adaptive_wifi_subframes
+                .max(hal_burst_sf + eff_hal_margin_sf)
+        } else {
+            base_target
+        };
+        let eff_wm_subframes = if self.usb_link && eff_hal_margin_sf < hal_margin_sf {
+            fifo_target_subframes(eff_base_target) as f32
+        } else {
+            wm_subframes
+        };
         let net_subframes = self.net_subframes();
         let fifo_subframes = self.fifo_subframes();
         let stalled = if self.config.clock_pause_uses_radio_stall {
@@ -1703,7 +1767,7 @@ impl RxCore {
         if self.clean_recovery_trim_until.is_some()
             || self.clock_pause_tracker.should_pause(
                 fifo_subframes,
-                wm_subframes,
+                eff_wm_subframes,
                 net_subframes,
                 self.last_pkt_subframe_count,
                 stalled,
@@ -1713,18 +1777,19 @@ impl RxCore {
             return ClockSampleOutcome::Paused;
         }
         let bundle_mean_sf = (self.last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
-        let raw_setpoint = (wm_subframes - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
+        let raw_setpoint = (eff_wm_subframes - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
         let anchor_floor = if self.config.clock_anchor_uses_floor_helper {
             clock_anchor_floor_subframes(
                 gaming_lock,
-                base_target,
+                eff_base_target,
                 self.initial_wifi_floor,
                 hal_burst_sf,
-                hal_margin_sf,
-                wm_subframes,
+                eff_hal_margin_sf,
+                eff_wm_subframes,
             )
         } else {
-            fifo_target_subframes(self.initial_wifi_floor.max(hal_burst_sf + hal_margin_sf)) as f32
+            fifo_target_subframes(self.initial_wifi_floor.max(hal_burst_sf + eff_hal_margin_sf))
+                as f32
         };
         let base_setpoint = (anchor_floor - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
         let obs = clock_loop_observation(net_subframes, fifo_subframes);
@@ -1738,7 +1803,7 @@ impl RxCore {
                 obs,
                 raw_setpoint,
                 base_setpoint,
-                wm_sf: wm_subframes,
+                wm_sf: eff_wm_subframes,
                 hal_burst_sf,
                 pkt_subframes: self.last_pkt_subframe_count,
             },

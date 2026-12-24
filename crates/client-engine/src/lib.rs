@@ -303,7 +303,8 @@ pub mod sim_internals {
         should_jump_live_edge_blackout, should_pause_clock_loop, should_relock_medium_blackout,
         spike_cushion_subframes, spike_cushion_subframes_with_hal, spike_hold_duration,
         trim_clean_recovery_backlog_with_hal, trim_post_stall_backlog_with_hal,
-        update_pkt_subframe_count, update_scan_shield, ClockAnchorSample, ClockLoopPauseTracker,
+        update_pkt_subframe_count, update_scan_shield, usb_clean_floor_subframes,
+        ClockAnchorSample, ClockLoopPauseTracker,
         ClockSetpointAnchor, LateDropCushionTracker, LossWindow, OwdTracker,
         ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_MIN_RX_SILENCE,
         MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS,
@@ -311,7 +312,7 @@ pub mod sim_internals {
         PLC_EMERGENCY_WATERMARK_SUBFRAMES, SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS,
         SCAN_SHIELD_DECAY_STEP_SUBFRAMES, SCAN_SHIELD_HOLD, SCAN_SHIELD_MAX_SUBFRAMES,
         SCAN_SHIELD_TRIGGER_EMPTY_TICKS, STREAM_RESYNC_AHEAD_SUBFRAMES,
-        STREAM_RESYNC_BEHIND_SUBFRAMES,
+        STREAM_RESYNC_BEHIND_SUBFRAMES, USB_CLEAN_FLOOR_SUBFRAMES, USB_CLEAN_STEPDOWN_WINDOWS,
     };
     pub use super::codec_dsp::{
         clear_skipped_playhead_slots, decode_compressed_payload, decode_raw_pcm16_payload,

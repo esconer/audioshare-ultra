@@ -62,6 +62,37 @@ pub fn hal_burst_margin_for_mode(hal_burst_sf: f32, usb_link: bool, gaming_lock:
     }
 }
 
+/// Stepped-down adaptive cushion floor for sustained clean wired USB links
+/// (`4.0 sf` = `10.0 ms`), reached after [`USB_CLEAN_STEPDOWN_WINDOWS`]
+/// consecutive clean 500 ms feedback windows when `hal_burst_sf <= 2.0`.
+pub const USB_CLEAN_FLOOR_SUBFRAMES: f32 = 4.0;
+
+/// Number of consecutive clean 500 ms feedback windows (`3.0 s`) required
+/// before a wired USB link with `hal_burst_sf <= 2.0` steps its floor down
+/// from [`USB_ADAPTIVE_MIN_SUBFRAMES`] (`6.0 sf` / `15.0 ms`) to
+/// [`USB_CLEAN_FLOOR_SUBFRAMES`] (`4.0 sf` / `10.0 ms`).
+pub const USB_CLEAN_STEPDOWN_WINDOWS: u16 = 6;
+
+/// Effective adaptive cushion floor for a wired USB link.
+///
+/// Preserves [`USB_ADAPTIVE_MIN_SUBFRAMES`] (`6.0 sf` / `15.0 ms`) at startup,
+/// after any spike/loss/PLC stall, or when the client HAL drains more than
+/// `5.0 ms` (`hal_burst_sf > 2.0` or non-finite). Steps down to
+/// [`USB_CLEAN_FLOOR_SUBFRAMES`] (`4.0 sf` / `10.0 ms`) when `gaming_lock`
+/// is active or after [`USB_CLEAN_STEPDOWN_WINDOWS`] consecutive clean
+/// feedback windows on a low-HAL-burst USB link.
+#[inline]
+pub fn usb_clean_floor_subframes(hal_burst_sf: f32, clean_windows: u16, gaming_lock: bool) -> f32 {
+    if hal_burst_sf.is_finite()
+        && hal_burst_sf <= 2.0
+        && (gaming_lock || clean_windows >= USB_CLEAN_STEPDOWN_WINDOWS)
+    {
+        USB_CLEAN_FLOOR_SUBFRAMES
+    } else {
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    }
+}
+
 /// Fast-attack cushion expansion for single-packet Wi-Fi stalls (signal-bar
 /// drops, 802.11 MCS rate shifts, and AP recovery bursts).
 ///
@@ -1747,6 +1778,56 @@ mod kani_proofs {
             "max empty ticks clamped to SCAN_SHIELD_MAX_SUBFRAMES"
         );
         kani::cover!(initial_shield_sf.is_nan(), "NaN current recovers to finite");
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    fn kani_usb_clean_floor_subframes_bounds_and_monotonicity() {
+        let hal_burst_sf: f32 = kani::any();
+        let clean_windows: u16 = kani::any();
+        let next_clean_windows: u16 = clean_windows.saturating_add(1);
+        let gaming_lock: bool = kani::any();
+
+        let floor = usb_clean_floor_subframes(hal_burst_sf, clean_windows, gaming_lock);
+        let next_floor = usb_clean_floor_subframes(hal_burst_sf, next_clean_windows, gaming_lock);
+
+        // Strictly either 4.0 sf (10 ms) or 6.0 sf (15 ms), never NaN/Inf.
+        assert!(floor.is_finite());
+        assert!(floor == USB_CLEAN_FLOOR_SUBFRAMES || floor == USB_ADAPTIVE_MIN_SUBFRAMES);
+
+        // Monotonic non-increasing as clean_windows grows.
+        assert!(next_floor <= floor);
+
+        // Non-finite or > 2.0 sf HAL burst always stays at 6.0 sf.
+        if !hal_burst_sf.is_finite() || hal_burst_sf > 2.0 {
+            assert!(floor == USB_ADAPTIVE_MIN_SUBFRAMES);
+        }
+
+        // Anti-vacuity witnesses.
+        kani::cover!(
+            hal_burst_sf.is_finite()
+                && hal_burst_sf <= 2.0
+                && !gaming_lock
+                && clean_windows == USB_CLEAN_STEPDOWN_WINDOWS,
+            "clean USB steps down at threshold"
+        );
+        kani::cover!(
+            hal_burst_sf.is_finite()
+                && hal_burst_sf <= 2.0
+                && !gaming_lock
+                && clean_windows == USB_CLEAN_STEPDOWN_WINDOWS - 1,
+            "clean USB holds 6.0 sf just below threshold"
+        );
+        kani::cover!(
+            hal_burst_sf.is_finite() && hal_burst_sf <= 2.0 && gaming_lock && clean_windows == 0,
+            "gaming lock immediately unlocks 4.0 sf"
+        );
+        kani::cover!(hal_burst_sf.is_nan(), "NaN hal_burst_sf holds 6.0 sf");
+        kani::cover!(hal_burst_sf.is_infinite(), "Inf hal_burst_sf holds 6.0 sf");
+        kani::cover!(
+            hal_burst_sf.is_finite() && hal_burst_sf > 2.0,
+            "large HAL burst holds 6.0 sf"
+        );
     }
 }
 

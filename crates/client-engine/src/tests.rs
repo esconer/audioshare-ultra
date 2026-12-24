@@ -7299,6 +7299,59 @@ fn test_client_unpack_primary_subframes_bundled_and_legacy() {
     assert_eq!(n_bad, 0);
 }
 
+#[test]
+fn w9_1_usb_clean_floor_subframes_gating() {
+    // Hold 6.0 sf (15.0 ms) until 6 consecutive clean windows on low HAL burst.
+    assert_eq!(usb_clean_floor_subframes(2.0, 0, false), USB_ADAPTIVE_MIN_SUBFRAMES);
+    assert_eq!(
+        usb_clean_floor_subframes(2.0, USB_CLEAN_STEPDOWN_WINDOWS - 1, false),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    // Step down to 4.0 sf (10.0 ms) at threshold (6 clean windows = 3.0 s).
+    assert_eq!(
+        usb_clean_floor_subframes(2.0, USB_CLEAN_STEPDOWN_WINDOWS, false),
+        USB_CLEAN_FLOOR_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(1.0, u16::MAX, false),
+        USB_CLEAN_FLOOR_SUBFRAMES
+    );
+    // Gaming lock immediately unlocks 4.0 sf when HAL burst <= 2.0 sf.
+    assert_eq!(usb_clean_floor_subframes(2.0, 0, true), USB_CLEAN_FLOOR_SUBFRAMES);
+    // Larger or non-finite HAL burst always stays at 6.0 sf even with gaming lock.
+    assert_eq!(
+        usb_clean_floor_subframes(2.01, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(4.0, u16::MAX, false),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::NAN, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::INFINITY, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
+        usb_clean_floor_subframes(f32::NEG_INFINITY, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+}
+
+#[test]
+fn w9_1_enable_tcp_quickack_loopback_no_panic() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let client = std::net::TcpStream::connect(addr).expect("connect loopback");
+    let (_server, _) = listener.accept().expect("accept loopback");
+    let sock_ref = socket2::SockRef::from(&client);
+    let _ = sock_ref.set_recv_buffer_size(32_768);
+    enable_tcp_quickack(&client);
+}
+
 
 
 

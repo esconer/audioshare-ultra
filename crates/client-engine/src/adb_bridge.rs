@@ -11,6 +11,30 @@ pub(crate) const ADB_TCP_RECONNECT_INTERVAL: Duration = Duration::from_millis(40
 /// must span several timeout cycles to tolerate a slow/stalled peer.
 pub(crate) const ADB_FRAME_READ_DEADLINE: Duration = Duration::from_millis(1_000);
 
+/// Enable `TCP_QUICKACK` on Linux/Android so small length-prefixed ADB control
+/// and feedback frames are ACKed immediately instead of waiting on delayed-ACK
+/// timers (40 ms). Best-effort: ignores non-fatal socket option errors.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn enable_tcp_quickack(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: `stream.as_raw_fd()` is a live TCP socket owned by `stream`,
+    // `on` is a properly aligned initialized `c_int`, and its byte length is
+    // passed accurately to `setsockopt`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&on as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn enable_tcp_quickack(_stream: &TcpStream) {}
+
 /// Read a 2-byte big-endian frame length prefix while allowing the ADB TCP
 /// tunnel to remain idle between frames (`filled == 0`, e.g. when the host
 /// mutes the client or pauses audio) without disconnecting every 1.0 s.
@@ -332,7 +356,10 @@ impl AdbTcpClientBridge {
                     first_connect = false;
                     link_lost_sup.store(false, Ordering::Release);
                     let _ = tcp_reader.set_nodelay(true);
-                    let _ = socket2::SockRef::from(&tcp_reader).set_send_buffer_size(32_768);
+                    let sock_ref = socket2::SockRef::from(&tcp_reader);
+                    let _ = sock_ref.set_send_buffer_size(32_768);
+                    let _ = sock_ref.set_recv_buffer_size(32_768);
+                    enable_tcp_quickack(&tcp_reader);
                     let _ = tcp_reader.set_read_timeout(Some(Duration::from_millis(200)));
                     let _ = tcp_reader.set_write_timeout(Some(Duration::from_millis(250)));
                     if let Ok(shutdown_handle) = tcp_reader.try_clone() {
