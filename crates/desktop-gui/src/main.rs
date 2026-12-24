@@ -1184,6 +1184,11 @@ impl AudioShareApp {
         if let Some(ref mut vlc) = self.vlc_bridge {
             vlc.set_delay_ms(0);
         }
+        if let Some(ref host) = self.host_engine {
+            if host.cinema_sync_active() {
+                host.set_cinema_sync_active(false);
+            }
+        }
     }
 
     /// Start or stop the loopback lip-sync HTTP server & built-in VLC bridge
@@ -1817,6 +1822,17 @@ impl eframe::App for AudioShareApp {
                 if let Some(ref mut vlc) = self.vlc_bridge {
                     vlc.set_delay_ms(published.recommended_audio_delay_ms());
                 }
+                let mpv_active = self.lipsync_state.cinema_sync_active();
+                let vlc_active = self
+                    .vlc_bridge
+                    .as_ref()
+                    .is_some_and(cinema_sync::VlcHttpBridge::is_connected);
+                let cinema_live = mpv_active || vlc_active;
+                if host.cinema_sync_active() != cinema_live {
+                    host.set_cinema_sync_active(cinema_live);
+                }
+            } else if host.cinema_sync_active() {
+                host.set_cinema_sync_active(false);
             }
 
             if let Some(ref mut guard) = self.os_guard {

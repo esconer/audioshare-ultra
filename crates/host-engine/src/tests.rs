@@ -6680,3 +6680,61 @@ fn test_n3_all_targets_bt_a2dp_and_legacy_peer_safety() {
     );
 }
 
+#[test]
+fn test_w8_1_bundle_loss_gate_hysteresis_and_clamping() {
+    assert_eq!(BUNDLE_LOSS_DISABLE_PERMILLE, 45);
+    assert_eq!(BUNDLE_LOSS_REENABLE_PERMILLE, 15);
+
+    let mut gate = BundleLossGate::new();
+    assert!(!gate.is_tripped());
+
+    // Clean and below disable threshold stay untripped.
+    assert!(!gate.update(0));
+    assert!(!gate.update(15));
+    assert!(!gate.update(16));
+    assert!(!gate.update(20));
+    assert!(!gate.update(44));
+
+    // Entry at >= 45‰.
+    assert!(gate.update(45));
+    assert!(gate.is_tripped());
+    assert!(gate.update(100));
+
+    // Hysteresis hold inside 16..=44‰.
+    assert!(gate.update(44));
+    assert!(gate.update(20));
+    assert!(gate.update(16));
+    assert!(gate.is_tripped());
+
+    // Exit only at <= 15‰.
+    assert!(!gate.update(15));
+    assert!(!gate.is_tripped());
+
+    // Hold untripped inside 16..=44‰.
+    assert!(!gate.update(16));
+    assert!(!gate.update(44));
+    assert!(!gate.is_tripped());
+
+    // Re-trip at 50‰ and verify explicit, cinema, and BT target depths all clamp to 1.
+    assert!(gate.update(50));
+    let explicit_target = recommended_context_bundle_depth(4, false, false);
+    let cinema_target = recommended_context_bundle_depth(1, true, false);
+    let bt_target = recommended_context_bundle_depth(1, false, true);
+    assert_eq!(explicit_target, 4);
+    assert_eq!(cinema_target, 4);
+    assert_eq!(bt_target, 2);
+    assert_eq!(apply_bundle_loss_gate(explicit_target, gate.is_tripped()), 1);
+    assert_eq!(apply_bundle_loss_gate(cinema_target, gate.is_tripped()), 1);
+    assert_eq!(apply_bundle_loss_gate(bt_target, gate.is_tripped()), 1);
+
+    // After recovery (<= 15‰), normal target depths pass through unchanged.
+    assert!(!gate.update(15));
+    assert_eq!(apply_bundle_loss_gate(explicit_target, gate.is_tripped()), 4);
+    assert_eq!(apply_bundle_loss_gate(cinema_target, gate.is_tripped()), 4);
+    assert_eq!(apply_bundle_loss_gate(bt_target, gate.is_tripped()), 2);
+
+    // Manual reset clears tripped state.
+    assert!(gate.update(45));
+    gate.reset();
+    assert!(!gate.is_tripped());
+}

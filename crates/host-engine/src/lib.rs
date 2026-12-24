@@ -185,6 +185,82 @@ pub const fn recommended_context_bundle_depth(
     }
 }
 
+/// Disable subframe bundling (`depth > 1` -> `1`) when observed client true
+/// loss reaches or exceeds 4.5% (45‰). S1 simulations showed `depth = 4`
+/// produces 20 ms bursts at 5% loss and up to 190 ms gaps at 10% burst loss,
+/// whereas `depth = 1` keeps `>= 20 ms` bursts at 0.
+pub const BUNDLE_LOSS_DISABLE_PERMILLE: u16 = 45;
+
+/// Re-enable subframe bundling only once observed client true loss recovers
+/// to 1.5% (15‰) or lower. Readings in `16..=44` hold the previous state to
+/// prevent oscillation.
+pub const BUNDLE_LOSS_REENABLE_PERMILLE: u16 = 15;
+
+/// Pure hysteresis transition for loss-gated subframe bundling.
+///
+/// Returns `true` when bundling above `depth = 1` must be suppressed:
+/// - `loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE` (45‰) -> `true`
+/// - `loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE` (15‰) -> `false`
+/// - `16..=44` -> holds `currently_tripped`
+#[inline]
+pub const fn bundle_loss_gate_step(currently_tripped: bool, loss_permille: u16) -> bool {
+    if loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE {
+        true
+    } else if loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE {
+        false
+    } else {
+        currently_tripped
+    }
+}
+
+/// Apply the loss-gated bundling decision to a target bundle depth.
+///
+/// When `loss_gate_tripped` is `true`, always caps the returned depth to `1`
+/// (overriding `explicit_depth > 1`, `cinema_sync_active`, and `bt_active`) so
+/// harsh Wi-Fi loss cannot turn into 190 ms gaps.
+#[inline]
+pub const fn apply_bundle_loss_gate(target_depth: u8, loss_gate_tripped: bool) -> u8 {
+    if loss_gate_tripped {
+        1
+    } else {
+        target_depth
+    }
+}
+
+/// Zero-alloc hysteresis gate tracking whether subframe bundling is suppressed
+/// due to elevated client packet loss.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BundleLossGate {
+    tripped: bool,
+}
+
+impl BundleLossGate {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { tripped: false }
+    }
+
+    /// Advance the hysteresis state with the latest loss reading (in permille)
+    /// and return `true` if bundling above `depth = 1` is currently suppressed.
+    #[inline]
+    pub fn update(&mut self, loss_permille: u16) -> bool {
+        self.tripped = bundle_loss_gate_step(self.tripped, loss_permille);
+        self.tripped
+    }
+
+    /// Whether bundling above `depth = 1` is currently suppressed.
+    #[inline]
+    pub const fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    /// Reset the gate to the untripped (bundling allowed) state.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.tripped = false;
+    }
+}
+
 /// Returns `true` when `targets` is non-empty and every tracked target reports
 /// an active Bluetooth A2DP output delay (`bluetooth_delay_ms > 0`).
 #[inline]
@@ -1401,6 +1477,7 @@ impl HostEngine {
         // escalation. Session-local (single TX thread), so no atomic needed.
         let mut high_loss_gate = HighLossWindowGate::new();
         let mut bt_coex_10ms_gate = BtCoex10msGate::new();
+        let mut bundle_loss_gate = BundleLossGate::new();
         let mut probe_gate = SmartAutoProbeGate::new();
         let mut opus_retry = OpusEncoderRetry::new(loop_started_at);
         let mut clean_link_promoter = CleanLinkPromoter::new();
@@ -3695,37 +3772,45 @@ impl HostEngine {
                             .map(|p| p.for_suite(primary_cipher_suite));
                         let explicit_depth = bundle_depth.load(Ordering::Acquire);
                         let cinema_active = cinema_sync_active.load(Ordering::Relaxed);
-                        let primary_payload_to_send: &[u8] =
-                            if explicit_depth > 1 || cinema_active || bt_active {
-                                let eff_depth = {
-                                    let map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                                    let all_bt = all_targets_bt_a2dp(&map, primary_targets);
-                                    let target_depth = recommended_context_bundle_depth(
+                        let worst_loss_permille = telemetry
+                            .max_client_true_loss_permille
+                            .load(Ordering::Relaxed);
+                        let bundle_loss_tripped = bundle_loss_gate.update(worst_loss_permille);
+                        let primary_payload_to_send: &[u8] = if !bundle_loss_tripped
+                            && (explicit_depth > 1 || cinema_active || bt_active)
+                        {
+                            let eff_depth = {
+                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                let all_bt = all_targets_bt_a2dp(&map, primary_targets);
+                                let target_depth = apply_bundle_loss_gate(
+                                    recommended_context_bundle_depth(
                                         explicit_depth,
                                         cinema_active,
                                         all_bt,
-                                    );
-                                    effective_batch_bundle_depth(
-                                        target_depth,
-                                        host_caps,
-                                        &map,
-                                        primary_targets,
-                                    )
-                                };
-                                let (n, packed) = pack_primary_with_bundle_policy(
-                                    &primary_bundle[..primary_cursor],
-                                    &subframe_ranges[..subframes_per_pkt],
-                                    eff_depth,
-                                    &mut wire_bundle_buf,
+                                    ),
+                                    bundle_loss_tripped,
                                 );
-                                if packed {
-                                    &wire_bundle_buf[..n]
-                                } else {
-                                    &primary_bundle[..primary_cursor]
-                                }
+                                effective_batch_bundle_depth(
+                                    target_depth,
+                                    host_caps,
+                                    &map,
+                                    primary_targets,
+                                )
+                            };
+                            let (n, packed) = pack_primary_with_bundle_policy(
+                                &primary_bundle[..primary_cursor],
+                                &subframe_ranges[..subframes_per_pkt],
+                                eff_depth,
+                                &mut wire_bundle_buf,
+                            );
+                            if packed {
+                                &wire_bundle_buf[..n]
                             } else {
                                 &primary_bundle[..primary_cursor]
-                            };
+                            }
+                        } else {
+                            &primary_bundle[..primary_cursor]
+                        };
                         sent_any = pack_and_send(
                             &socket,
                             &mut datagram,
@@ -4709,6 +4794,49 @@ mod kani_n3_context_power {
         let peer_caps: u32 = kani::any();
         kani::assume(peer_caps & audioshare_protocol::wire::CAP_SUBFRAME_BUNDLE == 0);
         assert!(!negotiate_subframe_bundle(host_caps, peer_caps));
+    }
+
+    #[kani::proof]
+    fn prove_bundle_loss_gate_hysteresis_and_depth_cap() {
+        let prev_tripped: bool = kani::any();
+        let loss_permille: u16 = kani::any();
+        let next_loss_permille: u16 = kani::any();
+        let explicit_depth: u8 = kani::any();
+        let cinema_sync_active: bool = kani::any();
+        let all_peers_bt_a2dp: bool = kani::any();
+
+        let next_tripped = bundle_loss_gate_step(prev_tripped, loss_permille);
+
+        // Thresholds and hysteresis band.
+        if loss_permille >= BUNDLE_LOSS_DISABLE_PERMILLE {
+            assert!(next_tripped);
+        } else if loss_permille <= BUNDLE_LOSS_REENABLE_PERMILLE {
+            assert!(!next_tripped);
+        } else {
+            // Strictly inside 16..=44: holds previous state (no oscillation).
+            assert_eq!(next_tripped, prev_tripped);
+        }
+
+        // Monotonicity at thresholds across a second step inside the hysteresis band.
+        if next_loss_permille > BUNDLE_LOSS_REENABLE_PERMILLE
+            && next_loss_permille < BUNDLE_LOSS_DISABLE_PERMILLE
+        {
+            assert_eq!(
+                bundle_loss_gate_step(next_tripped, next_loss_permille),
+                next_tripped
+            );
+        }
+
+        // Depth capping invariant: tripped => depth == 1; untripped => unchanged.
+        let target_depth =
+            recommended_context_bundle_depth(explicit_depth, cinema_sync_active, all_peers_bt_a2dp);
+        let gated_depth = apply_bundle_loss_gate(target_depth, next_tripped);
+        if next_tripped {
+            assert_eq!(gated_depth, 1);
+        } else {
+            assert_eq!(gated_depth, target_depth);
+            assert!(gated_depth == 1 || gated_depth == 2 || gated_depth == 4);
+        }
     }
 }
 
