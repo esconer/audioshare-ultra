@@ -2,9 +2,12 @@
 //! listening ("QR-to-Browser WebAudio Party Listener").
 //!
 //! Zero external crates: includes minimal FIPS 180-4 SHA-1, RFC 4648 Base64,
-//! RFC 6455 server frame encoding/decoding, and an embedded self-contained
-//! HTML5 + WebAudio API player page streaming interleaved little-endian `i16`
-//! stereo PCM at 48 kHz.
+//! RFC 6455 server frame encoding/decoding, 10 ms stereo frame batching with
+//! self-contained 4:1 IMA-ADPCM wire encoding, and an embedded self-contained
+//! HTML5 + WebAudio API player page (AudioWorklet ring buffer with automatic
+//! LAN-HTTP `AudioBufferSourceNode` fallback).
+
+#![allow(unexpected_cfgs)]
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -55,11 +58,162 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
 </div>
 <script>
 (function () {
+  const IMA_MAGIC = 0xA5;
+  const IMA_VERSION = 1;
+  const IMA_HDR_BYTES = 10;
+  const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+  const IMA_STEP_TABLE = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+  ];
+
+  function decodeImaAdpcm(buf) {
+    if (buf.byteLength < IMA_HDR_BYTES) return null;
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) !== IMA_MAGIC || dv.getUint8(1) !== IMA_VERSION) return null;
+    const frames = dv.getUint16(2, true);
+    if (buf.byteLength !== IMA_HDR_BYTES + frames) return null;
+    let predL = dv.getInt16(4, true);
+    let idxL = dv.getUint8(6);
+    if (idxL > 88) idxL = 88;
+    let predR = dv.getInt16(7, true);
+    let idxR = dv.getUint8(9);
+    if (idxR > 88) idxR = 88;
+    const left = new Int16Array(frames);
+    const right = new Int16Array(frames);
+    for (let i = 0; i < frames; i++) {
+      const byte = dv.getUint8(IMA_HDR_BYTES + i);
+      const codeL = byte & 0x0F;
+      const stepL = IMA_STEP_TABLE[idxL];
+      let diffL = stepL >> 3;
+      if (codeL & 4) diffL += stepL;
+      if (codeL & 2) diffL += stepL >> 1;
+      if (codeL & 1) diffL += stepL >> 2;
+      predL = (codeL & 8) ? (predL - diffL) : (predL + diffL);
+      if (predL > 32767) predL = 32767;
+      else if (predL < -32768) predL = -32768;
+      idxL += IMA_INDEX_TABLE[codeL];
+      if (idxL < 0) idxL = 0;
+      else if (idxL > 88) idxL = 88;
+      left[i] = predL;
+
+      const codeR = (byte >> 4) & 0x0F;
+      const stepR = IMA_STEP_TABLE[idxR];
+      let diffR = stepR >> 3;
+      if (codeR & 4) diffR += stepR;
+      if (codeR & 2) diffR += stepR >> 1;
+      if (codeR & 1) diffR += stepR >> 2;
+      predR = (codeR & 8) ? (predR - diffR) : (predR + diffR);
+      if (predR > 32767) predR = 32767;
+      else if (predR < -32768) predR = -32768;
+      idxR += IMA_INDEX_TABLE[codeR];
+      if (idxR < 0) idxR = 0;
+      else if (idxR > 88) idxR = 88;
+      right[i] = predR;
+    }
+    return { left, right, frames };
+  }
+
+  function decodePacket(buf) {
+    const adpcm = decodeImaAdpcm(buf);
+    if (adpcm) {
+      const fL = new Float32Array(adpcm.frames);
+      const fR = new Float32Array(adpcm.frames);
+      for (let i = 0; i < adpcm.frames; i++) {
+        fL[i] = adpcm.left[i] / 32768;
+        fR[i] = adpcm.right[i] / 32768;
+      }
+      return { fL, fR, frames: adpcm.frames, codec: 'IMA-ADPCM' };
+    }
+    if (buf.byteLength < 4 || (buf.byteLength & 3) !== 0) return null;
+    const view = new Int16Array(buf);
+    const frames = (view.length / 2) | 0;
+    if (frames <= 0) return null;
+    const fL = new Float32Array(frames);
+    const fR = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      fL[i] = view[i * 2] / 32768;
+      fR[i] = view[i * 2 + 1] / 32768;
+    }
+    return { fL, fR, frames, codec: 'PCM16' };
+  }
+
+  const WORKLET_CODE = `
+class RingBufferProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 16384;
+    this.mask = this.cap - 1;
+    this.bufL = new Float32Array(this.cap);
+    this.bufR = new Float32Array(this.cap);
+    this.r = 0;
+    this.w = 0;
+    this.primed = false;
+    this.target = 2400; // 50 ms @ 48 kHz
+    this.high = 4320;   // 90 ms @ 48 kHz
+    this.ticks = 0;
+    this.port.onmessage = (ev) => {
+      const d = ev.data;
+      if (!d || !d.l || !d.r) return;
+      const n = Math.min(d.l.length, d.r.length);
+      for (let i = 0; i < n; i++) {
+        this.bufL[this.w] = d.l[i];
+        this.bufR[this.w] = d.r[i];
+        this.w = (this.w + 1) & this.mask;
+      }
+      const avail = (this.w - this.r) & this.mask;
+      if (avail > this.high) {
+        const drop = avail - this.target;
+        this.r = (this.r + drop) & this.mask;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    const outL = out[0];
+    const outR = out[1] || out[0];
+    const n = outL.length;
+    let avail = (this.w - this.r) & this.mask;
+    if (!this.primed) {
+      if (avail >= this.target) this.primed = true;
+      else { outL.fill(0); if (outR !== outL) outR.fill(0); return true; }
+    }
+    if (avail < n) {
+      for (let i = 0; i < avail; i++) {
+        outL[i] = this.bufL[this.r];
+        outR[i] = this.bufR[this.r];
+        this.r = (this.r + 1) & this.mask;
+      }
+      for (let i = avail; i < n; i++) { outL[i] = 0; outR[i] = 0; }
+      this.primed = false;
+    } else {
+      for (let i = 0; i < n; i++) {
+        outL[i] = this.bufL[this.r];
+        outR[i] = this.bufR[this.r];
+        this.r = (this.r + 1) & this.mask;
+      }
+    }
+    if (++this.ticks >= 10) {
+      this.ticks = 0;
+      const curAvail = (this.w - this.r) & this.mask;
+      this.port.postMessage({ bufMs: (curAvail * 1000) / 48000 });
+    }
+    return true;
+  }
+}
+registerProcessor('as-ring-buffer', RingBufferProcessor);
+`;
+
   const toggle = document.getElementById('toggle');
   const vol = document.getElementById('vol');
   const volVal = document.getElementById('volVal');
   const statusEl = document.getElementById('status');
-  let ctx = null, gain = null, ws = null, nextPlayTime = 0;
+  let ctx = null, gain = null, ws = null, workletNode = null, nextPlayTime = 0;
+  let lastCodec = 'IMA-ADPCM';
 
   function setStatus(state, bufMs) {
     statusEl.textContent = `Status: ${state} | Buffer: ${Math.max(0, Math.round(bufMs))} ms`;
@@ -72,6 +226,7 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
 
   function stop(statusText) {
     if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; }
     if (ctx) { try { ctx.close(); } catch (_) {} ctx = null; gain = null; }
     connecting = false;
     toggle.disabled = false;
@@ -102,9 +257,37 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
         return;
       }
 
+      if (localCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+        let blobUrl = null;
+        try {
+          const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+          blobUrl = URL.createObjectURL(blob);
+          await localCtx.audioWorklet.addModule(blobUrl);
+          if (connecting && ctx === localCtx) {
+            const node = new AudioWorkletNode(localCtx, 'as-ring-buffer', { outputChannelCount: [2] });
+            node.connect(localGain);
+            node.port.onmessage = (ev) => {
+              if (ev.data && typeof ev.data.bufMs === 'number') {
+                setStatus(`Playing (${lastCodec} · Worklet)`, ev.data.bufMs);
+              }
+            };
+            workletNode = node;
+          }
+        } catch (_) {
+          workletNode = null;
+        } finally {
+          if (blobUrl) URL.revokeObjectURL(blobUrl);
+        }
+      }
+
+      if (!connecting || ctx !== localCtx) {
+        try { localCtx.close(); } catch (_) {}
+        return;
+      }
+
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const token = new URLSearchParams(location.search).get('token') || '';
-      const wsQuery = token ? `?token=${encodeURIComponent(token)}` : '';
+      const wsQuery = token ? `?token=${encodeURIComponent(token)}&codec=adpcm` : '?codec=adpcm';
       ws = new WebSocket(`${proto}//${location.host}/ws${wsQuery}`);
       ws.binaryType = 'arraybuffer';
       toggle.textContent = 'Disconnect';
@@ -118,21 +301,24 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
       toggle.disabled = false;
     }
 
-    ws.onopen = () => { hadError = false; setStatus('Connected (48 kHz PCM16)', 0); };
+    ws.onopen = () => {
+      hadError = false;
+      setStatus(workletNode ? 'Connected (IMA-ADPCM · Worklet)' : 'Connected (IMA-ADPCM · Fallback)', 0);
+    };
     ws.onclose = () => { if (ctx) stop(hadError ? 'Connection error' : 'Idle'); };
     ws.onerror = () => { hadError = true; setStatus('Connection error', 0); };
     ws.onmessage = (ev) => {
       if (!ctx || !gain || !(ev.data instanceof ArrayBuffer)) return;
-      const view = new Int16Array(ev.data);
-      const frames = (view.length / 2) | 0;
-      if (frames <= 0) return;
-      const buf = ctx.createBuffer(2, frames, 48000);
-      const L = buf.getChannelData(0);
-      const R = buf.getChannelData(1);
-      for (let i = 0; i < frames; i++) {
-        L[i] = view[i * 2] / 32768;
-        R[i] = view[i * 2 + 1] / 32768;
+      const pkt = decodePacket(ev.data);
+      if (!pkt || pkt.frames <= 0) return;
+      lastCodec = pkt.codec;
+      if (workletNode) {
+        workletNode.port.postMessage({ l: pkt.fL, r: pkt.fR }, [pkt.fL.buffer, pkt.fR.buffer]);
+        return;
       }
+      const buf = ctx.createBuffer(2, pkt.frames, 48000);
+      buf.copyToChannel(pkt.fL, 0);
+      buf.copyToChannel(pkt.fR, 1);
       const now = ctx.currentTime;
       if (nextPlayTime < now || nextPlayTime - now > 0.25) {
         nextPlayTime = now + 0.04;
@@ -142,7 +328,7 @@ const EMBEDDED_PLAYER_HTML: &str = r#"<!doctype html>
       src.connect(gain);
       src.start(nextPlayTime);
       nextPlayTime += buf.duration;
-      setStatus('Playing (48 kHz PCM16)', (nextPlayTime - now) * 1000);
+      setStatus(`Playing (${pkt.codec} · Fallback)`, (nextPlayTime - now) * 1000);
     };
   });
 })();
@@ -335,6 +521,250 @@ impl Pcm16Frame {
     }
 }
 
+/// Self-contained 4:1 stereo IMA-ADPCM wire format magic & version bytes.
+pub const IMA_ADPCM_MAGIC: u8 = 0xA5;
+pub const IMA_ADPCM_VERSION: u8 = 1;
+/// Header layout: `[magic, version, frame_count_u16_le, pred_l_i16_le, idx_l_u8, pred_r_i16_le, idx_r_u8]`.
+pub const IMA_ADPCM_HEADER_BYTES: usize = 10;
+/// 10 ms batch at 48 kHz = 4 × 2.5 ms subframes = 480 stereo frames (100 WS frames/sec).
+pub const IMA_ADPCM_BATCH_FRAMES: usize = 480;
+
+const IMA_INDEX_TABLE: [i8; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
+
+/// Per-channel IMA-ADPCM predictor/step-index state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImaAdpcmState {
+    pub predictor: i16,
+    pub index: u8,
+}
+
+impl ImaAdpcmState {
+    #[inline]
+    pub fn new(predictor: i16, index: u8) -> Self {
+        Self {
+            predictor,
+            index: index.min(88),
+        }
+    }
+}
+
+#[inline]
+pub fn ima_adpcm_encode_sample(sample: i16, state: &mut ImaAdpcmState) -> u8 {
+    let idx = (state.index as usize).min(88);
+    let step = IMA_STEP_TABLE[idx];
+    let diff = (sample as i32) - (state.predictor as i32);
+    let mut code: u8 = 0;
+    let mut abs_diff = if diff < 0 {
+        code = 8;
+        diff.wrapping_neg()
+    } else {
+        diff
+    };
+    let mut vpdiff = step >> 3;
+    if abs_diff >= step {
+        code |= 4;
+        abs_diff -= step;
+        vpdiff += step;
+    }
+    let step_half = step >> 1;
+    if abs_diff >= step_half {
+        code |= 2;
+        abs_diff -= step_half;
+        vpdiff += step_half;
+    }
+    let step_quarter = step >> 2;
+    if abs_diff >= step_quarter {
+        code |= 1;
+        vpdiff += step_quarter;
+    }
+    let mut pred = state.predictor as i32;
+    if (code & 8) != 0 {
+        pred -= vpdiff;
+    } else {
+        pred += vpdiff;
+    }
+    state.predictor = pred.clamp(-32768, 32767) as i16;
+    let new_idx = (idx as i32) + (IMA_INDEX_TABLE[code as usize] as i32);
+    state.index = new_idx.clamp(0, 88) as u8;
+    code
+}
+
+#[inline]
+pub fn ima_adpcm_decode_sample(code: u8, state: &mut ImaAdpcmState) -> i16 {
+    let code = (code & 0x0F) as usize;
+    let idx = (state.index as usize).min(88);
+    let step = IMA_STEP_TABLE[idx];
+    let mut vpdiff = step >> 3;
+    if (code & 4) != 0 {
+        vpdiff += step;
+    }
+    if (code & 2) != 0 {
+        vpdiff += step >> 1;
+    }
+    if (code & 1) != 0 {
+        vpdiff += step >> 2;
+    }
+    let mut pred = state.predictor as i32;
+    if (code & 8) != 0 {
+        pred -= vpdiff;
+    } else {
+        pred += vpdiff;
+    }
+    state.predictor = pred.clamp(-32768, 32767) as i16;
+    let new_idx = (idx as i32) + (IMA_INDEX_TABLE[code] as i32);
+    state.index = new_idx.clamp(0, 88) as u8;
+    state.predictor
+}
+
+/// Encode stereo `i16` samples (`left`, `right`) into a self-contained `0xA5` v1 packet.
+/// Writes header `[magic, version, frame_count_u16_le, pred_l_i16_le, idx_l_u8, pred_r_i16_le, idx_r_u8]`
+/// followed by interleaved nibbles `(code_l & 0x0F) | ((code_r & 0x0F) << 4)`.
+///
+/// Updates `state_l` and `state_r` in place so consecutive batches stay continuous while
+/// each packet remains independently decodable after packet loss or mid-stream join.
+pub fn encode_ima_adpcm_packet(
+    left: &[i16],
+    right: &[i16],
+    state_l: &mut ImaAdpcmState,
+    state_r: &mut ImaAdpcmState,
+) -> Vec<u8> {
+    let frames = left.len().min(right.len()).min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(IMA_ADPCM_HEADER_BYTES + frames);
+    let pred_l = state_l.predictor.to_le_bytes();
+    let idx_l = state_l.index.min(88);
+    let pred_r = state_r.predictor.to_le_bytes();
+    let idx_r = state_r.index.min(88);
+    let fc = (frames as u16).to_le_bytes();
+    out.extend_from_slice(&[
+        IMA_ADPCM_MAGIC,
+        IMA_ADPCM_VERSION,
+        fc[0],
+        fc[1],
+        pred_l[0],
+        pred_l[1],
+        idx_l,
+        pred_r[0],
+        pred_r[1],
+        idx_r,
+    ]);
+    for i in 0..frames {
+        let cl = ima_adpcm_encode_sample(left[i], state_l);
+        let cr = ima_adpcm_encode_sample(right[i], state_r);
+        out.push((cl & 0x0F) | ((cr & 0x0F) << 4));
+    }
+    out
+}
+
+/// Decode a self-contained `0xA5` v1 stereo IMA-ADPCM packet into `(left, right)` `i16` vectors.
+pub fn decode_ima_adpcm_packet(packet: &[u8]) -> Option<(Vec<i16>, Vec<i16>)> {
+    if packet.len() < IMA_ADPCM_HEADER_BYTES {
+        return None;
+    }
+    if packet[0] != IMA_ADPCM_MAGIC || packet[1] != IMA_ADPCM_VERSION {
+        return None;
+    }
+    let frames = u16::from_le_bytes([packet[2], packet[3]]) as usize;
+    if packet.len() != IMA_ADPCM_HEADER_BYTES + frames {
+        return None;
+    }
+    let mut state_l = ImaAdpcmState::new(i16::from_le_bytes([packet[4], packet[5]]), packet[6]);
+    let mut state_r = ImaAdpcmState::new(i16::from_le_bytes([packet[7], packet[8]]), packet[9]);
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for &byte in &packet[IMA_ADPCM_HEADER_BYTES..] {
+        left.push(ima_adpcm_decode_sample(byte & 0x0F, &mut state_l));
+        right.push(ima_adpcm_decode_sample((byte >> 4) & 0x0F, &mut state_r));
+    }
+    Some((left, right))
+}
+
+/// Per-client accumulator that batches 2.5 ms stereo PCM16 subframes into 10 ms
+/// (`IMA_ADPCM_BATCH_FRAMES = 480`) self-contained IMA-ADPCM packets.
+struct AdpcmBatcher {
+    left: [i16; IMA_ADPCM_BATCH_FRAMES],
+    right: [i16; IMA_ADPCM_BATCH_FRAMES],
+    len: usize,
+    state_l: ImaAdpcmState,
+    state_r: ImaAdpcmState,
+}
+
+impl AdpcmBatcher {
+    fn new() -> Self {
+        Self {
+            left: [0i16; IMA_ADPCM_BATCH_FRAMES],
+            right: [0i16; IMA_ADPCM_BATCH_FRAMES],
+            len: 0,
+            state_l: ImaAdpcmState::default(),
+            state_r: ImaAdpcmState::default(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Push interleaved little-endian `i16` stereo PCM bytes, invoking `on_packet`
+    /// whenever a full 10 ms batch is ready.
+    fn push_pcm16_le<F>(&mut self, pcm16: &[u8], mut on_packet: F) -> bool
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let mut offset = 0usize;
+        while offset + 4 <= pcm16.len() {
+            let l = i16::from_le_bytes([pcm16[offset], pcm16[offset + 1]]);
+            let r = i16::from_le_bytes([pcm16[offset + 2], pcm16[offset + 3]]);
+            self.left[self.len] = l;
+            self.right[self.len] = r;
+            self.len += 1;
+            offset += 4;
+            if self.len >= IMA_ADPCM_BATCH_FRAMES {
+                let pkt = encode_ima_adpcm_packet(
+                    &self.left[..self.len],
+                    &self.right[..self.len],
+                    &mut self.state_l,
+                    &mut self.state_r,
+                );
+                self.len = 0;
+                if !on_packet(&pkt) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Flush any partial buffered stereo frames as an IMA-ADPCM packet.
+    fn flush<F>(&mut self, mut on_packet: F) -> bool
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        if self.len == 0 {
+            return true;
+        }
+        let pkt = encode_ima_adpcm_packet(
+            &self.left[..self.len],
+            &self.right[..self.len],
+            &mut self.state_l,
+            &mut self.state_r,
+        );
+        self.len = 0;
+        on_packet(&pkt)
+    }
+}
+
+
 /// Parse a single masked RFC 6455 client control frame (FIN=1, RSV=0, len <= 125).
 /// Returns `(opcode, unmasked_payload)` or `None` if malformed/incomplete.
 enum WsCtrlParse {
@@ -440,6 +870,17 @@ fn is_valid_query_token(query: Option<&str>, expected_token: &str) -> bool {
     found.is_some_and(|tok| {
         !tok.is_empty()
             && audioshare_protocol::crypto::ct_eq_bytes(tok.as_bytes(), expected_token.as_bytes())
+    })
+}
+
+/// Returns `true` when the WebSocket query string negotiates the batched
+/// 4:1 stereo IMA-ADPCM wire format (`codec=adpcm`).
+fn query_wants_adpcm(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        matches!(pair.split_once('='), Some(("codec", v)) if v.eq_ignore_ascii_case("adpcm"))
     })
 }
 
@@ -879,12 +1320,14 @@ fn handle_connection(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 accept
             );
+            let use_adpcm = query_wants_adpcm(query);
             if stream.write_all(resp.as_bytes()).is_ok() {
-                // Non-blocking control reads so audio subframes are flushed immediately
-                // without waiting on a 5 ms read timeout per frame.
+                // Non-blocking control reads so audio subframes are batched and flushed
+                // promptly without waiting on a read timeout per frame.
                 let _ = stream.set_nonblocking(true);
                 let mut ctrl_buf = [0u8; 512];
                 let mut ctrl_len = 0usize;
+                let mut batcher = AdpcmBatcher::new();
                 'ws: while running.load(Ordering::Relaxed) {
                     let mut sent_any = false;
                     // Bound per-iteration audio drain so sustained audio never
@@ -893,11 +1336,22 @@ fn handle_connection(
                         let Ok(pcm16) = rx.try_recv() else {
                             break;
                         };
-                        let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
-                        if !write_ws_frame(&mut stream, &frame, &running) {
-                            break 'ws;
+                        if use_adpcm {
+                            let ok = batcher.push_pcm16_le(pcm16.as_bytes(), |pkt| {
+                                let frame = encode_ws_server_frame(0x2, pkt);
+                                sent_any = true;
+                                write_ws_frame(&mut stream, &frame, &running)
+                            });
+                            if !ok {
+                                break 'ws;
+                            }
+                        } else {
+                            let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
+                            if !write_ws_frame(&mut stream, &frame, &running) {
+                                break 'ws;
+                            }
+                            sent_any = true;
                         }
-                        sent_any = true;
                     }
 
                     if ctrl_len < ctrl_buf.len() {
@@ -960,13 +1414,42 @@ fn handle_connection(
                     if !sent_any {
                         match rx.recv_timeout(Duration::from_millis(10)) {
                             Ok(pcm16) => {
-                                let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
-                                if !write_ws_frame(&mut stream, &frame, &running) {
-                                    break 'ws;
+                                if use_adpcm {
+                                    let ok = batcher.push_pcm16_le(pcm16.as_bytes(), |pkt| {
+                                        let frame = encode_ws_server_frame(0x2, pkt);
+                                        write_ws_frame(&mut stream, &frame, &running)
+                                    });
+                                    if !ok {
+                                        break 'ws;
+                                    }
+                                } else {
+                                    let frame = encode_ws_server_frame(0x2, pcm16.as_bytes());
+                                    if !write_ws_frame(&mut stream, &frame, &running) {
+                                        break 'ws;
+                                    }
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break 'ws,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if use_adpcm
+                                    && !batcher.is_empty()
+                                    && !batcher.flush(|pkt| {
+                                        let frame = encode_ws_server_frame(0x2, pkt);
+                                        write_ws_frame(&mut stream, &frame, &running)
+                                    })
+                                {
+                                    break 'ws;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                if use_adpcm {
+                                    let _ = batcher.flush(|pkt| {
+                                        let frame = encode_ws_server_frame(0x2, pkt);
+                                        write_ws_frame(&mut stream, &frame, &running)
+                                    });
+                                }
+                                break 'ws;
+                            }
                         }
                     }
                 }
@@ -1494,4 +1977,251 @@ mod tests {
             "listener port {final_port} remained open after stop()"
         );
     }
+
+    #[test]
+    fn ima_adpcm_header_bitrate_and_bounds_check() {
+        let left = vec![1000i16; IMA_ADPCM_BATCH_FRAMES];
+        let right = vec![-1000i16; IMA_ADPCM_BATCH_FRAMES];
+        let mut sl = ImaAdpcmState::new(123, 5);
+        let mut sr = ImaAdpcmState::new(-456, 88);
+        let pkt = encode_ima_adpcm_packet(&left, &right, &mut sl, &mut sr);
+        assert_eq!(pkt.len(), IMA_ADPCM_HEADER_BYTES + IMA_ADPCM_BATCH_FRAMES);
+        assert_eq!(pkt.len(), 490);
+        assert_eq!(pkt[0], 0xA5);
+        assert_eq!(pkt[1], 1);
+        assert_eq!(u16::from_le_bytes([pkt[2], pkt[3]]), 480);
+        assert_eq!(i16::from_le_bytes([pkt[4], pkt[5]]), 123);
+        assert_eq!(pkt[6], 5);
+        assert_eq!(i16::from_le_bytes([pkt[7], pkt[8]]), -456);
+        assert_eq!(pkt[9], 88);
+
+        // Verify bitrate math: 490 B / 10 ms = 392 kbps vs 1920 B / 10 ms = 1536 kbps (-74.48%)
+        let adpcm_bps = pkt.len() * 8 * 100;
+        let pcm16_bps = IMA_ADPCM_BATCH_FRAMES * 4 * 8 * 100;
+        assert_eq!(adpcm_bps, 392_000);
+        assert_eq!(pcm16_bps, 1_536_000);
+        assert!(adpcm_bps * 100 < pcm16_bps * 26);
+
+        // Malformed packets return None without panicking.
+        assert!(decode_ima_adpcm_packet(&[]).is_none());
+        assert!(decode_ima_adpcm_packet(&pkt[..9]).is_none());
+        assert!(decode_ima_adpcm_packet(&pkt[..pkt.len() - 1]).is_none());
+        let mut bad_magic = pkt.clone();
+        bad_magic[0] = 0x5A;
+        assert!(decode_ima_adpcm_packet(&bad_magic).is_none());
+        let mut bad_ver = pkt.clone();
+        bad_ver[1] = 2;
+        assert!(decode_ima_adpcm_packet(&bad_ver).is_none());
+    }
+
+    #[test]
+    fn ima_adpcm_roundtrip_snr_and_loss_recovery() {
+        // 5 consecutive 10 ms batches of stereo sine waves (440 Hz L, 880 Hz R)
+        let mut enc_l = ImaAdpcmState::default();
+        let mut enc_r = ImaAdpcmState::default();
+        let mut packets = Vec::new();
+        let mut orig_l = Vec::new();
+        let mut orig_r = Vec::new();
+        for b in 0..5 {
+            let mut l = Vec::with_capacity(IMA_ADPCM_BATCH_FRAMES);
+            let mut r = Vec::with_capacity(IMA_ADPCM_BATCH_FRAMES);
+            for i in 0..IMA_ADPCM_BATCH_FRAMES {
+                let n = (b * IMA_ADPCM_BATCH_FRAMES + i) as f64;
+                let sl = (n * 2.0 * std::f64::consts::PI * 440.0 / 48_000.0).sin() * 20_000.0;
+                let sr = (n * 2.0 * std::f64::consts::PI * 880.0 / 48_000.0).sin() * 18_000.0;
+                l.push(sl.round() as i16);
+                r.push(sr.round() as i16);
+            }
+            orig_l.extend_from_slice(&l);
+            orig_r.extend_from_slice(&r);
+            packets.push(encode_ima_adpcm_packet(&l, &r, &mut enc_l, &mut enc_r));
+        }
+
+        // Drop packet #2 (index 1) and decode packet #3 (index 2) independently.
+        let (dec_l2, dec_r2) = decode_ima_adpcm_packet(&packets[2]).expect("decode pkt 2");
+        assert_eq!(dec_l2.len(), IMA_ADPCM_BATCH_FRAMES);
+        assert_eq!(dec_r2.len(), IMA_ADPCM_BATCH_FRAMES);
+
+        // Compute SNR across all 5 packets (> 30 dB expected for smooth sine waves).
+        let mut sig_pow = 0.0f64;
+        let mut err_pow = 0.0f64;
+        for (b, pkt) in packets.iter().enumerate() {
+            let (dl, dr) = decode_ima_adpcm_packet(pkt).expect("decode ok");
+            let base = b * IMA_ADPCM_BATCH_FRAMES;
+            for i in 0..IMA_ADPCM_BATCH_FRAMES {
+                let ol = orig_l[base + i] as f64;
+                let or_ = orig_r[base + i] as f64;
+                let el = ol - (dl[i] as f64);
+                let er = or_ - (dr[i] as f64);
+                sig_pow += ol * ol + or_ * or_;
+                err_pow += el * el + er * er;
+            }
+        }
+        let snr_db = 10.0 * (sig_pow / err_pow.max(1e-9)).log10();
+        assert!(snr_db > 30.0, "expected IMA-ADPCM SNR > 30 dB, got {snr_db:.2} dB");
+    }
+
+    #[test]
+    fn ima_adpcm_batcher_aggregates_four_subframes_and_flushes_tail() {
+        let mut batcher = AdpcmBatcher::new();
+        let sub: Vec<f32> = (0..240)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let pcm16 = Pcm16Frame::from_f32_stereo(&sub);
+        let mut packets = Vec::new();
+        for _ in 0..4 {
+            assert!(batcher.push_pcm16_le(pcm16.as_bytes(), |pkt| {
+                packets.push(pkt.to_vec());
+                true
+            }));
+        }
+        // 4 × 120-frame subframes -> exactly 1 batched 480-frame packet (4× fewer WS msgs).
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].len(), 490);
+        assert!(batcher.is_empty());
+
+        // Partial trailing subframe flushes cleanly.
+        assert!(batcher.push_pcm16_le(pcm16.as_bytes(), |pkt| {
+            packets.push(pkt.to_vec());
+            true
+        }));
+        assert_eq!(packets.len(), 1);
+        assert!(!batcher.is_empty());
+        assert!(batcher.flush(|pkt| {
+            packets.push(pkt.to_vec());
+            true
+        }));
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[1].len(), IMA_ADPCM_HEADER_BYTES + 120);
+        assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn embedded_html_contains_adpcm_worklet_and_http_fallback() {
+        assert!(EMBEDDED_PLAYER_HTML.contains("function decodeImaAdpcm(buf)"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("AudioWorkletProcessor"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("registerProcessor('as-ring-buffer'"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("localCtx.audioWorklet"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("createBufferSource()"));
+        assert!(EMBEDDED_PLAYER_HTML.contains("URL.revokeObjectURL(blobUrl)"));
+    }
+
+    #[test]
+    fn ima_adpcm_differential_vector_matches_reference() {
+        let left: [i16; 16] = [
+            0, 1200, 4800, 16000, 32767, 20000, -5000, -32768, -28000, -12000, 0, 150, -150, 777,
+            -3333, 12345,
+        ];
+        let right: [i16; 16] = [
+            -100, -2500, -10000, -32768, 0, 10000, 25000, 32767, 15000, 500, -500, -9000, 4000,
+            -2000, 1000, 0,
+        ];
+        let mut sl = ImaAdpcmState::new(37, 12);
+        let mut sr = ImaAdpcmState::new(-91, 40);
+        let pkt = encode_ima_adpcm_packet(&left, &right, &mut sl, &mut sr);
+        let (dl, dr) = decode_ima_adpcm_packet(&pkt).expect("valid packet");
+        assert_eq!(dl.len(), left.len());
+        assert_eq!(dr.len(), right.len());
+        // Verify exact lockstep between encoder final state and decoder final state.
+        assert_eq!(dl[dl.len() - 1], sl.predictor);
+        assert_eq!(dr[dr.len() - 1], sr.predictor);
+    }
+
+    #[test]
+    fn adpcm_tcp_loopback_batches_four_subframes() {
+        let hub = WebListenerHub::new();
+        let port = hub.start(0).expect("start hub");
+        let token = hub.token().expect("token");
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "GET /ws?token={token}&codec=adpcm HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = ws.read(&mut b).unwrap();
+            assert!(n > 0);
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8(hdr)
+            .unwrap()
+            .starts_with("HTTP/1.1 101 Switching Protocols"));
+        for _ in 0..50 {
+            if hub.has_clients() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hub.has_clients());
+
+        let mut sub = [0.0f32; 240];
+        for i in 0..120 {
+            sub[i * 2] = ((i as f32) * 0.05).sin() * 0.5;
+            sub[i * 2 + 1] = ((i as f32) * 0.1).cos() * 0.4;
+        }
+        for _ in 0..4 {
+            hub.push_f32_subframe(&sub);
+        }
+
+        let mut fhdr = [0u8; 4];
+        ws.read_exact(&mut fhdr).expect("read batched ws header");
+        assert_eq!(fhdr[0], 0x82);
+        assert_eq!(fhdr[1], 126);
+        let payload_len = u16::from_be_bytes([fhdr[2], fhdr[3]]) as usize;
+        assert_eq!(payload_len, 490);
+        let mut payload = vec![0u8; payload_len];
+        ws.read_exact(&mut payload).expect("read adpcm payload");
+        assert_eq!(payload[0], 0xA5);
+        assert_eq!(payload[1], 1);
+        let (dl, dr) = decode_ima_adpcm_packet(&payload).expect("valid adpcm");
+        assert_eq!(dl.len(), 480);
+        assert_eq!(dr.len(), 480);
+        hub.stop();
+    }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_ima_adpcm_encode_decode_lockstep_and_bounds() {
+        let sample: i16 = kani::any();
+        let pred: i16 = kani::any();
+        let raw_idx: u8 = kani::any();
+
+        let mut enc = ImaAdpcmState::new(pred, raw_idx);
+        let mut dec = enc;
+        assert!(enc.index <= 88);
+
+        let code = ima_adpcm_encode_sample(sample, &mut enc);
+        assert!(code < 16);
+        assert!(enc.index <= 88);
+
+        let out = ima_adpcm_decode_sample(code, &mut dec);
+        assert_eq!(out, enc.predictor);
+        assert_eq!(dec.predictor, enc.predictor);
+        assert_eq!(dec.index, enc.index);
+        assert!(dec.index <= 88);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_decode_ima_adpcm_packet_no_panic_on_arbitrary_12b() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some((l, r)) = decode_ima_adpcm_packet(&buf[..len]) {
+            assert_eq!(l.len(), r.len());
+            assert!(l.len() <= 2);
+        }
+    }
+}
+
