@@ -6,11 +6,82 @@ export interface AcousticField3DProps {
   preset: () => PresetId;
   direction: () => DirectionId;
   usbPlugged: () => boolean;
-  bass: () => number; // -12..12
-  mid: () => number; // -12..12
-  air: () => number; // -12..12
+  theme: () => "dark" | "light";
+  bass: () => number;
+  mid: () => number;
+  air: () => number;
   yankTick: () => number;
 }
+
+const VERT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uFreq;
+  uniform float uAmp;
+  uniform float uFlow;
+  uniform float uBass;
+  uniform float uMid;
+  uniform float uAir;
+  uniform float uYank;
+
+  varying float vElevation;
+  varying float vU;
+  varying float vV;
+
+  void main() {
+    vU = uv.x;
+    vV = uv.y;
+
+    float lowW = exp(-pow((uv.x - 0.22) * 4.2, 2.0)) * uBass;
+    float midW = exp(-pow((uv.x - 0.50) * 4.4, 2.0)) * uMid;
+    float airW = exp(-pow((uv.x - 0.78) * 4.6, 2.0)) * uAir;
+    float eqEnv = 0.28 + (lowW + midW + airW) * 0.72;
+
+    float edgeX = sin(uv.x * 3.14159265);
+    float edgeY = sin(uv.y * 3.14159265);
+    float envelope = pow(edgeX, 0.75) * pow(edgeY, 0.55);
+
+    float w1 = sin(uv.x * 6.28318 * uFreq - uTime * 2.1 * uFlow + uv.y * 4.2);
+    float w2 = cos(uv.x * 12.5663 * uFreq + uTime * 1.35 - uv.y * 6.0) * 0.45;
+    float w3 = sin((uv.x + uv.y) * 9.0 - uTime * 2.8 * uFlow) * 0.25;
+    float shock = uYank * sin(uv.x * 34.0 + uTime * 24.0 + uv.y * 12.0) * 0.65;
+
+    float elev = ((w1 + w2 + w3) * 0.62 * uAmp * eqEnv + shock) * envelope;
+    vElevation = elev;
+
+    vec3 pos = position;
+    pos.z += elev;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  }
+`;
+
+const FRAG_SHADER = /* glsl */ `
+  uniform vec3 uColorA;
+  uniform vec3 uColorB;
+  uniform vec3 uColorSignal;
+  uniform float uYank;
+  uniform float uIsLight;
+
+  varying float vElevation;
+  varying float vU;
+  varying float vV;
+
+  void main() {
+    float crest = smoothstep(-0.35, 0.85, vElevation);
+    vec3 base = mix(uColorA, uColorB, clamp(vU * 0.75 + crest * 0.45, 0.0, 1.0));
+    base = mix(base, uColorSignal, clamp(uYank * 0.85 + smoothstep(0.65, 1.15, vElevation) * 0.35, 0.0, 1.0));
+
+    // Crisp harmonic contour lines across the 3D acoustic ribbon
+    float gridY = abs(fract(vV * 18.0) - 0.5);
+    float contour = 1.0 - smoothstep(0.0, 0.065, gridY);
+    float edgeFade = sin(vU * 3.14159265) * sin(vV * 3.14159265);
+
+    float fillAlpha = mix(0.22, 0.16, uIsLight) + crest * 0.22;
+    float lineAlpha = contour * mix(0.68, 0.58, uIsLight);
+    float alpha = clamp((fillAlpha + lineAlpha) * pow(edgeFade, 0.45), 0.0, 0.92);
+
+    gl_FragColor = vec4(base, alpha);
+  }
+`;
 
 export function AcousticField3D(props: AcousticField3DProps) {
   let hostRef!: HTMLDivElement;
@@ -34,8 +105,8 @@ export function AcousticField3D(props: AcousticField3DProps) {
       }
 
       const getSize = () => ({
-        w: Math.max(240, container.clientWidth || 480),
-        h: Math.max(180, container.clientHeight || 280),
+        w: Math.max(280, container.clientWidth || 720),
+        h: Math.max(220, container.clientHeight || 420),
       });
 
       const init = getSize();
@@ -49,89 +120,90 @@ export function AcousticField3D(props: AcousticField3DProps) {
 
       const scene = new THREE.Scene();
       const camera = new THREE.PerspectiveCamera(42, init.w / init.h, 0.1, 100);
-      camera.position.set(0, 2.75, 7.6);
-      camera.lookAt(0, -0.2, -0.4);
+      camera.position.set(0, 2.35, 8.2);
+      camera.lookAt(0, -0.1, 0);
 
       const root = new THREE.Group();
       scene.add(root);
 
-      // 22-row 3D OLED FFT acoustic terrain
-      const ROWS = 22;
-      const COLS = 72;
-      const WIDTH = 11.4;
-      const DEPTH = 6.8;
+      // 1. Custom GLSL Harmonic Standing-Wave Acoustic Ribbon
+      const ribbonGeo = new THREE.PlaneGeometry(13.2, 5.4, 112, 28);
+      const ribbonUniforms = {
+        uTime: { value: 0 },
+        uFreq: { value: 2.2 },
+        uAmp: { value: 0.85 },
+        uFlow: { value: 1.0 },
+        uBass: { value: 1.0 },
+        uMid: { value: 1.0 },
+        uAir: { value: 1.0 },
+        uYank: { value: 0.0 },
+        uIsLight: { value: 0.0 },
+        uColorA: { value: new THREE.Color("#28E6A0") },
+        uColorB: { value: new THREE.Color("#3CC8FF") },
+        uColorSignal: { value: new THREE.Color("#FF6B35") },
+      };
+      const ribbonMat = new THREE.ShaderMaterial({
+        vertexShader: VERT_SHADER,
+        fragmentShader: FRAG_SHADER,
+        uniforms: ribbonUniforms,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const ribbon = new THREE.Mesh(ribbonGeo, ribbonMat);
+      ribbon.rotation.x = -Math.PI * 0.42;
+      ribbon.position.set(0, -0.75, 0.2);
+      root.add(ribbon);
 
-      const ridgeLines: Array<{
-        line: THREE.Line;
-        geo: THREE.BufferGeometry;
-        mat: THREE.LineBasicMaterial;
-        positions: Float32Array;
-        rowNorm: number;
-        z: number;
-      }> = [];
-
-      for (let r = 0; r < ROWS; r++) {
-        const rowNorm = r / (ROWS - 1);
-        const z = -DEPTH * 0.62 + rowNorm * DEPTH;
-        const positions = new Float32Array(COLS * 3);
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-        const mat = new THREE.LineBasicMaterial({
-          color: 0x38e59a,
-          transparent: true,
-          opacity: 0.16 + rowNorm * 0.72,
-        });
-        const line = new THREE.Line(geo, mat);
-        root.add(line);
-        ridgeLines.push({ line, geo, mat, positions, rowNorm, z });
-      }
-
-      // Left transducer: PC Host wireframe core
+      // 2. Left Transducer: PC Host Acoustic Core
+      const pcCoreGeo = new THREE.IcosahedronGeometry(0.76, 1);
       const pcCoreMat = new THREE.MeshBasicMaterial({
-        color: 0x5caeff,
+        color: 0x3cc8ff,
         wireframe: true,
         transparent: true,
         opacity: 0.72,
       });
-      const pcCore = new THREE.Mesh(new THREE.IcosahedronGeometry(0.76, 1), pcCoreMat);
-      pcCore.position.set(-3.9, 0.78, -0.4);
+      const pcCore = new THREE.Mesh(pcCoreGeo, pcCoreMat);
+      pcCore.position.set(-4.1, 0.92, -0.35);
       root.add(pcCore);
 
-      // Right transducer: Android Hero Halo dual gimbal
+      // 3. Right Transducer: Android Hero Halo Dual Gimbal
+      const haloGeo1 = new THREE.TorusGeometry(0.76, 0.036, 12, 48);
       const haloMat1 = new THREE.MeshBasicMaterial({
-        color: 0x38e59a,
+        color: 0x28e6a0,
         wireframe: true,
+        transparent: true,
+        opacity: 0.78,
+      });
+      const haloRing1 = new THREE.Mesh(haloGeo1, haloMat1);
+      haloRing1.position.set(4.1, 0.92, -0.35);
+      root.add(haloRing1);
+
+      const haloGeo2 = new THREE.TorusGeometry(0.48, 0.018, 8, 48);
+      const haloMat2 = new THREE.MeshBasicMaterial({
+        color: 0xff6b35,
         transparent: true,
         opacity: 0.75,
       });
-      const haloRing1 = new THREE.Mesh(new THREE.TorusGeometry(0.74, 0.036, 10, 44), haloMat1);
-      haloRing1.position.set(3.9, 0.78, -0.4);
-      root.add(haloRing1);
-
-      const haloMat2 = new THREE.MeshBasicMaterial({
-        color: 0xff6833,
-        transparent: true,
-        opacity: 0.68,
-      });
-      const haloRing2 = new THREE.Mesh(new THREE.TorusGeometry(0.48, 0.016, 8, 44), haloMat2);
-      haloRing2.position.set(3.9, 0.78, -0.4);
+      const haloRing2 = new THREE.Mesh(haloGeo2, haloMat2);
+      haloRing2.position.set(4.1, 0.92, -0.35);
       root.add(haloRing2);
 
-      // Physical USB tether beam (snaps apart on cord-pull failover)
-      const USB_PTS = 40;
+      // 4. Physical USB Tether Beam (snaps with recoil on cord-pull)
+      const USB_PTS = 44;
       const usbPos = new Float32Array(USB_PTS * 3);
       const usbGeo = new THREE.BufferGeometry();
       usbGeo.setAttribute("position", new THREE.BufferAttribute(usbPos, 3));
       const usbMat = new THREE.LineBasicMaterial({
-        color: 0x5caeff,
+        color: 0x3cc8ff,
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.92,
       });
       const usbLine = new THREE.Line(usbGeo, usbMat);
       root.add(usbLine);
 
-      // Packet flow sparks
-      const SPARKS = 110;
+      // 5. Harmonic Audio Packet Stream
+      const SPARKS = 150;
       const sparkPos = new Float32Array(SPARKS * 3);
       const sparkT = new Float32Array(SPARKS);
       const sparkSpread = new Float32Array(SPARKS);
@@ -142,10 +214,10 @@ export function AcousticField3D(props: AcousticField3DProps) {
       const sparkGeo = new THREE.BufferGeometry();
       sparkGeo.setAttribute("position", new THREE.BufferAttribute(sparkPos, 3));
       const sparkMat = new THREE.PointsMaterial({
-        color: 0xff6833,
-        size: 0.095,
+        color: 0x28e6a0,
+        size: 0.085,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.88,
       });
       const sparks = new THREE.Points(sparkGeo, sparkMat);
       root.add(sparks);
@@ -174,121 +246,93 @@ export function AcousticField3D(props: AcousticField3DProps) {
 
       const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
       ro?.observe(container);
-      container.addEventListener("pointermove", onPointerMove, { passive: true });
+      window.addEventListener("pointermove", onPointerMove, { passive: true });
       window.addEventListener("resize", onResize);
 
       const clock = new THREE.Clock();
       let raf = 0;
 
-      const cPrimary = new THREE.Color();
-      const cSecondary = new THREE.Color();
-      const cSignal = new THREE.Color("#ff6833");
+      const cA = new THREE.Color();
+      const cB = new THREE.Color();
+      const cSig = new THREE.Color();
 
       function frame() {
         if (!renderer) return;
         const dt = Math.min(clock.getDelta(), 0.05);
         const t = clock.elapsedTime;
 
+        const isLight = props.theme() === "light";
         const plugged = props.usbPlugged();
         const presetSpec = PRESETS[props.preset()];
-        const dir = props.direction();
-        const flow = dir === "phone-to-pc" ? -1 : 1;
+        const flow = props.direction() === "phone-to-pc" ? -1 : 1;
 
         const yTick = props.yankTick();
         if (yTick !== lastYankTick) {
           lastYankTick = yTick;
           yankEnergy = 1.0;
         }
-        yankEnergy = Math.max(0, yankEnergy - dt * 1.65);
+        yankEnergy = Math.max(0, yankEnergy - dt * 1.55);
 
-        cPrimary.set(plugged ? "#5caeff" : "#38e59a");
-        cSecondary.set(
-          props.preset() === "audiophile"
-            ? "#f5b841"
-            : props.preset() === "gaming"
-              ? "#5caeff"
-              : "#38e59a"
-        );
-
-        pcCoreMat.color.copy(cPrimary);
-        haloMat1.color.copy(plugged ? cPrimary : cSecondary);
-        haloMat2.color.copy(cSignal);
-        usbMat.color.copy(yankEnergy > 0.15 ? cSignal : cPrimary);
-        sparkMat.color.copy(yankEnergy > 0.1 ? cSignal : cSecondary);
-
-        const bassBoost = 1 + props.bass() / 11;
-        const midBoost = 1 + props.mid() / 11;
-        const airBoost = 1 + props.air() / 11;
-
-        const speed = reducedMotion ? 0.08 : presetSpec.waveSpeed * (plugged ? 1.12 : 0.92);
-        const freq = presetSpec.waveFreq;
-
-        for (let r = 0; r < ROWS; r++) {
-          const row = ridgeLines[r];
-          const isFront = r >= ROWS - 4;
-          row.mat.color.copy(
-            yankEnergy > 0.25 && r % 3 === 0
-              ? cSignal
-              : isFront
-                ? cSecondary
-                : cPrimary
-          );
-          row.mat.opacity = 0.14 + row.rowNorm * 0.7;
-
-          const pos = row.positions;
-          for (let c = 0; c < COLS; c++) {
-            const u = c / (COLS - 1);
-            const x = (u - 0.5) * WIDTH;
-
-            const lowW = Math.exp(-Math.pow((u - 0.22) * 4.2, 2)) * bassBoost;
-            const midW = Math.exp(-Math.pow((u - 0.5) * 4.4, 2)) * midBoost;
-            const airW = Math.exp(-Math.pow((u - 0.78) * 4.6, 2)) * airBoost;
-            const eqEnv = 0.24 + (lowW + midW + airW) * 0.8;
-
-            const edgeTaper = Math.sin(u * Math.PI);
-            const w1 = Math.sin(u * Math.PI * freq * 2.1 - t * speed * 2.3 * flow + row.rowNorm * 3.6);
-            const w2 = Math.cos(u * Math.PI * freq * 4.1 + t * speed * 1.4 - row.rowNorm * 4.8) * 0.4;
-            const glitch = yankEnergy * Math.sin(u * 34 + t * 26 + r) * 0.58;
-
-            const y =
-              -0.98 +
-              (Math.abs(w1 + w2) * 0.82 * presetSpec.waveAmp * eqEnv + glitch) * edgeTaper;
-
-            pos[c * 3] = x;
-            pos[c * 3 + 1] = y;
-            pos[c * 3 + 2] = row.z;
-          }
-          row.geo.attributes.position.needsUpdate = true;
+        // Adaptive Dual-Theme Palette (Obsidian Dark vs Studio Alabaster Light)
+        if (isLight) {
+          cA.set(props.preset() === "audiophile" ? "#B4690E" : "#0B6E50");
+          cB.set(plugged ? "#165296" : "#0E8460");
+          cSig.set("#C23B13");
+        } else {
+          cA.set(props.preset() === "audiophile" ? "#F5B841" : "#28E6A0");
+          cB.set(plugged ? "#3CC8FF" : "#28E6A0");
+          cSig.set("#FF6B35");
         }
 
-        usbMat.opacity = plugged ? 0.94 : Math.max(0.1, yankEnergy * 0.9);
+        ribbonUniforms.uTime.value = reducedMotion ? t * 0.12 : t * presetSpec.waveSpeed * 0.72;
+        ribbonUniforms.uFreq.value = presetSpec.waveFreq * 0.78;
+        ribbonUniforms.uAmp.value = presetSpec.waveAmp * 1.15;
+        ribbonUniforms.uFlow.value = flow;
+        ribbonUniforms.uBass.value = 1 + props.bass() / 11;
+        ribbonUniforms.uMid.value = 1 + props.mid() / 11;
+        ribbonUniforms.uAir.value = 1 + props.air() / 11;
+        ribbonUniforms.uYank.value = yankEnergy;
+        ribbonUniforms.uIsLight.value = isLight ? 1.0 : 0.0;
+        ribbonUniforms.uColorA.value.copy(cA);
+        ribbonUniforms.uColorB.value.copy(cB);
+        ribbonUniforms.uColorSignal.value.copy(cSig);
+
+        pcCoreMat.color.copy(cB);
+        haloMat1.color.copy(cA);
+        haloMat2.color.copy(cSig);
+        usbMat.color.copy(yankEnergy > 0.12 ? cSig : cB);
+        sparkMat.color.copy(yankEnergy > 0.12 ? cSig : cA);
+
+        // USB Tether Beam physics
+        usbMat.opacity = plugged ? 0.92 : Math.max(0.08, yankEnergy * 0.88);
         for (let i = 0; i < USB_PTS; i++) {
           const u = i / (USB_PTS - 1);
-          const x = -3.45 + u * 6.9;
+          const x = -3.65 + u * 7.3;
           const midSplit = Math.abs(u - 0.5) < 0.12 && !plugged ? -1.15 : 0;
           const y = plugged
-            ? 0.78 + Math.sin(u * Math.PI * 6 - t * 8.5 * flow) * 0.032
-            : 0.78 - Math.sin(u * Math.PI) * (0.78 + yankEnergy * 0.95) + midSplit;
+            ? 0.92 + Math.sin(u * Math.PI * 6 - t * 8.5 * flow) * 0.032
+            : 0.92 - Math.sin(u * Math.PI) * (0.78 + yankEnergy * 1.0) + midSplit;
           usbPos[i * 3] = x;
           usbPos[i * 3 + 1] = y;
-          usbPos[i * 3 + 2] = -0.4;
+          usbPos[i * 3 + 2] = -0.35;
         }
         usbGeo.attributes.position.needsUpdate = true;
 
+        // Streaming Packet Particles
         for (let i = 0; i < SPARKS; i++) {
-          sparkT[i] = (sparkT[i] + dt * (plugged ? 0.42 : 0.24) * flow + 1) % 1;
+          sparkT[i] = (sparkT[i] + dt * (plugged ? 0.44 : 0.25) * flow + 1) % 1;
           const u = sparkT[i];
-          const x = -3.45 + u * 6.9;
+          const x = -3.65 + u * 7.3;
           const env = Math.sin(u * Math.PI);
-          const burst = yankEnergy * sparkSpread[i] * 1.5;
+          const burst = yankEnergy * sparkSpread[i] * 1.65;
           const y =
-            0.78 +
+            0.92 +
             (plugged
-              ? sparkSpread[i] * 0.07
-              : Math.sin(u * Math.PI * 3 - t * 3 * flow) * 0.48 + sparkSpread[i] * 0.3) *
+              ? sparkSpread[i] * 0.075
+              : Math.sin(u * Math.PI * 3 - t * 3.1 * flow) * 0.52 + sparkSpread[i] * 0.34) *
               env +
             burst;
-          const z = -0.4 + sparkSpread[i] * (plugged ? 0.1 : 0.78) * env;
+          const z = -0.35 + sparkSpread[i] * (plugged ? 0.12 : 0.85) * env;
           sparkPos[i * 3] = x;
           sparkPos[i * 3 + 1] = y;
           sparkPos[i * 3 + 2] = z;
@@ -296,19 +340,19 @@ export function AcousticField3D(props: AcousticField3DProps) {
         sparkGeo.attributes.position.needsUpdate = true;
 
         if (!reducedMotion) {
-          pcCore.rotation.y = t * 0.45 * flow;
-          pcCore.rotation.x = t * 0.22;
-          haloRing1.rotation.z = t * 0.55 * flow;
-          haloRing1.rotation.y = Math.sin(t * 0.6) * 0.42;
+          pcCore.rotation.y = t * 0.42 * flow;
+          pcCore.rotation.x = t * 0.2;
+          haloRing1.rotation.z = t * 0.5 * flow;
+          haloRing1.rotation.y = Math.sin(t * 0.55) * 0.44;
           haloRing2.rotation.x = t * 0.65;
-          haloRing2.rotation.y = -t * 0.38;
+          haloRing2.rotation.y = -t * 0.35;
         }
 
-        curX += (ptrX - curX) * 0.06;
-        curY += (ptrY - curY) * 0.06;
-        camera.position.x = curX * 0.75;
-        camera.position.y = 2.75 - curY * 0.35;
-        camera.lookAt(0, -0.25, -0.4);
+        curX += (ptrX - curX) * 0.05;
+        curY += (ptrY - curY) * 0.05;
+        camera.position.x = curX * 0.8;
+        camera.position.y = 2.35 - curY * 0.35;
+        camera.lookAt(0, -0.15, 0);
 
         renderer.render(scene, camera);
         raf = requestAnimationFrame(frame);
@@ -319,8 +363,20 @@ export function AcousticField3D(props: AcousticField3DProps) {
       onCleanup(() => {
         cancelAnimationFrame(raf);
         ro?.disconnect();
-        container.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("resize", onResize);
+        ribbonGeo.dispose();
+        ribbonMat.dispose();
+        pcCoreGeo.dispose();
+        pcCoreMat.dispose();
+        haloGeo1.dispose();
+        haloMat1.dispose();
+        haloGeo2.dispose();
+        haloMat2.dispose();
+        usbGeo.dispose();
+        usbMat.dispose();
+        sparkGeo.dispose();
+        sparkMat.dispose();
         renderer?.dispose();
       });
     }

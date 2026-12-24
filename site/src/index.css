@@ -3,8 +3,8 @@
 
 @layer base {
   html {
-    background-color: var(--color-canvas);
-    color: var(--color-ink);
+    background-color: var(--bg-canvas);
+    color: var(--text-ink);
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
@@ -15,22 +15,15 @@
   body {
     margin: 0;
     min-height: 100svh;
-    background-color: var(--color-canvas);
-    background-image:
-      repeating-linear-gradient(
-        90deg,
-        rgba(255, 255, 255, 0.12) 0px,
-        rgba(255, 255, 255, 0.12) 1px,
-        transparent 1px,
-        transparent 4px
-      );
-    color: var(--color-ink);
+    background-color: var(--bg-canvas);
+    color: var(--text-ink);
     overflow-x: clip;
+    transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
   }
 
-  h1, h2, h3, h4 {
+  h1, h2, h3 {
     font-family: var(--font-display);
-    letter-spacing: -0.025em;
+    letter-spacing: -0.03em;
   }
 
   button,
@@ -47,7 +40,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-primary);
+    outline: 2px solid var(--accent-primary);
     outline-offset: 2px;
   }
 }
@@ -56,112 +49,81 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Eurorack brushed anodized aluminum faceplate */
-.rack-faceplate {
-  background: var(--chassis-grad);
-  border: 1px solid var(--color-border-strong);
-  box-shadow: var(--chassis-inset-highlight), var(--chassis-shadow);
+.hero-atmosphere {
+  background-image: var(--hero-radial);
 }
 
-/* Milled recessed well on aluminum chassis */
-.rack-well {
-  background: var(--chassis-well-grad);
-  border: 1px solid var(--color-border);
-  box-shadow: inset 0 1px 3px rgba(18, 20, 23, 0.08), 0 1px 0 rgba(255, 255, 255, 0.7);
+.atelier-nav {
+  background-color: var(--bg-glass-strong);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--pill-shadow);
 }
 
-/* Recessed matte-black OLED instrument screen */
-.oled-screen {
-  background-color: var(--color-oled-950);
-  color: var(--color-oled-text);
-  border: 1px solid var(--color-oled-border);
-  box-shadow: var(--oled-bevel);
+.atelier-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--card-shadow);
+  transition: transform 180ms var(--ease-out), border-color 180ms var(--ease-out), background-color 200ms var(--ease-out);
 }
 
-/* Tactile hardware keycap buttons */
-.hw-keycap-primary {
-  background-color: var(--color-primary);
-  color: var(--color-on-primary);
-  box-shadow: var(--keycap-lip-dark), inset 0 1px 0 rgba(255, 255, 255, 0.25);
-  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out);
+.atelier-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--card-shadow);
 }
 
-.hw-keycap-primary:active {
-  transform: translateY(1px) scale(0.99);
+.atelier-terminal {
+  background-color: var(--bg-terminal);
+  border: 1px solid var(--border-line);
 }
 
-.hw-keycap-neutral {
-  background-color: var(--color-aluminum-50);
-  color: var(--color-ink);
-  border: 1px solid var(--color-border-strong);
-  box-shadow: var(--keycap-lip), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+.cta-primary {
+  background-color: var(--accent-primary);
+  color: var(--accent-on-primary);
+  transition: transform 120ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
-.hw-keycap-neutral:active {
-  transform: translateY(1px) scale(0.99);
+.cta-primary:active {
+  transform: scale(0.98);
 }
 
-.hw-keycap-secondary {
-  background-color: var(--color-secondary);
-  color: var(--color-on-secondary);
-  box-shadow: var(--keycap-lip-dark), inset 0 1px 0 rgba(255, 255, 255, 0.2);
-  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out);
+.cta-secondary {
+  background-color: var(--accent-secondary);
+  color: var(--accent-on-secondary);
+  transition: transform 120ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
-.hw-keycap-secondary:active {
-  transform: translateY(1px) scale(0.99);
+.cta-secondary:active {
+  transform: scale(0.98);
 }
 
-/* Physical 6.35mm / 3.5mm patch jack socket */
-.patch-jack {
-  box-shadow: var(--jack-ring-shadow);
-  transition: transform 140ms var(--ease-out), border-color 140ms var(--ease-out);
+.cta-ghost {
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-ink);
+  border: 1px solid var(--border-strong);
+  transition: transform 120ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
-.patch-jack:active {
-  transform: scale(0.95);
+.cta-ghost:active {
+  transform: scale(0.98);
 }
 
-/* Hardware card / module row transition */
-.hw-module-btn {
-  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 120ms var(--ease-out);
+.pill-toggle {
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 120ms var(--ease-out);
 }
 
-.hw-module-btn:active {
-  transform: scale(0.99);
+.pill-toggle:active {
+  transform: scale(0.98);
 }
 
-/* Lightbox modal enter */
-.hw-lightbox-backdrop {
-  background-color: rgba(13, 16, 20, 0.92);
+.lightbox-backdrop {
+  background-color: rgba(7, 9, 12, 0.92);
 }
 
-/* Strictly gate :hover styles to precise pointer devices (emil-skills mobile-native) */
-@media (hover: hover) and (pointer: fine) {
-  .hw-keycap-primary:hover {
-    background-color: var(--color-primary-hover);
-  }
-
-  .hw-keycap-neutral:hover {
-    background-color: var(--color-on-primary);
-    border-color: var(--color-ink);
-  }
-
-  .hw-keycap-secondary:hover {
-    background-color: var(--color-secondary-hover);
-  }
-
-  .hw-module-btn:hover {
-    border-color: var(--color-ink);
-  }
-
-  .patch-jack:hover {
-    transform: scale(1.03);
-  }
-}
-
-/* Safe area padding for notched mobile viewports */
 .safe-top {
   padding-top: max(0.75rem, env(safe-area-inset-top));
 }
@@ -170,7 +132,28 @@
   padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
 }
 
-/* Mandatory reduced-motion override */
+@media (hover: hover) and (pointer: fine) {
+  .cta-primary:hover {
+    background-color: var(--accent-primary-hover);
+    transform: translateY(-1px);
+  }
+
+  .cta-secondary:hover {
+    background-color: var(--accent-secondary-hover);
+    transform: translateY(-1px);
+  }
+
+  .cta-ghost:hover {
+    border-color: var(--accent-primary);
+    transform: translateY(-1px);
+  }
+
+  .atelier-card-interactive:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-2px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
