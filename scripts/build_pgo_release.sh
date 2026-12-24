@@ -111,9 +111,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BASE_FLAGS="${RUSTFLAGS:-}"
+encode_rustflags() {
+  local sep=$'\x1f'
+  local out=""
+  local flag
+  for flag in "$@"; do
+    [[ -z "$flag" ]] && continue
+    if [[ -z "$out" ]]; then
+      out="$flag"
+    else
+      out="${out}${sep}${flag}"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+BASE_FLAG_ARRAY=()
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  IFS=$'\x1f' read -r -a BASE_FLAG_ARRAY <<< "${CARGO_ENCODED_RUSTFLAGS}"
+elif [[ -n "${RUSTFLAGS:-}" ]]; then
+  read -r -a BASE_FLAG_ARRAY <<< "${RUSTFLAGS}"
+fi
 if [[ -n "${PGO_EXTRA_FLAGS:-}" ]]; then
-  BASE_FLAGS="${BASE_FLAGS} ${PGO_EXTRA_FLAGS}"
+  read -r -a EXTRA_FLAG_ARRAY <<< "${PGO_EXTRA_FLAGS}"
+  BASE_FLAG_ARRAY+=("${EXTRA_FLAG_ARRAY[@]}")
 fi
 
 echo "==> Using llvm-profdata: ${PROFDATA_BIN}"
@@ -125,7 +146,8 @@ echo "==> Cargo target dir:    ${CARGO_TARGET_DIR}"
 # ---------------------------------------------------------------------------
 echo "==> Stage 1/3: Building instrumented sim_probe (-Cprofile-generate)"
 rm -f "${RAW_DIR}"/*.profraw
-RUSTFLAGS="${BASE_FLAGS} -Cprofile-generate=${RAW_DIR}" \
+STAGE1_FLAGS="$(encode_rustflags ${BASE_FLAG_ARRAY[@]+"${BASE_FLAG_ARRAY[@]}"} "-Cprofile-generate=${RAW_DIR}")"
+CARGO_ENCODED_RUSTFLAGS="${STAGE1_FLAGS}" \
   cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" \
     -p audioshare-sim-tests --bin sim_probe
 
@@ -160,7 +182,8 @@ echo "==> Merging ${#PROFRAW_FILES[@]} raw profiles into ${MERGED_PROFDATA}"
 # Stage 3: Final PGO-optimized release build (-Cprofile-use)
 # ---------------------------------------------------------------------------
 echo "==> Stage 3/3: Building PGO-optimized release target(s): cargo build --release ${CARGO_ARGS[*]}"
-RUSTFLAGS="${BASE_FLAGS} -Cprofile-use=${MERGED_PROFDATA} -Cllvm-args=-pgo-warn-missing-function" \
+STAGE3_FLAGS="$(encode_rustflags ${BASE_FLAG_ARRAY[@]+"${BASE_FLAG_ARRAY[@]}"} "-Cprofile-use=${MERGED_PROFDATA}" "-Cllvm-args=-pgo-warn-missing-function")"
+CARGO_ENCODED_RUSTFLAGS="${STAGE3_FLAGS}" \
   cargo build --release --manifest-path "${REPO_ROOT}/Cargo.toml" "${CARGO_ARGS[@]}"
 
 echo "==> PGO release build complete."

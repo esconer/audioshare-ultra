@@ -32,7 +32,14 @@ set_vlc_delay_ms() {
   local val
   val="$(ms_to_seconds "$delay_ms")"
   if [[ -n "$VLC_HTTP_PASSWORD" ]]; then
-    if curl -fsS --max-time 0.3 -u ":${VLC_HTTP_PASSWORD}" \
+    if [[ "$VLC_HTTP_PASSWORD" == *$'\n'* || "$VLC_HTTP_PASSWORD" == *$'\r'* ]]; then
+      echo "error: VLC_HTTP_PASSWORD must not contain newline or carriage return characters" >&2
+      return 1
+    fi
+    local escaped_pw
+    escaped_pw="${VLC_HTTP_PASSWORD//\\/\\\\}"
+    escaped_pw="${escaped_pw//\"/\\\"}"
+    if printf 'user = ":%s"\n' "$escaped_pw" | curl -fsS --max-time 0.3 -K - \
       "${VLC_HTTP_URL}/requests/status.xml?command=audiodelay&val=${val}" >/dev/null 2>&1; then
       last_delay_ms="$delay_ms"
     fi
@@ -44,13 +51,20 @@ set_vlc_delay_ms() {
   fi
 }
 
+cleaned_up=0
 cleanup() {
+  if [[ "$cleaned_up" -eq 1 ]]; then
+    return 0
+  fi
+  cleaned_up=1
   if [[ "$last_delay_ms" != "0" ]]; then
     set_vlc_delay_ms 0 || true
   fi
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 while true; do
   if body="$(curl -fsS --max-time 0.3 "${AUDIOSHARE_LIPSYNC_URL}" 2>/dev/null)"; then

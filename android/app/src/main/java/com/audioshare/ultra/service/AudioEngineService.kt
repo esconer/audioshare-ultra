@@ -1416,6 +1416,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         }
         if (intent?.action == ACTION_STOP_PHONE_MIC) {
             val keepAlive = isStreaming || isClientConnecting || isPartyCasting || projectionActive
+            if (!micCaptureActive && (isPartyCasting || projectionActive)) {
+                isMicMuted = false
+                broadcastPhoneMicState(false)
+                return START_STICKY
+            }
             val gen = micGen.incrementAndGet()
             isMicMuted = false
             runOnEngine {

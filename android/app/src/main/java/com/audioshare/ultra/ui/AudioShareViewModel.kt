@@ -876,7 +876,7 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
         val existing = _uiState.value.savedWolHosts.firstOrNull {
             it.mac.equals(normalizedMac, ignoreCase = true)
         }
-        if (existing != null && existing.lastIp == cleanIp && existing.name == name.trim()) {
+        if (existing != null && existing.lastIp == cleanIp && existing.name == WakeOnLanHelper.sanitizeName(name)) {
             return
         }
         val updated = WakeOnLanHelper.saveHost(prefs, name, normalizedMac, cleanIp)
