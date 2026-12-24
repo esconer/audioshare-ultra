@@ -829,6 +829,7 @@ impl PhoneMicVoiceProcessor {
             }
             match channels {
                 1 => {
+                    self.last_vad_prob = self.pending_vad_prob;
                     let state_l = self
                         .denoise_l
                         .get_or_insert_with(nnnoiseless::DenoiseState::new);
@@ -876,7 +877,7 @@ impl PhoneMicVoiceProcessor {
                                 *dst = from_rnnoise_pcm(src);
                             }
                             let vad = vad_l.max(vad_r);
-                            self.last_vad_prob = if vad.is_finite() {
+                            self.pending_vad_prob = if vad.is_finite() {
                                 vad.clamp(0.0, 1.0)
                             } else {
                                 0.0
@@ -1378,6 +1379,9 @@ fn push_one_subframe(
                 mic_gate.process_with_config(&mut frame, pickup_mode, gate_threshold_db, None);
             } else {
                 mic_gate.process_highpass_only(&mut frame);
+                if !voice_processor.is_ptt_fully_muted() {
+                    mic_gate.apply_frozen_gain(&mut frame);
+                }
             }
             voice_processor.process_stereo_in_place(
                 &mut frame,
@@ -1775,6 +1779,88 @@ const fn should_reset_for_stream_epoch(
         && initialized
         && incoming_epoch != 0
         && incoming_epoch != last_epoch
+}
+
+const SUPERSEDED_EPOCH_CAPACITY: usize = 16;
+
+/// Fixed-size zero-alloc ring tracking recently superseded `stream_epoch`
+/// values in `VirtualMicForCalls` mode so a delayed or replayed packet from
+/// an old transmitter session cannot trigger a spurious reconnect reset or
+/// overwrite the active `last_stream_epoch`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SupersededEpochRing {
+    epochs: [u8; SUPERSEDED_EPOCH_CAPACITY],
+    write_idx: usize,
+    len: usize,
+}
+
+impl SupersededEpochRing {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            epochs: [0u8; SUPERSEDED_EPOCH_CAPACITY],
+            write_idx: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.epochs = [0u8; SUPERSEDED_EPOCH_CAPACITY];
+        self.write_idx = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn contains(&self, epoch: u8) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len {
+            if self.epochs[i] == epoch {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn record(&mut self, epoch: u8) {
+        if epoch == 0 || self.contains(epoch) {
+            return;
+        }
+        self.epochs[self.write_idx] = epoch;
+        self.write_idx = (self.write_idx + 1) % SUPERSEDED_EPOCH_CAPACITY;
+        if self.len < SUPERSEDED_EPOCH_CAPACITY {
+            self.len += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEpochAction {
+    Continue,
+    DropSuperseded,
+    ResetAndSwitch,
+}
+
+#[inline]
+fn classify_stream_epoch(
+    mode: PhoneRxRoutingMode,
+    initialized: bool,
+    last_epoch: u8,
+    incoming_epoch: u8,
+    superseded_epochs: &SupersededEpochRing,
+) -> StreamEpochAction {
+    if !should_reset_for_stream_epoch(mode, initialized, last_epoch, incoming_epoch) {
+        StreamEpochAction::Continue
+    } else if superseded_epochs.contains(incoming_epoch) {
+        StreamEpochAction::DropSuperseded
+    } else {
+        StreamEpochAction::ResetAndSwitch
+    }
 }
 
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
@@ -2228,6 +2314,7 @@ impl PhoneMicReceiver {
                 let mut initialized = false;
                 let mut replay_window = ReplayWindow::default();
                 let mut last_stream_epoch: u8 = 0;
+                let mut superseded_epochs = SupersededEpochRing::new();
                 let mut prebuffer_ready = false;
                 let mut dtx_silent = false;
                 let mut next_seq: u16 = 0;
@@ -2281,6 +2368,7 @@ impl PhoneMicReceiver {
                         key_version_seen = current_key_version;
                         replay_window = ReplayWindow::default();
                         last_stream_epoch = 0;
+                        superseded_epochs.clear();
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network
@@ -2394,27 +2482,39 @@ impl PhoneMicReceiver {
                             } else {
                                 0
                             };
-                            if should_reset_for_stream_epoch(
+                            match classify_stream_epoch(
                                 mode,
                                 initialized,
                                 last_stream_epoch,
                                 incoming_epoch,
+                                &superseded_epochs,
                             ) {
-                                reset_replay_window_on_idle_standby(&mut replay_window);
-                                sequencer.reset();
-                                resampler.reset_clock_window();
-                                voice_processor.reset_denoiser();
-                                opus_decoder = None;
-                                opus_stream_active = false;
-                                for slot in &mut opus_ring {
-                                    slot.clear();
+                                StreamEpochAction::Continue => {}
+                                StreamEpochAction::DropSuperseded => {
+                                    // Delayed or replayed packet from an old
+                                    // superseded session: drop immediately
+                                    // without resetting replay/sequencer/decoder
+                                    // state or overwriting `last_stream_epoch`.
+                                    continue;
                                 }
-                                next_seq = base_seq;
-                                latest_seq = base_seq;
-                                prebuffer_ready = false;
-                                dtx_silent = false;
-                                feedback_window.reset(Instant::now());
-                                last_stream_epoch = incoming_epoch;
+                                StreamEpochAction::ResetAndSwitch => {
+                                    superseded_epochs.record(last_stream_epoch);
+                                    reset_replay_window_on_idle_standby(&mut replay_window);
+                                    sequencer.reset();
+                                    resampler.reset_clock_window();
+                                    voice_processor.reset_denoiser();
+                                    opus_decoder = None;
+                                    opus_stream_active = false;
+                                    for slot in &mut opus_ring {
+                                        slot.clear();
+                                    }
+                                    next_seq = base_seq;
+                                    latest_seq = base_seq;
+                                    prebuffer_ready = false;
+                                    dtx_silent = false;
+                                    feedback_window.reset(Instant::now());
+                                    last_stream_epoch = incoming_epoch;
+                                }
                             }
                             let accepted = if is_heartbeat {
                                 replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
@@ -2823,6 +2923,7 @@ impl PhoneMicReceiver {
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);
                         last_stream_epoch = 0;
+                        superseded_epochs.clear();
                         sequencer.reset();
                         opus_decoder = None;
                         opus_stream_active = false;
@@ -5175,6 +5276,260 @@ mod tests {
         assert!(rw.check_and_record(0));
     }
 
+    #[test]
+    fn test_w1_h6_1_vad_prob_does_not_drop_to_zero_between_rnnoise_frames() {
+        // Stereo mode: feed 80 120-frame subframes of a 1 kHz voice-band tone.
+        // Once VAD rises above 0.5, NONE of the subsequent subframes may drop to 0.0.
+        let mut stereo_proc = PhoneMicVoiceProcessor::new();
+        let mut seen_high_stereo = false;
+        let mut sample_idx = 0usize;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for ch in frame.as_chunks_mut::<2>().0 {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * 0.35;
+                ch[0] = v;
+                ch[1] = v;
+                sample_idx += 1;
+            }
+            stereo_proc.process_stereo_in_place(&mut frame, true, false, false);
+            let vad = stereo_proc.last_vad_prob();
+            if vad > 0.5 {
+                seen_high_stereo = true;
+            }
+            if seen_high_stereo {
+                assert!(
+                    vad > 0.0,
+                    "stereo last_vad_prob dropped to 0.0 at subframe {sf} after rising above 0.5"
+                );
+            }
+        }
+        assert!(
+            seen_high_stereo,
+            "expected stereo RNNoise VAD to rise above 0.5 on 1 kHz tone"
+        );
+
+        // Mono mode: same invariant across all 4 subframes per 10 ms RNNoise block.
+        let mut mono_proc = PhoneMicVoiceProcessor::new();
+        let mut seen_high_mono = false;
+        sample_idx = 0;
+        for sf in 0..80 {
+            let mut frame = [0.0f32; SUBFRAME_FRAMES];
+            for s in frame.iter_mut() {
+                let phase = 2.0 * core::f32::consts::PI * 1000.0 * (sample_idx as f32)
+                    / SAMPLE_RATE as f32;
+                *s = phase.sin() * 0.35;
+                sample_idx += 1;
+            }
+            mono_proc.process_mono_in_place(&mut frame, true, false, false);
+            let vad = mono_proc.last_vad_prob();
+            if vad > 0.5 {
+                seen_high_mono = true;
+            }
+            if seen_high_mono {
+                assert!(
+                    vad > 0.0,
+                    "mono last_vad_prob dropped to 0.0 at subframe {sf} after rising above 0.5"
+                );
+            }
+        }
+        assert!(
+            seen_high_mono,
+            "expected mono RNNoise VAD to rise above 0.5 on 1 kHz tone"
+        );
+    }
+
+    #[test]
+    fn test_w1_h6_2_superseded_epoch_replay_dropped_without_reset() {
+        let mut rw = ReplayWindow::default();
+        let mut initialized = false;
+        let mut last_epoch: u8 = 0;
+        let mut superseded = SupersededEpochRing::new();
+        let mut resets = 0usize;
+
+        fn accept_pkt(
+            epoch: u8,
+            seq: u16,
+            rw: &mut ReplayWindow,
+            initialized: &mut bool,
+            last_epoch: &mut u8,
+            superseded: &mut SupersededEpochRing,
+            resets: &mut usize,
+        ) -> bool {
+            match classify_stream_epoch(
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                *initialized,
+                *last_epoch,
+                epoch,
+                superseded,
+            ) {
+                StreamEpochAction::Continue => {}
+                StreamEpochAction::DropSuperseded => return false,
+                StreamEpochAction::ResetAndSwitch => {
+                    superseded.record(*last_epoch);
+                    reset_replay_window_on_idle_standby(rw);
+                    *last_epoch = epoch;
+                    *resets += 1;
+                }
+            }
+            let ok = rw.check_and_record(seq);
+            if ok {
+                *initialized = true;
+                *last_epoch = epoch;
+            }
+            ok
+        }
+
+        // (epoch=42, seq=100) initializes session A.
+        assert!(accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 0);
+        assert_eq!(last_epoch, 42);
+
+        // (epoch=99, seq=0) switches cleanly to session B (1 reset) and records 42 as superseded.
+        assert!(accept_pkt(99, 0, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+        assert!(superseded.contains(42));
+
+        // Replay of (epoch=42, seq=100) MUST be dropped with 0 additional resets
+        // and last_stream_epoch still 99.
+        assert!(!accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+
+        // (epoch=99, seq=1) continues seamlessly with 0 additional resets.
+        assert!(accept_pkt(99, 1, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(resets, 1);
+        assert_eq!(last_epoch, 99);
+
+        // Clearing (idle standby / key rotation) allows epoch 42 to be used again later.
+        superseded.clear();
+        reset_replay_window_on_idle_standby(&mut rw);
+        initialized = false;
+        last_epoch = 0;
+        assert!(accept_pkt(42, 100, &mut rw, &mut initialized, &mut last_epoch, &mut superseded, &mut resets));
+        assert_eq!(last_epoch, 42);
+    }
+
+    #[test]
+    fn test_w1_h6_4_ptt_release_freezes_gain_without_rnnoise() {
+        // In Far pickup mode with RNNoise disabled, warm up AGC/gate on a quiet
+        // voice-band tone so the active gain differs substantially from 1.0
+        // (either boosted >1.2x or attenuated <0.8x). Then release PTT and check
+        // the very first fade-out subframe does NOT jump back to unity gain (1.0).
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(BLEED_DUCK_DEFAULT_DB);
+        let mut limiter = TruePeakLimiter::new(0.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES + 16];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq: u16 = 0;
+        let mut rng: u32 = 1;
+
+        let make_tone = |start_idx: usize, amp: f32| -> [f32; SUBFRAME_STEREO_SAMPLES] {
+            let mut buf = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let phase = 2.0 * core::f32::consts::PI * 500.0 * ((start_idx + i) as f32)
+                    / SAMPLE_RATE as f32;
+                let v = phase.sin() * amp;
+                buf[i * 2] = v;
+                buf[i * 2 + 1] = v;
+            }
+            buf
+        };
+
+        let amp = 0.02f32;
+        let mut last_active_rms = 0.0f32;
+        // Run 40 active subframes (100 ms) so Far-mode AGC boosts well above unity.
+        for sf in 0..40u16 {
+            let tone = make_tone(sf as usize * SUBFRAME_FRAMES, amp);
+            seq.push_primary(sf, &tone);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Far,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                &mut vp,
+                false, // rnnoise_enabled == false
+                true,  // ptt_mode_enabled == true
+                true,  // ptt_active == true
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(mic_fifo.pop_exact_or_dither(&mut out, &mut rng));
+            last_active_rms = rms_of(&out);
+        }
+
+        let input_rms = amp * core::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            last_active_rms > input_rms * 1.3,
+            "expected Far-mode AGC to boost active RMS above 1.3x input: last_active_rms={last_active_rms:.5}, input_rms={input_rms:.5}"
+        );
+
+        // Now release PTT (`ptt_active = false`). During the 240-frame half-cosine
+        // fade-out, the first 120 frames average gain ~0.75 of the frozen gain, NOT
+        // ~0.75 of unity (1.0).
+        let sf = 40u16;
+        let tone = make_tone(sf as usize * SUBFRAME_FRAMES, amp);
+        seq.push_primary(sf, &tone);
+        mic_fifo.clear_when_quiescent();
+        push_one_subframe(
+            &mut next_seq,
+            sf,
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            &mut seq,
+            &mut mic_gate,
+            MicPickupMode::Far,
+            MIC_GATE_THRESHOLD_DEFAULT_DB,
+            &mut vp,
+            false, // rnnoise_enabled == false
+            true,  // ptt_mode_enabled == true
+            false, // ptt_active == false (released!)
+            &mut ducker,
+            false,
+            &mut limiter,
+            &mut resampler,
+            &mut resampled_out,
+            &mic_fifo,
+            &mut opus_decoder,
+            &mut opus_ring,
+            &mut opus_stream_active,
+            &peak,
+            &chirp,
+        );
+        let mut fade_out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        assert!(mic_fifo.pop_exact_or_dither(&mut fade_out, &mut rng));
+        let fade_rms = rms_of(&fade_out);
+        // Without apply_frozen_gain, fade_rms drops toward ~0.75 * input_rms.
+        // With apply_frozen_gain, fade_rms stays ~0.75 * last_active_rms.
+        assert!(
+            fade_rms > input_rms * 1.1,
+            "PTT release with RNNoise off must apply frozen gain instead of jumping to 1.0: fade_rms={fade_rms:.5}, last_active_rms={last_active_rms:.5}, input_rms={input_rms:.5}"
+        );
+    }
+
     fn rms_of(samples: &[f32]) -> f32 {
         let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
         (sum_sq / samples.len().max(1) as f32).sqrt()
@@ -5279,6 +5634,52 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn verify_superseded_epoch_ring_never_resets() {
+        let e1: u8 = kani::any();
+        let e2: u8 = kani::any();
+        let incoming: u8 = kani::any();
+        let last_epoch: u8 = kani::any();
+        kani::assume(e1 != 0 && e1 != last_epoch);
+        kani::assume(e2 != 0 && e2 != last_epoch);
+
+        let mut ring = SupersededEpochRing::new();
+        ring.record(e1);
+        ring.record(e2);
+        ring.record(0);
+        kani::assert(!ring.contains(0), "epoch 0 must never be marked superseded");
+        kani::assert(ring.contains(e1), "recorded e1 must remain in ring");
+        kani::assert(ring.contains(e2), "recorded e2 must remain in ring");
+
+        let mut current_epoch = last_epoch;
+        let action = classify_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            current_epoch,
+            incoming,
+            &ring,
+        );
+        if ring.contains(incoming) && incoming != current_epoch {
+            kani::assert(
+                action == StreamEpochAction::DropSuperseded,
+                "superseded epoch must be dropped without resetting",
+            );
+        }
+        if action == StreamEpochAction::ResetAndSwitch {
+            kani::assert(
+                !ring.contains(incoming),
+                "reset must never be triggered by a superseded epoch",
+            );
+            current_epoch = incoming;
+        }
+        if ring.contains(incoming) && incoming != last_epoch {
+            kani::assert(
+                current_epoch == last_epoch,
+                "last_stream_epoch must never be overwritten by a superseded epoch",
+            );
+        }
+    }
 
     #[kani::proof]
     fn verify_should_reset_for_stream_epoch_contract() {
