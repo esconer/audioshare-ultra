@@ -78,6 +78,7 @@ impl AudioShareApp {
              manual_lipsync_trim_ms={}\n\
              enable_volume_mirror={}\n\
              phone_rx_rnnoise={}\n\
+             phone_rx_speaker_bleed_ducking={}\n\
              phone_rx_ptt_mode={}\n\
              phone_rx_pickup_mode={}\n\
              phone_rx_gate_threshold_db={}\n\
@@ -119,6 +120,7 @@ impl AudioShareApp {
             self.manual_lipsync_trim_ms,
             self.enable_volume_mirror,
             self.phone_rx_rnnoise,
+            self.phone_rx_speaker_bleed_ducking,
             self.phone_rx_ptt_mode,
             self.phone_rx_pickup_mode.as_u8(),
             self.phone_rx_gate_threshold_db,
@@ -279,6 +281,9 @@ impl AudioShareApp {
                     }
                     "enable_volume_mirror" => self.enable_volume_mirror = v.trim() == "true",
                     "phone_rx_rnnoise" => self.phone_rx_rnnoise = v.trim() == "true",
+                    "phone_rx_speaker_bleed_ducking" => {
+                        self.phone_rx_speaker_bleed_ducking = v.trim() == "true"
+                    }
                     "phone_rx_ptt_mode" => self.phone_rx_ptt_mode = v.trim() == "true",
                     "phone_rx_pickup_mode" => {
                         if let Ok(n) = v.trim().parse::<u8>() {

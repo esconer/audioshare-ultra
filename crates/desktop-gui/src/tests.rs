@@ -1883,6 +1883,7 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     );
     assert!(!legacy.enable_volume_mirror);
     assert!(!legacy.phone_rx_rnnoise);
+    assert!(!legacy.phone_rx_speaker_bleed_ducking);
     assert!(!legacy.phone_rx_ptt_mode);
     assert!(!legacy.phone_rx_ptt_active);
 
@@ -1890,11 +1891,13 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     // phone_rx_ptt_active is never persisted or restored.
     legacy.enable_volume_mirror = true;
     legacy.phone_rx_rnnoise = true;
+    legacy.phone_rx_speaker_bleed_ducking = true;
     legacy.phone_rx_ptt_mode = true;
     legacy.phone_rx_ptt_active = true;
     let serialized = legacy.format_persistent_config();
     assert!(serialized.contains("enable_volume_mirror=true"));
     assert!(serialized.contains("phone_rx_rnnoise=true"));
+    assert!(serialized.contains("phone_rx_speaker_bleed_ducking=true"));
     assert!(serialized.contains("phone_rx_ptt_mode=true"));
     assert!(!serialized.contains("phone_rx_ptt_active"));
 
@@ -1902,6 +1905,7 @@ fn test_settings_v1_2_roundtrip_and_v1_1_1_backward_compat_defaults() {
     restored.parse_config_string(&serialized);
     assert!(restored.enable_volume_mirror);
     assert!(restored.phone_rx_rnnoise);
+    assert!(restored.phone_rx_speaker_bleed_ducking);
     assert!(restored.phone_rx_ptt_mode);
     assert!(!restored.phone_rx_ptt_active);
 }
@@ -3083,6 +3087,7 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
 
     struct FakePhoneMicTarget {
         rnnoise: RefCell<bool>,
+        speaker_bleed_ducking: RefCell<bool>,
         ptt_mode: RefCell<bool>,
         ptt_active: RefCell<bool>,
         pickup_mode: RefCell<audioshare_host_engine::virtual_mic::MicPickupMode>,
@@ -3094,6 +3099,9 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     impl PhoneMicRuntimeTarget for FakePhoneMicTarget {
         fn set_rnnoise_enabled(&self, enabled: bool) {
             *self.rnnoise.borrow_mut() = enabled;
+        }
+        fn set_speaker_bleed_ducking(&self, enabled: bool) {
+            *self.speaker_bleed_ducking.borrow_mut() = enabled;
         }
         fn set_ptt_mode(&self, enabled: bool) {
             *self.ptt_mode.borrow_mut() = enabled;
@@ -3117,11 +3125,13 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     app.enable_pin_encryption = true;
     app.pairing_pin = " 4829 ".into();
     app.phone_rx_rnnoise = true;
+    app.phone_rx_speaker_bleed_ducking = true;
     app.phone_rx_ptt_mode = true;
     app.phone_rx_ptt_active = true;
 
     let target = FakePhoneMicTarget {
         rnnoise: RefCell::new(false),
+        speaker_bleed_ducking: RefCell::new(false),
         ptt_mode: RefCell::new(false),
         ptt_active: RefCell::new(false),
         pickup_mode: RefCell::new(audioshare_host_engine::virtual_mic::MicPickupMode::Close),
@@ -3134,6 +3144,7 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     app.phone_rx_gate_threshold_db = -52;
     app.sync_phone_mic_runtime_state(&target);
     assert!(*target.rnnoise.borrow());
+    assert!(*target.speaker_bleed_ducking.borrow());
     assert!(*target.ptt_mode.borrow());
     assert!(*target.ptt_active.borrow());
     assert_eq!(
@@ -3151,9 +3162,11 @@ fn test_r3_t03_sync_phone_mic_runtime_state_applies_latest_pin_and_dsp() {
     // Turning off encryption while a start/restart is in flight must clear the key.
     app.enable_pin_encryption = false;
     app.phone_rx_rnnoise = false;
+    app.phone_rx_speaker_bleed_ducking = false;
     app.phone_rx_ptt_active = false;
     app.sync_phone_mic_runtime_state(&target);
     assert!(!*target.rnnoise.borrow());
+    assert!(!*target.speaker_bleed_ducking.borrow());
     assert!(*target.ptt_mode.borrow());
     assert!(!*target.ptt_active.borrow());
     assert_eq!(*target.session_key_updates.borrow(), 2);
@@ -3423,4 +3436,5 @@ fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
     legacy.parse_config_string("phone_rx_rnnoise=true\n");
     assert_eq!(legacy.phone_rx_pickup_mode, MicPickupMode::Auto);
     assert_eq!(legacy.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
+    assert!(!legacy.phone_rx_speaker_bleed_ducking);
 }

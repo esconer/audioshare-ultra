@@ -451,6 +451,7 @@ impl AudioShareApp {
 /// when a background start or aborted restart completes on the UI thread.
 pub(crate) trait PhoneMicRuntimeTarget {
     fn set_rnnoise_enabled(&self, enabled: bool);
+    fn set_speaker_bleed_ducking(&self, enabled: bool);
     fn set_ptt_mode(&self, enabled: bool);
     fn set_ptt_active(&self, active: bool);
     fn set_pickup_mode(&self, mode: audioshare_host_engine::virtual_mic::MicPickupMode);
@@ -461,6 +462,10 @@ pub(crate) trait PhoneMicRuntimeTarget {
 impl PhoneMicRuntimeTarget for PhoneMicReceiver {
     fn set_rnnoise_enabled(&self, enabled: bool) {
         PhoneMicReceiver::set_rnnoise_enabled(self, enabled);
+    }
+
+    fn set_speaker_bleed_ducking(&self, enabled: bool) {
+        PhoneMicReceiver::set_speaker_bleed_ducking(self, enabled);
     }
 
     fn set_ptt_mode(&self, enabled: bool) {
@@ -511,6 +516,7 @@ impl AudioShareApp {
     /// `PhoneMicReceiver` returned from a background worker.
     pub(crate) fn sync_phone_mic_runtime_state(&self, rx: &impl PhoneMicRuntimeTarget) {
         rx.set_rnnoise_enabled(self.phone_rx_rnnoise);
+        rx.set_speaker_bleed_ducking(self.phone_rx_speaker_bleed_ducking);
         rx.set_ptt_mode(self.phone_rx_ptt_mode);
         rx.set_ptt_active(self.phone_rx_ptt_active);
         rx.set_pickup_mode(self.phone_rx_pickup_mode);
@@ -549,6 +555,7 @@ impl AudioShareApp {
             None
         };
         let rnnoise = self.phone_rx_rnnoise;
+        let speaker_bleed_ducking = self.phone_rx_speaker_bleed_ducking;
         let ptt_mode = self.phone_rx_ptt_mode;
         let pickup_mode = self.phone_rx_pickup_mode;
         let gate_threshold_db = self.phone_rx_gate_threshold_db;
@@ -605,6 +612,7 @@ impl AudioShareApp {
                 // before sending `rx` to the UI thread so audio cannot leak
                 // un-gated or unfiltered during the inter-frame handoff window.
                 rx.set_rnnoise_enabled(rnnoise);
+                rx.set_speaker_bleed_ducking(speaker_bleed_ducking);
                 rx.set_ptt_mode(ptt_mode);
                 rx.set_pickup_mode(pickup_mode);
                 rx.set_gate_threshold_db(gate_threshold_db);

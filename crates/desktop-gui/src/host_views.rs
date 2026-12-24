@@ -1599,6 +1599,8 @@ impl AudioShareApp {
                         self.phone_rx_pickup_mode = mic.pickup_mode();
                         self.phone_rx_gate_threshold_db = mic.gate_threshold_db();
                         self.phone_rx_rnnoise = mic.is_rnnoise_enabled();
+                        self.phone_rx_speaker_bleed_ducking =
+                            mic.is_speaker_bleed_ducking_enabled();
                         self.save_persistent_config();
                     }
                 }
@@ -1716,9 +1718,12 @@ impl AudioShareApp {
                     MicPickupMode, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
                 };
                 let is_virtual_mic = self.phone_rx_mode == PhoneRxRoutingMode::VirtualMicForCalls;
-                let mut summary_parts: Vec<String> = Vec::with_capacity(3);
+                let mut summary_parts: Vec<String> = Vec::with_capacity(4);
                 if self.phone_rx_rnnoise {
                     summary_parts.push("RNNoise".to_string());
+                }
+                if is_virtual_mic && self.phone_rx_speaker_bleed_ducking {
+                    summary_parts.push("Bleed Duck".to_string());
                 }
                 if is_virtual_mic && self.phone_rx_pickup_mode == MicPickupMode::Close {
                     summary_parts.push(format!("Gate {} dB", self.phone_rx_gate_threshold_db));
@@ -1812,6 +1817,22 @@ impl AudioShareApp {
                             ) {
                                 if let Some(ref mic) = self.phone_mic_receiver {
                                     mic.set_rnnoise_enabled(self.phone_rx_rnnoise);
+                                }
+                                self.save_persistent_config();
+                            }
+                            if is_virtual_mic
+                                && uw::setting_switch_row(
+                                    ui,
+                                    dark,
+                                    "Speaker-Bleed Ducking",
+                                    "Gently duck PC speaker bleed picked up by the Phone Mic during speech pauses",
+                                    &mut self.phone_rx_speaker_bleed_ducking,
+                                )
+                            {
+                                if let Some(ref mic) = self.phone_mic_receiver {
+                                    mic.set_speaker_bleed_ducking(
+                                        self.phone_rx_speaker_bleed_ducking,
+                                    );
                                 }
                                 self.save_persistent_config();
                             }
