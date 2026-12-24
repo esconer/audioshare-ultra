@@ -7328,6 +7328,10 @@ fn w9_1_usb_clean_floor_subframes_gating() {
         USB_ADAPTIVE_MIN_SUBFRAMES
     );
     assert_eq!(
+        usb_clean_floor_subframes(-1.0, u16::MAX, true),
+        USB_ADAPTIVE_MIN_SUBFRAMES
+    );
+    assert_eq!(
         usb_clean_floor_subframes(f32::NAN, u16::MAX, true),
         USB_ADAPTIVE_MIN_SUBFRAMES
     );

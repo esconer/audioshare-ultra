@@ -84,7 +84,7 @@ pub const USB_CLEAN_STEPDOWN_WINDOWS: u16 = 6;
 #[inline]
 pub fn usb_clean_floor_subframes(hal_burst_sf: f32, clean_windows: u16, gaming_lock: bool) -> f32 {
     if hal_burst_sf.is_finite()
-        && hal_burst_sf <= 2.0
+        && (0.0..=2.0).contains(&hal_burst_sf)
         && (gaming_lock || clean_windows >= USB_CLEAN_STEPDOWN_WINDOWS)
     {
         USB_CLEAN_FLOOR_SUBFRAMES
@@ -1798,32 +1798,39 @@ mod kani_proofs {
         // Monotonic non-increasing as clean_windows grows.
         assert!(next_floor <= floor);
 
-        // Non-finite or > 2.0 sf HAL burst always stays at 6.0 sf.
-        if !hal_burst_sf.is_finite() || hal_burst_sf > 2.0 {
+        // Non-finite, negative, or > 2.0 sf HAL burst always stays at 6.0 sf.
+        if !hal_burst_sf.is_finite() || !(0.0..=2.0).contains(&hal_burst_sf) {
             assert!(floor == USB_ADAPTIVE_MIN_SUBFRAMES);
         }
 
         // Anti-vacuity witnesses.
         kani::cover!(
             hal_burst_sf.is_finite()
-                && hal_burst_sf <= 2.0
+                && (0.0..=2.0).contains(&hal_burst_sf)
                 && !gaming_lock
                 && clean_windows == USB_CLEAN_STEPDOWN_WINDOWS,
             "clean USB steps down at threshold"
         );
         kani::cover!(
             hal_burst_sf.is_finite()
-                && hal_burst_sf <= 2.0
+                && (0.0..=2.0).contains(&hal_burst_sf)
                 && !gaming_lock
                 && clean_windows == USB_CLEAN_STEPDOWN_WINDOWS - 1,
             "clean USB holds 6.0 sf just below threshold"
         );
         kani::cover!(
-            hal_burst_sf.is_finite() && hal_burst_sf <= 2.0 && gaming_lock && clean_windows == 0,
+            hal_burst_sf.is_finite()
+                && (0.0..=2.0).contains(&hal_burst_sf)
+                && gaming_lock
+                && clean_windows == 0,
             "gaming lock immediately unlocks 4.0 sf"
         );
         kani::cover!(hal_burst_sf.is_nan(), "NaN hal_burst_sf holds 6.0 sf");
         kani::cover!(hal_burst_sf.is_infinite(), "Inf hal_burst_sf holds 6.0 sf");
+        kani::cover!(
+            hal_burst_sf.is_finite() && hal_burst_sf < 0.0,
+            "negative hal_burst_sf holds 6.0 sf"
+        );
         kani::cover!(
             hal_burst_sf.is_finite() && hal_burst_sf > 2.0,
             "large HAL burst holds 6.0 sf"

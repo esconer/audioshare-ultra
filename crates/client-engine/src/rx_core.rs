@@ -39,7 +39,7 @@ use super::clock_sync::{
     LateDropCushionTracker, LossWindow, OwdTracker, ADAPTIVE_DECAY_MAX_FEC_PERMILLE,
     MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_WINDOW,
     PLC_EMERGENCY_WATERMARK_SUBFRAMES, SCAN_SHIELD_DECAY_STEP_SUBFRAMES,
-    USB_CLEAN_STEPDOWN_WINDOWS,
+    USB_CLEAN_FLOOR_SUBFRAMES, USB_CLEAN_STEPDOWN_WINDOWS,
 };
 use super::codec_dsp::{
     clear_opus_ring_and_modes, clear_skipped_playhead_slots, decode_opus_ring_slot,
@@ -266,6 +266,7 @@ pub struct RxCore {
     pub initial_wifi_floor: f32,
     pub adaptive_wifi_subframes: f32,
     pub last_hal_burst_sf: f32,
+    pub usb_clean_boot: bool,
     pub last_pkt_subframe_count: u8,
     pub smaller_pkt_run: u8,
     pub jitter_estimate_us: f32,
@@ -343,6 +344,7 @@ impl RxCore {
             initial_wifi_floor,
             adaptive_wifi_subframes: initial_wifi_floor,
             last_hal_burst_sf: f32::NAN,
+            usb_clean_boot: config.usb_link,
             last_pkt_subframe_count: 1,
             smaller_pkt_run: 0,
             jitter_estimate_us: config.initial_jitter_estimate_us,
@@ -679,13 +681,19 @@ impl RxCore {
         if !apply_per_packet_cushion {
             return raw_spike_us;
         }
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         if raw_spike_us >= 18_000.0 {
+            self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
         }
         let bt_now = !self.usb_link && bt_active;
         let link_base_floor = if self.usb_link {
-            usb_clean_floor_subframes(hal_burst_sf, self.clean_recovery_windows, false)
+            let clean_w = if self.usb_clean_boot {
+                USB_CLEAN_STEPDOWN_WINDOWS
+            } else {
+                0
+            };
+            usb_clean_floor_subframes(hal_burst_sf, clean_w, false)
         } else {
             self.configured_floor
         };
@@ -752,9 +760,10 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) {
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         let late_lift = late_drop_cushion_lift_subframes(pkt_max_late_sf, self.usb_link);
         if late_lift > 0.0 {
+            self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
             self.late_drop_tracker
                 .credit_expand_from_late_packet(pkt_max_late_sf, self.usb_link);
@@ -778,12 +787,18 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) -> (bool, f32) {
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         if raw_arrival_spike_us >= 18_000.0 {
+            self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
         }
         let link_base_floor = if self.usb_link {
-            usb_clean_floor_subframes(hal_burst_sf, self.clean_recovery_windows, false)
+            let clean_w = if self.usb_clean_boot {
+                USB_CLEAN_STEPDOWN_WINDOWS
+            } else {
+                0
+            };
+            usb_clean_floor_subframes(hal_burst_sf, clean_w, false)
         } else {
             self.configured_floor
         };
@@ -998,10 +1013,28 @@ impl RxCore {
         }
     }
 
-    /// Effective HAL burst margin, allowing clean stepped-down USB links
-    /// (`clean_recovery_windows >= USB_CLEAN_STEPDOWN_WINDOWS`, `hal_burst_sf <= 2.0`,
-    /// no active hold, and no empty ticks) to tighten from `+3.0 sf` (`12.5 ms`)
-    /// down to `+2.0 sf` (`10.0 ms`).
+    /// Record the observed HAL burst size and seed clean USB links directly at
+    /// [`USB_CLEAN_FLOOR_SUBFRAMES`] (`4.0 sf` / `10.0 ms`) before stream init
+    /// so there is zero mid-stream clock-drift slew on clean lossless USB.
+    #[inline]
+    fn observe_hal_burst_sf(&mut self, hal_burst_sf: f32) {
+        let first_obs = self.last_hal_burst_sf.is_nan();
+        self.last_hal_burst_sf = hal_burst_sf;
+        if first_obs && self.usb_link && self.usb_clean_boot && !self.prebuffer_ready {
+            if hal_burst_sf.is_finite() && (0.0..=2.0).contains(&hal_burst_sf) {
+                self.initial_wifi_floor = USB_CLEAN_FLOOR_SUBFRAMES;
+                self.adaptive_wifi_subframes = USB_CLEAN_FLOOR_SUBFRAMES;
+                self.prev_clock_target_subframes = fifo_target_subframes(USB_CLEAN_FLOOR_SUBFRAMES);
+            } else {
+                self.usb_clean_boot = false;
+            }
+        }
+    }
+
+    /// Effective HAL burst margin, allowing clean USB links (`usb_clean_boot`,
+    /// `0.0 <= hal_burst_sf <= 2.0`, no active hold, and no empty ticks) to use
+    /// `+2.0 sf` (`10.0 ms` total with a `5.0 ms` HAL burst). Reverts immediately
+    /// to the full `hal_margin_sf` (`+3.0 sf`) after any stall/spike/loss.
     #[inline]
     pub fn effective_hal_margin_sf(
         &self,
@@ -1010,9 +1043,9 @@ impl RxCore {
         now: Instant,
     ) -> f32 {
         if self.usb_link
+            && self.usb_clean_boot
             && hal_burst_sf.is_finite()
-            && hal_burst_sf <= 2.0
-            && self.clean_recovery_windows >= USB_CLEAN_STEPDOWN_WINDOWS
+            && (0.0..=2.0).contains(&hal_burst_sf)
             && now >= self.cushion_hold_until
             && self.consecutive_empty_ticks == 0
         {
@@ -1031,7 +1064,7 @@ impl RxCore {
         hal_margin_sf: f32,
         now: Instant,
     ) {
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         let dtx_or_unready = !self.stream_initialized || !self.prebuffer_ready || self.server_dtx_silent;
         let delta = if dtx_or_unready {
             0
@@ -1040,6 +1073,7 @@ impl RxCore {
         };
         self.last_observed_ring_underruns = cur_ring_underruns;
         if delta > 0 {
+            self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
             let ceil = self
                 .link_ceiling(bt_active, now, hal_burst_sf, hal_margin_sf)
@@ -1093,7 +1127,7 @@ impl RxCore {
         now: Instant,
         arm_clean_trim_on_drop: bool,
     ) -> RxTargetPlan {
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
         if target_fifo_subframes + 2 <= self.prev_clock_target_subframes {
             self.resampler.reset_clock_window();
@@ -1159,9 +1193,19 @@ impl RxCore {
         }
         let net_now = self.net_subframes();
         let fifo_now = self.fifo_subframes();
+        let eff_hal_margin_sf = if self.usb_link
+            && self.usb_clean_boot
+            && hal_burst_sf.is_finite()
+            && (0.0..=2.0).contains(&hal_burst_sf)
+            && self.consecutive_empty_ticks == 0
+        {
+            hal_margin_sf.min(2.0)
+        } else {
+            hal_margin_sf
+        };
         let gate_sf = match self.config.prebuffer_base_floor_cap_subframes {
             Some(cap) => {
-                fifo_target_subframes(self.initial_wifi_floor.max(hal_burst_sf + hal_margin_sf))
+                fifo_target_subframes(self.initial_wifi_floor.max(hal_burst_sf + eff_hal_margin_sf))
                     .min(cap)
             }
             None => base_fifo_subframes,
@@ -1599,6 +1643,7 @@ impl RxCore {
         self.stream_initialized = false;
         self.prebuffer_ready = false;
         self.consecutive_empty_ticks = 0;
+        self.usb_clean_boot = false;
         self.clean_recovery_windows = 0;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
@@ -1662,6 +1707,7 @@ impl RxCore {
         }
         if closed > ADAPTIVE_DECAY_MAX_FEC_PERMILLE {
             self.cushion_hold_until = now + adaptive_hold_duration(self.usb_link, 6_000);
+            self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
         } else if !dtx_or_unready && now >= self.cushion_hold_until {
             if closed == 0 && self.consecutive_empty_ticks == 0 {
@@ -1671,11 +1717,12 @@ impl RxCore {
             }
             let base_floor = if self.config.reset_fifo_on_dtx {
                 let link_base_floor = if self.usb_link {
-                    usb_clean_floor_subframes(
-                        self.last_hal_burst_sf,
-                        self.clean_recovery_windows,
-                        false,
-                    )
+                    let clean_w = if self.usb_clean_boot {
+                        USB_CLEAN_STEPDOWN_WINDOWS
+                    } else {
+                        0
+                    };
+                    usb_clean_floor_subframes(self.last_hal_burst_sf, clean_w, false)
                 } else {
                     self.configured_floor
                 };
@@ -1739,7 +1786,7 @@ impl RxCore {
         if !self.stream_initialized || !self.prebuffer_ready || self.server_dtx_silent {
             return ClockSampleOutcome::Skipped;
         }
-        self.last_hal_burst_sf = hal_burst_sf;
+        self.observe_hal_burst_sf(hal_burst_sf);
         let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
         let eff_base_target = if self.usb_link && eff_hal_margin_sf < hal_margin_sf {
             self.adaptive_wifi_subframes
