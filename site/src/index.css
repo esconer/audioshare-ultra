@@ -21,11 +21,6 @@
     transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
   }
 
-  h1, h2, h3 {
-    font-family: var(--font-display);
-    letter-spacing: -0.03em;
-  }
-
   button,
   a,
   [role="button"] {
@@ -41,91 +36,64 @@
 
   :focus-visible {
     outline: 2px solid var(--accent-primary);
-    outline-offset: 2px;
+    outline-offset: 3px;
   }
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: -0.02em;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-.hero-atmosphere {
-  background-image: var(--hero-radial);
+/* Crisp architectural button — solid ink, zero glow halo */
+.btn-ink {
+  background-color: var(--text-ink);
+  color: var(--bg-canvas);
+  transition: transform 120ms var(--ease-out), opacity 150ms var(--ease-out);
 }
 
-.atelier-nav {
-  background-color: var(--bg-glass-strong);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--border-line);
-  box-shadow: var(--pill-shadow);
+.btn-ink:active {
+  transform: scale(0.98);
 }
 
-.atelier-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-line);
-  box-shadow: var(--card-shadow);
-  transition: transform 180ms var(--ease-out), border-color 180ms var(--ease-out), background-color 200ms var(--ease-out);
-}
-
-.atelier-glass {
-  background-color: var(--bg-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--border-line);
-  box-shadow: var(--card-shadow);
-}
-
-.atelier-terminal {
-  background-color: var(--bg-terminal);
-  border: 1px solid var(--border-line);
-}
-
-.cta-primary {
+.btn-signal {
   background-color: var(--accent-primary);
   color: var(--accent-on-primary);
   transition: transform 120ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
-.cta-primary:active {
+.btn-signal:active {
   transform: scale(0.98);
 }
 
-.cta-secondary {
-  background-color: var(--accent-secondary);
-  color: var(--accent-on-secondary);
-  transition: transform 120ms var(--ease-out), background-color 150ms var(--ease-out);
-}
-
-.cta-secondary:active {
-  transform: scale(0.98);
-}
-
-.cta-ghost {
-  background-color: var(--bg-surface-elevated);
+.btn-wire {
+  background-color: transparent;
   color: var(--text-ink);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--line-strong);
   transition: transform 120ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
-.cta-ghost:active {
+.btn-wire:active {
   transform: scale(0.98);
 }
 
-.pill-toggle {
-  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 120ms var(--ease-out);
-}
-
-.pill-toggle:active {
-  transform: scale(0.98);
+/* Hairline editorial ledger row */
+.ledger-row {
+  border-top: 1px solid var(--line);
+  transition: background-color 180ms var(--ease-out);
 }
 
 .lightbox-backdrop {
-  background-color: rgba(7, 9, 12, 0.92);
+  background-color: rgba(6, 7, 9, 0.94);
 }
 
 .safe-top {
-  padding-top: max(0.75rem, env(safe-area-inset-top));
+  padding-top: max(0.5rem, env(safe-area-inset-top));
 }
 
 .safe-bottom {
@@ -133,24 +101,20 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .cta-primary:hover {
+  .btn-ink:hover {
+    opacity: 0.88;
+  }
+
+  .btn-signal:hover {
     background-color: var(--accent-primary-hover);
-    transform: translateY(-1px);
   }
 
-  .cta-secondary:hover {
-    background-color: var(--accent-secondary-hover);
-    transform: translateY(-1px);
+  .btn-wire:hover {
+    border-color: var(--text-ink);
   }
 
-  .cta-ghost:hover {
-    border-color: var(--accent-primary);
-    transform: translateY(-1px);
-  }
-
-  .atelier-card-interactive:hover {
-    border-color: var(--border-strong);
-    transform: translateY(-2px);
+  .ledger-row:hover {
+    background-color: var(--bg-surface);
   }
 }
 

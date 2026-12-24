@@ -1,7 +1,7 @@
 # AudioShare Ultra — Design System (`DESIGN.md`)
 
-**Direction:** Sonora Kinetic Atelier — Dual-Theme Acoustic Marketing Experience (Anechoic Obsidian Dark + Studio Alabaster Light)  
-**Surface Mode:** `Persuade` + `Experience` (flagship product marketing site, interactive 3D acoustic sculpture, effortless 3-OS download hub)  
+**Direction:** Acoustic Monograph & Living Horizon — Editorial Poster Typography (`Instrument Serif` + `Space Grotesk` + `JetBrains Mono`) over an Edge-to-Edge Interactive Three.js GLSL Standing-Wave Stage, with Zero Boxed Bento Cards and Full Dual-Theme Support (Obsidian Stage Dark + Gallery Chalk Light).  
+**Surface Mode:** `Persuade` + `Experience`  
 **Stack:** SolidJS v2 + Three.js + Tailwind CSS v4 + Vite 8 (Bun 1.5)
 
 ---
@@ -9,33 +9,29 @@
 ## Layer 1 — Primitives
 
 ```yaml
-# Dark Mode — Anechoic Obsidian
-obsidian-950: "#07090C"
-obsidian-900: "#0E1218"
-obsidian-850: "#141A23"
-obsidian-800: "#1D2633"
-obsidian-border: "#263142"
-alabaster-50: "#F3F2EE"
-alabaster-300: "#A3AEBE"
+# Dark Mode — Obsidian Stage
+stage-dark-bg: "#060709"
+stage-dark-surface: "#0E1014"
+stage-dark-ink: "#F2EFE9"
+stage-dark-muted: "#9EA5B0"
+stage-dark-line: "#232730"
 
-# Light Mode — Studio Alabaster
-ivory-50: "#F6F4EF"
-ivory-100: "#FFFFFF"
-ivory-200: "#EBE8E0"
-ivory-border: "#D4CFC3"
-ink-950: "#101318"
-ink-600: "#4A525E"
+# Light Mode — Gallery Chalk
+stage-light-bg: "#F4F1EA"
+stage-light-surface: "#ECE7DD"
+stage-light-ink: "#111215"
+stage-light-muted: "#4C5159"
+stage-light-line: "#D2CCC0"
 
 # Acoustic Signal Accents (WCAG 2.1 AA >= 4.5:1 verified)
-emerald-dark-btn: "#10B981"
+vermilion-light: "#B83B12"
+vermilion-dark: "#FF6B35"
+vermilion-dark-ink: "#170702"
+emerald-light: "#0A6B4D"
+emerald-dark: "#2CE59B"
 emerald-dark-ink: "#041A12"
-emerald-light-btn: "#0B6E50"
-cobalt-light-btn: "#165296"
-copper-signal: "#C23B13"
-copper-bright: "#FF6B35"
-cyan-bright: "#3CC8FF"
-emerald-bright: "#28E6A0"
-amber-bright: "#F5B841"
+cobalt-light: "#16508E"
+cobalt-dark: "#4AC4FF"
 white: "#FFFFFF"
 ```
 
@@ -44,38 +40,25 @@ white: "#FFFFFF"
 ## Layer 2 — Semantic Roles (WCAG 2.1 AA Verified)
 
 ```yaml
-# Default Dark Theme Roles (linted by design_lint.py)
-canvas: "#07090C"
-surface: "#0E1218"
-ink: "#F3F2EE"
-ink-muted: "#A3AEBE"
-primary: "#28E6A0"
+canvas: "#060709"
+surface: "#0E1014"
+ink: "#F2EFE9"
+ink-muted: "#9EA5B0"
+primary: "#2CE59B"
 on-primary: "#041A12"
-secondary: "#3CC8FF"
+secondary: "#4AC4FF"
 on-secondary: "#041624"
 accent: "#FF6B35"
-on-accent: "#160702"
+on-accent: "#170702"
 ```
 
-### Verified Contrast Ratios (Both Modes)
-- **Dark Mode:**
-  - `ink` (`#F3F2EE`) on `canvas` (`#07090C`): **17.9:1** (AAA)
-  - `ink-muted` (`#A3AEBE`) on `surface` (`#0E1218`): **8.3:1** (AAA)
-  - `on-primary` (`#041A12`) on `primary` (`#28E6A0`): **12.2:1** (AAA)
-  - `on-secondary` (`#041624`) on `secondary` (`#3CC8FF`): **9.8:1** (AAA)
-- **Light Mode:**
-  - `ink` (`#101318`) on `canvas` (`#F6F4EF`): **16.9:1** (AAA)
-  - `ink-muted` (`#4A525E`) on `surface` (`#FFFFFF`): **7.9:1** (AAA)
-  - `on-primary` (`#FFFFFF`) on `primary` (`#0B6E50`): **6.0:1** (AA+)
-  - `on-secondary` (`#FFFFFF`) on `secondary` (`#165296`): **7.8:1** (AAA)
-  - `on-accent` (`#FFFFFF`) on `accent` (`#C23B13`): **5.4:1** (AA+)
+### Contrast Verification (Both Modes)
+- **Dark Mode:** `ink` (`#F2EFE9`) on `canvas` (`#060709`) = **18.2:1**; `ink-muted` (`#9EA5B0`) on `canvas` = **7.9:1**; `on-primary` (`#041A12`) on `primary` (`#2CE59B`) = **12.1:1**.
+- **Light Mode:** `ink` (`#111215`) on `canvas` (`#F4F1EA`) = **16.7:1**; `ink-muted` (`#4C5159`) on `canvas` = **7.1:1**; `white` (`#FFFFFF`) on `vermilion-light` (`#B83B12`) = **6.0:1**; `white` (`#FFFFFF`) on `emerald-light` (`#0A6B4D`) = **6.3:1**.
 
 ---
 
-## Layer 3 — Typography, Motion & Anti-Slop Contract
+## Layer 3 — Architectural Anti-Slop Rules
 
-- **Display (`--font-display`):** `Syne` (700/800) for hero & section headlines (`letter-spacing: -0.03em`).
-- **Body & UI (`--font-sans`):** `Plus Jakarta Sans` (400/500/600/700) for crisp marketing copy and controls.
-- **Telemetry & CLI (`--font-mono`):** `JetBrains Mono` strictly for latency ms, frequencies, filenames, and verification commands (`tabular-nums`).
-- **Motion (`emil-skills`):** Composite-only (`transform`, `opacity`, `background-color`, `border-color`), `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`, press feedback `120ms`, `:hover` gated behind `@media (hover: hover) and (pointer: fine)`, full `prefers-reduced-motion: reduce`.
-- **Anti-Slop Floor:** Zero gradient text, zero `transition: all`, zero `blur() > 20px`, zero `01/02/03` decorative section counters, zero Unicode emoji icons (authored `assets/icons/*.svg` only).
+- **Zero Boxed Card Disease:** No rounded-3xl bento card grids, no floating pill navbars, no status-dot eyebrows, no icon-in-a-square SaaS tiles. Use hairline typographic divisions, massive editorial scale contrast (`Instrument Serif` + `Space Grotesk`), and edge-to-edge full-bleed stages.
+- **Motion (`emil-skills`):** Explicit composite transitions (`transform`, `opacity`, `color`, `background-color`, `border-color`), `120ms` active feedback, `@media (hover: hover) and (pointer: fine)` hover gating, full `prefers-reduced-motion: reduce`.

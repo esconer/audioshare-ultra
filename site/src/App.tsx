@@ -57,11 +57,11 @@ function formatBytes(bytes: number): string {
 function SunGlyph() {
   return (
     <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-4 h-4 shrink-0">
-      <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.7" />
+      <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.6" />
       <path
         d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"
         stroke="currentColor"
-        stroke-width="1.6"
+        stroke-width="1.5"
         stroke-linecap="round"
       />
     </svg>
@@ -74,62 +74,6 @@ function MoonGlyph() {
       <path
         d="M16.2 12.6A6.5 6.5 0 0 1 7.4 3.8a6.5 6.5 0 1 0 8.8 8.8Z"
         stroke="currentColor"
-        stroke-width="1.7"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-    </svg>
-  );
-}
-
-function DownloadGlyph() {
-  return (
-    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-4 h-4 shrink-0">
-      <path
-        d="M10 3.5v9m0 0l-3.5-3.5M10 12.5l3.5-3.5M4 15.5h12"
-        stroke="currentColor"
-        stroke-width="1.85"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-    </svg>
-  );
-}
-
-function CopyGlyph() {
-  return (
-    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-3.5 h-3.5 shrink-0">
-      <rect x="7" y="7" width="9" height="9" rx="1.5" stroke="currentColor" stroke-width="1.6" />
-      <path
-        d="M13 7V5.5A1.5 1.5 0 0 0 11.5 4h-6A1.5 1.5 0 0 0 4 5.5v6A1.5 1.5 0 0 0 5.5 13H7"
-        stroke="currentColor"
-        stroke-width="1.6"
-        stroke-linecap="round"
-      />
-    </svg>
-  );
-}
-
-function CheckGlyph() {
-  return (
-    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-3.5 h-3.5 shrink-0">
-      <path
-        d="M4.5 10.5l3.5 3.5 7.5-8"
-        stroke="currentColor"
-        stroke-width="1.9"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-    </svg>
-  );
-}
-
-function ExpandGlyph() {
-  return (
-    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-4 h-4 shrink-0">
-      <path
-        d="M7 3.5H3.5V7m9.5-3.5h3.5V7M7 16.5H3.5V13m9.5 3.5h3.5V13"
-        stroke="currentColor"
         stroke-width="1.6"
         stroke-linecap="round"
         stroke-linejoin="round"
@@ -137,6 +81,53 @@ function ExpandGlyph() {
     </svg>
   );
 }
+
+function ArrowDownGlyph() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" class="w-4 h-4 shrink-0">
+      <path
+        d="M10 4v10m0 0l-3.5-3.5M10 14l3.5-3.5M4.5 16.5h11"
+        stroke="currentColor"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
+const FEATURE_LEDGER = [
+  {
+    metric: "< 17 ms",
+    unit: "USB ADB + Tethering",
+    module: PATCHBAY_MODULES[1],
+  },
+  {
+    metric: "24-bit",
+    unit: "0 Heap RT Rust",
+    module: PATCHBAY_MODULES[0],
+  },
+  {
+    metric: "< 10 ms",
+    unit: "RNNoise Sidetone",
+    module: PATCHBAY_MODULES[2],
+  },
+  {
+    metric: "±12 dB",
+    unit: "EQ & 2D Room Stage",
+    module: PATCHBAY_MODULES[3],
+  },
+  {
+    metric: "Chirp",
+    unit: "Acoustic Sonar & Tap",
+    module: PATCHBAY_MODULES[4],
+  },
+  {
+    metric: "11 Kani",
+    unit: "1,100+ Tests & AEAD",
+    module: PATCHBAY_MODULES[5],
+  },
+];
 
 export function App() {
   const detectedOS = detectUserOS();
@@ -161,17 +152,17 @@ export function App() {
   const [releaseAssets, setReleaseAssets] = createSignal<ReleaseAsset[]>([]);
   const [copiedCmdId, setCopiedCmdId] = createSignal<string | null>(null);
 
-  // Sync theme to document root, meta theme-color, and localStorage (SolidJS v2 2-arg createEffect)
+  // Sync theme to document root, meta theme-color, and localStorage
   createEffect(
     () => theme(),
     (t) => {
       document.documentElement.setAttribute("data-theme", t);
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute("content", t === "dark" ? "#07090C" : "#F6F4EF");
+      if (meta) meta.setAttribute("content", t === "dark" ? "#060709" : "#F4F1EA");
       try {
         window.localStorage.setItem("audioshare-theme", t);
       } catch {
-        // ignore storage restrictions
+        // ignore storage restriction
       }
     }
   );
@@ -192,9 +183,7 @@ export function App() {
           if (data.tag_name) setReleaseTag(data.tag_name);
           if (Array.isArray(data.assets)) setReleaseAssets(data.assets);
         })
-        .catch(() => {
-          // Silent fallback to RELEASES_PAGE
-        });
+        .catch(() => {});
       onCleanup(() => controller.abort());
     }
   );
@@ -241,12 +230,6 @@ export function App() {
     return preset() === "gaming" ? "18.6 ms" : preset() === "audiophile" ? "26.4 ms" : "23.1 ms";
   });
 
-  const liveCodec = createMemo(() => {
-    if (preset() === "audiophile") return "24-bit LPC Lossless";
-    if (preset() === "gaming") return "Opus RLD 2.5 ms";
-    return usbPlugged() ? "16-bit LPC + Opus" : "Smart Auto Adaptive";
-  });
-
   const resolveArtifact = (artifact: DownloadArtifact) => {
     const match = releaseAssets().find((a) => artifact.matcher(a.name));
     return {
@@ -268,8 +251,8 @@ export function App() {
     setYankTick((n) => n + 1);
     setFailoverNote(
       next
-        ? "USB ADB / Tethering locked — back to sub-17 ms wired path"
-        : "Cord pulled — Warm-Standby handed off seamlessly to 5 GHz Wi-Fi (0 drops)"
+        ? "USB ADB / Tethering restored — locked to < 17 ms wired path"
+        : "USB unplugged — Warm-Standby handed off to 5 GHz Wi-Fi with 0 drops"
     );
   };
 
@@ -307,477 +290,318 @@ export function App() {
     }
   };
 
-  const modCodec = PATCHBAY_MODULES[0];
-  const modUsb = PATCHBAY_MODULES[1];
-  const modMic = PATCHBAY_MODULES[2];
-  const modDsp = PATCHBAY_MODULES[3];
-  const modSonar = PATCHBAY_MODULES[4];
-  const modSec = PATCHBAY_MODULES[5];
-
   return (
-    <div class="min-h-[100svh] flex flex-col hero-atmosphere">
-      {/* Floating Acoustic Pill Navigation */}
-      <header class="sticky top-0 z-30 px-3 sm:px-6 pt-3 pb-2 safe-top">
-        <div class="max-w-6xl mx-auto atelier-nav rounded-full px-3.5 sm:px-5 py-2 flex items-center justify-between gap-2">
+    <div class="min-h-[100svh] flex flex-col">
+      {/* EDGE-TO-EDGE ARCHITECTURAL TOP RAIL (ZERO FLOATING PILL) */}
+      <header class="sticky top-0 z-30 bg-[var(--bg-canvas)] border-b border-[var(--line)] safe-top">
+        <div class="max-w-7xl mx-auto px-5 sm:px-8 h-14 flex items-center justify-between gap-4">
           <a href="#top" class="flex items-center gap-2.5 min-w-0">
             <img
               src={APP_ICON_SRC}
-              alt="AudioShare Ultra logo"
-              class="w-8 h-8 rounded-full shrink-0 bg-[#0A0D12] p-1 border border-[var(--border-line)]"
+              alt="AudioShare Ultra mark"
+              class="w-7 h-7 rounded-sm shrink-0 bg-[#060709] p-0.5"
             />
-            <span class="font-display font-bold text-sm sm:text-base text-[var(--text-ink)] truncate">
+            <span class="font-medium text-sm tracking-tight text-[var(--text-ink)] truncate">
               AudioShare Ultra
             </span>
           </a>
 
-          <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-6 text-sm font-medium text-[var(--text-muted)]">
-            <a href="#features" class="hover:text-[var(--text-ink)] transition-colors duration-150">
-              Features
+          <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-8 text-sm text-[var(--text-muted)]">
+            <a href="#engine" class="hover:text-[var(--text-ink)] transition-colors duration-150">
+              Acoustic Engine
             </a>
-            <a href="#screenshots" class="hover:text-[var(--text-ink)] transition-colors duration-150">
+            <a href="#eq" class="hover:text-[var(--text-ink)] transition-colors duration-150">
+              Live EQ
+            </a>
+            <a href="#interfaces" class="hover:text-[var(--text-ink)] transition-colors duration-150">
               Interfaces
             </a>
             <a href="#download" class="hover:text-[var(--text-ink)] transition-colors duration-150">
               Download
             </a>
-            <a href={REPO_URL} target="_blank" rel="noreferrer" class="hover:text-[var(--text-ink)] transition-colors duration-150">
-              GitHub
-            </a>
           </nav>
 
-          <div class="flex items-center gap-2 shrink-0">
+          <div class="flex items-center gap-4 shrink-0">
             <button
               type="button"
               onClick={() => setTheme(theme() === "dark" ? "light" : "dark")}
               aria-label={theme() === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              class="pill-toggle inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--bg-surface-elevated)] text-[var(--text-ink)] border border-[var(--border-line)] cursor-pointer"
+              class="inline-flex items-center gap-1.5 text-xs font-mono text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer py-1.5"
             >
               <Show when={theme() === "dark"} fallback={<MoonGlyph />}>
                 <SunGlyph />
               </Show>
               <span class="hidden sm:inline">{theme() === "dark" ? "Light" : "Dark"}</span>
             </button>
-
             <a
               href="#download"
-              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold cta-primary"
+              class="btn-ink px-4 py-1.5 text-xs font-medium tracking-tight"
             >
-              <DownloadGlyph />
-              <span>Download</span>
+              Download
             </a>
           </div>
         </div>
       </header>
 
       <main id="top" class="flex-1">
-        {/* HERO: EDITORIAL KINETIC ACOUSTIC STAGE */}
-        <section class="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-10 sm:pb-14">
-          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
-            {/* Left: Crisp Marketing Headline & Zero-Friction OS Download Bar */}
-            <div class="lg:col-span-5 space-y-5 min-w-0">
-              <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-line)] text-xs font-mono text-[var(--text-muted)]">
-                <span class="w-2 h-2 rounded-full bg-[var(--accent-primary)] shrink-0" aria-hidden="true" />
-                <span>Pure Rust · GPL-3.0 · {releaseTag()}</span>
+        {/* ACT I: MONUMENTAL POSTER TYPOGRAPHY + EDGE-TO-EDGE 3D ACOUSTIC HORIZON */}
+        <section class="pt-6 sm:pt-8">
+          <div class="max-w-7xl mx-auto px-5 sm:px-8 pb-5 sm:pb-7">
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-end">
+              <div class="lg:col-span-8">
+                <h1 class="font-editorial text-[3.2rem] sm:text-[4.8rem] lg:text-[6.2rem] leading-[0.94] text-[var(--text-ink)]">
+                  <em class="italic">17 milliseconds</em> between your PC and your phone.
+                </h1>
               </div>
 
-              <h1 class="text-4xl sm:text-5xl lg:text-[3.35rem] font-extrabold leading-[1.03] text-[var(--text-ink)]">
-                Studio sound, untethered.
-              </h1>
+              <div class="lg:col-span-4 space-y-5 pb-1">
+                <p class="text-[15px] sm:text-base leading-relaxed text-[var(--text-muted)]">
+                  Pure-Rust wired USB (both{" "}
+                  <strong class="font-medium text-[var(--text-ink)]">USB ADB</strong> and{" "}
+                  <strong class="font-medium text-[var(--text-ink)]">zero-ADB USB Tethering</strong>)
+                  plus automatic Wi-Fi failover, 24-bit lossless audio, and an RNNoise PC microphone.
+                </p>
 
-              <p class="text-base sm:text-[17px] leading-relaxed text-[var(--text-muted)]">
-                Turn your Android phone into a{" "}
-                <strong class="font-semibold text-[var(--text-ink)]">sub-17 ms wired monitor</strong>{" "}
-                over USB ADB or zero-ADB USB Tethering—with automatic Wi-Fi failover, 24-bit
-                lossless audio, and a pure-Rust RNNoise PC microphone.
-              </p>
-
-              {/* Effortless 1-Click OS Download Block */}
-              <div class="space-y-3 pt-1">
-                <div class="flex flex-wrap items-center gap-2.5">
+                <div class="flex flex-wrap items-center gap-3">
                   <a
                     href={heroDownload().resolved.url}
                     target="_blank"
                     rel="noreferrer"
-                    class="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-full text-sm font-bold cta-primary"
+                    class="btn-signal inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold"
                   >
-                    <DownloadGlyph />
+                    <ArrowDownGlyph />
                     <span>{heroDownload().artifact.cta}</span>
                   </a>
                   <a
                     href="#download"
-                    class="inline-flex items-center justify-center px-4 py-3 rounded-full text-sm font-semibold cta-ghost"
+                    class="btn-wire px-4 py-3 text-sm font-medium"
                   >
-                    All Packages
+                    All Systems
                   </a>
                 </div>
 
-                {/* Quick OS Switcher Pills right under CTA */}
-                <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span class="text-[var(--text-muted)] mr-1">System:</span>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-[var(--text-muted)]">
                   <For each={(["windows", "linux", "android"] as OSId[])}>
-                    {(os) => {
-                      const active = () => selectedOS() === os;
+                    {(os) => (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOS(os)}
+                        class={`cursor-pointer transition-colors duration-150 ${
+                          selectedOS() === os
+                            ? "text-[var(--text-ink)] underline underline-offset-4 font-semibold"
+                            : "hover:text-[var(--text-ink)]"
+                        }`}
+                      >
+                        {PLATFORM_DOWNLOADS[os].label}
+                      </button>
+                    )}
+                  </For>
+                  <span class="text-[var(--text-dim)]">· {releaseTag()} · GPL-3.0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* FULL-BLEED EDGE-TO-EDGE THREE.JS ACOUSTIC HORIZON (ZERO CARD CONTAINER) */}
+          <div class="w-full border-t border-b border-[var(--line)] relative">
+            <div class="relative w-full h-[270px] sm:h-[320px] lg:h-[345px] overflow-hidden">
+              <AcousticField3D
+                preset={preset}
+                direction={direction}
+                usbPlugged={usbPlugged}
+                theme={theme}
+                bass={bass}
+                mid={mid}
+                air={air}
+                yankTick={yankTick}
+              />
+
+              {/* Subtle edge telemetry markings directly on the open horizon */}
+              <div class="pointer-events-none max-w-7xl mx-auto px-5 sm:px-8 absolute inset-x-0 top-4 flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+                <span class="truncate">PC HOST · WASAPI / PIPEWIRE</span>
+                <span class="truncate text-right">ANDROID · AAUDIO MMAP</span>
+              </div>
+            </div>
+
+            {/* Failover Notice Strip */}
+            <Show when={failoverNote()}>
+              {(msg) => (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  class="border-t border-[var(--line)] bg-[var(--bg-surface)]"
+                >
+                  <div class="max-w-7xl mx-auto px-5 sm:px-8 py-2 font-mono text-xs flex items-center justify-between gap-3">
+                    <span class="text-[var(--accent-signal)] font-medium">{msg()}</span>
+                    <button
+                      type="button"
+                      onClick={() => setFailoverNote(null)}
+                      class="text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+
+            {/* Minimal Architectural Control Rail below the Horizon */}
+            <div class="border-t border-[var(--line)]">
+              <div class="max-w-7xl mx-auto px-5 sm:px-8 py-3.5 flex flex-wrap items-center justify-between gap-4">
+                <div class="flex flex-wrap items-center gap-5 text-xs font-mono" role="group" aria-label="Stream Feel presets">
+                  <For each={(["balanced", "gaming", "audiophile"] as PresetId[])}>
+                    {(id) => {
+                      const active = () => preset() === id;
                       return (
                         <button
                           type="button"
-                          onClick={() => setSelectedOS(os)}
-                          class={`pill-toggle px-2.5 py-1 rounded-full font-medium cursor-pointer border ${
+                          aria-pressed={active() ? "true" : "false"}
+                          onClick={() => setPreset(id)}
+                          class={`cursor-pointer py-1 transition-colors duration-150 ${
                             active()
-                              ? "bg-[var(--text-ink)] text-[var(--bg-canvas)] border-transparent"
-                              : "bg-[var(--bg-surface)] text-[var(--text-muted)] border-[var(--border-line)] hover:text-[var(--text-ink)]"
+                              ? "text-[var(--text-ink)] underline underline-offset-8 decoration-2 font-semibold"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-ink)]"
                           }`}
                         >
-                          {PLATFORM_DOWNLOADS[os].label}
+                          {PRESETS[id].label}
                         </button>
                       );
                     }}
                   </For>
-                  <span class="font-mono text-[11px] text-[var(--text-subtle)] ml-1">
-                    Zero accounts · Zero kernel drivers
+                </div>
+
+                <div class="flex flex-wrap items-center gap-3 sm:gap-5 text-xs font-mono">
+                  <button
+                    type="button"
+                    onClick={toggleUsb}
+                    class="cursor-pointer text-[var(--accent-signal)] hover:underline underline-offset-4 font-semibold"
+                  >
+                    {usbPlugged() ? "Pull USB Cord →" : "Replug USB Cable →"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cycleDirection}
+                    class="cursor-pointer text-[var(--text-ink)] hover:underline underline-offset-4"
+                  >
+                    {activeDirection().label}
+                  </button>
+                  <span class="tabular-nums font-semibold text-[var(--accent-primary)]">
+                    {liveLatency()} · {usbPlugged() ? "USB" : "WI-FI"}
                   </span>
                 </div>
               </div>
-
-              {/* 3 High-Impact Proof Numbers */}
-              <div class="grid grid-cols-3 gap-3 pt-2 border-t border-[var(--border-line)]">
-                <div>
-                  <div class="font-mono text-lg sm:text-xl font-bold text-[var(--text-ink)] tabular-nums">
-                    &lt; 17 ms
-                  </div>
-                  <div class="text-xs text-[var(--text-muted)]">USB ADB &amp; Tether</div>
-                </div>
-                <div>
-                  <div class="font-mono text-lg sm:text-xl font-bold text-[var(--text-ink)] tabular-nums">
-                    24-bit
-                  </div>
-                  <div class="text-xs text-[var(--text-muted)]">Lossless LPC + Opus</div>
-                </div>
-                <div>
-                  <div class="font-mono text-lg sm:text-xl font-bold text-[var(--text-ink)] tabular-nums">
-                    11 Proofs
-                  </div>
-                  <div class="text-xs text-[var(--text-muted)]">Kani + 1,100+ Tests</div>
-                </div>
-              </div>
             </div>
+          </div>
+        </section>
 
-            {/* Right: Interactive 3D GLSL Acoustic Sculpture Stage */}
-            <div class="lg:col-span-7 min-w-0">
-              <div class="atelier-card rounded-3xl overflow-hidden flex flex-col">
-                {/* Live Acoustic Telemetry Header */}
-                <div class="px-4 sm:px-5 py-3 border-b border-[var(--border-line)] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span
-                      class="w-2.5 h-2.5 rounded-full shrink-0"
-                      style={{
-                        "background-color": usbPlugged()
-                          ? "var(--accent-secondary)"
-                          : "var(--accent-primary)",
-                      }}
-                      aria-hidden="true"
-                    />
-                    <span class="font-semibold text-[var(--text-ink)] truncate">
-                      {usbPlugged() ? "USB ADB / Tethering Active" : "5 GHz Wi-Fi Warm-Standby"}
-                    </span>
-                  </div>
-                  <div class="flex items-center gap-3 tabular-nums">
-                    <span class="text-[var(--text-muted)] hidden sm:inline">{liveCodec()}</span>
-                    <span class="font-bold text-[var(--accent-primary)]">{liveLatency()}</span>
-                  </div>
-                </div>
+        {/* ACT II: FULL-WIDTH ARCHITECTURAL SIGNAL LEDGER (ZERO BENTO CARDS) */}
+        <section id="engine" class="max-w-7xl mx-auto px-5 sm:px-8 py-16 sm:py-24 scroll-mt-16">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-end mb-12">
+            <div class="lg:col-span-7">
+              <h2 class="font-editorial text-4xl sm:text-5xl lg:text-6xl leading-[0.98] text-[var(--text-ink)]">
+                Six acoustic subsystems, <em class="italic">zero</em> kernel drivers.
+              </h2>
+            </div>
+            <div class="lg:col-span-5 text-sm sm:text-base text-[var(--text-muted)] leading-relaxed">
+              Every packet is encoded, paced, encrypted, and recovered in pure Rust with zero
+              real-time heap allocations—verified by 1,100+ automated tests and 11 Kani formal
+              proofs.
+            </div>
+          </div>
 
-                {/* Live Three.js Custom GLSL Ribbon Stage */}
-                <div class="relative h-[270px] sm:h-[330px] w-full overflow-hidden">
-                  <AcousticField3D
-                    preset={preset}
-                    direction={direction}
-                    usbPlugged={usbPlugged}
-                    theme={theme}
-                    bass={bass}
-                    mid={mid}
-                    air={air}
-                    yankTick={yankTick}
-                  />
-                  <div class="pointer-events-none absolute top-3 left-4 right-4 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
-                    <span class="truncate">PC · WASAPI / PIPEWIRE</span>
-                    <span class="truncate text-right">ANDROID · AAUDIO MMAP</span>
-                  </div>
-                  <div class="pointer-events-none absolute bottom-3 left-4 right-4 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
-                    <span class="truncate">{activeDirection().label}</span>
-                    <span class="truncate text-right">{activePreset().label} · {activePreset().tag}</span>
-                  </div>
-                </div>
-
-                {/* Failover Status Notice */}
-                <Show when={failoverNote()}>
-                  {(msg) => (
-                    <div
-                      role="status"
-                      aria-live="polite"
-                      class="px-4 py-2 border-t border-[var(--border-line)] bg-[var(--bg-surface-elevated)] font-mono text-[11px] flex items-center justify-between gap-2"
-                    >
-                      <span class="text-[var(--accent-signal)] font-semibold">{msg()}</span>
-                      <button
-                        type="button"
-                        onClick={() => setFailoverNote(null)}
-                        class="text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer shrink-0"
-                      >
-                        Dismiss
-                      </button>
+          <div class="border-b border-[var(--line)]">
+            <For each={FEATURE_LEDGER}>
+              {(row) => (
+                <div class="ledger-row py-7 sm:py-9 px-2 sm:px-3 grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-start">
+                  {/* Massive Metric Anchor */}
+                  <div class="lg:col-span-3 flex lg:flex-col items-baseline lg:items-start justify-between gap-2">
+                    <div class="font-editorial text-4xl sm:text-5xl leading-none text-[var(--text-ink)] tabular-nums">
+                      {row.metric}
                     </div>
-                  )}
-                </Show>
+                    <div class="font-mono text-[11px] text-[var(--text-muted)] mt-1">
+                      {row.unit}
+                    </div>
+                  </div>
 
-                {/* Interactive Acoustic Control Dock */}
-                <div class="p-3.5 sm:p-4 border-t border-[var(--border-line)] bg-[var(--bg-surface-elevated)]/60 flex flex-col gap-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    {/* Stream Feel Segmented Control */}
-                    <div class="inline-flex flex-wrap gap-1.5" role="group" aria-label="Stream Feel presets">
-                      <For each={(["balanced", "gaming", "audiophile"] as PresetId[])}>
-                        {(id) => {
-                          const isActive = () => preset() === id;
-                          return (
-                            <button
-                              type="button"
-                              aria-pressed={isActive() ? "true" : "false"}
-                              onClick={() => setPreset(id)}
-                              class={`pill-toggle px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border ${
-                                isActive()
-                                  ? "bg-[var(--text-ink)] text-[var(--bg-canvas)] border-transparent"
-                                  : "bg-[var(--bg-surface)] text-[var(--text-muted)] border-[var(--border-line)] hover:text-[var(--text-ink)]"
-                              }`}
-                            >
-                              {PRESETS[id].label}
-                            </button>
-                          );
-                        }}
+                  {/* Feature Identity + Real Authored SVG */}
+                  <div class="lg:col-span-4 flex items-start gap-3.5 min-w-0">
+                    <img
+                      src={row.module.icon}
+                      alt={`${row.module.title} icon`}
+                      class="w-8 h-8 rounded-sm bg-[#060709] p-1 shrink-0 mt-1"
+                    />
+                    <div class="min-w-0">
+                      <h3 class="text-lg sm:text-xl font-semibold text-[var(--text-ink)] leading-snug">
+                        {row.module.title}
+                      </h3>
+                      <div class="text-xs sm:text-sm text-[var(--text-muted)] mt-0.5">
+                        {row.module.subtitle}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Real Engineering Proof + 4-Stage Pipeline */}
+                  <div class="lg:col-span-5 space-y-3 min-w-0">
+                    <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--text-muted)]">
+                      {row.module.summary}
+                    </p>
+                    <div class="font-mono text-[11px] text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <For each={row.module.chain}>
+                        {(stage, i) => (
+                          <>
+                            <span class="text-[var(--text-ink)]">{stage}</span>
+                            <Show when={i() < row.module.chain.length - 1}>
+                              <span aria-hidden="true">→</span>
+                            </Show>
+                          </>
+                        )}
                       </For>
                     </div>
-
-                    {/* Interactive USB Cord-Pull & Direction Triggers */}
-                    <div class="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={toggleUsb}
-                        class="pill-toggle px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border border-[var(--accent-signal)] bg-[var(--bg-surface)] text-[var(--text-ink)]"
-                      >
-                        {usbPlugged() ? "Simulate USB Unplug" : "Replug USB Cable"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={cycleDirection}
-                        class="pill-toggle px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-ink)]"
-                      >
-                        {activeDirection().label}
-                      </button>
-                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
+              )}
+            </For>
           </div>
         </section>
 
-        {/* FEATURES: EDITORIAL ASYMMETRIC BENTO SHOWCASE */}
-        <section id="features" class="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-14 scroll-mt-20">
-          <div class="max-w-2xl space-y-2.5 mb-8">
-            <h2 class="text-3xl sm:text-4xl font-extrabold text-[var(--text-ink)]">
-              Engineered for zero-compromise studio audio
-            </h2>
-            <p class="text-base text-[var(--text-muted)] leading-relaxed">
-              Every pipeline stage is written in lock-free, zero-allocation Rust—giving you wired
-              monitor speed, automatic wireless failover, and crystal-clear phone mic capture.
-            </p>
-          </div>
-
-          <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* BENTO 1 (Wide 7 cols): Dual Wired USB (ADB & Zero-ADB Tethering) + Cord-Pull Failover */}
-            <article class="lg:col-span-7 atelier-card atelier-card-interactive rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-5">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="w-11 h-11 rounded-2xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-2 shrink-0">
-                    <img src={modUsb.icon} alt="Dual Wired USB icon" class="w-full h-full object-contain" />
-                  </div>
-                  <span class="font-mono text-xs font-semibold px-3 py-1 rounded-full bg-[var(--bg-surface-elevated)] text-[var(--accent-primary)] border border-[var(--border-line)]">
-                    &lt; 17 ms Wired
-                  </span>
-                </div>
-                <h3 class="text-xl sm:text-2xl font-bold text-[var(--text-ink)]">
-                  Dual Wired USB + Warm-Standby Failover
-                </h3>
-                <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--text-muted)]">
-                  Plug in via <strong class="text-[var(--text-ink)] font-semibold">zero-ADB USB Tethering UDP</strong>{" "}
-                  or <strong class="text-[var(--text-ink)] font-semibold">automatic USB ADB loopback</strong>.
-                  Yank the cable mid-song and Warm-Standby hands off to 5 GHz Wi-Fi without dropping
-                  your stream.
-                </p>
-              </div>
-
-              <div class="grid grid-cols-3 gap-2.5 pt-2">
-                <For each={modUsb.metrics}>
-                  {(m) => (
-                    <div class="rounded-2xl bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] px-3 py-2.5 min-w-0">
-                      <div class="font-mono text-xs sm:text-sm font-bold text-[var(--text-ink)] truncate tabular-nums">
-                        {m.value}
-                      </div>
-                      <div class="text-[11px] text-[var(--text-muted)] truncate">{m.label}</div>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </article>
-
-            {/* BENTO 2 (5 cols): 24-bit Lossless LPC + Opus RLD */}
-            <article class="lg:col-span-5 atelier-card atelier-card-interactive rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-5">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="w-11 h-11 rounded-2xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-2 shrink-0">
-                    <img src={modCodec.icon} alt="24-bit lossless codec icon" class="w-full h-full object-contain" />
-                  </div>
-                  <span class="font-mono text-xs font-semibold px-3 py-1 rounded-full bg-[var(--bg-surface-elevated)] text-[var(--accent-secondary)] border border-[var(--border-line)]">
-                    0 Heap RT Path
-                  </span>
-                </div>
-                <h3 class="text-xl sm:text-2xl font-bold text-[var(--text-ink)]">
-                  24-bit Lossless LPC + Opus RLD
-                </h3>
-                <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--text-muted)]">
-                  {modCodec.summary}
-                </p>
-              </div>
-
-              <div class="flex flex-wrap gap-2 font-mono text-[11px]">
-                <For each={modCodec.metrics}>
-                  {(m) => (
-                    <span class="px-2.5 py-1 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] text-[var(--text-ink)]">
-                      {m.label}: <strong>{m.value}</strong>
-                    </span>
-                  )}
-                </For>
-              </div>
-            </article>
-
-            {/* BENTO 3 (Wide 7 cols): Interactive Direct-Drag 3-Band EQ & 2D Room Stage */}
-            <article class="lg:col-span-7 atelier-card rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-5">
-              <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="space-y-1.5 max-w-xl">
-                  <div class="flex items-center gap-2.5">
-                    <div class="w-9 h-9 rounded-xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-1.5 shrink-0">
-                      <img src={modDsp.icon} alt="Studio DSP icon" class="w-full h-full object-contain" />
-                    </div>
-                    <h3 class="text-xl sm:text-2xl font-bold text-[var(--text-ink)]">
-                      Direct-Drag 3-Band EQ &amp; 2D Room Stage
-                    </h3>
-                  </div>
-                  <p class="text-sm text-[var(--text-muted)] leading-relaxed">
-                    Sculpt sound live on Android with tactile EQ nodes, Night Mode DRC, Bauer
-                    Binaural Crossfeed, True-Peak Limiter, and multi-phone 2D spatial speaker sync.
-                  </p>
-                </div>
-              </div>
-
-              <DirectDragEQ bass={bass} mid={mid} air={air} onChange={handleEqChange} />
-            </article>
-
-            {/* BENTO 4 (5 cols): Bidirectional Pure-Rust RNNoise Phone Mic */}
-            <article class="lg:col-span-5 atelier-card atelier-card-interactive rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-5">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-3">
-                  <div class="w-11 h-11 rounded-2xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-2 shrink-0">
-                    <img src={modMic.icon} alt="RNNoise Phone Mic icon" class="w-full h-full object-contain" />
-                  </div>
-                  <span class="font-mono text-xs font-semibold px-3 py-1 rounded-full bg-[var(--bg-surface-elevated)] text-[var(--accent-primary)] border border-[var(--border-line)]">
-                    &lt; 10 ms Sidetone
-                  </span>
-                </div>
-                <h3 class="text-xl sm:text-2xl font-bold text-[var(--text-ink)]">
-                  Bidirectional RNNoise Phone Mic
-                </h3>
-                <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--text-muted)]">
-                  {modMic.summary}
-                </p>
-              </div>
-
-              <div class="space-y-2">
-                <For each={modMic.metrics}>
-                  {(m) => (
-                    <div class="flex items-center justify-between px-3.5 py-2 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] text-xs">
-                      <span class="text-[var(--text-muted)]">{m.label}</span>
-                      <span class="font-mono font-bold text-[var(--text-ink)]">{m.value}</span>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </article>
-
-            {/* BENTO 5 (6 cols): Acoustic LatencySonar & Per-App Tap */}
-            <article class="lg:col-span-6 atelier-card atelier-card-interactive rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-4">
-              <div class="flex items-start gap-3.5">
-                <div class="w-11 h-11 rounded-2xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-2 shrink-0">
-                  <img src={modSonar.icon} alt="Acoustic LatencySonar icon" class="w-full h-full object-contain" />
-                </div>
-                <div class="space-y-1.5 min-w-0">
-                  <h3 class="text-lg sm:text-xl font-bold text-[var(--text-ink)]">
-                    {modSonar.title}
-                  </h3>
-                  <p class="text-sm text-[var(--text-muted)] leading-relaxed">{modSonar.summary}</p>
-                </div>
-              </div>
-              <div class="flex flex-wrap gap-2 font-mono text-[11px]">
-                <For each={modSonar.metrics}>
-                  {(m) => (
-                    <span class="px-2.5 py-1 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] text-[var(--text-ink)]">
-                      {m.label}: <strong>{m.value}</strong>
-                    </span>
-                  )}
-                </For>
-              </div>
-            </article>
-
-            {/* BENTO 6 (6 cols): ChaCha20-Poly1305 & 11 Kani Formal Proofs */}
-            <article class="lg:col-span-6 atelier-card atelier-card-interactive rounded-3xl p-5 sm:p-7 flex flex-col justify-between gap-4">
-              <div class="flex items-start gap-3.5">
-                <div class="w-11 h-11 rounded-2xl bg-[#0A0D12] border border-[var(--border-line)] flex items-center justify-center p-2 shrink-0">
-                  <img src={modSec.icon} alt="ChaCha20 encryption and QR icon" class="w-full h-full object-contain" />
-                </div>
-                <div class="space-y-1.5 min-w-0">
-                  <h3 class="text-lg sm:text-xl font-bold text-[var(--text-ink)]">
-                    {modSec.title}
-                  </h3>
-                  <p class="text-sm text-[var(--text-muted)] leading-relaxed">{modSec.summary}</p>
-                </div>
-              </div>
-              <div class="flex flex-wrap gap-2 font-mono text-[11px]">
-                <For each={modSec.metrics}>
-                  {(m) => (
-                    <span class="px-2.5 py-1 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] text-[var(--text-ink)]">
-                      {m.label}: <strong>{m.value}</strong>
-                    </span>
-                  )}
-                </For>
-              </div>
-            </article>
-          </div>
-        </section>
-
-        {/* INTERFACES: ALL 11 REAL SCREENSHOTS */}
-        <section id="screenshots" class="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-14 scroll-mt-20">
-          <div class="flex flex-wrap items-end justify-between gap-4 mb-7">
-            <div class="space-y-2 max-w-xl">
-              <h2 class="text-3xl sm:text-4xl font-extrabold text-[var(--text-ink)]">
-                Built for desktop &amp; Android
+        {/* ACT III: INVERTED ACOUSTIC CHAMBER — LIVE DIRECT-DRAG 3-BAND EQ */}
+        <section id="eq" class="w-full bg-[var(--bg-band)] text-[#F2EFE9] py-16 sm:py-24 scroll-mt-16 border-t border-b border-white/10">
+          <div class="max-w-7xl mx-auto px-5 sm:px-8 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+            <div class="lg:col-span-5 space-y-5">
+              <h2 class="font-editorial text-4xl sm:text-5xl lg:text-6xl leading-[0.96] text-[#F2EFE9]">
+                Touch the curve. <em class="italic">Hear the room.</em>
               </h2>
-              <p class="text-base text-[var(--text-muted)]">
-                Real, unretouched screenshots from Studio Console v4 and the Jetpack Compose
-                Android app. Click any screen to inspect full-size.
+              <p class="text-sm sm:text-base leading-relaxed text-[#9EA5B0]">
+                Drag any frequency node to sculpt the 3D wave at the top of the page in real time.
+                On Android, the same lock-free DSP engine powers Night Mode DRC, Bauer Binaural
+                Crossfeed, a zero-clipping True-Peak Limiter, and multi-phone 2D Room Stage sync.
               </p>
+              <div class="grid grid-cols-2 gap-4 pt-3 border-t border-white/15 font-mono text-xs">
+                <div>
+                  <div class="text-[#2CE59B] font-semibold">±12 dB 3-Band</div>
+                  <div class="text-[#9EA5B0] mt-0.5">Direct-drag biquad EQ</div>
+                </div>
+                <div>
+                  <div class="text-[#4AC4FF] font-semibold">2D Room Stage</div>
+                  <div class="text-[#9EA5B0] mt-0.5">Multi-phone spatial sync</div>
+                </div>
+              </div>
             </div>
 
-            <div
-              class="inline-flex p-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-line)] gap-1"
-              role="tablist"
-              aria-label="App interface screenshots"
-            >
+            <div class="lg:col-span-7 min-w-0">
+              <DirectDragEQ bass={bass} mid={mid} air={air} onChange={handleEqChange} />
+            </div>
+          </div>
+        </section>
+
+        {/* ACT IV: GALLERY EXHIBITION OF ALL 11 REAL INTERFACES */}
+        <section id="interfaces" class="max-w-7xl mx-auto px-5 sm:px-8 py-16 sm:py-24 scroll-mt-16">
+          <div class="flex flex-wrap items-end justify-between gap-6 pb-6 border-b border-[var(--line)]">
+            <h2 class="font-editorial text-4xl sm:text-5xl leading-none text-[var(--text-ink)]">
+              Eleven real screens. <em class="italic">Zero mockups.</em>
+            </h2>
+
+            <div class="flex items-center gap-6 text-sm font-medium" role="tablist" aria-label="Interface platform tabs">
               <button
                 type="button"
                 role="tab"
@@ -786,13 +610,13 @@ export function App() {
                   setGalleryTab("desktop");
                   setSelectedShotIdx(0);
                 }}
-                class={`pill-toggle px-4 py-2 rounded-full text-xs sm:text-sm font-semibold cursor-pointer ${
+                class={`cursor-pointer pb-1 transition-colors duration-150 ${
                   galleryTab() === "desktop"
-                    ? "bg-[var(--text-ink)] text-[var(--bg-canvas)]"
+                    ? "text-[var(--text-ink)] border-b-2 border-[var(--text-ink)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-ink)]"
                 }`}
               >
-                Desktop Console (4)
+                Desktop Studio Console (4)
               </button>
               <button
                 type="button"
@@ -802,133 +626,123 @@ export function App() {
                   setGalleryTab("android");
                   setSelectedShotIdx(0);
                 }}
-                class={`pill-toggle px-4 py-2 rounded-full text-xs sm:text-sm font-semibold cursor-pointer ${
+                class={`cursor-pointer pb-1 transition-colors duration-150 ${
                   galleryTab() === "android"
-                    ? "bg-[var(--text-ink)] text-[var(--bg-canvas)]"
+                    ? "text-[var(--text-ink)] border-b-2 border-[var(--text-ink)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-ink)]"
                 }`}
               >
-                Android App (7)
+                Android Companion (7)
               </button>
             </div>
           </div>
 
-          <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Main Stage */}
-            <div class="lg:col-span-8 atelier-card rounded-3xl overflow-hidden">
-              <div class="px-5 py-3.5 border-b border-[var(--border-line)] flex items-center justify-between gap-2">
-                <div class="font-display font-bold text-sm sm:text-base text-[var(--text-ink)] truncate">
-                  {currentShot().title}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setLightboxShot(currentShot())}
-                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-mono bg-[var(--bg-surface-elevated)] text-[var(--text-ink)] border border-[var(--border-line)] cursor-pointer shrink-0 hover:border-[var(--border-strong)]"
-                >
-                  <ExpandGlyph />
-                  <span>Full View</span>
-                </button>
-              </div>
-
+          {/* Unboxed Wide Exhibition Stage */}
+          <div class="py-8 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div class="lg:col-span-8">
               <button
                 type="button"
                 onClick={() => setLightboxShot(currentShot())}
-                aria-label={`Inspect ${currentShot().title} full screen`}
-                class="w-full bg-[#0A0D12] p-4 sm:p-6 flex items-center justify-center cursor-zoom-in"
+                aria-label={`Open full-screen view of ${currentShot().title}`}
+                class="w-full bg-[#090B0F] p-4 sm:p-8 flex items-center justify-center cursor-zoom-in border border-[var(--line)]"
               >
                 <img
                   src={currentShot().src}
                   alt={currentShot().title}
                   class={
                     galleryTab() === "desktop"
-                      ? "w-full max-h-[430px] object-contain rounded-xl border border-white/10"
-                      : "max-h-[450px] w-auto object-contain rounded-2xl border border-white/10"
+                      ? "w-full max-h-[450px] object-contain"
+                      : "max-h-[470px] w-auto object-contain"
                   }
                 />
               </button>
+            </div>
 
-              <div class="px-5 py-3.5 border-t border-[var(--border-line)] text-sm text-[var(--text-muted)] leading-relaxed">
-                {currentShot().caption}
+            <div class="lg:col-span-4 space-y-4">
+              <div class="font-mono text-xs text-[var(--accent-primary)]">
+                {currentShot().badge}
               </div>
+              <h3 class="font-editorial text-3xl sm:text-4xl leading-tight text-[var(--text-ink)]">
+                {currentShot().title}
+              </h3>
+              <p class="text-sm sm:text-base leading-relaxed text-[var(--text-muted)]">
+                {currentShot().caption}
+              </p>
+              <button
+                type="button"
+                onClick={() => setLightboxShot(currentShot())}
+                class="btn-wire px-4 py-2 text-xs font-mono cursor-pointer"
+              >
+                Inspect Full Resolution ↗
+              </button>
             </div>
+          </div>
 
-            {/* Filmstrip Selector */}
-            <div class="lg:col-span-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-1 gap-2.5">
-              <For each={activeShots()}>
-                {(shot, index) => {
-                  const isSelected = () => selectedShotIdx() === index();
-                  return (
-                    <button
-                      type="button"
-                      aria-pressed={isSelected() ? "true" : "false"}
-                      onClick={() => setSelectedShotIdx(index())}
-                      class={`pill-toggle p-2.5 rounded-2xl border text-left cursor-pointer flex items-center gap-3 ${
-                        isSelected()
-                          ? "bg-[var(--text-ink)] text-[var(--bg-canvas)] border-transparent"
-                          : "bg-[var(--bg-surface)] text-[var(--text-ink)] border-[var(--border-line)] hover:border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <img
-                        src={shot.src}
-                        alt={`${shot.label} preview`}
-                        class="w-12 h-10 rounded-lg object-cover shrink-0 bg-[#0A0D12] border border-white/10"
-                      />
-                      <div class="min-w-0">
-                        <div class="font-display font-bold text-xs sm:text-sm truncate">
-                          {shot.label}
-                        </div>
-                        <div
-                          class={`text-[11px] truncate ${
-                            isSelected() ? "opacity-80" : "text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {shot.short}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
+          {/* Horizontal Filmstrip Selector */}
+          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 pt-4 border-t border-[var(--line)]">
+            <For each={activeShots()}>
+              {(shot, index) => {
+                const isSelected = () => selectedShotIdx() === index();
+                return (
+                  <button
+                    type="button"
+                    aria-pressed={isSelected() ? "true" : "false"}
+                    onClick={() => setSelectedShotIdx(index())}
+                    class={`text-left p-2 border cursor-pointer transition-colors duration-150 ${
+                      isSelected()
+                        ? "border-[var(--text-ink)] bg-[var(--bg-surface)]"
+                        : "border-[var(--line)] hover:border-[var(--line-strong)]"
+                    }`}
+                  >
+                    <img
+                      src={shot.src}
+                      alt={`${shot.label} thumbnail`}
+                      class="w-full h-14 object-cover bg-[#090B0F] mb-2"
+                    />
+                    <div class="text-xs font-semibold text-[var(--text-ink)] truncate">
+                      {shot.label}
+                    </div>
+                  </button>
+                );
+              }}
+            </For>
           </div>
         </section>
 
-        {/* EFFORTLESS 3-OS DOWNLOAD HUB */}
-        <section id="download" class="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-16 scroll-mt-20">
-          <div class="atelier-card rounded-3xl p-5 sm:p-8 lg:p-10 space-y-7">
-            <div class="flex flex-wrap items-end justify-between gap-4">
-              <div class="space-y-2 max-w-2xl">
-                <h2 class="text-3xl sm:text-4xl font-extrabold text-[var(--text-ink)]">
-                  Download AudioShare Ultra
+        {/* ACT V: EFFORTLESS 3-OS ARCHITECTURAL DOWNLOAD LEDGER */}
+        <section id="download" class="border-t border-[var(--line)] py-16 sm:py-24 scroll-mt-16">
+          <div class="max-w-7xl mx-auto px-5 sm:px-8 space-y-10">
+            <div class="flex flex-wrap items-end justify-between gap-6">
+              <div class="space-y-2">
+                <h2 class="font-editorial text-4xl sm:text-6xl leading-none text-[var(--text-ink)]">
+                  Pick your system.
                 </h2>
                 <p class="text-sm sm:text-base text-[var(--text-muted)]">
                   {activePlatform().subtitle}
                 </p>
               </div>
 
-              <div
-                class="inline-flex p-1 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] gap-1"
-                role="tablist"
-                aria-label="Download platform tabs"
-              >
+              <div class="flex items-center gap-6 sm:gap-8 text-base sm:text-lg font-medium" role="tablist" aria-label="Operating system downloads">
                 <For each={(["windows", "linux", "android"] as OSId[])}>
                   {(os) => {
-                    const isActive = () => selectedOS() === os;
+                    const active = () => selectedOS() === os;
                     return (
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={isActive() ? "true" : "false"}
+                        aria-selected={active() ? "true" : "false"}
                         onClick={() => setSelectedOS(os)}
-                        class={`pill-toggle px-4 py-2 rounded-full text-xs sm:text-sm font-semibold cursor-pointer ${
-                          isActive()
-                            ? "bg-[var(--text-ink)] text-[var(--bg-canvas)]"
+                        class={`cursor-pointer pb-1.5 transition-colors duration-150 ${
+                          active()
+                            ? "text-[var(--text-ink)] border-b-2 border-[var(--accent-primary)] font-semibold"
                             : "text-[var(--text-muted)] hover:text-[var(--text-ink)]"
                         }`}
                       >
                         {PLATFORM_DOWNLOADS[os].label}
                         <Show when={os === detectedOS}>
-                          <span class="ml-1.5 text-[10px] opacity-80">●</span>
+                          <span class="ml-1.5 font-mono text-[10px] text-[var(--accent-primary)]">
+                            (detected)
+                          </span>
                         </Show>
                       </button>
                     );
@@ -937,35 +751,31 @@ export function App() {
               </div>
             </div>
 
-            {/* Direct Download Cards */}
+            {/* Hairline-Divided Release Columns (Zero Generic SaaS Pricing Boxes) */}
             <div
-              class={`grid grid-cols-1 gap-4 ${
-                activePlatform().artifacts.length === 1
-                  ? "md:grid-cols-1 max-w-2xl"
-                  : "md:grid-cols-3"
+              class={`grid grid-cols-1 border-t border-b border-[var(--line)] divide-y md:divide-y-0 md:divide-x divide-[var(--line)] ${
+                activePlatform().artifacts.length === 1 ? "md:grid-cols-1 max-w-2xl" : "md:grid-cols-3"
               }`}
             >
               <For each={activePlatform().artifacts}>
                 {(artifact) => {
                   const resolved = createMemo(() => resolveArtifact(artifact));
                   return (
-                    <div class="rounded-2xl bg-[var(--bg-surface-elevated)] border border-[var(--border-line)] p-5 flex flex-col justify-between gap-5 min-w-0">
-                      <div class="space-y-2.5 min-w-0">
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="font-mono text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-line)] text-[var(--text-ink)]">
-                            {artifact.format}
-                          </span>
+                    <div class="py-7 md:px-7 first:md:pl-0 last:md:pr-0 flex flex-col justify-between gap-6 min-w-0">
+                      <div class="space-y-3 min-w-0">
+                        <div class="flex items-center justify-between gap-2 font-mono text-xs text-[var(--text-muted)]">
+                          <span>{artifact.format}</span>
                           <Show when={resolved().sizeLabel}>
-                            <span class="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                              {resolved().sizeLabel}
-                            </span>
+                            <span class="tabular-nums">{resolved().sizeLabel}</span>
                           </Show>
                         </div>
-                        <h3 class="text-lg font-bold text-[var(--text-ink)]">{artifact.title}</h3>
-                        <p class="text-sm text-[var(--text-muted)] leading-relaxed">
+                        <h3 class="font-editorial text-3xl text-[var(--text-ink)]">
+                          {artifact.title}
+                        </h3>
+                        <p class="text-sm leading-relaxed text-[var(--text-muted)]">
                           {artifact.desc}
                         </p>
-                        <div class="font-mono text-[11px] text-[var(--text-subtle)] break-all">
+                        <div class="font-mono text-[11px] text-[var(--text-dim)] break-all">
                           {resolved().fileName}
                         </div>
                       </div>
@@ -974,11 +784,11 @@ export function App() {
                         href={resolved().url}
                         target="_blank"
                         rel="noreferrer"
-                        class={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-full text-sm font-bold ${
-                          artifact.primary ? "cta-primary" : "cta-secondary"
+                        class={`inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold ${
+                          artifact.primary ? "btn-signal" : "btn-ink"
                         }`}
                       >
-                        <DownloadGlyph />
+                        <ArrowDownGlyph />
                         <span>{artifact.cta}</span>
                       </a>
                     </div>
@@ -987,42 +797,39 @@ export function App() {
               </For>
             </div>
 
-            {/* Supply-Chain Verification & Install Terminal */}
-            <div class="atelier-terminal rounded-2xl p-4 sm:p-5 space-y-3 text-[#F3F2EE]">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="font-display font-bold text-sm">
-                  Install &amp; Supply-Chain Verification (SHA-256 · GitHub SLSA · Sigstore Cosign)
-                </div>
+            {/* Clean Copyable Verification Commands */}
+            <div class="space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--text-muted)]">
+                <span>INSTALL &amp; VERIFY (SHA-256 · GITHUB SLSA · SIGSTORE COSIGN)</span>
                 <a
                   href={RELEASES_PAGE}
                   target="_blank"
                   rel="noreferrer"
-                  class="font-mono text-xs text-[#3CC8FF] hover:underline"
+                  class="text-[var(--text-ink)] underline underline-offset-4"
                 >
-                  All Releases &amp; Checksums →
+                  All Release Assets &amp; SHA256SUMS ↗
                 </a>
               </div>
 
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <For each={activePlatform().commands}>
                   {(item) => {
                     const isCopied = () => copiedCmdId() === item.id;
                     return (
-                      <div class="rounded-xl bg-white/[0.04] border border-white/10 p-3.5 flex flex-col justify-between gap-2 min-w-0">
+                      <div class="border border-[var(--line)] bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2.5 min-w-0">
                         <div class="flex items-center justify-between gap-2">
-                          <span class="font-mono text-[11px] text-[#A3AEBE]">{item.label}</span>
+                          <span class="font-mono text-[11px] text-[var(--text-muted)]">
+                            {item.label}
+                          </span>
                           <button
                             type="button"
                             onClick={() => copyCommand(item.id, item.cmd)}
-                            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-mono bg-white/10 text-[#F3F2EE] cursor-pointer shrink-0 hover:bg-white/20"
+                            class="font-mono text-xs text-[var(--accent-primary)] hover:underline underline-offset-4 cursor-pointer shrink-0 font-semibold"
                           >
-                            <Show when={isCopied()} fallback={<CopyGlyph />}>
-                              <CheckGlyph />
-                            </Show>
-                            <span>{isCopied() ? "Copied" : "Copy"}</span>
+                            {isCopied() ? "Copied ✓" : "Copy"}
                           </button>
                         </div>
-                        <code class="font-mono text-xs text-[#28E6A0] break-all leading-relaxed">
+                        <code class="font-mono text-xs text-[var(--text-ink)] break-all leading-relaxed">
                           {item.cmd}
                         </code>
                       </div>
@@ -1035,21 +842,21 @@ export function App() {
         </section>
       </main>
 
-      {/* Minimal Marketing Footer */}
-      <footer class="border-t border-[var(--border-line)] mt-6 safe-bottom">
-        <div class="max-w-6xl mx-auto px-4 sm:px-6 py-7 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
+      {/* Architectural Hairline Footer */}
+      <footer class="border-t border-[var(--line)] safe-bottom">
+        <div class="max-w-7xl mx-auto px-5 sm:px-8 py-7 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
           <div class="flex items-center gap-2.5">
             <img
               src={APP_ICON_SRC}
-              alt="AudioShare Ultra icon"
-              class="w-6 h-6 rounded-full bg-[#0A0D12] p-0.5 shrink-0"
+              alt="AudioShare Ultra emblem"
+              class="w-5 h-5 rounded-sm bg-[#060709] p-0.5 shrink-0"
             />
             <span>
-              <strong class="font-semibold text-[var(--text-ink)]">AudioShare Ultra</strong> ·
-              GPL-3.0 Open Source · Local LAN &amp; USB only · Zero telemetry
+              <strong class="font-medium text-[var(--text-ink)]">AudioShare Ultra</strong> ·
+              GPL-3.0 · Local LAN &amp; USB · Zero cloud, zero telemetry
             </span>
           </div>
-          <div class="flex flex-wrap items-center gap-5 font-mono">
+          <div class="flex items-center gap-6 font-mono">
             <a href={REPO_URL} target="_blank" rel="noreferrer" class="hover:text-[var(--text-ink)]">
               GitHub
             </a>
@@ -1079,30 +886,28 @@ export function App() {
               if (e.target === e.currentTarget) setLightboxShot(null);
             }}
           >
-            <div class="w-full max-w-5xl rounded-3xl bg-[#0E1218] border border-white/15 overflow-hidden flex flex-col max-h-[90dvh] text-[#F3F2EE]">
+            <div class="w-full max-w-5xl bg-[#0B0D11] border border-white/15 flex flex-col max-h-[90dvh] text-[#F2EFE9]">
               <div class="px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-3">
                 <div class="min-w-0">
-                  <div class="font-display font-bold text-sm sm:text-base truncate">
-                    {shot().title}
-                  </div>
-                  <div class="font-mono text-[11px] text-[#A3AEBE] truncate">{shot().badge}</div>
+                  <div class="font-editorial text-2xl truncate">{shot().title}</div>
+                  <div class="font-mono text-[11px] text-[#9EA5B0] truncate">{shot().badge}</div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setLightboxShot(null)}
-                  class="px-3.5 py-1.5 rounded-full font-mono text-xs bg-white/10 text-[#F3F2EE] cursor-pointer shrink-0 hover:bg-white/20"
+                  class="px-3.5 py-1.5 border border-white/20 font-mono text-xs text-[#F2EFE9] cursor-pointer shrink-0 hover:border-white"
                 >
                   Close (Esc)
                 </button>
               </div>
-              <div class="flex-1 overflow-auto p-4 sm:p-6 flex items-center justify-center bg-[#07090C]">
+              <div class="flex-1 overflow-auto p-4 sm:p-6 flex items-center justify-center bg-[#060709]">
                 <img
                   src={shot().src}
                   alt={shot().title}
-                  class="max-h-[70dvh] w-auto max-w-full object-contain rounded-xl"
+                  class="max-h-[70dvh] w-auto max-w-full object-contain"
                 />
               </div>
-              <div class="px-5 py-3.5 border-t border-white/10 text-xs sm:text-sm text-[#A3AEBE]">
+              <div class="px-5 py-3.5 border-t border-white/10 text-xs sm:text-sm text-[#9EA5B0]">
                 {shot().caption}
               </div>
             </div>
