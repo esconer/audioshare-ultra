@@ -1709,6 +1709,22 @@ pub(crate) fn send_single_datagram(
     }
 }
 
+/// Generates a non-zero per-session random `stream_epoch` (`1..=255`) from the
+/// protocol's OS CSPRNG-backed `SessionHandshakeSalt`. Avoiding `0` preserves
+/// backwards compatibility with legacy senders/receivers where `stream_id == 0`
+/// falls back to the 1.5 s idle-standby timeout.
+#[inline]
+pub(crate) fn generate_hw_mic_stream_epoch() -> u8 {
+    let salt = audioshare_protocol::crypto::SessionHandshakeSalt::generate();
+    let bytes = salt.as_bytes();
+    let folded = bytes.iter().fold(0u8, |acc, &b| acc ^ b);
+    if folded == 0 {
+        bytes.iter().copied().find(|&b| b != 0).unwrap_or(1)
+    } else {
+        folded
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_datagram_to_peers(
     shared_packet: &[u8],
@@ -1725,9 +1741,10 @@ pub(crate) fn send_datagram_to_peers(
     use_hardware_mic: bool,
     adb_mic_sender: &mut Option<AdbMicTcpSender>,
 ) {
-    // Fast path: when all peers are at unity gain and zero delay trim,
-    // broadcast the single shared datagram with zero extra packing or HMAC work.
-    if party_peers_all_unity(peers) {
+    // Fast path: in hardware-mic mode (where `base_hdr.stream_id` carries the
+    // per-start random `stream_epoch`) or when all Party peers are at unity gain
+    // and zero delay trim, send the single shared datagram without re-packing.
+    if use_hardware_mic || party_peers_all_unity(peers) {
         for &target in peers.keys() {
             send_single_datagram(shared_packet, target, socket, socket_v6, use_hardware_mic, adb_mic_sender, session_key);
         }
@@ -1913,6 +1930,11 @@ impl PhoneMicTransmitter {
                 let mut last_mic_open_attempt = Instant::now();
                 let start = Instant::now();
                 let mut seq: u16 = 0;
+                let hw_mic_stream_epoch: u8 = if use_hardware_mic {
+                    generate_hw_mic_stream_epoch()
+                } else {
+                    0
+                };
                 // Newest-first ADPCM FEC history: hist[0] = N-1 ... hist[3] = N-4.
                 let mut fec_hist = [[0u8; ADPCM_FEC_BYTES]; 4];
                 let mut fec_hist_len = 0usize;
@@ -2533,7 +2555,7 @@ impl PhoneMicTransmitter {
                         party_telem_clone
                             .active_codec_mode
                             .store(wire_mode as u8, Ordering::Relaxed);
-                        let hdr = build_party_header(
+                        let mut hdr = build_party_header(
                             wire_mode,
                             if dtx { 0 } else { subframes_per_pkt as u8 },
                             session_key.is_some(),
@@ -2541,6 +2563,9 @@ impl PhoneMicTransmitter {
                             start,
                             max_peer_delay_ms,
                         );
+                        if use_hardware_mic {
+                            hdr.stream_id = hw_mic_stream_epoch;
+                        }
 
                         let primary = if dtx {
                             &[][..]

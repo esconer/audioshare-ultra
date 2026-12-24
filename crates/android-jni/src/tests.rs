@@ -2379,3 +2379,88 @@ fn test_phone_mic_dscp_class_and_loopback_apply() {
     }
 }
 
+#[test]
+fn test_hw_mic_stream_epoch_is_nonzero_and_random() {
+    let mut seen_distinct = false;
+    let first = generate_hw_mic_stream_epoch();
+    assert_ne!(first, 0, "hw_mic_stream_epoch must never be 0 (reserved for legacy fallback)");
+    for _ in 0..32 {
+        let ep = generate_hw_mic_stream_epoch();
+        assert_ne!(ep, 0, "hw_mic_stream_epoch must never be 0");
+        if ep != first {
+            seen_distinct = true;
+        }
+    }
+    assert!(
+        seen_distinct,
+        "32 consecutive CSPRNG stream_epoch draws should not all equal {first}"
+    );
+}
+
+#[test]
+fn test_hw_mic_send_datagram_preserves_stream_epoch_header() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ADB TCP listener");
+    let target = listener.local_addr().unwrap();
+
+    let send_sock = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let mut socket_v6 = None;
+    let mut adb_sender = AdbMicTcpSender::spawn(target, None);
+
+    let epoch = 173u8;
+    let mut hdr = build_party_header(CodecMode::StudioLosslessLpc, 1, false, 0, Instant::now(), 0);
+    hdr.stream_id = epoch;
+    let mut dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let len = pack_datagram(hdr, &[0u8; 4], &[], &[], &mut dgram).expect("pack datagram");
+
+    // Non-unity peer trim would rewrite stream_id to 0 in Party Mode;
+    // hardware-mic mode MUST take the shared fast path and preserve stream_epoch.
+    let mut peers = HashMap::new();
+    peers.insert(
+        target,
+        PartyPeerState {
+            last_seen: Instant::now(),
+            delay_ms: 0,
+            fec_permille: 0,
+            gain_db: -6.0,
+            delay_trim_ms: 10,
+            feedback_replay: FeedbackReplayWindow::default(),
+        },
+    );
+    let mut peer_dgram = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    let (mut stream, _) = listener.accept().expect("accept ADB TCP tunnel");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    // Allow AdbMicTcpSender's connect branch to finish `q.clear_stale()`.
+    std::thread::sleep(Duration::from_millis(50));
+
+    send_datagram_to_peers(
+        &dgram[..len],
+        hdr,
+        0,
+        &[0u8; 4],
+        &[],
+        &[],
+        None,
+        &mut peer_dgram,
+        &peers,
+        &send_sock,
+        &mut socket_v6,
+        true,
+        &mut adb_sender,
+    );
+
+    let mut frame_len = [0u8; 2];
+    stream.read_exact(&mut frame_len).expect("read TCP frame len");
+    let n = u16::from_be_bytes(frame_len) as usize;
+    let mut rx = [0u8; MAX_SAFE_UDP_PAYLOAD];
+    stream.read_exact(&mut rx[..n]).expect("read framed packet");
+    let decoded = WireHeader::decode(&rx[..n]).expect("decode WireHeader");
+    assert_eq!(decoded.stream_id, epoch, "hardware-mic TX must preserve stream_epoch");
+    assert_eq!(decoded.sequence, 0);
+}
+
+

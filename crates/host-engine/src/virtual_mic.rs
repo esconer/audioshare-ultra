@@ -1507,6 +1507,27 @@ pub fn group_sync_pad_subframes(target_depth: i16, buf_depth: i16, fifo_now_sf: 
     (i32::from(target_depth) - (i32::from(buf_depth) + i32::from(fifo_now_sf))).max(0) as usize
 }
 
+/// Decides whether an incoming packet's `stream_epoch` (`WireHeader::stream_id`
+/// in `VirtualMicForCalls` mode) indicates a fresh transmitter restart that
+/// should immediately reset `ReplayWindow` and decoder state.
+///
+/// - Only applies to `PhoneRxRoutingMode::VirtualMicForCalls`; `PlayOnPcSpeakers`
+///   uses `stream_id` for group-sync delay (`max_group_delay_ms = stream_id * 2`).
+/// - Legacy senders emit `incoming_epoch == 0` and keep the 1.5 s idle timeout fallback.
+/// - Same non-zero epoch returns `false` so replays within a session stay rejected.
+#[inline]
+const fn should_reset_for_stream_epoch(
+    mode: PhoneRxRoutingMode,
+    initialized: bool,
+    last_epoch: u8,
+    incoming_epoch: u8,
+) -> bool {
+    matches!(mode, PhoneRxRoutingMode::VirtualMicForCalls)
+        && initialized
+        && incoming_epoch != 0
+        && incoming_epoch != last_epoch
+}
+
 /// Tracks the 500 ms Party Host feedback measurement window so fresh session
 /// initialization and 1.5 s idle standby always clear stale loss counters and
 /// restart the 500 ms window cleanly.
@@ -1954,6 +1975,7 @@ impl PhoneMicReceiver {
                 let mut last_host_cfg_sync = Instant::now() - Duration::from_secs(2);
                 let mut initialized = false;
                 let mut replay_window = ReplayWindow::default();
+                let mut last_stream_epoch: u8 = 0;
                 let mut prebuffer_ready = false;
                 let mut dtx_silent = false;
                 let mut next_seq: u16 = 0;
@@ -2006,6 +2028,7 @@ impl PhoneMicReceiver {
                             .clone();
                         key_version_seen = current_key_version;
                         replay_window = ReplayWindow::default();
+                        last_stream_epoch = 0;
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network
@@ -2114,6 +2137,33 @@ impl PhoneMicReceiver {
                         {
                             let base_seq = parsed.header.sequence;
                             let is_heartbeat = parsed.header.mode == CodecMode::SilenceHeartbeat;
+                            let incoming_epoch = if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                parsed.header.stream_id
+                            } else {
+                                0
+                            };
+                            if should_reset_for_stream_epoch(
+                                mode,
+                                initialized,
+                                last_stream_epoch,
+                                incoming_epoch,
+                            ) {
+                                reset_replay_window_on_idle_standby(&mut replay_window);
+                                sequencer.reset();
+                                resampler.reset_clock_window();
+                                voice_processor.reset_denoiser();
+                                opus_decoder = None;
+                                opus_stream_active = false;
+                                for slot in &mut opus_ring {
+                                    slot.clear();
+                                }
+                                next_seq = base_seq;
+                                latest_seq = base_seq;
+                                prebuffer_ready = false;
+                                dtx_silent = false;
+                                feedback_window.reset(Instant::now());
+                                last_stream_epoch = incoming_epoch;
+                            }
                             let accepted = if is_heartbeat {
                                 replay_window.check_and_record_heartbeat(base_seq, dtx_silent)
                             } else if dtx_silent
@@ -2130,7 +2180,12 @@ impl PhoneMicReceiver {
                                 continue;
                             }
                             last_sender_addr = Some(src_addr);
-                            max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
+                            if mode == PhoneRxRoutingMode::VirtualMicForCalls {
+                                last_stream_epoch = incoming_epoch;
+                                max_group_delay_ms = 0;
+                            } else {
+                                max_group_delay_ms = (parsed.header.stream_id as u16) * 2;
+                            }
                             // PC speakers phase-align with the slowest peer phone;
                             // the call virtual mic keeps its fixed low-latency target.
                             let target_subframes = aligned_pc_receiver_target_subframes(
@@ -2515,6 +2570,7 @@ impl PhoneMicReceiver {
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);
+                        last_stream_epoch = 0;
                         sequencer.reset();
                         opus_decoder = None;
                         opus_stream_active = false;
@@ -4768,4 +4824,128 @@ mod tests {
         assert_eq!(MIC_GATE_THRESHOLD_MAX_DB, -30);
         assert_eq!(MIC_GATE_THRESHOLD_DEFAULT_DB, -45);
     }
+
+    #[test]
+    fn test_stream_epoch_instant_reconnect_accepts_seq_zero_and_rejects_same_epoch_replays() {
+        let mut rw = ReplayWindow::default();
+        let mut initialized = false;
+        let mut last_epoch: u8 = 0;
+
+        let mut accept_pkt = |epoch: u8, seq: u16| -> bool {
+            if should_reset_for_stream_epoch(
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                initialized,
+                last_epoch,
+                epoch,
+            ) {
+                reset_replay_window_on_idle_standby(&mut rw);
+                last_epoch = epoch;
+            }
+            let ok = rw.check_and_record(seq);
+            if ok {
+                initialized = true;
+                last_epoch = epoch;
+            }
+            ok
+        };
+
+        // Session A (epoch 42): accept seq 1000..=1002.
+        assert!(accept_pkt(42, 1000));
+        assert!(accept_pkt(42, 1001));
+        assert!(accept_pkt(42, 1002));
+        // Replay within the same epoch MUST be rejected.
+        assert!(!accept_pkt(42, 1000));
+        assert!(!accept_pkt(42, 0));
+
+        // Rapid <100 ms stop->restart as Session B (epoch 99) starting at seq=0.
+        // Zero dropped packets: seq=0, 1, 2 accepted immediately without waiting 1.5 s.
+        assert!(accept_pkt(99, 0));
+        assert!(accept_pkt(99, 1));
+        assert!(accept_pkt(99, 2));
+        // Replays inside Session B MUST still be rejected.
+        assert!(!accept_pkt(99, 0));
+        assert!(!accept_pkt(99, 1));
+    }
+
+    #[test]
+    fn test_stream_epoch_legacy_zero_and_speaker_mode_behavior() {
+        // Legacy sender (epoch == 0) never triggers an epoch reset.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            0,
+            0
+        ));
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            true,
+            42,
+            0
+        ));
+        // Uninitialized receiver does not trigger a redundant reset.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::VirtualMicForCalls,
+            false,
+            0,
+            42
+        ));
+        // PlayOnPcSpeakers uses stream_id for group-sync delay, never epoch resets.
+        assert!(!should_reset_for_stream_epoch(
+            PhoneRxRoutingMode::PlayOnPcSpeakers,
+            true,
+            42,
+            99
+        ));
+        // Legacy fallback still accepts seq=0 after explicit 1.5 s idle standby reset.
+        let mut rw = ReplayWindow::default();
+        assert!(rw.check_and_record(500));
+        assert!(!rw.check_and_record(0));
+        reset_replay_window_on_idle_standby(&mut rw);
+        assert!(rw.check_and_record(0));
+    }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_should_reset_for_stream_epoch_contract() {
+        let mode_is_mic: bool = kani::any();
+        let mode = if mode_is_mic {
+            PhoneRxRoutingMode::VirtualMicForCalls
+        } else {
+            PhoneRxRoutingMode::PlayOnPcSpeakers
+        };
+        let initialized: bool = kani::any();
+        let last_epoch: u8 = kani::any();
+        let incoming_epoch: u8 = kani::any();
+
+        let reset = should_reset_for_stream_epoch(mode, initialized, last_epoch, incoming_epoch);
+
+        if !mode_is_mic || !initialized || incoming_epoch == 0 || incoming_epoch == last_epoch {
+            assert!(!reset);
+        } else {
+            assert!(reset);
+        }
+
+        // Verify that after an epoch reset, any fresh starting sequence is accepted
+        // and an immediate replay of the same sequence in the same epoch is rejected.
+        if reset {
+            let mut rw = ReplayWindow::default();
+            let old_seq: u16 = kani::any();
+            let new_seq: u16 = kani::any();
+            assert!(rw.check_and_record(old_seq));
+            reset_replay_window_on_idle_standby(&mut rw);
+            assert!(rw.check_and_record(new_seq));
+            assert!(!should_reset_for_stream_epoch(
+                mode,
+                true,
+                incoming_epoch,
+                incoming_epoch
+            ));
+            assert!(!rw.check_and_record(new_seq));
+        }
+    }
+}
+
