@@ -636,6 +636,8 @@ internal fun WirelessMicCard(
                         )
 
                         if (micPickupMode == 1) {
+                            val gateThresholdDb = micGateThresholdDb.coerceIn(-65, -30)
+                            var latestGateDb by remember(gateThresholdDb) { mutableIntStateOf(gateThresholdDb) }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -647,12 +649,14 @@ internal fun WirelessMicCard(
                                     color = tokens.textSecondary
                                 )
                                 StudioSlider(
-                                    value = micGateThresholdDb.coerceIn(-65, -30).toFloat(),
+                                    value = gateThresholdDb.toFloat(),
                                     onValueChange = {
-                                        onMicGateThresholdChange(it.roundToInt().coerceIn(-65, -30))
+                                        val next = it.roundToInt().coerceIn(-65, -30)
+                                        latestGateDb = next
+                                        onMicGateThresholdChange(next)
                                     },
                                     onValueChangeFinished = {
-                                        onMicGateThresholdCommit(micGateThresholdDb.coerceIn(-65, -30))
+                                        onMicGateThresholdCommit(latestGateDb)
                                     },
                                     enabled = sharePhoneMic,
                                     valueRange = -65f..-30f,

@@ -963,7 +963,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     return
                 } else if (silenceSec >= 15L) {
                     updateIdleDtxPowerState(true)
-                } else if (silenceSec == 0L) {
+                } else {
                     updateIdleDtxPowerState(false)
                 }
             } else {
@@ -1095,6 +1095,11 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             resetProtocolMismatchState()
             sleepDeadlineElapsedMs = 0L
             sleepHandler.removeCallbacks(sleepTickRunnable)
+            if (keepAlive) {
+                updateIdleDtxPowerState(false)
+            } else {
+                idleDtxWifiRelaxed = false
+            }
             stopSilenceWatchdog()
             broadcastSleepTimer(0)
             broadcastStreamState(false, null)
