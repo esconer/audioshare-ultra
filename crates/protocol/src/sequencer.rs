@@ -1076,7 +1076,7 @@ unsafe fn wsola_mid_side_sign_avx512(
     let ts1 = _mm512_sub_ps(tl1, tr1);
     let e_mid = _mm512_reduce_add_ps(_mm512_fmadd_ps(tm1, tm1, _mm512_mul_ps(tm0, tm0)));
     let e_side = _mm512_reduce_add_ps(_mm512_fmadd_ps(ts1, ts1, _mm512_mul_ps(ts0, ts0)));
-    if e_side > e_mid { -1.0f32 } else { 1.0f32 }
+    if e_side > e_mid * 4.0 { -1.0f32 } else { 1.0f32 }
 }
 
 /// Short-lag coarse scan (Zones 0 & 1: lags `16..=120`, 400..3000 Hz) using 2x box-averaged Mid/Side.
@@ -7435,12 +7435,7 @@ impl ZeroJitterSequencer {
 
     #[inline]
     fn parabolic_sub_sample(s_m: f32, best_score: f32, s_p: f32) -> f32 {
-        let denom = 2.0 * (s_m - 2.0 * best_score + s_p);
-        if denom.abs() > 1e-9 && s_m < best_score && s_p < best_score {
-            ((s_m - s_p) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
+        parabolic_sub_sample_free(s_m, best_score, s_p)
     }
 
 
@@ -10231,6 +10226,70 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn p1_f2_1_wsola_mid_side_sign_avx512_matches_scalar_4x_threshold() {
+        // Construct a 32-frame stereo template where e_side / e_mid ~= 3.0
+        // (1.0 < ratio < 4.0): L = cos(t), R = cos(t + 2*pi/3).
+        // Under the 4x threshold, all backends must select Mid (+1.0).
+        let mut history = [0.0f32; HISTORY_FRAMES * 2];
+        for k in 688..HISTORY_FRAMES {
+            let phase = (k - 688) as f32 * 0.37;
+            history[k * 2] = phase.cos();
+            history[k * 2 + 1] = (phase + 2.0 * core::f32::consts::FRAC_PI_3).cos();
+        }
+        let scalar = wsola_mid_side_sign_scalar(&history);
+        assert_eq!(scalar, 1.0, "3x side/mid ratio must stay Mid (+1.0)");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                #[target_feature(enable = "avx2", enable = "fma")]
+                unsafe fn run_avx2(h: &[f32; HISTORY_FRAMES * 2]) -> f32 {
+                    use core::arch::x86_64::_mm256_loadu_ps;
+                    unsafe {
+                        let base = h.as_ptr().add(688 * 2);
+                        let mut tv = [_mm256_loadu_ps(base); 8];
+                        for (i, slot) in tv.iter_mut().enumerate() {
+                            *slot = _mm256_loadu_ps(base.add(i * 8));
+                        }
+                        wsola_mid_side_sign_avx2_fma(&tv)
+                    }
+                }
+                let avx2 = unsafe { run_avx2(&history) };
+                assert_eq!(avx2, scalar);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                #[target_feature(enable = "avx512f", enable = "fma")]
+                unsafe fn run_avx512(h: &[f32; HISTORY_FRAMES * 2]) -> f32 {
+                    use core::arch::x86_64::_mm512_loadu_ps;
+                    unsafe {
+                        let base = h.as_ptr().add(688 * 2);
+                        let tv0 = _mm512_loadu_ps(base);
+                        let tv1 = _mm512_loadu_ps(base.add(16));
+                        let tv2 = _mm512_loadu_ps(base.add(32));
+                        let tv3 = _mm512_loadu_ps(base.add(48));
+                        wsola_mid_side_sign_avx512(tv0, tv1, tv2, tv3)
+                    }
+                }
+                let avx512 = unsafe { run_avx512(&history) };
+                assert_eq!(avx512, scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn p1_f2_2_sequencer_parabolic_sub_sample_never_returns_nan_on_huge_scores() {
+        let delta =
+            ZeroJitterSequencer::parabolic_sub_sample(0.6 * f32::MAX, 0.8 * f32::MAX, -0.6 * f32::MAX);
+        assert!(delta.is_finite(), "parabolic_sub_sample returned non-finite {delta}");
+        assert_eq!(delta, 0.0);
+        assert_eq!(ZeroJitterSequencer::parabolic_sub_sample(f32::NAN, 1.0, 0.5), 0.0);
+    }
 }
 
 #[cfg(kani)]
