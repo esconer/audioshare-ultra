@@ -290,3 +290,30 @@ All Wave 7 experiments ran via isolated Git worktrees on `exp/audio-peak` (base 
 - `cargo test -p audioshare-sim-tests --test exp_lipsync_drift_sims --release`: **1 passed, 0 failed** (`0.00s`)
 - `cargo test -p audioshare-sim-tests --test exp_phone_mic_uplink_sims --release`: **3 passed, 0 failed** (`0.01s`)
 - **Total:** **1,071 passed, 0 failed, 0 clippy warnings** (plus Android Kotlin files verified statically; no local Gradle/Android SDK in VM).
+
+### Wave 8 — Max Practical Wins Pass (`W8-1`–`W8-5`, `exp/audio-peak`)
+
+All five experiments were implemented in isolated git worktrees, audited independently by fresh-context Adversarial Verifiers (plus Kani/Miri where applicable), cherry-picked onto `exp/audio-peak` (`dab0fa7` → `2971f86`), and verified with zero regressions. **`dev` and `main` remain untouched.**
+
+| ID | Commit | Summary & Key Files | Verified BEFORE → AFTER | Formal / Audit Gate |
+| --- | --- | --- | --- | --- |
+| **W8-1** | `dab0fa7` | Loss-gated bundling hysteresis (`>= 45‰` disable → `depth = 1`, `<= 15‰` re-enable, hold in `16..=44‰`) in `host-engine/src/lib.rs` reading lock-free `max_client_true_loss_permille` (skips `clients.lock()` when tripped); wired live `HostEngine::set_cinema_sync_active` from `lipsync_state` / `VlcHttpBridge::is_connected` in `desktop-gui/src/main.rs` | Unwired Cinema Sync + un-gated `depth = 4` bursts (`20–190 ms` gaps at 5–10% loss) → live edge-triggered Cinema Sync flag + automatic fallback to `depth = 1` on harsh Wi-Fi | **APPROVED**; Kani `prove_bundle_loss_gate_hysteresis_and_depth_cap`: **`0 of 7 failed`**; `zero_alloc_hotpath`: PASS |
+| **W8-2** | `b8f4d47` | Opt-in `Speaker-Bleed Ducking` toggle + config persistence (`phone_rx_speaker_bleed_ducking`, default `false`) inside `Advanced Mic Processing` drawer (`desktop-gui/src/{main,settings,os_worker,host_views,tests}.rs`), gated on `VirtualMicForCalls` with `"Bleed Duck"` summary pill | Engine-only ducker (no UI) → persistent desktop toggle synced on start/restart; legacy configs default `false` | **APPROVED** (0 blocking; 2 low maintenance notes on redundant `remote_config_gen` pull and inline pill helper) |
+| **W8-3** | `dd39684` | Collision-free consecutive Phone Mic `stream_epoch` (`LAST_MIC_STREAM_EPOCH: AtomicU8` + bijective `next_unique_stream_epoch` via `try_update`) in `android-jni/src/{party_tx,tests}.rs` | `1/255` (`~0.39%`) consecutive-restart collision fallback to 1.5 s idle reset → **`0%`** consecutive collisions (exhaustive `65,536` pairs tested) | **APPROVED**; Kani `kani_next_unique_stream_epoch`: **`0 of 9 failed` (`6/6` covers)**; Miri: PASS |
+| **W8-4** | `f13c493` | Deep-cushion backlog trim tightening (`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES = 48.0`, margin `(pkt + 2.0).clamp(4.0, 6.0).max(hal_burst_sf + 1.0)`, `trigger_extra = 2.0`) + `rx_silence`-gated `scan_shield` escalation in `client-engine/src/{clock_sync,rx_core}.rs` | **`wifi_loss_30pct`:** `tgt_max` `275.0 → 175.0 ms` (**`-100.0 ms`**), `p50/p95/p99/max` `239.54/240.02/249.10/249.12 → 197.52 ms` (**`-42.0 to -51.6 ms`**), `plc` `916 (130/786) → 892 (146/746)` (**`-40` gap PLC**), `silence_gaps` `677.5 → 637.5 ms`, `SNR` `+0.30 dB`, `SegMinSNR` `+3.17 dB`. **`wifi_harsh_smart_auto_music_like`:** `p95/tail_p50` `180.35/180.29 → 167.85/167.79 ms` (**`-12.50 ms`**), `TrackedSNR` `+0.22 dB`. **`wifi_ap_clump_184`:** `p50/p95/p99/max` **`-5.00 ms`**. **`wifi_bt_a2dp_coex_torture` & `wifi_mesh_roaming_blackout`:** identical. All 5: `0` xruns, `0/0` clicks, `0` clipped | Audited directly; `zero_alloc_rx_hotpath`: PASS; `ci_quality_gate`: 23/23 PASS *(minor non-blocking doc comment typo: `36 sf` vs `48.0 sf` constant)* |
+| **W8-5** | `1c316a0`, `2971f86` | Cycle 1 (`40bcff7` / `1c316a0`) was **`REJECTED_REGRESSION`** by independent A/B verifier (`soft_limit_quiet` `-28.1%`, but `soft_limit_hot` **`+10.3% to +18.8%`** from resetting `i = 0`). Cycle 2 (`71949d9` / `2971f86`) breaks early in AVX-512F/AVX2 read-only scan and resumes limiting at failing index `i`; tightened exact `to_bits()` assertions | `soft_limit_quiet`: `16.0 → 14.9 ns` (**`-6.9%`**, zero dirty writebacks). `soft_limit_hot`: `78.4` (C1) → **`67.6 ns`** (C2, regression eliminated vs `66.0–67.2 ns` baseline) | Cycle 1 **`REJECTED_REGRESSION`** → Cycle 2 fixed + `331/331` tests & `clippy -D warnings` clean; Miri PASS on `w8_5_soft_limit_post_resample_bit_exact_and_edges` |
+
+#### Final Wave 8 Workspace Gate (`exp/audio-peak` @ `2971f86`)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (0 warnings, 0 errors)**
+- `cargo test --release -p audioshare-protocol --lib`: **331 passed, 0 failed** (20 ignored benches)
+- `cargo test --release -p audioshare-host-engine --lib`: **300 passed, 0 failed** (`299/300` parallel + `test_web_listener_tcp_loopback_http_ws_and_pcm16_frame` `1/1` single-threaded after transient `EINTR`)
+- `cargo test --release -p audioshare-host-engine --test zero_alloc_hotpath`: **1 passed, 0 failed** (`0.02s`)
+- `cargo test --release -p audioshare-client-engine --lib`: **195 passed, 0 failed** (1 ignored bench)
+- `cargo test --release -p audioshare-client-engine --test zero_alloc_rx_hotpath`: **1 passed, 0 failed** (`0.03s`)
+- `cargo test --release -p audioshare-android-jni --lib`: **99 passed, 0 failed**
+- `cargo test --release -p audioshare-desktop-gui --bins`: **122 passed, 0 failed**
+- `cargo test --release -p audioshare-sim-tests --test ci_quality_gate -- --nocapture --test-threads=1`: **23 passed, 0 failed** (`18.85s`; `resampler_unity=36.6 ns`, `crc16=2.4 ns`, `wsola_plc=169.2 ns`, `encode_lossless=96.0 ns`)
+- `cargo test --release -p audioshare-sim-tests --test exp_bundled_loss_sims`: **1 passed, 0 failed** (`1.00s`)
+- `cargo test --release -p audioshare-sim-tests --test exp_lipsync_drift_sims`: **1 passed, 0 failed** (`0.00s`)
+- `cargo test --release -p audioshare-sim-tests --test exp_phone_mic_uplink_sims`: **3 passed, 0 failed** (`0.01s`)
+- **Total:** **1,077 passed, 0 failed, 0 clippy warnings** (plus Android Kotlin files remain static-only; no local Gradle/Android SDK in VM).
