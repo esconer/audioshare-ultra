@@ -275,10 +275,20 @@ impl BauerCrossfeedFilter {
                     unsafe {
                         self.process_steady_avx2_fma(&mut stereo[..n_frames * 2]);
                     }
+                    if stereo.len() % 2 == 1 {
+                        if let Some(last) = stereo.last_mut() {
+                            *last = sanitize_audio_sample(*last);
+                        }
+                    }
                     return;
                 }
             }
             self.process_steady_scalar(stereo);
+            if stereo.len() % 2 == 1 {
+                if let Some(last) = stereo.last_mut() {
+                    *last = sanitize_audio_sample(*last);
+                }
+            }
             return;
         }
 
@@ -322,6 +332,11 @@ impl BauerCrossfeedFilter {
             }
 
             self.idx = (self.idx + 1) & 15;
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
         }
         if !enabled && self.wet_mix <= 1.0e-5 {
             self.wet_mix = 0.0;
@@ -732,6 +747,11 @@ impl StereoBiquad {
                 let d = 1.0 - w;
                 frame[0] = in_l * d + out_l * w;
                 frame[1] = in_r * d + out_r * w;
+            }
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
             }
         }
 
@@ -1322,6 +1342,11 @@ impl NightModeCompressor {
             frame[0] = (l * self.gain_env).clamp(-0.98, 0.98);
             frame[1] = (r * self.gain_env).clamp(-0.98, 0.98);
         }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
         if (self.gain_env - 1.0).abs() <= 1.0e-4 {
             self.gain_env = 1.0;
             self.env = 0.0;
@@ -1552,10 +1577,20 @@ impl NightModeCompressor {
                 }
                 self.env = env;
                 self.gain_env = gain_env;
+                if stereo.len() % 2 == 1 {
+                    if let Some(last) = stereo.last_mut() {
+                        *last = sanitize_audio_sample(*last);
+                    }
+                }
                 return;
             }
         }
         self.process_in_place_scalar(stereo);
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
     }
 }
 
@@ -2873,6 +2908,11 @@ impl MicRumbleAndNoiseGate {
             frame[0] = hp_l;
             frame[1] = hp_r;
         }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
 
         self.hp_x1_l = hp_x1_l;
         self.hp_y1_l = hp_y1_l;
@@ -2908,6 +2948,11 @@ impl MicRumbleAndNoiseGate {
                 gain += 0.01 * (1.0 - gain);
                 frame[0] = (s_l * gain).clamp(-16.0, 16.0);
                 frame[1] = (s_r * gain).clamp(-16.0, 16.0);
+            }
+            if stereo.len() % 2 == 1 {
+                if let Some(last) = stereo.last_mut() {
+                    *last = sanitize_audio_sample(*last);
+                }
             }
             if (gain - 1.0).abs() < 1.0e-4 {
                 gain = 1.0;
@@ -3001,6 +3046,11 @@ impl MicRumbleAndNoiseGate {
             frame[0] = (s_l * total_gain).clamp(-16.0, 16.0);
             frame[1] = (s_r * total_gain).clamp(-16.0, 16.0);
         }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
+        }
 
         self.gate_env = gate_env;
         self.noise_floor_env = noise_floor;
@@ -3019,6 +3069,11 @@ impl MicRumbleAndNoiseGate {
             let s_r = sanitize_audio_sample(frame[1]);
             frame[0] = (s_l * g).clamp(-16.0, 16.0);
             frame[1] = (s_r * g).clamp(-16.0, 16.0);
+        }
+        if stereo.len() % 2 == 1 {
+            if let Some(last) = stereo.last_mut() {
+                *last = sanitize_audio_sample(*last);
+            }
         }
     }
 
@@ -6780,5 +6835,74 @@ mod tests {
             gate.current_agc_gain(),
             gain_before
         );
+    }
+
+    #[test]
+    fn stereo_filters_sanitize_trailing_odd_non_finite_sample() {
+        let mut cf = BauerCrossfeedFilter::new();
+        let mut odd = vec![0.1f32; 21];
+        odd[20] = f32::NAN;
+        cf.process_with_enable(&mut odd, true);
+        assert!(odd[20].is_finite() && odd[20] == 0.0);
+        // Steady-state path (>= 8 frames)
+        cf.wet_mix = 1.0;
+        odd[20] = f32::INFINITY;
+        cf.process_with_enable(&mut odd, true);
+        assert!(odd[20].is_finite() && odd[20] == 0.0);
+
+        let mut nm = NightModeCompressor::new();
+        let mut odd_nm = vec![0.2f32; 21];
+        odd_nm[20] = f32::NEG_INFINITY;
+        nm.process_in_place(&mut odd_nm);
+        assert!(odd_nm[20].is_finite() && odd_nm[20] == 0.0);
+
+        let mut gate = MicRumbleAndNoiseGate::new();
+        let mut odd_hp = vec![0.1f32; 5];
+        odd_hp[4] = f32::NAN;
+        gate.process_highpass_only(&mut odd_hp);
+        assert!(odd_hp[4].is_finite() && odd_hp[4] == 0.0);
+
+        let mut odd_gate = vec![0.1f32; 5];
+        odd_gate[4] = f32::INFINITY;
+        gate.process_gate_and_agc(&mut odd_gate, MicPickupMode::Auto, -45, None);
+        assert!(odd_gate[4].is_finite() && odd_gate[4] == 0.0);
+
+        let mut odd_frozen = vec![0.1f32; 5];
+        odd_frozen[4] = f32::NAN;
+        gate.apply_frozen_gain(&mut odd_frozen);
+        assert!(odd_frozen[4].is_finite() && odd_frozen[4] == 0.0);
+
+        // Raw ramp path (after non-unity last_total_gain from Auto above)
+        let mut odd_raw = vec![0.1f32; 5];
+        odd_raw[4] = f32::NAN;
+        gate.process_gate_and_agc(&mut odd_raw, MicPickupMode::Raw, -45, None);
+        assert!(odd_raw[4].is_finite() && odd_raw[4] == 0.0);
+
+        // Short odd buffers (< 8 frames) deterministically exercise scalar paths on AVX2 hosts.
+        let mut odd_cf_scalar = vec![0.1f32; 5];
+        odd_cf_scalar[4] = f32::NAN;
+        cf.wet_mix = 1.0;
+        cf.process_with_enable(&mut odd_cf_scalar, true);
+        assert!(odd_cf_scalar[4].is_finite() && odd_cf_scalar[4] == 0.0);
+
+        let mut odd_nm_scalar = vec![0.2f32; 5];
+        odd_nm_scalar[4] = f32::INFINITY;
+        nm.process_in_place(&mut odd_nm_scalar);
+        assert!(odd_nm_scalar[4].is_finite() && odd_nm_scalar[4] == 0.0);
+
+        // NightModeCompressor disabled ramp-down path.
+        nm.gain_env = 0.5;
+        let mut odd_nm_ramp = vec![0.2f32; 5];
+        odd_nm_ramp[4] = f32::NAN;
+        nm.process_with_enable(&mut odd_nm_ramp, false);
+        assert!(odd_nm_ramp[4].is_finite() && odd_nm_ramp[4] == 0.0);
+
+        // StereoBiquad ramp/slew path.
+        let mut bq = StereoBiquad::passthrough();
+        bq.set_peaking_eq(1000.0, 1.0, 6.0);
+        let mut odd_eq_slew = vec![0.1f32; 5];
+        odd_eq_slew[4] = f32::NEG_INFINITY;
+        bq.process_stereo_in_place(&mut odd_eq_slew);
+        assert!(odd_eq_slew[4].is_finite() && odd_eq_slew[4] == 0.0);
     }
 }
