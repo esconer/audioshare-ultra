@@ -1,13 +1,12 @@
-name: Deploy GitHub Pages Site
+name: Deploy GitHub Pages
 
 on:
   push:
-    branches:
-      - main
+    branches: ["main"]
     paths:
       - "site/**"
-      - "assets/screenshots/**"
       - "assets/icons/**"
+      - "assets/screenshots/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -17,8 +16,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -27,20 +26,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup GitHub Pages
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install site dependencies & build SolidJS v2 + Three.js + Tailwind v4
+        working-directory: site
+        run: |
+          bun install
+          bun run build
+
+      - name: Assemble GitHub Pages artifact with shared assets
+        run: |
+          rm -rf _site
+          mkdir -p _site/assets/icons _site/assets/screenshots
+          cp -r site/dist/. _site/
+          touch _site/.nojekyll
+          cp -r assets/icons/. _site/assets/icons/
+          cp -r assets/screenshots/. _site/assets/screenshots/
+
+      - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      - name: Assemble static site artifact
-        run: |
-          mkdir -p _site/assets
-          cp -r site/. _site/
-          cp -r assets/icons _site/assets/icons
-          cp -r assets/screenshots _site/assets/screenshots
-
-      - name: Upload Pages artifact
+      - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: "_site"
 
   deploy:
     environment:

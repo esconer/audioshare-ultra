@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg: #05080f;
+  --bg-elevated: rgba(11, 17, 29, 0.72);
+  --bg-solid: #0b111d;
+  --bg-panel: rgba(13, 21, 36, 0.82);
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.3);
+  --text: #f1f5f9;
+  --text-muted: #94a3b8;
+  --text-dim: #64748b;
+  --emerald: #34d399;
+  --cyan: #38bdf8;
+  --amber: #f59e0b;
+  --glass-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  --grid-line: rgba(56, 189, 248, 0.05);
+}
+
+[data-theme="light"] {
+  --bg: #ecece6;
+  --bg-elevated: rgba(248, 248, 244, 0.82);
+  --bg-solid: #f7f7f2;
+  --bg-panel: rgba(255, 255, 252, 0.88);
+  --border: rgba(15, 23, 42, 0.13);
+  --border-strong: rgba(15, 23, 42, 0.26);
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --emerald: #059669;
+  --cyan: #0284c7;
+  --amber: #d97706;
+  --glass-shadow: 0 20px 48px rgba(15, 23, 42, 0.1);
+  --grid-line: rgba(15, 23, 42, 0.045);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    overflow-x: clip;
+    transition: background-color 0.35s ease, color 0.35s ease;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  section[id] {
+    scroll-margin-top: 88px;
+  }
+}
+
+/* Anodized Hardware Glass Surfaces */
+.hardware-glass {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: var(--glass-shadow);
+}
+
+.hardware-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: var(--glass-shadow);
+}
+
+.studio-grid-overlay {
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 56px 56px;
+}
+
+.text-signal-gradient {
+  background: linear-gradient(110deg, var(--cyan) 0%, var(--emerald) 55%, #a7f3d0 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+[data-theme="light"] .text-signal-gradient {
+  background: linear-gradient(110deg, #0369a1 0%, #059669 65%, #0d9488 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Tactile Hardware Fader Sliders */
+.eq-fader {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  outline: none;
+  cursor: pointer;
+}
+
+.eq-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--emerald), var(--cyan));
+  border: 2px solid var(--bg-solid);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.5);
+  transition: transform 0.15s ease;
+}
+
+.eq-fader::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+.eq-fader::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, var(--emerald), var(--cyan));
+  border: 2px solid var(--bg-solid);
+}
+
+/* Sleek horizontal scrollbars */
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+}
+.thin-scroll::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 999px;
+}
+
+/* Subtle 3D Hover Tilt for Hardware Showcase */
+.stage-perspective {
+  perspective: 1400px;
+}
+.stage-tilt {
+  transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease;
+  transform-style: preserve-3d;
+}
+.stage-tilt:hover {
+  transform: rotateX(1.5deg) rotateY(-1.8deg) translateY(-2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .stage-tilt:hover {
+    transform: none;
+  }
+}
