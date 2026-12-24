@@ -992,7 +992,7 @@ pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 /// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal`.
 ///
 /// Below [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`] preserves the full low-latency
-/// 2-packet + 2 + 3 sf hysteresis untouched. At or above 36 sf (deep-cushion /
+/// 2-packet + 2 + 3 sf hysteresis untouched. At or above 48.0 sf (deep-cushion /
 /// scan-shield regime), tightens margin to `pkt + 2 sf` (clamped to `[4.0, 6.0]`,
 /// floored at `hal_burst_sf + 1.0`) and `trigger_extra` to `2.0 sf` (`5.0 ms`).
 #[inline]

@@ -6088,7 +6088,11 @@ fn test_web_listener_tcp_loopback_http_ws_and_pcm16_frame() {
     let mut header_buf = Vec::new();
     let mut byte = [0u8; 1];
     while !header_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = ws.read(&mut byte).expect("read ws handshake");
+        let n = match ws.read(&mut byte) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read ws handshake: {e}"),
+        };
         assert!(n > 0, "unexpected EOF in ws handshake");
         header_buf.push(byte[0]);
     }

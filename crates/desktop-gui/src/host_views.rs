@@ -1599,8 +1599,6 @@ impl AudioShareApp {
                         self.phone_rx_pickup_mode = mic.pickup_mode();
                         self.phone_rx_gate_threshold_db = mic.gate_threshold_db();
                         self.phone_rx_rnnoise = mic.is_rnnoise_enabled();
-                        self.phone_rx_speaker_bleed_ducking =
-                            mic.is_speaker_bleed_ducking_enabled();
                         self.save_persistent_config();
                     }
                 }
