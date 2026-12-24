@@ -3447,12 +3447,47 @@ fn test_client_transport_badge_distinguishes_adb_and_tether() {
     let wifi_ip: IpAddr = "192.168.1.50".parse().unwrap();
     let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
     let adb_v6: IpAddr = "::1".parse().unwrap();
+    let adb_v4_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
     let tether_legacy: IpAddr = "192.168.42.129".parse().unwrap();
     let tether_android11: IpAddr = "10.42.0.55".parse().unwrap();
 
     assert_eq!(client_transport_badge(false, wifi_ip), "Wi-Fi");
     assert_eq!(client_transport_badge(true, adb_v4), "USB · ADB");
     assert_eq!(client_transport_badge(true, adb_v6), "USB · ADB");
+    assert_eq!(client_transport_badge(true, adb_v4_mapped), "USB · ADB");
     assert_eq!(client_transport_badge(true, tether_legacy), "USB · Tether");
     assert_eq!(client_transport_badge(true, tether_android11), "USB · Tether");
+}
+
+#[test]
+fn test_activate_cinematic_mode_bind_failure_preserves_error_and_pipewire_sync() {
+    let blocker = std::net::TcpListener::bind(("127.0.0.1", DEFAULT_LIPSYNC_SYNC_PORT))
+        .expect("bind blocker on DEFAULT_LIPSYNC_SYNC_PORT");
+
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.vlc_auto_sync = false;
+    app.activate_cinematic_mode();
+
+    assert!(app.lipsync_server.is_none());
+    assert!(app.vlc_bridge.is_none());
+    let toast_msg = app
+        .toast
+        .as_ref()
+        .map(|(m, _)| m.as_str())
+        .expect("error toast should be set");
+    assert!(
+        toast_msg.contains("unavailable"),
+        "expected bind error toast, got: {toast_msg}"
+    );
+    assert!(
+        !toast_msg.contains("Cinematic Mode active"),
+        "error toast must not be overwritten: {toast_msg}"
+    );
+    assert!(
+        !app.should_suppress_pipewire_lipsync_now(),
+        "PipeWire lip-sync must not be suppressed when neither lipsync_server nor vlc_bridge is active"
+    );
+
+    drop(blocker);
 }

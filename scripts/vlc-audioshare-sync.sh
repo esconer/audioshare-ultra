@@ -32,13 +32,16 @@ set_vlc_delay_ms() {
   local val
   val="$(ms_to_seconds "$delay_ms")"
   if [[ -n "$VLC_HTTP_PASSWORD" ]]; then
-    curl -fsS --max-time 0.3 -u ":${VLC_HTTP_PASSWORD}" \
-      "${VLC_HTTP_URL}/requests/status.xml?command=audiodelay&val=${val}" >/dev/null || true
+    if curl -fsS --max-time 0.3 -u ":${VLC_HTTP_PASSWORD}" \
+      "${VLC_HTTP_URL}/requests/status.xml?command=audiodelay&val=${val}" >/dev/null 2>&1; then
+      last_delay_ms="$delay_ms"
+    fi
   else
-    curl -fsS --max-time 0.3 \
-      "${VLC_HTTP_URL}/requests/status.xml?command=audiodelay&val=${val}" >/dev/null || true
+    if curl -fsS --max-time 0.3 \
+      "${VLC_HTTP_URL}/requests/status.xml?command=audiodelay&val=${val}" >/dev/null 2>&1; then
+      last_delay_ms="$delay_ms"
+    fi
   fi
-  last_delay_ms="$delay_ms"
 }
 
 cleanup() {

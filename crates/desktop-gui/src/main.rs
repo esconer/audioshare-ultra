@@ -1236,6 +1236,12 @@ impl AudioShareApp {
         self.save_persistent_config();
     }
 
+    pub(crate) fn should_suppress_pipewire_lipsync_now(&self) -> bool {
+        cinema_sync::should_suppress_pipewire_lipsync(
+            self.cinematic_mode && (self.lipsync_server.is_some() || self.vlc_bridge.is_some()),
+        )
+    }
+
     pub(crate) fn activate_cinematic_mode(&mut self) {
         if !self.enable_media_lipsync_server {
             return;
@@ -1247,9 +1253,11 @@ impl AudioShareApp {
         self.mpv_script_installed_cache = cinema_sync::is_mpv_script_installed();
         self.sync_cinema_lipsync_services();
         self.save_persistent_config();
-        self.show_toast(format!(
-            "Cinematic Mode active (127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT})"
-        ));
+        if self.lipsync_server.is_some() {
+            self.show_toast(format!(
+                "Cinematic Mode active (127.0.0.1:{DEFAULT_LIPSYNC_SYNC_PORT})"
+            ));
+        }
     }
 
     /// Render the compact Balanced / Gaming / Audiophile (+ opt-in Cinematic) preset strip.
@@ -1798,7 +1806,7 @@ impl eframe::App for AudioShareApp {
             }
 
             let target_lipsync = if self.auto_bt_video_lipsync
-                && !cinema_sync::should_suppress_pipewire_lipsync(self.cinematic_mode)
+                && !self.should_suppress_pipewire_lipsync_now()
             {
                 total_lipsync_ms
             } else {

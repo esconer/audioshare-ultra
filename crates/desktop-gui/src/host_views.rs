@@ -1974,7 +1974,7 @@ impl AudioShareApp {
 pub(crate) fn client_transport_badge(is_usb: bool, ip: std::net::IpAddr) -> &'static str {
     if !is_usb {
         "Wi-Fi"
-    } else if ip.is_loopback() {
+    } else if ip.to_canonical().is_loopback() {
         "USB · ADB"
     } else {
         "USB · Tether"

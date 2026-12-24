@@ -246,17 +246,40 @@ pub(crate) fn shell_quote_posix(arg: &str) -> String {
     out
 }
 
-/// Windows command-line double-quoted argument escaping (escapes `"` and `%`).
+/// Windows command-line double-quoted argument escaping (escapes `\`, `"`, and `%`).
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn shell_quote_windows(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
+    let mut backslashes = 0usize;
     for ch in arg.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '%' => out.push_str("%%"),
-            _ => out.push(ch),
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            '%' => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push_str("%%");
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
         }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
     }
     out.push('"');
     out
@@ -506,6 +529,9 @@ mod tests {
         assert_eq!(shell_quote_posix("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
         assert_eq!(shell_quote_posix("$(whoami)"), "'$(whoami)'");
         assert_eq!(shell_quote_windows("a\"b%PATH%"), "\"a\\\"b%%PATH%%\"");
+        assert_eq!(shell_quote_windows("pass\\"), "\"pass\\\\\"");
+        assert_eq!(shell_quote_windows("a\\\"b"), "\"a\\\\\\\"b\"");
+        assert_eq!(shell_quote_windows("a\\\\b"), "\"a\\\\b\"");
         let cmd = vlc_launch_command(8080, "p'w;echo");
         assert!(cmd.contains("--http-password 'p'\\''w;echo'"));
         assert_eq!(effective_vlc_password("   "), DEFAULT_VLC_HTTP_PASSWORD);
