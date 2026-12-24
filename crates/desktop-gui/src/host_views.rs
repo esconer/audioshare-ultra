@@ -982,7 +982,7 @@ impl AudioShareApp {
                                 } else {
                                     egui::Color32::from_rgb(239, 68, 68)
                                 };
-                                let badge = if c.is_usb { "USB" } else { "Wi-Fi" };
+                                let badge = client_transport_badge(c.is_usb, c.addr.ip());
                                 let badge_bg = uw::with_alpha(p.sig_cyan, 30);
                                 let m_lbl = if c.muted { "M · MUTED" } else { "M" };
                                 let tight_strip = ui.available_width() < 360.0;
@@ -1968,5 +1968,15 @@ impl AudioShareApp {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(desc).size(11.5).color(p.muted_text));
             });
+    }
+}
+
+pub(crate) fn client_transport_badge(is_usb: bool, ip: std::net::IpAddr) -> &'static str {
+    if !is_usb {
+        "Wi-Fi"
+    } else if ip.is_loopback() {
+        "USB · ADB"
+    } else {
+        "USB · Tether"
     }
 }

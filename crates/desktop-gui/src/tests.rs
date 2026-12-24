@@ -3438,3 +3438,21 @@ fn test_phone_rx_pickup_mode_and_gate_threshold_persistence_and_clamping() {
     assert_eq!(legacy.phone_rx_gate_threshold_db, MIC_GATE_THRESHOLD_DEFAULT_DB);
     assert!(!legacy.phone_rx_speaker_bleed_ducking);
 }
+
+#[test]
+fn test_client_transport_badge_distinguishes_adb_and_tether() {
+    use crate::host_views::client_transport_badge;
+    use std::net::IpAddr;
+
+    let wifi_ip: IpAddr = "192.168.1.50".parse().unwrap();
+    let adb_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let adb_v6: IpAddr = "::1".parse().unwrap();
+    let tether_legacy: IpAddr = "192.168.42.129".parse().unwrap();
+    let tether_android11: IpAddr = "10.42.0.55".parse().unwrap();
+
+    assert_eq!(client_transport_badge(false, wifi_ip), "Wi-Fi");
+    assert_eq!(client_transport_badge(true, adb_v4), "USB · ADB");
+    assert_eq!(client_transport_badge(true, adb_v6), "USB · ADB");
+    assert_eq!(client_transport_badge(true, tether_legacy), "USB · Tether");
+    assert_eq!(client_transport_badge(true, tether_android11), "USB · Tether");
+}
