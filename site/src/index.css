@@ -1,133 +1,167 @@
 @import "tailwindcss";
-@import "./tokens.css";
+
+:root,
+[data-theme="dark"] {
+  --bg: #040507;
+  --surface: rgba(8, 10, 14, 0.84);
+  --surface-solid: #0a0c12;
+  --surface-alt: #10141e;
+  --hover-bg: rgba(244, 243, 238, 0.045);
+  --line: rgba(244, 243, 238, 0.14);
+  --line-strong: rgba(244, 243, 238, 0.34);
+  --ink: #f4f3ee;
+  --ink-muted: #9fa4b0;
+  --ink-dim: #646a77;
+  --signal: #ff4d00;      /* Braun / Teenage Engineering hardware vermilion */
+  --phosphor: #00e599;    /* Tektronix oscilloscope phosphor green */
+  --usb: #38bdf8;         /* Wired USB lossless ice-cyan */
+  --warn: #f59e0b;        /* Warm-standby failover amber */
+  --meter-off: rgba(244, 243, 238, 0.08);
+  --grid-dot: rgba(244, 243, 238, 0.045);
+}
+
+[data-theme="light"] {
+  --bg: #f3f0e8;          /* Braun technical manual warm drafting paper */
+  --surface: rgba(243, 240, 232, 0.88);
+  --surface-solid: #e8e4d8;
+  --surface-alt: #ded9cb;
+  --hover-bg: rgba(17, 19, 21, 0.055);
+  --line: rgba(17, 19, 21, 0.16);
+  --line-strong: rgba(17, 19, 21, 0.42);
+  --ink: #111315;
+  --ink-muted: #464a52;
+  --ink-dim: #6e727c;
+  --signal: #d93d00;
+  --phosphor: #007d53;
+  --usb: #02679e;
+  --warn: #b45309;
+  --meter-off: rgba(17, 19, 21, 0.09);
+  --grid-dot: rgba(17, 19, 21, 0.06);
+}
+
+[hidden] {
+  display: none !important;
+}
 
 @layer base {
   html {
-    background-color: var(--bg-canvas);
-    color: var(--text-ink);
-    font-family: var(--font-sans);
-    -webkit-tap-highlight-color: transparent;
-    -webkit-text-size-adjust: 100%;
     scroll-behavior: smooth;
-    overscroll-behavior-x: none;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
 
   body {
     margin: 0;
-    min-height: 100svh;
-    background-color: var(--bg-canvas);
-    color: var(--text-ink);
+    background: var(--bg);
+    color: var(--ink);
     overflow-x: clip;
-    transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
+    transition: background-color 0.25s ease, color 0.25s ease;
   }
 
-  button,
-  a,
-  [role="button"] {
-    touch-action: manipulation;
+  .font-display {
+    font-family: "Syne", "Space Grotesk", sans-serif;
   }
 
-  button,
-  [role="button"] {
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
 
-  :focus-visible {
-    outline: 2px solid var(--accent-primary);
-    outline-offset: 3px;
+  section[id] {
+    scroll-margin-top: 52px;
   }
 }
 
-.font-editorial {
-  font-family: var(--font-serif);
-  font-weight: 400;
-  letter-spacing: -0.02em;
+/* Raw Architectural Hairline Surfaces (Zero AI glassmorphism bubbles) */
+.bench-panel {
+  background: var(--surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+.bench-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--grid-dot) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-dot) 1px, transparent 1px);
+  background-size: 32px 32px;
 }
 
-/* Crisp architectural button — solid ink, zero glow halo */
-.btn-ink {
-  background-color: var(--text-ink);
-  color: var(--bg-canvas);
-  transition: transform 120ms var(--ease-out), opacity 150ms var(--ease-out);
+.hazard-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(255, 77, 0, 0.13) 6px,
+    rgba(255, 77, 0, 0.13) 12px
+  );
 }
 
-.btn-ink:active {
-  transform: scale(0.98);
+.hatch-muted {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 4px,
+    var(--line) 4px,
+    var(--line) 6px
+  );
 }
 
-.btn-signal {
-  background-color: var(--accent-primary);
-  color: var(--accent-on-primary);
-  transition: transform 120ms var(--ease-out), background-color 150ms var(--ease-out);
+.scanline-overlay {
+  background-image: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.022) 50%,
+    transparent 50%
+  );
+  background-size: 100% 4px;
 }
 
-.btn-signal:active {
-  transform: scale(0.98);
+[data-theme="light"] .scanline-overlay {
+  background-image: linear-gradient(
+    to bottom,
+    rgba(17, 19, 21, 0.02) 50%,
+    transparent 50%
+  );
 }
 
-.btn-wire {
-  background-color: transparent;
-  color: var(--text-ink);
-  border: 1px solid var(--line-strong);
-  transition: transform 120ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.thin-scroll::-webkit-scrollbar {
+  height: 5px;
+  width: 5px;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
 }
 
-.btn-wire:active {
-  transform: scale(0.98);
+@keyframes cordFlash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
-/* Hairline editorial ledger row */
-.ledger-row {
-  border-top: 1px solid var(--line);
-  transition: background-color 180ms var(--ease-out);
+@keyframes ledPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.88); }
 }
 
-.lightbox-backdrop {
-  background-color: rgba(6, 7, 9, 0.94);
+.animate-failover {
+  animation: cordFlash 0.32s ease-in-out 3;
 }
 
-.safe-top {
-  padding-top: max(0.5rem, env(safe-area-inset-top));
-}
-
-.safe-bottom {
-  padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .btn-ink:hover {
-    opacity: 0.88;
-  }
-
-  .btn-signal:hover {
-    background-color: var(--accent-primary-hover);
-  }
-
-  .btn-wire:hover {
-    border-color: var(--text-ink);
-  }
-
-  .ledger-row:hover {
-    background-color: var(--bg-surface);
-  }
+.animate-led {
+  animation: ledPulse 2.2s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
-
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .animate-failover,
+  .animate-led {
+    animation: none;
   }
 }

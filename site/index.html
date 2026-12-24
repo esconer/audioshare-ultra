@@ -2,14 +2,22 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>AudioShare Ultra — 17 ms Between Your PC and Your Phone</title>
-  <meta name="description" content="Sub-17 ms wired USB (ADB &amp; zero-ADB Tethering) and Wi-Fi PC-to-Android audio bridge plus bidirectional RNNoise PC microphone in pure Rust. Free, open source, zero kernel drivers." />
-  <meta name="theme-color" content="#060709" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AUDIOSHARE ULTRA // 17ms PURE-RUST ACOUSTIC BRIDGE</title>
+  <meta name="description" content="Pure-Rust PC-to-Android wireless & USB audio bridge and bidirectional RNNoise PC microphone. Sub-17 ms wired USB with zero-drop Wi-Fi failover, 24-bit lossless, and 11 Kani formal proofs." />
+  <meta name="theme-color" content="#040507" />
   <link rel="icon" type="image/svg+xml" href="./assets/icons/app-icon-studio-bridge.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    try {
+      const saved = localStorage.getItem("audioshare_site_theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    } catch {}
+  </script>
 </head>
 <body>
   <div id="root"></div>
