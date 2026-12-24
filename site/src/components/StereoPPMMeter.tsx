@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, onCleanup } from "solid-js";
+import { dspEngine } from "../audio/dspEngine";
 import type { PresetId } from "../data/content";
 
 export interface StereoPPMMeterProps {
@@ -7,6 +8,7 @@ export interface StereoPPMMeterProps {
   bass: () => number;
   mid: () => number;
   air: () => number;
+  audioActive?: () => boolean;
   compact?: boolean;
 }
 
@@ -28,31 +30,41 @@ export function StereoPPMMeter(props: StereoPPMMeterProps) {
       let pR = 24;
 
       const tick = () => {
-        t += 0.19;
-        const eqLift = (props.bass() * 0.4 + props.mid() * 0.35 + props.air() * 0.25) * 0.38;
-        const base =
-          props.preset() === "audiophile" ? 23 : props.preset() === "gaming" ? 21 : 19;
-        const modL = reducedMotion ? 0 : Math.sin(t * 2.3) * 3.8 + Math.cos(t * 5.1) * 1.9;
-        const modR = reducedMotion ? 0 : Math.sin(t * 2.1 + 0.65) * 3.6 + Math.cos(t * 4.7) * 2.1;
+        const live = dspEngine.getLiveLevels();
+        let l: number;
+        let r: number;
+        let dbVal: string;
 
-        const l = Math.max(6, Math.min(SEGMENTS, Math.round(base + eqLift + modL)));
-        const r = Math.max(6, Math.min(SEGMENTS, Math.round(base + eqLift + modR)));
+        if (live) {
+          l = Math.max(2, Math.min(SEGMENTS, Math.round(live.leftNorm * SEGMENTS)));
+          r = Math.max(2, Math.min(SEGMENTS, Math.round(live.rightNorm * SEGMENTS)));
+          dbVal = live.dbfs.toFixed(1);
+        } else {
+          t += 0.19;
+          const eqLift = (props.bass() * 0.4 + props.mid() * 0.35 + props.air() * 0.25) * 0.38;
+          const base =
+            props.preset() === "audiophile" ? 23 : props.preset() === "gaming" ? 21 : 19;
+          const modL = reducedMotion ? 0 : Math.sin(t * 2.3) * 3.8 + Math.cos(t * 5.1) * 1.9;
+          const modR = reducedMotion ? 0 : Math.sin(t * 2.1 + 0.65) * 3.6 + Math.cos(t * 4.7) * 2.1;
 
-        pL = l >= pL ? l : Math.max(l, pL - 0.35);
-        pR = r >= pR ? r : Math.max(r, pR - 0.35);
+          l = Math.max(6, Math.min(SEGMENTS, Math.round(base + eqLift + modL)));
+          r = Math.max(6, Math.min(SEGMENTS, Math.round(base + eqLift + modR)));
+          const avgNorm = (l + r) / (2 * SEGMENTS);
+          dbVal = (-48 + avgNorm * 46.8).toFixed(1);
+        }
+
+        pL = l >= pL ? l : Math.max(l, pL - 0.45);
+        pR = r >= pR ? r : Math.max(r, pR - 0.45);
 
         setLeftSegs(l);
         setRightSegs(r);
         setPeakL(Math.round(pL));
         setPeakR(Math.round(pR));
-
-        const avgNorm = (l + r) / (2 * SEGMENTS);
-        const dbVal = (-48 + avgNorm * 46.8).toFixed(1);
         setDbfs(dbVal);
       };
 
       tick();
-      const id = window.setInterval(tick, reducedMotion ? 900 : 95);
+      const id = window.setInterval(tick, reducedMotion ? 900 : 60);
       onCleanup(() => window.clearInterval(id));
     }
   );
@@ -67,10 +79,20 @@ export function StereoPPMMeter(props: StereoPPMMeterProps) {
   const indices = Array.from({ length: SEGMENTS }, (_, i) => i);
 
   return (
-    <div class={props.compact ? "space-y-1.5" : "border border-[var(--line)] bg-[var(--surface-solid)] p-3.5 sm:p-4 space-y-2"}>
+    <div
+      class={
+        props.compact
+          ? "space-y-1.5"
+          : "border border-[var(--line)] bg-[var(--surface-solid)] p-3.5 sm:p-4 space-y-2"
+      }
+    >
       <div class="flex items-center justify-between font-mono text-[10px] tracking-[0.12em]">
         <span class="text-[var(--ink-dim)]">
-          {props.compact ? "32-SEG PPM/VU" : "CALIBRATED 32-SEGMENT STEREO PPM/VU"}
+          {props.audioActive?.()
+            ? "LIVE WEB AUDIO DSP · PPM/VU"
+            : props.compact
+              ? "32-SEG PPM/VU"
+              : "CALIBRATED 32-SEGMENT STEREO PPM/VU"}
         </span>
         <span class="text-[var(--phosphor)] font-bold">
           {dbfs()} dBFS {props.usbPlugged() ? "· 24-BIT" : "· OPUS"}

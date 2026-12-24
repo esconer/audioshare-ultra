@@ -1,6 +1,9 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { AcousticField3D } from "./components/AcousticField3D";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Component } from "solid-js";
+import type { AcousticField3DProps } from "./components/AcousticField3D";
+import { dspEngine } from "./audio/dspEngine";
 import { DirectDragEQ } from "./components/DirectDragEQ";
+import { LatencyTapPad } from "./components/LatencyTapPad";
+import { RoomStage2D } from "./components/RoomStage2D";
 import { StereoPPMMeter } from "./components/StereoPPMMeter";
 import {
   ANDROID_SHOTS,
@@ -14,6 +17,8 @@ import {
   type PresetId,
   type ScreenshotItem,
 } from "./data/content";
+
+
 
 const REPO = "esconer/audioshare-ultra";
 const BRAND_ICON = "./assets/icons/app-icon-studio-bridge.svg";
@@ -68,7 +73,7 @@ const LATENCY_BENCHMARKS = [
     label: "BLUETOOTH AAC / SBC HEADPHONES",
     ms: "~180 ms",
     note: "NOTICEABLE LIP-SYNC & FPS AUDIO LAG",
-    widthPct: 54,
+    widthPct: 50,
     color: "var(--ink-dim)",
     solid: false,
   },
@@ -77,7 +82,7 @@ const LATENCY_BENCHMARKS = [
     label: "STANDARD WI-FI CAST / AIRPLAY BUFFER",
     ms: "~1,900 ms",
     note: "2-SECOND BUFFER · UNUSABLE FOR VIDEO",
-    widthPct: 68,
+    widthPct: 66,
     color: "var(--ink-dim)",
     solid: false,
   },
@@ -93,9 +98,15 @@ export function App() {
   const [yankTick, setYankTick] = createSignal(0);
   const [handoffCount, setHandoffCount] = createSignal(0);
 
+  // Live DSP state (wired to both Three.js & Web Audio API)
+  const [audioActive, setAudioActive] = createSignal(false);
+  const [dspTab, setDspTab] = createSignal<"eq" | "stage">("eq");
   const [bass, setBass] = createSignal(3);
   const [mid, setMid] = createSignal(0);
   const [air, setAir] = createSignal(4);
+  const [stageX, setStageX] = createSignal(0.32);
+  const [stageY, setStageY] = createSignal(-0.48);
+  const [crossfeed, setCrossfeed] = createSignal(true);
 
   const [activeModId, setActiveModId] = createSignal(PATCHBAY_MODULES[0].id);
   const [galleryTab, setGalleryTab] = createSignal<"desktop" | "android">("desktop");
@@ -111,11 +122,54 @@ export function App() {
     Record<string, { url: string; name: string; size: string }>
   >({});
   const [copiedId, setCopiedId] = createSignal<string | null>(null);
+  const [Field3D, setField3D] = createSignal<Component<AcousticField3DProps> | null>(null);
+
+  // Lazy-load Three.js 3D Acoustic Field after initial hero paint
+  createEffect(
+    () => undefined,
+    () => {
+      import("./components/AcousticField3D")
+        .then((m) => setField3D(() => m.AcousticField3D))
+        .catch(() => {});
+    }
+  );
+
+  const toggleLiveAudio = () => {
+    if (audioActive()) {
+      dspEngine.stop();
+      setAudioActive(false);
+    } else {
+      const dist = Math.min(1, Math.hypot(stageX(), stageY()));
+      const ok = dspEngine.start(bass(), mid(), air(), stageX(), dist);
+      setAudioActive(ok);
+    }
+  };
+
+  onCleanup(() => {
+    dspEngine.stop();
+  });
+
+  // Push EQ changes to Web Audio API in real time
+  createEffect(
+    () => [bass(), mid(), air()] as const,
+    ([b, m, a]) => {
+      dspEngine.setEQ(b, m, a);
+    }
+  );
+
+  // Push 2D Room Stage & Bauer Crossfeed changes to Web Audio API in real time
+  createEffect(
+    () => [stageX(), stageY(), crossfeed()] as const,
+    ([x, y, cf]) => {
+      dspEngine.setStage(x, Math.min(1, Math.hypot(x, y)), cf);
+    }
+  );
 
   const toggleUsbCord = () => {
     setUsbPlugged((prev) => !prev);
     setYankTick((n) => n + 1);
     setHandoffCount((c) => c + 1);
+    dspEngine.triggerRelayClick();
   };
 
   // Sync theme to <html data-theme="..."> and theme-color meta
@@ -144,6 +198,19 @@ export function App() {
     () => activeShots().find((s) => s.id === selectedShotId()) || activeShots()[0]
   );
   const activePlatform = createMemo(() => PLATFORM_DOWNLOADS[selectedOS()]);
+
+  // 1-Click Direct Hero Download: binds directly to hydrated GitHub Release asset for detectedOS
+  const heroPrimaryArtifact = createMemo(() => {
+    const plat = PLATFORM_DOWNLOADS[detectedOS];
+    const primary = plat.artifacts.find((a) => a.primary) || plat.artifacts[0];
+    const live = hydratedAssets()[primary.slot];
+    return {
+      href: live?.url || "#binaries",
+      external: Boolean(live?.url),
+      label: `DOWNLOAD FOR ${plat.label.toUpperCase()}`,
+      sub: live?.size ? `${primary.format} · ${live.size}` : primary.format,
+    };
+  });
 
   const stepShot = (delta: number) => {
     const list = activeShots();
@@ -276,17 +343,24 @@ export function App() {
 
   return (
     <div class="relative min-h-screen">
-      {/* Persistent Sculptural Three.js 3D Acoustic Terrain & Dual-Conduit Cord-Pull Physics */}
-      <AcousticField3D
-        preset={preset}
-        direction={direction}
-        usbPlugged={usbPlugged}
-        theme={theme}
-        bass={bass}
-        mid={mid}
-        air={air}
-        yankTick={yankTick}
-      />
+      {/* Lazy-Loaded Sculptural Three.js 3D Acoustic Terrain & Dual-Conduit Physics */}
+      <Show when={Field3D()}>
+        {(Comp) => {
+          const Field = Comp();
+          return (
+            <Field
+              preset={preset}
+              direction={direction}
+              usbPlugged={usbPlugged}
+              theme={theme}
+              bass={bass}
+              mid={mid}
+              air={air}
+              yankTick={yankTick}
+            />
+          );
+        }}
+      </Show>
 
       {/* Subtle Anechoic / Drafting Paper Contrast Veil */}
       <div
@@ -295,68 +369,84 @@ export function App() {
         style={{
           background:
             theme() === "dark"
-              ? "linear-gradient(180deg, rgba(4,5,7,0.72) 0%, rgba(4,5,7,0.16) 40%, rgba(4,5,7,0.82) 100%)"
-              : "linear-gradient(180deg, rgba(243,240,232,0.82) 0%, rgba(243,240,232,0.22) 40%, rgba(243,240,232,0.86) 100%)",
+              ? "linear-gradient(180deg, rgba(4,5,7,0.72) 0%, rgba(4,5,7,0.14) 44%, rgba(4,5,7,0.82) 100%)"
+              : "linear-gradient(180deg, rgba(243,240,232,0.82) 0%, rgba(243,240,232,0.2) 44%, rgba(243,240,232,0.86) 100%)",
         }}
       />
 
       {/* TOP 1PX TEKTRONIX TELEMETRY BEZEL */}
       <header class="fixed top-0 inset-x-0 z-40 h-12 border-b border-[var(--line)] bench-panel">
-        <div class="h-full max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center justify-between gap-3">
-          <a href="#top" class="flex items-center gap-2.5 min-w-0">
+        <div class="h-full max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center justify-between gap-2">
+          <a href="#top" class="flex items-center gap-2 min-w-0">
             <img src={BRAND_ICON} alt="" width="24" height="24" class="w-6 h-6 shrink-0" />
             <span class="font-mono text-xs font-bold tracking-[0.14em] truncate">
               AUDIOSHARE ULTRA
             </span>
-            <span class="hidden sm:inline font-mono text-[10px] text-[var(--ink-dim)]">
+            <span class="hidden xl:inline font-mono text-[10px] text-[var(--ink-dim)]">
               // WIRE v3
             </span>
           </a>
 
-          <nav class="hidden md:flex items-center h-full font-mono text-[11px] tracking-[0.12em]">
+          <nav class="hidden lg:flex items-center h-full font-mono text-[11px] tracking-[0.12em]">
             <a
               href="#top"
-              class="h-full px-3.5 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
               01_FIELD
             </a>
             <a
               href="#latency"
-              class="h-full px-3.5 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
               02_LATENCY
             </a>
             <a
               href="#bench"
-              class="h-full px-3.5 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
-              03_EQ+ENGINE
+              03_EQ+STAGE
             </a>
             <a
               href="#contact-sheet"
-              class="h-full px-3.5 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-l border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
               04_CAPTURES
             </a>
             <a
               href="#binaries"
-              class="h-full px-3.5 flex items-center border-x border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
+              class="h-full px-3 flex items-center border-x border-[var(--line)] hover:bg-[var(--hover-bg)] transition"
             >
               05_BINARIES
             </a>
           </nav>
 
-          <div class="flex items-center gap-2">
-            <span class="hidden xl:inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--phosphor)] pr-2">
-              <span class="w-1.5 h-1.5 bg-[var(--phosphor)] animate-led" />
-              DROPPED: 0
-            </span>
+          <div class="flex items-center gap-1.5 sm:gap-2">
+            {/* Opt-In Real Web Audio API Live DSP Toggle */}
+            <button
+              id="header-audio-btn"
+              type="button"
+              onClick={toggleLiveAudio}
+              class={`h-8 px-2 sm:px-2.5 border font-mono text-[10px] font-bold tracking-[0.1em] whitespace-nowrap shrink-0 cursor-pointer transition flex items-center gap-1.5 ${
+                audioActive()
+                  ? "border-[var(--phosphor)] text-[var(--phosphor)] bg-[var(--phosphor)]/15"
+                  : "border-[var(--line-strong)] text-[var(--ink-muted)] hover:border-[var(--phosphor)] hover:text-[var(--ink)]"
+              }`}
+              title="Audition real-time Web Audio API 3-band EQ & 2D Room Stage DSP"
+            >
+              <span
+                class={`w-1.5 h-1.5 ${
+                  audioActive() ? "bg-[var(--phosphor)] animate-led" : "bg-[var(--ink-dim)]"
+                }`}
+              />
+              <span class="hidden sm:inline">{audioActive() ? "DSP: LIVE" : "AUDITION DSP"}</span>
+              <span class="sm:hidden">{audioActive() ? "DSP" : "AUDIO"}</span>
+            </button>
 
             <button
               id="theme-toggle"
               type="button"
               onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-              class="h-8 px-2.5 border border-[var(--line-strong)] font-mono text-[10px] font-bold tracking-[0.12em] hover:border-[var(--signal)] cursor-pointer transition"
+              class="h-8 px-2 sm:px-2.5 border border-[var(--line-strong)] font-mono text-[10px] font-bold tracking-[0.12em] whitespace-nowrap shrink-0 hover:border-[var(--signal)] cursor-pointer transition"
               title="Toggle Anechoic Dark / Braun Paper Light"
             >
               {theme() === "dark" ? "☀ PAPER" : "☾ ANECHOIC"}
@@ -364,7 +454,7 @@ export function App() {
 
             <a
               href="#binaries"
-              class="hidden sm:inline-flex h-8 px-3.5 items-center font-mono text-[11px] font-bold tracking-[0.1em] bg-[var(--signal)] text-white hover:opacity-90 transition"
+              class="hidden sm:inline-flex h-8 px-3 items-center font-mono text-[11px] font-bold tracking-[0.1em] bg-[var(--signal)] text-white hover:opacity-90 transition"
             >
               GET BINARY ↓
             </a>
@@ -374,7 +464,7 @@ export function App() {
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open menu"
-              class="md:hidden h-8 w-8 border border-[var(--line-strong)] font-mono text-xs flex items-center justify-center cursor-pointer"
+              class="lg:hidden h-8 w-8 border border-[var(--line-strong)] font-mono text-xs flex items-center justify-center cursor-pointer"
             >
               ≡
             </button>
@@ -408,10 +498,10 @@ export function App() {
                 01_3D ACOUSTIC FIELD
               </a>
               <a href="#latency" onClick={() => setMobileMenuOpen(false)} class="py-3 border-b border-[var(--line)]">
-                02_LATENCY BENCHMARK
+                02_LATENCY + TAP TEST
               </a>
               <a href="#bench" onClick={() => setMobileMenuOpen(false)} class="py-3 border-b border-[var(--line)]">
-                03_DIRECT-DRAG EQ &amp; ENGINE
+                03_EQ + 2D ROOM STAGE
               </a>
               <a href="#contact-sheet" onClick={() => setMobileMenuOpen(false)} class="py-3 border-b border-[var(--line)]">
                 04_HARDWARE CONTACT SHEET
@@ -435,8 +525,8 @@ export function App() {
         {/* ACT I: FULL-BLEED 3D ACOUSTIC FIELD & PHYSICAL CORD-PULL BENCH */}
         <section id="top" class="min-h-[calc(100svh-3rem)] flex flex-col justify-between border-b border-[var(--line)]">
           {/* Top Editorial Poster Band */}
-          <div class="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-7 sm:pt-10">
-            <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tracking-[0.14em] text-[var(--ink-muted)] pb-3.5 border-b border-[var(--line)]">
+          <div class="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-5 sm:pt-9">
+            <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] sm:text-[11px] tracking-[0.14em] text-[var(--ink-muted)] pb-3 border-b border-[var(--line)]">
               <span>SPEC // 001 — PURE RUST REAL-TIME AUDIO BRIDGE</span>
               <span
                 id="live-transport-badge"
@@ -446,9 +536,9 @@ export function App() {
               </span>
             </div>
 
-            <div class="mt-5 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div class="mt-4 sm:mt-5 grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
               <div class="lg:col-span-8 min-w-0">
-                <h1 class="font-display font-extrabold tracking-[-0.04em] leading-[0.89] text-[clamp(2.85rem,8.4vw,6.8rem)] uppercase">
+                <h1 class="font-display font-extrabold tracking-[-0.04em] leading-[0.89] text-[clamp(2.55rem,8vw,6.4rem)] uppercase">
                   <Show
                     when={usbPlugged()}
                     fallback={
@@ -465,24 +555,25 @@ export function App() {
                   </Show>
                 </h1>
 
-                <div class="mt-4 flex flex-wrap items-center gap-2 font-mono text-[10px] tracking-[0.12em]">
-                  <span class="px-2.5 py-1 border border-[var(--line-strong)] bench-panel text-[var(--ink)]">
-                    WINDOWS · LINUX · ANDROID
+                {/* Compact 2x2 micro-grid on mobile, crisp inline strip on desktop */}
+                <div class="mt-3.5 grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2 font-mono text-[9.5px] sm:text-[10px] tracking-[0.1em]">
+                  <span class="px-2 py-1 border border-[var(--line-strong)] bench-panel text-[var(--ink)] truncate">
+                    WIN · LINUX · ANDROID
                   </span>
-                  <span class="px-2.5 py-1 border border-[var(--line)] bench-panel text-[var(--phosphor)]">
+                  <span class="px-2 py-1 border border-[var(--line)] bench-panel text-[var(--phosphor)] truncate">
                     24-BIT / 48 KHZ LOSSLESS
                   </span>
-                  <span class="px-2.5 py-1 border border-[var(--line)] bench-panel text-[var(--usb)]">
-                    BIDIRECTIONAL RNNOISE MIC
+                  <span class="px-2 py-1 border border-[var(--line)] bench-panel text-[var(--usb)] truncate">
+                    RNNOISE PHONE MIC
                   </span>
-                  <span class="px-2.5 py-1 border border-[var(--line)] bench-panel text-[var(--ink-muted)]">
+                  <span class="px-2 py-1 border border-[var(--line)] bench-panel text-[var(--ink-muted)] truncate">
                     GPL-3.0 · ZERO TELEMETRY
                   </span>
                 </div>
               </div>
 
-              <div class="lg:col-span-4 bench-panel border border-[var(--line-strong)] p-4 sm:p-5 space-y-3.5">
-                <p class="text-sm text-[var(--ink-muted)] leading-relaxed">
+              <div class="lg:col-span-4 bench-panel border border-[var(--line-strong)] p-3.5 sm:p-4 space-y-3">
+                <p class="text-xs sm:text-sm text-[var(--ink-muted)] leading-relaxed">
                   Turn your Android phone into a{" "}
                   <strong class="text-[var(--ink)]">bit-exact 16/24-bit PC speaker</strong> or a{" "}
                   <strong class="text-[var(--ink)]">pure-Rust RNNoise PC microphone</strong> over
@@ -490,48 +581,57 @@ export function App() {
                 </p>
 
                 <div class="grid grid-cols-2 gap-2 font-mono text-[11px]">
-                  <div class="p-2.5 border border-[var(--line)] bg-[var(--surface-solid)]">
-                    <div class="text-[var(--ink-dim)] text-[10px]">LIVE LATENCY</div>
-                    <div id="hero-latency-num" class="text-base font-bold text-[var(--ink)] mt-0.5">
+                  <div class="p-2 border border-[var(--line)] bg-[var(--surface-solid)]">
+                    <div class="text-[var(--ink-dim)] text-[9.5px]">LIVE LATENCY</div>
+                    <div id="hero-latency-num" class="text-sm sm:text-base font-bold text-[var(--ink)] mt-0.5">
                       {liveLatencyMs()}
                     </div>
                   </div>
-                  <div class="p-2.5 border border-[var(--line)] bg-[var(--surface-solid)]">
-                    <div class="text-[var(--ink-dim)] text-[10px]">VERIFIED</div>
-                    <div class="text-base font-bold text-[var(--phosphor)] mt-0.5">11 KANI</div>
+                  <div class="p-2 border border-[var(--line)] bg-[var(--surface-solid)]">
+                    <div class="text-[var(--ink-dim)] text-[9.5px]">VERIFIED</div>
+                    <div class="text-sm sm:text-base font-bold text-[var(--phosphor)] mt-0.5">
+                      11 KANI
+                    </div>
                   </div>
                 </div>
 
-                {/* Live Compact Stereo PPM/VU Meter right on the Hero Spec Console */}
-                <div class="p-2.5 border border-[var(--line)] bg-[var(--surface-solid)]">
+                {/* Live Compact Stereo PPM/VU Meter */}
+                <div class="p-2 border border-[var(--line)] bg-[var(--surface-solid)]">
                   <StereoPPMMeter
                     preset={preset}
                     usbPlugged={usbPlugged}
                     bass={bass}
                     mid={mid}
                     air={air}
+                    audioActive={audioActive}
                     compact
                   />
                 </div>
 
-                <div class="flex flex-col sm:flex-row lg:flex-col gap-2">
+                <div class="space-y-1.5">
                   <a
                     id="hero-primary-download"
-                    href="#binaries"
-                    class="w-full py-3 px-4 bg-[var(--signal)] text-white font-mono text-xs font-bold tracking-[0.1em] text-center hover:opacity-90 transition"
+                    href={heroPrimaryArtifact().href}
+                    target={heroPrimaryArtifact().external ? "_blank" : undefined}
+                    rel={heroPrimaryArtifact().external ? "noopener noreferrer" : undefined}
+                    class="w-full py-2.5 px-4 bg-[var(--signal)] text-white font-mono text-xs font-bold tracking-[0.1em] text-center hover:opacity-90 transition flex items-center justify-between"
                   >
-                    <span id="hero-download-label">
-                      DOWNLOAD FOR {PLATFORM_DOWNLOADS[detectedOS].label.toUpperCase()} ↓
-                    </span>
+                    <span id="hero-download-label">{heroPrimaryArtifact().label} ↓</span>
+                    <span class="text-[10px] opacity-85">{heroPrimaryArtifact().sub}</span>
                   </a>
-                  <a
-                    href={`https://github.com/${REPO}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="w-full py-2.5 px-4 border border-[var(--line-strong)] font-mono text-[11px] tracking-[0.1em] text-center hover:border-[var(--ink)] transition"
-                  >
-                    GPL-3.0 SOURCE ON GITHUB ↗
-                  </a>
+                  <div class="flex items-center justify-between font-mono text-[10px] pt-0.5">
+                    <a href="#binaries" class="text-[var(--usb)] hover:underline">
+                      All 3 platforms &amp; checksums ↓
+                    </a>
+                    <a
+                      href={`https://github.com/${REPO}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                    >
+                      GITHUB ↗
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>
@@ -541,7 +641,7 @@ export function App() {
           <div class="mt-auto border-t border-[var(--line)] bench-panel">
             <div class="max-w-[1440px] mx-auto grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--line)]">
               {/* SIGNATURE AUDIOSHARE ULTRA INTERACTION: PHYSICAL CORD-PULL FAILOVER SWITCH */}
-              <div class="lg:col-span-4 p-4 hazard-stripe flex flex-col justify-between gap-2.5 min-w-0">
+              <div class="lg:col-span-4 p-3.5 sm:p-4 hazard-stripe flex flex-col justify-between gap-2 min-w-0">
                 <div class="flex items-center justify-between font-mono text-[10px] tracking-[0.14em]">
                   <span class="text-[var(--signal)] font-bold">CORD-PULL FAILOVER TEST</span>
                   <span class="text-[var(--ink-muted)]">
@@ -552,7 +652,7 @@ export function App() {
                   id="yank-usb-btn"
                   type="button"
                   onClick={toggleUsbCord}
-                  class={`w-full py-3 px-3 font-mono text-xs font-bold tracking-[0.08em] border cursor-pointer transition ${
+                  class={`w-full py-2.5 sm:py-3 px-3 font-mono text-xs font-bold tracking-[0.08em] border cursor-pointer transition ${
                     usbPlugged()
                       ? "bg-[var(--signal)] text-white border-[var(--signal)] hover:opacity-90"
                       : "bg-[var(--phosphor)] text-[#040507] border-[var(--phosphor)] hover:opacity-90"
@@ -565,7 +665,7 @@ export function App() {
               </div>
 
               {/* 1-CLICK STREAM PRESETS */}
-              <div class="lg:col-span-4 p-4 flex flex-col justify-between gap-2 min-w-0">
+              <div class="lg:col-span-4 p-3.5 sm:p-4 flex flex-col justify-between gap-2 min-w-0">
                 <div class="flex items-center justify-between font-mono text-[10px] tracking-[0.14em] text-[var(--ink-dim)]">
                   <span>STREAM PRESET // ASULHST3</span>
                   <span class="text-[var(--phosphor)]">{activePreset().tag}</span>
@@ -591,7 +691,7 @@ export function App() {
               </div>
 
               {/* SIGNAL VECTOR REVERSAL */}
-              <div class="lg:col-span-4 p-4 flex flex-col justify-between gap-2 min-w-0">
+              <div class="lg:col-span-4 p-3.5 sm:p-4 flex flex-col justify-between gap-2 min-w-0">
                 <div class="font-mono text-[10px] tracking-[0.14em] text-[var(--ink-dim)]">
                   SIGNAL DIRECTION // REVERSES 3D TERRAIN
                 </div>
@@ -618,7 +718,7 @@ export function App() {
           </div>
         </section>
 
-        {/* ACT II: TEKTRONIX LATENCY RULER & HARDWARE SPEC STRIP */}
+        {/* ACT II: TEKTRONIX LATENCY RULER + INTERACTIVE TAP PAD */}
         <section id="latency" class="border-b border-[var(--line)] bench-panel bench-grid-bg">
           <div class="max-w-[1440px] mx-auto">
             <div class="px-5 sm:px-8 py-6 border-b border-[var(--line)] flex flex-col lg:flex-row lg:items-end justify-between gap-4">
@@ -718,40 +818,102 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {/* Interactive 16.4 ms vs 180 ms Latency Tap Pad */}
+            <LatencyTapPad />
           </div>
         </section>
 
-        {/* ACT III: LIVE DIRECT-DRAG 3-BAND EQ + STEREO PPM + 6-MODULE RUST ENGINE RACK */}
+        {/* ACT III: LIVE DIRECT-DRAG 3-BAND EQ + 2D ROOM STAGE + STEREO PPM + 6-MODULE RUST ENGINE */}
         <section id="bench" class="border-b border-[var(--line)] bench-panel">
           <div class="max-w-[1440px] mx-auto grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--line)]">
-            {/* Left: Interactive Direct-Drag Parametric EQ + Stereo PPM + Wire v3 Live Hex Frame */}
+            {/* Left: Interactive Direct-Drag Parametric EQ / 2D Room Stage + Stereo PPM + Wire v3 Hex */}
             <div class="lg:col-span-6 p-5 sm:p-8 flex flex-col justify-between gap-5 min-w-0">
               <div>
-                <div class="font-mono text-[11px] tracking-[0.16em] text-[var(--signal)]">
-                  03 // STUDIO DSP &amp; WIRE v3 TELEMETRY
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-mono text-[11px] tracking-[0.16em] text-[var(--signal)]">
+                    03 // STUDIO DSP &amp; 2D ROOM STAGE
+                  </div>
+                  <button
+                    id="bench-audio-btn"
+                    type="button"
+                    onClick={toggleLiveAudio}
+                    class={`px-3 py-1 border font-mono text-[10px] font-bold tracking-[0.1em] cursor-pointer transition ${
+                      audioActive()
+                        ? "border-[var(--phosphor)] bg-[var(--phosphor)] text-[#040507]"
+                        : "border-[var(--line-strong)] text-[var(--ink)] hover:border-[var(--phosphor)]"
+                    }`}
+                  >
+                    {audioActive() ? "■ STOP LIVE DSP AUDIO" : "▶ AUDITION LIVE DSP"}
+                  </button>
                 </div>
+
                 <h2 class="mt-2 font-display text-3xl sm:text-5xl font-extrabold tracking-[-0.035em] uppercase leading-[0.95]">
                   Grab the curve.
                   <br />
                   Bend the field.
                 </h2>
                 <p class="mt-3 text-sm text-[var(--ink-muted)] max-w-lg">
-                  Drag the 90 Hz, 2.5 kHz, or 10 kHz handles below just like the Android Direct-Drag
-                  EQ—watch the Three.js 3D frequency terrain and 32-segment stereo meters respond
-                  live.
+                  Drag the 3-band EQ handles or position the Android speaker in the 2D Room Stage.
+                  Enable <strong class="text-[var(--ink)]">Audition Live DSP</strong> to hear real
+                  Web Audio Biquad EQ &amp; stereo panning drive the 3D terrain and PPM meters.
                 </p>
+
+                {/* Hardware DSP Mode Switch: 3-Band EQ vs 2D Room Stage */}
+                <div class="mt-4 inline-flex border border-[var(--line-strong)] font-mono text-[11px]">
+                  <button
+                    id="dsp-tab-eq"
+                    type="button"
+                    onClick={() => setDspTab("eq")}
+                    class={`px-3.5 py-1.5 cursor-pointer transition ${
+                      dspTab() === "eq"
+                        ? "bg-[var(--ink)] text-[var(--bg)] font-bold"
+                        : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                    }`}
+                  >
+                    3-BAND EQ
+                  </button>
+                  <button
+                    id="dsp-tab-stage"
+                    type="button"
+                    onClick={() => setDspTab("stage")}
+                    class={`px-3.5 py-1.5 border-l border-[var(--line-strong)] cursor-pointer transition ${
+                      dspTab() === "stage"
+                        ? "bg-[var(--ink)] text-[var(--bg)] font-bold"
+                        : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                    }`}
+                  >
+                    2D ROOM STAGE
+                  </button>
+                </div>
               </div>
 
-              <DirectDragEQ
-                bass={bass}
-                mid={mid}
-                air={air}
-                onChange={(band, val) => {
-                  if (band === "bass") setBass(val);
-                  else if (band === "mid") setMid(val);
-                  else setAir(val);
-                }}
-              />
+              <Show
+                when={dspTab() === "eq"}
+                fallback={
+                  <RoomStage2D
+                    stageX={stageX}
+                    stageY={stageY}
+                    crossfeed={crossfeed}
+                    onChange={(x, y) => {
+                      setStageX(x);
+                      setStageY(y);
+                    }}
+                    onToggleCrossfeed={() => setCrossfeed((c) => !c)}
+                  />
+                }
+              >
+                <DirectDragEQ
+                  bass={bass}
+                  mid={mid}
+                  air={air}
+                  onChange={(band, val) => {
+                    if (band === "bass") setBass(val);
+                    else if (band === "mid") setMid(val);
+                    else setAir(val);
+                  }}
+                />
+              </Show>
 
               <StereoPPMMeter
                 preset={preset}
@@ -759,6 +921,7 @@ export function App() {
                 bass={bass}
                 mid={mid}
                 air={air}
+                audioActive={audioActive}
               />
 
               {/* Live Wire v3 Packet Frame Hex Readout */}
