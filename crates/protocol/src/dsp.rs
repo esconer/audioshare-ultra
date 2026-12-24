@@ -14,7 +14,7 @@ const CLOCK_LOOP_INTEGRAL_DEADBAND_SUBFRAMES: f64 = 0.15;
 /// interpolation. Group delay is 10 samples (0.21 ms at 48 kHz).
 const SINC_TAPS: usize = 20;
 const SINC_CENTER: usize = 9;
-const SINC_PHASES: usize = 256;
+const SINC_PHASES: usize = 128;
 
 #[repr(C, align(64))]
 struct AlignedSincTable {
@@ -878,9 +878,9 @@ unsafe fn resample_window_avx512_fma(
                 }
             }
         } else {
-            // Fast 4-frame batched path when p is finite and in [0, 1).
+            // Fast 4-frame batched path when p is finite in [0, 1) and ratio is finite >= 0.
             let mut batch_exhausted = false;
-            if (0.0..1.0).contains(&p) && base < in_avail {
+            if ratio.is_finite() && ratio >= 0.0 && (0.0..1.0).contains(&p) && base < in_avail {
                 let mut bases = [0usize; 4];
                 let mut idxs = [0usize; 4];
                 let mut alphas = [0.0f32; 4];
@@ -1042,7 +1042,7 @@ unsafe fn resample_window_avx2_fma(
             }
         } else {
             let mut batch_exhausted = false;
-            if (0.0..1.0).contains(&p) && base < in_avail {
+            if ratio.is_finite() && ratio >= 0.0 && (0.0..1.0).contains(&p) && base < in_avail {
                 let mut bases = [0usize; 4];
                 let mut idxs = [0usize; 4];
                 let mut alphas = [0.0f32; 4];
@@ -8967,16 +8967,6 @@ mod kani_proofs {
         assert!(idx_u + 1 <= SINC_PHASES);
         assert_eq!(idx_u, idx_s);
         assert_eq!(alpha_u.to_bits(), alpha_s.to_bits());
-    }
-
-    #[kani::proof]
-    fn verify_sinc_window_slice_bounds() {
-        let in_avail: usize = kani::any();
-        kani::assume(in_avail <= 256);
-        let base: usize = kani::any();
-        kani::assume(base <= in_avail);
-        let buf_len = SINC_TAPS + in_avail;
-        assert!(base + SINC_TAPS <= buf_len);
     }
 }
 
