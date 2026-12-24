@@ -2,37 +2,35 @@
 
 :root,
 [data-theme="dark"] {
-  --bg: #05080f;
-  --bg-elevated: rgba(11, 17, 29, 0.72);
-  --bg-solid: #0b111d;
-  --bg-panel: rgba(13, 21, 36, 0.82);
-  --border: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.3);
-  --text: #f1f5f9;
-  --text-muted: #94a3b8;
-  --text-dim: #64748b;
-  --emerald: #34d399;
-  --cyan: #38bdf8;
-  --amber: #f59e0b;
-  --glass-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-  --grid-line: rgba(56, 189, 248, 0.05);
+  --bg: #040507;
+  --surface: rgba(8, 10, 14, 0.86);
+  --surface-solid: #090b10;
+  --surface-alt: #0d1017;
+  --line: rgba(244, 243, 238, 0.14);
+  --line-strong: rgba(244, 243, 238, 0.34);
+  --ink: #f4f3ee;
+  --ink-muted: #9a9da6;
+  --ink-dim: #5c606b;
+  --signal: #ff4d00;      /* Braun / Teenage Engineering hardware vermilion */
+  --phosphor: #00e599;    /* Oscilloscope phosphor green */
+  --usb: #38bdf8;         /* Wired USB lossless ice-cyan */
+  --warn: #f59e0b;        /* Warm-standby failover amber */
 }
 
 [data-theme="light"] {
-  --bg: #ecece6;
-  --bg-elevated: rgba(248, 248, 244, 0.82);
-  --bg-solid: #f7f7f2;
-  --bg-panel: rgba(255, 255, 252, 0.88);
-  --border: rgba(15, 23, 42, 0.13);
-  --border-strong: rgba(15, 23, 42, 0.26);
-  --text: #0f172a;
-  --text-muted: #475569;
-  --text-dim: #64748b;
-  --emerald: #059669;
-  --cyan: #0284c7;
-  --amber: #d97706;
-  --glass-shadow: 0 20px 48px rgba(15, 23, 42, 0.1);
-  --grid-line: rgba(15, 23, 42, 0.045);
+  --bg: #f3f1ea;          /* Braun technical manual drafting paper */
+  --surface: rgba(243, 241, 234, 0.9);
+  --surface-solid: #eae7dd;
+  --surface-alt: #e2dfd3;
+  --line: rgba(17, 19, 21, 0.16);
+  --line-strong: rgba(17, 19, 21, 0.42);
+  --ink: #111315;
+  --ink-muted: #4b4f57;
+  --ink-dim: #737780;
+  --signal: #e04400;
+  --phosphor: #008a5c;
+  --usb: #0070a8;
+  --warn: #b45309;
 }
 
 [hidden] {
@@ -43,7 +41,7 @@
   html {
     scroll-behavior: smooth;
     background: var(--bg);
-    color: var(--text);
+    color: var(--ink);
     font-family: "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -51,9 +49,13 @@
   body {
     margin: 0;
     background: var(--bg);
-    color: var(--text);
+    color: var(--ink);
     overflow-x: clip;
-    transition: background-color 0.35s ease, color 0.35s ease;
+    transition: background-color 0.25s ease, color 0.25s ease;
+  }
+
+  .font-display {
+    font-family: "Syne", "Space Grotesk", sans-serif;
   }
 
   code,
@@ -63,115 +65,62 @@
   }
 
   section[id] {
-    scroll-margin-top: 88px;
+    scroll-margin-top: 56px;
   }
 }
 
-/* Anodized Hardware Glass Surfaces */
-.hardware-glass {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  backdrop-filter: blur(18px) saturate(135%);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
-  box-shadow: var(--glass-shadow);
+/* Raw Architectural Hairline Surfaces (Zero AI glassmorphism bubbles) */
+.bench-panel {
+  background: var(--surface);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
 
-.hardware-panel {
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
-  box-shadow: var(--glass-shadow);
+.hazard-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(255, 77, 0, 0.14) 6px,
+    rgba(255, 77, 0, 0.14) 12px
+  );
 }
 
-.studio-grid-overlay {
-  background-image:
-    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
-  background-size: 56px 56px;
+.scanline-overlay {
+  background-image: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.025) 50%,
+    transparent 50%
+  );
+  background-size: 100% 4px;
 }
 
-.text-signal-gradient {
-  background: linear-gradient(110deg, var(--cyan) 0%, var(--emerald) 55%, #a7f3d0 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-[data-theme="light"] .text-signal-gradient {
-  background: linear-gradient(110deg, #0369a1 0%, #059669 65%, #0d9488 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-/* Tactile Hardware Fader Sliders */
-.eq-fader {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--border-strong);
-  outline: none;
-  cursor: pointer;
-}
-
-.eq-fader::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  background: linear-gradient(135deg, var(--emerald), var(--cyan));
-  border: 2px solid var(--bg-solid);
-  box-shadow: 0 0 12px rgba(52, 211, 153, 0.5);
-  transition: transform 0.15s ease;
-}
-
-.eq-fader::-webkit-slider-thumb:hover {
-  transform: scale(1.18);
-}
-
-.eq-fader::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  background: linear-gradient(135deg, var(--emerald), var(--cyan));
-  border: 2px solid var(--bg-solid);
-}
-
-/* Sleek horizontal scrollbars */
 .thin-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+  scrollbar-color: var(--line-strong) transparent;
 }
 .thin-scroll::-webkit-scrollbar {
-  height: 6px;
-  width: 6px;
+  height: 5px;
+  width: 5px;
 }
 .thin-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.3);
-  border-radius: 999px;
+  background: var(--line-strong);
 }
 
-/* Subtle 3D Hover Tilt for Hardware Showcase */
-.stage-perspective {
-  perspective: 1400px;
+@keyframes cordFlash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
-.stage-tilt {
-  transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease;
-  transform-style: preserve-3d;
-}
-.stage-tilt:hover {
-  transform: rotateX(1.5deg) rotateY(-1.8deg) translateY(-2px);
+
+.animate-failover {
+  animation: cordFlash 0.35s ease-in-out 3;
 }
 
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
-  .stage-tilt:hover {
-    transform: none;
+  .animate-failover {
+    animation: none;
   }
 }
