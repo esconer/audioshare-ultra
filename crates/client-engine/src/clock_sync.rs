@@ -983,6 +983,31 @@ fn trim_backlog_to_margin(
     true
 }
 
+/// Deep-cushion threshold (120 ms = 48 subframes, strictly above the 36 sf
+/// non-BT Wi-Fi base ceiling) above which post-stall backlog trim slack
+/// tightens so scan-shielded buffers do not pile an extra 32.5 ms of
+/// un-trimmed latency on top of `target_buf`.
+pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
+
+/// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal`.
+///
+/// Below [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`] preserves the full low-latency
+/// 2-packet + 2 + 3 sf hysteresis untouched. At or above 36 sf (deep-cushion /
+/// scan-shield regime), tightens margin to `pkt + 2 sf` (clamped to `[4.0, 6.0]`,
+/// floored at `hal_burst_sf + 1.0`) and `trigger_extra` to `2.0 sf` (`5.0 ms`).
+#[inline]
+pub fn post_stall_trim_slack(target_buf: f32, pkt_subframes: u8, hal_burst_sf: f32) -> (f32, f32) {
+    let pkt = pkt_subframes.max(1) as f32;
+    if target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
+        let deep_margin = (pkt + 2.0).clamp(4.0, 6.0).max(hal_burst_sf + 1.0);
+        (deep_margin, 2.0)
+    } else {
+        let max_over =
+            max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
+        (max_over, 3.0)
+    }
+}
+
 #[inline]
 pub fn trim_post_stall_backlog_with_hal(
     latest_rx_seq: u16,
@@ -993,10 +1018,16 @@ pub fn trim_post_stall_backlog_with_hal(
     pkt_subframes: u8,
     hal_burst_sf: f32,
 ) -> bool {
-    let max_over = max_backlog_over_target_subframes(pkt_subframes)
-        .max(hal_burst_sf + (pkt_subframes.max(1) as f32) + 1.0);
+    let (max_over, trigger_extra) = post_stall_trim_slack(target_buf, pkt_subframes, hal_burst_sf);
     trim_backlog_to_margin(
-        latest_rx_seq, next_play_seq, net_subframes, fifo_subframes, target_buf, max_over, 3.0, 0.0,
+        latest_rx_seq,
+        next_play_seq,
+        net_subframes,
+        fifo_subframes,
+        target_buf,
+        max_over,
+        trigger_extra,
+        0.0,
     )
 }
 
@@ -1140,6 +1171,24 @@ pub fn update_scan_shield(
         return true;
     }
     false
+}
+
+/// Returns `true` when a `STATUS_EMPTY` streak reflects genuine RX radio
+/// silence (packets stopped arriving) rather than active random packet loss
+/// where packets are still flowing (`rx_silence` stays near zero).
+#[inline]
+pub fn should_escalate_scan_shield(
+    bt_active: bool,
+    consecutive_empty_ticks: u16,
+    rx_silence: Duration,
+) -> bool {
+    let trigger_ticks = if bt_active {
+        SCAN_SHIELD_TRIGGER_EMPTY_TICKS
+    } else {
+        SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+    };
+    consecutive_empty_ticks >= trigger_ticks
+        && rx_silence >= Duration::from_micros((trigger_ticks as u64) * 2_500)
 }
 
 /// Minimum forward jump span (90 ms, matching `base_wifi_ceiling(false, 4)`)
@@ -1698,6 +1747,86 @@ mod kani_proofs {
             "max empty ticks clamped to SCAN_SHIELD_MAX_SUBFRAMES"
         );
         kani::cover!(initial_shield_sf.is_nan(), "NaN current recovers to finite");
+    }
+}
+
+#[cfg(test)]
+mod w8_4_tests {
+    use super::*;
+
+    #[test]
+    fn post_stall_trim_slack_tightens_only_deep_cushions() {
+        // Low-latency / normal / ramping cushions (< 48 sf) keep exact legacy hysteresis.
+        assert_eq!(post_stall_trim_slack(8.0, 2, 2.0), (6.0, 3.0));
+        assert_eq!(post_stall_trim_slack(12.0, 4, 2.0), (10.0, 3.0));
+        assert_eq!(post_stall_trim_slack(36.0, 4, 2.0), (10.0, 3.0));
+        assert_eq!(post_stall_trim_slack(47.9, 4, 2.0), (10.0, 3.0));
+
+        // Deep-cushion / scan-shield regime (>= 48 sf) tightens margin and trigger_extra.
+        assert_eq!(post_stall_trim_slack(48.0, 2, 1.0), (4.0, 2.0));
+        assert_eq!(post_stall_trim_slack(60.0, 4, 2.0), (6.0, 2.0));
+        // Still respects hal_burst_sf + 1.0 floor.
+        assert_eq!(post_stall_trim_slack(60.0, 4, 8.0), (9.0, 2.0));
+
+        // Verify wifi_harsh-like overshoot (target=60 sf / 150 ms, total=72 sf / 180 ms)
+        // now trims cleanly back toward target + 6 sf instead of sitting untrimmed.
+        let mut next_play = 100u16;
+        let mut net_sf = 62.0f32;
+        assert!(trim_post_stall_backlog_with_hal(
+            161,
+            &mut next_play,
+            &mut net_sf,
+            10.0,
+            60.0,
+            4,
+            2.0,
+        ));
+        assert_eq!(next_play, 106);
+        assert_eq!(net_sf, 56.0);
+    }
+
+    #[test]
+    fn scan_shield_escalation_requires_rx_silence() {
+        // Active random loss: consecutive_empty_ticks climbs past 48 while packets still arrive.
+        assert!(!should_escalate_scan_shield(
+            false,
+            60,
+            Duration::from_millis(0)
+        ));
+        assert!(!should_escalate_scan_shield(
+            false,
+            80,
+            Duration::from_millis(15)
+        ));
+        assert!(!should_escalate_scan_shield(
+            false,
+            48,
+            Duration::from_millis(119)
+        ));
+
+        // Genuine non-BT Wi-Fi blackout (>= 48 empty ticks AND >= 120 ms RX silence).
+        assert!(should_escalate_scan_shield(
+            false,
+            48,
+            Duration::from_millis(120)
+        ));
+        assert!(should_escalate_scan_shield(
+            false,
+            90,
+            Duration::from_millis(225)
+        ));
+
+        // Genuine BT blackout (>= 20 empty ticks AND >= 50 ms RX silence).
+        assert!(!should_escalate_scan_shield(
+            true,
+            20,
+            Duration::from_millis(49)
+        ));
+        assert!(should_escalate_scan_shield(
+            true,
+            20,
+            Duration::from_millis(50)
+        ));
     }
 }
 

@@ -30,7 +30,8 @@ use super::clock_sync::{
     late_drop_cushion_lift_subframes, live_jump_scan_shield_span,
     medium_blackout_relock_cushion,
     plc_emergency_watermark_samples, resync_ahead_subframes, resync_behind_subframes,
-    should_advance_client_playhead, should_arm_medium_blackout_relock, should_hold_missing_slot,
+    should_advance_client_playhead, should_arm_medium_blackout_relock,
+    should_escalate_scan_shield, should_hold_missing_slot,
     should_jump_live_edge_blackout, should_relock_medium_blackout,
     spike_cushion_subframes_with_hal, spike_hold_duration, trim_clean_recovery_backlog_with_hal,
     trim_post_stall_backlog_with_hal, update_pkt_subframe_count, update_scan_shield,
@@ -1476,7 +1477,13 @@ impl RxCore {
                 let bt_now = !self.usb_link && bt_active;
                 let was_unarmed = self.scan_shield_until.is_none_or(|u| now >= u);
                 let prev_sf = self.scan_shield_subframes;
-                let shield_armed = if self.usb_link {
+                let shield_armed = if self.usb_link
+                    || !should_escalate_scan_shield(
+                        bt_now,
+                        self.consecutive_empty_ticks,
+                        rx_silence,
+                    )
+                {
                     false
                 } else {
                     update_scan_shield(
