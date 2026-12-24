@@ -216,6 +216,7 @@ impl<const N: usize> UdpBatchTx<N> {
             iov_base: payload.as_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
         };
+        let iov_ptr: *mut libc::iovec = std::ptr::addr_of_mut!(iov);
 
         for chunk in targets.chunks(N) {
             let chunk_len = chunk.len();
@@ -233,7 +234,7 @@ impl<const N: usize> UdpBatchTx<N> {
                 let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
                 hdr.msg_name = (&mut self.addrs[i] as *mut libc::sockaddr_storage).cast::<libc::c_void>();
                 hdr.msg_namelen = addr_len;
-                hdr.msg_iov = &mut iov as *mut libc::iovec;
+                hdr.msg_iov = iov_ptr;
                 hdr.msg_iovlen = 1 as _;
                 hdr.msg_control = std::ptr::null_mut();
                 hdr.msg_controllen = 0;

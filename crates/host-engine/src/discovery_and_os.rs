@@ -1869,6 +1869,8 @@ fn spawn_host_adb_tcp_session(
                     break;
                 }
                 let _ = udp_tx.send(&pkt[..len]);
+                #[cfg(target_os = "linux")]
+                enable_tcp_quickack(tcp_reader.get_ref());
             }
             alive_in.store(false, Ordering::Release);
             if !bye_in.swap(true, Ordering::AcqRel) {

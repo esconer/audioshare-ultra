@@ -414,15 +414,35 @@ fn is_lipsync_get_request(request_head: &str) -> bool {
 }
 
 fn handle_client(mut stream: TcpStream, state: &AtomicLipsyncState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let deadline = Instant::now() + Duration::from_millis(200);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
 
     let mut buf = [0u8; 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let head = match std::str::from_utf8(&buf[..n]) {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if filled == 0 {
+        return;
+    }
+    let head = match std::str::from_utf8(&buf[..filled]) {
         Ok(s) => s,
         Err(_) => {
             let _ = stream.write_all(
@@ -773,5 +793,42 @@ mod tests {
             "LipsyncSyncServer::drop took too long: {:?}",
             drop_start.elapsed()
         );
+    }
+
+    #[test]
+    fn loopback_http_split_request_returns_200_and_activates_cinema_sync() {
+        let state = Arc::new(AtomicLipsyncState::new());
+        state.publish(LipsyncSnapshot {
+            total_latency_ms: 82,
+            rtt_half_ms: 9,
+            jitter_ms: 25,
+            hw_output_ms: 48,
+            bt_active: false,
+            scan_shield_active: false,
+            active_peers: 1,
+            streaming: true,
+        });
+        assert!(!state.cinema_sync_active());
+
+        let server = LipsyncSyncServer::bind(0, Arc::clone(&state)).expect("bind loopback");
+        let addr = server.local_addr();
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_nodelay(true).expect("nodelay");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        client.write_all(b"GET ").expect("write prefix");
+        client.flush().expect("flush prefix");
+        thread::sleep(Duration::from_millis(20));
+        client
+            .write_all(b"/v1/lipsync HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("write rest");
+        client.flush().expect("flush rest");
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp was: {resp:?}");
+        assert!(state.cinema_sync_active());
     }
 }
