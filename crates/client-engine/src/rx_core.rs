@@ -416,6 +416,7 @@ impl RxCore {
             self.opus_decoder = None;
             self.opus_tail.clear();
             self.consecutive_empty_ticks = 0;
+            self.clean_recovery_trim_until = None;
             self.backwards_resync_candidate = None;
             self.last_played_codec_mode = None;
             clear_opus_ring_and_modes(&mut self.opus_ring, &mut self.slot_codec_mode);
@@ -443,6 +444,7 @@ impl RxCore {
                 self.scan_shield_subframes = 0.0;
                 self.scan_shield_clean_windows = 0;
                 self.last_spike_instant = None;
+                self.clean_recovery_trim_until = None;
                 self.medium_blackout_relock_until = None;
                 self.medium_blackout_relock_cooldown_until = None;
                 self.pre_blackout_scan_shield_active = false;
@@ -458,6 +460,7 @@ impl RxCore {
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
         self.last_spike_instant = None;
+        self.clean_recovery_trim_until = None;
         self.medium_blackout_relock_until = None;
         self.medium_blackout_relock_cooldown_until = None;
         self.pre_blackout_scan_shield_active = false;
@@ -633,6 +636,7 @@ impl RxCore {
         self.prebuffer_ready = false;
         self.last_plc_emit = None;
         self.consecutive_empty_ticks = 0;
+        self.clean_recovery_trim_until = None;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.backwards_resync_candidate = None;
@@ -1367,6 +1371,9 @@ impl RxCore {
         if detect_playhead_codec_switch(&mut self.last_played_codec_mode, play_slot_mode) {
             self.sequencer.arm_declick();
         }
+        if self.slot_codec_mode[opus_slot_idx].is_some_and(|(s, _)| s == self.next_play_seq) {
+            self.slot_codec_mode[opus_slot_idx] = None;
+        }
 
         let mut played_from_red = false;
         let status = if has_opus_tail {
@@ -1661,6 +1668,7 @@ impl RxCore {
         self.consecutive_empty_ticks = 0;
         self.usb_clean_boot = false;
         self.clean_recovery_windows = 0;
+        self.clean_recovery_trim_until = None;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
@@ -1936,7 +1944,9 @@ impl RxCore {
         {
             let ring_idx = (red_seq as usize) & (RING_SLOTS - 1);
             let slot = &mut self.opus_ring[ring_idx];
-            if slot.seq != Some(red_seq) {
+            if slot.seq != Some(red_seq)
+                && self.slot_codec_mode[ring_idx] != Some((red_seq, CodecMode::OpusRld))
+            {
                 slot.data[..red_payload.len()].copy_from_slice(red_payload);
                 slot.len = red_payload.len() as u16;
                 slot.seq = Some(red_seq);
@@ -1976,5 +1986,86 @@ mod store_opus_primary_guard_tests {
         // Zero subframe_count with single_native_span=true must not underflow.
         rx.store_opus_primary(102, &[TAG_OPUS_RLD, 3, 4], 0, true);
         assert_eq!(rx.opus_ring[102 & (RING_SLOTS - 1)].seq, Some(102));
+    }
+
+    #[test]
+    fn p1_f3_1_store_opus_red_does_not_overwrite_interior_native_span() {
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, Instant::now());
+        rx.next_play_seq = 200;
+        rx.latest_rx_seq = 200;
+
+        // Native 4-subframe Opus frame occupies seq 200..=203; interior slots 201..=203
+        // have opus_ring.seq == None and slot_codec_mode == Some((sk, OpusRld)).
+        rx.store_opus_primary(200, &[TAG_OPUS_RLD, 0x11, 0x22], 4, true);
+        assert_eq!(rx.opus_ring[200 & (RING_SLOTS - 1)].seq, Some(200));
+        for sk in 201u16..=203 {
+            let idx = (sk as usize) & (RING_SLOTS - 1);
+            assert_eq!(rx.opus_ring[idx].seq, None);
+            assert_eq!(rx.slot_codec_mode[idx], Some((sk, CodecMode::OpusRld)));
+        }
+
+        // Late RED for interior subframe 202 must be ignored so snap_trim_target
+        // cannot land inside the multi-subframe native Opus packet.
+        rx.store_opus_red(202, &[TAG_OPUS_RLD, 0xAA, 0xBB]);
+        assert_eq!(rx.opus_ring[202 & (RING_SLOTS - 1)].seq, None);
+
+        // RED for an unpopulated seq outside the span (204) still populates normally.
+        rx.store_opus_red(204, &[TAG_OPUS_RLD, 0xCC, 0xDD]);
+        assert_eq!(rx.opus_ring[204 & (RING_SLOTS - 1)].seq, Some(204));
+        assert!(rx.opus_ring[204 & (RING_SLOTS - 1)].from_red);
+
+        // After consuming seq 202 and wrapping a full u16 cycle back to 202,
+        // slot_codec_mode must be cleared so a fresh RED packet is accepted.
+        let now = Instant::now();
+        let plan = RxTargetPlan {
+            hal_burst_sf: 1.0,
+            hal_margin_sf: 1.0,
+            base_target: 4.0,
+            base_fifo_subframes: 4,
+            target_buf: 4.0,
+            target_fifo_subframes: 4,
+            fifo_watermark: 960,
+            plc_emergency_watermark: 240,
+            one_subframe_samples: SUBFRAME_STEREO_SAMPLES,
+        };
+        let mut raw = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+        rx.next_play_seq = 202;
+        let _ = rx.pop_and_decode_subframe(&plan, false, true, now, &mut raw);
+        assert_eq!(rx.slot_codec_mode[202 & (RING_SLOTS - 1)], None);
+        rx.next_play_seq = 202;
+        rx.store_opus_red(202, &[TAG_OPUS_RLD, 0xEE, 0xFF]);
+        assert_eq!(rx.opus_ring[202 & (RING_SLOTS - 1)].seq, Some(202));
+    }
+
+    #[test]
+    fn p1_f3_2_clean_recovery_trim_until_cleared_on_all_reset_paths() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(400);
+
+        let mut rx1 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
+        rx1.stream_initialized = true;
+        rx1.clean_recovery_trim_until = Some(deadline);
+        assert!(rx1.finish_output_reopen());
+        assert_eq!(rx1.clean_recovery_trim_until, None);
+
+        let mut rx2 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
+        rx2.clean_recovery_trim_until = Some(deadline);
+        assert!(rx2.enter_dtx_silence(10));
+        assert_eq!(rx2.clean_recovery_trim_until, None);
+
+        let mut rx3 = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, now);
+        rx3.clean_recovery_trim_until = Some(deadline);
+        assert!(rx3.enter_dtx_silence(10));
+        assert_eq!(rx3.clean_recovery_trim_until, None);
+
+        let mut rx4 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
+        rx4.clean_recovery_trim_until = Some(deadline);
+        rx4.reset_on_resync_internal(20, false);
+        assert_eq!(rx4.clean_recovery_trim_until, None);
+
+        let mut rx5 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
+        rx5.clean_recovery_trim_until = Some(deadline);
+        rx5.complete_plc_burst_resync();
+        assert_eq!(rx5.clean_recovery_trim_until, None);
     }
 }
