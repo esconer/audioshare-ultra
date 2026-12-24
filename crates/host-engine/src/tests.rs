@@ -6771,3 +6771,18 @@ fn test_w8_1_bundle_loss_gate_hysteresis_and_clamping() {
     gate.reset();
     assert!(!gate.is_tripped());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn w2_h5_1_pulse_simple_in_flight_guard_bounds_concurrent_sessions() {
+    static TEST_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let g1 = crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG);
+    assert!(g1.is_some(), "first acquisition must succeed");
+    assert!(
+        crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG).is_none(),
+        "second concurrent acquisition must be rejected while first is in flight"
+    );
+    drop(g1);
+    let g2 = crate::capture::PulseSimpleInFlightGuard::try_acquire_flag(&TEST_FLAG);
+    assert!(g2.is_some(), "re-acquisition must succeed after drop releases guard");
+}

@@ -1044,6 +1044,34 @@ impl Drop for HostCaptureStream {
 }
 
 
+#[cfg(target_os = "linux")]
+static PULSE_SIMPLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PulseSimpleInFlightGuard {
+    flag: &'static AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl PulseSimpleInFlightGuard {
+    pub(crate) fn try_acquire() -> Option<Self> {
+        Self::try_acquire_flag(&PULSE_SIMPLE_IN_FLIGHT)
+    }
+
+    pub(crate) fn try_acquire_flag(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PulseSimpleInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 impl HostEngine {
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn_linux_parec_monitor(
@@ -1200,6 +1228,7 @@ impl HostEngine {
                                         generation,
                                     );
                                 }
+                                capture_nonblocking.store(true, Ordering::SeqCst);
                             }
                         }
                         Err(_) => {
@@ -1209,19 +1238,22 @@ impl HostEngine {
                             //    blocking on a silent sink, so mark the thread
                             //    non-joinable on Drop to prevent stop() deadlock.
                             capture_nonblocking.store(false, Ordering::SeqCst);
-                            if capture_active.load(Ordering::SeqCst)
+                            let ran_pulse = capture_active.load(Ordering::SeqCst)
                                 && capture_running.load(Ordering::Relaxed)
                                 && Self::try_inprocess_pulse_simple_capture(
-                                &current_monitor,
-                                &capture_ring,
-                                &capture_wakeup,
-                                &capture_heartbeat,
-                                &capture_running,
-                                &capture_active,
-                                start_epoch,
-                                &sink_generation,
-                                generation,
-                            ) && capture_active.load(Ordering::Relaxed)
+                                    &current_monitor,
+                                    &capture_ring,
+                                    &capture_wakeup,
+                                    &capture_heartbeat,
+                                    &capture_running,
+                                    &capture_active,
+                                    start_epoch,
+                                    &sink_generation,
+                                    generation,
+                                );
+                            capture_nonblocking.store(true, Ordering::SeqCst);
+                            if ran_pulse
+                                && capture_active.load(Ordering::Relaxed)
                                 && capture_running.load(Ordering::Relaxed)
                             {
                                 std::thread::sleep(Duration::from_millis(50));
@@ -1293,6 +1325,14 @@ impl HostEngine {
         type FnPaSimpleRead =
             unsafe extern "C" fn(*mut core::ffi::c_void, *mut u8, usize, *mut i32) -> i32;
         type FnPaSimpleFree = unsafe extern "C" fn(*mut core::ffi::c_void);
+
+        // Bound blocking `pa_simple_read` fallback to at most one in-flight
+        // session so repeated start/stop cycles while a silent monitor sink
+        // wedges `pa_simple_read` cannot leak unbounded RT threads and
+        // PulseAudio client handles.
+        let Some(_in_flight_guard) = PulseSimpleInFlightGuard::try_acquire() else {
+            return false;
+        };
 
         static PULSE_SIMPLE_LIB: OnceLock<usize> = OnceLock::new();
 

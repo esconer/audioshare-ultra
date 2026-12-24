@@ -65,10 +65,6 @@ fn parse_sink_info(text: &str, target_sink: &str) -> Option<LinuxSinkInfo> {
                 info.card_idx = Some(card.trim().to_string());
             } else if let Some(port) = trimmed.strip_prefix("Active Port: ") {
                 info.active_port = Some(port.trim().to_string());
-            } else if info.card_idx.is_none() {
-                if let Some(card) = trimmed.strip_prefix("alsa.card = \"") {
-                    info.card_idx = Some(card.trim_end_matches('"').to_string());
-                }
             }
         }
     }
@@ -88,17 +84,33 @@ fn parse_default_sink_card_and_port(text: &str, default_sink: &str) -> Option<(S
 }
 
 #[cfg(target_os = "linux")]
+const DEFAULT_LIPSYNC_CMD_TIMEOUT: Duration = Duration::from_millis(1_000);
+#[cfg(target_os = "linux")]
+const MAX_LIPSYNC_SINKS_STDOUT_BYTES: usize = 256 * 1024;
+
+#[cfg(target_os = "linux")]
 fn resolve_linux_lipsync_targets() -> Vec<LinuxSinkInfo> {
-    let Ok(sinks_out) = crate::discovery_and_os::pactl_command().args(["list", "sinks"]).output() else {
+    let Some(text) = run_linux_command_bounded_with_opts(
+        "pactl",
+        &["list", "sinks"],
+        DEFAULT_LIPSYNC_CMD_TIMEOUT,
+        MAX_LIPSYNC_SINKS_STDOUT_BYTES,
+        true,
+    ) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&sinks_out.stdout);
     let mut targets = Vec::new();
     if let Some(virt) = parse_sink_info(&text, "AudioShare_Ultra") {
         targets.push(virt);
     }
-    if let Ok(def) = crate::discovery_and_os::pactl_command().arg("get-default-sink").output() {
-        let default_sink = String::from_utf8_lossy(&def.stdout).trim().to_string();
+    if let Some(def) = run_linux_command_bounded_with_opts(
+        "pactl",
+        &["get-default-sink"],
+        DEFAULT_LIPSYNC_CMD_TIMEOUT,
+        16 * 1024,
+        true,
+    ) {
+        let default_sink = def.trim().to_string();
         if !default_sink.is_empty() && default_sink != "AudioShare_Ultra" {
             if let Some(info) = parse_sink_info(&text, &default_sink) {
                 targets.push(info);
@@ -269,22 +281,28 @@ fn apply_linux_lipsync_now(bt_delay_ms: u16) {
         let mut pw_applied = false;
         let mut pw_ok: Option<bool> = None;
         if let Some(ref node_id) = sink.node_id {
-            let ok = Command::new("pw-cli")
-                .args(["s", node_id, "ProcessLatency", &prop])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let ok = run_linux_command_bounded_with_opts(
+                "pw-cli",
+                &["s", node_id, "ProcessLatency", &prop],
+                DEFAULT_LIPSYNC_CMD_TIMEOUT,
+                16 * 1024,
+                false,
+            )
+            .is_some();
             pw_applied = ok;
             pw_ok = Some(ok);
         }
         let mut pa_ok: Option<bool> = None;
         if !pw_applied || bt_delay_ms == 0 {
             if let (Some(ref card), Some(ref port)) = (&sink.card_idx, &sink.active_port) {
-                let ok = crate::discovery_and_os::pactl_command()
-                    .args(["set-port-latency-offset", card, port, &us_str])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let ok = run_linux_command_bounded_with_opts(
+                    "pactl",
+                    &["set-port-latency-offset", card, port, &us_str],
+                    DEFAULT_LIPSYNC_CMD_TIMEOUT,
+                    16 * 1024,
+                    true,
+                )
+                .is_some();
                 pa_ok = Some(ok);
             }
         }
@@ -497,13 +515,27 @@ fn run_linux_command_bounded(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<String> {
+    run_linux_command_bounded_with_opts(program, args, timeout, 16 * 1024, false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_command_bounded_with_opts(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+    c_locale: bool,
+) -> Option<String> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    const MAX_STDOUT_BYTES: usize = 16 * 1024;
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    if c_locale {
+        cmd.env("LC_ALL", "C").env("LANG", "C");
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -529,8 +561,8 @@ fn run_linux_command_bounded(
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() < MAX_STDOUT_BYTES {
-                        let keep = n.min(MAX_STDOUT_BYTES - buf.len());
+                    if buf.len() < max_stdout_bytes {
+                        let keep = n.min(max_stdout_bytes - buf.len());
                         buf.extend_from_slice(&chunk[..keep]);
                     }
                 }
@@ -827,6 +859,60 @@ Sink #2
             parse_default_sink_card_and_port(listing, "alsa_output.usb-Corsair"),
             Some(("4".to_string(), "analog-output".to_string()))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_h5_3_parse_sink_info_ignores_alsa_card_when_pulse_card_absent() {
+        let listing = "\
+Sink #9
+\tName: alsa_output.pci-0000_00_1f.3
+\talsa.card = \"7\"
+\tActive Port: analog-output-speaker
+";
+        assert_eq!(parse_sink_info(listing, "alsa_output.pci-0000_00_1f.3"), None);
+        assert_eq!(
+            parse_default_sink_card_and_port(listing, "alsa_output.pci-0000_00_1f.3"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w2_h5_2_bounded_lipsync_command_enforces_timeout_locale_and_stdout_cap() {
+        let started = Instant::now();
+        let hung = run_linux_command_bounded_with_opts(
+            "sleep",
+            &["5"],
+            Duration::from_millis(80),
+            16 * 1024,
+            true,
+        );
+        assert!(hung.is_none(), "hung subprocess must be killed on timeout");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "bounded helper must not wait for full sleep duration"
+        );
+
+        let locale_out = run_linux_command_bounded_with_opts(
+            "sh",
+            &["-c", "printf %s \"$LC_ALL:$LANG\""],
+            Duration::from_millis(500),
+            16 * 1024,
+            true,
+        )
+        .expect("sh must succeed");
+        assert_eq!(locale_out, "C:C");
+
+        let large_out = run_linux_command_bounded_with_opts(
+            "sh",
+            &["-c", "head -c 24576 /dev/zero | tr \"\\0\" \"a\""],
+            Duration::from_millis(500),
+            MAX_LIPSYNC_SINKS_STDOUT_BYTES,
+            false,
+        )
+        .expect("large stdout must succeed");
+        assert_eq!(large_out.len(), 24_576);
     }
 
     #[test]
