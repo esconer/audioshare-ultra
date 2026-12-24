@@ -419,6 +419,7 @@ fn handle_client(mut stream: TcpStream, state: &AtomicLipsyncState) {
 
     let mut buf = [0u8; 1024];
     let mut filled = 0usize;
+    let mut header_complete = false;
     while filled < buf.len() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
@@ -432,6 +433,7 @@ fn handle_client(mut stream: TcpStream, state: &AtomicLipsyncState) {
             Ok(n) => {
                 filled += n;
                 if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                    header_complete = true;
                     break;
                 }
             }
@@ -439,7 +441,7 @@ fn handle_client(mut stream: TcpStream, state: &AtomicLipsyncState) {
             Err(_) => break,
         }
     }
-    if filled == 0 {
+    if filled == 0 || !header_complete {
         return;
     }
     let head = match std::str::from_utf8(&buf[..filled]) {
@@ -830,5 +832,35 @@ mod tests {
         client.read_to_string(&mut resp).expect("read");
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp was: {resp:?}");
         assert!(state.cinema_sync_active());
+    }
+
+    #[test]
+    fn w2_h7_2_truncated_http_request_without_crlf_terminator_is_rejected() {
+        let state = Arc::new(AtomicLipsyncState::new());
+        let server = LipsyncSyncServer::bind(0, Arc::clone(&state)).expect("bind loopback");
+        let addr = server.local_addr();
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        client
+            .write_all(b"GET /v1/lipsync HTTP/1.1\r\n")
+            .expect("write truncated request");
+        client.flush().expect("flush");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read");
+        assert!(
+            resp.is_empty(),
+            "truncated request must not return 200 OK, got: {resp:?}"
+        );
+        assert!(
+            !state.cinema_sync_active(),
+            "truncated request must not activate cinema_sync_active"
+        );
     }
 }

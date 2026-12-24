@@ -1258,6 +1258,9 @@ fn handle_connection(
                 );
                 return;
             }
+            if !running.load(Ordering::Acquire) {
+                return;
+            }
             let body = EMBEDDED_PLAYER_HTML.as_bytes();
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
@@ -1303,6 +1306,9 @@ fn handle_connection(
             let (tx, rx) = mpsc::sync_channel::<Pcm16Frame>(CLIENT_QUEUE_CAP);
             {
                 let mut guard = clients.lock().unwrap_or_else(|e| e.into_inner());
+                if !running.load(Ordering::Acquire) {
+                    return;
+                }
                 if guard.len() >= MAX_CLIENTS {
                     let _ = stream.write_all(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1321,7 +1327,7 @@ fn handle_connection(
                 accept
             );
             let use_adpcm = query_wants_adpcm(query);
-            if stream.write_all(resp.as_bytes()).is_ok() {
+            if running.load(Ordering::Acquire) && stream.write_all(resp.as_bytes()).is_ok() {
                 // Non-blocking control reads so audio subframes are batched and flushed
                 // promptly without waiting on a read timeout per frame.
                 let _ = stream.set_nonblocking(true);
@@ -2184,6 +2190,64 @@ mod tests {
         assert_eq!(dl.len(), 480);
         assert_eq!(dr.len(), 480);
         hub.stop();
+    }
+
+    #[test]
+    fn w2_h7_1_handle_connection_aborts_registration_if_stopped_before_clients_lock() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let token: Arc<str> = Arc::from("test-token-123");
+        let clients: WsClientList = Arc::new(Mutex::new(Vec::new()));
+        let client_count = Arc::new(AtomicUsize::new(0));
+        let has_clients = Arc::new(AtomicBool::new(false));
+        let next_client_id = Arc::new(AtomicUsize::new(1));
+
+        // Hold `clients` lock so `handle_connection` passes the initial running check
+        // at line 1235 and blocks right before registering under `clients.lock()`.
+        let hold_guard = clients.lock().unwrap();
+        let r_t = Arc::clone(&running);
+        let tok_t = Arc::clone(&token);
+        let c_t = Arc::clone(&clients);
+        let cc_t = Arc::clone(&client_count);
+        let hc_t = Arc::clone(&has_clients);
+        let nid_t = Arc::clone(&next_client_id);
+        let handle = std::thread::spawn(move || {
+            handle_connection(server_stream, r_t, tok_t, c_t, cc_t, hc_t, nid_t);
+        });
+
+        let req = "GET /ws?token=test-token-123 HTTP/1.1
+Host: 127.0.0.1
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+
+";
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Simulate `stop_locked()`: flip running = false while holding clients lock, then release.
+        running.store(false, Ordering::Release);
+        drop(hold_guard);
+        handle.join().unwrap();
+
+        assert!(clients.lock().unwrap().is_empty(), "stopped hub must not register client");
+        assert_eq!(client_count.load(Ordering::Relaxed), 0);
+        assert!(!has_clients.load(Ordering::Relaxed));
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(
+            resp.is_empty(),
+            "stopped hub must not send 101 Switching Protocols, got: {resp:?}"
+        );
     }
 }
 
