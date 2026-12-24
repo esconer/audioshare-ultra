@@ -3585,6 +3585,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf: 14.0,
         hal_burst_sf: 3.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..24 {
         assert!(anchor.update(sample(13.5, 16.0), &mut resampler).is_none());
@@ -3617,6 +3618,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf,
         hal_burst_sf: 3.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     let mut win_anchor = ClockSetpointAnchor::default();
     for _ in 0..224 {
@@ -3689,6 +3691,7 @@ fn test_cushion_wait_clock_anchor_and_hal_trim_margin() {
         wm_sf: 110.0,
         hal_burst_sf: 8.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..223 {
         assert!(bh_anchor.update(deep_wm_sample(58.0), &mut resampler).is_none());
@@ -4287,6 +4290,7 @@ fn test_clock_setpoint_anchor_does_not_ratchet_up_onto_steady_excess_above_floor
         wm_sf: wm,
         hal_burst_sf: 2.0,
         pkt_subframes: 4,
+        group_sync_active: false,
     };
     for _ in 0..224 {
         let _ = anchor.update(make(9.5, 9.5, 10.0), &mut resampler);
@@ -4311,6 +4315,7 @@ fn test_clock_setpoint_anchor_tracks_expanded_cushion_without_deadzone_windup() 
         wm_sf: wm,
         hal_burst_sf: 2.0,
         pkt_subframes: 2,
+        group_sync_active: false,
     };
     for _ in 0..224 {
         let _ = anchor.update(make(15.5, 15.5, 16.0), &mut resampler);
@@ -5833,6 +5838,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: 1.0,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     assert_eq!(anchor.update(bad_nan, &mut resampler), None);
 
@@ -5843,6 +5849,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: 1.0,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     let mut last = None;
     for _ in 0..230 {
@@ -5875,6 +5882,7 @@ fn test_p5_client_clock_anchor_no_panic_when_base_exceeds_wm_and_gaming_mode() {
         wm_sf: 4.0,
         hal_burst_sf: burst_sf,
         pkt_subframes: 1,
+        group_sync_active: false,
     };
     let mut settled = None;
     for _ in 0..230 {
@@ -7584,6 +7592,190 @@ fn w1_h3_3_observe_hal_burst_sf_restores_floor_on_late_large_burst() {
         rx.adaptive_wifi_subframes
     );
 }
+
+#[test]
+fn gs2_hw_latency_filter_rejects_sawtooth_snaps_on_shift_and_resets() {
+    let mut filter = HwLatencyFilter::new();
+
+    // First sample snaps immediately.
+    assert_eq!(filter.push(5), 5);
+    assert_eq!(filter.published(), 5);
+
+    // Sawtooth HAL-burst peaks (5 -> 20 ms spikes) are rejected by lower-median.
+    assert_eq!(filter.push(20), 5);
+    assert_eq!(filter.push(5), 5);
+    assert_eq!(filter.push(19), 5);
+    assert_eq!(filter.push(6), 5); // baseline 6 is within +-2 ms deadband of 5 -> hold 5
+
+    // +-2 ms deadband holds published value.
+    assert_eq!(filter.push(7), 5);
+    assert_eq!(filter.push(4), 5);
+    assert_eq!(filter.push(7), 5);
+    assert_eq!(filter.push(6), 5);
+
+    // Genuine >= 6 ms sustained shift snaps immediately once baseline moves >= 6 ms.
+    let mut shifted = 0;
+    for _ in 0..5 {
+        shifted = filter.push(18);
+    }
+    assert_eq!(shifted, 18);
+
+    // Route-switch / reopen reset clears history so next sample snaps immediately.
+    filter.reset();
+    assert_eq!(filter.published(), 0);
+    assert_eq!(filter.push(6), 6);
+}
+
+#[test]
+fn gs2_clock_setpoint_anchor_symmetric_group_sync_and_transitions() {
+    let mut anchor = ClockSetpointAnchor::default();
+    let mut resampler = ClockDriftResampler::new();
+    let make = |obs: f32, raw_sp: f32, gs: bool| ClockAnchorSample {
+        obs,
+        raw_setpoint: raw_sp,
+        base_setpoint: 10.0,
+        wm_sf: 14.0,
+        hal_burst_sf: 2.0,
+        pkt_subframes: 1,
+        group_sync_active: gs,
+    };
+
+    // Baseline calibration with group_sync_active = false.
+    for _ in 0..224 {
+        let _ = anchor.update(make(12.0, 12.0, false), &mut resampler);
+    }
+    let a0 = anchor.update(make(12.0, 12.0, false), &mut resampler).unwrap();
+    assert!((a0 - 12.0).abs() < 1e-4);
+
+    // Baseline (group_sync_active = false) ignores small upward +0.4 sf step.
+    let baseline_up = anchor.update(make(12.0, 12.4, false), &mut resampler).unwrap();
+    assert!((baseline_up - 12.0).abs() < 1e-4);
+
+    // Transition false -> true: symmetric tracking of +0.4 sf shift.
+    let gs_up = anchor.update(make(12.0, 12.8, true), &mut resampler).unwrap();
+    assert!((gs_up - 12.4).abs() < 1e-4, "expected 12.4, got {gs_up}");
+
+    // While group_sync_active = true, -0.4 sf shift tracks symmetrically down.
+    let gs_down = anchor.update(make(12.0, 12.4, true), &mut resampler).unwrap();
+    assert!((gs_down - 12.0).abs() < 1e-4, "expected 12.0, got {gs_down}");
+
+    // Small <= 0.05 sf jitter inside Group Sync does not perturb anchor.
+    let gs_deadband = anchor.update(make(12.0, 12.44, true), &mut resampler).unwrap();
+    assert!((gs_deadband - 12.0).abs() < 1e-4);
+
+    // Transition true -> false reverts to baseline (small upward +0.4 sf ignored).
+    let back_off = anchor.update(make(12.0, 12.84, false), &mut resampler).unwrap();
+    assert!((back_off - 12.0).abs() < 1e-4);
+}
+
+#[test]
+fn gs2_step_clock_sample_with_group_sync_preserves_fractional_target_and_usb_guard() {
+    let t0 = Instant::now();
+    let mut cfg = RxCoreConfig::production(6.0, false);
+    cfg.usb_link = true;
+    let mut rx = RxCore::new(cfg, SAMPLE_RATE, t0);
+    rx.stream_initialized = true;
+    rx.prebuffer_ready = true;
+    rx.server_dtx_silent = false;
+    rx.consecutive_empty_ticks = 0;
+    rx.last_pkt_subframe_count = 1;
+    rx.adaptive_wifi_subframes = 4.0;
+    rx.initial_wifi_floor = 4.0;
+    rx.usb_clean_boot = true;
+
+    // Seed burst_fifo with 6.4 sf of audio so clock loop observes ~6.4 sf.
+    let one_sf = rx.resampler.subframes_to_samples(1);
+    let fill_samples = (((6.4 * one_sf as f32).round() as usize) & !1).max(2);
+    let silence = vec![0.0f32; fill_samples];
+    let _ = rx.burst_fifo.push_samples(&silence);
+
+    let base_target = 6.0;
+    let physical_wm_sf = 7.0;
+    let fractional_target_sf = 6.4;
+    let hal_burst_sf = 2.0;
+    let hal_margin_sf = 3.0; // usb_link relaxed margin is smaller, must NOT wipe out Group Sync
+
+    // Run warmup (24) + calibration (200) + 1 step with group_sync_active = true.
+    let mut last_outcome = ClockSampleOutcome::Skipped;
+    for i in 0..225 {
+        last_outcome = rx.step_clock_sample_with_group_sync(
+            false,
+            base_target,
+            hal_burst_sf,
+            hal_margin_sf,
+            physical_wm_sf,
+            fractional_target_sf,
+            true,
+            t0 + Duration::from_micros(2_500 * i),
+        );
+    }
+    assert!(matches!(last_outcome, ClockSampleOutcome::Updated { .. }));
+
+    // Now test downward fractional shift (-0.4 sf) vs upward (+0.4 sf):
+    // If USB clean-link relaxation had wiped out Group Sync, physical_wm_sf would
+    // have collapsed to 4.0 sf and raw_setpoint would have ignored fractional_target_sf.
+    let paused_outcome = rx.step_clock_sample_with_group_sync(
+        false,
+        base_target,
+        hal_burst_sf,
+        hal_margin_sf,
+        physical_wm_sf,
+        fractional_target_sf,
+        true,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(
+        matches!(paused_outcome, ClockSampleOutcome::Updated { .. }),
+        "expected Updated (not Paused against physical_wm_sf=7.0), got {paused_outcome:?}"
+    );
+    // Overflow physical_wm_sf + 2.0 (= 9.0 sf) must trigger Paused even with lower clock_target_sf.
+    let extra_fill = vec![0.0f32; one_sf * 4];
+    let _ = rx.burst_fifo.push_samples(&extra_fill);
+    let overflow_outcome = rx.step_clock_sample_with_group_sync(
+        false,
+        base_target,
+        hal_burst_sf,
+        hal_margin_sf,
+        physical_wm_sf,
+        fractional_target_sf,
+        true,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(
+        matches!(overflow_outcome, ClockSampleOutcome::Paused),
+        "expected Paused when fifo exceeds physical_wm_sf + 2.0, got {overflow_outcome:?}"
+    );
+}
+
+#[test]
+fn gs2_group_sync_fractional_pad_samples_is_stereo_aligned() {
+    let one_sf_samples = 240.0; // 120 stereo frames @ 48 kHz (2.5 ms)
+    // Extra 1.37 sf => 328.8 samples => rounded to 329 => masked & !1 => 328 samples (164 frames).
+    let pad = group_sync_fractional_pad_samples(11.37, 10.0, 4.0, 6.0, one_sf_samples);
+    assert_eq!(pad % 2, 0, "pad must be stereo-aligned");
+    let expected = 1.37 * one_sf_samples;
+    assert!(
+        ((pad as f32) - expected).abs() <= 2.0,
+        "pad {pad} must be within 1 stereo frame (2 samples) of {expected}"
+    );
+
+    // Zero or negative deficit produces zero padding.
+    assert_eq!(
+        group_sync_fractional_pad_samples(10.5, 10.0, 5.0, 6.0, one_sf_samples),
+        0
+    );
+    // Clamped to max (target_buf - base_target).
+    let clamped = group_sync_fractional_pad_samples(10.4, 10.0, 2.0, 2.0, one_sf_samples);
+    assert_eq!(clamped % 2, 0);
+    let expected_clamped = 0.4 * one_sf_samples;
+    assert!(((clamped as f32) - expected_clamped).abs() <= 2.0);
+    // Non-finite inputs safely return 0.
+    assert_eq!(
+        group_sync_fractional_pad_samples(f32::NAN, 10.0, 4.0, 6.0, one_sf_samples),
+        0
+    );
+}
+
 
 
 

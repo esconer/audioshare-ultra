@@ -496,6 +496,109 @@ pub struct ClockAnchorSample {
     pub wm_sf: f32,
     pub hal_burst_sf: f32,
     pub pkt_subframes: u8,
+    pub group_sync_active: bool,
+}
+
+/// Zero-allocation 5-slot lower-median + deadband/hysteresis filter for Android
+/// AAudio hardware latency polling (`downstream_hw_delay_ms`).
+///
+/// Rejects upward HAL-burst sawtooth peaks via lower-median sorting on a stack
+/// array, snaps immediately on the first sample or any genuine `>= 6 ms` shift,
+/// holds within a `±2 ms` deadband, and clears cleanly on stream reopen/route
+/// switch via [`Self::reset`].
+#[cfg_attr(
+    not(any(target_os = "android", test, feature = "sim-internals")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HwLatencyFilter {
+    samples: [u16; 5],
+    len: u8,
+    write_idx: u8,
+    published: u16,
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", test, feature = "sim-internals")),
+    allow(dead_code)
+)]
+impl HwLatencyFilter {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            samples: [0; 5],
+            len: 0,
+            write_idx: 0,
+            published: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.write_idx = 0;
+        self.published = 0;
+    }
+
+    #[inline]
+    pub fn published(&self) -> u16 {
+        self.published
+    }
+
+    #[inline]
+    pub fn push(&mut self, raw_ms: u16) -> u16 {
+        self.samples[self.write_idx as usize] = raw_ms;
+        self.write_idx = (self.write_idx + 1) % 5;
+        if self.len < 5 {
+            self.len += 1;
+        }
+        let len = self.len as usize;
+        let mut sorted = [0u16; 5];
+        sorted[..len].copy_from_slice(&self.samples[..len]);
+        // Insertion sort over at most 5 elements (zero allocations).
+        for i in 1..len {
+            let key = sorted[i];
+            let mut j = i;
+            while j > 0 && sorted[j - 1] > key {
+                sorted[j] = sorted[j - 1];
+                j -= 1;
+            }
+            sorted[j] = key;
+        }
+        let baseline = sorted[(len - 1) / 2];
+        if self.published == 0 || baseline.abs_diff(self.published) >= 6 {
+            self.published = baseline;
+        } else if baseline.abs_diff(self.published) <= 2 {
+            // Hold published value within ±2 ms deadband.
+        } else {
+            self.published = baseline;
+        }
+        self.published
+    }
+}
+
+/// Computes exact stereo-aligned sample padding for fractional Group Sync
+/// lead-in cushion injection so alignment lands within 1 stereo frame (2 samples).
+#[inline]
+pub fn group_sync_fractional_pad_samples(
+    target_buf_sf: f32,
+    base_target_sf: f32,
+    net_now_sf: f32,
+    fifo_now_sf: f32,
+    one_sf_samples: f32,
+) -> usize {
+    if !target_buf_sf.is_finite()
+        || !base_target_sf.is_finite()
+        || !net_now_sf.is_finite()
+        || !fifo_now_sf.is_finite()
+        || !one_sf_samples.is_finite()
+        || one_sf_samples <= 0.0
+    {
+        return 0;
+    }
+    let extra_sf = (target_buf_sf - (net_now_sf + fifo_now_sf))
+        .clamp(0.0, (target_buf_sf - base_target_sf).max(0.0));
+    ((extra_sf * one_sf_samples).round() as usize) & !1
 }
 
 /// Stateful wrapper around [`super::should_pause_clock_loop`] that pauses
@@ -576,7 +679,11 @@ impl ClockSetpointAnchor {
         let lower_bound = (sample.base_setpoint - 0.5 * sample.hal_burst_sf - 1.0)
             .max(1.0)
             .min(upper_bound);
-        if !sample.obs.is_finite() || !lower_bound.is_finite() || !upper_bound.is_finite() {
+        if !sample.obs.is_finite()
+            || !sample.raw_setpoint.is_finite()
+            || !lower_bound.is_finite()
+            || !upper_bound.is_finite()
+        {
             return self.anchored;
         }
         if self.anchored.is_none() {
@@ -608,7 +715,15 @@ impl ClockSetpointAnchor {
             anchor > sample.raw_setpoint + (sample.pkt_subframes.max(1) as f32) + 1.0;
         let below_raw =
             sample.raw_setpoint > sample.base_setpoint + 16.0 && anchor + 0.5 < sample.raw_setpoint;
-        if sample.raw_setpoint < prev_raw - 0.1 {
+        if sample.group_sync_active {
+            let delta = sample.raw_setpoint - prev_raw;
+            if delta.abs() > 0.05 {
+                anchor = (anchor + delta).clamp(lower_bound, upper_bound);
+                self.win_obs_sum = 0.0;
+                self.win_obs_count = 0;
+                resampler.reset_clock_window();
+            }
+        } else if sample.raw_setpoint < prev_raw - 0.1 {
             let delta = prev_raw - sample.raw_setpoint;
             anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
             self.win_obs_sum = 0.0;

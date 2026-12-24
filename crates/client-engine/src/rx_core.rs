@@ -1807,21 +1807,56 @@ impl RxCore {
         wm_subframes: f32,
         now: Instant,
     ) -> ClockSampleOutcome {
+        self.step_clock_sample_with_group_sync(
+            gaming_lock,
+            base_target,
+            hal_burst_sf,
+            hal_margin_sf,
+            wm_subframes,
+            wm_subframes,
+            false,
+            now,
+        )
+    }
+
+    /// Execute one clock-drift observation step with optional fractional Group Sync
+    /// setpoint tracking. Keeps `physical_wm_sf` for pause/overflow checks and guards
+    /// USB clean-link floor relaxation while `group_sync_active` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_clock_sample_with_group_sync(
+        &mut self,
+        gaming_lock: bool,
+        base_target: f32,
+        hal_burst_sf: f32,
+        hal_margin_sf: f32,
+        physical_wm_sf: f32,
+        clock_target_sf: f32,
+        group_sync_active: bool,
+        now: Instant,
+    ) -> ClockSampleOutcome {
         if !self.stream_initialized || !self.prebuffer_ready || self.server_dtx_silent {
             return ClockSampleOutcome::Skipped;
         }
         self.observe_hal_burst_sf(hal_burst_sf);
         let eff_hal_margin_sf = self.effective_hal_margin_sf(hal_burst_sf, hal_margin_sf, now);
-        let eff_base_target = if self.usb_link && eff_hal_margin_sf < hal_margin_sf {
-            self.adaptive_wifi_subframes
-                .max(hal_burst_sf + eff_hal_margin_sf)
+        let eff_base_target =
+            if self.usb_link && !group_sync_active && eff_hal_margin_sf < hal_margin_sf {
+                self.adaptive_wifi_subframes
+                    .max(hal_burst_sf + eff_hal_margin_sf)
+            } else {
+                base_target
+            };
+        let eff_wm_subframes =
+            if self.usb_link && !group_sync_active && eff_hal_margin_sf < hal_margin_sf {
+                fifo_target_subframes(eff_base_target) as f32
+            } else {
+                physical_wm_sf
+            };
+        let base_fifo_floor = fifo_target_subframes(eff_base_target) as f32;
+        let eff_clock_target_sf = if group_sync_active {
+            clock_target_sf.clamp(base_fifo_floor, 120.0)
         } else {
-            base_target
-        };
-        let eff_wm_subframes = if self.usb_link && eff_hal_margin_sf < hal_margin_sf {
-            fifo_target_subframes(eff_base_target) as f32
-        } else {
-            wm_subframes
+            eff_wm_subframes
         };
         let net_subframes = self.net_subframes();
         let fifo_subframes = self.fifo_subframes();
@@ -1848,7 +1883,7 @@ impl RxCore {
             return ClockSampleOutcome::Paused;
         }
         let bundle_mean_sf = (self.last_pkt_subframe_count.saturating_sub(1) as f32) * 0.5;
-        let raw_setpoint = (eff_wm_subframes - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
+        let raw_setpoint = (eff_clock_target_sf - 0.5 * hal_burst_sf + bundle_mean_sf).max(1.0);
         let anchor_floor = if self.config.clock_anchor_uses_floor_helper {
             clock_anchor_floor_subframes(
                 gaming_lock,
@@ -1877,6 +1912,7 @@ impl RxCore {
                 wm_sf: eff_wm_subframes,
                 hal_burst_sf,
                 pkt_subframes: self.last_pkt_subframe_count,
+                group_sync_active,
             },
             &mut self.resampler,
         ) {

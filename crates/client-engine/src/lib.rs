@@ -294,6 +294,7 @@ pub mod sim_internals {
         decay_adaptive_cushion_synced, decay_expired_scan_shield,
         disarm_non_bt_scan_shield_on_clean_windows, effective_link_ceiling,
         effective_wifi_ceiling, fifo_target_subframes, gaming_base_target_subframes,
+        group_sync_fractional_pad_samples,
         hal_burst_margin_for_link, hal_burst_margin_for_mode, in_flight_wait_for_cushion,
         in_flight_wait_subframes, is_contiguous_clump_continuation, is_link_jittering,
         late_drop_cushion_lift_subframes, max_backlog_over_target_subframes,
@@ -305,7 +306,7 @@ pub mod sim_internals {
         trim_clean_recovery_backlog_with_hal, trim_post_stall_backlog_with_hal,
         update_pkt_subframe_count, update_scan_shield, usb_clean_floor_subframes,
         ClockAnchorSample, ClockLoopPauseTracker,
-        ClockSetpointAnchor, LateDropCushionTracker, LossWindow, OwdTracker,
+        ClockSetpointAnchor, HwLatencyFilter, LateDropCushionTracker, LossWindow, OwdTracker,
         ADAPTIVE_DECAY_MAX_FEC_PERMILLE, MEDIUM_BLACKOUT_MIN_RX_SILENCE,
         MEDIUM_BLACKOUT_RELOCK_COOLDOWN, MEDIUM_BLACKOUT_RELOCK_EMPTY_TICKS,
         MEDIUM_BLACKOUT_RELOCK_WINDOW, MIN_BACKLOG_OVER_TARGET_SUBFRAMES,
@@ -1513,6 +1514,8 @@ impl ClientEngine {
         #[cfg(target_os = "android")]
         let mut last_hw_latency_poll = Instant::now();
         #[cfg(target_os = "android")]
+        let mut hw_latency_filter = HwLatencyFilter::new();
+        #[cfg(target_os = "android")]
         let mut last_xrun_tune_poll = Instant::now();
         #[cfg(target_os = "android")]
         let mut aaudio_opened_at = Instant::now();
@@ -1855,6 +1858,7 @@ impl ClientEngine {
                         aaudio_xrun_base = aaudio_xrun_base.saturating_add(prev_guard.xrun_count());
                     }
                     *aaudio_guard = None;
+                    hw_latency_filter.reset();
                     if had_stream {
                         prepare_output_reopen!();
                     }
@@ -1880,6 +1884,7 @@ impl ClientEngine {
                         // Trigger an immediate feedback report so the host clears
                         // stale BT `max_group_delay_ms` instead of echoing it for
                         // up to 500 ms and injecting spurious Group Sync silence.
+                        hw_latency_filter.reset();
                         telemetry.downstream_hw_delay_ms.store(0, Ordering::Relaxed);
                         if let Some(earlier) = opened_now.checked_sub(Duration::from_secs(1)) {
                             last_feedback = earlier;
@@ -1893,7 +1898,9 @@ impl ClientEngine {
             // any initial 1x-burst XRun recovers within ~100 ms instead of 500 ms.
             #[cfg(target_os = "android")]
             {
-                if pass_now.saturating_duration_since(last_hw_latency_poll)
+                if aaudio_guard.is_none() {
+                    hw_latency_filter.reset();
+                } else if pass_now.saturating_duration_since(last_hw_latency_poll)
                     >= Duration::from_millis(500)
                 {
                     last_hw_latency_poll = pass_now;
@@ -1901,9 +1908,10 @@ impl ClientEngine {
                         .as_ref()
                         .and_then(|guard| guard.measure_hardware_latency_ms())
                     {
+                        let filtered_ms = hw_latency_filter.push(delay_ms);
                         telemetry
                             .downstream_hw_delay_ms
-                            .store(delay_ms, Ordering::Relaxed);
+                            .store(filtered_ms, Ordering::Relaxed);
                     }
                 }
                 let tune_interval =
@@ -3022,6 +3030,7 @@ impl ClientEngine {
                 )
             };
 
+            let group_sync_active = !gaming_lock && target_buf > base_target + 0.01;
             let target_fifo_subframes = fifo_target_subframes(target_buf);
             let target_plan = rx.finalize_target_plan(
                 hal_burst_samples,
@@ -3040,7 +3049,6 @@ impl ClientEngine {
                 let net_now = rx.net_subframes();
                 let fifo_now = rx.fifo_subframes();
 
-                let group_extra = target_fifo_subframes.saturating_sub(base_fifo_subframes);
                 let target_jumped = target_fifo_subframes >= last_aligned_target_subframes + 4;
                 last_aligned_target_subframes = target_fifo_subframes;
 
@@ -3061,14 +3069,18 @@ impl ClientEngine {
                 // `burst_fifo` (which holds up to 32,768 samples = 136 subframes @ 48kHz)
                 // ahead of real audio.
                 if rx.prebuffer_ready
-                    && group_extra > 0
+                    && group_sync_active
                     && (rx.burst_fifo.available_samples() == 0 || target_jumped)
-                    && (net_now + fifo_now) < target_fifo_subframes as f32
+                    && (net_now + fifo_now) < target_buf
                 {
-                    let pad_subframes =
-                        ((target_fifo_subframes as f32) - (net_now + fifo_now)).max(0.0) as usize;
-                    let pad_subframes = pad_subframes.min(group_extra);
-                    let pad_samples = rx.resampler.subframes_to_samples(pad_subframes);
+                    let one_sf_samples = rx.resampler.subframes_to_samples(1) as f32;
+                    let pad_samples = group_sync_fractional_pad_samples(
+                        target_buf,
+                        base_target,
+                        net_now,
+                        fifo_now,
+                        one_sf_samples,
+                    );
                     // If real audio is already queued in `burst_fifo`, append
                     // a 32-frame (~0.67 ms) raised-cosine fade-out tail from
                     // the last pushed sample to zero so mid-stream Group Sync
@@ -3389,12 +3401,19 @@ impl ClientEngine {
                     }
                     let wm_subframes = rx.resampler.samples_to_subframes(fifo_watermark);
                     let burst_subframes = rx.resampler.samples_to_subframes(hal_burst_samples);
-                    let _ = rx.step_clock_sample(
+                    let clock_target_sf = if group_sync_active {
+                        target_buf.clamp(base_fifo_subframes as f32, 120.0)
+                    } else {
+                        wm_subframes
+                    };
+                    let _ = rx.step_clock_sample_with_group_sync(
                         gaming_lock,
                         base_target,
                         burst_subframes,
                         hal_margin_sf,
                         wm_subframes,
+                        clock_target_sf,
+                        group_sync_active,
                         post_refill_now,
                     );
                     let ppm = rx.effective_ratio_ppm();
