@@ -336,6 +336,31 @@ pub(crate) fn pack_primary_with_bundle_policy(
     }
 }
 
+/// Select either the packed `0xB3` bundle payload or the original unbundled
+/// payload, falling back to unbundled whenever adding the 2-byte bundle header
+/// would push the full datagram past `MAX_SAFE_UDP_PAYLOAD`.
+#[inline]
+pub(crate) fn select_primary_bundle_payload<'a>(
+    raw_primary_bundle: &'a [u8],
+    subframe_ranges: &[(usize, usize)],
+    effective_depth: u8,
+    encrypted: bool,
+    fec_bytes: usize,
+    out_bundle: &'a mut [u8],
+) -> &'a [u8] {
+    let (n, packed) = pack_primary_with_bundle_policy(
+        raw_primary_bundle,
+        subframe_ranges,
+        effective_depth,
+        out_bundle,
+    );
+    if packed && datagram_fits(n, encrypted, fec_bytes) {
+        &out_bundle[..n]
+    } else {
+        raw_primary_bundle
+    }
+}
+
 /// Disable Winsock's legacy `SIO_UDP_CONNRESET` behavior on Windows so an
 /// ICMP Port Unreachable from a momentarily restarting peer cannot make
 /// `recv()`/`recv_from()` return `WSAECONNRESET` (10054).
@@ -3807,17 +3832,14 @@ impl HostEngine {
                                     primary_targets,
                                 )
                             };
-                            let (n, packed) = pack_primary_with_bundle_policy(
+                            select_primary_bundle_payload(
                                 &primary_bundle[..primary_cursor],
                                 &subframe_ranges[..subframes_per_pkt],
                                 eff_depth,
+                                primary_key.is_some(),
+                                f1_slice.len().saturating_add(f2_slice.len()),
                                 &mut wire_bundle_buf,
-                            );
-                            if packed {
-                                &wire_bundle_buf[..n]
-                            } else {
-                                &primary_bundle[..primary_cursor]
-                            }
+                            )
                         } else {
                             &primary_bundle[..primary_cursor]
                         };

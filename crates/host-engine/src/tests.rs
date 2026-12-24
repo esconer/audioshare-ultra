@@ -6577,6 +6577,53 @@ fn test_pack_primary_with_bundle_policy_default_dual_quad() {
 }
 
 #[test]
+fn p1_f6_1_select_primary_bundle_payload_falls_back_when_bundle_header_exceeds_mtu() {
+    use audioshare_protocol::bundle::{BUNDLE_MAGIC, MAX_BUNDLE_PAYLOAD};
+    use audioshare_protocol::wire::{HEADER_LEN, MAC_TAG_LEN};
+    use audioshare_protocol::MAX_SAFE_UDP_PAYLOAD;
+
+    // Build a 2-subframe unbundled payload whose total wire size with encryption +
+    // 124-byte FEC lands exactly on MAX_SAFE_UDP_PAYLOAD (so +2 byte bundle header overflows).
+    let fec_bytes = 124usize;
+    let exact_unbundled = MAX_SAFE_UDP_PAYLOAD - HEADER_LEN - MAC_TAG_LEN - fec_bytes;
+    let sf0_len = (exact_unbundled - 4) / 2;
+    let sf1_len = (exact_unbundled - 4) - sf0_len;
+    let mut raw_primary = Vec::with_capacity(exact_unbundled);
+    raw_primary.extend_from_slice(&(sf0_len as u16).to_be_bytes());
+    raw_primary.extend(std::iter::repeat_n(0x41u8, sf0_len));
+    let r0 = (0usize, raw_primary.len());
+    raw_primary.extend_from_slice(&(sf1_len as u16).to_be_bytes());
+    raw_primary.extend(std::iter::repeat_n(0x42u8, sf1_len));
+    let r1 = (r0.1, raw_primary.len());
+    assert_eq!(raw_primary.len(), exact_unbundled);
+
+    let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+    let selected = select_primary_bundle_payload(
+        &raw_primary,
+        &[r0, r1],
+        2,
+        true,
+        fec_bytes,
+        &mut out,
+    );
+    assert_eq!(selected, raw_primary.as_slice());
+    assert!(datagram_fits(selected.len(), true, fec_bytes));
+
+    // With 2 fewer FEC bytes, the +2-byte bundle header fits and bundling is used.
+    let selected_fits = select_primary_bundle_payload(
+        &raw_primary,
+        &[r0, r1],
+        2,
+        true,
+        fec_bytes - 2,
+        &mut out,
+    );
+    assert_eq!(selected_fits[0], BUNDLE_MAGIC);
+    assert_eq!(selected_fits.len(), raw_primary.len() + 2);
+    assert!(datagram_fits(selected_fits.len(), true, fec_bytes - 2));
+}
+
+#[test]
 fn test_n3_recommended_context_bundle_depth() {
     // Auto mode (explicit_depth <= 1).
     assert_eq!(recommended_context_bundle_depth(1, false, false), 1);

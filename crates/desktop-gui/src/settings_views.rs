@@ -714,7 +714,9 @@ impl AudioShareApp {
                                 let stream_active = self.any_stream_active();
                                 let start_in_flight = self.phone_mic_task_in_flight
                                     || self.hotspot_task_in_flight
-                                    || self.app_route_task_in_flight;
+                                    || self.app_route_task_in_flight
+                                    || self.firewall_task_in_flight
+                                    || self.snapshot_export_in_flight;
                                 let btn = ui
                                     .add_enabled(
                                         !busy && !stream_active && !start_in_flight,

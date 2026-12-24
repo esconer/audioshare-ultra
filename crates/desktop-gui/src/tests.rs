@@ -3192,12 +3192,14 @@ fn test_update_install_blocked_by_in_flight_start_tasks_and_guards_hotspot() {
         "/tmp/does-not-exist.AppImage",
     ));
 
-    for flag in 0..3 {
+    for flag in 0..5 {
         let mut app = AudioShareApp::test_instance();
         match flag {
             0 => app.phone_mic_task_in_flight = true,
             1 => app.hotspot_task_in_flight = true,
-            _ => app.app_route_task_in_flight = true,
+            2 => app.app_route_task_in_flight = true,
+            3 => app.firewall_task_in_flight = true,
+            _ => app.snapshot_export_in_flight = true,
         }
         app.dispatch_update_install(offer_asset.clone(), cap.clone(), &ctx);
         assert!(

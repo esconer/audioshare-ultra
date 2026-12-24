@@ -242,6 +242,8 @@ impl AudioShareApp {
             || self.phone_mic_task_in_flight
             || self.hotspot_task_in_flight
             || self.app_route_task_in_flight
+            || self.firewall_task_in_flight
+            || self.snapshot_export_in_flight
         {
             self.show_toast("Stop active stream before installing an update.");
             return;
