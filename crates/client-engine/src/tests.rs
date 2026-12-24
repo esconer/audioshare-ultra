@@ -6519,6 +6519,83 @@ fn test_bh1_bug2_staged_handoff_retry_restores_and_bounds_attempts() {
 }
 
 #[test]
+fn w2_h3_1_usb_route_error_failover_respects_retry_cooldown_and_budget() {
+    let target: SocketAddr = "192.168.1.50:59483".parse().unwrap();
+    let pending: Mutex<Option<SocketAddr>> = Mutex::new(None);
+    let mut retry_state: Option<StagedHandoffRetry> = None;
+    let mut failover_exhausted = false;
+    let t0 = Instant::now();
+
+    // Initial route error on direct-UDP USB with Wi-Fi fallback triggers once.
+    assert!(should_trigger_usb_route_error_failover(
+        true,
+        true,
+        1,
+        retry_state,
+        failover_exhausted,
+    ));
+
+    // Simulate persistent bind failures: initial attempt + STAGED_HANDOFF_MAX_RETRIES retries.
+    for attempt in 0..=STAGED_HANDOFF_MAX_RETRIES {
+        let now = t0 + STAGED_HANDOFF_RETRY_COOLDOWN * u32::from(attempt);
+        let scheduled = on_staged_handoff_bind_failed(
+            Some(target),
+            1,
+            &pending,
+            &mut retry_state,
+            now,
+        );
+        if attempt < STAGED_HANDOFF_MAX_RETRIES {
+            assert!(scheduled, "attempt {attempt} should schedule a cooled-down retry");
+            // On the very next RX loop pass (1 ms later), route errors are still >= 1,
+            // but usb_route_error_failover MUST stay suppressed while retry_state is pending.
+            assert!(!should_trigger_usb_route_error_failover(
+                true,
+                true,
+                1,
+                retry_state,
+                failover_exhausted,
+            ));
+            assert!(!is_staged_handoff_retry_due(
+                retry_state,
+                now + Duration::from_millis(1)
+            ));
+            assert_eq!(pending.lock().unwrap().take(), Some(target));
+        } else {
+            assert!(!scheduled, "retry budget must exhaust after STAGED_HANDOFF_MAX_RETRIES");
+            failover_exhausted = true;
+            // After exhaustion, retry_state is None, yet persistent route errors MUST NOT hot-spin.
+            assert!(retry_state.is_none());
+            assert!(!should_trigger_usb_route_error_failover(
+                true,
+                true,
+                2,
+                retry_state,
+                failover_exhausted,
+            ));
+        }
+    }
+
+    // Recovery (e.g. send succeeds or forced rebind resets failover_exhausted) re-enables failover.
+    failover_exhausted = false;
+    assert!(should_trigger_usb_route_error_failover(
+        true,
+        true,
+        1,
+        retry_state,
+        failover_exhausted,
+    ));
+}
+
+#[test]
+fn w2_h3_3_output_reopen_lifecycle_skips_when_stream_stays_none() {
+    assert!(!should_run_output_reopen_lifecycle(false, false));
+    assert!(should_run_output_reopen_lifecycle(true, false));
+    assert!(should_run_output_reopen_lifecycle(false, true));
+    assert!(should_run_output_reopen_lifecycle(true, true));
+}
+
+#[test]
 fn t01_client_capability_probe_and_ack_auth() {
     use audioshare_protocol::wire::{
         local_supported_caps, CapabilityPacket, CAPABILITY_LEN, CAP_ASULVID1, CAP_EXT_NEGOTIATION,

@@ -250,6 +250,37 @@ pub(super) fn on_staged_handoff_bind_succeeded(retry_state: &mut Option<StagedHa
     *retry_state = None;
 }
 
+/// Returns whether a direct-UDP USB route error may initiate a fresh
+/// USB -> Wi-Fi failover attempt on this RX loop pass.
+///
+/// Suppresses hot-spinning while a prior failed bind is already waiting on
+/// `STAGED_HANDOFF_RETRY_COOLDOWN` (`retry_state.is_some()`) or after the
+/// retry budget (`STAGED_HANDOFF_MAX_RETRIES`) has been exhausted for the
+/// current route-error episode (`failover_exhausted`).
+#[inline]
+pub(super) fn should_trigger_usb_route_error_failover(
+    has_wifi_fallback: bool,
+    usb_link: bool,
+    consecutive_send_route_errors: u32,
+    retry_state: Option<StagedHandoffRetry>,
+    failover_exhausted: bool,
+) -> bool {
+    has_wifi_fallback
+        && usb_link
+        && consecutive_send_route_errors >= 1
+        && retry_state.is_none()
+        && !failover_exhausted
+}
+
+/// Returns whether the output reopen lifecycle (`finish_output_reopen!`,
+/// hardware delay reset, and immediate feedback) should run for a reopen
+/// attempt: true only when a previous stream was torn down or a new stream
+/// actually opened.
+#[inline]
+pub(super) fn should_run_output_reopen_lifecycle(had_stream: bool, opened: bool) -> bool {
+    had_stream || opened
+}
+
 /// Discards stale departing-link loss/FEC/PLC/late-drop counters and cached
 /// permille rates on a successful UDP socket rebind or transport failover so
 /// the first 500 ms feedback window on the new transport starts clean.

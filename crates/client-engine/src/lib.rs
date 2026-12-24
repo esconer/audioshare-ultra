@@ -1505,6 +1505,7 @@ impl ClientEngine {
         let mut last_socket_rebind: Option<Instant> = None;
         let mut observed_rebind_seq: u32 = 0;
         let mut staged_handoff_retry: Option<StagedHandoffRetry> = None;
+        let mut usb_failover_exhausted = false;
         let mut cmd_state = RxFeedbackCommandState::new(&startup_options);
         let mut last_host_state_seq: u32 = 0;
         let mut last_now_playing_seq: u32 = 0;
@@ -1738,7 +1739,7 @@ impl ClientEngine {
                     let reopened_now = Instant::now();
                     last_desktop_open_attempt = Some(reopened_now);
                     pass_now = reopened_now;
-                    if had_stream || opened {
+                    if should_run_output_reopen_lifecycle(had_stream, opened) {
                         finish_output_reopen!();
                     }
                 }
@@ -1851,34 +1852,40 @@ impl ClientEngine {
                     // running: two consumers race on the SPSC decoupler, and
                     // the old stream keeps the device busy during an
                     // exclusive-mode reopen.
+                    let had_stream = aaudio_guard.is_some();
                     if let Some(prev_guard) = aaudio_guard.as_ref() {
                         aaudio_xrun_base = aaudio_xrun_base.saturating_add(prev_guard.xrun_count());
                     }
                     *aaudio_guard = None;
-                    prepare_output_reopen!();
+                    if had_stream {
+                        prepare_output_reopen!();
+                    }
                     *aaudio_guard = android_aaudio::AAudioOutputGuard::open_with_mode(
                         Arc::clone(&burst_fifo),
                         want_dolby,
                         bt_active,
                     );
+                    let opened = aaudio_guard.is_some();
                     // Re-anchor debounce AFTER the blocking HAL open completes so a
                     // 300+ ms open cannot expire its own 300 ms debounce window.
                     let opened_now = Instant::now();
                     pass_now = opened_now;
                     last_aaudio_open_attempt = Some(opened_now);
-                    aaudio_opened_at = opened_now;
-                    last_xrun_tune_poll = opened_now;
                     if let Some(guard) = aaudio_guard.as_ref() {
                         rx.resampler.set_output_sample_rate(guard.sample_rate());
                     }
-                    finish_output_reopen!();
-                    // The previous route's measurement is no longer valid.
-                    // Trigger an immediate feedback report so the host clears
-                    // stale BT `max_group_delay_ms` instead of echoing it for
-                    // up to 500 ms and injecting spurious Group Sync silence.
-                    telemetry.downstream_hw_delay_ms.store(0, Ordering::Relaxed);
-                    if let Some(earlier) = opened_now.checked_sub(Duration::from_secs(1)) {
-                        last_feedback = earlier;
+                    if should_run_output_reopen_lifecycle(had_stream, opened) {
+                        aaudio_opened_at = opened_now;
+                        last_xrun_tune_poll = opened_now;
+                        finish_output_reopen!();
+                        // The previous route's measurement is no longer valid.
+                        // Trigger an immediate feedback report so the host clears
+                        // stale BT `max_group_delay_ms` instead of echoing it for
+                        // up to 500 ms and injecting spurious Group Sync silence.
+                        telemetry.downstream_hw_delay_ms.store(0, Ordering::Relaxed);
+                        if let Some(earlier) = opened_now.checked_sub(Duration::from_secs(1)) {
+                            last_feedback = earlier;
+                        }
                     }
                 }
             }
@@ -1957,8 +1964,16 @@ impl ClientEngine {
             } else {
                 false
             };
-            let usb_route_error_failover =
-                has_wifi_fallback && rx.usb_link && consecutive_send_route_errors >= 1;
+            if forced_rebind_requested || adb_link_lost_now || consecutive_send_route_errors == 0 {
+                usb_failover_exhausted = false;
+            }
+            let usb_route_error_failover = should_trigger_usb_route_error_failover(
+                has_wifi_fallback,
+                rx.usb_link,
+                consecutive_send_route_errors,
+                staged_handoff_retry,
+                usb_failover_exhausted,
+            );
             let usb_failover_triggered = (adb_link_lost_now || usb_route_error_failover)
                 && (rx.usb_link || effective_server_addr.ip().is_loopback());
             let dtx_silent_now = telemetry.server_dtx_silent.load(Ordering::Relaxed);
@@ -2176,6 +2191,7 @@ impl ClientEngine {
                     ) {
                         Ok(new_socket) => {
                             on_staged_handoff_bind_succeeded(&mut staged_handoff_retry);
+                            usb_failover_exhausted = false;
                             if staged_handoff_target.is_some() && !rx.usb_link {
                                 if let Some(ref stop) = adb_bridge_stop {
                                     stop.stop();
@@ -2267,6 +2283,9 @@ impl ClientEngine {
                                 &mut staged_handoff_retry,
                                 pass_now,
                             );
+                            if !retry_scheduled && (usb_failover_triggered || retry_handoff_due) && rx.usb_link {
+                                usb_failover_exhausted = true;
+                            }
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 if retry_scheduled {
