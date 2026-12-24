@@ -6542,3 +6542,141 @@ fn test_pack_primary_with_bundle_policy_default_dual_quad() {
     let u4 = unpack_bundle(&out[..n4]).expect("unpack 4-sf bundle");
     assert_eq!(u4.as_slice(), &frames[..4]);
 }
+
+#[test]
+fn test_n3_recommended_context_bundle_depth() {
+    // Auto mode (explicit_depth <= 1).
+    assert_eq!(recommended_context_bundle_depth(1, false, false), 1);
+    assert_eq!(recommended_context_bundle_depth(0, false, false), 1);
+    assert_eq!(recommended_context_bundle_depth(1, false, true), 2);
+    assert_eq!(recommended_context_bundle_depth(1, true, false), 4);
+    assert_eq!(recommended_context_bundle_depth(1, true, true), 4);
+
+    // Explicit overrides (> 1) always win and clamp to valid BundleMode depths.
+    assert_eq!(recommended_context_bundle_depth(2, false, false), 2);
+    assert_eq!(recommended_context_bundle_depth(2, true, true), 2);
+    assert_eq!(recommended_context_bundle_depth(3, false, false), 2);
+    assert_eq!(recommended_context_bundle_depth(4, false, false), 4);
+    assert_eq!(recommended_context_bundle_depth(8, false, false), 4);
+}
+
+#[test]
+fn test_n3_recommended_context_opus_complexity() {
+    // Auto mode (None): steps down to LowPower at 3+ active peers.
+    assert_eq!(
+        recommended_context_opus_complexity(None, 0),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 1),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 2),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 3),
+        OpusComplexity::LowPower
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(None, 8),
+        OpusComplexity::LowPower
+    );
+
+    // Explicit overrides always win regardless of peer count.
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::HighQuality), 5),
+        OpusComplexity::HighQuality
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::Balanced), 4),
+        OpusComplexity::Balanced
+    );
+    assert_eq!(
+        recommended_context_opus_complexity(Some(OpusComplexity::LowPower), 1),
+        OpusComplexity::LowPower
+    );
+
+    // Sentinel 0 decodes to None for auto while from_u8(0) still reports Balanced.
+    assert_eq!(OpusComplexity::try_from_u8(AUTO_OPUS_COMPLEXITY_RAW), None);
+    assert_eq!(
+        OpusComplexity::from_u8(AUTO_OPUS_COMPLEXITY_RAW),
+        OpusComplexity::Balanced
+    );
+}
+
+#[test]
+fn test_n3_all_targets_bt_a2dp_and_legacy_peer_safety() {
+    use audioshare_protocol::wire::{CAP_EXT_NEGOTIATION, CAP_SUBFRAME_BUNDLE};
+
+    let host_caps = CAP_EXT_NEGOTIATION | CAP_SUBFRAME_BUNDLE;
+    let peer_bt_modern: SocketAddr = "192.168.1.40:65530".parse().unwrap();
+    let peer_bt_legacy: SocketAddr = "192.168.1.41:65530".parse().unwrap();
+    let peer_wired: SocketAddr = "192.168.1.42:65530".parse().unwrap();
+    let peer_untracked: SocketAddr = "192.168.1.43:65530".parse().unwrap();
+
+    let make_client = |addr: SocketAddr, caps: u32, bluetooth_delay_ms: u16| ConnectedClient {
+        addr,
+        last_seen: Instant::now(),
+        is_usb: false,
+        muted: false,
+        fec_rate_permille: 0,
+        true_loss_permille: 0,
+        late_drop_permille: 0,
+        jitter_p95_us: 0,
+        owd_gradient_ms_x10: 0,
+        bluetooth_delay_ms,
+        hardware_delay_ms: 0,
+        client_volume: 100,
+        gaming_lock: false,
+        feedback_window: FeedbackReplayWindow::default(),
+        consecutive_send_errors: 0,
+        negotiated_caps: caps,
+    };
+
+    let mut map = HashMap::new();
+    map.insert(peer_bt_modern, make_client(peer_bt_modern, host_caps, 150));
+    map.insert(peer_bt_legacy, make_client(peer_bt_legacy, 0, 180));
+    map.insert(peer_wired, make_client(peer_wired, host_caps, 0));
+
+    // Empty / mixed / untracked => false.
+    assert!(!all_targets_bt_a2dp(&map, &[]));
+    assert!(!all_targets_bt_a2dp(&map, &[peer_bt_modern, peer_wired]));
+    assert!(!all_targets_bt_a2dp(
+        &map,
+        &[peer_bt_modern, peer_untracked]
+    ));
+
+    // All BT peers => true.
+    assert!(all_targets_bt_a2dp(&map, &[peer_bt_modern]));
+    assert!(all_targets_bt_a2dp(&map, &[peer_bt_modern, peer_bt_legacy]));
+
+    // Capable BT peer auto-promotes to depth 2 (or 4 in cinema sync).
+    let bt_depth = recommended_context_bundle_depth(1, false, true);
+    assert_eq!(
+        effective_batch_bundle_depth(bt_depth, host_caps, &map, &[peer_bt_modern]),
+        2
+    );
+    let cinema_depth = recommended_context_bundle_depth(1, true, false);
+    assert_eq!(
+        effective_batch_bundle_depth(cinema_depth, host_caps, &map, &[peer_bt_modern]),
+        4
+    );
+
+    // Legacy BT peer safely falls back to depth 1 even under auto BT/cinema promotion.
+    assert_eq!(
+        effective_batch_bundle_depth(bt_depth, host_caps, &map, &[peer_bt_modern, peer_bt_legacy]),
+        1
+    );
+    assert_eq!(
+        effective_batch_bundle_depth(
+            cinema_depth,
+            host_caps,
+            &map,
+            &[peer_bt_modern, peer_bt_legacy]
+        ),
+        1
+    );
+}
+

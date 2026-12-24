@@ -1,3 +1,4 @@
+#![allow(unexpected_cfgs)]
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -150,6 +151,70 @@ pub(crate) fn effective_batch_bundle_depth(
         1
     }
 }
+
+/// Sentinel stored in `opus_complexity` before any explicit caller override.
+/// `OpusComplexity::try_from_u8(0)` returns `None` (auto), while
+/// `OpusComplexity::from_u8(0)` still reports `OpusComplexity::Balanced`.
+const AUTO_OPUS_COMPLEXITY_RAW: u8 = 0;
+
+/// Compute the context-aware target subframe bundle depth (`1`, `2`, or `4`).
+///
+/// - If the caller explicitly set `explicit_depth > 1`, honors it (clamped to `2 | 4`).
+/// - Otherwise (`explicit_depth <= 1`, auto mode):
+///   - `cinema_sync_active` (65 ms floor) -> `4` (10 ms quad bundle)
+///   - `all_peers_bt_a2dp` (~150 ms floor) -> `2` (5 ms dual bundle)
+///   - otherwise -> `1` (ultra-low-latency 2.5 ms unbundled)
+///
+/// Always pass the returned value through [`effective_batch_bundle_depth`] so legacy
+/// peers without `CAP_SUBFRAME_BUNDLE` safely remain on unbundled depth `1`.
+#[inline]
+pub const fn recommended_context_bundle_depth(
+    explicit_depth: u8,
+    cinema_sync_active: bool,
+    all_peers_bt_a2dp: bool,
+) -> u8 {
+    if explicit_depth > 1 {
+        return BundleMode::clamp_u8(explicit_depth).as_u8();
+    }
+    if cinema_sync_active {
+        4
+    } else if all_peers_bt_a2dp {
+        2
+    } else {
+        1
+    }
+}
+
+/// Returns `true` when `targets` is non-empty and every tracked target reports
+/// an active Bluetooth A2DP output delay (`bluetooth_delay_ms > 0`).
+#[inline]
+pub(crate) fn all_targets_bt_a2dp(
+    map: &HashMap<SocketAddr, ConnectedClient>,
+    targets: &[SocketAddr],
+) -> bool {
+    !targets.is_empty()
+        && targets
+            .iter()
+            .all(|addr| map.get(addr).is_some_and(|c| c.bluetooth_delay_ms > 0))
+}
+
+/// Compute the context-aware Opus encoder complexity tier.
+///
+/// When no explicit override is set and `active_peer_count >= 3` (multi-peer
+/// Party Mode), automatically steps down to [`OpusComplexity::LowPower`] to
+/// reduce host CPU usage; otherwise returns [`OpusComplexity::Balanced`].
+#[inline]
+pub const fn recommended_context_opus_complexity(
+    explicit_override: Option<OpusComplexity>,
+    active_peer_count: usize,
+) -> OpusComplexity {
+    match explicit_override {
+        Some(tier) => tier,
+        None if active_peer_count >= 3 => OpusComplexity::LowPower,
+        None => OpusComplexity::Balanced,
+    }
+}
+
 
 /// Pack legacy `[u16 BE len][payload]` subframes into a `bundle.rs` (`0xB3`) payload
 /// with zero heap allocation when `effective_depth > 1`.
@@ -465,13 +530,16 @@ pub struct HostEngine {
     /// Bumped whenever `session_key` is swapped (or its nonce salt rotated).
     /// The real-time TX loop only re-locks the key mutex when this changes.
     key_version: Arc<AtomicU64>,
-    /// Runtime Opus encoder complexity tier (`OpusComplexity::as_u8()`).
-    /// Defaults to `OpusComplexity::Balanced` (8).
+    /// Runtime Opus encoder complexity tier (`OpusComplexity::as_u8()`, or `0` for auto).
+    /// Auto selects `LowPower` on 3+ active peers and `Balanced` otherwise.
     opus_complexity: Arc<AtomicU8>,
-    /// Runtime subframe bundle depth (`1` = off/ultra-low-latency, `2` = 5 ms, `4` = 10 ms).
-    /// Bundling only activates when `bundle_depth > 1` AND every active target negotiated
+    /// Runtime subframe bundle depth (`1` = auto/unbundled, `2` = 5 ms, `4` = 10 ms).
+    /// In auto mode (`1`), cinema sync promotes to `4` and all-BT-A2DP peers promote to `2`.
+    /// Bundling only activates on the wire when every active target negotiated
     /// `CAP_SUBFRAME_BUNDLE` via `ASULCAP1`.
     bundle_depth: Arc<AtomicU8>,
+    /// External media player cinema-sync mode flag (65 ms jitter-buffer floor).
+    cinema_sync_active: Arc<AtomicBool>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     volume_monitor: Option<HostVolumeMonitor>,
     web_listener: Arc<WebListenerHub>,
@@ -597,8 +665,9 @@ impl HostEngine {
         let clients_version = Arc::new(AtomicU64::new(0));
         let session_key = Arc::new(Mutex::new(initial_key));
         let key_version = Arc::new(AtomicU64::new(0));
-        let opus_complexity = Arc::new(AtomicU8::new(OpusComplexity::default().as_u8()));
+        let opus_complexity = Arc::new(AtomicU8::new(AUTO_OPUS_COMPLEXITY_RAW));
         let bundle_depth = Arc::new(AtomicU8::new(BundleMode::Single.as_u8()));
+        let cinema_sync_active = Arc::new(AtomicBool::new(false));
 
         // Poll the OS master sink volume/mute state on a dedicated, non-RT
         // thread so physical PC keyboard Vol+/Vol-/Mute keys propagate to the
@@ -628,6 +697,7 @@ impl HostEngine {
         let key_version_clone = Arc::clone(&key_version);
         let opus_complexity_clone = Arc::clone(&opus_complexity);
         let bundle_depth_clone = Arc::clone(&bundle_depth);
+        let cinema_sync_active_clone = Arc::clone(&cinema_sync_active);
         let web_listener = Arc::new(WebListenerHub::new());
         let web_listener_clone = Arc::clone(&web_listener);
 
@@ -650,6 +720,7 @@ impl HostEngine {
                     key_version_clone,
                     opus_complexity_clone,
                     bundle_depth_clone,
+                    cinema_sync_active_clone,
                     web_listener_clone,
                 );
             })
@@ -677,6 +748,7 @@ impl HostEngine {
             key_version,
             opus_complexity,
             bundle_depth,
+            cinema_sync_active,
             worker_handle: Some(worker_handle),
             volume_monitor,
             web_listener,
@@ -1150,6 +1222,20 @@ impl HostEngine {
         BundleMode::clamp_u8(self.bundle_depth.load(Ordering::Acquire)).as_u8()
     }
 
+    /// Notify the host TX loop whether external media-player cinema sync is active.
+    /// In auto `bundle_depth` mode (`1`), active cinema sync promotes bundling to `4`
+    /// (gated safely on `CAP_SUBFRAME_BUNDLE` for every active target).
+    #[inline]
+    pub fn set_cinema_sync_active(&self, active: bool) {
+        self.cinema_sync_active.store(active, Ordering::Release);
+    }
+
+    /// Return whether cinema sync mode is currently flagged active on the host.
+    #[inline]
+    pub fn cinema_sync_active(&self) -> bool {
+        self.cinema_sync_active.load(Ordering::Acquire)
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         self.web_listener.stop();
@@ -1191,6 +1277,7 @@ impl HostEngine {
         key_version: Arc<AtomicU64>,
         opus_complexity: Arc<AtomicU8>,
         bundle_depth: Arc<AtomicU8>,
+        cinema_sync_active: Arc<AtomicBool>,
         web_listener: Arc<WebListenerHub>,
     ) {
         #[cfg(target_os = "android")]
@@ -3003,8 +3090,10 @@ impl HostEngine {
                 telemetry
                     .opus_encoder_allocs
                     .fetch_add(1, Ordering::Relaxed);
-                let desired_complexity =
-                    OpusComplexity::from_u8(opus_complexity.load(Ordering::Acquire));
+                let desired_complexity = recommended_context_opus_complexity(
+                    OpusComplexity::try_from_u8(opus_complexity.load(Ordering::Acquire)),
+                    cached_targets.len(),
+                );
                 opus_encoder =
                     OpusStreamEncoder::new_with_complexity(tx_bitrate_kbps, desired_complexity);
                 applied_opus_complexity = desired_complexity;
@@ -3056,8 +3145,10 @@ impl HostEngine {
             if has_targets && !is_dtx_active {
                 if dynamic_codec_mode == CodecMode::OpusRld {
                     if let Some(encoder) = opus_encoder.as_mut() {
-                        let desired_complexity =
-                            OpusComplexity::from_u8(opus_complexity.load(Ordering::Acquire));
+                        let desired_complexity = recommended_context_opus_complexity(
+                            OpusComplexity::try_from_u8(opus_complexity.load(Ordering::Acquire)),
+                            cached_targets.len(),
+                        );
                         if desired_complexity != applied_opus_complexity {
                             encoder.set_complexity_tier(desired_complexity);
                             applied_opus_complexity = desired_complexity;
@@ -3591,31 +3682,39 @@ impl HostEngine {
                         let primary_key = active_key_pair
                             .as_ref()
                             .map(|p| p.for_suite(primary_cipher_suite));
-                        let desired_depth = bundle_depth.load(Ordering::Acquire);
-                        let primary_payload_to_send: &[u8] = if desired_depth > 1 {
-                            let eff_depth = {
-                                let map = clients.lock().unwrap_or_else(|e| e.into_inner());
-                                effective_batch_bundle_depth(
-                                    desired_depth,
-                                    host_caps,
-                                    &map,
-                                    primary_targets,
-                                )
-                            };
-                            let (n, packed) = pack_primary_with_bundle_policy(
-                                &primary_bundle[..primary_cursor],
-                                &subframe_ranges[..subframes_per_pkt],
-                                eff_depth,
-                                &mut wire_bundle_buf,
-                            );
-                            if packed {
-                                &wire_bundle_buf[..n]
+                        let explicit_depth = bundle_depth.load(Ordering::Acquire);
+                        let cinema_active = cinema_sync_active.load(Ordering::Relaxed);
+                        let primary_payload_to_send: &[u8] =
+                            if explicit_depth > 1 || cinema_active || bt_active {
+                                let eff_depth = {
+                                    let map = clients.lock().unwrap_or_else(|e| e.into_inner());
+                                    let all_bt = all_targets_bt_a2dp(&map, primary_targets);
+                                    let target_depth = recommended_context_bundle_depth(
+                                        explicit_depth,
+                                        cinema_active,
+                                        all_bt,
+                                    );
+                                    effective_batch_bundle_depth(
+                                        target_depth,
+                                        host_caps,
+                                        &map,
+                                        primary_targets,
+                                    )
+                                };
+                                let (n, packed) = pack_primary_with_bundle_policy(
+                                    &primary_bundle[..primary_cursor],
+                                    &subframe_ranges[..subframes_per_pkt],
+                                    eff_depth,
+                                    &mut wire_bundle_buf,
+                                );
+                                if packed {
+                                    &wire_bundle_buf[..n]
+                                } else {
+                                    &primary_bundle[..primary_cursor]
+                                }
                             } else {
                                 &primary_bundle[..primary_cursor]
-                            }
-                        } else {
-                            &primary_bundle[..primary_cursor]
-                        };
+                            };
                         sent_any = pack_and_send(
                             &socket,
                             &mut datagram,
@@ -4549,6 +4648,58 @@ pub mod sim_internals {
     }
 }
 
+
+#[cfg(kani)]
+mod kani_n3_context_power {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_recommended_context_bundle_depth_bounds_and_precedence() {
+        let explicit_depth: u8 = kani::any();
+        let cinema_sync_active: bool = kani::any();
+        let all_peers_bt_a2dp: bool = kani::any();
+
+        let out =
+            recommended_context_bundle_depth(explicit_depth, cinema_sync_active, all_peers_bt_a2dp);
+
+        // Output is always a valid BundleMode depth (1, 2, or 4).
+        assert!(out == 1 || out == 2 || out == 4);
+
+        // Explicit caller override (> 1) always takes precedence (clamped to 2 | 4).
+        if explicit_depth > 1 {
+            assert_eq!(out, BundleMode::clamp_u8(explicit_depth).as_u8());
+            assert!(out == 2 || out == 4);
+        } else if cinema_sync_active {
+            assert_eq!(out, 4);
+        } else if all_peers_bt_a2dp {
+            assert_eq!(out, 2);
+        } else {
+            assert_eq!(out, 1);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_recommended_context_opus_complexity_and_legacy_gate() {
+        let raw_override: u8 = kani::any();
+        let active_peer_count: usize = kani::any();
+        let parsed = OpusComplexity::try_from_u8(raw_override);
+
+        let out = recommended_context_opus_complexity(parsed, active_peer_count);
+
+        match parsed {
+            Some(tier) => assert_eq!(out, tier),
+            None if active_peer_count >= 3 => assert_eq!(out, OpusComplexity::LowPower),
+            None => assert_eq!(out, OpusComplexity::Balanced),
+        }
+
+        // Legacy-safety invariant: if target does not support CAP_SUBFRAME_BUNDLE,
+        // negotiate_subframe_bundle(host_caps, peer_caps) returns false for any host_caps.
+        let host_caps: u32 = kani::any();
+        let peer_caps: u32 = kani::any();
+        kani::assume(peer_caps & audioshare_protocol::wire::CAP_SUBFRAME_BUNDLE == 0);
+        assert!(!negotiate_subframe_bundle(host_caps, peer_caps));
+    }
+}
 
 #[cfg(test)]
 mod tests;

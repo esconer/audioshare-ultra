@@ -679,6 +679,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     internal var wifiLock: WifiManager.WifiLock? = null
     internal var highPerfWifiLock: WifiManager.WifiLock? = null
+    @Volatile internal var idleDtxWifiRelaxed: Boolean = false
     private val serviceMulticastLockGuard = Any()
     private var serviceMulticastLock: WifiManager.MulticastLock? = null
 
@@ -904,7 +905,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 if (plcDelta > 0L) 2_750_000L else 1_600_000L
             }
             runCatching { session.reportActualWorkDuration(actualDurationNs) }
-            adpfHandler.postDelayed(this, 1000L)
+            val nextAdpfDelayMs = if (idleDtxWifiRelaxed) 5_000L else 1_000L
+            adpfHandler.postDelayed(this, nextAdpfDelayMs)
         }
     }
     private val sleepHandler = Handler(Looper.getMainLooper())
@@ -935,7 +937,10 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
     private val silenceHandler = Handler(Looper.getMainLooper())
     private val silenceWatchdogRunnable = object : Runnable {
         override fun run() {
-            if (!isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) return
+            if (!isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) {
+                updateIdleDtxPowerState(false)
+                return
+            }
             if (isStreaming && !isPartyCasting && !projectionActive && !isPhoneMicActive) {
                 val telemetry = runCatching { nativeGetTelemetry() }.getOrNull()
                 if (telemetry != null) {
@@ -943,10 +948,17 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 }
                 val silenceSec = telemetry?.getOrElse(6) { 0L } ?: 0L
                 if (silenceSec >= 300L) {
+                    updateIdleDtxPowerState(false)
                     ensureForegroundBeforeStop()
                     stopStreamAndService()
                     return
+                } else if (silenceSec >= 15L) {
+                    updateIdleDtxPowerState(true)
+                } else if (silenceSec == 0L) {
+                    updateIdleDtxPowerState(false)
                 }
+            } else {
+                updateIdleDtxPowerState(false)
             }
             silenceHandler.postDelayed(this, 15_000L)
         }
@@ -987,7 +999,8 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                     }
                 }
             }
-            mainHandler.postDelayed(this, 2_000L)
+            val nextMetaDelayMs = if (idleDtxWifiRelaxed) 10_000L else 2_000L
+            mainHandler.postDelayed(this, nextMetaDelayMs)
         }
     }
 
@@ -998,6 +1011,18 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private fun stopMetadataPoll() {
         mainHandler.removeCallbacks(metadataPollRunnable)
+    }
+
+    internal fun reschedulePowerAwarePollsNow() {
+        if (serviceDestroyed || serviceStopped) return
+        if (isStreaming) {
+            mainHandler.removeCallbacks(metadataPollRunnable)
+            mainHandler.postDelayed(metadataPollRunnable, 500L)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && perfHintSession != null && !thermalThrottled) {
+            adpfHandler.removeCallbacks(adpfReportRunnable)
+            adpfHandler.postDelayed(adpfReportRunnable, 1_000L)
+        }
     }
 
     // Auto-mute if wired headphones are unplugged or Bluetooth earbuds disconnect unexpectedly
@@ -1566,6 +1591,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         lostAudioFocus = false
         focusAttenuated = false
         resetProtocolMismatchState()
+        idleDtxWifiRelaxed = false
         isClientConnecting = true
         QuickConnectWidgetProvider.requestWidgetUpdate(this)
         QuickConnectTileService.requestTileUpdate(this, immediate = true)
@@ -1980,6 +2006,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
         micCaptureActive = false
         micTargetAddr = ""
         micIsUsb = false
+        idleDtxWifiRelaxed = false
         broadcastPartyCastState(false)
         broadcastPhoneMicState(false)
         foregroundStarted = false

@@ -621,17 +621,38 @@ internal fun AudioEngineService.requestAudioFocus(@Suppress("UNUSED_PARAMETER") 
  * no `ASULHST3` packet has been received yet.
  */
 
-internal fun AudioEngineService.needsWifiLock(): Boolean =
-    ((isStreaming || isClientConnecting) && !currentIsUsb) ||
+internal fun AudioEngineService.needsWifiLock(): Boolean {
+    val isPureUsbListen = currentIsUsb || isLoopbackHost(currentHostAddr)
+    return ((isStreaming || isClientConnecting) && !isPureUsbListen && !idleDtxWifiRelaxed) ||
         isPartyCasting ||
         projectionActive ||
         (micCaptureActive && !micIsUsb)
+}
 
 
 internal fun AudioEngineService.releaseWifiLockIfUnused() {
     if (!needsWifiLock()) {
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         runCatching { highPerfWifiLock?.let { if (it.isHeld) it.release() } }
+    }
+}
+
+
+internal fun AudioEngineService.updateIdleDtxPowerState(relaxed: Boolean) {
+    val allowRelax = relaxed &&
+        isStreaming &&
+        !isPartyCasting &&
+        !projectionActive &&
+        !isPhoneMicActive
+    if (idleDtxWifiRelaxed == allowRelax) return
+    idleDtxWifiRelaxed = allowRelax
+    if (allowRelax) {
+        releaseWifiLockIfUnused()
+    } else {
+        if (!serviceDestroyed && !serviceStopped) {
+            acquireRealtimeHardwareLocks()
+            reschedulePowerAwarePollsNow()
+        }
     }
 }
 
