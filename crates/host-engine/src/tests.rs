@@ -5065,6 +5065,11 @@ fn test_p3_sync_targets_and_telemetry_fused_parity_all_client_combinations() {
 
         // Reference multi-pass computation.
         let ref_tel = HostTelemetry::default();
+        if map.values().any(|c| !c.muted) {
+            ref_tel
+                .max_client_downstream_delay_ms
+                .store(99, Ordering::Relaxed);
+        }
         HostEngine::refresh_client_delay_telemetry(map, &ref_tel);
         HostEngine::refresh_gaming_lock_telemetry(map, &ref_tel);
         let mut ref_targets: Vec<SocketAddr> =
@@ -6879,3 +6884,145 @@ fn w2_h6_1_adb_usb_watcher_drop_joins_active_session_threads_before_returning() 
     );
     drop(client);
 }
+
+#[test]
+fn gs1_group_delay_hysteresis_state_machine() {
+    use crate::control_plane::step_group_delay_hysteresis;
+
+    // 1. Initial 0 -> N snaps immediately with zero streak lag.
+    assert_eq!(step_group_delay_hysteresis(0, 20, 0), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(0, 2, 2), (2, 0));
+
+    // 2. ±2 ms deadband keeps published value and resets any prior streak to 0.
+    assert_eq!(step_group_delay_hysteresis(20, 22, 2), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 18, -2), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 20, 1), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 21, -1), (20, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 19, 1), (20, 0));
+
+    // 3. 1-2 tick ±4 ms transient spikes are rejected.
+    assert_eq!(step_group_delay_hysteresis(20, 24, 0), (20, 1));
+    assert_eq!(step_group_delay_hysteresis(20, 24, 1), (20, 2));
+    assert_eq!(step_group_delay_hysteresis(20, 16, 0), (20, -1));
+    assert_eq!(step_group_delay_hysteresis(20, 16, -1), (20, -2));
+
+    // 4. Direction reversal resets streak to ±1 in the new direction.
+    assert_eq!(step_group_delay_hysteresis(20, 16, 2), (20, -1));
+    assert_eq!(step_group_delay_hysteresis(20, 24, -2), (20, 1));
+
+    // 5. Sustained 3-tick ±3..=5 ms shift converges and resets streak to 0.
+    assert_eq!(step_group_delay_hysteresis(20, 23, 2), (23, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 24, 2), (24, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 25, 2), (25, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 17, -2), (17, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 16, -2), (16, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 15, -2), (15, 0));
+
+    // 6. >= 6 ms jump snaps immediately in either direction and resets streak.
+    assert_eq!(step_group_delay_hysteresis(20, 26, -2), (26, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 14, 2), (14, 0));
+    assert_eq!(step_group_delay_hysteresis(20, 150, 1), (150, 0));
+
+    // 7. Disconnect/mute reset (raw_max == 0) snaps immediately to (0, 0).
+    assert_eq!(step_group_delay_hysteresis(20, 0, 2), (0, 0));
+    assert_eq!(step_group_delay_hysteresis(150, 0, -2), (0, 0));
+    assert_eq!(step_group_delay_hysteresis(0, 0, 0), (0, 0));
+}
+
+#[test]
+fn gs1_host_telemetry_downstream_hysteresis_and_unfiltered_bt_parity() {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+    use audioshare_protocol::wire::FeedbackReplayWindow;
+
+    let make_map = |bt_ms: u16, hw_ms: u16| -> HashMap<SocketAddr, ConnectedClient> {
+        let addr: SocketAddr = "192.168.1.55:4444".parse().unwrap();
+        let mut map = HashMap::new();
+        map.insert(
+            addr,
+            ConnectedClient {
+                addr,
+                last_seen: Instant::now(),
+                fec_rate_permille: 0,
+                is_usb: false,
+                muted: false,
+                true_loss_permille: 0,
+                late_drop_permille: 0,
+                jitter_p95_us: 0,
+                owd_gradient_ms_x10: 0,
+                bluetooth_delay_ms: bt_ms,
+                hardware_delay_ms: hw_ms,
+                client_volume: 100,
+                gaming_lock: false,
+                feedback_window: FeedbackReplayWindow::default(),
+                consecutive_send_errors: 0,
+                negotiated_caps: 0,
+            },
+        );
+        map
+    };
+
+    let ref_tel = HostTelemetry::default();
+    let fused_tel = HostTelemetry::default();
+    let mut targets = Vec::new();
+    let mut all_usb = false;
+    let mut clean = Vec::new();
+    let mut wireless = Vec::new();
+
+    let mut step = |bt_ms: u16, hw_ms: u16| -> (u16, i8, u16) {
+        let map = make_map(bt_ms, hw_ms);
+        HostEngine::refresh_client_delay_telemetry(&map, &ref_tel);
+        let _ = HostEngine::sync_targets_and_telemetry(
+            &map,
+            &fused_tel,
+            &mut targets,
+            &mut all_usb,
+            &mut clean,
+            &mut wireless,
+            None,
+        );
+        let ref_down = ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let fused_down = fused_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let ref_streak = ref_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed);
+        let fused_streak = fused_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed);
+        let ref_bt = ref_tel.max_client_bt_delay_ms.load(Ordering::Relaxed);
+        let fused_bt = fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed);
+        assert_eq!(fused_down, ref_down, "downstream delay parity mismatch");
+        assert_eq!(fused_streak, ref_streak, "hysteresis streak parity mismatch");
+        assert_eq!(fused_bt, ref_bt, "bt delay parity mismatch");
+        (fused_down, fused_streak, fused_bt)
+    };
+
+    // Initial 0 -> 20 snaps immediately; BT delay tracks raw value unfiltered.
+    assert_eq!(step(20, 12), (20, 0, 20));
+    // ±2 ms deadband suppresses downstream change, while BT delay stays unfiltered.
+    assert_eq!(step(22, 12), (20, 0, 22));
+    assert_eq!(step(18, 12), (20, 0, 18));
+    // 2 ticks at +4 ms rejected, direction reversal resets streak to -1.
+    assert_eq!(step(24, 12), (20, 1, 24));
+    assert_eq!(step(24, 12), (20, 2, 24));
+    assert_eq!(step(16, 12), (20, -1, 16));
+    // 2 more ticks at -4 ms converge to 16 ms and reset streak.
+    assert_eq!(step(16, 12), (20, -2, 16));
+    assert_eq!(step(16, 12), (16, 0, 16));
+    // Large >= 6 ms jump snaps immediately.
+    assert_eq!(step(140, 12), (140, 0, 140));
+    // Disconnect (empty map) resets immediately to 0.
+    let empty = HashMap::new();
+    HostEngine::refresh_client_delay_telemetry(&empty, &ref_tel);
+    let _ = HostEngine::sync_targets_and_telemetry(
+        &empty,
+        &fused_tel,
+        &mut targets,
+        &mut all_usb,
+        &mut clean,
+        &mut wireless,
+        None,
+    );
+    assert_eq!(ref_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_downstream_delay_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_downstream_hyst_streak.load(Ordering::Relaxed), 0);
+    assert_eq!(fused_tel.max_client_bt_delay_ms.load(Ordering::Relaxed), 0);
+}
+

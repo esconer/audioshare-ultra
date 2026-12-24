@@ -1,7 +1,7 @@
 //! Host configuration, atomic telemetry counters, and network interface discovery.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -335,6 +335,8 @@ pub struct HostTelemetry {
     pub max_client_bt_delay_ms: AtomicU16,
     /// Max fixed downstream delay (BT or measured DAC) for multi-device sync.
     pub max_client_downstream_delay_ms: AtomicU16,
+    /// Signed consecutive-tick hysteresis streak for `max_client_downstream_delay_ms`.
+    pub max_client_downstream_hyst_streak: AtomicI8,
     pub hotplug_rebinds: AtomicU16,
     pub trigger_sonar_ping: AtomicBool,
     pub sonar_tx_timestamp_us: AtomicU64,
@@ -418,6 +420,7 @@ impl Default for HostTelemetry {
             active_clients_count: AtomicU8::new(0),
             max_client_bt_delay_ms: AtomicU16::new(0),
             max_client_downstream_delay_ms: AtomicU16::new(0),
+            max_client_downstream_hyst_streak: AtomicI8::new(0),
             hotplug_rebinds: AtomicU16::new(0),
             trigger_sonar_ping: AtomicBool::new(false),
             sonar_tx_timestamp_us: AtomicU64::new(0),
@@ -586,6 +589,22 @@ impl HostTelemetry {
             trim_ms.clamp(MANUAL_LIPSYNC_TRIM_MIN_MS, MANUAL_LIPSYNC_TRIM_MAX_MS),
             Ordering::Relaxed,
         );
+    }
+
+    /// Update `max_client_downstream_delay_ms` through the Group Sync
+    /// hysteresis filter without heap allocations.
+    #[inline]
+    pub fn update_max_client_downstream_delay_ms(&self, raw_max: u16) {
+        let published = self.max_client_downstream_delay_ms.load(Ordering::Relaxed);
+        let streak = self
+            .max_client_downstream_hyst_streak
+            .load(Ordering::Relaxed);
+        let (next_published, next_streak) =
+            crate::control_plane::step_group_delay_hysteresis(published, raw_max, streak);
+        self.max_client_downstream_delay_ms
+            .store(next_published, Ordering::Relaxed);
+        self.max_client_downstream_hyst_streak
+            .store(next_streak, Ordering::Relaxed);
     }
 
     /// Total estimated one-way audio delay (ms) reported to Linux

@@ -1,7 +1,7 @@
 #![allow(unexpected_cfgs)]
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -712,6 +712,7 @@ impl HostEngine {
             active_clients_count: AtomicU8::new(initial_targets.len().min(u8::MAX as usize) as u8),
             max_client_bt_delay_ms: AtomicU16::new(0),
             max_client_downstream_delay_ms: AtomicU16::new(0),
+            max_client_downstream_hyst_streak: AtomicI8::new(0),
             hotplug_rebinds: AtomicU16::new(0),
             trigger_sonar_ping: AtomicBool::new(false),
             sonar_tx_timestamp_us: AtomicU64::new(0),
@@ -1028,9 +1029,7 @@ impl HostEngine {
         telemetry
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
-        telemetry
-            .max_client_downstream_delay_ms
-            .store(max_downstream, Ordering::Relaxed);
+        telemetry.update_max_client_downstream_delay_ms(max_downstream);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);
@@ -1166,9 +1165,7 @@ impl HostEngine {
         telemetry
             .max_client_bt_delay_ms
             .store(max_bt, Ordering::Relaxed);
-        telemetry
-            .max_client_downstream_delay_ms
-            .store(max_downstream, Ordering::Relaxed);
+        telemetry.update_max_client_downstream_delay_ms(max_downstream);
         telemetry
             .max_client_true_loss_permille
             .store(max_true_loss, Ordering::Relaxed);

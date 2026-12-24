@@ -141,6 +141,59 @@ pub(crate) const SMART_AUTO_HOLD_RESET_AFTER: Duration = Duration::from_secs(90)
 /// Ceiling for the escalated hold window (12 -> 36 -> 90 s).
 pub(crate) const SMART_AUTO_MAX_HOLD_SECS: u64 = 90;
 
+/// Deadband (ms) inside which small downstream delay fluctuations are ignored
+/// and the consecutive hysteresis streak is reset.
+pub(crate) const GROUP_DELAY_HYST_DEADBAND_MS: u16 = 2;
+/// Jump threshold (ms) at or above which downstream delay snaps immediately
+/// without waiting for consecutive confirmation ticks.
+pub(crate) const GROUP_DELAY_HYST_SNAP_MS: u16 = 6;
+/// Consecutive ticks in the same direction (within `3..=5` ms) required to
+/// publish a new downstream delay value.
+pub(crate) const GROUP_DELAY_HYST_CONFIRM_TICKS: u8 = 3;
+
+/// Pure, zero-allocation hysteresis step for `max_client_downstream_delay_ms`.
+///
+/// Returns `(next_published_ms, next_signed_streak)`:
+/// - `raw_max == 0` -> `(0, 0)` (immediate reset when all clients mute/disconnect).
+/// - `published == 0` -> `(raw_max, 0)` (immediate first-client acquisition).
+/// - `|raw_max - published| >= 6` -> `(raw_max, 0)` (immediate snap on large jump).
+/// - `|raw_max - published| <= 2` -> `(published, 0)` (deadband absorbs noise).
+/// - `3..=5` ms -> increment signed streak in direction `+1`/`-1` (reversing
+///   direction resets streak to `±1`). Once `streak.unsigned_abs() >= 3`, publish
+///   `raw_max` and reset streak to `0`.
+#[inline]
+pub(crate) fn step_group_delay_hysteresis(
+    published: u16,
+    raw_max: u16,
+    streak: i8,
+) -> (u16, i8) {
+    if raw_max == 0 {
+        return (0, 0);
+    }
+    if published == 0 {
+        return (raw_max, 0);
+    }
+    let diff = raw_max as i32 - published as i32;
+    let abs_diff = diff.unsigned_abs() as u16;
+    if abs_diff >= GROUP_DELAY_HYST_SNAP_MS {
+        return (raw_max, 0);
+    }
+    if abs_diff <= GROUP_DELAY_HYST_DEADBAND_MS {
+        return (published, 0);
+    }
+    let dir: i8 = if diff > 0 { 1 } else { -1 };
+    let next_streak = if (dir > 0 && streak > 0) || (dir < 0 && streak < 0) {
+        streak.saturating_add(dir)
+    } else {
+        dir
+    };
+    if next_streak.unsigned_abs() >= GROUP_DELAY_HYST_CONFIRM_TICKS {
+        (raw_max, 0)
+    } else {
+        (published, next_streak)
+    }
+}
+
 /// Fast-attack / paced-release governor for Smart Auto.
 ///
 /// A new loss report above the compression threshold immediately wins and
