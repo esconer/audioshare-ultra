@@ -4083,6 +4083,23 @@ unsafe fn soft_limit_post_resample_avx512f(samples: &mut [f32]) {
         let v_sign_mask = _mm512_set1_epi32(0x8000_0000u32 as i32);
 
         let mut i = 0usize;
+        // Fast branchless read-only scan: clean buffers (|x| <= 0.988) return without
+        // per-vector branches or dirtying any cache lines.
+        let mut ok_all = 0xFFFFu16;
+        while i + 16 <= len {
+            let v = _mm512_loadu_ps(ptr.add(i));
+            let abs_v = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
+            ok_all &= _mm512_cmp_ps_mask(abs_v, v_knee, _CMP_LE_OQ);
+            i += 16;
+        }
+        if ok_all == 0xFFFF {
+            if i < len {
+                soft_limit_post_resample_scalar(&mut samples[i..]);
+            }
+            return;
+        }
+
+        i = 0;
         while i + 16 <= len {
             let v = _mm512_loadu_ps(ptr.add(i));
             let vi = _mm512_castps_si512(v);
@@ -4124,6 +4141,23 @@ unsafe fn soft_limit_post_resample_avx2(samples: &mut [f32]) {
         let v_sign_mask = _mm256_set1_ps(-0.0);
 
         let mut i = 0usize;
+        // Fast branchless read-only scan: clean buffers (|x| <= 0.988) return without
+        // per-vector branches or dirtying any cache lines.
+        let mut all_ok = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+        while i + 8 <= len {
+            let v = _mm256_loadu_ps(ptr.add(i));
+            let abs_v = _mm256_andnot_ps(v_sign_mask, v);
+            all_ok = _mm256_and_ps(all_ok, _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ));
+            i += 8;
+        }
+        if _mm256_movemask_ps(all_ok) == 0xFF {
+            if i < len {
+                soft_limit_post_resample_scalar(&mut samples[i..]);
+            }
+            return;
+        }
+
+        i = 0;
         while i + 8 <= len {
             let v = _mm256_loadu_ps(ptr.add(i));
             let abs_v = _mm256_andnot_ps(v_sign_mask, v);
@@ -8445,6 +8479,110 @@ mod tests {
                 unsafe { soft_limit_post_resample_avx2(&mut out_a2) };
                 for i in 0..len {
                     assert!((out_s[i] - out_a2[i]).abs() <= 1.0e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w8_5_soft_limit_post_resample_bit_exact_and_edges() {
+        // Empty slice must not panic or touch anything
+        let mut empty: [f32; 0] = [];
+        soft_limit_post_resample_scalar(&mut empty);
+        soft_limit_post_resample(&mut empty);
+
+        // Exhaustive boundary and odd lengths
+        let lengths = [1usize, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 240, 241];
+        let subnormal = f32::from_bits(1);
+        let neg_subnormal = f32::from_bits(0x8000_0001);
+        let qnan_neg = f32::from_bits(0xFFC0_0001);
+        let snan_bits = f32::from_bits(0x7F80_0001);
+        let just_under = 0.988_f32;
+        let just_over = f32::from_bits(0.988_f32.to_bits() + 1);
+
+        for &len in &lengths {
+            // 1. Clean buffer: strictly bit-exact across all values <= 0.988
+            let clean: Vec<f32> = (0..len)
+                .map(|i| match i % 10 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => just_under,
+                    3 => -just_under,
+                    4 => subnormal,
+                    5 => neg_subnormal,
+                    6 => 0.5,
+                    7 => -0.5,
+                    8 => f32::from_bits(just_under.to_bits() - 1),
+                    _ => -f32::from_bits(just_under.to_bits() - 1),
+                })
+                .collect();
+            let mut c_s = clean.clone();
+            let mut c_d = clean.clone();
+            soft_limit_post_resample_scalar(&mut c_s);
+            soft_limit_post_resample(&mut c_d);
+            for i in 0..len {
+                assert_eq!(c_s[i].to_bits(), clean[i].to_bits(), "scalar clean len={len} i={i}");
+                assert_eq!(c_d[i].to_bits(), clean[i].to_bits(), "dispatch clean len={len} i={i}");
+            }
+
+            // 2. Mixed clean + hot + negative + NaN/Inf
+            let mixed: Vec<f32> = (0..len)
+                .map(|i| match i % 14 {
+                    0 => just_over,
+                    1 => -just_over,
+                    2 => 1.0,
+                    3 => -1.0,
+                    4 => 1.5,
+                    5 => -1.5,
+                    6 => f32::NAN,
+                    7 => qnan_neg,
+                    8 => snan_bits,
+                    9 => f32::INFINITY,
+                    10 => f32::NEG_INFINITY,
+                    11 => -0.0,
+                    12 => just_under,
+                    _ => -just_under,
+                })
+                .collect();
+            let mut m_s = mixed.clone();
+            let mut m_d = mixed.clone();
+            soft_limit_post_resample_scalar(&mut m_s);
+            soft_limit_post_resample(&mut m_d);
+            for i in 0..len {
+                let x = mixed[i];
+                if x.is_finite() && x.abs() <= just_under {
+                    // Clean lanes remain strictly bit-exact even when other lanes are hot
+                    assert_eq!(m_s[i].to_bits(), x.to_bits(), "scalar clean-in-mixed len={len} i={i}");
+                    assert_eq!(m_d[i].to_bits(), x.to_bits(), "dispatch clean-in-mixed len={len} i={i}");
+                } else if !x.is_finite() {
+                    assert_eq!(m_s[i].to_bits(), 0.0f32.to_bits(), "scalar non-finite len={len} i={i}");
+                    assert_eq!(m_d[i].to_bits(), 0.0f32.to_bits(), "dispatch non-finite len={len} i={i}");
+                } else {
+                    assert!(m_s[i].is_finite() && m_d[i].is_finite());
+                    assert!(m_s[i].abs() <= 0.999 && m_d[i].abs() <= 0.999);
+                    assert_eq!(m_s[i].is_sign_negative(), x.is_sign_negative());
+                    assert_eq!(m_d[i].is_sign_negative(), x.is_sign_negative());
+                    assert!((m_s[i] - m_d[i]).abs() <= 1.0e-6, "mismatch len={len} i={i}: {} vs {}", m_s[i], m_d[i]);
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                    let mut m_a2 = mixed.clone();
+                    unsafe { soft_limit_post_resample_avx2(&mut m_a2) };
+                    for i in 0..len {
+                        assert!(m_a2[i].is_finite());
+                        assert!((m_s[i] - m_a2[i]).abs() <= 1.0e-6);
+                    }
+                }
+                if len >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                    let mut m_a5 = mixed.clone();
+                    unsafe { soft_limit_post_resample_avx512f(&mut m_a5) };
+                    for i in 0..len {
+                        assert!(m_a5[i].is_finite());
+                        assert!((m_s[i] - m_a5[i]).abs() <= 1.0e-6);
+                    }
                 }
             }
         }
