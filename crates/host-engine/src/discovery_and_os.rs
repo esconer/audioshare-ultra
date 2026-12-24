@@ -3797,6 +3797,26 @@ impl VirtualSpeakerAndRadioGuard {
         #[cfg(not(target_os = "linux"))]
         let _ = module_id;
     }
+
+    /// Reclaim ownership of a detached Linux `module-null-sink` ID queued for
+    /// deferred unload so a rapid Stop->Start or Virtual Speaker re-enable
+    /// keeps the existing `AudioShare_Ultra` sink alive instead of letting a
+    /// background restore worker unload it out from under the active host.
+    /// No-op on non-Linux.
+    pub fn reclaim_detached_virtual_speaker_module(&mut self, module_id: Option<String>) {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = module_id {
+            if self.pactl_module_id.is_none() {
+                self.pactl_module_id = Some(id);
+            } else if self.pactl_module_id.as_deref() != Some(id.as_str()) {
+                // Guard already owns a distinct module ID; unload the superseded
+                // detached module instead of leaking it.
+                Self::unload_detached_virtual_speaker_module(Some(id));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = module_id;
+    }
 }
 
 impl Drop for VirtualSpeakerAndRadioGuard {

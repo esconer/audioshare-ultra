@@ -3493,3 +3493,52 @@ fn test_activate_cinematic_mode_bind_failure_preserves_error_and_pipewire_sync()
 
     drop(blocker);
 }
+
+#[test]
+fn test_reclaim_pending_deferred_null_sink_module_from_queued_and_in_flight() {
+    let mut app = AudioShareApp::test_instance();
+    app.pending_restore_deferred_module = Some("42".into());
+    assert_eq!(
+        app.reclaim_pending_deferred_null_sink_module().as_deref(),
+        Some("42")
+    );
+    assert!(app.pending_restore_deferred_module.is_none());
+
+    *app.in_flight_restore_deferred_module.lock().unwrap() = Some("99".into());
+    assert_eq!(
+        app.reclaim_pending_deferred_null_sink_module().as_deref(),
+        Some("99")
+    );
+    assert!(app.in_flight_restore_deferred_module.lock().unwrap().is_none());
+    assert!(app.reclaim_pending_deferred_null_sink_module().is_none());
+}
+
+#[test]
+fn test_remote_preset_change_clears_cinematic_mode() {
+    let mut app = AudioShareApp::test_instance();
+    app.enable_media_lipsync_server = true;
+    app.stream_preset = StreamPreset::Balanced;
+    app.cinematic_mode = true;
+
+    let telemetry = audioshare_host_engine::HostTelemetry::new();
+    telemetry
+        .stream_preset
+        .store(StreamPreset::Gaming.as_u8(), Ordering::Relaxed);
+    app.sync_host_telemetry_controls(&telemetry);
+    assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    assert!(
+        !app.cinematic_mode,
+        "remote host transition to Gaming must clear cinematic_mode"
+    );
+
+    // Sibling client-side host sync path.
+    app.stream_preset = StreamPreset::Balanced;
+    app.cinematic_mode = true;
+    let packed: u64 = (1u64 << 16) | (StreamPreset::Gaming.as_u8() as u64);
+    assert!(app.apply_client_host_synced_state_with_host_active(packed, false));
+    assert_eq!(app.stream_preset, StreamPreset::Gaming);
+    assert!(
+        !app.cinematic_mode,
+        "client host-synced transition to Gaming must clear cinematic_mode"
+    );
+}

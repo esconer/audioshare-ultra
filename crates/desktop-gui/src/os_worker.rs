@@ -402,6 +402,17 @@ impl AudioShareApp {
         });
     }
 
+    /// Reclaim any pending or in-flight deferred Linux `AudioShare_Ultra`
+    /// null-sink module ID before the background `AppRestore` worker unloads it.
+    pub(crate) fn reclaim_pending_deferred_null_sink_module(&mut self) -> Option<String> {
+        self.pending_restore_deferred_module.take().or_else(|| {
+            self.in_flight_restore_deferred_module
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+        })
+    }
+
     pub(crate) fn dispatch_restore_all_apps(&mut self, ctx: Option<&egui::Context>) {
         self.dispatch_restore_all_apps_then_unload(ctx, None);
     }
@@ -564,7 +575,12 @@ impl AudioShareApp {
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
         let shutdown = Arc::clone(&self.shutdown_requested);
-        std::thread::spawn(move || {
+        if let Some(prev) = self.phone_mic_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
+        self.phone_mic_task_handle = Some(std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
             if requested_mode == PhoneRxRoutingMode::VirtualMicForCalls {
                 if let Some(existing) = prev_receiver {
@@ -635,7 +651,7 @@ impl AudioShareApp {
                 rx.stop();
             }
             ctx_clone.request_repaint();
-        });
+        }));
     }
 
     pub(crate) fn dispatch_phone_mic_stop(&mut self, ctx: &egui::Context) {
@@ -651,11 +667,16 @@ impl AudioShareApp {
         self.phone_rx_status = "Stopping Phone Receiver…".into();
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        if let Some(prev) = self.phone_mic_task_handle.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            }
+        }
+        self.phone_mic_task_handle = Some(std::thread::spawn(move || {
             rx.stop();
             let _ = tx.send(BgTaskResult::PhoneMicStop);
             ctx_clone.request_repaint();
-        });
+        }));
     }
 
     /// Apply a single completed background task result to app state. Returns
@@ -1018,6 +1039,9 @@ impl AudioShareApp {
         self.disconnect_client();
         if let Some(mut mic) = self.phone_mic_receiver.take() {
             mic.stop();
+        }
+        if let Some(handle) = self.phone_mic_task_handle.take() {
+            let _ = handle.join();
         }
         // Clean up any PhoneMicReceiver that finished starting right before shutdown.
         while let Ok(res) = self.bg_task_rx.try_recv() {

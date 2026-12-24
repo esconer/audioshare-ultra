@@ -333,6 +333,7 @@ struct AudioShareApp {
     update_check_in_flight: bool,
     update_install_in_flight: bool,
     update_install_handle: Option<std::thread::JoinHandle<()>>,
+    phone_mic_task_handle: Option<std::thread::JoinHandle<()>>,
     force_quit: bool,
     #[cfg(test)]
     config_save_count: std::cell::Cell<usize>,
@@ -524,6 +525,7 @@ impl AudioShareApp {
             update_check_in_flight: false,
             update_install_in_flight: false,
             update_install_handle: None,
+            phone_mic_task_handle: None,
             force_quit: false,
             #[cfg(test)]
             config_save_count: std::cell::Cell::new(0),
@@ -786,7 +788,13 @@ impl AudioShareApp {
                 enable_smart_dtx: self.enable_smart_dtx,
             };
 
-            let guard = VirtualSpeakerAndRadioGuard::acquire(self.enable_virtual_speaker);
+            let reclaimed_null_sink = if self.enable_virtual_speaker {
+                self.reclaim_pending_deferred_null_sink_module()
+            } else {
+                None
+            };
+            let mut guard = VirtualSpeakerAndRadioGuard::acquire(self.enable_virtual_speaker);
+            guard.reclaim_detached_virtual_speaker_module(reclaimed_null_sink);
             let effective_pin = if self.enable_pin_encryption && !self.pairing_pin.trim().is_empty()
             {
                 Some(self.pairing_pin.trim())
@@ -976,6 +984,10 @@ impl AudioShareApp {
         self.quality_profile = profile;
         self.gaming_hard_lock = gaming_lock;
         self.usb_low_latency_pacing = matches!(preset, StreamPreset::Gaming);
+        if self.cinematic_mode && preset != StreamPreset::Balanced {
+            self.cinematic_mode = false;
+            self.sync_cinema_lipsync_services();
+        }
         self.last_remote_mode_cmd = Some(Self::quality_profile_to_remote_mode_cmd(profile));
         true
     }
@@ -1013,6 +1025,10 @@ impl AudioShareApp {
                     telemetry
                         .configured_subframes_per_packet
                         .store(2, Ordering::Relaxed);
+                }
+                if self.cinematic_mode && telemetry_preset != StreamPreset::Balanced {
+                    self.cinematic_mode = false;
+                    self.sync_cinema_lipsync_services();
                 }
             }
         }
@@ -2369,8 +2385,14 @@ impl AudioShareApp {
                 None
             };
             self.dispatch_restore_all_apps_then_unload(ctx, deferred_module);
-        } else if action.update_os_guard_in_place {
+        } else if action.update_os_guard_in_place && self.os_guard.is_some() {
+            let reclaimed_null_sink = if action.guard_virtual_speaker {
+                self.reclaim_pending_deferred_null_sink_module()
+            } else {
+                None
+            };
             if let Some(ref mut guard) = self.os_guard {
+                guard.reclaim_detached_virtual_speaker_module(reclaimed_null_sink);
                 guard.set_virtual_speaker_enabled(action.guard_virtual_speaker);
             }
         }
