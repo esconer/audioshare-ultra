@@ -2951,6 +2951,7 @@ impl HostEngine {
             let mut packet_is_silent = true;
             let mut first_active_sub_idx: Option<usize> = None;
             let mut packet_max_vu_pct: u8 = 0;
+            let mut packet_max_rms_f32: f32 = 0.0;
 
             for (sub_idx, f32_subframe) in f32_subframes
                 .iter_mut()
@@ -2995,12 +2996,21 @@ impl HostEngine {
                 // OpusRld / 24-bit Master / DTX / idle paths skip redundant
                 // 16-bit noise-shaped quantization.
                 let mut peak_f32 = 0.0f32;
+                let mut sum_sq_f32 = 0.0f32;
                 for &s in f32_subframe.iter() {
                     if s.is_finite() {
-                        peak_f32 = peak_f32.max(s.abs());
+                        let a = s.abs();
+                        peak_f32 = peak_f32.max(a);
+                        sum_sq_f32 += a * a;
                     }
                 }
                 peak_f32 = peak_f32.min(1.0);
+                let rms_f32 = if !f32_subframe.is_empty() {
+                    (sum_sq_f32 / f32_subframe.len() as f32).sqrt().min(1.0)
+                } else {
+                    0.0
+                };
+                packet_max_rms_f32 = packet_max_rms_f32.max(rms_f32);
                 let vu_pct = (peak_f32.sqrt() * 100.0).min(100.0) as u8;
                 packet_max_vu_pct = packet_max_vu_pct.max(vu_pct);
 
@@ -3033,6 +3043,7 @@ impl HostEngine {
             telemetry
                 .host_vu_peak_pct
                 .store(packet_max_vu_pct, Ordering::Relaxed);
+            virtual_mic::set_pc_loopback_rms(packet_max_rms_f32);
 
             // Evaluate DTX immediately after the collection loop finalized
             // `packet_is_silent` / `silent_subframes`. This MUST precede any

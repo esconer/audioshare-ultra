@@ -3,8 +3,8 @@ use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use audioshare_protocol::crypto::SessionKey;
@@ -959,6 +959,241 @@ impl PhoneMicVoiceProcessor {
     }
 }
 
+/// Default speaker-bleed ducking attenuation floor in dB (S3 recommendation).
+pub const BLEED_DUCK_DEFAULT_DB: f32 = 15.0;
+/// Minimum configurable speaker-bleed ducking attenuation in dB.
+pub const BLEED_DUCK_MIN_DB: f32 = 12.0;
+/// Maximum configurable speaker-bleed ducking attenuation in dB.
+pub const BLEED_DUCK_MAX_DB: f32 = 18.0;
+/// Default 10%-90% attack time in milliseconds (smooth duck-down ramp).
+pub const BLEED_DUCK_ATTACK_MS: f32 = 5.0;
+/// Default 10%-90% release time in milliseconds (fast near-end speech snap-back).
+pub const BLEED_DUCK_RELEASE_MS: f32 = 5.0;
+/// Far-end PC playback RMS threshold (~-36.5 dBFS) required to engage ducking.
+pub const BLEED_DUCK_PC_RMS_THRESHOLD: f32 = 0.015;
+/// RNNoise VAD probability threshold above which near-end speech releases ducking.
+pub const BLEED_DUCK_VAD_SPEECH_THRESHOLD: f32 = 0.35;
+/// Near-end RMS fallback (~-20.9 dBFS) above which speech releases ducking even
+/// when RNNoise VAD is unavailable or low-confidence on tonal speech.
+pub const BLEED_DUCK_NEAR_ENERGY_SPEECH_RMS: f32 = 0.09;
+/// Stale timeout for published PC loopback RMS: if the PC TX loop stops for
+/// longer than this, `pc_loopback_rms()` decays cleanly to `0.0`.
+const PC_LOOPBACK_RMS_STALE_MS: u64 = 100;
+
+/// Latest PC loopback RMS packed via `f32::to_bits()`, clamped to `[0.0, 1.0]`.
+static PC_LOOPBACK_RMS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Monotonic timestamp (ms since `PC_LOOPBACK_EPOCH`) of the last RMS update.
+static PC_LOOPBACK_RMS_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pc_loopback_monotonic_ms() -> u64 {
+    static PC_LOOPBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = PC_LOOPBACK_EPOCH.get_or_init(Instant::now);
+    // Offset by 1 so 0 remains the sentinel "never updated".
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Sanitize and clamp a raw RMS reading into `[0.0, 1.0]`.
+#[inline]
+fn sanitize_unit_rms(rms: f32) -> f32 {
+    if rms.is_finite() && rms > 0.0 {
+        rms.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Publish the latest far-end PC loopback RMS (lock-free, zero allocation).
+/// Non-finite or negative values sanitize to `0.0`.
+#[inline]
+pub fn set_pc_loopback_rms(rms: f32) {
+    let clean = sanitize_unit_rms(rms);
+    PC_LOOPBACK_RMS_BITS.store(clean.to_bits(), Ordering::Relaxed);
+    PC_LOOPBACK_RMS_UPDATED_MS.store(pc_loopback_monotonic_ms(), Ordering::Relaxed);
+}
+
+/// Read the latest far-end PC loopback RMS, decaying cleanly to `0.0` if the
+/// publisher has gone stale for more than `PC_LOOPBACK_RMS_STALE_MS` (100 ms).
+#[inline]
+pub fn pc_loopback_rms() -> f32 {
+    let updated_ms = PC_LOOPBACK_RMS_UPDATED_MS.load(Ordering::Relaxed);
+    if updated_ms == 0 {
+        return 0.0;
+    }
+    let now_ms = pc_loopback_monotonic_ms();
+    if now_ms.saturating_sub(updated_ms) > PC_LOOPBACK_RMS_STALE_MS {
+        return 0.0;
+    }
+    sanitize_unit_rms(f32::from_bits(PC_LOOPBACK_RMS_BITS.load(Ordering::Relaxed)))
+}
+
+/// Compute a 1-pole exponential coefficient using the 10%-90% step convention
+/// (`exp(-2.2 / (ms * 0.001 * sample_rate_hz))`).
+#[inline]
+fn exp_coeff_10_90_ms(ms: f32, sample_rate_hz: f32) -> f32 {
+    let safe_ms = if ms.is_finite() { ms.max(0.1) } else { 5.0 };
+    let safe_sr = if sample_rate_hz.is_finite() {
+        sample_rate_hz.max(8_000.0)
+    } else {
+        48_000.0
+    };
+    (-2.2 / (safe_ms * 0.001 * safe_sr)).exp().clamp(0.0, 0.999999)
+}
+
+/// Zero-allocation sidechain ducker that attenuates phone-mic speaker bleed
+/// during far-end PC playback when the near-end user is not speaking.
+///
+/// Uses S3's tuned defaults: `-15.0 dB` floor (configurable `12..=18 dB`),
+/// `5.0 ms` smooth exponential attack & release (`~4.6 ms` release from
+/// `-15 dB` back to `-1 dB`), zero heap allocation, and strict NaN/Inf safety.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeakerBleedDucker {
+    min_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    current_gain: f32,
+}
+
+impl SpeakerBleedDucker {
+    /// Construct a ducker with S3 default tuning (`-15 dB`, `5 ms` attack/release).
+    #[inline]
+    pub fn new(sample_rate_hz: f32) -> Self {
+        Self::with_params(
+            sample_rate_hz,
+            BLEED_DUCK_DEFAULT_DB,
+            BLEED_DUCK_ATTACK_MS,
+            BLEED_DUCK_RELEASE_MS,
+        )
+    }
+
+    /// Construct a ducker with configurable attenuation (`12..=18 dB`) and
+    /// 10%-90% exponential attack/release times in milliseconds.
+    #[inline]
+    pub fn with_params(
+        sample_rate_hz: f32,
+        duck_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+    ) -> Self {
+        let clamped_db = if duck_db.is_finite() {
+            duck_db.clamp(BLEED_DUCK_MIN_DB, BLEED_DUCK_MAX_DB)
+        } else {
+            BLEED_DUCK_DEFAULT_DB
+        };
+        let min_gain = 10.0f32.powf(-clamped_db / 20.0).clamp(0.01, 1.0);
+        Self {
+            min_gain,
+            attack_coeff: exp_coeff_10_90_ms(attack_ms, sample_rate_hz),
+            release_coeff: exp_coeff_10_90_ms(release_ms, sample_rate_hz),
+            current_gain: 1.0,
+        }
+    }
+
+    /// Minimum linear gain applied when fully ducked (strictly in `[0.01, 1.0]`).
+    #[inline]
+    pub fn min_gain(&self) -> f32 {
+        self.min_gain
+    }
+
+    /// Current smoothed linear gain (strictly finite in `[min_gain, 1.0]`).
+    #[inline]
+    pub fn current_gain(&self) -> f32 {
+        self.current_gain
+    }
+
+    /// Reset envelope gain to unity (`1.0`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.current_gain = 1.0;
+    }
+
+    /// Decide whether ducking should engage for a given far-end PC RMS,
+    /// optional RNNoise VAD speech probability, and near-end frame RMS.
+    #[inline]
+    pub fn should_duck(pc_rms: f32, vad_prob: Option<f32>, near_rms: f32) -> bool {
+        let safe_pc = sanitize_unit_rms(pc_rms);
+        if safe_pc <= BLEED_DUCK_PC_RMS_THRESHOLD {
+            return false;
+        }
+        let safe_near = sanitize_unit_rms(near_rms);
+        let vad_says_speech = match vad_prob {
+            Some(p) if p.is_finite() => p >= BLEED_DUCK_VAD_SPEECH_THRESHOLD,
+            _ => false,
+        };
+        let energy_says_speech = safe_near >= BLEED_DUCK_NEAR_ENERGY_SPEECH_RMS;
+        !(vad_says_speech || energy_says_speech)
+    }
+
+    /// Advance the gain envelope by one stereo frame.
+    #[inline]
+    fn step_gain(&mut self, target_gain: f32) -> f32 {
+        let safe_target = if target_gain.is_finite() {
+            target_gain.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        let prev = if self.current_gain.is_finite() {
+            self.current_gain.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        let coeff = if safe_target < prev {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        let next = safe_target + coeff * (prev - safe_target);
+        let safe_next = if next.is_finite() {
+            next.clamp(self.min_gain, 1.0)
+        } else {
+            1.0
+        };
+        self.current_gain = safe_next;
+        safe_next
+    }
+
+    /// Apply speaker-bleed ducking in place to interleaved stereo PCM.
+    /// When `enabled` is `false`, performs a bit-exact pass-through and resets
+    /// internal gain to `1.0`. Returns the ending linear gain.
+    #[inline]
+    pub fn process_stereo_in_place(
+        &mut self,
+        samples: &mut [f32],
+        enabled: bool,
+        pc_rms: f32,
+        vad_prob: Option<f32>,
+    ) -> f32 {
+        if !enabled {
+            self.current_gain = 1.0;
+            return 1.0;
+        }
+        let mut sum_sq = 0.0f32;
+        let mut count = 0usize;
+        for &s in samples.iter() {
+            if s.is_finite() {
+                sum_sq += s * s;
+                count += 1;
+            }
+        }
+        let near_rms = if count > 0 {
+            (sum_sq / count as f32).sqrt()
+        } else {
+            0.0
+        };
+        let target_gain = if Self::should_duck(pc_rms, vad_prob, near_rms) {
+            self.min_gain
+        } else {
+            1.0
+        };
+        for pair in samples.as_chunks_mut::<2>().0 {
+            let g = self.step_gain(target_gain);
+            pair[0] *= g;
+            pair[1] *= g;
+        }
+        self.current_gain
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_one_subframe(
     next_seq: &mut u16,
@@ -972,6 +1207,8 @@ fn push_one_subframe(
     rnnoise_enabled: bool,
     ptt_mode_enabled: bool,
     ptt_active: bool,
+    bleed_ducker: &mut SpeakerBleedDucker,
+    bleed_ducking_enabled: bool,
     limiter: &mut TruePeakLimiter,
     resampler: &mut ClockDriftResampler,
     resampled_out: &mut [f32],
@@ -1149,6 +1386,17 @@ fn push_one_subframe(
                 ptt_active,
             );
         }
+        let vad_prob = if rnnoise_enabled {
+            Some(voice_processor.last_vad_prob())
+        } else {
+            None
+        };
+        bleed_ducker.process_stereo_in_place(
+            &mut frame,
+            bleed_ducking_enabled,
+            pc_loopback_rms(),
+            vad_prob,
+        );
     } else {
         voice_processor.process_stereo_in_place(
             &mut frame,
@@ -1389,6 +1637,7 @@ pub struct PhoneMicReceiver {
     /// version-mismatch banner.
     pub legacy_v2_mismatch_packets: Arc<AtomicU64>,
     rnnoise_enabled: Arc<AtomicBool>,
+    speaker_bleed_ducking: Arc<AtomicBool>,
     ptt_mode_enabled: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
     pickup_mode: Arc<AtomicU8>,
@@ -1784,6 +2033,7 @@ impl PhoneMicReceiver {
         let auth_failures = Arc::new(AtomicU64::new(0));
         let legacy_v2_mismatch_packets = Arc::new(AtomicU64::new(0));
         let rnnoise_enabled = Arc::new(AtomicBool::new(false));
+        let speaker_bleed_ducking = Arc::new(AtomicBool::new(false));
         let ptt_mode_enabled = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
         let pickup_mode = Arc::new(AtomicU8::new(MicPickupMode::Auto.as_u8()));
@@ -1805,6 +2055,7 @@ impl PhoneMicReceiver {
         let auth_fail_clone = Arc::clone(&auth_failures);
         let v2_mismatch_clone = Arc::clone(&legacy_v2_mismatch_packets);
         let rnnoise_thread = Arc::clone(&rnnoise_enabled);
+        let speaker_bleed_ducking_thread = Arc::clone(&speaker_bleed_ducking);
         let ptt_mode_thread = Arc::clone(&ptt_mode_enabled);
         let ptt_active_thread = Arc::clone(&ptt_active);
         let pickup_mode_thread = Arc::clone(&pickup_mode);
@@ -1831,6 +2082,7 @@ impl PhoneMicReceiver {
                 let mut limiter = TruePeakLimiter::new(preamp_db);
                 let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
                 let mut voice_processor = PhoneMicVoiceProcessor::new();
+                let mut bleed_ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
 
                 // Helper to open (and reopen on hotplug/sleep-resume error) the
                 // CPAL output sink. VirtualMicForCalls uses `require_preferred = true`
@@ -2719,6 +2971,8 @@ impl PhoneMicReceiver {
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
                                 ptt_active_thread.load(Ordering::Relaxed),
+                                &mut bleed_ducker,
+                                speaker_bleed_ducking_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2782,6 +3036,8 @@ impl PhoneMicReceiver {
                                 rnnoise_thread.load(Ordering::Relaxed),
                                 ptt_mode_thread.load(Ordering::Relaxed),
                                 ptt_active_thread.load(Ordering::Relaxed),
+                                &mut bleed_ducker,
+                                speaker_bleed_ducking_thread.load(Ordering::Relaxed),
                                 &mut limiter,
                                 &mut resampler,
                                 &mut resampled_out,
@@ -2849,6 +3105,7 @@ impl PhoneMicReceiver {
             auth_failures,
             legacy_v2_mismatch_packets,
             rnnoise_enabled,
+            speaker_bleed_ducking,
             ptt_mode_enabled,
             ptt_active,
             pickup_mode,
@@ -2891,6 +3148,17 @@ impl PhoneMicReceiver {
     /// Returns whether RNNoise voice denoising is currently enabled.
     pub fn is_rnnoise_enabled(&self) -> bool {
         self.rnnoise_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable lock-free PC speaker-bleed sidechain ducking on the
+    /// virtual microphone. Defaults to `false` (bit-exact pass-through).
+    pub fn set_speaker_bleed_ducking(&self, enabled: bool) {
+        self.speaker_bleed_ducking.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether PC speaker-bleed sidechain ducking is currently enabled.
+    pub fn is_speaker_bleed_ducking_enabled(&self) -> bool {
+        self.speaker_bleed_ducking.load(Ordering::Relaxed)
     }
 
     /// Enable or disable host-side Push-To-Talk (PTT) gating.
@@ -4092,6 +4360,7 @@ mod tests {
             // reports STATUS_PRIMARY_LOSSLESS and packet 1 reports STATUS_HEALED_BY_FEC.
             let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
             let mut voice_processor = PhoneMicVoiceProcessor::new();
+            let mut bleed_ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
             let mut limiter = TruePeakLimiter::new(0.0);
             let mut resampler = ClockDriftResampler::new();
             let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
@@ -4113,6 +4382,8 @@ mod tests {
                     &mut voice_processor,
                     false,
                     false,
+                    false,
+                    &mut bleed_ducker,
                     false,
                     &mut limiter,
                     &mut resampler,
@@ -4903,6 +5174,106 @@ mod tests {
         reset_replay_window_on_idle_standby(&mut rw);
         assert!(rw.check_and_record(0));
     }
+
+    fn rms_of(samples: &[f32]) -> f32 {
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        (sum_sq / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_attenuates_bleed_during_silence() {
+        let sr = 48_000.0;
+        let mut ducker = SpeakerBleedDucker::new(sr);
+        // -24 dBFS peak ~= 0.0631 RMS (square/constant amplitude for deterministic RMS).
+        let bleed_amp = 10.0f32.powf(-24.0 / 20.0);
+        let mut buf = [bleed_amp; 960]; // 10 ms stereo @ 48 kHz
+        // Run 40 ms so the 5 ms exponential attack reaches steady-state floor.
+        for _ in 0..4 {
+            buf.fill(bleed_amp);
+            ducker.process_stereo_in_place(&mut buf, true, 0.25, Some(0.05));
+        }
+        let out_rms = rms_of(&buf);
+        let atten_db = 20.0 * (bleed_amp / out_rms).log10();
+        assert!(
+            (12.0..=16.0).contains(&atten_db),
+            "expected ~15 dB attenuation (>= 12 dB), got {atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_releases_speech_under_10ms() {
+        let sr = 48_000.0;
+        let mut ducker = SpeakerBleedDucker::new(sr);
+        // Pre-duck to steady-state -15 dB floor using -24 dBFS bleed.
+        let bleed_amp = 10.0f32.powf(-24.0 / 20.0);
+        let mut buf = [bleed_amp; 960];
+        for _ in 0..5 {
+            buf.fill(bleed_amp);
+            ducker.process_stereo_in_place(&mut buf, true, 0.25, Some(0.0));
+        }
+        assert!(ducker.current_gain() < 0.20);
+
+        // -14 dBFS near-end speech onset: must recover to >= -1 dB (0.8913) within < 10 ms.
+        let speech_amp = 10.0f32.powf(-14.0 / 20.0);
+        let mut frame = [speech_amp; 2];
+        let mut frames_to_minus_1db = None;
+        for f in 1..=480 {
+            frame.fill(speech_amp);
+            let g = ducker.process_stereo_in_place(&mut frame, true, 0.25, Some(0.9));
+            if g >= 10.0f32.powf(-1.0 / 20.0) {
+                frames_to_minus_1db = Some(f);
+                break;
+            }
+        }
+        let release_ms = frames_to_minus_1db.expect("must recover to >= -1 dB within 10 ms") as f32 / (sr * 0.001);
+        assert!(
+            release_ms < 10.0,
+            "expected release < 10 ms, got {release_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_disabled_is_bit_exact_passthrough() {
+        let mut ducker = SpeakerBleedDucker::new(48_000.0);
+        let orig = [0.05f32, -0.05, 0.1234567, -0.7654321, 0.0, 0.0001];
+        let mut buf = orig;
+        let g = ducker.process_stereo_in_place(&mut buf, false, 0.8, Some(0.0));
+        assert_eq!(g.to_bits(), 1.0f32.to_bits());
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn speaker_bleed_ducking_nan_inf_negative_fail_safe_to_unity() {
+        let mut ducker = SpeakerBleedDucker::new(48_000.0);
+        let mut buf = [0.05f32; 480];
+        // Pre-duck first so non-finite/negative PC RMS must release toward 1.0.
+        ducker.process_stereo_in_place(&mut buf, true, 0.3, Some(0.0));
+        assert!(ducker.current_gain() < 0.9);
+
+        for bad_rms in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            assert!(!SpeakerBleedDucker::should_duck(bad_rms, Some(0.0), 0.01));
+            let mut tmp = [0.05f32; 960];
+            for _ in 0..4 {
+                tmp.fill(0.05);
+                let g = ducker.process_stereo_in_place(&mut tmp, true, bad_rms, Some(f32::NAN));
+                assert!(g.is_finite() && g >= ducker.min_gain() && g <= 1.0);
+            }
+            assert!(ducker.current_gain() > 0.99);
+        }
+
+        // Lock-free publisher sanitizes non-finite/negative/over-unity inputs.
+        set_pc_loopback_rms(f32::NAN);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(-1.0);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(f32::INFINITY);
+        assert_eq!(pc_loopback_rms(), 0.0);
+        set_pc_loopback_rms(2.5);
+        assert_eq!(pc_loopback_rms(), 1.0);
+        set_pc_loopback_rms(0.0);
+    }
 }
 
 #[cfg(kani)]
@@ -4946,6 +5317,46 @@ mod kani_proofs {
             ));
             assert!(!rw.check_and_record(new_seq));
         }
+    }
+
+    #[kani::proof]
+    fn verify_speaker_bleed_ducker_bounds() {
+        let duck_db: f32 = kani::any();
+        let prev_gain: f32 = kani::any();
+        let pc_rms: f32 = kani::any();
+        let near_rms: f32 = kani::any();
+        let has_vad: bool = kani::any();
+        let vad_val: f32 = kani::any();
+        let vad_prob = if has_vad { Some(vad_val) } else { None };
+
+        let mut ducker = SpeakerBleedDucker {
+            min_gain: 10.0f32.powf(
+                -(if duck_db.is_finite() {
+                    duck_db.clamp(BLEED_DUCK_MIN_DB, BLEED_DUCK_MAX_DB)
+                } else {
+                    BLEED_DUCK_DEFAULT_DB
+                }) / 20.0,
+            ),
+            attack_coeff: 0.99,
+            release_coeff: 0.99,
+            current_gain: prev_gain,
+        };
+        let min_gain = ducker.min_gain();
+        kani::assert(
+            min_gain.is_finite() && min_gain >= 0.01 && min_gain <= 1.0,
+            "min_gain must be finite in [0.01, 1.0]",
+        );
+
+        let target = if SpeakerBleedDucker::should_duck(pc_rms, vad_prob, near_rms) {
+            min_gain
+        } else {
+            1.0
+        };
+        let next = ducker.step_gain(target);
+        kani::assert(
+            next.is_finite() && next >= min_gain && next <= 1.0,
+            "step_gain must stay strictly finite in [min_gain, 1.0]",
+        );
     }
 }
 
