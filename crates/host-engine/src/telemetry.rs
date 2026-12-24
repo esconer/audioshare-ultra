@@ -160,6 +160,57 @@ impl UsbSubnetCache {
     }
 }
 
+/// Distinguishes the host's wired USB transport paths while keeping
+/// [`is_usb_subnet_ip`] and `ConnectedClient::is_usb` 100% backward-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsbTransportKind {
+    /// Non-USB wireless / LAN / WAN transport.
+    #[default]
+    None,
+    /// Loopback TCP tunnel relayed over `adb reverse` (`127.0.0.1` / `::1`).
+    AdbTunnel,
+    /// Direct UDP over a USB tethering network interface (`rndis`, `ncm`,
+    /// `usb0`, `enx*`, `enp*u*`, or Android's legacy `192.168.42.*` subnet).
+    TetherUdp,
+}
+
+/// Pure boolean classifier backing [`classify_usb_transport`], factored out so
+/// Kani can exhaustively prove the exact bijection with `is_usb`.
+#[inline]
+pub const fn classify_usb_transport_from_flags(
+    is_loopback: bool,
+    is_usb_tether_subnet: bool,
+) -> UsbTransportKind {
+    if is_loopback {
+        UsbTransportKind::AdbTunnel
+    } else if is_usb_tether_subnet {
+        UsbTransportKind::TetherUdp
+    } else {
+        UsbTransportKind::None
+    }
+}
+
+/// Classifies a peer IP into [`UsbTransportKind`] without allocating.
+///
+/// Loopback addresses map to [`UsbTransportKind::AdbTunnel`]. Non-loopback
+/// IPv4 addresses matching Android's legacy RNDIS subnet (`192.168.42.*`) or
+/// a cached local USB-tethering interface `/24` map to
+/// [`UsbTransportKind::TetherUdp`]. All other addresses map to
+/// [`UsbTransportKind::None`].
+pub fn classify_usb_transport(addr_ip: IpAddr) -> UsbTransportKind {
+    let is_loopback = addr_ip.is_loopback();
+    let is_usb_tether_subnet = if is_loopback {
+        false
+    } else if let IpAddr::V4(target) = addr_ip {
+        let t = target.octets();
+        (t[0] == 192 && t[1] == 168 && t[2] == 42)
+            || UsbSubnetCache::global().contains_prefix([t[0], t[1], t[2]])
+    } else {
+        false
+    };
+    classify_usb_transport_from_flags(is_loopback, is_usb_tether_subnet)
+}
+
 /// Returns `true` for loopback, the legacy Android RNDIS subnet (`192.168.42.*`),
 /// or any IPv4 address in the same `/24` as a cached local USB-tethering interface.
 ///
@@ -171,18 +222,31 @@ impl UsbSubnetCache {
 /// is deliberately NOT hardcoded here so wireless hotspot clients keep full
 /// Wi-Fi FEC/RED and pacing protections.
 pub fn is_usb_subnet_ip(addr_ip: IpAddr) -> bool {
-    if addr_ip.is_loopback() {
-        return true;
-    }
-    let IpAddr::V4(target) = addr_ip else {
-        return false;
-    };
-    let t = target.octets();
-    if t[0] == 192 && t[1] == 168 && t[2] == 42 {
-        return true;
-    }
+    classify_usb_transport(addr_ip) != UsbTransportKind::None
+}
 
-    UsbSubnetCache::global().contains_prefix([t[0], t[1], t[2]])
+#[cfg(kani)]
+mod kani_w9_usb_transport {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_classify_usb_transport_from_flags() {
+        let is_loopback: bool = kani::any();
+        let is_usb_tether_subnet: bool = kani::any();
+
+        let kind = classify_usb_transport_from_flags(is_loopback, is_usb_tether_subnet);
+        let is_usb = kind != UsbTransportKind::None;
+
+        // Exact consistency with legacy `is_usb` boolean.
+        assert_eq!(is_usb, is_loopback || is_usb_tether_subnet);
+
+        // Exact bijection over the three transport classes with loopback precedence.
+        match (is_loopback, is_usb_tether_subnet) {
+            (true, _) => assert_eq!(kind, UsbTransportKind::AdbTunnel),
+            (false, true) => assert_eq!(kind, UsbTransportKind::TetherUdp),
+            (false, false) => assert_eq!(kind, UsbTransportKind::None),
+        }
+    }
 }
 
 

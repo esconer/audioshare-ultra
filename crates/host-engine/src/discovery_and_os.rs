@@ -1741,6 +1741,26 @@ fn try_write_adb_frame_direct<W: Write>(
     }
 }
 
+/// Best-effort Linux `TCP_QUICKACK` opt-in to eliminate 40 ms delayed-ACK
+/// stalls on small `ASULCTR3` control frames over `adb reverse`.
+#[cfg(target_os = "linux")]
+#[inline]
+fn enable_tcp_quickack(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let quickack: libc::c_int = 1;
+    // SAFETY: `stream.as_raw_fd()` is a live socket owned by `&TcpStream`, and
+    // `quickack` is a valid stack `c_int` matching `size_of_val(&quickack)`.
+    let _ = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &quickack as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&quickack) as libc::socklen_t,
+        )
+    };
+}
+
 /// Bridge one `adb reverse` TCP connection to the local UDP `HostEngine`
 /// using `[u16_be len][datagram]` framing.
 fn spawn_host_adb_tcp_session(
@@ -1777,20 +1797,7 @@ fn spawn_host_adb_tcp_session(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let quickack: libc::c_int = 1;
-        // Eliminate 40 ms Linux delayed-ACK stalls on small `ASULCTR3` control packets.
-        unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_QUICKACK,
-                &quickack as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&quickack) as libc::socklen_t,
-            );
-        }
-    }
+    enable_tcp_quickack(&stream);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     {

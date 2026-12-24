@@ -594,6 +594,35 @@ fn test_usb_subnet_cache_matches_cached_prefix_without_blocking() {
 }
 
 #[test]
+fn test_classify_usb_transport_matches_is_usb_subnet_ip() {
+    let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let loopback_v6: IpAddr = "::1".parse().unwrap();
+    let legacy_rndis: IpAddr = "192.168.42.7".parse().unwrap();
+    let softap: IpAddr = "192.168.137.7".parse().unwrap();
+    let testnet: IpAddr = "203.0.113.7".parse().unwrap();
+    let ipv6_global: IpAddr = "2001:db8::1".parse().unwrap();
+
+    assert_eq!(classify_usb_transport(loopback_v4), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport(loopback_v6), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport(legacy_rndis), UsbTransportKind::TetherUdp);
+    assert_eq!(classify_usb_transport(softap), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport(testnet), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport(ipv6_global), UsbTransportKind::None);
+
+    for ip in [loopback_v4, loopback_v6, legacy_rndis, softap, testnet, ipv6_global] {
+        assert_eq!(
+            is_usb_subnet_ip(ip),
+            classify_usb_transport(ip) != UsbTransportKind::None
+        );
+    }
+
+    assert_eq!(classify_usb_transport_from_flags(false, false), UsbTransportKind::None);
+    assert_eq!(classify_usb_transport_from_flags(true, false), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport_from_flags(true, true), UsbTransportKind::AdbTunnel);
+    assert_eq!(classify_usb_transport_from_flags(false, true), UsbTransportKind::TetherUdp);
+}
+
+#[test]
 fn test_datagram_plan_splits_bundles_to_preserve_fec() {
     // Worst-case two 24-bit subframes = 2 * (2-byte length + 722 bytes).
     let worst_two = 2 * (2 + MAX_LOSSLESS_PCM24_BYTES);

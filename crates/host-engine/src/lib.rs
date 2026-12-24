@@ -62,8 +62,18 @@ pub use dual_tier::{
     DUAL_TIER_CLEAN_MAX_LOSS_PERMILLE,
 };
 pub use telemetry::{
-    is_usb_subnet_ip, list_valid_host_interfaces, HostConfig, HostTelemetry, NetworkInterfaceInfo,
+    classify_usb_transport, classify_usb_transport_from_flags, is_usb_subnet_ip,
+    list_valid_host_interfaces, HostConfig, HostTelemetry, NetworkInterfaceInfo, UsbTransportKind,
 };
+
+impl ConnectedClient {
+    /// Classifies this client's wired USB transport without changing
+    /// [`ConnectedClient`]'s public struct layout.
+    #[inline]
+    pub fn usb_transport(&self) -> UsbTransportKind {
+        classify_usb_transport(self.addr.ip())
+    }
+}
 
 // Re-export crate-internal items for sibling modules, `sim_internals`, and unit tests.
 #[allow(unused_imports)]
