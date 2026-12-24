@@ -317,3 +317,25 @@ All five experiments were implemented in isolated git worktrees, audited indepen
 - `cargo test --release -p audioshare-sim-tests --test exp_lipsync_drift_sims`: **1 passed, 0 failed** (`0.00s`)
 - `cargo test --release -p audioshare-sim-tests --test exp_phone_mic_uplink_sims`: **3 passed, 0 failed** (`0.01s`)
 - **Total:** **1,077 passed, 0 failed, 0 clippy warnings** (plus Android Kotlin files remain static-only; no local Gradle/Android SDK in VM).
+
+---
+
+### Wave 9 — USB Clean 10 ms Floor & Full-Repo Bug Hunt (Waves 1 & 2)
+
+#### W9-1 — Clean USB 10 ms Floor & ADB TCP Hardening (`2f2ceab`, `e4a29b9`) — **KEPT (APPROVED)**
+- **Design:** Tightened clean USB floor from `15.02 ms` to `10.02 ms` (`4.0 sf`) with one-way `usb_clean_boot` latch to prevent mid-stream clock-drift slew on lossless USB, preserving both USB ADB TCP and USB Tethering UDP transports.
+- **Measured `sim_probe --transport usb_clean --secs 12`:** `p50=p95=p99=max=10.02 ms`, `ppm=0`, `SNR=55.04 dB`, `TrackedSNR=60.67 dB`, `clicks=0/0`, `xruns=0`.
+
+#### Bug Hunt Wave 1 — Diff Audit (`ff9925a..e4a29b9`) (`7393150..d49bb88`) — **15 CONFIRMED FIXED (APPROVED)**
+- 10 parallel Finders → 20 candidates → 8 independent fresh-context Confirmers → **15 `CONFIRMED_BUG`**, 3 `FALSE_POSITIVE`, 1 `HYPOTHESIS`.
+- Fixed across 5 audited commits (`7393150`, `3abec62`, `83c4cb0`, `4662ace`, `d49bb88`), verified with Kani (`0/60`, `0/82`), Miri Stacked Borrows (`0 UB`), and 3 independent Adversarial Verifiers (`5/5 APPROVED`).
+
+#### Bug Hunt Wave 2 — Full-Repo Audit (`d49bb88`) (`5a857b8..88dd750`) — **11 CONFIRMED FIXED (APPROVED)**
+- 10 parallel Finders (2 subsystems clean: Protocol Audio/DSP and Desktop GUI) → 20 candidates → 9 independent fresh-context Confirmers → **11 `CONFIRMED_BUG`** (1 P1, 3 P2, 7 P3), **9 `FALSE_POSITIVE`** rejected.
+- Fixed across 5 commits, audited by an independent fresh-context Fix Auditor (`APPROVED`):
+  - `5a857b8` (`client-engine`): `W2-H3-1` (P1) bounded direct-UDP USB route-error failover retries/cooldown via `should_trigger_usb_route_error_failover` + `usb_failover_exhausted`; `W2-H3-3` (P3) gated Android AAudio reopen lifecycle via `should_run_output_reopen_lifecycle`.
+  - `d60cfdc` (`host-engine`): `W2-H5-1` (P2) bounded `pa_simple_read` fallback via `PulseSimpleInFlightGuard` and restored `capture_nonblocking` on exit; `W2-H5-2` (P2) bounded all 4 Linux lipsync `pactl`/`pw-cli` calls with 1 s timeout, C locale, and 256 KiB sinks cap; `W2-H5-3` (P3) removed `alsa.card` fallback in `parse_sink_info`.
+  - `2f2f477` (`host-engine`): `W2-H5-4` (P3) rejected PID 0 in Windows isolation (`validate_windows_isolation_pid` + tasklist filter); `W2-H5-5` (P3) added `active_t` Acquire guards before WASAPI `Initialize`/`Start`; `W2-H6-1` (P3) tracked and joined ADB session threads in `AdbUsbWatcher::drop`.
+  - `c63b608` (`host-engine`): `W2-H7-1` (P2) closed `web_listener` `handle_connection` vs `stop_locked` TOCTOU race under `clients.lock()`; `W2-H7-2` (P3) required `\r\n\r\n` terminator in `lipsync_sync::handle_client`.
+  - `88dd750` (`android-jni`): `W2-H8-1` (P3) added `SidetoneProcessor::process_frame_into` to avoid dead internal ring writes in the RT mic TX loop.
+- **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings); unit & integration suites green (`android-jni` 100/100, `cli` 36/36, `client-engine` 202+1/203, `desktop-gui` 124/124, `host-engine` 312+1/313, `protocol` 346/346, `sim-tests` integration 106/106, `sim_probe --transport usb_clean` `10.02 ms` / `0 ppm` / `60.67 dB`). Pre-existing `sim-tests --lib` `wifi_loss_30pct_all_codecs_zero_click_and_bounded_resilience` (`trims=5, jumps=1`, untouched by Wave 2) noted separately.
