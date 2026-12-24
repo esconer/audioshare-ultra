@@ -243,3 +243,50 @@ This document records every verified experiment cycle executed on the **`exp/aud
 - `cargo test -p audioshare-sim-tests --test ci_quality_gate --release`: **23 passed, 0 failed** (`9.66s`)
 - **Total:** **1,026 passed, 0 failed, 0 clippy warnings**
 - **Formal Proofs:** **31/31 Kani formal verification harnesses verified (0 failures)** across `protocol`, `host-engine`, and `client-engine`, plus **Miri clean** across all pure and `unsafe` concurrency/FFI/DSP targets (zero Python anywhere).
+
+---
+
+### Wave 7 — Practical Power, Web Listener, Phone Mic & Polyphase Sinc Experiments (`N1–N6`) + New Simulation Suites (`S1–S3`)
+
+All Wave 7 experiments ran via isolated Git worktrees on `exp/audio-peak` (base `5873c16`, keeping `dev` `ff9925a` and `main` `31934ea` untouched), with independent fresh-context Adversarial Verifier audits (`user:bug-hunter` + `user:formal-verifier`), Kani formal proofs, Miri UB checks, and zero Python anywhere.
+
+#### Summary Table (`5873c16` → `bad1ee4`)
+
+| ID / Commit | Experiment | BEFORE (`5873c16`) | AFTER (`exp/audio-peak`) | Measured Impact | Formal & Audit Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **N1 (`c939bc1`)** | Phone Mic Mute/Silence DTX + `DscpClass::VoiceEf` (`AC_VO`) | Hardware mic streamed continuously at `200 pps` (Wi-Fi) / `400 pps` (USB); untagged UDP | Pure zero-alloc `HwMicDtxState` (immediate mute DTX, `1.5 s / 600 sf` hangover, `200 ms` `SilenceHeartbeat`, instant wake) + `VoiceEf` (`0xB8`) | Mute/silence: **-97.5%** Wi-Fi (`5 pps`), **-98.75%** USB (`5 pps`); 60 s call (`S3`): **~50%** fewer packets, `0` clipped onsets | Kani `0/97` (4/4 covers) + Miri `2/2` + `APPROVED` |
+| **N2 (`3c47640`)** | `WebListenerHub` 10 ms batching + 4:1 IMA-ADPCM + `AudioWorklet` | `400 msg/s` raw PCM16 LE (`1,536.0 kbps`, `1,920 B / 10 ms`), `AudioBufferSourceNode` only | `100 msg/s` 10 ms batch + self-contained `0xA5` IMA-ADPCM (`490 B / 10 ms`) + Blob `AudioWorklet` ring buffer (auto HTTP fallback) | **4.0× fewer WS msgs (-75.0%)**, **-74.48% bandwidth** (`1,536 → 392 kbps`) | Kani `2/2` (`0/489`, `0/121`) + Miri `4/4` + JS/Rust bit-exact parity + `APPROVED` |
+| **N3 (`238fe33`, `86070ad`)** | Context-aware bundling, Party `LowPower` Opus, Android idle-DTX/USB power | Dormant `bundle_depth`/`opus_complexity`; Android held Wi-Fi locks on USB/DTX silence | Auto `bundle_depth` (`4` cinema / `2` BT A2DP, gated on `CAP_SUBFRAME_BUNDLE`), `LowPower` Opus on `>=3` peers, USB/loopback & idle-DTX lock relaxation with `2 s` resume wake | Zero-alloc policy + tightened `2 s` resume wake fix from adversarial audit | Kani `2/2` (`0/21`, `0/6`) + `zero_alloc_hotpath` + `APPROVED` *(Kotlin static)* |
+| **N5 (`67549b3`)** | Instant Phone Mic reconnects via CSPRNG `stream_epoch` | Fixed `stream_id = 0` collided with `ReplayWindow` on `<1.5 s` reconnects | Non-zero CSPRNG `stream_epoch` (`1..=255`) in `WireHeader::stream_id`, checked **strictly after AEAD** | Eliminates up to **`5,000 ms` outage** (`1,000–2,000` dropped pkts) on `<1.5 s` toggle | Kani `0/76` + Miri `2/2` + AEAD ordering verified + `APPROVED` |
+| **N6 (`2d3c053`, `5af9919`)** | Polyphase sinc resampler table + SIMD 4-frame kernel (`dsp.rs`) | `resamp_48_44k1=1,732.9`, `sinc_simd=1,450.0`, `resample_drift=1,355.2 ns` | Cycle 2: `SINC_PHASES=128` (`10.3 KB` L1d-fit), AVX2+FMA-first dispatch, 4-frame batch, merged L/R reduction, `ratio` NaN/neg guard | **`resamp_48_44k1`: 1,202.7 ns (-30.60%, 1.44×)**; **`sinc_simd`: 930.3 ns (-35.84%, 1.56×)**; **`resample_drift`: 921.4 ns (-32.01%, 1.47×)** | Cycle 1 rejected & fixed; Kani `2/2` (`0/21`, `0/24`) + Miri `3/3` + `APPROVED` |
+| **N4 (`bad1ee4`)** | Lock-free PC speaker-bleed sidechain ducker (`virtual_mic.rs`) | No far-end speaker bleed ducking for open-speaker Phone Mic calls | Lock-free `AtomicU32` RMS + `100 ms` stale decay from `realtime_tx_loop`; opt-in `SpeakerBleedDucker` (`-15 dB` default, `12..=18 dB` clamped, `5 ms` attack/release, default `false`) | **`-15 dB` bleed attenuation** during silence with `<10 ms` speech release, `0` headphone regression | Kani `0/88` (non-vacuous) + Miri `4/4` + `zero_alloc_hotpath` + `APPROVED` |
+
+#### Adversarial Audit Catches Resolved in Wave 7
+- **N6 Cycle 1 (`8349986`) → `REJECTED_REGRESSION` → Fixed in `5af9919`:** Verifier caught `+27.8%` / `+28.0%` regression on `resamp_48_44k1` and `sinc_resampler_simd` (`SINC_PHASES=256` L1d bloat + build-lock contention), unclamped `ratio < 0.0` / `NaN` in the 4-frame batched loop, and a tautological `verify_sinc_window_slice_bounds` Kani harness. Cycle 2 reverted `SINC_PHASES` to `128`, added the `ratio.is_finite() && ratio >= 0.0` guard, dropped the tautological harness, and re-verified 30.6%–35.8% speedups.
+- **N3 (`d6004fe`) → Tightened in `86070ad`:** Verifier noted a `15 s` Wi-Fi lock re-acquisition lag when audio resumed after idle-DTX relaxation. Tightened `silenceWatchdogRunnable` to poll every `2 s` while relaxed and named all cadence constants.
+
+#### New Simulation Suites (`S1–S3`) & Measured Design Thresholds
+- **S1 (`883d480`) — `crates/sim-tests/tests/exp_bundled_loss_sims.rs`:** Bundled-packet loss blast radius (`depth = 1 | 2 | 4`) across 0–30% loss.
+  - At `moderate_5pct`, `depth=4` crosses `20.0 ms` severe bursts (`17`, `5.8%`) while `depth=1/2` stay at `0`. At `harsh_10pct_burst`, `depth=4` turns `100%` of bursts into `>=20 ms` dropouts (`max_gap = 190.0 ms`; `500.0 ms` at 30% GE).
+  - **Takeaway for N3:** Auto-fallback to `depth = 1` at `>= 4.5%–5%` sustained loss; re-enable at `<= 1.5%`.
+- **S2 (`8b3fe1e`) — `crates/sim-tests/tests/exp_lipsync_drift_sims.rs`:** `LipsyncSyncController` drift stability.
+  - `wifi_clean_jitter`: `0` visible updates (`8 ms` max err). `wifi_bt_a2dp_coex`: `0` visible updates (`24 ms` max err, `1500 ms` hold absorbs ±18 ms bursts). `wifi_ramp190`: `6` updates (`20 ms` recovery). `bt_flip_and_stop`: `0 ms` snap error/recovery.
+- **S3 (`4b2562f`) — `crates/sim-tests/tests/exp_phone_mic_uplink_sims.rs`:** 60 s Phone Mic voice call (`35%` speech / `50%` silence / `15%` muted).
+  - **N1 DTX:** `12,000 → 6,055` pkts on Wi-Fi (**49.5% saved**), `24,000 → 11,955` pkts on USB (**50.2% saved**), `0` clipped speech onsets.
+  - **N5 Reconnect:** `<1,500 ms` restart drops `1,000` Wi-Fi / `2,000` USB pkts (`5,000.0 ms` outage) before N5 vs **`0`** with `stream_epoch`.
+  - **N4 Bleed:** Gate Auto alone attenuates `-24 dBFS` bleed by only `0.49 dB`; adding `-15 dB / 5 ms` sidechain ducking gives **`15.49 dB`** attenuation with **`4.38 ms` attack / `7.88 ms` release**.
+
+#### Final Wave 7 Workspace Gate (`exp/audio-peak` @ `bad1ee4`)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (0 warnings, 0 errors)**
+- `cargo test -p audioshare-protocol --lib --release`: **330 passed, 0 failed** (20 ignored benches)
+- `cargo test -p audioshare-host-engine --lib --release`: **299 passed, 0 failed**
+- `cargo test -p audioshare-host-engine --test zero_alloc_hotpath --release`: **1 passed, 0 failed** (`0.02s`)
+- `cargo test -p audioshare-client-engine --lib --release`: **193 passed, 0 failed** (1 ignored bench)
+- `cargo test -p audioshare-client-engine --test zero_alloc_rx_hotpath --release`: **1 passed, 0 failed** (`0.03s`)
+- `cargo test -p audioshare-android-jni --lib --release`: **97 passed, 0 failed**
+- `cargo test -p audioshare-desktop-gui --bins --release`: **122 passed, 0 failed**
+- `cargo test -p audioshare-sim-tests --test ci_quality_gate --release`: **23 passed, 0 failed** (`9.76s`; `resampler_unity=36.0 ns`, `crc16=2.7 ns`, `wsola_plc=207.7 ns`, `encode_lossless=94.8 ns`)
+- `cargo test -p audioshare-sim-tests --test exp_bundled_loss_sims --release`: **1 passed, 0 failed** (`1.04s`)
+- `cargo test -p audioshare-sim-tests --test exp_lipsync_drift_sims --release`: **1 passed, 0 failed** (`0.00s`)
+- `cargo test -p audioshare-sim-tests --test exp_phone_mic_uplink_sims --release`: **3 passed, 0 failed** (`0.01s`)
+- **Total:** **1,071 passed, 0 failed, 0 clippy warnings** (plus Android Kotlin files verified statically; no local Gradle/Android SDK in VM).
