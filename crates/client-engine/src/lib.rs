@@ -1720,15 +1720,13 @@ impl ClientEngine {
                     let had_stream = desktop_stream.is_some();
                     if had_stream {
                         *desktop_stream = None;
-                        prepare_output_reopen!();
                     }
+                    // Always clear the SPSC burst FIFO while no CPAL consumer callback is running.
+                    prepare_output_reopen!();
                     let opened =
                         if let Ok((stream, rate, err, observed_frames, ring_underruns)) =
                             Self::spawn_desktop_output_sink(Arc::clone(&burst_fifo))
                         {
-                            if !had_stream {
-                                prepare_output_reopen!();
-                            }
                             rx.resampler.set_output_sample_rate(rate);
                             *desktop_stream =
                                 Some((stream, rate, err, observed_frames, ring_underruns));

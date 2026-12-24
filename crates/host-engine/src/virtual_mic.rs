@@ -1980,6 +1980,17 @@ impl PcFeedbackWindow {
     }
 }
 
+/// Returns `true` when an incoming authenticated phone-to-host `MicConfigPacket`
+/// carries a strictly newer non-zero `config_seq` than the last accepted value.
+/// Intentionally does NOT bypass sequence monotonicity on `src_addr` changes
+/// because the HMAC tag does not bind the UDP source address.
+#[inline]
+pub(crate) fn should_accept_phone_mic_config(config_seq: u32, last_phone_cfg_seq: u32) -> bool {
+    config_seq != 0
+        && (last_phone_cfg_seq == 0
+            || (config_seq.wrapping_sub(last_phone_cfg_seq) as i32) > 0)
+}
+
 impl PhoneMicReceiver {
     pub fn start(port: u16) -> Result<Self, String> {
         Self::start_with_mode(port, PhoneRxRoutingMode::VirtualMicForCalls)
@@ -2402,12 +2413,10 @@ impl PhoneMicReceiver {
                             ) {
                                 Some(cfg) if !cfg.from_host => {
                                     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
-                                        let fresh = cfg.config_seq != 0
-                                            && (last_phone_cfg_addr != Some(src_addr)
-                                                || last_phone_cfg_seq == 0
-                                                || (cfg.config_seq.wrapping_sub(last_phone_cfg_seq)
-                                                    as i32)
-                                                    > 0);
+                                        let fresh = should_accept_phone_mic_config(
+                                            cfg.config_seq,
+                                            last_phone_cfg_seq,
+                                        );
                                         if fresh {
                                             last_phone_cfg_addr = Some(src_addr);
                                             last_phone_cfg_seq = cfg.config_seq;
@@ -2423,22 +2432,24 @@ impl PhoneMicReceiver {
                                                 .store(cfg.rnnoise_enabled, Ordering::Relaxed);
                                             remote_config_gen_thread.fetch_add(1, Ordering::Release);
                                         }
-                                        host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
-                                        let echo = MicConfigPacket {
-                                            pickup_mode: pickup_mode_thread
-                                                .load(Ordering::Relaxed),
-                                            gate_threshold_db: gate_thresh_thread
-                                                .load(Ordering::Relaxed),
-                                            rnnoise_enabled: rnnoise_thread
-                                                .load(Ordering::Relaxed),
-                                            from_host: true,
-                                            config_seq: host_cfg_seq,
-                                            auth_tag: [0u8; 16],
-                                        };
-                                        let mut out = [0u8; MIC_CONFIG_LEN];
-                                        echo.encode_signed(key_for_batch.as_ref(), &mut out);
-                                        let _ = socket.send_to(&out, src_addr);
-                                        last_host_cfg_sync = Instant::now();
+                                        if fresh || last_phone_cfg_addr == Some(src_addr) {
+                                            host_cfg_seq = host_cfg_seq.wrapping_add(1).max(1);
+                                            let echo = MicConfigPacket {
+                                                pickup_mode: pickup_mode_thread
+                                                    .load(Ordering::Relaxed),
+                                                gate_threshold_db: gate_thresh_thread
+                                                    .load(Ordering::Relaxed),
+                                                rnnoise_enabled: rnnoise_thread
+                                                    .load(Ordering::Relaxed),
+                                                from_host: true,
+                                                config_seq: host_cfg_seq,
+                                                auth_tag: [0u8; 16],
+                                            };
+                                            let mut out = [0u8; MIC_CONFIG_LEN];
+                                            echo.encode_signed(key_for_batch.as_ref(), &mut out);
+                                            let _ = socket.send_to(&out, src_addr);
+                                            last_host_cfg_sync = Instant::now();
+                                        }
                                     }
                                 }
                                 Some(_) => {}
@@ -3386,6 +3397,19 @@ fn reset_replay_window_on_idle_standby(replay_window: &mut ReplayWindow) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_mic_config_seq_rejects_replays_regardless_of_source_addr() {
+        use super::should_accept_phone_mic_config;
+        assert!(!should_accept_phone_mic_config(0, 0));
+        assert!(should_accept_phone_mic_config(1, 0));
+        assert!(!should_accept_phone_mic_config(1, 1));
+        assert!(!should_accept_phone_mic_config(1, 5));
+        assert!(should_accept_phone_mic_config(6, 5));
+        // Wraparound across u32::MAX -> 1 stays monotonic.
+        assert!(should_accept_phone_mic_config(1, u32::MAX));
+        assert!(!should_accept_phone_mic_config(u32::MAX, 1));
+    }
+
     use super::*;
     use audioshare_protocol::lpc_lossless::{
         encode_lossless_pcm24_subframe, encode_lossless_subframe, encode_vbr_subframe,
