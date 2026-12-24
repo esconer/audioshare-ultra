@@ -1024,14 +1024,19 @@ pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 ///
 /// Below [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`] preserves the full low-latency
 /// 2-packet + 2 + 3 sf hysteresis untouched. At or above 48.0 sf (deep-cushion /
-/// scan-shield regime), tightens margin to `pkt + 2 sf` (clamped to `[4.0, 6.0]`,
-/// floored at `hal_burst_sf + 1.0`) and `trigger_extra` to `2.0 sf` (`5.0 ms`).
+/// scan-shield regime), triggers at `target_buf + trigger_ceiling` where
+/// `trigger_ceiling = (pkt + 2).clamp(4, 6).max(hal_burst_sf + 1) + 3`, and
+/// trims back down to `keep_margin = (pkt * 0.5).clamp(1, 2).max(hal_burst_sf)`
+/// so a trailing multi-packet Wi-Fi burst (~4 sf) arriving 20 ms later does not
+/// immediately re-trigger a fragmented second micro-trim.
 #[inline]
 pub fn post_stall_trim_slack(target_buf: f32, pkt_subframes: u8, hal_burst_sf: f32) -> (f32, f32) {
     let pkt = pkt_subframes.max(1) as f32;
     if target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
-        let deep_margin = (pkt + 2.0).clamp(4.0, 6.0).max(hal_burst_sf + 1.0);
-        (deep_margin, 2.0)
+        let trigger_ceiling = (pkt + 2.0).clamp(4.0, 6.0).max(hal_burst_sf + 1.0) + 3.0;
+        let keep_margin = (pkt * 0.5).clamp(1.0, 2.0).max(hal_burst_sf);
+        let trigger_extra = (trigger_ceiling - keep_margin).max(2.0);
+        (keep_margin, trigger_extra)
     } else {
         let max_over =
             max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
@@ -1850,14 +1855,16 @@ mod w8_4_tests {
         assert_eq!(post_stall_trim_slack(36.0, 4, 2.0), (10.0, 3.0));
         assert_eq!(post_stall_trim_slack(47.9, 4, 2.0), (10.0, 3.0));
 
-        // Deep-cushion / scan-shield regime (>= 48 sf) tightens margin and trigger_extra.
-        assert_eq!(post_stall_trim_slack(48.0, 2, 1.0), (4.0, 2.0));
-        assert_eq!(post_stall_trim_slack(60.0, 4, 2.0), (6.0, 2.0));
-        // Still respects hal_burst_sf + 1.0 floor.
-        assert_eq!(post_stall_trim_slack(60.0, 4, 8.0), (9.0, 2.0));
+        // Deep-cushion / scan-shield regime (>= 48 sf) keeps the tightened trigger ceiling
+        // (7 sf for 2-sf packets, 9 sf for 4-sf packets) while trimming down to keep_margin
+        // so trailing burst packets have full post-trim hysteresis.
+        assert_eq!(post_stall_trim_slack(48.0, 2, 1.0), (1.0, 6.0));
+        assert_eq!(post_stall_trim_slack(60.0, 4, 2.0), (2.0, 7.0));
+        // Still respects hal_burst_sf floor on keep_margin and hal_burst_sf + 4 ceiling.
+        assert_eq!(post_stall_trim_slack(60.0, 4, 8.0), (8.0, 4.0));
 
         // Verify wifi_harsh-like overshoot (target=60 sf / 150 ms, total=72 sf / 180 ms)
-        // now trims cleanly back toward target + 6 sf instead of sitting untrimmed.
+        // trims cleanly back to target + 2 sf instead of sitting at the upper slack edge.
         let mut next_play = 100u16;
         let mut net_sf = 62.0f32;
         assert!(trim_post_stall_backlog_with_hal(
@@ -1869,8 +1876,21 @@ mod w8_4_tests {
             4,
             2.0,
         ));
-        assert_eq!(next_play, 106);
-        assert_eq!(net_sf, 56.0);
+        assert_eq!(next_play, 110);
+        assert_eq!(net_sf, 52.0);
+
+        // A trailing 4-sf burst packet right after the trim must be absorbed without
+        // firing a fragmented second micro-trim.
+        let mut trailing_net = net_sf + 4.0;
+        assert!(!trim_post_stall_backlog_with_hal(
+            165,
+            &mut next_play,
+            &mut trailing_net,
+            10.0,
+            60.0,
+            4,
+            2.0,
+        ));
     }
 
     #[test]

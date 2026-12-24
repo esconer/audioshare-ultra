@@ -110,8 +110,11 @@ mod extreme_loss_tests {
                 cfg.name,
                 c.fec_healed_frames
             );
+            // With W8-4 keeping deep cushions at 150-175 ms instead of ratcheting to 275 ms,
+            // max_stab_96k handles 16 s of 30% bursty loss with (trims=4, jumps=0); cap both
+            // individual counts and the combined total (trims + jumps <= 4) strictly.
             assert!(
-                c.backlog_trims <= 3 && c.live_jumps <= 3,
+                c.backlog_trims <= 4 && c.live_jumps <= 3 && c.backlog_trims + c.live_jumps <= 4,
                 "{}: buffer thrashing detected (trims={}, jumps={})",
                 cfg.name,
                 c.backlog_trims,
