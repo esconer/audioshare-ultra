@@ -2463,4 +2463,61 @@ fn test_hw_mic_send_datagram_preserves_stream_epoch_header() {
     assert_eq!(decoded.sequence, 0);
 }
 
+#[test]
+fn test_next_unique_stream_epoch_exhaustive_and_wraparound() {
+    // Exhaustively check all 256 x 256 = 65,536 (prev, rand) inputs.
+    for prev in 0u8..=255 {
+        for rand in 0u8..=255 {
+            let out = next_unique_stream_epoch(prev, rand);
+            assert_ne!(out, 0, "epoch must never be 0 for prev={prev}, rand={rand}");
+            if prev != 0 {
+                assert_ne!(
+                    out, prev,
+                    "epoch must differ from prev={prev} for rand={rand}"
+                );
+            }
+        }
+    }
+
+    // Explicit wrap-around and boundary checks.
+    assert_eq!(next_unique_stream_epoch(0, 0), 1);
+    assert_eq!(next_unique_stream_epoch(0, 254), 255);
+    assert_eq!(next_unique_stream_epoch(0, 255), 1);
+
+    assert_eq!(next_unique_stream_epoch(1, 0), 2);
+    assert_eq!(next_unique_stream_epoch(1, 253), 255);
+    assert_eq!(next_unique_stream_epoch(1, 254), 2);
+    assert_eq!(next_unique_stream_epoch(1, 255), 3);
+
+    assert_eq!(next_unique_stream_epoch(255, 0), 1);
+    assert_eq!(next_unique_stream_epoch(255, 253), 254);
+    assert_eq!(next_unique_stream_epoch(255, 254), 1);
+    assert_eq!(next_unique_stream_epoch(255, 255), 2);
+}
+
+#[test]
+fn test_hw_mic_stream_epoch_consecutive_restarts_never_collide() {
+    // Even with a fixed random byte across restarts, consecutive epochs must differ.
+    let mut prev = 0u8;
+    for _ in 0..512 {
+        let next = next_unique_stream_epoch(prev, 42);
+        assert_ne!(next, 0);
+        if prev != 0 {
+            assert_ne!(next, prev, "consecutive epochs collided on {next}");
+        }
+        prev = next;
+    }
+
+    // Also verify the live CSPRNG + atomic path across 512 consecutive restarts.
+    let mut last = generate_hw_mic_stream_epoch();
+    assert_ne!(last, 0);
+    for step in 0..512 {
+        let next = generate_hw_mic_stream_epoch();
+        assert_ne!(next, 0, "step {step} produced epoch 0");
+        assert_ne!(next, last, "step {step} collided with previous epoch {last}");
+        last = next;
+    }
+    assert_eq!(LAST_MIC_STREAM_EPOCH.load(Ordering::Relaxed), last);
+}
+
 

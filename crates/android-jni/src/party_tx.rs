@@ -1709,20 +1709,44 @@ pub(crate) fn send_single_datagram(
     }
 }
 
+/// Last Phone Mic `stream_epoch` emitted by this process so consecutive stream
+/// restarts never collide on the same non-zero byte (eliminating the 1/255 chance).
+pub(crate) static LAST_MIC_STREAM_EPOCH: AtomicU8 = AtomicU8::new(0);
+
+/// Pure, zero-allocation mapping from `(prev_epoch, random_byte)` to a non-zero
+/// `stream_epoch` in `1..=255`. When `prev_epoch != 0`, maps `random_byte % 254`
+/// bijectively onto `{1..=255} \ {prev_epoch}` so consecutive restarts never collide.
+#[inline]
+pub(crate) const fn next_unique_stream_epoch(prev_epoch: u8, random_byte: u8) -> u8 {
+    if prev_epoch == 0 {
+        (random_byte % 255) + 1
+    } else {
+        let base = (random_byte % 254) + 1;
+        if base >= prev_epoch {
+            base + 1
+        } else {
+            base
+        }
+    }
+}
+
 /// Generates a non-zero per-session random `stream_epoch` (`1..=255`) from the
 /// protocol's OS CSPRNG-backed `SessionHandshakeSalt`. Avoiding `0` preserves
 /// backwards compatibility with legacy senders/receivers where `stream_id == 0`
-/// falls back to the 1.5 s idle-standby timeout.
+/// falls back to the 1.5 s idle-standby timeout, and tracking
+/// `LAST_MIC_STREAM_EPOCH` guarantees consecutive restarts never collide.
 #[inline]
 pub(crate) fn generate_hw_mic_stream_epoch() -> u8 {
     let salt = audioshare_protocol::crypto::SessionHandshakeSalt::generate();
     let bytes = salt.as_bytes();
     let folded = bytes.iter().fold(0u8, |acc, &b| acc ^ b);
-    if folded == 0 {
-        bytes.iter().copied().find(|&b| b != 0).unwrap_or(1)
-    } else {
-        folded
-    }
+    let mut selected = 1u8;
+    let _ = LAST_MIC_STREAM_EPOCH.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+        let next = next_unique_stream_epoch(prev, folded);
+        selected = next;
+        Some(next)
+    });
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3218,6 +3242,29 @@ mod kani_proofs {
             !muted && !packet_is_silent && initial_in_dtx && !dec.dtx_active,
             "instant speech wake from dtx"
         );
+    }
+
+    #[kani::proof]
+    fn kani_next_unique_stream_epoch() {
+        let prev_epoch: u8 = kani::any();
+        let random_byte: u8 = kani::any();
+
+        let out = next_unique_stream_epoch(prev_epoch, random_byte);
+
+        // 1. Always non-zero in 1..=255.
+        assert!(out >= 1);
+        // 2. When prev_epoch != 0, never collides with the immediately preceding epoch.
+        if prev_epoch != 0 {
+            assert!(out != prev_epoch);
+        }
+
+        // Anti-vacuity witnesses for key branches and wrap-around boundaries.
+        kani::cover!(prev_epoch == 0 && out == 1, "initial epoch maps to 1");
+        kani::cover!(prev_epoch == 0 && out == 255, "initial epoch maps to 255");
+        kani::cover!(prev_epoch == 1 && out == 2, "skip prev=1 lower bound");
+        kani::cover!(prev_epoch == 1 && out == 255, "skip prev=1 upper bound");
+        kani::cover!(prev_epoch == 255 && out == 1, "skip prev=255 lower bound");
+        kani::cover!(prev_epoch == 255 && out == 254, "skip prev=255 upper bound");
     }
 }
 
