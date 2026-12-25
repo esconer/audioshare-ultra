@@ -669,6 +669,9 @@ mod tests {
         assert_eq!(shell_quote_windows("a\\\"b"), "a\\\\\\^\"b");
         assert_eq!(shell_quote_windows("a\\\\b"), "\"a\\\\b\"");
         let cmd = vlc_launch_command(8080, "p'w;echo");
+        #[cfg(target_os = "windows")]
+        assert!(cmd.contains("--http-password \"p'w;echo\""));
+        #[cfg(not(target_os = "windows"))]
         assert!(cmd.contains("--http-password 'p'\\''w;echo'"));
         assert_eq!(effective_vlc_password("   "), DEFAULT_VLC_HTTP_PASSWORD);
         assert_eq!(effective_vlc_password("  secret  "), "secret");
