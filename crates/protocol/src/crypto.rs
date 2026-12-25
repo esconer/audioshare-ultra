@@ -196,6 +196,19 @@ pub fn platform_has_hw_aes() -> bool {
     }
 }
 
+/// Scrub sensitive stack or heap bytes with volatile writes and a `SeqCst`
+/// compiler fence so the optimizer cannot elide the wipe.
+#[inline]
+fn volatile_zero_bytes(bytes: &mut [u8]) {
+    // SAFETY: Every reference in `bytes` points to valid, aligned, exclusively-owned memory.
+    unsafe {
+        for b in bytes {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Derive a domain-separated 128-bit AES-128-GCM subkey from the 256-bit
 /// PBKDF2 master session key so both cipher suites have independent keys.
 #[inline]
@@ -203,9 +216,10 @@ fn derive_aes128_key(master_key: &[u8; 32]) -> [u8; 16] {
     let mut hasher = Sha256::new();
     hasher.update(AES128_GCM_KEY_DOMAIN);
     hasher.update(master_key);
-    let digest = hasher.finalize();
+    let mut digest = hasher.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
+    volatile_zero_bytes(digest.as_mut_slice());
     out
 }
 
@@ -220,6 +234,7 @@ pub struct SessionKey {
     cipher: ChaCha20Poly1305,
     aes_cipher: Aes128Gcm,
     feedback_mac: Hmac<Sha256>,
+    zeroized: bool,
 }
 
 impl std::fmt::Debug for SessionKey {
@@ -230,6 +245,9 @@ impl std::fmt::Debug for SessionKey {
 
 impl PartialEq for SessionKey {
     fn eq(&self, other: &Self) -> bool {
+        if self.zeroized || other.zeroized {
+            return false;
+        }
         // Constant-time comparison of the derived key only: the random nonce
         // salt differs per instance even for the same PIN.
         bool::from(self.key.ct_eq(&other.key))
@@ -254,8 +272,9 @@ impl SessionKey {
             session_salt = Self::fallback_session_salt();
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-        let aes_key = derive_aes128_key(&key);
+        let mut aes_key = derive_aes128_key(&key);
         let aes_cipher = Aes128Gcm::new_from_slice(&aes_key).expect("16-byte AES-128 key");
+        volatile_zero_bytes(&mut aes_key);
         let mut feedback_mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("32-byte key");
         feedback_mac.update(FEEDBACK_MAC_DOMAIN);
         Self {
@@ -265,6 +284,7 @@ impl SessionKey {
             cipher,
             aes_cipher,
             feedback_mac,
+            zeroized: false,
         }
     }
 
@@ -318,28 +338,26 @@ impl SessionKey {
         self.session_salt
     }
 
-    /// Scrub the 256-bit key and 4-byte session salt from memory using
-    /// volatile writes and a `SeqCst` compiler fence so the optimizer cannot
-    /// elide the wipe on disconnect or PIN change.
+    /// Scrub the 256-bit key, 4-byte session salt, and cached key schedules
+    /// from memory using volatile writes and a `SeqCst` compiler fence so the
+    /// optimizer cannot elide the wipe on disconnect, PIN change, or `Drop`.
     pub fn zeroize(&mut self) {
-        // SAFETY: Every element reference in `self.key` and `self.session_salt`
-        // points to valid, aligned, exclusively-owned memory for `&mut self`.
-        unsafe {
-            for byte in &mut self.key {
-                core::ptr::write_volatile(byte, 0);
-            }
-            for byte in &mut self.session_salt {
-                core::ptr::write_volatile(byte, 0);
-            }
-        }
-        // Overwrite cached key schedules with an all-zero key so no live key
-        // material remains in the pre-keyed cipher or HMAC state.
+        volatile_zero_bytes(&mut self.key);
+        volatile_zero_bytes(&mut self.session_salt);
+        // `ChaCha20Poly1305` implements `Drop` (`ZeroizeOnDrop`), so replacing
+        // it scrubs the previous key schedule automatically.
         self.cipher = ChaCha20Poly1305::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
-        self.aes_cipher = Aes128Gcm::new_from_slice(&[0u8; 16]).expect("16-byte zero key");
+        let zero_aes = Aes128Gcm::new_from_slice(&[0u8; 16]).expect("16-byte zero key");
         let mut zero_mac =
             <Hmac<Sha256> as Mac>::new_from_slice(&[0u8; 32]).expect("32-byte zero key");
         zero_mac.update(FEEDBACK_MAC_DOMAIN);
-        self.feedback_mac = zero_mac;
+        // SAFETY: Neither `Aes128Gcm` nor `Hmac<Sha256>` owns heap allocations;
+        // volatile writes prevent LLVM from dead-store eliminating the wipe in `Drop`.
+        unsafe {
+            core::ptr::write_volatile(&mut self.aes_cipher, zero_aes);
+            core::ptr::write_volatile(&mut self.feedback_mac, zero_mac);
+            core::ptr::write_volatile(&mut self.zeroized, true);
+        }
         compiler_fence(Ordering::SeqCst);
     }
 
@@ -355,6 +373,9 @@ impl SessionKey {
     /// RNG happens to return the current salt, advance the previous salt by
     /// one instead so the salt is always different (no nonce reuse).
     pub fn rotate_session_salt(&mut self) {
+        if self.zeroized {
+            return;
+        }
         let prev = self.session_salt;
         let mut fresh = [0u8; NONCE_SALT_LEN];
         let changed = getrandom::getrandom(&mut fresh).is_ok() && fresh != prev;
@@ -421,6 +442,10 @@ impl SessionKey {
         header: &WireHeader,
         payload: &mut [u8],
     ) -> ([u8; NONCE_SALT_LEN], [u8; AEAD_TAG_LEN]) {
+        debug_assert!(!self.zeroized, "encrypt_audio_in_place called on zeroized SessionKey");
+        if self.zeroized {
+            return ([0u8; NONCE_SALT_LEN], [0u8; AEAD_TAG_LEN]);
+        }
         let nonce_bytes = Self::audio_nonce(&self.session_salt, header);
         let aad = Self::audio_aad(header_16, &self.session_salt);
         let tag: [u8; AEAD_TAG_LEN] = match self.cipher_suite {
@@ -453,6 +478,9 @@ impl SessionKey {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
+        if self.zeroized {
+            return false;
+        }
         let nonce_bytes = Self::audio_nonce(salt, header);
         let aad = Self::audio_aad(header_16, salt);
         match self.cipher_suite {
@@ -483,6 +511,10 @@ impl SessionKey {
         body_32: &[u8; CONTROL_FEEDBACK_BODY_LEN],
         feedback_seq: u32,
     ) -> [u8; AEAD_TAG_LEN] {
+        debug_assert!(!self.zeroized, "sign_feedback called on zeroized SessionKey");
+        if self.zeroized {
+            return [0u8; AEAD_TAG_LEN];
+        }
         let mut msg = [0u8; 4 + CONTROL_FEEDBACK_BODY_LEN];
         msg[..4].copy_from_slice(&feedback_seq.to_be_bytes());
         msg[4..].copy_from_slice(body_32);
@@ -503,6 +535,9 @@ impl SessionKey {
         feedback_seq: u32,
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
+        if self.zeroized {
+            return false;
+        }
         let expected = self.sign_feedback(body_32, feedback_seq);
         bool::from(expected.ct_eq(tag))
     }
@@ -515,6 +550,10 @@ impl SessionKey {
         body_16: &[u8; HOST_STATE_BODY_LEN],
         state_seq: u32,
     ) -> [u8; AEAD_TAG_LEN] {
+        debug_assert!(!self.zeroized, "sign_host_state called on zeroized SessionKey");
+        if self.zeroized {
+            return [0u8; AEAD_TAG_LEN];
+        }
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
         mac.update(HOST_STATE_MAC_DOMAIN);
         mac.update(&state_seq.to_be_bytes());
@@ -533,6 +572,9 @@ impl SessionKey {
         state_seq: u32,
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
+        if self.zeroized {
+            return false;
+        }
         let expected = self.sign_host_state(body_16, state_seq);
         bool::from(expected.ct_eq(tag))
     }
@@ -545,6 +587,10 @@ impl SessionKey {
         body_16: &[u8; MIC_CONFIG_BODY_LEN],
         config_seq: u32,
     ) -> [u8; AEAD_TAG_LEN] {
+        debug_assert!(!self.zeroized, "sign_mic_config called on zeroized SessionKey");
+        if self.zeroized {
+            return [0u8; AEAD_TAG_LEN];
+        }
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
         mac.update(MIC_CONFIG_MAC_DOMAIN);
         mac.update(&config_seq.to_be_bytes());
@@ -563,6 +609,9 @@ impl SessionKey {
         config_seq: u32,
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
+        if self.zeroized {
+            return false;
+        }
         let expected = self.sign_mic_config(body_16, config_seq);
         bool::from(expected.ct_eq(tag))
     }
@@ -571,51 +620,43 @@ impl SessionKey {
         let mut hasher = Sha256::new();
         hasher.update(NOW_PLAYING_KEY_DOMAIN);
         hasher.update(self.key);
-        let subkey = hasher.finalize();
-        ChaCha20Poly1305::new((&subkey[..]).into())
+        let mut subkey = hasher.finalize();
+        let cipher = ChaCha20Poly1305::new((&subkey[..]).into());
+        volatile_zero_bytes(subkey.as_mut_slice());
+        cipher
     }
 
-    fn generate_now_playing_nonce() -> [u8; NOW_PLAYING_NONCE_LEN] {
+    fn generate_now_playing_nonce() -> Option<[u8; NOW_PLAYING_NONCE_LEN]> {
         let mut nonce = [0u8; NOW_PLAYING_NONCE_LEN];
         if getrandom::getrandom(&mut nonce).is_err() || nonce == [0u8; NOW_PLAYING_NONCE_LEN] {
-            static NP_NONCE_FALLBACK: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
-            let seq = NP_NONCE_FALLBACK.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let mut hasher = Sha256::new();
-            hasher.update(NOW_PLAYING_KEY_DOMAIN);
-            hasher.update(seq.to_be_bytes());
-            hasher.update(std::process::id().to_be_bytes());
-            hasher.update(nanos.to_be_bytes());
-            let digest = hasher.finalize();
-            nonce.copy_from_slice(&digest[..NOW_PLAYING_NONCE_LEN]);
-            if nonce == [0u8; NOW_PLAYING_NONCE_LEN] {
-                nonce[0] = 1;
-            }
+            // Fail closed rather than risking nonce reuse under the static per-PIN
+            // `ASULMET1` subkey with a predictable PID/wall-clock fallback.
+            return None;
         }
-        nonce
+        Some(nonce)
     }
 
     /// AEAD-encrypt a Host -> Client `ASULMET1` metadata body in place using a
-    /// domain-separated ChaCha20-Poly1305 subkey and a fresh 96-bit nonce.
-    /// The 16-byte wire header is authenticated as AAD.
+    /// domain-separated ChaCha20-Poly1305 subkey and a fresh 96-bit OS-CSPRNG nonce.
+    /// The 16-byte wire header is authenticated as AAD. Returns `None` if the key
+    /// has been zeroized or the OS CSPRNG fails.
     pub fn encrypt_now_playing(
         &self,
         aad_header: &[u8; 16],
         body: &mut [u8],
-    ) -> ([u8; NOW_PLAYING_NONCE_LEN], [u8; AEAD_TAG_LEN]) {
+    ) -> Option<([u8; NOW_PLAYING_NONCE_LEN], [u8; AEAD_TAG_LEN])> {
+        if self.zeroized {
+            return None;
+        }
+        let nonce_bytes = Self::generate_now_playing_nonce()?;
         let cipher = self.derive_now_playing_cipher();
-        let nonce_bytes = Self::generate_now_playing_nonce();
         let nonce = Nonce::from_slice(&nonce_bytes);
         let tag = cipher
             .encrypt_in_place_detached(nonce, aad_header, body)
             .expect("ChaCha20-Poly1305 metadata encryption");
         let mut tag_bytes = [0u8; AEAD_TAG_LEN];
         tag_bytes.copy_from_slice(tag.as_slice());
-        (nonce_bytes, tag_bytes)
+        Some((nonce_bytes, tag_bytes))
     }
 
     /// AEAD-decrypt and authenticate a Host -> Client `ASULMET1` metadata body
@@ -627,6 +668,9 @@ impl SessionKey {
         body: &mut [u8],
         tag_bytes: &[u8; AEAD_TAG_LEN],
     ) -> bool {
+        if self.zeroized {
+            return false;
+        }
         let cipher = self.derive_now_playing_cipher();
         let nonce = Nonce::from_slice(nonce_bytes);
         let tag = Tag::from_slice(tag_bytes);
@@ -641,6 +685,10 @@ impl SessionKey {
     /// (e.g. Wi-Fi -> USB handoff) with replay resistance.
     #[inline]
     pub fn sign_bye(&self, bye_seq: u32) -> [u8; AEAD_TAG_LEN] {
+        debug_assert!(!self.zeroized, "sign_bye called on zeroized SessionKey");
+        if self.zeroized {
+            return [0u8; AEAD_TAG_LEN];
+        }
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
         mac.update(b"ASULBYE1-MAC");
         mac.update(b"ASULBYE1");
@@ -655,7 +703,7 @@ impl SessionKey {
     /// `ASULBYE1`, rejecting `bye_seq == 0`.
     #[inline]
     pub fn verify_bye(&self, bye_seq: u32, tag: &[u8; AEAD_TAG_LEN]) -> bool {
-        if bye_seq == 0 {
+        if self.zeroized || bye_seq == 0 {
             return false;
         }
         let expected = self.sign_bye(bye_seq);
@@ -672,6 +720,10 @@ impl SessionKey {
         salt: &SessionHandshakeSalt,
         context: &[u8],
     ) -> [u8; HANDSHAKE_MAC_LEN] {
+        debug_assert!(!self.zeroized, "derive_handshake_mac called on zeroized SessionKey");
+        if self.zeroized {
+            return [0u8; HANDSHAKE_MAC_LEN];
+        }
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("32-byte key");
         mac.update(HANDSHAKE_MAC_DOMAIN);
         mac.update(salt.as_bytes());
@@ -694,7 +746,7 @@ impl SessionKey {
         context: &[u8],
         tag: &[u8; HANDSHAKE_MAC_LEN],
     ) -> bool {
-        if salt.is_zero() {
+        if self.zeroized || salt.is_zero() {
             return false;
         }
         let expected = self.derive_handshake_mac(salt, context);

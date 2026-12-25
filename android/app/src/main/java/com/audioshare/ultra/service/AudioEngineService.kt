@@ -1002,7 +1002,7 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
                 val valid = stateStr == "0" || stateStr == "1"
                 val title = if (valid) parts.getOrNull(1).orEmpty() else ""
                 val artist = if (valid) parts.getOrNull(2).orEmpty() else ""
-                val playing = valid && stateStr == "1"
+                val playing = if (valid) stateStr == "1" else null
                 mainHandler.post {
                     if (!serviceDestroyed && isStreaming) {
                         updateNowPlayingMetadata(title, artist, playing)

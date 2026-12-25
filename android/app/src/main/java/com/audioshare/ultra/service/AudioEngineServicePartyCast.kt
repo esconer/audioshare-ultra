@@ -76,13 +76,8 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
         return Service.START_NOT_STICKY
     }
 
-    // A repeated toggle can leave the previous caster alive. Signal it to
-    // stop without blocking the main looper; the engine thread joins it
-    // before starting the replacement projection.
-    val previous = activeCaster
-    activeCaster = null
-    projectionActive = false
-    previous?.stopCastingAsync()
+    val prevProjectionActive = projectionActive || activeCaster != null
+    val prevMicActive = micCaptureActive
 
     // Empty is a valid Party target list: the transmitter advertises a
     // beacon and peer phones register themselves by HELLO/feedback. The
@@ -95,9 +90,56 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
         .map { it.trim() }
         .filter { it.isNotEmpty() }
 
+    val probeHostAddr = if (!isStreaming && !isClientConnecting) {
+        "Party Audio Broadcast"
+    } else {
+        currentHostAddr
+    }
+    val probeIsUsb = if (!isStreaming && !isClientConnecting) false else currentIsUsb
+
+    // Probe MediaProjection foreground-service promotion BEFORE tearing down
+    // any active Party Cast or Phone Mic session so a rejected/restricted start
+    // leaves the existing session intact (mirroring ACTION_START_PHONE_MIC).
+    if (!startForegroundNotification(
+            probeHostAddr,
+            probeIsUsb,
+            includeProjectionType = true,
+            includeMicType = prevMicActive
+        )
+    ) {
+        val errMsg =
+            "Unable to start MediaProjection foreground service (permission or Android FGS restriction)"
+        if (prevProjectionActive) {
+            // Keep existing Party Cast state live and only surface the error message.
+            val errIntent = Intent(ACTION_PARTY_CAST_STATE).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_PARTY_CAST_ACTIVE, true)
+                putExtra(EXTRA_PARTY_CAST_ERROR, errMsg)
+            }
+            sendBroadcast(errIntent)
+        } else {
+            broadcastPartyCastState(false, errMsg)
+        }
+        val keepAlive = isStreaming || isClientConnecting || prevMicActive || prevProjectionActive
+        if (!keepAlive) {
+            ensureForegroundBeforeStop()
+            stopStreamAndService()
+            return Service.START_NOT_STICKY
+        }
+        return Service.START_STICKY
+    }
+
+    // A repeated toggle can leave the previous caster alive. Signal it to
+    // stop without blocking the main looper; the engine thread joins it
+    // before starting the replacement projection.
+    val previous = activeCaster
+    activeCaster = null
+    projectionActive = false
+    previous?.stopCastingAsync()
+
     if (!isStreaming && !isClientConnecting) {
-        currentHostAddr = "Party Audio Broadcast"
-        currentIsUsb = false
+        currentHostAddr = probeHostAddr
+        currentIsUsb = probeIsUsb
     }
 
     // Playback capture is not microphone capture. Bump the shared mic/party
@@ -110,19 +152,6 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
     projectionActive = true
     var projection: MediaProjection? = null
     try {
-        // This must complete BEFORE getMediaProjection(). The consent
-        // data is already in hand, so the system can validate the type.
-        if (!startForegroundNotification(
-                currentHostAddr,
-                currentIsUsb,
-                includeProjectionType = true
-            )
-        ) {
-            ensureForegroundBeforeStop()
-            return failPartyCastStart(
-                "Unable to start MediaProjection foreground service (permission or Android FGS restriction)"
-            )
-        }
         acquireRealtimeHardwareLocks()
 
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -184,6 +213,16 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
                 if (!started) {
                     failPartyCastStart("Could not start internal audio capture (check Android AudioRecord/mic availability)")
                     return@post
+                }
+                if (prevMicActive) {
+                    // nativeStopPhoneMic() has already finished on engineExecutor;
+                    // safe to drop FOREGROUND_SERVICE_TYPE_MICROPHONE now.
+                    startForegroundNotification(
+                        currentHostAddr,
+                        currentIsUsb,
+                        includeProjectionType = true,
+                        includeMicType = false
+                    )
                 }
                 isPartyCastMuted = false
                 // Default ON: mute this phone's speaker to avoid the ~60 ms

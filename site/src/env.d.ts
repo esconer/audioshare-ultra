@@ -14,6 +14,7 @@ declare module "three" {
   export const MeshBasicMaterial: any;
   export const Mesh: any;
   export const IcosahedronGeometry: any;
+  export const OctahedronGeometry: any;
   export const TorusGeometry: any;
   export const PlaneGeometry: any;
   export const ShaderMaterial: any;

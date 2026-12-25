@@ -27,15 +27,18 @@ export function DirectDragEQ(props: DirectDragEQProps) {
   let svgRef!: SVGSVGElement;
   const [dragging, setDragging] = createSignal<"bass" | "mid" | "air" | null>(null);
 
-  const nodes = () => [
-    { id: "bass" as const, label: "90 Hz", x: PAD_X + 20, y: dbToY(props.bass()), db: props.bass() },
-    { id: "mid" as const, label: "2.5 kHz", x: W / 2, y: dbToY(props.mid()), db: props.mid() },
-    { id: "air" as const, label: "10 kHz", x: W - PAD_X - 20, y: dbToY(props.air()), db: props.air() },
-  ];
+  const BANDS = [
+    { id: "bass" as const, label: "90 Hz", x: PAD_X + 20, db: () => props.bass() },
+    { id: "mid" as const, label: "2.5 kHz", x: W / 2, db: () => props.mid() },
+    { id: "air" as const, label: "10 kHz", x: W - PAD_X - 20, db: () => props.air() },
+  ] as const;
 
   const curvePath = () => {
-    const [n0, n1, n2] = nodes();
-    return `M 0 ${dbToY(props.bass() * 0.65)} C ${n0.x * 0.5} ${n0.y}, ${n0.x - 24} ${n0.y}, ${n0.x} ${n0.y} S ${(n0.x + n1.x) / 2} ${n1.y}, ${n1.x} ${n1.y} S ${(n1.x + n2.x) / 2} ${n2.y}, ${n2.x} ${n2.y} C ${n2.x + 24} ${n2.y}, ${W - 12} ${dbToY(props.air() * 0.65)}, ${W} ${dbToY(props.air() * 0.55)}`;
+    const [n0, n1, n2] = BANDS;
+    const y0 = dbToY(n0.db());
+    const y1 = dbToY(n1.db());
+    const y2 = dbToY(n2.db());
+    return `M 0 ${dbToY(props.bass() * 0.65)} C ${n0.x * 0.5} ${y0}, ${n0.x - 24} ${y0}, ${n0.x} ${y0} S ${(n0.x + n1.x) / 2} ${y1}, ${n1.x} ${y1} S ${(n1.x + n2.x) / 2} ${y2}, ${n2.x} ${y2} C ${n2.x + 24} ${y2}, ${W - 12} ${dbToY(props.air() * 0.65)}, ${W} ${dbToY(props.air() * 0.55)}`;
   };
 
   const areaPath = () => `${curvePath()} L ${W} ${dbToY(0)} L 0 ${dbToY(0)} Z`;
@@ -131,31 +134,36 @@ export function DirectDragEQ(props: DirectDragEQProps) {
             stroke-width="2.5"
           />
 
-          {/* Draggable hardware nodes */}
-          {nodes().map((n) => (
+          {/* Draggable hardware nodes (static list preserves focus and pointer capture) */}
+          {BANDS.map((n) => (
             <g
               role="slider"
               tabindex={0}
               aria-label={`${n.label} EQ band`}
               aria-valuemin={-12}
               aria-valuemax={12}
-              aria-valuenow={n.db}
-              aria-valuetext={`${n.db > 0 ? "+" : ""}${n.db} dB`}
+              aria-valuenow={n.db()}
+              aria-valuetext={`${n.db() > 0 ? "+" : ""}${n.db()} dB`}
               class="cursor-grab active:cursor-grabbing focus:outline-none"
               onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
+                try {
+                  svgRef?.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore synthetic or non-capturable pointers.
+                }
                 setDragging(n.id);
               }}
               onPointerCancel={() => setDragging(null)}
               onLostPointerCapture={() => setDragging(null)}
               onKeyDown={(e) => {
+                const cur = n.db();
                 const step = e.shiftKey ? 3 : 1;
                 if (e.key === "ArrowUp" || e.key === "ArrowRight") {
                   e.preventDefault();
-                  props.onChange(n.id, Math.min(12, n.db + step));
+                  props.onChange(n.id, Math.min(12, cur + step));
                 } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
                   e.preventDefault();
-                  props.onChange(n.id, Math.max(-12, n.db - step));
+                  props.onChange(n.id, Math.max(-12, cur - step));
                 } else if (e.key === "Home") {
                   e.preventDefault();
                   props.onChange(n.id, -12);
@@ -165,11 +173,11 @@ export function DirectDragEQ(props: DirectDragEQProps) {
                 }
               }}
             >
-              <line x1={n.x} y1={dbToY(0)} x2={n.x} y2={n.y} stroke="var(--signal)" stroke-width="1.5" stroke-dasharray="2 2" />
-              <circle cx={n.x} cy={n.y} r="15" fill="transparent" />
+              <line x1={n.x} y1={dbToY(0)} x2={n.x} y2={dbToY(n.db())} stroke="var(--signal)" stroke-width="1.5" stroke-dasharray="2 2" />
+              <circle cx={n.x} cy={dbToY(n.db())} r="15" fill="transparent" />
               <rect
                 x={n.x - 7}
-                y={n.y - 7}
+                y={dbToY(n.db()) - 7}
                 width="14"
                 height="14"
                 fill="var(--bg)"
@@ -178,14 +186,14 @@ export function DirectDragEQ(props: DirectDragEQProps) {
               />
               <text
                 x={n.x}
-                y={n.y - 13}
+                y={dbToY(n.db()) - 13}
                 text-anchor="middle"
                 fill="var(--ink)"
                 font-size="11"
                 font-weight="700"
                 font-family="JetBrains Mono, monospace"
               >
-                {n.db > 0 ? `+${n.db}` : n.db}dB
+                {n.db() > 0 ? `+${n.db()}` : n.db()}dB
               </text>
               <text
                 x={n.x}

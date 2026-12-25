@@ -29,12 +29,19 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.5.0
 
-      - name: Install site dependencies & build SolidJS v2 + Three.js + Tailwind v4
+      - name: Install site dependencies, typecheck (TypeScript 7), test & build
         working-directory: site
         run: |
-          bun install
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            bun install
+          fi
+          bun check
+          bunx tsc --noEmit
+          bun test
           bun run build
 
       - name: Assemble GitHub Pages artifact with shared assets

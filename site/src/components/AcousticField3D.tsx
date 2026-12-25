@@ -218,6 +218,23 @@ export function AcousticField3D(props: AcousticField3DProps) {
 
       const clock = new THREE.Clock();
       let raf = 0;
+      let contextLost = false;
+
+      const onContextLost = (ev: Event) => {
+        ev.preventDefault();
+        contextLost = true;
+        cancelAnimationFrame(raf);
+        raf = 0;
+      };
+      const onContextRestored = () => {
+        contextLost = false;
+        clock.getDelta();
+        if (!raf) {
+          raf = requestAnimationFrame(frame);
+        }
+      };
+      renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+      renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
 
       const cBase = new THREE.Color();
       const cPeak = new THREE.Color();
@@ -226,7 +243,7 @@ export function AcousticField3D(props: AcousticField3DProps) {
       const cTmp = new THREE.Color();
 
       function frame() {
-        if (!renderer) return;
+        if (!renderer || contextLost) return;
         const dt = Math.min(clock.getDelta(), 0.05);
         const t = clock.elapsedTime;
 
@@ -404,6 +421,8 @@ export function AcousticField3D(props: AcousticField3DProps) {
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("scroll", onScroll);
         window.removeEventListener("resize", onResize);
+        renderer?.domElement?.removeEventListener("webglcontextlost", onContextLost);
+        renderer?.domElement?.removeEventListener("webglcontextrestored", onContextRestored);
         scene.traverse((obj: unknown) => {
           const disposable = obj as {
             geometry?: { dispose?: () => void };

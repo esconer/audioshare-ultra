@@ -2946,7 +2946,10 @@ impl PhoneMicReceiver {
                         dtx_silent = false;
                         last_sender_addr = None;
                         last_phone_cfg_addr = None;
-                        last_phone_cfg_seq = 0;
+                        // Keep `last_phone_cfg_seq` across audio-idle standby (cleared only on
+                        // `key_version` change) so previously captured `MicConfigPacket`s cannot
+                        // be replayed while the PIN-derived key stays active. Android seeds
+                        // `mic_cfg_seq` from wall-clock 250 ms epoch ticks on reconnect.
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);
@@ -3368,10 +3371,11 @@ impl PhoneMicReceiver {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Some(ref mut key) = *self
+        if let Some(mut key) = self
             .session_key
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+            .take()
         {
             key.zeroize();
         }

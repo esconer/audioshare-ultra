@@ -1026,7 +1026,9 @@ impl AudioShareApp {
         self.tray.shutdown();
 
         self.reset_cinema_lipsync_output();
-        self.vlc_bridge = None;
+        if let Some(mut bridge) = self.vlc_bridge.take() {
+            bridge.shutdown_blocking();
+        }
         self.lipsync_server = None;
         if self.lipsync_tracker.needs_shutdown_reset() {
             // Synchronous reset: a detached thread would be killed by process

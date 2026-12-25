@@ -1420,7 +1420,8 @@ impl AdbMicTcpSender {
                                 }
                                 Err(e)
                                     if e.kind() == std::io::ErrorKind::WouldBlock
-                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                        || e.kind() == std::io::ErrorKind::TimedOut
+                                        || e.kind() == std::io::ErrorKind::Interrupted =>
                                 {
                                     break;
                                 }
@@ -2040,9 +2041,8 @@ impl PhoneMicTransmitter {
                 let mut last_mic_cfg_tx_gen = PHONE_MIC_CFG_TX_GEN.load(Ordering::Acquire);
                 let mut mic_cfg_seq: u32 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| (d.as_millis() / 250) as u32)
-                    .unwrap_or(1)
-                    .max(1);
+                    .map(|d| (d.as_millis() as u32).max(1))
+                    .unwrap_or(1);
                 let mut last_host_mic_cfg_seq: u32 = 0;
                 let mut last_host_mic_cfg_rx_at = Instant::now() - Duration::from_secs(5);
                 let mut pending_mic_cfg_retry_at: Option<Instant> = None;

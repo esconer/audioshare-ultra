@@ -562,7 +562,9 @@ impl NowPlayingPacket {
         header[14..16].copy_from_slice(&(body.len() as u16).to_be_bytes());
 
         if let Some(k) = key {
-            let (nonce, tag) = k.encrypt_now_playing(&header, &mut body);
+            let Some((nonce, tag)) = k.encrypt_now_playing(&header, &mut body) else {
+                return Vec::new();
+            };
             let mut out = Vec::with_capacity(
                 NOW_PLAYING_HEADER_LEN + crate::crypto::NOW_PLAYING_NONCE_LEN + body.len() + AEAD_TAG_LEN,
             );
@@ -793,14 +795,14 @@ impl CapabilityPacket {
 
     /// Decode an `ASULCAP1` frame without cryptographic verification.
     ///
-    /// Rejects wrong length, unknown magic, `cap_version == 0`, unknown `role_flags`
+    /// Rejects wrong length, unknown magic, unsupported `cap_version`, unknown `role_flags`
     /// bits (`> 0x03`), and non-zero `reserved` bytes.
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() != CAPABILITY_LEN || &buf[0..8] != CONTROL_MAGIC_CAPABILITY {
             return None;
         }
         let cap_version = buf[8];
-        if cap_version == 0 {
+        if cap_version != CAPABILITY_PROTOCOL_VERSION {
             return None;
         }
         let role_flags = buf[9];

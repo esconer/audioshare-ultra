@@ -227,9 +227,7 @@ pub(crate) fn apply_capability_ack_bound(
         // HMAC already verified above; silently ignore duplicate or reordered
         // ACKs whose salt no longer matches the active pending probe without
         // inflating `auth_failures`.
-        let Some(expected) = *pending_probe_salt else {
-            return None;
-        };
+        let expected = (*pending_probe_salt)?;
         if pkt.session_salt != expected {
             return None;
         }
@@ -242,8 +240,9 @@ pub(crate) fn apply_capability_ack_bound(
 /// `primary_payload`.
 ///
 /// - If `prim` starts with [`BUNDLE_MAGIC`] (`0xB3`), unpacks via
-///   [`unpack_bundle`] (zero-alloc, zero-copy) and returns `(count, true)`.
-///   Malformed bundles return `(0, true)` and are dropped cleanly.
+///   [`unpack_bundle`] (zero-alloc, zero-copy) and returns `(count, true)`
+///   after verifying the bundle count matches `subframe_count`.
+///   Malformed or count-mismatched bundles return `(0, true)` and are dropped cleanly.
 /// - Otherwise parses the legacy `[u16 BE len][payload]` sequence in-place and
 ///   returns `(count, false)`, keeping unbundled packets 100% backward compatible.
 #[inline]
@@ -256,6 +255,9 @@ pub(crate) fn unpack_primary_subframes<'a>(
         return match unpack_bundle(prim) {
             Ok(unpacked) => {
                 let n = unpacked.count();
+                if n != subframe_count as usize {
+                    return (0, true);
+                }
                 out[..n].copy_from_slice(unpacked.as_slice());
                 (n, true)
             }

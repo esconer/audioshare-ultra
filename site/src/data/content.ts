@@ -369,7 +369,7 @@ export const PLATFORM_DOWNLOADS: Record<
         tag: "COMPLETE ZIP",
         format: "GUI + CLI .zip",
         title: "Full Windows Bundle",
-        desc: "Includes Studio Console GUI, headless as-ultra CLI, and offline documentation.",
+        desc: "Includes Studio Console GUI and headless as-ultra CLI.",
         defaultFile: "audioshare-ultra-windows-x86_64-bundle.zip",
         cta: "Download .zip Bundle",
         matcher: (n) => n === "audioshare-ultra-windows-x86_64-bundle.zip",

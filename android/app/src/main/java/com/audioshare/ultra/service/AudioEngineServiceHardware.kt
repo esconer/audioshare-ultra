@@ -49,10 +49,11 @@ import com.audioshare.ultra.ui.AudioOutputRoute
 import com.audioshare.ultra.ui.RouteAudioProfile
 import com.audioshare.ultra.widget.QuickConnectWidgetProvider
 
-internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean) {
+internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: String, isPlaying: Boolean?) {
     val cleanTitle = sanitizeMetadataText(title)
     val cleanArtist = sanitizeMetadataText(artist)
-    val playbackStateChanged = isPlaying != remoteMediaPlaying
+    val effectiveIsPlaying = isPlaying ?: remoteMediaPlaying
+    val playbackStateChanged = effectiveIsPlaying != remoteMediaPlaying
     if (cleanTitle == currentTrackTitle &&
         cleanArtist == currentTrackArtist &&
         !playbackStateChanged
@@ -72,7 +73,7 @@ internal fun AudioEngineService.updateNowPlayingMetadata(title: String, artist: 
             .putString(MediaMetadata.METADATA_KEY_ARTIST, displayArtist)
             .build()
     )
-    updateMediaSessionPlaybackState(isPlaying)
+    updateMediaSessionPlaybackState(effectiveIsPlaying)
     QuickConnectWidgetProvider.requestWidgetUpdate(this)
 
     if (foregroundStarted && (isStreaming || isClientConnecting)) {
@@ -201,7 +202,7 @@ internal fun AudioEngineService.setupHardwareBluetoothMediaSession() {
         })
         isActive = true
         }
-        updateMediaSessionPlaybackState(false)
+        updateMediaSessionPlaybackState(remoteMediaPlaying)
     }.onFailure { err ->
         Log.w("AudioEngineService", "MediaSession setup skipped: ${err.message}")
         runCatching { mediaSession?.release() }

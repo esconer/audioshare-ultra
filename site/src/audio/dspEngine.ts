@@ -9,7 +9,7 @@ export interface LiveAudioLevels {
   fft: Uint8Array;   // 64 bins
 }
 
-class StudioDspEngine {
+export class StudioDspEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private lowFilter: BiquadFilterNode | null = null;
@@ -26,6 +26,12 @@ class StudioDspEngine {
   private seqTimer: number | null = null;
   private step = 0;
   private running = false;
+  private startGen = 0;
+  private onRunningChange: ((running: boolean) => void) | null = null;
+
+  public setOnRunningChange(cb: ((running: boolean) => void) | null): void {
+    this.onRunningChange = cb;
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
@@ -34,6 +40,16 @@ class StudioDspEngine {
 
     if (!this.ctx) {
       this.ctx = new AudioCtx();
+      this.ctx.onstatechange = () => {
+        if (this.ctx && this.ctx.state !== "running" && this.running) {
+          this.running = false;
+          if (this.seqTimer !== null) {
+            window.clearInterval(this.seqTimer);
+            this.seqTimer = null;
+          }
+          this.onRunningChange?.(false);
+        }
+      };
       this.lowFilter = this.ctx.createBiquadFilter();
       this.lowFilter.type = "lowshelf";
       this.lowFilter.frequency.value = 90;
@@ -76,9 +92,6 @@ class StudioDspEngine {
       this.masterGain.connect(this.analyserFFT);
     }
 
-    if (this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
-    }
     return this.ctx;
   }
 
@@ -86,16 +99,26 @@ class StudioDspEngine {
     return this.running;
   }
 
-  public start(
+  public async start(
     bass: number,
     mid: number,
     air: number,
     panX: number,
     distNorm: number,
     crossfeed = false
-  ): boolean {
+  ): Promise<boolean> {
+    const gen = ++this.startGen;
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return false;
+
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    if (gen !== this.startGen || ctx.state !== "running") return false;
 
     this.setEQ(bass, mid, air);
     this.setStage(panX, distNorm, crossfeed);
@@ -229,6 +252,9 @@ class StudioDspEngine {
   public triggerLatencyClick(delayMs: number, isUltra: boolean): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     const t = ctx.currentTime + Math.max(0, delayMs) / 1000;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -244,7 +270,16 @@ class StudioDspEngine {
   }
 
   public getLiveLevels(): LiveAudioLevels | null {
-    if (!this.running || !this.analyserL || !this.analyserR || !this.analyserFFT) return null;
+    if (
+      !this.running ||
+      !this.ctx ||
+      this.ctx.state !== "running" ||
+      !this.analyserL ||
+      !this.analyserR ||
+      !this.analyserFFT
+    ) {
+      return null;
+    }
     this.analyserL.getFloatTimeDomainData(this.timeBufL);
     this.analyserR.getFloatTimeDomainData(this.timeBufR);
     this.analyserFFT.getByteFrequencyData(this.fftBuf);

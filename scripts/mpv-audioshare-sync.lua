@@ -46,7 +46,7 @@ local function poll_lipsync()
         playback_only = false,
         capture_stdout = true,
         capture_stderr = false,
-        args = { "curl", "-fsS", "--max-time", "0.3", ENDPOINT },
+        args = { "curl", "-fsS", "--noproxy", "*", "--proto", "=http,https", "--max-time", "0.3", ENDPOINT },
     }, handle_response)
 end
 

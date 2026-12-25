@@ -1901,6 +1901,9 @@ pub(crate) fn send_now_playing_packet(
         },
     };
     let raw = pkt.encode_verified(active_key);
+    if raw.is_empty() {
+        return;
+    }
     if targets.len() == 1 {
         let _ = socket.send_to(&raw, targets[0]);
     } else {

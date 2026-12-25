@@ -433,6 +433,7 @@ fn sha256_reader_hex<R: Read>(reader: &mut R) -> Result<String, String> {
     Ok(hasher.finalize_hex())
 }
 
+#[cfg(test)]
 pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {e}"))?;
     sha256_reader_hex(&mut file)
@@ -1028,18 +1029,6 @@ pub(crate) fn create_exclusive_temp_file_for_test(path: &Path) -> Result<File, S
     create_exclusive_temp_file(path)
 }
 
-#[cfg(test)]
-mod updater_security_tests {
-    use super::*;
-
-    #[test]
-    fn curl_command_passes_dash_q_as_first_arg() {
-        let cmd = curl_command().expect("curl_command should succeed");
-        let first = cmd.get_args().next().and_then(|a| a.to_str());
-        assert_eq!(first, Some("-q"), "-q must be argv[1] to ignore .curlrc");
-    }
-}
-
 pub(crate) fn fetch_latest_manifest(
     current_version: &str,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1340,5 +1329,17 @@ pub(crate) fn open_release_page(url: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod updater_security_tests {
+    use super::*;
+
+    #[test]
+    fn curl_command_passes_dash_q_as_first_arg() {
+        let cmd = curl_command().expect("curl_command should succeed");
+        let first = cmd.get_args().next().and_then(|a| a.to_str());
+        assert_eq!(first, Some("-q"), "-q must be argv[1] to ignore .curlrc");
     }
 }

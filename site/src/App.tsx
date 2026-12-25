@@ -134,18 +134,33 @@ export function App() {
     }
   );
 
-  const toggleLiveAudio = () => {
-    if (audioActive()) {
+  let audioToggleGen = 0;
+  let audioStarting = false;
+  dspEngine.setOnRunningChange((running) => {
+    setAudioActive(running);
+  });
+
+  const toggleLiveAudio = async () => {
+    const gen = ++audioToggleGen;
+    if (audioActive() || audioStarting) {
+      audioStarting = false;
       dspEngine.stop();
       setAudioActive(false);
     } else {
+      audioStarting = true;
       const dist = Math.min(1, Math.hypot(stageX(), stageY()));
-      const ok = dspEngine.start(bass(), mid(), air(), stageX(), dist, crossfeed());
-      setAudioActive(ok);
+      const ok = await dspEngine.start(bass(), mid(), air(), stageX(), dist, crossfeed());
+      if (gen === audioToggleGen) {
+        audioStarting = false;
+        setAudioActive(ok);
+      }
     }
   };
 
   onCleanup(() => {
+    audioToggleGen++;
+    audioStarting = false;
+    dspEngine.setOnRunningChange(null);
     dspEngine.stop();
   });
 

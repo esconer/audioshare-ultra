@@ -246,28 +246,66 @@ pub(crate) fn shell_quote_posix(arg: &str) -> String {
     out
 }
 
-/// Windows command-line double-quoted argument escaping (escapes `\`, `"`, and `%`).
+/// Windows interactive `cmd.exe` argument escaping (safe against command injection
+/// and `%VAR%` expansion when pasted into `cmd.exe`).
+///
+/// - When `arg` contains no `"`, `%`, `!`, or line breaks, wraps in `"..."` with
+///   trailing backslashes doubled (`cmd.exe` keeps `&|<>()^` and spaces literal inside quotes).
+/// - Otherwise emits unquoted caret-escaped tokens (`\^"` for `"`, `^X` for `&|<>()^%!`,
+///   and `" "` for whitespace) so `cmd.exe` never flips quote state or expands variables.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn shell_quote_windows(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
+    let cleaned: String = arg.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    if !cleaned.chars().any(|c| matches!(c, '"' | '%' | '!')) {
+        let mut out = String::with_capacity(cleaned.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in cleaned.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..backslashes * 2 {
+            out.push('\\');
+        }
+        out.push('"');
+        return out;
+    }
+
+    let mut out = String::with_capacity(cleaned.len() * 2);
     let mut backslashes = 0usize;
-    for ch in arg.chars() {
+    for ch in cleaned.chars() {
         match ch {
             '\\' => backslashes += 1,
             '"' => {
                 for _ in 0..backslashes * 2 + 1 {
                     out.push('\\');
                 }
-                out.push('"');
+                out.push_str("^\"");
                 backslashes = 0;
             }
-            '%' => {
+            '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!' => {
                 for _ in 0..backslashes {
                     out.push('\\');
                 }
                 backslashes = 0;
-                out.push_str("%%");
+                out.push('^');
+                out.push(ch);
+            }
+            ' ' | '\t' => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+                out.push(ch);
+                out.push('"');
             }
             _ => {
                 for _ in 0..backslashes {
@@ -278,10 +316,9 @@ pub(crate) fn shell_quote_windows(arg: &str) -> String {
             }
         }
     }
-    for _ in 0..backslashes * 2 {
+    for _ in 0..backslashes {
         out.push('\\');
     }
-    out.push('"');
     out
 }
 
@@ -378,13 +415,34 @@ fn send_vlc_audiodelay_http(port: u16, password: &str, delay_ms: i32) -> bool {
         return false;
     }
     let mut resp = [0u8; 64];
-    match stream.read(&mut resp) {
-        Ok(n) if n >= 12 => {
-            let head = std::str::from_utf8(&resp[..n]).unwrap_or("");
-            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    let mut filled = 0usize;
+    let deadline = std::time::Instant::now() + VLC_IO_TIMEOUT;
+    while filled < 13 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
         }
-        _ => false,
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut resp[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if resp[..filled].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
+    if filled < 12 {
+        return false;
+    }
+    let prefix = &resp[..12];
+    let delim_ok = filled == 12 || matches!(resp[12], b' ' | b'\r' | b'\n');
+    delim_ok && (prefix == b"HTTP/1.1 200" || prefix == b"HTTP/1.0 200")
 }
 
 enum VlcMsg {
@@ -393,11 +451,16 @@ enum VlcMsg {
     Shutdown,
 }
 
+const VLC_SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
+
 /// Non-blocking cross-platform VLC HTTP sync bridge.
-/// Automatically resets VLC `audiodelay` to `0` on drop without blocking the GUI thread.
+/// Automatically resets VLC `audiodelay` to `0` on drop without blocking the GUI thread;
+/// call [`VlcHttpBridge::shutdown_blocking`] during app exit so the reset finishes before process exit.
 pub(crate) struct VlcHttpBridge {
     tx: mpsc::Sender<VlcMsg>,
     connected: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     #[cfg(test)]
     handle: Option<JoinHandle<()>>,
     #[cfg(not(test))]
@@ -410,6 +473,10 @@ impl VlcHttpBridge {
         let (tx, rx) = mpsc::channel::<VlcMsg>();
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let shutting_down_bg = Arc::clone(&shutting_down);
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done_bg = Arc::clone(&done);
 
         let handle = thread::Builder::new()
             .name("audioshare-vlc-sync".to_string())
@@ -419,8 +486,25 @@ impl VlcHttpBridge {
                 let mut applied_nonzero = false;
 
                 loop {
+                    if shutting_down_bg.load(Ordering::Acquire) {
+                        // Drain any queued password updates while skipping stale SetDelay messages.
+                        while let Ok(msg) = rx.try_recv() {
+                            if let VlcMsg::UpdatePassword(p) = msg {
+                                current_pass = p;
+                            }
+                        }
+                        if applied_nonzero {
+                            let _ = send_vlc_audiodelay_http(port, &current_pass, 0);
+                        }
+                        connected_bg.store(false, Ordering::Relaxed);
+                        break;
+                    }
                     match rx.recv_timeout(Duration::from_millis(2000)) {
                         Ok(VlcMsg::SetDelay(ms)) => {
+                            if shutting_down_bg.load(Ordering::Acquire) {
+                                // Skip stale queued non-zero updates during shutdown.
+                                continue;
+                            }
                             current_delay = Some(ms);
                             let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
                             connected_bg.store(ok, Ordering::Relaxed);
@@ -430,6 +514,9 @@ impl VlcHttpBridge {
                         }
                         Ok(VlcMsg::UpdatePassword(p)) => {
                             current_pass = p;
+                            if shutting_down_bg.load(Ordering::Acquire) {
+                                continue;
+                            }
                             if let Some(ms) = current_delay {
                                 let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
                                 connected_bg.store(ok, Ordering::Relaxed);
@@ -448,6 +535,9 @@ impl VlcHttpBridge {
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             // Periodic keep-alive & re-apply so restarting VLC while streaming
                             // automatically restores the active lip-sync offset.
+                            if shutting_down_bg.load(Ordering::Acquire) {
+                                continue;
+                            }
                             if let Some(ms) = current_delay {
                                 let ok = send_vlc_audiodelay_http(port, &current_pass, ms);
                                 connected_bg.store(ok, Ordering::Relaxed);
@@ -458,12 +548,27 @@ impl VlcHttpBridge {
                         }
                     }
                 }
+                let (lock, cvar) = &*done_bg;
+                if let Ok(mut finished) = lock.lock() {
+                    *finished = true;
+                    cvar.notify_all();
+                }
             })
             .ok();
+
+        if handle.is_none() {
+            let (lock, cvar) = &*done;
+            if let Ok(mut finished) = lock.lock() {
+                *finished = true;
+                cvar.notify_all();
+            }
+        }
 
         Self {
             tx,
             connected,
+            shutting_down,
+            done,
             #[cfg(test)]
             handle,
             #[cfg(not(test))]
@@ -488,13 +593,39 @@ impl VlcHttpBridge {
     pub(crate) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
     }
+
+    /// Signal shutdown (skipping any stale queued `SetDelay` messages) and wait
+    /// up to `VLC_SHUTDOWN_WAIT` for the worker to send `audiodelay=0.000` and exit.
+    pub(crate) fn shutdown_blocking(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = self.tx.send(VlcMsg::Shutdown);
+        let (lock, cvar) = &*self.done;
+        let deadline = std::time::Instant::now() + VLC_SHUTDOWN_WAIT;
+        let Ok(mut finished) = lock.lock() else {
+            return;
+        };
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+            else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            match cvar.wait_timeout(finished, remaining) {
+                Ok((guard, _)) => finished = guard,
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 impl Drop for VlcHttpBridge {
     fn drop(&mut self) {
-        // Signal background worker to send audiodelay=0.000 and exit.
+        // Signal background worker to skip stale updates, send audiodelay=0.000, and exit.
         // Never block the GUI thread on Drop against a potentially stalled local peer;
-        // join only in tests for deterministic assertions.
+        // shutdown_resources() calls shutdown_blocking() explicitly on exit.
+        self.shutting_down.store(true, Ordering::Release);
         let _ = self.tx.send(VlcMsg::Shutdown);
         #[cfg(test)]
         if let Some(h) = self.handle.take() {
@@ -528,9 +659,14 @@ mod tests {
     fn test_shell_quoting_prevents_metacharacter_injection() {
         assert_eq!(shell_quote_posix("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
         assert_eq!(shell_quote_posix("$(whoami)"), "'$(whoami)'");
-        assert_eq!(shell_quote_windows("a\"b%PATH%"), "\"a\\\"b%%PATH%%\"");
+        assert_eq!(shell_quote_windows("a\"b%PATH%"), "a\\^\"b^%PATH^%");
+        assert_eq!(
+            shell_quote_windows("\"&calc.exe&\""),
+            "\\^\"^&calc.exe^&\\^\""
+        );
+        assert_eq!(shell_quote_windows("a\" b"), "a\\^\"\" \"b");
         assert_eq!(shell_quote_windows("pass\\"), "\"pass\\\\\"");
-        assert_eq!(shell_quote_windows("a\\\"b"), "\"a\\\\\\\"b\"");
+        assert_eq!(shell_quote_windows("a\\\"b"), "a\\\\\\^\"b");
         assert_eq!(shell_quote_windows("a\\\\b"), "\"a\\\\b\"");
         let cmd = vlc_launch_command(8080, "p'w;echo");
         assert!(cmd.contains("--http-password 'p'\\''w;echo'"));

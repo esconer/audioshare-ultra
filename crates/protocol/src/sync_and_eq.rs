@@ -2939,6 +2939,9 @@ impl MicRumbleAndNoiseGate {
             if (self.last_total_gain - 1.0).abs() < 1.0e-5 && (self.agc_gain - 1.0).abs() < 1.0e-5 {
                 self.last_total_gain = 1.0;
                 self.agc_gain = 1.0;
+                for s in stereo.iter_mut() {
+                    *s = sanitize_audio_sample(*s);
+                }
                 return;
             }
             let mut gain = self.last_total_gain;
@@ -2958,7 +2961,7 @@ impl MicRumbleAndNoiseGate {
                 gain = 1.0;
             }
             self.last_total_gain = gain;
-            self.agc_gain = 1.0;
+            self.agc_gain = gain.max(1.0);
             return;
         }
 

@@ -402,6 +402,72 @@ pub fn format_lipsync_json(snapshot: LipsyncSnapshot, cinema_sync_active: bool) 
     )
 }
 
+fn is_valid_loopback_host_port(host_port: &str) -> bool {
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if rest.is_empty() {
+            (ipv6, None)
+        } else if let Some(p) = rest.strip_prefix(':') {
+            (ipv6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    let port_ok = match port_opt {
+        None => true,
+        Some(p) => !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0),
+    };
+    host_ok && port_ok
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = if origin.len() >= 7 && origin[..7].eq_ignore_ascii_case("http://") {
+        &origin[7..]
+    } else if origin.len() >= 8 && origin[..8].eq_ignore_ascii_case("https://") {
+        &origin[8..]
+    } else {
+        return false;
+    };
+    is_valid_loopback_host_port(rest)
+}
+
+fn is_cross_origin_browser_request(request_head: &str) -> bool {
+    for line in request_head.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let trimmed = val.trim();
+            if name.eq_ignore_ascii_case("origin") && !is_loopback_origin(trimmed) {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("host") && !is_valid_loopback_host_port(trimmed) {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("sec-fetch-site")
+                && trimmed.eq_ignore_ascii_case("cross-site")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_lipsync_get_request(request_head: &str) -> bool {
     let Some(first_line) = request_head.lines().next() else {
         return false;
@@ -455,6 +521,16 @@ fn handle_client(mut stream: TcpStream, state: &AtomicLipsyncState) {
     };
 
     if is_lipsync_get_request(head) {
+        if is_cross_origin_browser_request(head) {
+            let body = r#"{"error":"forbidden"}"#;
+            let response = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
         state.record_heartbeat();
         let snap = state.load();
         let body = format_lipsync_json(snap, true);
@@ -484,6 +560,8 @@ pub struct LipsyncSyncServer {
     thread: Option<JoinHandle<()>>,
 }
 
+const MAX_CONCURRENT_LIPSYNC_CLIENTS: usize = 8;
+
 impl LipsyncSyncServer {
     /// Bind exclusively to `127.0.0.1:<port>` (pass `0` for an ephemeral test port).
     pub fn bind(port: u16, state: Arc<AtomicLipsyncState>) -> std::io::Result<Self> {
@@ -494,6 +572,7 @@ impl LipsyncSyncServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let thread = thread::Builder::new()
             .name("audioshare-lipsync-http".to_string())
@@ -504,7 +583,43 @@ impl LipsyncSyncServer {
                             if stop_thread.load(Ordering::Acquire) {
                                 break;
                             }
-                            handle_client(stream, &state);
+                            let mut cur = active_clients.load(Ordering::Acquire);
+                            let acquired = loop {
+                                if cur >= MAX_CONCURRENT_LIPSYNC_CLIENTS {
+                                    break false;
+                                }
+                                match active_clients.compare_exchange_weak(
+                                    cur,
+                                    cur + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break true,
+                                    Err(next) => cur = next,
+                                }
+                            };
+                            if !acquired {
+                                drop(stream);
+                                continue;
+                            }
+                            let active_bg = Arc::clone(&active_clients);
+                            let state_bg = Arc::clone(&state);
+                            if thread::Builder::new()
+                                .name("audioshare-lipsync-req".to_string())
+                                .spawn(move || {
+                                    struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                    impl Drop for ActiveGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::Release);
+                                        }
+                                    }
+                                    let _guard = ActiveGuard(active_bg);
+                                    handle_client(stream, &state_bg);
+                                })
+                                .is_err()
+                            {
+                                active_clients.fetch_sub(1, Ordering::Release);
+                            }
                         }
                         Err(_) => {
                             if stop_thread.load(Ordering::Acquire) {
