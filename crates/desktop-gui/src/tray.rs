@@ -332,14 +332,14 @@ impl NativeTrayHandle {
         let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(action_tx));
         let menu_tx = std::sync::Arc::clone(&shared_tx);
         let menu_ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             if let Some(action) = TrayAction::from_menu_id(event.id.0.as_str()) {
                 if let Ok(tx) = menu_tx.lock() {
                     let _ = tx.send(action);
                 }
                 menu_ctx.request_repaint();
             }
-        }));
+        })));
 
         let icon_tx = shared_tx;
         let icon_ctx = ctx.clone();
@@ -513,7 +513,7 @@ impl TrayController {
     pub(crate) fn shutdown(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
+            tray_icon::menu::MenuEvent::set_event_handler(None);
             tray_icon::TrayIconEvent::set_event_handler(None::<fn(tray_icon::TrayIconEvent)>);
         }
         #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-tray"))]
