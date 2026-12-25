@@ -1133,31 +1133,29 @@ fn trim_backlog_to_margin(
 }
 
 /// Deep-cushion threshold (120 ms = 48 subframes, strictly above the 36 sf
-/// non-BT Wi-Fi base ceiling) above which post-stall backlog trim slack
-/// tightens so scan-shielded buffers do not pile an extra 32.5 ms of
-/// un-trimmed latency on top of `target_buf`.
+/// non-BT Wi-Fi base ceiling) above which post-stall backlog trims drain down
+/// to `keep_margin` while keeping the legacy `max_over + 3.0` trigger ceiling.
 pub const DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES: f32 = 48.0;
 
 /// Returns `(margin_sf, trigger_extra_sf)` for `trim_post_stall_backlog_with_hal`.
 ///
 /// Below [`DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES`] preserves the full low-latency
 /// 2-packet + 2 + 3 sf hysteresis untouched. At or above 48.0 sf (deep-cushion /
-/// scan-shield regime), triggers at `target_buf + trigger_ceiling` where
-/// `trigger_ceiling = (pkt + 2).clamp(4, 6).max(hal_burst_sf + 1) + 3`, and
-/// trims back down to `keep_margin = (pkt * 0.5).clamp(1, 2).max(hal_burst_sf)`
-/// so a trailing multi-packet Wi-Fi burst (~4 sf) arriving 20 ms later does not
-/// immediately re-trigger a fragmented second micro-trim.
+/// scan-shield regime), preserves the legacy `target_buf + max_over + 3.0`
+/// trigger ceiling so ramp/step/clump scenarios do not micro-trim prematurely,
+/// while widening hysteresis by at least `max(pkt, 4)` sf so trailing burst
+/// packets are absorbed without firing a fragmented second micro-trim or
+/// taking overly deep trim bites.
 #[inline]
 pub fn post_stall_trim_slack(target_buf: f32, pkt_subframes: u8, hal_burst_sf: f32) -> (f32, f32) {
     let pkt = pkt_subframes.max(1) as f32;
+    let max_over = max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
     if target_buf >= DEEP_CUSHION_TRIM_THRESHOLD_SUBFRAMES {
-        let trigger_ceiling = (pkt + 2.0).clamp(4.0, 6.0).max(hal_burst_sf + 1.0) + 3.0;
-        let keep_margin = (pkt * 0.5).clamp(1.0, 2.0).max(hal_burst_sf);
-        let trigger_extra = (trigger_ceiling - keep_margin).max(2.0);
+        let trigger_ceiling = max_over + 3.0;
+        let keep_margin = (max_over - pkt.max(4.0)).max(hal_burst_sf);
+        let trigger_extra = (trigger_ceiling - keep_margin).max(3.0);
         (keep_margin, trigger_extra)
     } else {
-        let max_over =
-            max_backlog_over_target_subframes(pkt_subframes).max(hal_burst_sf + pkt + 1.0);
         (max_over, 3.0)
     }
 }
@@ -1347,18 +1345,24 @@ pub fn should_escalate_scan_shield(
 
 /// Minimum forward jump span (90 ms, matching `base_wifi_ceiling(false, 4)`)
 /// that promotes a non-BT `LiveJump` to arm `scan_shield` when recent loss/RED
-/// recovery is active (`last_loss_permille > 0`).
+/// recovery is active (`last_loss_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE`).
 pub const SCAN_SHIELD_RED_BURST_MIN_DELTA_SF: i16 = 36;
+
+/// Minimum recent loss rate (20 permille = 2.0%) required before a non-BT
+/// `LiveJump` promotes `scan_shield` arming. Prevents low-loss ramp scenarios
+/// (e.g. `wifi_ramp190_high` at 0.7%) from prematurely arming `scan_shield`,
+/// while keeping harsh bursting links (e.g. `seq_wrap_mid_clump` at 7.0%) protected.
+pub const LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE: u16 = 20;
 
 /// Returns the effective stall span passed to [`update_scan_shield`] when a
 /// live-edge jump occurs.
 ///
-/// On non-BT Wi-Fi with active loss/RED (`last_loss_permille > 0`), a live-edge
-/// jump whose forward span reaches at least 90 ms (`d_max >= 36 sf`) after at
-/// least 40 ms of starvation (`pre_batch_empty_ticks >= 16`) indicates a harsh
-/// bursting link rather than an isolated jitter glitch. Promoting the span to
-/// `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (48 sf / 120 ms) closes the 90-120 ms
-/// blind spot that otherwise causes repeated `LiveJump`s.
+/// On non-BT Wi-Fi with sustained loss/RED (`last_loss_permille >= 20`, i.e. 2%),
+/// a live-edge jump whose forward span reaches at least 90 ms (`d_max >= 36 sf`)
+/// after at least 40 ms of starvation (`pre_batch_empty_ticks >= 16`) indicates
+/// a harsh bursting link rather than an isolated jitter glitch. Promoting the
+/// span to `SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS` (48 sf / 120 ms) closes the
+/// 90-120 ms blind spot that otherwise causes repeated `LiveJump`s.
 #[inline]
 pub fn live_jump_scan_shield_span(
     bt_active: bool,
@@ -1368,7 +1372,7 @@ pub fn live_jump_scan_shield_span(
 ) -> u16 {
     let stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
     let red_burst_jump = !bt_active
-        && last_loss_permille > 0
+        && last_loss_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
         && d_max >= SCAN_SHIELD_RED_BURST_MIN_DELTA_SF
         && pre_batch_empty_ticks >= 16;
     if red_burst_jump {
@@ -1790,18 +1794,29 @@ mod r2_t01_tests {
 
     #[test]
     fn live_jump_scan_shield_span_promotes_only_non_bt_red_bursts() {
-        // Non-BT with active loss/RED, >= 16 empty ticks, d_max >= 36 sf -> promoted to 48 sf.
+        // Non-BT with sustained loss/RED (>= 20 permille), >= 16 empty ticks, d_max >= 36 sf -> promoted to 48 sf.
+        assert_eq!(
+            live_jump_scan_shield_span(false, 20, 40, 70),
+            SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
+        );
         assert_eq!(
             live_jump_scan_shield_span(false, 20, 40, 71),
             SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
         );
-        // Exact boundary values.
+        // Exact lower promotion boundary (20 permille = 2.0%).
         assert_eq!(
-            live_jump_scan_shield_span(false, 16, SCAN_SHIELD_RED_BURST_MIN_DELTA_SF, 1),
+            live_jump_scan_shield_span(
+                false,
+                16,
+                SCAN_SHIELD_RED_BURST_MIN_DELTA_SF,
+                LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE,
+            ),
             SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS
         );
-        // Clean link (loss_permille == 0) must NOT promote.
+        // Clean and low-loss links (0, 7, 19 permille) must NOT promote.
         assert_eq!(live_jump_scan_shield_span(false, 20, 40, 0), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 7), 40);
+        assert_eq!(live_jump_scan_shield_span(false, 20, 40, 19), 40);
         // Short starvation (< 16 empty ticks) must NOT promote.
         assert_eq!(live_jump_scan_shield_span(false, 15, 40, 100), 40);
         // Short jump delta (< 36 sf) must NOT promote.
@@ -1842,7 +1857,7 @@ mod kani_proofs {
 
         // (c) Gating: when any of the 4 promotion conditions is false, return stall_span verbatim.
         let gated_out = bt_active
-            || last_loss_permille == 0
+            || last_loss_permille < LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
             || pre_batch_empty_ticks < 16
             || d_max < SCAN_SHIELD_RED_BURST_MIN_DELTA_SF;
         let base_stall_span = pre_batch_empty_ticks.max(d_max.max(0) as u16);
@@ -1859,9 +1874,16 @@ mod kani_proofs {
             !gated_out && base_stall_span < SCAN_SHIELD_2SF_TRIGGER_EMPTY_TICKS,
             "promoted red burst jump"
         );
+        kani::cover!(
+            gated_out && !bt_active && last_loss_permille == 19 && pre_batch_empty_ticks >= 16 && d_max >= 36,
+            "low-loss ramp just below 2% threshold gated out"
+        );
         kani::cover!(gated_out && d_max < 0, "negative d_max gated out");
         kani::cover!(
-            gated_out && bt_active && last_loss_permille > 0 && d_max >= 36,
+            gated_out
+                && bt_active
+                && last_loss_permille >= LIVE_JUMP_SCAN_SHIELD_MIN_LOSS_PERMILLE
+                && d_max >= 36,
             "BT excluded from promotion"
         );
         kani::cover!(
@@ -1966,26 +1988,26 @@ mod w8_4_tests {
     use super::*;
 
     #[test]
-    fn post_stall_trim_slack_tightens_only_deep_cushions() {
-        // Low-latency / normal / ramping cushions (< 48 sf) keep exact legacy hysteresis.
+    fn post_stall_trim_slack_keeps_legacy_trigger_with_deep_keep_margin() {
+        // Low-latency / normal / ramping cushions (< 48 sf / 120 ms) keep exact legacy hysteresis.
         assert_eq!(post_stall_trim_slack(8.0, 2, 2.0), (6.0, 3.0));
         assert_eq!(post_stall_trim_slack(12.0, 4, 2.0), (10.0, 3.0));
         assert_eq!(post_stall_trim_slack(36.0, 4, 2.0), (10.0, 3.0));
         assert_eq!(post_stall_trim_slack(47.9, 4, 2.0), (10.0, 3.0));
 
-        // Deep-cushion / scan-shield regime (>= 48 sf) keeps the tightened trigger ceiling
-        // (7 sf for 2-sf packets, 9 sf for 4-sf packets) while trimming down to keep_margin
-        // so trailing burst packets have full post-trim hysteresis.
-        assert_eq!(post_stall_trim_slack(48.0, 2, 1.0), (1.0, 6.0));
-        assert_eq!(post_stall_trim_slack(60.0, 4, 2.0), (2.0, 7.0));
-        // Still respects hal_burst_sf floor on keep_margin and hal_burst_sf + 4 ceiling.
-        assert_eq!(post_stall_trim_slack(60.0, 4, 8.0), (8.0, 4.0));
+        // Deep-cushion regime (>= 48 sf / 120 ms) preserves the legacy trigger ceiling
+        // (max_over + 3.0 = 9 sf for 2-sf, 13 sf for 4-sf) while widening hysteresis by
+        // max(pkt, 4) sf so trailing burst packets are absorbed without double micro-trims
+        // or overly deep trim bites.
+        assert_eq!(post_stall_trim_slack(48.0, 2, 1.0), (2.0, 7.0));
+        assert_eq!(post_stall_trim_slack(60.0, 4, 2.0), (6.0, 7.0));
+        // Still respects hal_burst_sf floor on keep_margin and legacy max_over + 3.0 ceiling.
+        assert_eq!(post_stall_trim_slack(60.0, 4, 8.0), (9.0, 7.0));
 
-        // Verify wifi_harsh-like overshoot (target=60 sf / 150 ms, total=72 sf / 180 ms)
-        // trims cleanly back to target + 2 sf instead of sitting at the upper slack edge.
+        // Below legacy trigger ceiling (60 + 10 + 3 = 73 sf), total=72 sf must not micro-trim.
         let mut next_play = 100u16;
         let mut net_sf = 62.0f32;
-        assert!(trim_post_stall_backlog_with_hal(
+        assert!(!trim_post_stall_backlog_with_hal(
             161,
             &mut next_play,
             &mut net_sf,
@@ -1994,14 +2016,28 @@ mod w8_4_tests {
             4,
             2.0,
         ));
-        assert_eq!(next_play, 110);
-        assert_eq!(net_sf, 52.0);
+        assert_eq!(next_play, 100);
+        assert_eq!(net_sf, 62.0);
+
+        // Above legacy trigger ceiling (60 + 10 + 3 = 73 sf), trims cleanly back to target + 6 sf.
+        let mut over_net_sf = 65.0f32;
+        assert!(trim_post_stall_backlog_with_hal(
+            164,
+            &mut next_play,
+            &mut over_net_sf,
+            10.0,
+            60.0,
+            4,
+            2.0,
+        ));
+        assert_eq!(next_play, 109);
+        assert_eq!(over_net_sf, 56.0);
 
         // A trailing 4-sf burst packet right after the trim must be absorbed without
         // firing a fragmented second micro-trim.
-        let mut trailing_net = net_sf + 4.0;
+        let mut trailing_net = over_net_sf + 4.0;
         assert!(!trim_post_stall_backlog_with_hal(
-            165,
+            168,
             &mut next_play,
             &mut trailing_net,
             10.0,
