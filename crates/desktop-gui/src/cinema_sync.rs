@@ -299,7 +299,7 @@ pub(crate) fn shell_quote_windows(arg: &str) -> String {
                 out.push(ch);
             }
             ' ' | '\t' => {
-                for _ in 0..backslashes {
+                for _ in 0..backslashes * 2 {
                     out.push('\\');
                 }
                 backslashes = 0;

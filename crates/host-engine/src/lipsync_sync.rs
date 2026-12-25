@@ -438,9 +438,15 @@ fn is_valid_loopback_host_port(host_port: &str) -> bool {
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let rest = if origin.len() >= 7 && origin[..7].eq_ignore_ascii_case("http://") {
+    let rest = if origin
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &origin[7..]
-    } else if origin.len() >= 8 && origin[..8].eq_ignore_ascii_case("https://") {
+    } else if origin
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &origin[8..]
     } else {
         return false;

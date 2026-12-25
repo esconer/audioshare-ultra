@@ -2949,7 +2949,7 @@ impl PhoneMicReceiver {
                         // Keep `last_phone_cfg_seq` across audio-idle standby (cleared only on
                         // `key_version` change) so previously captured `MicConfigPacket`s cannot
                         // be replayed while the PIN-derived key stays active. Android seeds
-                        // `mic_cfg_seq` from wall-clock 250 ms epoch ticks on reconnect.
+                        // `mic_cfg_seq` from wall-clock 1 ms epoch ticks on reconnect.
                         max_group_delay_ms = 0;
                         last_target_depth = 0;
                         reset_replay_window_on_idle_standby(&mut replay_window);

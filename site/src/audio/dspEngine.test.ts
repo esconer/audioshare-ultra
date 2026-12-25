@@ -193,4 +193,28 @@ describe("StudioDspEngine", () => {
     expect(engine.getLiveLevels()).toBeNull();
     expect(transitions).toEqual([false]);
   });
+
+  test("stop() cancels an in-flight start() awaiting resume()", async () => {
+    const engine = new StudioDspEngine();
+    expect(await engine.start(0, 0, 0, 0, 0)).toBe(true);
+    engine.stop();
+
+    const ctx = lastCtx!;
+    ctx.state = "suspended";
+    let resolveResume!: () => void;
+    ctx.resumeImpl = () =>
+      new Promise<void>((res) => {
+        resolveResume = () => {
+          ctx.state = "running";
+          res();
+        };
+      });
+
+    const pending = engine.start(0, 0, 0, 0, 0);
+    engine.stop();
+    resolveResume();
+    expect(await pending).toBe(false);
+    expect(engine.isRunning()).toBe(false);
+    expect(engine.getLiveLevels()).toBeNull();
+  });
 });

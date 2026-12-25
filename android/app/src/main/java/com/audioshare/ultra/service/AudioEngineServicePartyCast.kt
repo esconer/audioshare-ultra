@@ -113,7 +113,7 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
             // Keep existing Party Cast state live and only surface the error message.
             val errIntent = Intent(ACTION_PARTY_CAST_STATE).apply {
                 setPackage(packageName)
-                putExtra(EXTRA_PARTY_CAST_ACTIVE, true)
+                putExtra(EXTRA_PARTY_CAST_ACTIVE, isPartyCasting)
                 putExtra(EXTRA_PARTY_CAST_ERROR, errMsg)
             }
             sendBroadcast(errIntent)
@@ -213,16 +213,6 @@ internal fun AudioEngineService.startPartyCast(intent: Intent): Int {
                 if (!started) {
                     failPartyCastStart("Could not start internal audio capture (check Android AudioRecord/mic availability)")
                     return@post
-                }
-                if (prevMicActive) {
-                    // nativeStopPhoneMic() has already finished on engineExecutor;
-                    // safe to drop FOREGROUND_SERVICE_TYPE_MICROPHONE now.
-                    startForegroundNotification(
-                        currentHostAddr,
-                        currentIsUsb,
-                        includeProjectionType = true,
-                        includeMicType = false
-                    )
                 }
                 isPartyCastMuted = false
                 // Default ON: mute this phone's speaker to avoid the ~60 ms

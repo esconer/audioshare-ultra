@@ -203,6 +203,7 @@ export class StudioDspEngine {
   }
 
   public stop(): void {
+    this.startGen++;
     this.running = false;
     if (this.seqTimer !== null) {
       window.clearInterval(this.seqTimer);
