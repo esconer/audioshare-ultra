@@ -510,6 +510,7 @@ mod fallback {
         buf: Box<[u8; MAX_SAFE_UDP_PAYLOAD]>,
         len: usize,
         source: Option<SocketAddr>,
+        truncated: bool,
     }
 
     impl<const N: usize> UdpBatchRx<N> {
@@ -519,6 +520,7 @@ mod fallback {
                 buf: Box::new([0u8; MAX_SAFE_UDP_PAYLOAD]),
                 len: 0,
                 source: None,
+                truncated: false,
             }
         }
 
@@ -526,16 +528,30 @@ mod fallback {
             if max_packets == 0 || N == 0 {
                 return Ok(0);
             }
-            let (len, addr) = socket.recv_from(&mut *self.buf)?;
-            self.len = len.min(MAX_SAFE_UDP_PAYLOAD);
-            self.source = Some(addr);
-            Ok(1)
+            match socket.recv_from(&mut *self.buf) {
+                Ok((len, addr)) => {
+                    self.len = len.min(MAX_SAFE_UDP_PAYLOAD);
+                    self.source = Some(addr);
+                    self.truncated = false;
+                    Ok(1)
+                }
+                // On Windows Winsock, receiving a UDP datagram larger than the
+                // buffer returns WSAEMSGSIZE (10040) instead of MSG_TRUNC.
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => {
+                    self.len = MAX_SAFE_UDP_PAYLOAD;
+                    self.source = None;
+                    self.truncated = true;
+                    Ok(1)
+                }
+                Err(e) => Err(e),
+            }
         }
 
         #[inline]
         pub fn packet_mut(&mut self, idx: usize) -> (&mut [u8], Option<SocketAddr>, bool) {
             debug_assert_eq!(idx, 0);
-            (&mut self.buf[..self.len], self.source, false)
+            (&mut self.buf[..self.len], self.source, self.truncated)
         }
 
         #[inline]
@@ -612,7 +628,7 @@ mod tests {
 
             let mut batch: UdpBatchRx<UDP_BATCH_SIZE> = UdpBatchRx::new();
             let mut got = Vec::with_capacity(burst);
-            for _ in 0..16 {
+            for _ in 0..(burst + 64) {
                 match batch.recv_batch(&rx_sock, UDP_BATCH_SIZE) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -664,7 +680,7 @@ mod tests {
 
         let mut batch: UdpBatchRx<UDP_BATCH_SIZE> = UdpBatchRx::new();
         let mut got = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..(burst + 64) {
             match batch.recv_batch(&rx_sock, UDP_BATCH_SIZE) {
                 Ok(n) if n > 0 => {
                     for i in 0..n {
@@ -704,11 +720,14 @@ mod tests {
         let n = batch.recv_batch(&rx_sock, UDP_BATCH_SIZE).unwrap();
         assert_eq!(n, 1);
         let (data, src, truncated) = batch.packet_mut(0);
+        #[cfg(not(windows))]
         assert!(src.is_some());
+        #[cfg(windows)]
+        let _ = src;
         assert_eq!(data.len(), MAX_SAFE_UDP_PAYLOAD);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert!(truncated, "Linux/Android must flag MSG_TRUNC");
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
+        assert!(truncated, "oversized datagram must be flagged truncated");
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
         let _ = truncated;
     }
 
