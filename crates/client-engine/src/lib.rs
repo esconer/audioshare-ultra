@@ -180,14 +180,18 @@ pub(crate) fn send_capability_probe(
     socket: &UdpSocket,
     dst: SocketAddr,
     active_key: Option<&SessionKey>,
-) {
+) -> [u8; 16] {
     let probe = CapabilityPacket::new(false, false, local_supported_caps());
     let mut raw = [0u8; CAPABILITY_LEN];
     probe.encode_signed(active_key, &mut raw);
     let _ = socket.send_to(&raw, dst);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&raw[16..32]);
+    salt
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn apply_capability_ack(
     buf: &[u8],
     active_key: Option<&SessionKey>,
@@ -200,6 +204,36 @@ pub(crate) fn apply_capability_ack(
     if !pkt.is_host || !pkt.is_ack {
         telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
         return None;
+    }
+    Some(negotiate_capabilities(local_supported_caps(), pkt.cap_bits))
+}
+
+#[inline]
+pub(crate) fn apply_capability_ack_bound(
+    buf: &[u8],
+    active_key: Option<&SessionKey>,
+    telemetry: &ClientTelemetry,
+    pending_probe_salt: &mut Option<[u8; 16]>,
+) -> Option<u32> {
+    let Some(pkt) = CapabilityPacket::decode_verified(buf, active_key) else {
+        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if !pkt.is_host || !pkt.is_ack {
+        telemetry.auth_failures.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if active_key.is_some() {
+        // HMAC already verified above; silently ignore duplicate or reordered
+        // ACKs whose salt no longer matches the active pending probe without
+        // inflating `auth_failures`.
+        let Some(expected) = *pending_probe_salt else {
+            return None;
+        };
+        if pkt.session_salt != expected {
+            return None;
+        }
+        *pending_probe_salt = None;
     }
     Some(negotiate_capabilities(local_supported_caps(), pkt.cap_bits))
 }
@@ -870,7 +904,7 @@ impl ClientEngine {
         // packet on its first pass (last_gaming_lock_state = None), so a bare
         // HELLO would be rejected by the host and bump `rejected_handshakes`
         // on every legitimate encrypted connection.
-        {
+        let initial_cap_probe_salt = {
             let initial_key_guard = session_key.lock().unwrap_or_else(|e| e.into_inner());
             if initial_key_guard.is_none() {
                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, effective_config.server_addr);
@@ -879,8 +913,8 @@ impl ClientEngine {
                 &socket,
                 effective_config.server_addr,
                 initial_key_guard.as_ref(),
-            );
-        }
+            )
+        };
 
         let burst_fifo = Arc::new(BurstDecouplerRing::new());
         let running_clone = Arc::clone(&running);
@@ -942,6 +976,7 @@ impl ClientEngine {
                     wifi_fallback_addr_clone,
                     usb_link_lost,
                     adb_bridge_stop,
+                    initial_cap_probe_salt,
                 );
             })
             .map_err(|e| format!("Failed to spawn client RX thread: {}", e))?;
@@ -1445,6 +1480,7 @@ impl ClientEngine {
         wifi_fallback_addr: Arc<Mutex<Option<SocketAddr>>>,
         usb_link_lost: Arc<AtomicBool>,
         adb_bridge_stop: Option<adb_bridge::AdbBridgeStopHandle>,
+        initial_cap_probe_salt: [u8; 16],
     ) {
         let start_instant = Instant::now();
         let mut rx = RxCore::with_burst_fifo(
@@ -1570,6 +1606,7 @@ impl ClientEngine {
             .clone();
         let mut active_key_pair = active_key.clone().map(RxSessionKeyPair::from_base);
         let mut negotiated_caps: u32 = 0;
+        let mut pending_cap_probe_salt: Option<[u8; 16]> = Some(initial_cap_probe_salt);
         let mut preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
         let mut work_tracker = QuantumWorkTracker::new();
 
@@ -1590,6 +1627,7 @@ impl ClientEngine {
                     .clone();
                 active_key_pair = active_key.clone().map(RxSessionKeyPair::from_base);
                 negotiated_caps = 0;
+                pending_cap_probe_salt = None;
                 preferred_rx_suite = CipherSuite::ChaCha20Poly1305;
                 last_host_state_seq = 0;
 
@@ -1693,10 +1731,11 @@ impl ClientEngine {
                                     }
                                 }
                             } else if len >= 8 && &recv_buf[..8] == CONTROL_MAGIC_CAPABILITY {
-                                if let Some(caps) = apply_capability_ack(
+                                if let Some(caps) = apply_capability_ack_bound(
                                     &recv_buf[..len],
                                     active_key.as_ref(),
                                     &telemetry,
+                                    &mut pending_cap_probe_salt,
                                 ) {
                                     negotiated_caps = caps;
                                     if (caps & CAP_CIPHER_AES128_GCM) == 0 {
@@ -1987,10 +2026,10 @@ impl ClientEngine {
             let silence_blackout_now = !dtx_silent_now && since_last_packet >= Duration::from_secs(3);
             if silence_blackout_now {
                 last_host_state_seq = 0;
-
-                last_now_playing_seq = 0;
-
-                telemetry.set_now_playing(None);
+                if last_now_playing_seq != 0 {
+                    last_now_playing_seq = 0;
+                    telemetry.set_now_playing(None);
+                }
             }
             let feedback_interval = if telemetry.packets_received.load(Ordering::Relaxed) == 0
                 || silence_blackout_now
@@ -2174,7 +2213,7 @@ impl ClientEngine {
                         Err(_) => {}
                     }
                     if negotiated_caps == 0 {
-                        send_capability_probe(&socket, config.server_addr, active_key.as_ref());
+                        pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
                     }
                 } else {
                     last_socket_rebind = Some(pass_now);
@@ -2261,7 +2300,7 @@ impl ClientEngine {
                                 let _ = socket.send_to(CONTROL_MAGIC_HELLO, config.server_addr);
                             }
                             let _ = socket.send_to(&fb_bytes, config.server_addr);
-                            send_capability_probe(&socket, config.server_addr, active_key.as_ref());
+                            pending_cap_probe_salt = Some(send_capability_probe(&socket, config.server_addr, active_key.as_ref()));
                             audioshare_protocol::diagnostics::warn(
                                 "client-rx",
                                 format!(
@@ -2527,9 +2566,12 @@ impl ClientEngine {
                 }
                 // Handle authenticated Host -> Client capability negotiation ACK (`ASULCAP1`)
                 if len >= 8 && &recv_buf[..8] == CONTROL_MAGIC_CAPABILITY {
-                    if let Some(caps) =
-                        apply_capability_ack(&recv_buf[..len], active_key.as_ref(), &telemetry)
-                    {
+                    if let Some(caps) = apply_capability_ack_bound(
+                        &recv_buf[..len],
+                        active_key.as_ref(),
+                        &telemetry,
+                        &mut pending_cap_probe_salt,
+                    ) {
                         negotiated_caps = caps;
                         if (caps & CAP_CIPHER_AES128_GCM) == 0 {
                             preferred_rx_suite = CipherSuite::ChaCha20Poly1305;

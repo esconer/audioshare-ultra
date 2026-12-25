@@ -190,10 +190,14 @@ impl AudioShareApp {
         }
         self.update_check_in_flight = true;
         self.update_status = UpdateUiStatus::Checking;
+        if let Some(prev) = self.update_check_handle.take() {
+            let _ = prev.join();
+        }
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
+        let cancel = Arc::clone(&self.shutdown_requested);
         let current_version = env!("CARGO_PKG_VERSION");
-        std::thread::spawn(move || {
+        self.update_check_handle = Some(std::thread::spawn(move || {
             struct PanicGuard {
                 tx: std::sync::mpsc::Sender<BgTaskResult>,
                 ctx: egui::Context,
@@ -215,7 +219,7 @@ impl AudioShareApp {
                 ctx: ctx_clone,
                 sent: false,
             };
-            let result = fetch_latest_manifest(current_version);
+            let result = fetch_latest_manifest(current_version, Some(&cancel));
             let checked_at_epoch_secs = now_epoch_secs();
             let _ = guard.tx.send(BgTaskResult::UpdateCheckDone {
                 result,
@@ -223,7 +227,7 @@ impl AudioShareApp {
             });
             guard.sent = true;
             guard.ctx.request_repaint();
-        });
+        }));
     }
 
     pub(crate) fn dispatch_update_install(
@@ -386,9 +390,12 @@ impl AudioShareApp {
         self.app_route_task_in_flight = true;
         let session_gen = self.app_route_session_gen;
         self.app_route_status = format!("Routing {}…", app.name);
+        if let Some(prev) = self.app_route_task_handle.take() {
+            let _ = prev.join();
+        }
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.clone();
-        std::thread::spawn(move || {
+        self.app_route_task_handle = Some(std::thread::spawn(move || {
             let app_id = app.id;
             let app_pid = app.pid;
             let result = route_single_app_to_audioshare(&app);
@@ -399,7 +406,7 @@ impl AudioShareApp {
                 result,
             });
             ctx_clone.request_repaint();
-        });
+        }));
     }
 
     /// Reclaim any pending or in-flight deferred Linux `AudioShare_Ultra`
@@ -445,10 +452,13 @@ impl AudioShareApp {
         }
         self.app_route_task_in_flight = true;
         self.app_route_status = "Restoring full system audio…".into();
+        if let Some(prev) = self.app_route_task_handle.take() {
+            let _ = prev.join();
+        }
         let shared_deferred = Arc::clone(&self.in_flight_restore_deferred_module);
         let tx = self.bg_task_tx.clone();
         let ctx_clone = ctx.cloned();
-        std::thread::spawn(move || {
+        self.app_route_task_handle = Some(std::thread::spawn(move || {
             let msg = restore_all_apps_to_default_sink();
             let mod_id = shared_deferred.lock().ok().and_then(|mut g| g.take());
             VirtualSpeakerAndRadioGuard::unload_detached_virtual_speaker_module(mod_id);
@@ -456,7 +466,7 @@ impl AudioShareApp {
             if let Some(c) = ctx_clone {
                 c.request_repaint();
             }
-        });
+        }));
     }
 }
 
@@ -1007,6 +1017,9 @@ impl AudioShareApp {
         self.vbcable_scan_in_flight = false;
         self.update_check_in_flight = false;
         self.update_install_in_flight = false;
+        if let Some(handle) = self.update_check_handle.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.update_install_handle.take() {
             let _ = handle.join();
         }
@@ -1028,6 +1041,9 @@ impl AudioShareApp {
         }
         if let Some(mut host) = self.host_engine.take() {
             host.stop();
+        }
+        if let Some(handle) = self.app_route_task_handle.take() {
+            let _ = handle.join();
         }
         if restore_apps {
             let _ = restore_all_apps_to_default_sink();

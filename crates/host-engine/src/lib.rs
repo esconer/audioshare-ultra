@@ -2222,7 +2222,7 @@ impl HostEngine {
                             ) {
                                 continue;
                             }
-                            if fb.feedback_seq > 8 {
+                            if fb.feedback_seq == 0 || fb.feedback_seq > 8 {
                                 let kicked =
                                     kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
                                 if kicked
@@ -2253,7 +2253,7 @@ impl HostEngine {
                                     ),
                                 );
                             }
-                            if fb.feedback_seq <= 8 {
+                            if (1..=8).contains(&fb.feedback_seq) {
                                 let mut kicked =
                                     kicked_clients.lock().unwrap_or_else(|e| e.into_inner());
                                 kicked.remove(&src_addr.ip());
@@ -2623,7 +2623,11 @@ impl HostEngine {
                         }
                     };
                     if let Some(caps) = negotiated {
-                        send_capability_ack(&socket, src_addr, active_key, caps);
+                        let mut probe_salt = [0u8; 16];
+                        if len >= 32 {
+                            probe_salt.copy_from_slice(&ctrl_buf[16..32]);
+                        }
+                        send_capability_ack(&socket, src_addr, active_key, caps, probe_salt);
                     }
                 } else if len >= 8 && &ctrl_buf[..8] == CONTROL_MAGIC_BYE {
                     let mut map = clients.lock().unwrap_or_else(|e| e.into_inner());

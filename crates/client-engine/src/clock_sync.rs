@@ -615,7 +615,6 @@ impl ClockLoopPauseTracker {
     const STEADY_EXCESS_RELEASE_TICKS: u16 = 120;
 
     #[inline]
-    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.sustained_ap_clump_ticks = 0;
     }

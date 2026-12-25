@@ -1549,7 +1549,7 @@ pub(crate) fn effective_batch_cipher_suite(
 
 /// Maximum number of recent `ASULCAP1` handshake salts remembered per peer for
 /// replay suppression.
-pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 16;
+pub(crate) const MAX_SEEN_CAPABILITY_SALTS: usize = 128;
 
 /// Handle an incoming `ASULCAP1` capability probe from an already-admitted peer.
 ///
@@ -1609,8 +1609,12 @@ pub(crate) fn send_capability_ack(
     dst: SocketAddr,
     active_key: Option<&SessionKey>,
     negotiated_caps: u32,
+    probe_salt: [u8; 16],
 ) {
-    let ack = CapabilityPacket::new(true, true, negotiated_caps);
+    let mut ack = CapabilityPacket::new(true, true, negotiated_caps);
+    // Echo the client probe's handshake salt so the client can bind this ACK
+    // cryptographically to its pending probe and reject replayed/unsolicited ACKs.
+    ack.session_salt = probe_salt;
     let mut raw = [0u8; CAPABILITY_LEN];
     ack.encode_signed(active_key, &mut raw);
     let _ = socket.send_to(&raw, dst);

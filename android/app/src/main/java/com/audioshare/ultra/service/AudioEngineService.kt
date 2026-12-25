@@ -1096,8 +1096,16 @@ class AudioEngineService : Service(), AudioManager.OnAudioFocusChangeListener {
             sleepDeadlineElapsedMs = 0L
             sleepHandler.removeCallbacks(sleepTickRunnable)
             if (keepAlive) {
+                currentHostAddr = when {
+                    isPartyCasting -> "Party Audio Broadcast"
+                    micCaptureActive -> micTargetAddr
+                    else -> ""
+                }
+                currentIsUsb = if (!isPartyCasting && micCaptureActive) micIsUsb else false
                 updateIdleDtxPowerState(false)
             } else {
+                currentHostAddr = ""
+                currentIsUsb = false
                 idleDtxWifiRelaxed = false
             }
             stopSilenceWatchdog()

@@ -86,6 +86,8 @@ export function RoomStage2D(props: RoomStage2DProps) {
           class="w-full h-44 sm:h-48 touch-none cursor-crosshair block"
           onPointerMove={(e) => updateFromPointer(e.clientX, e.clientY)}
           onPointerUp={() => setDragging(false)}
+          onPointerCancel={() => setDragging(false)}
+          onLostPointerCapture={() => setDragging(false)}
           onPointerLeave={() => setDragging(false)}
         >
           {/* Polar range rings */}
@@ -124,10 +126,40 @@ export function RoomStage2D(props: RoomStage2DProps) {
 
           {/* Draggable Android Speaker Node */}
           <g
-            class="cursor-grab active:cursor-grabbing"
+            role="slider"
+            tabindex={0}
+            aria-label="Phone speaker 2D room position"
+            aria-valuemin={-100}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(props.stageX() * 100)}
+            aria-valuetext={`${angleDeg()} degrees, ${distMeters()} meters`}
+            class="cursor-grab active:cursor-grabbing focus:outline-none"
             onPointerDown={(e) => {
               e.currentTarget.setPointerCapture(e.pointerId);
               setDragging(true);
+            }}
+            onPointerCancel={() => setDragging(false)}
+            onLostPointerCapture={() => setDragging(false)}
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 0.15 : 0.05;
+              let nx = props.stageX();
+              let ny = props.stageY();
+              if (e.key === "ArrowLeft") {
+                nx = Math.max(-1, nx - step);
+              } else if (e.key === "ArrowRight") {
+                nx = Math.min(1, nx + step);
+              } else if (e.key === "ArrowUp") {
+                ny = Math.max(-1, ny - step);
+              } else if (e.key === "ArrowDown") {
+                ny = Math.min(1, ny + step);
+              } else if (e.key === "Home") {
+                nx = 0;
+                ny = -0.55;
+              } else {
+                return;
+              }
+              e.preventDefault();
+              props.onChange(Number(nx.toFixed(2)), Number(ny.toFixed(2)));
             }}
           >
             <circle cx={nodeX()} cy={nodeY()} r="20" fill="transparent" />

@@ -95,13 +95,31 @@ pub(crate) fn read_frame_len_interruptible<T: Read>(
 /// `buf`; the old ADB reader ignored that error and restarted the frame into the
 /// same buffer, corrupting the big-endian `u16` length prefix. This loop keeps
 /// track of how many bytes are already in `buf` and resumes exactly where it stopped.
+#[cfg(test)]
 pub(crate) fn read_exact_interruptible<T: Read>(
     reader: &mut T,
     buf: &mut [u8],
     deadline: Instant,
 ) -> std::io::Result<()> {
+    static ALWAYS_TRUE: AtomicBool = AtomicBool::new(true);
+    read_exact_interruptible_checked(reader, buf, deadline, &ALWAYS_TRUE, &ALWAYS_TRUE)
+}
+
+pub(crate) fn read_exact_interruptible_checked<T: Read>(
+    reader: &mut T,
+    buf: &mut [u8],
+    deadline: Instant,
+    alive: &AtomicBool,
+    running: &AtomicBool,
+) -> std::io::Result<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        if !alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "ADB TCP reader stopped mid-frame",
+            ));
+        }
         match reader.read(&mut buf[filled..]) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -344,16 +362,25 @@ impl AdbTcpClientBridge {
                             }
                         }
                     };
+                    if !run_supervisor.load(Ordering::Acquire) {
+                        break;
+                    }
                     // Drain stale feedback/media commands queued in `udp_base`
                     // only on reconnects; on the initial connect `ClientEngine`
                     // may already have posted its unauthenticated `HELLO`.
                     if !first_connect && udp_base.set_nonblocking(true).is_ok() {
                         let mut discard = [0u8; MAX_SAFE_UDP_PAYLOAD];
                         while udp_base.recv(&mut discard).is_ok() {}
-                        let _ = udp_base.set_nonblocking(false);
+                        if udp_base.set_nonblocking(false).is_err() {
+                            next_connect = Instant::now() + ADB_TCP_RECONNECT_INTERVAL;
+                            continue;
+                        }
                         let _ = udp_base.set_read_timeout(Some(Duration::from_millis(200)));
                     }
                     first_connect = false;
+                    if !run_supervisor.load(Ordering::Acquire) {
+                        break;
+                    }
                     link_lost_sup.store(false, Ordering::Release);
                     let _ = tcp_reader.set_nodelay(true);
                     let sock_ref = socket2::SockRef::from(&tcp_reader);
@@ -404,10 +431,12 @@ impl AdbTcpClientBridge {
                                         if len == 0 || len > pkt.len() {
                                             break;
                                         }
-                                        if read_exact_interruptible(
+                                        if read_exact_interruptible_checked(
                                             &mut buffered_tcp,
                                             &mut pkt[..len],
                                             Instant::now() + ADB_FRAME_READ_DEADLINE,
+                                            &alive_in,
+                                            &run_in,
                                         )
                                         .is_err()
                                         {

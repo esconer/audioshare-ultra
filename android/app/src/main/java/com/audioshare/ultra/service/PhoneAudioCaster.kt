@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.util.Log
 import androidx.annotation.RequiresApi
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -68,10 +69,11 @@ class PhoneAudioCaster(
 
     @SuppressLint("MissingPermission")
     fun startCasting(): Boolean {
-        if (running) return true
-
-        stopRequested = false
-        stoppedNotified.set(false)
+        synchronized(stateLock) {
+            if (running) return true
+            if (stopRequested) return false
+            stoppedNotified.set(false)
+        }
         var record: AudioRecord? = null
         var nativeStarted = false
         try {
@@ -284,9 +286,17 @@ class PhoneAudioCaster(
 
     fun stopCasting() {
         stopCastingAsync()
-        val t = readerThread
+        val t = synchronized(stateLock) { readerThread }
         if (t != null && t !== Thread.currentThread() && Looper.myLooper() != Looper.getMainLooper()) {
             runCatching { t.join(500L) }
+            if (t.isAlive) {
+                val recordToStop = synchronized(stateLock) { audioRecord }
+                runCatching { recordToStop?.stop() }
+                runCatching { t.join(500L) }
+                if (t.isAlive) {
+                    Log.w("PhoneAudioCaster", "Reader thread still alive after 1000ms stop join")
+                }
+            }
         }
     }
 }

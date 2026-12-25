@@ -158,18 +158,7 @@ fn select_non_virtual_fallback_sink(
 
 #[cfg(target_os = "linux")]
 fn resolve_non_virtual_fallback_sink() -> (Option<String>, Option<String>) {
-    let default_sink = crate::discovery_and_os::pactl_command()
-        .arg("get-default-sink")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            } else {
-                None
-            }
-        });
+    let default_sink = crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-sink"]);
     let short_sinks = crate::discovery_and_os::pactl_stdout(&["list", "short", "sinks"]).unwrap_or_default();
     let fallback = select_non_virtual_fallback_sink(default_sink.as_deref(), &short_sinks);
     (default_sink, fallback)
@@ -782,12 +771,8 @@ pub fn list_active_audio_apps() -> Vec<AudioAppEntry> {
 fn sink_inputs_on_sink(sink_name: &str) -> Vec<u32> {
     // Column 2 of `pactl list short sink-inputs` is the numeric sink index
     // (not the sink name), so resolve `sink_name` -> numeric index first.
-    let target_sink_idx: Option<String> = crate::discovery_and_os::pactl_command()
-        .args(["list", "short", "sinks"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
+    let target_sink_idx: Option<String> = crate::discovery_and_os::pactl_stdout(&["list", "short", "sinks"])
+        .and_then(|text| {
             text.lines().find_map(|line| {
                 let mut fields = line.split_whitespace();
                 let idx = fields.next()?;
@@ -800,13 +785,9 @@ fn sink_inputs_on_sink(sink_name: &str) -> Vec<u32> {
             })
         });
 
-    let Ok(output) = crate::discovery_and_os::pactl_command()
-        .args(["list", "short", "sink-inputs"])
-        .output()
-    else {
+    let Some(text) = crate::discovery_and_os::pactl_stdout(&["list", "short", "sink-inputs"]) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&output.stdout);
     let mut ids = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -856,13 +837,9 @@ fn parse_linux_sink_inputs(text: &str, self_pid: u32) -> Vec<AudioAppEntry> {
 
 #[cfg(target_os = "linux")]
 fn list_linux_pipewire_sink_inputs() -> Vec<AudioAppEntry> {
-    let Ok(output) = crate::discovery_and_os::pactl_command()
-        .args(["list", "sink-inputs"])
-        .output()
-    else {
+    let Some(text) = crate::discovery_and_os::pactl_stdout(&["list", "sink-inputs"]) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&output.stdout);
     parse_linux_sink_inputs(&text, std::process::id())
 }
 
@@ -1136,9 +1113,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
         let restore_target = if current_default_sink.as_deref() == Some("AudioShare_Ultra") {
             let Some(real_sink) = fallback_sink else {
                 if let Some(id) = created_module_id {
-                    let _ = crate::discovery_and_os::pactl_command()
-                        .args(["unload-module", &id])
-                        .output();
+                    let _ = crate::discovery_and_os::pactl_run(&["unload-module", &id]);
                     let mut slot = CREATED_APP_ROUTING_SINK_MODULE
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -1151,9 +1126,7 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
                         .into(),
                 );
             };
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["set-default-sink", &real_sink])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["set-default-sink", &real_sink]);
             real_sink
         } else {
             fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string())
@@ -1167,43 +1140,28 @@ pub fn route_single_app_to_audioshare(app: &AudioAppEntry) -> Result<String, Str
             take_routed_sink_inputs_merged_with(|| sink_inputs_on_sink("AudioShare_Ultra"));
         for id in prev_routed {
             if id != app.id {
-                let _ = crate::discovery_and_os::pactl_command()
-                    .args(["move-sink-input", &id.to_string(), &restore_target])
-                    .output();
+                let _ = crate::discovery_and_os::pactl_run(&["move-sink-input", &id.to_string(), &restore_target]);
             }
         }
 
-        let status = match crate::discovery_and_os::pactl_command()
-            .args(["move-sink-input", &app.id.to_string(), "AudioShare_Ultra"])
-            .status()
-        {
-            Ok(status) => status,
-            Err(e) => {
-                let _ = restore_all_apps_to_default_sink_locked();
-                return Err(format!("Failed to move sink-input: {}", e));
-            }
-        };
+        let moved = crate::discovery_and_os::pactl_run(&[
+            "move-sink-input",
+            &app.id.to_string(),
+            "AudioShare_Ultra",
+        ]);
 
-        if status.success() {
+        if moved {
             // Only switch the capture source AFTER move-sink-input succeeded so
             // a failed route never leaves @DEFAULT_SOURCE@ stranded on an empty
             // null sink monitor. Snapshot the user's real default source first.
-            if let Ok(out) = crate::discovery_and_os::pactl_command()
-                .arg("get-default-source")
-                .output()
-            {
-                if out.status.success() {
-                    let prev = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !prev.is_empty() && prev != "AudioShare_Ultra.monitor" {
-                        *PREV_DEFAULT_SOURCE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(prev);
-                    }
+            if let Some(prev) = crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-source"]) {
+                if prev != "AudioShare_Ultra.monitor" {
+                    *PREV_DEFAULT_SOURCE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(prev);
                 }
             }
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["set-default-source", "AudioShare_Ultra.monitor"])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["set-default-source", "AudioShare_Ultra.monitor"]);
             if let Ok(mut routed) = ROUTED_SINK_INPUTS.lock() {
                 if !routed.contains(&app.id) {
                     routed.push(app.id);
@@ -1271,9 +1229,7 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         let (_, fallback_sink) = resolve_non_virtual_fallback_sink();
         let restore_target = fallback_sink.unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
         for id in &to_restore {
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["move-sink-input", &id.to_string(), &restore_target])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["move-sink-input", &id.to_string(), &restore_target]);
         }
         let prev_source = PREV_DEFAULT_SOURCE
             .lock()
@@ -1282,38 +1238,25 @@ fn restore_all_apps_to_default_sink_locked() -> String {
         // Always restore `@DEFAULT_SOURCE@` to the previously snapshotted real
         // microphone if it is still pointing at `AudioShare_Ultra.monitor`, even
         // if the isolated app already exited (`to_restore.is_empty()`).
-        let current_source_out = crate::discovery_and_os::pactl_command()
-            .arg("get-default-source")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let current_source_out =
+            crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-source"]);
         let mut clear_prev_source = false;
         if let Some(current_source) = current_source_out {
             if current_source == "AudioShare_Ultra.monitor" {
                 if let Some(prev) =
                     prev_source.filter(|s| !s.is_empty() && s != "AudioShare_Ultra.monitor")
                 {
-                    if crate::discovery_and_os::pactl_command()
-                        .args(["set-default-source", &prev])
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false)
-                    {
+                    if crate::discovery_and_os::pactl_run(&["set-default-source", &prev]) {
                         clear_prev_source = true;
                     }
-                } else if let Ok(out) = crate::discovery_and_os::pactl_command()
-                    .arg("get-default-sink")
-                    .output()
+                } else if let Some(sink) =
+                    crate::discovery_and_os::pactl_stdout_trimmed(&["get-default-sink"])
                 {
-                    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !sink.is_empty()
-                        && sink != "AudioShare_Ultra"
-                        && crate::discovery_and_os::pactl_command()
-                            .args(["set-default-source", &format!("{}.monitor", sink)])
-                            .output()
-                            .map(|o| o.status.success())
-                            .unwrap_or(false)
+                    if sink != "AudioShare_Ultra"
+                        && crate::discovery_and_os::pactl_run(&[
+                            "set-default-source",
+                            &format!("{}.monitor", sink),
+                        ])
                     {
                         clear_prev_source = true;
                     }
@@ -1328,9 +1271,7 @@ fn restore_all_apps_to_default_sink_locked() -> String {
                 .unwrap_or_else(|e| e.into_inner()) = None;
         }
         if let Some(module_id) = take_created_sink_module_id() {
-            let _ = crate::discovery_and_os::pactl_command()
-                .args(["unload-module", &module_id])
-                .output();
+            let _ = crate::discovery_and_os::pactl_run(&["unload-module", &module_id]);
         }
         "Restored: Capturing Full System Audio (All Applications)".into()
     }

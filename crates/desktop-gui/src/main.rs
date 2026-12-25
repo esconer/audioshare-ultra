@@ -332,7 +332,9 @@ struct AudioShareApp {
     update_status: updater::UpdateUiStatus,
     update_check_in_flight: bool,
     update_install_in_flight: bool,
+    update_check_handle: Option<std::thread::JoinHandle<()>>,
     update_install_handle: Option<std::thread::JoinHandle<()>>,
+    app_route_task_handle: Option<std::thread::JoinHandle<()>>,
     phone_mic_task_handle: Option<std::thread::JoinHandle<()>>,
     force_quit: bool,
     #[cfg(test)]
@@ -524,7 +526,9 @@ impl AudioShareApp {
             update_status: updater::UpdateUiStatus::Idle,
             update_check_in_flight: false,
             update_install_in_flight: false,
+            update_check_handle: None,
             update_install_handle: None,
+            app_route_task_handle: None,
             phone_mic_task_handle: None,
             force_quit: false,
             #[cfg(test)]

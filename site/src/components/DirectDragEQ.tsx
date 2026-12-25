@@ -92,6 +92,8 @@ export function DirectDragEQ(props: DirectDragEQProps) {
           class="w-full h-44 sm:h-48 touch-none cursor-crosshair block"
           onPointerMove={(e) => updateFromPointer(e.clientY)}
           onPointerUp={() => setDragging(null)}
+          onPointerCancel={() => setDragging(null)}
+          onLostPointerCapture={() => setDragging(null)}
           onPointerLeave={() => setDragging(null)}
         >
           <defs>
@@ -132,10 +134,35 @@ export function DirectDragEQ(props: DirectDragEQProps) {
           {/* Draggable hardware nodes */}
           {nodes().map((n) => (
             <g
-              class="cursor-grab active:cursor-grabbing"
+              role="slider"
+              tabindex={0}
+              aria-label={`${n.label} EQ band`}
+              aria-valuemin={-12}
+              aria-valuemax={12}
+              aria-valuenow={n.db}
+              aria-valuetext={`${n.db > 0 ? "+" : ""}${n.db} dB`}
+              class="cursor-grab active:cursor-grabbing focus:outline-none"
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 setDragging(n.id);
+              }}
+              onPointerCancel={() => setDragging(null)}
+              onLostPointerCapture={() => setDragging(null)}
+              onKeyDown={(e) => {
+                const step = e.shiftKey ? 3 : 1;
+                if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  props.onChange(n.id, Math.min(12, n.db + step));
+                } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  props.onChange(n.id, Math.max(-12, n.db - step));
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  props.onChange(n.id, -12);
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  props.onChange(n.id, 12);
+                }
               }}
             >
               <line x1={n.x} y1={dbToY(0)} x2={n.x} y2={n.y} stroke="var(--signal)" stroke-width="1.5" stroke-dasharray="2 2" />

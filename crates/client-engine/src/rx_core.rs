@@ -392,6 +392,7 @@ impl RxCore {
         self.burst_fifo.clear_when_quiescent();
         self.resampler.reset_clock_controller();
         self.clock_anchor.reset();
+        self.clock_pause_tracker.reset();
     }
 
     /// Prepare stream state immediately before reopening an audio output device.
@@ -407,6 +408,7 @@ impl RxCore {
     /// Returns whether an active stream was reset (so caller can drain stale UDP).
     pub fn finish_output_reopen(&mut self) -> bool {
         self.clock_anchor.reset();
+        self.clock_pause_tracker.reset();
         self.loss_window.reset();
         self.owd_tracker.reset();
         let was_initialized = self.stream_initialized;
@@ -459,6 +461,7 @@ impl RxCore {
         self.last_audio_rx_instant = None;
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
+        self.scan_shield_clean_windows = 0;
         self.last_spike_instant = None;
         self.clean_recovery_trim_until = None;
         self.medium_blackout_relock_until = None;
@@ -478,6 +481,7 @@ impl RxCore {
         self.late_drop_tracker.reset();
         self.last_played_codec_mode = None;
         self.clock_anchor.reset();
+        self.clock_pause_tracker.reset();
         clear_opus_ring_and_modes(&mut self.opus_ring, &mut self.slot_codec_mode);
         true
     }

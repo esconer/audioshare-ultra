@@ -2377,12 +2377,26 @@ impl PhoneMicReceiver {
                             .unwrap_or_else(|poison| poison.into_inner())
                             .clone();
                         key_version_seen = current_key_version;
+                        initialized = false;
+                        prebuffer_ready = false;
+                        dtx_silent = false;
+                        max_group_delay_ms = 0;
+                        last_target_depth = 0;
                         replay_window = ReplayWindow::default();
                         last_stream_epoch = 0;
                         superseded_epochs.clear();
                         last_phone_cfg_seq = 0;
                         last_phone_cfg_addr = None;
                         last_sender_addr = None;
+                        sequencer.reset();
+                        opus_decoder = None;
+                        opus_stream_active = false;
+                        for slot in &mut opus_ring {
+                            slot.clear();
+                        }
+                        resampler = ClockDriftResampler::new();
+                        voice_processor.reset_denoiser();
+                        feedback_window.reset(Instant::now());
                     }
                     // Size the decoupler target to cover at least one full OS
                     // callback period plus 3 subframes (7.5 ms) of network

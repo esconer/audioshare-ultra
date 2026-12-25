@@ -976,6 +976,9 @@ fn validated_opus_packet_frames(opus_pkt: &[u8]) -> Option<usize> {
 /// from Opus, so a later switch back cannot decode with stale history.
 pub struct OpusStreamDecoder {
     inner: OpusDecoder,
+    /// Pre-allocated spare decoder used for `delta > 24` speculative decodes so
+    /// the RX audio hot path never performs heap allocations or frees.
+    spare: OpusDecoder,
     /// Last sequence number whose payload reached the decoder.
     ///
     /// Opus/CELT keeps an MDCT overlap tail and leaky band-energy predictors,
@@ -989,15 +992,34 @@ pub struct OpusStreamDecoder {
 }
 
 impl OpusStreamDecoder {
-    /// Create a 48 kHz stereo decoder.
+    /// Create a 48 kHz stereo decoder (with a pre-allocated spare for zero-alloc
+    /// `delta > 24` speculative resets).
     pub fn new() -> Option<Self> {
-        OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
-            .ok()
-            .map(|inner| Self {
-                inner,
-                last_seq: None,
-                last_tail: None,
-            })
+        let inner = OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS).ok()?;
+        let spare = OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS).ok()?;
+        Some(Self {
+            inner,
+            spare,
+            last_seq: None,
+            last_tail: None,
+        })
+    }
+
+    /// Flush CELT MDCT overlap and band-energy predictors in place with zero heap
+    /// allocation by decoding two 10 ms CELT-only fullband stereo silence frames
+    /// (RFC 6716 config 30, stereo, 1 frame).
+    fn reset_decoder_in_place(dec: &mut OpusDecoder) -> bool {
+        const CELT_FB_10MS_STEREO_SILENCE: [u8; 3] = [0xF4, 0xFF, 0xFE];
+        let mut discard = [0.0f32; OPUS_FRAME_10MS_STEREO_SAMPLES];
+        for _ in 0..2 {
+            if dec
+                .decode(&CELT_FB_10MS_STEREO_SILENCE, OPUS_FRAME_10MS_FRAMES, &mut discard)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1043,14 +1065,15 @@ impl OpusStreamDecoder {
         }
     }
 
-    /// Reset CELT decoder state and sequence tracking on DTX wake or resync.
+    /// Reset CELT decoder state and sequence tracking on DTX wake or resync
+    /// in place with zero heap allocation.
     pub fn reset(&mut self) -> bool {
-        if let Some(fresh) = Self::new() {
-            *self = fresh;
-            true
-        } else {
-            false
+        let ok = Self::reset_decoder_in_place(&mut self.inner);
+        if ok {
+            self.last_seq = None;
+            self.last_tail = None;
         }
+        ok
     }
 
     /// Decode a tagged `[TAG_OPUS_RLD][opus packet...]` subframe.
@@ -1171,19 +1194,26 @@ impl OpusStreamDecoder {
                 return false;
             }
             if delta > 24 {
-                // Decode on a fresh decoder first so a failing payload cannot
-                // wipe the live CELT state or `last_seq`.
-                let prior_tail = self.last_tail;
-                let Some(mut fresh) = Self::new() else {
+                // Decode on the pre-allocated spare decoder first (zero heap
+                // allocation) so a failing payload cannot wipe live CELT state
+                // or `last_seq`.
+                if !Self::reset_decoder_in_place(&mut self.spare) {
                     return false;
-                };
-                if fresh.decode_subframe(encoded, out_f32) {
+                }
+                let ok = self
+                    .spare
+                    .decode(&encoded[1..], SUBFRAME_FRAMES, out_f32)
+                    .map(|frames| frames == SUBFRAME_FRAMES)
+                    .unwrap_or(false);
+                if ok {
+                    Self::sanitize_decoded_samples(out_f32);
+                    let prior_tail = self.last_tail;
+                    std::mem::swap(&mut self.inner, &mut self.spare);
                     if let Some((prev, last)) = prior_tail {
                         Self::smooth_hidden_gap_boundary(out_f32, prev, last);
-                        fresh.record_tail(out_f32);
                     }
-                    fresh.last_seq = Some(seq);
-                    *self = fresh;
+                    self.record_tail(out_f32);
+                    self.last_seq = Some(seq);
                     return true;
                 }
                 return false;
@@ -1306,18 +1336,26 @@ impl OpusStreamDecoder {
                 return None;
             }
             if delta > 24 {
-                // Decode on a fresh decoder first so a failing payload cannot
-                // wipe the live CELT state or `last_seq`.
-                let mut fresh = Self::new()?;
-                let frames = fresh.decode_frame(encoded, out_f32)?;
-                if let Some((prev, last)) = prior_tail {
-                    let samples = frames * CHANNELS;
-                    Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
-                    fresh.record_tail(&out_f32[..samples]);
+                // Decode on the pre-allocated spare decoder first (zero heap
+                // allocation) so a failing payload cannot wipe live CELT state
+                // or `last_seq`.
+                if !Self::reset_decoder_in_place(&mut self.spare) {
+                    return None;
                 }
+                let frames = self
+                    .spare
+                    .decode(&encoded[1..], max_frames, &mut out_f32[..max_frames * CHANNELS])
+                    .ok()?;
+                OpusFrameSize::from_frames(frames)?;
+                let samples = frames * CHANNELS;
+                Self::sanitize_decoded_samples(&mut out_f32[..samples]);
+                std::mem::swap(&mut self.inner, &mut self.spare);
+                if let Some((prev, last)) = prior_tail {
+                    Self::smooth_hidden_gap_boundary(&mut out_f32[..samples], prev, last);
+                }
+                self.record_tail(&out_f32[..samples]);
                 let subframes = frames / SUBFRAME_FRAMES;
-                fresh.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
-                *self = fresh;
+                self.last_seq = Some(seq.wrapping_add(subframes.saturating_sub(1) as u16));
                 return Some(frames);
             } else if delta > 1 {
                 had_hidden_gap = true;

@@ -1102,8 +1102,12 @@ impl HostEngine {
             .spawn(move || {
                 promote_thread_realtime();
 
-                fn query_default_monitor() -> Option<String> {
-                    if let Ok(out) = crate::discovery_and_os::pactl_command().arg("get-default-source").output() {
+                fn query_default_monitor(running: &AtomicBool) -> Option<String> {
+                    if let Some(out) = crate::discovery_and_os::pactl_output_with_timeout(
+                        &["get-default-source"],
+                        Duration::from_millis(500),
+                        Some(running),
+                    ) {
                         if out.status.success() {
                             let src = String::from_utf8_lossy(&out.stdout).trim().to_string();
                             if src == "AudioShare_Ultra.monitor" {
@@ -1111,31 +1115,33 @@ impl HostEngine {
                             }
                         }
                     }
-                    crate::discovery_and_os::pactl_command()
-                        .arg("get-default-sink")
-                        .output()
-                        .ok()
-                        .and_then(|o| {
-                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                            if s.is_empty() {
-                                None
-                            } else {
-                                Some(format!("{}.monitor", s))
-                            }
-                        })
+                    crate::discovery_and_os::pactl_output_with_timeout(
+                        &["get-default-sink"],
+                        Duration::from_millis(500),
+                        Some(running),
+                    )
+                    .and_then(|o| {
+                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}.monitor", s))
+                        }
+                    })
                 }
 
                 // Watch default-sink changes via event-driven `pactl subscribe`
                 // on a dedicated, non-real-time thread (joined cleanly when
                 // `_sink_monitor` drops). Never spawn `pactl` from the RT
                 // capture thread: a 10-100ms subprocess stall would drop audio.
-                let initial_monitor =
-                    query_default_monitor().unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
+                let initial_monitor = query_default_monitor(&capture_active)
+                    .unwrap_or_else(|| "@DEFAULT_MONITOR@".to_string());
+                let query_active = Arc::clone(&capture_active);
                 let _sink_monitor = crate::hal::LinuxPactlSubscribeMonitor::start(
                     Arc::clone(&capture_running),
                     Arc::clone(&capture_active),
                     initial_monitor,
-                    query_default_monitor,
+                    move || query_default_monitor(&query_active),
                 );
                 let latest_monitor = _sink_monitor.endpoint_name_handle();
                 let sink_generation = _sink_monitor.generation_handle();
@@ -1256,7 +1262,15 @@ impl HostEngine {
                                 && capture_active.load(Ordering::Relaxed)
                                 && capture_running.load(Ordering::Relaxed)
                             {
-                                std::thread::sleep(Duration::from_millis(50));
+                                let mut rem = Duration::from_millis(50);
+                                while !rem.is_zero()
+                                    && capture_active.load(Ordering::SeqCst)
+                                    && capture_running.load(Ordering::Relaxed)
+                                {
+                                    let step = rem.min(Duration::from_millis(25));
+                                    std::thread::sleep(step);
+                                    rem = rem.saturating_sub(step);
+                                }
                             }
                         }
                     }
@@ -1267,7 +1281,16 @@ impl HostEngine {
                     {
                         let backoff_ms =
                             (50u64 << consecutive_empty_exits.saturating_sub(1).min(6)).min(2_000);
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        let mut rem = Duration::from_millis(backoff_ms);
+                        while !rem.is_zero()
+                            && capture_active.load(Ordering::SeqCst)
+                            && capture_running.load(Ordering::Relaxed)
+                            && sink_generation.load(Ordering::Acquire) == generation
+                        {
+                            let step = rem.min(Duration::from_millis(25));
+                            std::thread::sleep(step);
+                            rem = rem.saturating_sub(step);
+                        }
                     }
                 }
 

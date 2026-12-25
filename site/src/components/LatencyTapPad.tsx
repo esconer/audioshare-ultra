@@ -8,9 +8,17 @@ export function LatencyTapPad() {
   const [btLit, setBtLit] = createSignal(false);
   const [soundEnabled, setSoundEnabled] = createSignal(true);
 
-  const timers: number[] = [];
+  const timers = new Set<number>();
+  const schedule = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timers.delete(id);
+      fn();
+    }, ms);
+    timers.add(id);
+  };
   onCleanup(() => {
     timers.forEach((id) => window.clearTimeout(id));
+    timers.clear();
   });
 
   const fireTrigger = () => {
@@ -19,22 +27,18 @@ export function LatencyTapPad() {
 
     if (m === "compare" || m === "ultra") {
       if (soundEnabled()) dspEngine.triggerLatencyClick(16.4, true);
-      const t1 = window.setTimeout(() => {
+      schedule(() => {
         setUltraLit(true);
-        const off = window.setTimeout(() => setUltraLit(false), 120);
-        timers.push(off);
+        schedule(() => setUltraLit(false), 120);
       }, 16);
-      timers.push(t1);
     }
 
     if (m === "compare" || m === "bt") {
       if (soundEnabled()) dspEngine.triggerLatencyClick(180, false);
-      const t2 = window.setTimeout(() => {
+      schedule(() => {
         setBtLit(true);
-        const off = window.setTimeout(() => setBtLit(false), 140);
-        timers.push(off);
+        schedule(() => setBtLit(false), 140);
       }, 180);
-      timers.push(t2);
     }
   };
 

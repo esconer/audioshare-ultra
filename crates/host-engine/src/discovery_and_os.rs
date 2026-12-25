@@ -506,9 +506,66 @@ pub(crate) fn pactl_command() -> Command {
     cmd
 }
 
+/// Run `pactl <args>` with a bounded timeout and optional cancellation flag so a
+/// wedged PipeWire/PulseAudio daemon can never hang `Drop` or UI shutdown threads.
+#[cfg(target_os = "linux")]
+pub(crate) fn pactl_output_with_timeout(
+    args: &[&str],
+    timeout: Duration,
+    running: Option<&AtomicBool>,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    const MAX_PACTL_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+    let mut child = pactl_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drain stdout concurrently on a helper thread so large outputs (e.g.
+    // `pactl list sink-inputs`) can never fill the OS pipe buffer and deadlock
+    // before `try_wait()` observes exit.
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_PACTL_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stdout = reader_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Some(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        if running.map(|r| !r.load(Ordering::Relaxed)).unwrap_or(false)
+            || Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = reader_handle {
+                let _ = h.join();
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(target_os = "linux")]
+const PACTL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_stdout(args: &[&str]) -> Option<String> {
-    let o = pactl_command().args(args).output().ok()?;
+    let o = pactl_output_with_timeout(args, PACTL_DEFAULT_TIMEOUT, None)?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -521,10 +578,8 @@ pub(crate) fn pactl_stdout_trimmed(args: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn pactl_run(args: &[&str]) -> bool {
-    pactl_command()
-        .args(args)
-        .status()
-        .map(|s| s.success())
+    pactl_output_with_timeout(args, PACTL_DEFAULT_TIMEOUT, None)
+        .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
@@ -2985,7 +3040,7 @@ impl HostVolumeMonitor {
                 .spawn(move || {
                     let mut last_os_volume: Option<u8> = None;
                     let sync_volume = || {
-                        if let Some(volume) = read_linux_master_volume() {
+                        if let Some(volume) = read_linux_master_volume(&run_clone) {
                             // Only overwrite the telemetry when the OS value
                             // itself changed. A GUI slider adjustment therefore
                             // persists until the user actually presses a system
@@ -3138,11 +3193,12 @@ fn run_linux_volume_subscribe_loop<FSpawn, FSync>(
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_master_volume() -> Option<u8> {
-    let mute = pactl_command()
-        .args(["get-sink-mute", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
+fn read_linux_master_volume(running: &AtomicBool) -> Option<u8> {
+    let mute = pactl_output_with_timeout(
+        &["get-sink-mute", "@DEFAULT_SINK@"],
+        Duration::from_millis(500),
+        Some(running),
+    )?;
     if !mute.status.success() {
         return None;
     }
@@ -3153,10 +3209,11 @@ fn read_linux_master_volume() -> Option<u8> {
         return Some(0);
     }
 
-    let volume = pactl_command()
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
+    let volume = pactl_output_with_timeout(
+        &["get-sink-volume", "@DEFAULT_SINK@"],
+        Duration::from_millis(500),
+        Some(running),
+    )?;
     if !volume.status.success() {
         return None;
     }

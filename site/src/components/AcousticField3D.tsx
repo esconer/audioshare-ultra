@@ -404,7 +404,22 @@ export function AcousticField3D(props: AcousticField3DProps) {
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("scroll", onScroll);
         window.removeEventListener("resize", onResize);
+        scene.traverse((obj: unknown) => {
+          const disposable = obj as {
+            geometry?: { dispose?: () => void };
+            material?: { dispose?: () => void } | Array<{ dispose?: () => void }>;
+          };
+          disposable.geometry?.dispose?.();
+          if (Array.isArray(disposable.material)) {
+            disposable.material.forEach((m) => m?.dispose?.());
+          } else {
+            disposable.material?.dispose?.();
+          }
+        });
         renderer?.dispose();
+        if (renderer?.domElement && renderer.domElement.parentNode === hostRef) {
+          hostRef.removeChild(renderer.domElement);
+        }
       });
     }
   );

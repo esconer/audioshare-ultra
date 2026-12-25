@@ -404,17 +404,13 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             candidate = usbHandoffAvailable.value
         ) ?: return false
 
+        val prevHostAddr = state.hostAddress
+        val prevPinCode = state.pinCode
         val port = UsbHandoffMonitor.extractPort(state.hostAddress)
         val targetAddr = candidate.toHostAddress(port)
         val cleanPin = state.pinCode.trim().ifEmpty {
             HostPinStore.getPin(prefs, targetAddr).trim()
         }
-
-        prefs.edit().putString("last_host_addr", targetAddr).apply()
-        if (cleanPin.isNotEmpty()) {
-            HostPinStore.savePin(prefs, targetAddr, cleanPin)
-        }
-        QuickConnectWidgetProvider.requestWidgetUpdate(context)
 
         runCatching {
             AudioEngineService.nativeSetStartupPreferences(
@@ -458,9 +454,20 @@ class AudioShareViewModel(app: Application) : AndroidViewModel(app) {
             true
         }.getOrDefault(false)
         if (!started) {
-            _uiState.update { it.copy(awaitingConnectResult = false) }
+            _uiState.update {
+                it.copy(
+                    hostAddress = prevHostAddr,
+                    pinCode = prevPinCode,
+                    awaitingConnectResult = false
+                )
+            }
             return false
         }
+        prefs.edit().putString("last_host_addr", targetAddr).apply()
+        if (cleanPin.isNotEmpty()) {
+            HostPinStore.savePin(prefs, targetAddr, cleanPin)
+        }
+        QuickConnectWidgetProvider.requestWidgetUpdate(context)
         usbHandoffMonitor.clearAvailableCandidate()
         return true
     }

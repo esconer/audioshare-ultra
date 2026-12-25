@@ -86,12 +86,19 @@ class StudioDspEngine {
     return this.running;
   }
 
-  public start(bass: number, mid: number, air: number, panX: number, distNorm: number): boolean {
+  public start(
+    bass: number,
+    mid: number,
+    air: number,
+    panX: number,
+    distNorm: number,
+    crossfeed = false
+  ): boolean {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return false;
 
     this.setEQ(bass, mid, air);
-    this.setStage(panX, distNorm);
+    this.setStage(panX, distNorm, crossfeed);
 
     if (this.running) return true;
     this.running = true;

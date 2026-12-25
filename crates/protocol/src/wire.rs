@@ -336,6 +336,9 @@ impl HostStatePacket {
         if buf.len() != HOST_STATE_LEN || &buf[0..8] != HOST_STATE_MAGIC {
             return None;
         }
+        if (buf[10] & !HOST_STATE_FLAG_GAMING_LOCK) != 0 || buf[11] != 0 {
+            return None;
+        }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];
         auth_tag.copy_from_slice(&buf[HOST_STATE_BODY_LEN..HOST_STATE_LEN]);
         Some(Self {
@@ -437,6 +440,9 @@ impl MicConfigPacket {
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() != MIC_CONFIG_LEN || &buf[0..8] != MIC_CONFIG_MAGIC {
+            return None;
+        }
+        if (buf[10] & !(MIC_CONFIG_FLAG_RNNOISE | MIC_CONFIG_FLAG_FROM_HOST)) != 0 || buf[11] != 0 {
             return None;
         }
         let mut auth_tag = [0u8; AEAD_TAG_LEN];

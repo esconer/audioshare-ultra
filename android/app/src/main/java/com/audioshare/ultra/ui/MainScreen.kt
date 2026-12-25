@@ -1119,13 +1119,18 @@ private fun MainScreenContent(
         }
     }
 
+    var autoUsbPermPromptedTarget by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(
         state.isConnected,
         state.awaitingConnectResult,
         state.hostAddress,
         autoUsbHandoffEnabled,
-        usbHandoffCandidate
+        usbHandoffCandidate,
+        hasLocalNetworkPerm
     ) {
+        if (usbHandoffCandidate == null || hasLocalNetworkPerm) {
+            autoUsbPermPromptedTarget = null
+        }
         if (state.awaitingConnectResult) return@LaunchedEffect
         val eligible = UsbHandoffMonitor.shouldAutoTriggerHandoff(
             currentHostAddress = state.hostAddress,
@@ -1133,8 +1138,35 @@ private fun MainScreenContent(
             autoEnabled = autoUsbHandoffEnabled,
             candidate = usbHandoffCandidate
         )
-        if (eligible != null && vm.triggerUsbFastHandoff(context)) {
-            snackbarHostState.showSnackbar("Auto-switched to ${eligible.displayLabel}")
+        if (eligible != null) {
+            val targetAddr = eligible.toHostAddress(
+                UsbHandoffMonitor.extractPort(state.hostAddress)
+            )
+            if (!MainActivity.isLoopbackAddress(targetAddr) &&
+                !AudioEngineService.isLoopbackHost(targetAddr) &&
+                Build.VERSION.SDK_INT >= MainActivity.API_LEVEL_ANDROID_17 &&
+                !MainActivity.hasLocalNetworkPermission(context)
+            ) {
+                if (autoUsbPermPromptedTarget != targetAddr) {
+                    autoUsbPermPromptedTarget = targetAddr
+                    val cleanPin = state.pinCode.trim().ifEmpty {
+                        HostPinStore.getPin(prefs, targetAddr).trim()
+                    }
+                    hasLocalNetworkPerm = false
+                    vm.update {
+                        it.copy(
+                            pendingLocalNetworkAction = PendingLocalNetworkAction.Connect(
+                                targetAddr,
+                                true,
+                                cleanPin
+                            )
+                        )
+                    }
+                    localNetworkPermLauncher.launch(MainActivity.PERMISSION_ACCESS_LOCAL_NETWORK)
+                }
+            } else if (vm.triggerUsbFastHandoff(context)) {
+                snackbarHostState.showSnackbar("Switching to ${eligible.displayLabel}...")
+            }
         }
     }
 

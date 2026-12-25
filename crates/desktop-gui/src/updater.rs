@@ -418,12 +418,11 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {e}"))?;
+fn sha256_reader_hex<R: Read>(reader: &mut R) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = match file.read(&mut buf) {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -432,6 +431,11 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {e}"))?;
+    sha256_reader_hex(&mut file)
 }
 
 // ---------------------------------------------------------------------------
@@ -884,11 +888,16 @@ fn curl_command() -> Result<Command, String> {
         let curl_path = windows_system32_binary("curl.exe")?;
         let mut cmd = Command::new(curl_path);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Must be argv[1] so curl ignores any user-writable .curlrc / _curlrc.
+        cmd.arg("-q");
         Ok(cmd)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(Command::new("curl"))
+        let mut cmd = Command::new("curl");
+        // Must be argv[1] so curl ignores any user-writable .curlrc.
+        cmd.arg("-q");
+        Ok(cmd)
     }
 }
 
@@ -1004,7 +1013,7 @@ fn run_curl_streaming<W: Write + Send + 'static>(
 
 fn create_exclusive_temp_file(path: &Path) -> Result<File, String> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1019,7 +1028,22 @@ pub(crate) fn create_exclusive_temp_file_for_test(path: &Path) -> Result<File, S
     create_exclusive_temp_file(path)
 }
 
-pub(crate) fn fetch_latest_manifest(current_version: &str) -> Result<UpdateCheckOutcome, String> {
+#[cfg(test)]
+mod updater_security_tests {
+    use super::*;
+
+    #[test]
+    fn curl_command_passes_dash_q_as_first_arg() {
+        let cmd = curl_command().expect("curl_command should succeed");
+        let first = cmd.get_args().next().and_then(|a| a.to_str());
+        assert_eq!(first, Some("-q"), "-q must be argv[1] to ignore .curlrc");
+    }
+}
+
+pub(crate) fn fetch_latest_manifest(
+    current_version: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<UpdateCheckOutcome, String> {
     if !is_pinned_release_url(LATEST_MANIFEST_URL) {
         return Err("Manifest URL failed pinning check.".into());
     }
@@ -1038,7 +1062,7 @@ pub(crate) fn fetch_latest_manifest(current_version: &str) -> Result<UpdateCheck
         LATEST_MANIFEST_URL,
     ]);
 
-    let (bytes, _) = run_curl_streaming(cmd, Vec::new(), MAX_MANIFEST_BYTES as u64, None)
+    let (bytes, _) = run_curl_streaming(cmd, Vec::new(), MAX_MANIFEST_BYTES as u64, cancel)
         .map_err(|e| format!("Update check failed: {e}"))?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err("Update manifest exceeds maximum allowed size.".into());
@@ -1161,21 +1185,29 @@ pub(crate) fn download_and_apply_update(
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Failed flushing downloaded update: {e}"));
     }
-    drop(tmp_file);
 
-    let meta = fs::symlink_metadata(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to stat downloaded update: {e}")
-    })?;
+    // Verify metadata, size, and SHA-256 directly on the open file descriptor
+    // so a same-user swap at `tmp_path` cannot introduce a TOCTOU race.
+    let meta = match tmp_file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to stat downloaded update: {e}"));
+        }
+    };
     if !meta.file_type().is_file() {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err("Downloaded update temp path is not a regular file.".into());
     }
     if written == 0 || meta.len() == 0 || meta.len() > MAX_BINARY_BYTES {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err("Downloaded update has invalid file size.".into());
     }
     if meta.len() != asset.size {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "Downloaded size mismatch (expected {} bytes, got {} bytes).",
@@ -1184,10 +1216,21 @@ pub(crate) fn download_and_apply_update(
         ));
     }
 
-    let actual_sha256 = sha256_file_hex(&tmp_path).inspect_err(|_| {
+    if let Err(e) = std::io::Seek::seek(&mut tmp_file, std::io::SeekFrom::Start(0)) {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
-    })?;
+        return Err(format!("Failed seeking downloaded update for SHA-256: {e}"));
+    }
+    let actual_sha256 = match sha256_reader_hex(&mut tmp_file) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
     if !actual_sha256.eq_ignore_ascii_case(&asset.sha256) {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(
             "SHA-256 verification failed! Downloaded file was discarded without modifying the app."
@@ -1196,12 +1239,14 @@ pub(crate) fn download_and_apply_update(
     }
 
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err("Update cancelled during shutdown.".into());
     }
 
     match cap {
         InstallCapability::StandaloneWindowsExe(_) => {
+            drop(tmp_file);
             let old_path = target.with_extension("exe.old");
             let _ = fs::remove_file(&old_path);
             fs::rename(target, &old_path).map_err(|e| {
@@ -1222,19 +1267,15 @@ pub(crate) fn download_and_apply_update(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let check = fs::symlink_metadata(&tmp_path).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    format!("Failed to verify temporary AppImage before chmod: {e}")
-                })?;
-                if !check.file_type().is_file() {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err("Temporary AppImage path is not a regular file.".into());
-                }
-                if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
+                // Apply executable mode on the open file descriptor (fchmod)
+                // rather than by path to eliminate the chmod TOCTOU window.
+                if let Err(e) = tmp_file.set_permissions(fs::Permissions::from_mode(0o755)) {
+                    drop(tmp_file);
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!("Failed to mark updated AppImage executable: {e}"));
                 }
             }
+            drop(tmp_file);
             fs::rename(&tmp_path, target).map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
                 format!("Failed to replace AppImage atomically: {e}")

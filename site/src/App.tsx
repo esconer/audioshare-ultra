@@ -140,7 +140,7 @@ export function App() {
       setAudioActive(false);
     } else {
       const dist = Math.min(1, Math.hypot(stageX(), stageY()));
-      const ok = dspEngine.start(bass(), mid(), air(), stageX(), dist);
+      const ok = dspEngine.start(bass(), mid(), air(), stageX(), dist, crossfeed());
       setAudioActive(ok);
     }
   };
@@ -259,8 +259,18 @@ export function App() {
       })
         .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
         .then((data) => {
+          const toSafeHttpsUrl = (raw: unknown): string | null => {
+            if (typeof raw !== "string") return null;
+            try {
+              const u = new URL(raw);
+              return u.protocol === "https:" ? u.href : null;
+            } catch {
+              return null;
+            }
+          };
           if (typeof data.tag_name === "string") setReleaseTag(data.tag_name);
-          if (typeof data.html_url === "string") setReleasePageUrl(data.html_url);
+          const safeReleaseUrl = toSafeHttpsUrl(data.html_url);
+          if (safeReleaseUrl) setReleasePageUrl(safeReleaseUrl);
           if (data.published_at) {
             const dt = new Date(data.published_at).toLocaleDateString(undefined, {
               year: "numeric",
@@ -277,9 +287,10 @@ export function App() {
                 const found = assets.find(
                   (a: { name?: string }) => typeof a.name === "string" && art.matcher(a.name)
                 );
-                if (found?.browser_download_url) {
+                const safeDownloadUrl = toSafeHttpsUrl(found?.browser_download_url);
+                if (safeDownloadUrl && typeof found?.name === "string") {
                   map[art.slot] = {
-                    url: found.browser_download_url,
+                    url: safeDownloadUrl,
                     name: found.name,
                     size: formatBytes(found.size || 0),
                   };
@@ -324,17 +335,93 @@ export function App() {
     return `${magic}  ${flags}  ${eqHex}  FF`;
   });
 
+  const attachDialogFocusTrap = (dialogId: string) => {
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusableSel =
+      'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])';
+    const focusFirst = () => {
+      const root = document.getElementById(dialogId);
+      const first = root?.querySelector<HTMLElement>(focusableSel);
+      first?.focus();
+    };
+    const rafId = window.requestAnimationFrame(focusFirst);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const root = document.getElementById(dialogId);
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>(focusableSel)).filter(
+        (el) => el.offsetParent !== null
+      );
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !root.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !root.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("keydown", onKeyDown);
+      prevFocused?.focus();
+    };
+  };
+
+  createEffect(
+    () => mobileMenuOpen(),
+    (open) => {
+      if (!open) return;
+      const cleanup = attachDialogFocusTrap("mobile-drawer");
+      onCleanup(cleanup);
+    }
+  );
+
+  createEffect(
+    () => lightboxShot() !== null,
+    (open) => {
+      if (!open) return;
+      const cleanup = attachDialogFocusTrap("lightbox");
+      onCleanup(cleanup);
+    }
+  );
+
   const switchGalleryTab = (tab: "desktop" | "android") => {
     setGalleryTab(tab);
     setSelectedShotId(tab === "desktop" ? DESKTOP_SHOTS[0].id : ANDROID_SHOTS[1].id);
   };
 
   const copyCmd = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard?.writeText(text);
-    } catch {
-      // fallback
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
     }
+    if (!copied && typeof document !== "undefined") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) return;
     setCopiedId(id);
     window.setTimeout(() => {
       if (copiedId() === id) setCopiedId(null);
@@ -464,6 +551,8 @@ export function App() {
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open menu"
+              aria-expanded={mobileMenuOpen() ? "true" : "false"}
+              aria-controls="mobile-drawer"
               class="lg:hidden h-8 w-8 border border-[var(--line-strong)] font-mono text-xs flex items-center justify-center cursor-pointer"
             >
               ≡
@@ -475,11 +564,15 @@ export function App() {
       {/* Mobile Drawer */}
       <Show when={mobileMenuOpen()}>
         <div
+          aria-hidden="true"
           class="fixed inset-0 z-50 bg-black/70"
           onClick={() => setMobileMenuOpen(false)}
         />
         <aside
           id="mobile-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
           class="fixed top-0 right-0 z-50 h-dvh w-72 max-w-[85vw] bg-[var(--bg)] border-l border-[var(--line-strong)] p-5 flex flex-col justify-between"
         >
           <div>
@@ -487,6 +580,7 @@ export function App() {
               <span class="text-[var(--signal)] font-bold">STUDIO BENCH</span>
               <button
                 type="button"
+                aria-label="Close navigation menu"
                 onClick={() => setMobileMenuOpen(false)}
                 class="h-8 w-8 border border-[var(--line-strong)] cursor-pointer"
               >
@@ -1378,6 +1472,7 @@ export function App() {
             id="lightbox"
             role="dialog"
             aria-modal="true"
+            aria-label={shot().title}
             class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85"
             onClick={(e) => {
               if (e.target === e.currentTarget) setLightboxShot(null);
@@ -1392,6 +1487,7 @@ export function App() {
                 <div class="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    aria-label="Previous screenshot"
                     onClick={() => stepShot(-1)}
                     class="h-8 px-2.5 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer text-xs"
                   >
@@ -1399,6 +1495,7 @@ export function App() {
                   </button>
                   <button
                     type="button"
+                    aria-label="Next screenshot"
                     onClick={() => stepShot(1)}
                     class="h-8 px-2.5 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer text-xs"
                   >
@@ -1407,6 +1504,7 @@ export function App() {
                   <button
                     id="lightbox-close"
                     type="button"
+                    aria-label="Close screenshot lightbox"
                     onClick={() => setLightboxShot(null)}
                     class="h-8 w-8 border border-[var(--line-strong)] hover:border-[var(--signal)] cursor-pointer"
                   >

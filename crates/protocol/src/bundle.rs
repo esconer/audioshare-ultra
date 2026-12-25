@@ -496,10 +496,12 @@ impl SubframeBundleAccumulator {
             return Err(BundleError::ExceedsMtu);
         }
 
+        let target_limit = self.target_mode.subframe_count().min(MAX_BUNDLE_SUBFRAMES);
+
         if self.count > 0 {
             let mode_changed = mode_tag != self.mode_tag;
             let seq_discontinuous = seq != self.last_seq.wrapping_add(1);
-            let full_capacity = self.count >= MAX_BUNDLE_SUBFRAMES;
+            let full_capacity = self.count >= target_limit;
             let would_overflow = self.would_exceed_mtu(payload.len());
 
             if mode_changed || seq_discontinuous || full_capacity || would_overflow {
@@ -510,7 +512,6 @@ impl SubframeBundleAccumulator {
         }
 
         self.stage_subframe(seq, mode_tag, payload, now_us);
-        let target_limit = self.target_mode.subframe_count().min(MAX_BUNDLE_SUBFRAMES);
         if self.count >= target_limit {
             self.flush(out)
         } else {
@@ -526,6 +527,29 @@ mod tests {
     use crate::wire::{CodecMode, WireHeader, HEADER_AAD_LEN};
     use std::hint::black_box;
     use std::time::Instant;
+
+    #[test]
+    fn lowering_target_mode_to_single_never_emits_oversized_bundle() {
+        let mut acc = SubframeBundleAccumulator::new(BundleMode::Dual);
+        let mut out = [0u8; MAX_BUNDLE_PAYLOAD];
+        // Stage seq=1 under Dual mode.
+        assert_eq!(acc.push(1, 0x05, &[0x11; 20], 1000, &mut out).unwrap(), None);
+        assert_eq!(acc.len(), 1);
+        // Lower target mode to Single before next push.
+        acc.set_target_mode(BundleMode::Single);
+        // Next push must flush seq=1 alone (count=1) and stage seq=2.
+        let f1 = acc.push(2, 0x05, &[0x22; 20], 3500, &mut out).unwrap().unwrap();
+        assert_eq!(f1.base_seq, 1);
+        assert_eq!(f1.count, 1);
+        assert_eq!(acc.len(), 1);
+        // Following contiguous push must flush seq=2 alone (count=1), never a 2-subframe bundle.
+        let f2 = acc.push(3, 0x05, &[0x33; 20], 6000, &mut out).unwrap().unwrap();
+        assert_eq!(f2.base_seq, 2);
+        assert_eq!(f2.count, 1);
+        let f3 = acc.flush(&mut out).unwrap().unwrap();
+        assert_eq!(f3.base_seq, 3);
+        assert_eq!(f3.count, 1);
+    }
 
     #[test]
     fn mtu_constant_fits_wire_v3_encrypted() {
