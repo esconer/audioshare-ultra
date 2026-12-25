@@ -6858,8 +6858,19 @@ fn w2_h6_1_adb_usb_watcher_drop_joins_active_session_threads_before_returning() 
     use std::net::{Ipv4Addr, TcpStream, UdpSocket};
     use std::time::{Duration, Instant};
 
-    let udp_sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback UDP sink");
-    let port = udp_sink.local_addr().unwrap().port();
+    let (udp_sink, port) = {
+        let mut chosen = None;
+        for _ in 0..16 {
+            let candidate_udp =
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback UDP sink");
+            let candidate_port = candidate_udp.local_addr().unwrap().port();
+            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, candidate_port)).is_ok() {
+                chosen = Some((candidate_udp, candidate_port));
+                break;
+            }
+        }
+        chosen.expect("find ephemeral port free on both UDP and TCP")
+    };
     udp_sink
         .set_read_timeout(Some(Duration::from_millis(350)))
         .unwrap();
