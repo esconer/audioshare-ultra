@@ -693,7 +693,7 @@ fn exp_n4_pc_speaker_bleed_ducking() {
 #[test]
 fn test_quiet_android_hal_speech_in_noise_rnnoise_and_input_boost() {
     use audioshare_host_engine::virtual_mic::{
-        apply_mic_input_gain_in_place, PhoneMicVoiceProcessor,
+        soft_limit_pre_rnnoise_in_place, MicInputGainSmoother, PhoneMicVoiceProcessor,
     };
     use audioshare_protocol::dsp::TruePeakLimiter;
 
@@ -711,6 +711,7 @@ fn test_quiet_android_hal_speech_in_noise_rnnoise_and_input_boost() {
     let run_scenario = |input_scale_db: f32, boost_db: i8, rnnoise_on: bool| -> QuietHalMetrics {
         let mut gate = MicRumbleAndNoiseGate::new();
         let mut vp = PhoneMicVoiceProcessor::new();
+        let mut gain_smoother = MicInputGainSmoother::new();
         let mut limiter = TruePeakLimiter::new(6.0);
 
         let sr = 48_000usize;
@@ -768,7 +769,11 @@ fn test_quiet_android_hal_speech_in_noise_rnnoise_and_input_boost() {
 
             if rnnoise_on {
                 gate.process_highpass_only(&mut buf);
-                apply_mic_input_gain_in_place(&mut buf, boost_db);
+                let boost_active = boost_db > 0 || gain_smoother.current_gain() > 1.0 + 1e-6;
+                gain_smoother.apply_in_place(&mut buf, boost_db);
+                if boost_active {
+                    soft_limit_pre_rnnoise_in_place(&mut buf);
+                }
                 vp.process_stereo_in_place(&mut buf, true, false, false);
                 let vad = vp.last_vad_prob();
                 gate.process_gate_and_agc(
@@ -782,9 +787,9 @@ fn test_quiet_android_hal_speech_in_noise_rnnoise_and_input_boost() {
                     vad_count += 1;
                 }
             } else {
-                if boost_db > 0 {
+                if boost_db > 0 || gain_smoother.current_gain() > 1.0 + 1e-6 {
                     gate.process_highpass_only(&mut buf);
-                    apply_mic_input_gain_in_place(&mut buf, boost_db);
+                    gain_smoother.apply_in_place(&mut buf, boost_db);
                     gate.process_gate_and_agc(
                         &mut buf,
                         MicPickupMode::Auto,

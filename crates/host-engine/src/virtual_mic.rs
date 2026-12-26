@@ -22,9 +22,10 @@ use audioshare_protocol::sequencer::{
     ZeroJitterSequencer, RING_SLOTS, STATUS_EMPTY, STATUS_HEALED_BY_FEC, STATUS_PRIMARY_LOSSLESS,
 };
 pub use audioshare_protocol::sync_and_eq::{
-    apply_mic_input_gain_in_place, mic_input_gain_db_to_linear, MicPickupMode,
-    MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB, MIC_GATE_THRESHOLD_MIN_DB,
-    MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB, MIC_INPUT_GAIN_MIN_DB,
+    apply_mic_input_gain_in_place, mic_input_gain_db_to_linear, MicInputGainSmoother,
+    MicPickupMode, MIC_GATE_THRESHOLD_DEFAULT_DB, MIC_GATE_THRESHOLD_MAX_DB,
+    MIC_GATE_THRESHOLD_MIN_DB, MIC_INPUT_GAIN_DEFAULT_DB, MIC_INPUT_GAIN_MAX_DB,
+    MIC_INPUT_GAIN_MIN_DB,
 };
 use audioshare_protocol::sync_and_eq::GroupSyncEstimator;
 use audioshare_protocol::wire::{
@@ -699,6 +700,32 @@ fn to_rnnoise_pcm(s: f32) -> f32 {
     (sanitize_audio_sample(s) * RNNOISE_PCM_SCALE).clamp(-32768.0, 32767.0)
 }
 
+/// Knee threshold for gentle pre-RNNoise soft-knee saturation.
+/// Signals at or below `0.75` (~-2.5 dBFS) pass through bit-exact unchanged.
+const PRE_RNNOISE_SOFT_KNEE: f32 = 0.75;
+/// Asymptotic ceiling below `1.0` so `to_rnnoise_pcm` never brickwall-clips at `±1.0`.
+const PRE_RNNOISE_SOFT_CEILING: f32 = 0.985;
+const PRE_RNNOISE_SOFT_HEADROOM: f32 = PRE_RNNOISE_SOFT_CEILING - PRE_RNNOISE_SOFT_KNEE;
+
+/// Gentle soft-knee saturator applied after pre-RNNoise input boost when boost is active.
+///
+/// Bit-exact identity for `|s| <= 0.75`; smoothly compresses hot peaks toward `0.985` via
+/// `knee + headroom * tanh((|s| - knee) / headroom)` to preserve waveform curvature for
+/// RNNoise instead of flat-top brickwall clipping at `±1.0`.
+#[inline]
+pub fn soft_limit_pre_rnnoise_in_place(samples: &mut [f32]) {
+    for sample in samples.iter_mut() {
+        let s = *sample;
+        let abs = s.abs();
+        if abs > PRE_RNNOISE_SOFT_KNEE {
+            let compressed = PRE_RNNOISE_SOFT_KNEE
+                + PRE_RNNOISE_SOFT_HEADROOM
+                    * ((abs - PRE_RNNOISE_SOFT_KNEE) / PRE_RNNOISE_SOFT_HEADROOM).tanh();
+            *sample = compressed.copysign(s);
+        }
+    }
+}
+
 #[inline]
 fn from_rnnoise_pcm(y: f32) -> f32 {
     if y.is_finite() {
@@ -748,6 +775,7 @@ pub struct PhoneMicVoiceProcessor {
     ptt_ramp_pos: u16,
     pending_vad_prob: f32,
     last_vad_prob: f32,
+    input_gain_smoother: MicInputGainSmoother,
 }
 
 impl PhoneMicVoiceProcessor {
@@ -765,6 +793,7 @@ impl PhoneMicVoiceProcessor {
             ptt_ramp_pos: PTT_RAMP_FRAMES,
             pending_vad_prob: 0.0,
             last_vad_prob: 0.0,
+            input_gain_smoother: MicInputGainSmoother::new(),
         }
     }
 
@@ -1364,11 +1393,20 @@ fn push_one_subframe(
     if mode == PhoneRxRoutingMode::VirtualMicForCalls {
         if rnnoise_enabled {
             // Run only the 80 Hz rumble HPF before RNNoise so quiet far-field
-            // speech is never pre-chopped; apply optional pre-RNNoise input boost
-            // (bit-exact no-op when 0 dB), then adaptive gate + VAD-guided AGC
+            // speech is never pre-chopped; apply smoothed optional pre-RNNoise
+            // input boost (bit-exact no-op when 0 dB and settled at unity),
+            // gently soft-limit hot boosted peaks so `to_rnnoise_pcm` never
+            // brickwall-clips at ±1.0, then adaptive gate + VAD-guided AGC
             // after RNNoise (frozen when PTT is muted).
             mic_gate.process_highpass_only(&mut frame);
-            apply_mic_input_gain_in_place(&mut frame, input_gain_db);
+            let boost_active = input_gain_db > MIC_INPUT_GAIN_MIN_DB
+                || voice_processor.input_gain_smoother.current_gain() > 1.0 + 1e-6;
+            voice_processor
+                .input_gain_smoother
+                .apply_in_place(&mut frame, input_gain_db);
+            if boost_active {
+                soft_limit_pre_rnnoise_in_place(&mut frame);
+            }
             voice_processor.process_stereo_in_place(
                 &mut frame,
                 true,
@@ -1386,9 +1424,13 @@ fn push_one_subframe(
                 mic_gate.apply_frozen_gain(&mut frame);
             }
         } else {
-            if input_gain_db > MIC_INPUT_GAIN_MIN_DB {
+            let boost_active = input_gain_db > MIC_INPUT_GAIN_MIN_DB
+                || voice_processor.input_gain_smoother.current_gain() > 1.0 + 1e-6;
+            if boost_active {
                 mic_gate.process_highpass_only(&mut frame);
-                apply_mic_input_gain_in_place(&mut frame, input_gain_db);
+                voice_processor
+                    .input_gain_smoother
+                    .apply_in_place(&mut frame, input_gain_db);
                 if !ptt_mode_enabled || ptt_active {
                     mic_gate.process_gate_and_agc(&mut frame, pickup_mode, gate_threshold_db, None);
                 } else if !voice_processor.is_ptt_fully_muted() {
@@ -5355,6 +5397,204 @@ mod tests {
         assert!(
             p_hot.is_finite() && p_hot <= 1.0,
             "TruePeakLimiter(6.0) must keep boosted loud transients unclipped (peak={p_hot:.4})"
+        );
+    }
+
+    #[test]
+    fn test_pre_rnnoise_soft_limit_prevents_brickwall_clipping() {
+        // 1. Bit-exact identity for quiet/normal signals |s| <= 0.75 (including -0.0).
+        let quiet = [-0.0f32, 0.0, 0.25, -0.5, 0.75, -0.75];
+        let mut buf = quiet;
+        soft_limit_pre_rnnoise_in_place(&mut buf);
+        for (a, b) in buf.iter().zip(quiet.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Hot boosted speech (amp = 0.25 at +24 dB) is smoothly soft-limited below 0.99
+        //    with zero flat-top brickwall saturation at ±1.0.
+        let mut smoother = MicInputGainSmoother::new();
+        let mut peak_pre_rnnoise = 0.0f32;
+        let mut brickwall_hits = 0usize;
+        let mut phase = 0.0f32;
+        for sf in 0..40usize {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let t = (sf * SUBFRAME_FRAMES + i) as f32 / 48_000.0;
+                let env = 0.65 + 0.35 * (2.0 * core::f32::consts::PI * 5.0 * t).sin();
+                let s = 0.25
+                    * env
+                    * (0.60 * phase.sin() + 0.25 * (phase * 2.0).sin() + 0.15 * (phase * 3.0).sin());
+                phase += 2.0 * core::f32::consts::PI * 180.0 / 48_000.0;
+                frame[i * 2] = s;
+                frame[i * 2 + 1] = s;
+            }
+            smoother.apply_in_place(&mut frame, 24);
+            soft_limit_pre_rnnoise_in_place(&mut frame);
+            for &s in &frame {
+                assert!(s.is_finite());
+                if s.abs() > peak_pre_rnnoise {
+                    peak_pre_rnnoise = s.abs();
+                }
+                if s.abs() >= 0.9999 {
+                    brickwall_hits += 1;
+                }
+            }
+        }
+        assert!(
+            peak_pre_rnnoise > 0.75 && peak_pre_rnnoise <= 0.99,
+            "pre-RNNoise soft-limited peak must be in (0.75, 0.99], got {peak_pre_rnnoise:.5}"
+        );
+        assert_eq!(
+            brickwall_hits, 0,
+            "hot +24 dB boosted speech must not brickwall-clip at ±1.0"
+        );
+
+        // 3. End-to-end through push_one_subframe with RNNoise ON at +24 dB:
+        //    output stays finite and strictly free of flat-top ±1.0 clipping.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
+        let mut limiter = TruePeakLimiter::new(6.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq = 0u16;
+        let mut rng = 1u32;
+        let mut e2e_brickwall_hits = 0usize;
+        phase = 0.0;
+        for sf in 0..40u16 {
+            let mut frame = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let s = 0.25 * phase.sin();
+                phase += 2.0 * core::f32::consts::PI * 220.0 / 48_000.0;
+                frame[i * 2] = s;
+                frame[i * 2 + 1] = s;
+            }
+            seq.push_primary(sf, &frame);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Raw,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                24,
+                &mut vp,
+                true,
+                false,
+                false,
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            if mic_fifo.pop_exact_or_dither(&mut out, &mut rng) {
+                for &s in &out {
+                    assert!(s.is_finite());
+                    if s.abs() >= 0.9999 {
+                        e2e_brickwall_hits += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(e2e_brickwall_hits, 0);
+    }
+
+    #[test]
+    fn test_push_one_subframe_input_boost_step_no_click() {
+        let make_sine = |start_frame: usize| -> [f32; SUBFRAME_STEREO_SAMPLES] {
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            for i in 0..SUBFRAME_FRAMES {
+                let phase =
+                    2.0 * core::f32::consts::PI * 440.0 * ((start_frame + i) as f32) / 48_000.0;
+                let s = 0.05 * phase.sin();
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            out
+        };
+
+        // Baseline unsmoothed jump at subframe boundary for comparison.
+        let sf0_raw = make_sine(0);
+        let mut sf1_raw = make_sine(SUBFRAME_FRAMES);
+        apply_mic_input_gain_in_place(&mut sf1_raw, 18);
+        let unsmoothed_delta = (sf1_raw[0] - sf0_raw[(SUBFRAME_FRAMES - 1) * 2]).abs();
+
+        // Run through push_one_subframe (Raw mode, RNNoise off) stepping 0 dB -> +18 dB.
+        let mut seq = ZeroJitterSequencer::new();
+        let mut mic_gate = audioshare_protocol::sync_and_eq::MicRumbleAndNoiseGate::new();
+        let mut vp = PhoneMicVoiceProcessor::new();
+        let mut ducker = SpeakerBleedDucker::new(audioshare_protocol::SAMPLE_RATE as f32);
+        let mut limiter = TruePeakLimiter::new(6.0);
+        let mut resampler = ClockDriftResampler::new();
+        let mut resampled_out = [0.0f32; SUBFRAME_STEREO_SAMPLES * 2];
+        let mic_fifo = BurstDecouplerRing::new();
+        let mut opus_decoder = None;
+        let mut opus_ring = vec![OpusPacketSlot::EMPTY; RING_SLOTS];
+        let mut opus_stream_active = false;
+        let peak = AtomicU64::new(0);
+        let chirp = AtomicU64::new(0);
+        let mut next_seq = 0u16;
+        let mut rng = 1u32;
+
+        let mut prev_tail = 0.0f32;
+        let mut smoothed_boundary_delta = 0.0f32;
+        for sf in 0..8u16 {
+            let tone = make_sine(sf as usize * SUBFRAME_FRAMES);
+            let boost_db = if sf < 4 { 0 } else { 18 };
+            seq.push_primary(sf, &tone);
+            mic_fifo.clear_when_quiescent();
+            push_one_subframe(
+                &mut next_seq,
+                sf,
+                PhoneRxRoutingMode::VirtualMicForCalls,
+                &mut seq,
+                &mut mic_gate,
+                MicPickupMode::Raw,
+                MIC_GATE_THRESHOLD_DEFAULT_DB,
+                boost_db,
+                &mut vp,
+                false,
+                false,
+                false,
+                &mut ducker,
+                false,
+                &mut limiter,
+                &mut resampler,
+                &mut resampled_out,
+                &mic_fifo,
+                &mut opus_decoder,
+                &mut opus_ring,
+                &mut opus_stream_active,
+                &peak,
+                &chirp,
+            );
+            let mut out = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+            assert!(mic_fifo.pop_exact_or_dither(&mut out, &mut rng));
+            if sf == 4 {
+                smoothed_boundary_delta = (out[0] - prev_tail).abs();
+            }
+            prev_tail = out[(SUBFRAME_FRAMES - 1) * 2];
+        }
+        assert!(
+            smoothed_boundary_delta < unsmoothed_delta * 0.25,
+            "push_one_subframe 0->+18 dB step must ramp without click (smooth={smoothed_boundary_delta:.5}, raw={unsmoothed_delta:.5})"
         );
     }
 

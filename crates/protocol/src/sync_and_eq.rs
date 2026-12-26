@@ -2795,6 +2795,93 @@ pub fn apply_mic_input_gain_in_place(stereo: &mut [f32], gain_db: i8) {
     }
 }
 
+/// Zero-allocation per-frame linear gain smoother for live pre-RNNoise mic input boost.
+///
+/// Ramps `current_gain` linearly toward `mic_input_gain_db_to_linear(target_gain_db)` over
+/// [`Self::RAMP_FRAMES`] stereo frames (5 ms @ 48 kHz) so dragging the input boost slider
+/// produces zero zipper noise or step clicks. When `target_gain_db <= 0` and `current_gain`
+/// is already at unity (`1.0`), `apply_in_place` is a bit-exact no-op.
+#[derive(Debug, Clone, Copy)]
+pub struct MicInputGainSmoother {
+    current_gain: f32,
+    target_gain: f32,
+    step: f32,
+}
+
+impl MicInputGainSmoother {
+    /// Ramp duration in stereo frames (240 frames = 5 ms @ 48 kHz).
+    pub const RAMP_FRAMES: f32 = 240.0;
+    const UNITY_EPS: f32 = 1e-6;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            current_gain: 1.0,
+            target_gain: 1.0,
+            step: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn current_gain(&self) -> f32 {
+        self.current_gain
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.current_gain = 1.0;
+        self.target_gain = 1.0;
+        self.step = 0.0;
+    }
+
+    /// Apply smoothed pre-RNNoise mic input boost in place on interleaved stereo frames.
+    /// Bit-exact no-op when `target_gain_db <= 0` and `current_gain` is already at unity.
+    /// Otherwise linearly ramps per stereo frame toward the target gain, sanitizes
+    /// non-finite samples to `0.0`, and clamps output to `[-16.0, 16.0]`.
+    #[inline]
+    pub fn apply_in_place(&mut self, stereo: &mut [f32], target_gain_db: i8) {
+        if target_gain_db <= MIC_INPUT_GAIN_MIN_DB
+            && (self.current_gain - 1.0).abs() <= Self::UNITY_EPS
+        {
+            self.current_gain = 1.0;
+            self.target_gain = 1.0;
+            self.step = 0.0;
+            return;
+        }
+        let target = mic_input_gain_db_to_linear(target_gain_db);
+        if (target - self.target_gain).abs() > Self::UNITY_EPS {
+            self.target_gain = target;
+            self.step = (target - self.current_gain) / Self::RAMP_FRAMES;
+        }
+        for frame in stereo.chunks_mut(2) {
+            if self.step != 0.0 {
+                let remaining = self.target_gain - self.current_gain;
+                if remaining.abs() <= self.step.abs() * 1.001
+                    || (remaining > 0.0) != (self.step > 0.0)
+                {
+                    self.current_gain = self.target_gain;
+                    self.step = 0.0;
+                } else {
+                    self.current_gain += self.step;
+                }
+            } else {
+                self.current_gain = self.target_gain;
+            }
+            let gain = self.current_gain;
+            for sample in frame.iter_mut() {
+                let s = if sample.is_finite() { *sample } else { 0.0 };
+                *sample = (s * gain).clamp(-16.0, 16.0);
+            }
+        }
+    }
+}
+
+impl Default for MicInputGainSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Virtual Microphone pickup / noise-gate / AGC profile (0 ms added latency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -6994,6 +7081,80 @@ mod tests {
         // Out-of-range gain clamps to 24 dB, non-finite sanitizes to 0.0, rail clamps to [-16.0, 16.0].
         let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -2.0];
         apply_mic_input_gain_in_place(&mut bad, 60);
+        assert_eq!(bad[0], 0.0);
+        assert_eq!(bad[1], 0.0);
+        assert_eq!(bad[2], 0.0);
+        assert_eq!(bad[3], 16.0);
+        assert_eq!(bad[4], -16.0);
+    }
+
+    #[test]
+    fn test_mic_input_gain_smoother_ramps_without_step_click() {
+        // 1. Unity bypass (0 dB and negative) is bit-exact no-op.
+        let mut smoother = MicInputGainSmoother::new();
+        assert_eq!(smoother.current_gain(), 1.0);
+        let orig = [-0.0f32, 0.2, -0.35, f32::from_bits(0x7fc0_1234)];
+        let mut buf = orig;
+        smoother.apply_in_place(&mut buf, 0);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        smoother.apply_in_place(&mut buf, -6);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Step 0 -> +18 dB on a continuous 440 Hz sine across consecutive 120-frame subframes.
+        const SR: f32 = 48_000.0;
+        const FRAMES_PER_SF: usize = 120;
+        let make_sine = |start_frame: usize| -> [f32; FRAMES_PER_SF * 2] {
+            let mut out = [0.0f32; FRAMES_PER_SF * 2];
+            for i in 0..FRAMES_PER_SF {
+                let phase = 2.0 * core::f32::consts::PI * 440.0 * ((start_frame + i) as f32) / SR;
+                let s = 0.05 * phase.sin();
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            out
+        };
+
+        // Baseline unsmoothed jump at subframe boundary.
+        let sf0_raw = make_sine(0);
+        let mut sf1_unsmoothed = make_sine(FRAMES_PER_SF);
+        apply_mic_input_gain_in_place(&mut sf1_unsmoothed, 18);
+        let unsmoothed_boundary_delta = (sf1_unsmoothed[0] - sf0_raw[(FRAMES_PER_SF - 1) * 2]).abs();
+
+        // Smoothed ramp across subframes 1..=3 (240 frames = 5 ms to reach +18 dB).
+        let mut sf0_smooth = make_sine(0);
+        smoother.apply_in_place(&mut sf0_smooth, 0);
+        let mut sf1_smooth = make_sine(FRAMES_PER_SF);
+        smoother.apply_in_place(&mut sf1_smooth, 18);
+        let smoothed_boundary_delta =
+            (sf1_smooth[0] - sf0_smooth[(FRAMES_PER_SF - 1) * 2]).abs();
+        assert!(
+            smoothed_boundary_delta < unsmoothed_boundary_delta * 0.25,
+            "smoothed 0->+18 dB boundary delta must avoid step click (smooth={smoothed_boundary_delta:.5}, raw={unsmoothed_boundary_delta:.5})"
+        );
+        // After 120 frames, we should be roughly halfway between 1.0 and +18 dB.
+        let target18 = mic_input_gain_db_to_linear(18);
+        assert!(smoother.current_gain() > 1.0 && smoother.current_gain() < target18);
+
+        // After 240 frames total, smoother reaches exact +18 dB target.
+        let mut sf2_smooth = make_sine(FRAMES_PER_SF * 2);
+        smoother.apply_in_place(&mut sf2_smooth, 18);
+        assert!((smoother.current_gain() - target18).abs() < 1e-4);
+
+        // 3. Ramping back down +18 dB -> 0 dB settles smoothly back to exact unity.
+        let mut sf3 = make_sine(FRAMES_PER_SF * 3);
+        let mut sf4 = make_sine(FRAMES_PER_SF * 4);
+        smoother.apply_in_place(&mut sf3, 0);
+        assert!(smoother.current_gain() > 1.0 && smoother.current_gain() < target18);
+        smoother.apply_in_place(&mut sf4, 0);
+        assert!((smoother.current_gain() - 1.0).abs() <= 1e-6);
+
+        // 4. Non-finite samples sanitize to 0.0 and clamp to [-16.0, 16.0].
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 20.0, -20.0];
+        smoother.apply_in_place(&mut bad, 24);
         assert_eq!(bad[0], 0.0);
         assert_eq!(bad[1], 0.0);
         assert_eq!(bad[2], 0.0);
