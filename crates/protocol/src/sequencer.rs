@@ -6936,6 +6936,9 @@ pub struct ZeroJitterSequencer {
     plc_recovery_tail: [f32; CROSSFADE_FRAMES * 2],
     consecutive_plc_count: u32,
     consecutive_external_plc_count: u32,
+    /// Remaining non-PLC external subframes after a PLC recovery in which to
+    /// guard against delayed intra-frame CELT/MDCT seam jumps.
+    post_plc_guard_frames: u8,
     /// Cached WSOLA pitch lag from the previous PLC tick so consecutive PLC
     /// subframes only need a fast ±4 lag refinement instead of a full search.
     last_pitch_lag: Option<usize>,
@@ -6977,6 +6980,7 @@ impl ZeroJitterSequencer {
             plc_recovery_tail: [0.0; CROSSFADE_FRAMES * 2],
             consecutive_plc_count: 0,
             consecutive_external_plc_count: 0,
+            post_plc_guard_frames: 0,
             last_pitch_lag: None,
             last_pitch_frac: 0.0,
             last_pop_was_fec: false,
@@ -7013,6 +7017,7 @@ impl ZeroJitterSequencer {
         self.plc_recovery_tail.fill(0.0);
         self.consecutive_plc_count = 0;
         self.consecutive_external_plc_count = 0;
+        self.post_plc_guard_frames = 0;
         self.last_pitch_lag = None;
         self.last_pitch_frac = 0.0;
         self.last_pop_was_fec = false;
@@ -7152,7 +7157,9 @@ impl ZeroJitterSequencer {
     #[inline]
     pub fn finalize_external_frame(&mut self, out: &mut [f32; SUBFRAME_STEREO_SAMPLES], is_plc: bool) {
         sanitize_in_place_f32(out);
-        if self.consecutive_plc_count > 0 {
+        let exited_wsola_plc = self.consecutive_plc_count > 0;
+        let exited_ext_plc = !is_plc && self.consecutive_external_plc_count > 0;
+        if exited_wsola_plc {
             // Smoothly splice both WSOLA -> real Opus and WSOLA -> CELT PLC
             // using the active WSOLA continuation tail before clearing PLC state.
             for (i, &w_in) in CROSSFADE_32_COS_UP_LUT.iter().enumerate() {
@@ -7163,6 +7170,9 @@ impl ZeroJitterSequencer {
             self.consecutive_plc_count = 0;
             self.last_pitch_lag = None;
             self.pending_declick = false;
+            if !is_plc {
+                self.post_plc_guard_frames = 3;
+            }
         }
         if is_plc {
             // Mirror WSOLA's 40..60 ms fade-to-silence window on sustained
@@ -7183,7 +7193,7 @@ impl ZeroJitterSequencer {
                     out[i * 2 + 1] *= g;
                 }
             }
-        } else if self.consecutive_external_plc_count > 0 {
+        } else if exited_ext_plc {
             if self.consecutive_external_plc_count > 16 {
                 self.pending_declick = true;
             } else if !self.pending_fade_in && !self.pending_declick {
@@ -7209,6 +7219,51 @@ impl ZeroJitterSequencer {
                 }
             }
             self.consecutive_external_plc_count = 0;
+            self.post_plc_guard_frames = 3;
+        } else if !exited_wsola_plc && self.post_plc_guard_frames > 0 {
+            self.post_plc_guard_frames -= 1;
+            if !self.pending_fade_in && !self.pending_declick {
+                // Guard the first few live subframes after exiting PLC against a
+                // delayed intra-frame CELT/MDCT seam step jump (e.g. subframe 1
+                // of a 2-sf/4-sf native Opus frame decoded right after WSOLA PLC).
+                let hist_prev = [
+                    self.history_slice()[(HISTORY_FRAMES - 2) * 2],
+                    self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
+                ];
+                let hist_last = self.last_played;
+                for k in 0..SUBFRAME_FRAMES {
+                    let prev = if k == 0 {
+                        hist_prev
+                    } else if k == 1 {
+                        hist_last
+                    } else {
+                        [out[(k - 2) * 2], out[(k - 2) * 2 + 1]]
+                    };
+                    let last = if k == 0 {
+                        hist_last
+                    } else {
+                        [out[(k - 1) * 2], out[(k - 1) * 2 + 1]]
+                    };
+                    let pred0_l = (2.0 * last[0] - prev[0]).clamp(-1.0, 1.0);
+                    let pred0_r = (2.0 * last[1] - prev[1]).clamp(-1.0, 1.0);
+                    let jump = (pred0_l - out[k * 2])
+                        .abs()
+                        .max((pred0_r - out[k * 2 + 1]).abs());
+                    if jump > 0.12 {
+                        // Zero-overshoot C1 raised-cosine crossfade from `last` into
+                        // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
+                        // never be amplified by Hermite `len_f` slope extrapolation.
+                        let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
+                        for i in 0..n {
+                            let w = CROSSFADE_32_COS_DOWN_LUT[i];
+                            let idx = (k + i) * 2;
+                            out[idx] = last[0] * w + out[idx] * (1.0 - w);
+                            out[idx + 1] = last[1] * w + out[idx + 1] * (1.0 - w);
+                        }
+                        break;
+                    }
+                }
+            }
         }
         if !is_plc || self.pending_declick || self.pending_fade_in {
             self.apply_boundary_ramps(out);
@@ -10050,6 +10105,56 @@ mod tests {
             "Q2: short external PLC recovery left raw jump at sample 0: step0={step0}"
         );
         assert!((rec[SUBFRAME_STEREO_SAMPLES - 2] + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn t03_post_plc_recovery_splices_delayed_intra_frame_seam() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut prime = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut prime, false);
+        for _ in 0..3 {
+            let mut plc = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut plc, true);
+        }
+        // Recovery subframe 0 is continuous; subframe 1 carries a delayed intra-frame
+        // CELT/MDCT seam jump at k=11 (matching wifi_track_switch_short_gap).
+        let mut rec0 = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        seq.finalize_external_frame(&mut rec0, false);
+
+        let mut rec1 = [-0.4f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 11..SUBFRAME_FRAMES {
+            rec1[i * 2] = 0.02;
+            rec1[i * 2 + 1] = -0.01;
+        }
+        seq.finalize_external_frame(&mut rec1, false);
+        let mut max_d2 = 0.0f32;
+        for i in 2..SUBFRAME_FRAMES {
+            let dl = (rec1[i * 2] - 2.0 * rec1[(i - 1) * 2] + rec1[(i - 2) * 2]).abs();
+            let dr = (rec1[i * 2 + 1] - 2.0 * rec1[(i - 1) * 2 + 1] + rec1[(i - 2) * 2 + 1]).abs();
+            max_d2 = max_d2.max(dl.max(dr));
+        }
+        assert!(
+            max_d2 < 0.02,
+            "T-03: delayed post-PLC intra-frame seam was not spliced smoothly: max_d2={max_d2}"
+        );
+        assert!((rec1[SUBFRAME_STEREO_SAMPLES - 2] - 0.02).abs() < 1e-5);
+
+        // Once the guard window expires, normal clean frames with sharp transients
+        // must pass through untouched.
+        for _ in 0..3 {
+            let mut clean = [0.02f32; SUBFRAME_STEREO_SAMPLES];
+            seq.finalize_external_frame(&mut clean, false);
+        }
+        let mut transient = [0.02f32; SUBFRAME_STEREO_SAMPLES];
+        for i in 11..SUBFRAME_FRAMES {
+            transient[i * 2] = 0.6;
+            transient[i * 2 + 1] = 0.6;
+        }
+        seq.finalize_external_frame(&mut transient, false);
+        assert!(
+            (transient[11 * 2] - 0.6).abs() < 1e-6,
+            "T-03: clean transient outside post-PLC guard window was modified"
+        );
     }
 
     #[test]
