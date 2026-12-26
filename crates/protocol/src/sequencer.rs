@@ -6939,6 +6939,12 @@ pub struct ZeroJitterSequencer {
     /// Remaining non-PLC external subframes after a PLC recovery in which to
     /// guard against delayed intra-frame CELT/MDCT seam jumps.
     post_plc_guard_frames: u8,
+    /// Next LUT index (1..CROSSFADE_FRAMES) when a post-PLC raised-cosine
+    /// crossfade started near the tail of the previous external subframe and
+    /// must finish at the start of the next live subframe (0 = inactive).
+    post_plc_tail_fade_pos: u8,
+    post_plc_tail_anchor_l: f32,
+    post_plc_tail_anchor_r: f32,
     /// Cached WSOLA pitch lag from the previous PLC tick so consecutive PLC
     /// subframes only need a fast ±4 lag refinement instead of a full search.
     last_pitch_lag: Option<usize>,
@@ -6981,6 +6987,9 @@ impl ZeroJitterSequencer {
             consecutive_plc_count: 0,
             consecutive_external_plc_count: 0,
             post_plc_guard_frames: 0,
+            post_plc_tail_fade_pos: 0,
+            post_plc_tail_anchor_l: 0.0,
+            post_plc_tail_anchor_r: 0.0,
             last_pitch_lag: None,
             last_pitch_frac: 0.0,
             last_pop_was_fec: false,
@@ -7018,6 +7027,9 @@ impl ZeroJitterSequencer {
         self.consecutive_plc_count = 0;
         self.consecutive_external_plc_count = 0;
         self.post_plc_guard_frames = 0;
+        self.post_plc_tail_fade_pos = 0;
+        self.post_plc_tail_anchor_l = 0.0;
+        self.post_plc_tail_anchor_r = 0.0;
         self.last_pitch_lag = None;
         self.last_pitch_frac = 0.0;
         self.last_pop_was_fec = false;
@@ -7178,6 +7190,9 @@ impl ZeroJitterSequencer {
             // Mirror WSOLA's 40..60 ms fade-to-silence window on sustained
             // external CELT PLC runs using a C1 raised-cosine envelope so
             // extended outages decay smoothly without linear-ramp corners.
+            self.post_plc_tail_fade_pos = 0;
+            self.post_plc_tail_anchor_l = 0.0;
+            self.post_plc_tail_anchor_r = 0.0;
             self.consecutive_external_plc_count =
                 self.consecutive_external_plc_count.saturating_add(1);
             let cnt = self.consecutive_external_plc_count;
@@ -7194,6 +7209,7 @@ impl ZeroJitterSequencer {
                 }
             }
         } else if exited_ext_plc {
+            self.post_plc_tail_fade_pos = 0;
             if self.consecutive_external_plc_count > 16 {
                 self.pending_declick = true;
             } else if !self.pending_fade_in && !self.pending_declick {
@@ -7220,46 +7236,73 @@ impl ZeroJitterSequencer {
             }
             self.consecutive_external_plc_count = 0;
             self.post_plc_guard_frames = 3;
-        } else if !exited_wsola_plc && self.post_plc_guard_frames > 0 {
-            self.post_plc_guard_frames -= 1;
-            if !self.pending_fade_in && !self.pending_declick {
-                // Guard the first few live subframes after exiting PLC against a
-                // delayed intra-frame CELT/MDCT seam step jump (e.g. subframe 1
-                // of a 2-sf/4-sf native Opus frame decoded right after WSOLA PLC).
-                let hist_prev = [
-                    self.history_slice()[(HISTORY_FRAMES - 2) * 2],
-                    self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
-                ];
-                let hist_last = self.last_played;
-                for k in 0..SUBFRAME_FRAMES {
-                    let prev = if k == 0 {
-                        hist_prev
-                    } else if k == 1 {
-                        hist_last
-                    } else {
-                        [out[(k - 2) * 2], out[(k - 2) * 2 + 1]]
-                    };
-                    let last = if k == 0 {
-                        hist_last
-                    } else {
-                        [out[(k - 1) * 2], out[(k - 1) * 2 + 1]]
-                    };
-                    let pred0_l = (2.0 * last[0] - prev[0]).clamp(-1.0, 1.0);
-                    let pred0_r = (2.0 * last[1] - prev[1]).clamp(-1.0, 1.0);
-                    let jump = (pred0_l - out[k * 2])
-                        .abs()
-                        .max((pred0_r - out[k * 2 + 1]).abs());
-                    if jump > 0.12 {
-                        // Zero-overshoot C1 raised-cosine crossfade from `last` into
-                        // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
-                        // never be amplified by Hermite `len_f` slope extrapolation.
-                        let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
-                        for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().take(n).enumerate() {
-                            let idx = (k + i) * 2;
-                            out[idx] = last[0] * w + out[idx] * (1.0 - w);
-                            out[idx + 1] = last[1] * w + out[idx + 1] * (1.0 - w);
+        } else if !exited_wsola_plc
+            && (self.post_plc_guard_frames > 0 || self.post_plc_tail_fade_pos > 0)
+        {
+            let mut scan_start = 0usize;
+            if self.post_plc_tail_fade_pos > 0 {
+                let pos = self.post_plc_tail_fade_pos as usize;
+                self.post_plc_tail_fade_pos = 0;
+                if !self.pending_fade_in
+                    && !self.pending_declick
+                    && pos < CROSSFADE_32_COS_DOWN_LUT.len()
+                {
+                    let anchor_l = self.post_plc_tail_anchor_l;
+                    let anchor_r = self.post_plc_tail_anchor_r;
+                    for (i, &w) in CROSSFADE_32_COS_DOWN_LUT[pos..].iter().enumerate() {
+                        let idx = i * 2;
+                        out[idx] = anchor_l * w + out[idx] * (1.0 - w);
+                        out[idx + 1] = anchor_r * w + out[idx + 1] * (1.0 - w);
+                    }
+                    scan_start = CROSSFADE_32_COS_DOWN_LUT.len() - pos;
+                }
+            }
+            if self.post_plc_guard_frames > 0 {
+                self.post_plc_guard_frames -= 1;
+                if !self.pending_fade_in && !self.pending_declick {
+                    // Guard the first few live subframes after exiting PLC against a
+                    // delayed intra-frame CELT/MDCT seam step jump (e.g. subframe 1
+                    // of a 2-sf/4-sf native Opus frame decoded right after WSOLA PLC).
+                    let hist_prev = [
+                        self.history_slice()[(HISTORY_FRAMES - 2) * 2],
+                        self.history_slice()[(HISTORY_FRAMES - 2) * 2 + 1],
+                    ];
+                    let hist_last = self.last_played;
+                    for k in scan_start..SUBFRAME_FRAMES {
+                        let prev = if k == 0 {
+                            hist_prev
+                        } else if k == 1 {
+                            hist_last
+                        } else {
+                            [out[(k - 2) * 2], out[(k - 2) * 2 + 1]]
+                        };
+                        let last = if k == 0 {
+                            hist_last
+                        } else {
+                            [out[(k - 1) * 2], out[(k - 1) * 2 + 1]]
+                        };
+                        let pred0_l = (2.0 * last[0] - prev[0]).clamp(-1.0, 1.0);
+                        let pred0_r = (2.0 * last[1] - prev[1]).clamp(-1.0, 1.0);
+                        let jump = (pred0_l - out[k * 2])
+                            .abs()
+                            .max((pred0_r - out[k * 2 + 1]).abs());
+                        if jump > 0.12 {
+                            // Zero-overshoot C1 raised-cosine crossfade from `last` into
+                            // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
+                            // never be amplified by Hermite `len_f` slope extrapolation.
+                            let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
+                            for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().take(n).enumerate() {
+                                let idx = (k + i) * 2;
+                                out[idx] = last[0] * w + out[idx] * (1.0 - w);
+                                out[idx + 1] = last[1] * w + out[idx + 1] * (1.0 - w);
+                            }
+                            if n < CROSSFADE_32_COS_DOWN_LUT.len() {
+                                self.post_plc_tail_fade_pos = n as u8;
+                                self.post_plc_tail_anchor_l = last[0];
+                                self.post_plc_tail_anchor_r = last[1];
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -7831,6 +7874,8 @@ impl ZeroJitterSequencer {
                         self.pending_declick = true;
                     }
                     self.consecutive_external_plc_count = 0;
+                    self.post_plc_guard_frames = 0;
+                    self.post_plc_tail_fade_pos = 0;
                     self.apply_boundary_ramps(out);
                     self.last_played = [
                         out[SUBFRAME_STEREO_SAMPLES - 2],
@@ -7846,6 +7891,8 @@ impl ZeroJitterSequencer {
 
         // WSOLA Pitch-Period Waveform Extrapolation
         self.consecutive_external_plc_count = 0;
+        self.post_plc_guard_frames = 0;
+        self.post_plc_tail_fade_pos = 0;
         self.consecutive_plc_count = self.consecutive_plc_count.saturating_add(1);
         if self.consecutive_plc_count > 24 {
             out.fill(0.0);
@@ -10393,6 +10440,100 @@ mod tests {
         assert!(delta.is_finite(), "parabolic_sub_sample returned non-finite {delta}");
         assert_eq!(delta, 0.0);
         assert_eq!(ZeroJitterSequencer::parabolic_sub_sample(f32::NAN, 1.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn post_plc_tail_crossfade_completes_across_subframe_boundary() {
+        for &k in &[104usize, 119usize] {
+            let mut seq = ZeroJitterSequencer::new();
+            let fill_const = |val: f32| {
+                let mut f = [0.0f32; SUBFRAME_STEREO_SAMPLES];
+                for i in 0..SUBFRAME_FRAMES {
+                    f[i * 2] = val;
+                    f[i * 2 + 1] = val;
+                }
+                f
+            };
+
+            // Prime history and consume initial fade-in at -0.4.
+            let mut prime = fill_const(-0.4);
+            seq.finalize_external_frame(&mut prime, false);
+
+            // Enter external PLC at -0.4, then exit to arm post_plc_guard_frames = 3.
+            let mut plc = fill_const(-0.4);
+            seq.finalize_external_frame(&mut plc, true);
+            let mut exit = fill_const(-0.4);
+            seq.finalize_external_frame(&mut exit, false);
+            assert_eq!(seq.post_plc_guard_frames, 3);
+
+            // Guard frames 1 and 2 remain steady at -0.4.
+            let mut g1 = fill_const(-0.4);
+            seq.finalize_external_frame(&mut g1, false);
+            assert_eq!(seq.post_plc_guard_frames, 2);
+            let mut g2 = fill_const(-0.4);
+            seq.finalize_external_frame(&mut g2, false);
+            assert_eq!(seq.post_plc_guard_frames, 1);
+
+            // Guard frame 3 has a step jump (-0.4 -> +0.6) at sample k.
+            let mut frame3 = fill_const(-0.4);
+            for i in k..SUBFRAME_FRAMES {
+                frame3[i * 2] = 0.6;
+                frame3[i * 2 + 1] = 0.6;
+            }
+            seq.finalize_external_frame(&mut frame3, false);
+            let n = SUBFRAME_FRAMES - k;
+            let rem = CROSSFADE_32_COS_DOWN_LUT.len() - n;
+            assert_eq!(seq.post_plc_guard_frames, 0);
+            assert_eq!(seq.post_plc_tail_fade_pos, n as u8);
+
+            // Frame 4 continues smoothly at +0.6 even though post_plc_guard_frames == 0.
+            let mut frame4 = fill_const(0.6);
+            seq.finalize_external_frame(&mut frame4, false);
+            assert_eq!(seq.post_plc_tail_fade_pos, 0);
+
+            let boundary_step_l =
+                (frame4[0] - frame3[(SUBFRAME_FRAMES - 1) * 2]).abs();
+            let boundary_step_r =
+                (frame4[1] - frame3[(SUBFRAME_FRAMES - 1) * 2 + 1]).abs();
+            assert!(
+                boundary_step_l < 0.08 && boundary_step_r < 0.08,
+                "k={k}: boundary discontinuity L={boundary_step_l} R={boundary_step_r}"
+            );
+            assert!(
+                (frame4[rem * 2] - 0.6).abs() < 1e-6
+                    && (frame4[rem * 2 + 1] - 0.6).abs() < 1e-6,
+                "k={k}: not converged at sample {rem}: L={} R={}",
+                frame4[rem * 2],
+                frame4[rem * 2 + 1]
+            );
+            assert!(
+                (frame4[(rem - 1) * 2] - 0.6).abs() < 0.01,
+                "k={k}: tail LUT end did not reach target: {}",
+                frame4[(rem - 1) * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn pop_next_clears_stale_post_plc_guard_and_tail_fade() {
+        let mut seq = ZeroJitterSequencer::new();
+        let mut frame = [0.1f32; SUBFRAME_STEREO_SAMPLES];
+
+        // Path 1: live ring slot pop clears stale Opus post-PLC state.
+        seq.post_plc_guard_frames = 3;
+        seq.post_plc_tail_fade_pos = 12;
+        assert!(seq.push_primary(1, &frame));
+        let status = seq.pop_next(1, &mut frame);
+        assert_eq!(status, STATUS_PRIMARY_LOSSLESS);
+        assert_eq!(seq.post_plc_guard_frames, 0);
+        assert_eq!(seq.post_plc_tail_fade_pos, 0);
+
+        // Path 2: WSOLA PLC fallback clears stale Opus post-PLC state.
+        seq.post_plc_guard_frames = 2;
+        seq.post_plc_tail_fade_pos = 7;
+        let _ = seq.pop_next(2, &mut frame);
+        assert_eq!(seq.post_plc_guard_frames, 0);
+        assert_eq!(seq.post_plc_tail_fade_pos, 0);
     }
 }
 
