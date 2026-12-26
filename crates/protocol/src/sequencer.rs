@@ -7254,8 +7254,7 @@ impl ZeroJitterSequencer {
                         // the new branch so Gibbs ringing on `out[k+1] - out[k]` can
                         // never be amplified by Hermite `len_f` slope extrapolation.
                         let n = CROSSFADE_32_COS_DOWN_LUT.len().min(SUBFRAME_FRAMES - k);
-                        for i in 0..n {
-                            let w = CROSSFADE_32_COS_DOWN_LUT[i];
+                        for (i, &w) in CROSSFADE_32_COS_DOWN_LUT.iter().take(n).enumerate() {
                             let idx = (k + i) * 2;
                             out[idx] = last[0] * w + out[idx] * (1.0 - w);
                             out[idx + 1] = last[1] * w + out[idx + 1] * (1.0 - w);
