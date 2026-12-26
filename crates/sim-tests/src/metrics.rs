@@ -696,6 +696,15 @@ fn compute_spectral_metrics(
             fft_radix2(&mut re_out, &mut im_out);
             fft_radix2(&mut re_ref, &mut im_ref);
 
+            let mut frame_peak = 0.0f64;
+            for k in min_bin..=max_bin {
+                let p_ref =
+                    (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k]) / (hann_norm * fft_n as f64);
+                if p_ref > frame_peak {
+                    frame_peak = p_ref;
+                }
+            }
+            let bin_floor = (frame_peak * 1e-8).max(1e-12);
             let mut bin_diff_sq = 0.0f64;
             let mut bin_count = 0usize;
             for k in min_bin..=max_bin {
@@ -704,7 +713,7 @@ fn compute_spectral_metrics(
                 let p_ref =
                     (re_ref[k] * re_ref[k] + im_ref[k] * im_ref[k]) / (hann_norm * fft_n as f64);
                 let d =
-                    10.0 * (p_out + 1e-12).log10() - 10.0 * (p_ref + 1e-12).log10();
+                    10.0 * p_out.max(bin_floor).log10() - 10.0 * p_ref.max(bin_floor).log10();
                 bin_diff_sq += d * d;
                 bin_count += 1;
             }

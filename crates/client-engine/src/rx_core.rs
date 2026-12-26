@@ -296,6 +296,7 @@ pub struct RxCore {
     pub consecutive_empty_ticks: u16,
     pub consecutive_fec_heals: u32,
     pub last_audio_rx_instant: Option<Instant>,
+    pub last_usb_packet_instant: Option<Instant>,
     pub last_plc_emit: Option<Instant>,
     pub last_observed_ring_underruns: u32,
 
@@ -375,6 +376,7 @@ impl RxCore {
             consecutive_empty_ticks: 0,
             consecutive_fec_heals: 0,
             last_audio_rx_instant: None,
+            last_usb_packet_instant: None,
             last_plc_emit: None,
             last_observed_ring_underruns: 0,
 
@@ -453,6 +455,7 @@ impl RxCore {
                 self.medium_blackout_relock_cooldown_until = None;
                 self.pre_blackout_scan_shield_active = false;
                 self.last_audio_rx_instant = None;
+                self.last_usb_packet_instant = None;
                 self.last_plc_emit = None;
                 self.owd_tracker.reset();
             }
@@ -461,6 +464,7 @@ impl RxCore {
 
         self.server_dtx_silent = true;
         self.last_audio_rx_instant = None;
+        self.last_usb_packet_instant = None;
         self.scan_shield_until = None;
         self.scan_shield_subframes = 0.0;
         self.scan_shield_clean_windows = 0;
@@ -650,6 +654,7 @@ impl RxCore {
         self.owd_tracker.reset();
         self.late_drop_tracker.reset();
         self.last_audio_rx_instant = None;
+        self.last_usb_packet_instant = None;
         self.opus_decoder = None;
         self.opus_tail.clear();
         self.last_played_codec_mode = None;
@@ -688,11 +693,24 @@ impl RxCore {
             let transit_delta = raw_delta.min(50_000) as f32;
             self.jitter_estimate_us += (transit_delta - self.jitter_estimate_us) * (1.0 / 16.0);
         }
+        let usb_gap_stall = if self.usb_link {
+            let stall = self
+                .last_usb_packet_instant
+                .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(12));
+            self.last_usb_packet_instant = Some(now);
+            stall
+        } else {
+            false
+        };
         if !apply_per_packet_cushion {
+            if usb_gap_stall && self.usb_clean_boot {
+                self.usb_clean_boot = false;
+                self.clean_recovery_windows = 0;
+            }
             return raw_spike_us;
         }
         self.observe_hal_burst_sf(hal_burst_sf);
-        if raw_spike_us >= 18_000.0 {
+        if raw_spike_us >= 18_000.0 || usb_gap_stall {
             self.usb_clean_boot = false;
             self.clean_recovery_windows = 0;
         }
@@ -1699,6 +1717,7 @@ impl RxCore {
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
+        self.last_usb_packet_instant = None;
         self.last_plc_emit = None;
         self.last_played_codec_mode = None;
         self.opus_tail.clear();

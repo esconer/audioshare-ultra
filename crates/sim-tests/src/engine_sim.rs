@@ -2135,10 +2135,15 @@ pub(crate) fn refill_rx_fifo(
             .saturating_sub(rx.core.burst_fifo.available_samples())
             >= plan.one_subframe_samples + 32
     {
+        let plc_pace_min = if rx.core.usb_link {
+            Duration::from_micros(2_000)
+        } else {
+            Duration::from_micros(2_500)
+        };
         let plc_pace_ok = rx
             .core
             .last_plc_emit
-            .map(|prev| now.saturating_duration_since(prev) >= Duration::from_micros(2_500))
+            .map(|prev| now.saturating_duration_since(prev) >= plc_pace_min)
             .unwrap_or(true);
         let outcome = rx.core.pop_and_decode_subframe(
             &plan,
