@@ -9,6 +9,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Minimum spacing between consecutive live-edge PLC emissions by link type.
+#[inline]
+pub const fn plc_pace_min_for_link(usb_link: bool) -> Duration {
+    if usb_link {
+        Duration::from_micros(2_000)
+    } else {
+        Duration::from_micros(2_500)
+    }
+}
+
 use audioshare_protocol::dsp::{
     soft_limit_post_resample, BurstDecouplerRing, ClockDriftResampler,
 };
@@ -397,6 +407,7 @@ impl RxCore {
         self.resampler.reset_clock_controller();
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
+        self.pll_freeze_until = None;
     }
 
     /// Prepare stream state immediately before reopening an audio output device.
@@ -413,6 +424,8 @@ impl RxCore {
     pub fn finish_output_reopen(&mut self) -> bool {
         self.clock_anchor.reset();
         self.clock_pause_tracker.reset();
+        self.pll_freeze_until = None;
+        self.last_usb_packet_instant = None;
         self.loss_window.reset();
         self.owd_tracker.reset();
         let was_initialized = self.stream_initialized;
@@ -451,6 +464,7 @@ impl RxCore {
                 self.scan_shield_clean_windows = 0;
                 self.last_spike_instant = None;
                 self.clean_recovery_trim_until = None;
+                self.pll_freeze_until = None;
                 self.medium_blackout_relock_until = None;
                 self.medium_blackout_relock_cooldown_until = None;
                 self.pre_blackout_scan_shield_active = false;
@@ -470,6 +484,7 @@ impl RxCore {
         self.scan_shield_clean_windows = 0;
         self.last_spike_instant = None;
         self.clean_recovery_trim_until = None;
+        self.pll_freeze_until = None;
         self.medium_blackout_relock_until = None;
         self.medium_blackout_relock_cooldown_until = None;
         self.pre_blackout_scan_shield_active = false;
@@ -647,6 +662,7 @@ impl RxCore {
         self.last_plc_emit = None;
         self.consecutive_empty_ticks = 0;
         self.clean_recovery_trim_until = None;
+        self.pll_freeze_until = None;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.backwards_resync_candidate = None;
@@ -694,9 +710,12 @@ impl RxCore {
             self.jitter_estimate_us += (transit_delta - self.jitter_estimate_us) * (1.0 / 16.0);
         }
         let usb_gap_stall = if self.usb_link {
+            let usb_gap_threshold = Duration::from_micros(
+                ((self.last_pkt_subframe_count.max(1) as u64) * 2_500 + 9_500).max(12_000),
+            );
             let stall = self
                 .last_usb_packet_instant
-                .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(12));
+                .is_some_and(|prev| now.saturating_duration_since(prev) > usb_gap_threshold);
             self.last_usb_packet_instant = Some(now);
             stall
         } else {
@@ -1714,6 +1733,7 @@ impl RxCore {
         self.usb_clean_boot = false;
         self.clean_recovery_windows = 0;
         self.clean_recovery_trim_until = None;
+        self.pll_freeze_until = None;
         self.medium_blackout_relock_until = None;
         self.pre_blackout_scan_shield_active = false;
         self.last_audio_rx_instant = None;
@@ -2135,30 +2155,104 @@ mod store_opus_primary_guard_tests {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(400);
 
+        let mut rx0 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
+        rx0.pll_freeze_until = Some(deadline);
+        rx0.reset_stream_pipeline();
+        assert_eq!(rx0.pll_freeze_until, None);
+
         let mut rx1 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
         rx1.stream_initialized = true;
         rx1.clean_recovery_trim_until = Some(deadline);
+        rx1.pll_freeze_until = Some(deadline);
         assert!(rx1.finish_output_reopen());
         assert_eq!(rx1.clean_recovery_trim_until, None);
+        assert_eq!(rx1.pll_freeze_until, None);
 
         let mut rx2 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
         rx2.clean_recovery_trim_until = Some(deadline);
+        rx2.pll_freeze_until = Some(deadline);
         assert!(rx2.enter_dtx_silence(10));
         assert_eq!(rx2.clean_recovery_trim_until, None);
+        assert_eq!(rx2.pll_freeze_until, None);
 
         let mut rx3 = RxCore::new(RxCoreConfig::simulation(4.0, false), 48_000, now);
         rx3.clean_recovery_trim_until = Some(deadline);
+        rx3.pll_freeze_until = Some(deadline);
         assert!(rx3.enter_dtx_silence(10));
         assert_eq!(rx3.clean_recovery_trim_until, None);
+        assert_eq!(rx3.pll_freeze_until, None);
 
         let mut rx4 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
         rx4.clean_recovery_trim_until = Some(deadline);
+        rx4.pll_freeze_until = Some(deadline);
         rx4.reset_on_resync_internal(20, false);
         assert_eq!(rx4.clean_recovery_trim_until, None);
+        assert_eq!(rx4.pll_freeze_until, None);
 
         let mut rx5 = RxCore::new(RxCoreConfig::production(4.0, false), 48_000, now);
         rx5.clean_recovery_trim_until = Some(deadline);
+        rx5.pll_freeze_until = Some(deadline);
         rx5.complete_plc_burst_resync();
         assert_eq!(rx5.clean_recovery_trim_until, None);
+        assert_eq!(rx5.pll_freeze_until, None);
+    }
+
+    #[test]
+    fn finish_output_reopen_clears_last_usb_packet_instant() {
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, true), 48_000, t0);
+        rx.usb_link = true;
+        rx.stream_initialized = true;
+        rx.usb_clean_boot = true;
+        rx.last_usb_packet_instant = Some(t0);
+
+        assert!(rx.finish_output_reopen());
+        assert_eq!(rx.last_usb_packet_instant, None);
+
+        // A 20 ms gap before the first post-reopen USB packet must NOT trip usb_gap_stall.
+        let t1 = t0 + Duration::from_millis(20);
+        let _ = rx.observe_packet_timing(20_000, 20_000, true, false, 1.0, t1, true);
+        assert!(
+            rx.usb_clean_boot,
+            "usb_clean_boot must remain true after output reopen gap"
+        );
+        assert_eq!(rx.last_usb_packet_instant, Some(t1));
+    }
+
+    #[test]
+    fn plc_pace_min_for_link_and_usb_gap_threshold_cadence() {
+        assert_eq!(plc_pace_min_for_link(true), Duration::from_micros(2_000));
+        assert_eq!(plc_pace_min_for_link(false), Duration::from_micros(2_500));
+
+        // 4-sf USB cadence: threshold = 4 * 2500 + 9500 = 19.5 ms.
+        let t0 = Instant::now();
+        let mut rx = RxCore::new(RxCoreConfig::production(4.0, true), 48_000, t0);
+        rx.usb_link = true;
+        rx.usb_clean_boot = true;
+        rx.last_pkt_subframe_count = 4;
+        rx.last_usb_packet_instant = Some(t0);
+        let _ = rx.observe_packet_timing(
+            18_000,
+            18_000,
+            true,
+            false,
+            1.0,
+            t0 + Duration::from_millis(18),
+            false,
+        );
+        assert!(rx.usb_clean_boot, "18 ms gap on 4-sf USB must not stall");
+        let _ = rx.observe_packet_timing(
+            38_000,
+            38_000,
+            true,
+            false,
+            1.0,
+            t0 + Duration::from_millis(38),
+            false,
+        );
+        assert!(
+            !rx.usb_clean_boot,
+            "20 ms gap on 4-sf USB must trip usb_gap_stall"
+        );
     }
 }

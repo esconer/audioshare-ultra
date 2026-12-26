@@ -426,10 +426,10 @@ pub(super) fn should_hold_opus_red_slot(
 ///
 /// Scans forward across `[target..=latest_rx_seq]` (bounded by `RING_SLOTS`)
 /// for the first populated `sequencer` or `opus_ring` slot. If `target` lands
-/// inside the trailing multi-subframe Opus packet (`target <= latest_rx_seq`
-/// with no populated slot ahead), steps back up to 3 subframes (strictly after
-/// `old_play_seq`) to land on that packet's base sequence; never skips past
-/// `latest_rx_seq`.
+/// inside a trailing multi-subframe packet (`target <= latest_rx_seq` with no
+/// populated slot ahead), steps back up to 3 subframes (strictly after
+/// `old_play_seq`) to land on that packet's populated `opus_ring` or
+/// `sequencer` base sequence; never skips past `latest_rx_seq`.
 #[inline]
 pub(super) fn snap_trim_target_to_packet_boundary(
     old_play_seq: u16,
@@ -455,7 +455,7 @@ pub(super) fn snap_trim_target_to_packet_boundary(
             break;
         }
         let idx = (probe as usize) & (RING_SLOTS - 1);
-        if opus_ring[idx].seq == Some(probe) {
+        if opus_ring[idx].seq == Some(probe) || !sequencer.is_slot_missing(probe) {
             return probe;
         }
     }

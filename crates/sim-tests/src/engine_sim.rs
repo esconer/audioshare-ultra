@@ -2135,11 +2135,7 @@ pub(crate) fn refill_rx_fifo(
             .saturating_sub(rx.core.burst_fifo.available_samples())
             >= plan.one_subframe_samples + 32
     {
-        let plc_pace_min = if rx.core.usb_link {
-            Duration::from_micros(2_000)
-        } else {
-            Duration::from_micros(2_500)
-        };
+        let plc_pace_min = audioshare_client_engine::plc_pace_min_for_link(rx.core.usb_link);
         let plc_pace_ok = rx
             .core
             .last_plc_emit

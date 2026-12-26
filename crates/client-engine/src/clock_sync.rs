@@ -731,7 +731,9 @@ impl ClockSetpointAnchor {
             anchor = (anchor - delta).max(sample.raw_setpoint.min(sample.base_setpoint));
             self.win_obs_sum = 0.0;
             self.win_obs_count = 0;
-            resampler.reset_clock_window();
+            if delta >= 0.5 {
+                resampler.reset_clock_window();
+            }
         } else if sample.raw_setpoint > anchor + 1.0 || inflated_above_raw || below_raw {
             self.win_obs_sum += sample.obs as f64;
             self.win_obs_count += 1;
@@ -2198,6 +2200,106 @@ mod w8_4_tests {
             20,
             Duration::from_millis(50)
         ));
+    }
+
+    #[test]
+    fn scan_shield_decay_preserves_resampler_clock_window_while_step_drop_resets() {
+        let warm_anchor = |resampler: &mut ClockDriftResampler| {
+            let mut anchor = ClockSetpointAnchor::default();
+            for _ in 0..224 {
+                let sample = ClockAnchorSample {
+                    obs: 16.0,
+                    raw_setpoint: 16.0,
+                    base_setpoint: 4.0,
+                    wm_sf: 4.0,
+                    hal_burst_sf: 1.0,
+                    pkt_subframes: 1,
+                    group_sync_active: false,
+                };
+                let _ = anchor.update(sample, resampler);
+            }
+            anchor
+        };
+
+        // Case A: Consecutive 0.20 sf ScanShield decay ticks must NOT reset the
+        // resampler's in-progress clock window or sustained excess counter.
+        let mut res_decay = ClockDriftResampler::new();
+        let mut anchor_decay = warm_anchor(&mut res_decay);
+        for _ in 0..200 {
+            res_decay.update_clock_loop(24.0, 16.0);
+        }
+        let ratio_after_w1 = res_decay.ratio;
+        assert!(ratio_after_w1 > res_decay.base_ratio);
+
+        for _ in 0..100 {
+            res_decay.update_clock_loop(24.0, 16.0);
+        }
+        // Two consecutive 0.20 sf ScanShield decay ticks.
+        let _ = anchor_decay.update(
+            ClockAnchorSample {
+                obs: 24.0,
+                raw_setpoint: 15.8,
+                base_setpoint: 4.0,
+                wm_sf: 4.0,
+                hal_burst_sf: 1.0,
+                pkt_subframes: 1,
+                group_sync_active: false,
+            },
+            &mut res_decay,
+        );
+        let _ = anchor_decay.update(
+            ClockAnchorSample {
+                obs: 24.0,
+                raw_setpoint: 15.6,
+                base_setpoint: 4.0,
+                wm_sf: 4.0,
+                hal_burst_sf: 1.0,
+                pkt_subframes: 1,
+                group_sync_active: false,
+            },
+            &mut res_decay,
+        );
+        // Completing the remaining 100 ticks must close window 2 and step ratio up.
+        for _ in 0..100 {
+            res_decay.update_clock_loop(24.0, 15.6);
+        }
+        assert!(
+            res_decay.ratio > ratio_after_w1,
+            "0.20 sf decay ticks must not reset resampler clock window (ratio_after_w1={}, after={})",
+            ratio_after_w1,
+            res_decay.ratio
+        );
+
+        // Case B: A >= 0.50 sf step drop MUST reset the resampler's clock window.
+        let mut res_drop = ClockDriftResampler::new();
+        let mut anchor_drop = warm_anchor(&mut res_drop);
+        for _ in 0..200 {
+            res_drop.update_clock_loop(24.0, 16.0);
+        }
+        let ratio_drop_w1 = res_drop.ratio;
+        for _ in 0..100 {
+            res_drop.update_clock_loop(24.0, 16.0);
+        }
+        let _ = anchor_drop.update(
+            ClockAnchorSample {
+                obs: 24.0,
+                raw_setpoint: 15.5,
+                base_setpoint: 4.0,
+                wm_sf: 4.0,
+                hal_burst_sf: 1.0,
+                pkt_subframes: 1,
+                group_sync_active: false,
+            },
+            &mut res_drop,
+        );
+        // Window was reset, so 100 more ticks must NOT close a window yet.
+        for _ in 0..100 {
+            res_drop.update_clock_loop(24.0, 15.5);
+        }
+        assert_eq!(
+            res_drop.ratio, ratio_drop_w1,
+            "0.50 sf drop must reset resampler clock window"
+        );
     }
 }
 

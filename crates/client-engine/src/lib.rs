@@ -305,8 +305,9 @@ use clock_sync::*;
 use codec_dsp::*;
 use rebind::*;
 pub use rx_core::{
-    BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome, PopDecodeOutcome, ResyncDecision,
-    RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome, RX_RESAMPLED_OUT_SAMPLES,
+    plc_pace_min_for_link, BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome,
+    PopDecodeOutcome, ResyncDecision, RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome,
+    RX_RESAMPLED_OUT_SAMPLES,
 };
 use telemetry::*;
 
@@ -361,8 +362,9 @@ pub mod sim_internals {
         wifi_jitter_p95_floor, USB_ADAPTIVE_MAX_SUBFRAMES, USB_ADAPTIVE_MIN_SUBFRAMES,
     };
     pub use super::rx_core::{
-        BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome, PopDecodeOutcome,
-        ResyncDecision, RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome, RX_RESAMPLED_OUT_SAMPLES,
+        plc_pace_min_for_link, BatchJumpOutcome, ClockSampleOutcome, FeedbackWindowOutcome,
+        PopDecodeOutcome, ResyncDecision, RxCore, RxCoreConfig, RxTargetPlan, TrimOutcome,
+        RX_RESAMPLED_OUT_SAMPLES,
     };
     pub use super::telemetry::ClientTelemetry;
 }
@@ -2392,7 +2394,9 @@ impl ClientEngine {
             let live_edge_miss_now = slot_missing_now && missing_delta_now < 0;
             let plc_pace_ok = rx
                 .last_plc_emit
-                .map(|t| pass_now.saturating_duration_since(t) >= Duration::from_micros(2_500))
+                .map(|t| {
+                    pass_now.saturating_duration_since(t) >= plc_pace_min_for_link(rx.usb_link)
+                })
                 .unwrap_or(true);
             let can_refill_now = !should_hold_missing_slot(
                 !has_primary_now,
@@ -3220,7 +3224,7 @@ impl ClientEngine {
             {
                 let plc_pace_ok = rx
                     .last_plc_emit
-                    .map(|t| t.elapsed() >= Duration::from_micros(2_500))
+                    .map(|t| t.elapsed() >= plc_pace_min_for_link(rx.usb_link))
                     .unwrap_or(true);
                 let bt_now = !rx.usb_link
                     && telemetry.downstream_bt_delay_ms.load(Ordering::Relaxed) > 0;
